@@ -203,6 +203,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		}
 		return nil
 	}))
+	root.Use(HSTSMiddleware(deps.Config))
 	root.Use(recoverMiddleware(deps.Logger))
 	root.Use(dav.Middleware(deps.DAV))
 

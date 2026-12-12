@@ -10,8 +10,9 @@
 # and imposes no request body size cap on large Drive uploads.
 
 {$OUTPOST_DOMAIN} {
-	# Uncomment on a dedicated public domain once HTTPS is verified:
-	# header Strict-Transport-Security "max-age=31536000"
+	# Defer with `>` so Caddy replaces any upstream Strict-Transport-Security
+	# header instead of sending a duplicate.
+	header >Strict-Transport-Security "max-age=31536000"
 
 	reverse_proxy outpost:8080
 }

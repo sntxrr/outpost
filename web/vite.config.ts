@@ -161,6 +161,10 @@ const forwardClient: ProxyOptions['configure'] = (proxy) => {
       proxyReq.removeHeader('X-Forwarded-For');
     }
   });
+  // Strip HSTS on proxied responses so `make dev` never pins HTTPS on a Mac's LAN hostname.
+  proxy.on('proxyRes', (proxyRes) => {
+    delete proxyRes.headers['strict-transport-security'];
+  });
 };
 
 export default defineConfig({
