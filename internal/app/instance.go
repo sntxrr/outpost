@@ -96,11 +96,14 @@ type Options struct {
 	// MailRemoteImageTimeout bounds one mail image proxy fetch. Zero means
 	// the proxy's default.
 	MailRemoteImageTimeout time.Duration
-	RegisterJobs           func(m *jobs.Manager) error
-	JobLeaseDuration       time.Duration
-	JobBaseBackoff         time.Duration
-	SSEBufferSize          int
-	SSEMaxReplay           int
+	// HTTPIdleTimeout overrides DefaultIdleTimeout on the main and metrics
+	// HTTP servers. Zero means DefaultIdleTimeout (120s).
+	HTTPIdleTimeout  time.Duration
+	RegisterJobs     func(m *jobs.Manager) error
+	JobLeaseDuration time.Duration
+	JobBaseBackoff   time.Duration
+	SSEBufferSize    int
+	SSEMaxReplay     int
 }
 
 type authHolder struct {
@@ -725,21 +728,43 @@ func (i *Instance) Argon2Params() Argon2Params { return i.argon2 }
 // Handler returns the root HTTP handler for the Instance.
 func (i *Instance) Handler() http.Handler { return i.router.Handler }
 
-// ShutdownGracePeriod is the time in-flight requests and jobs have to finish
-// before shutdown interrupts them.
-const ShutdownGracePeriod = 10 * time.Second
+const (
+	// ShutdownGracePeriod is the time in-flight requests and jobs have to finish
+	// before shutdown interrupts them.
+	ShutdownGracePeriod = 10 * time.Second
+
+	// DefaultReadHeaderTimeout bounds how long HTTP servers wait for request
+	// headers before closing the connection.
+	DefaultReadHeaderTimeout = 10 * time.Second
+
+	// DefaultIdleTimeout bounds how long HTTP servers keep idle keep-alive
+	// connections open between requests. ReadTimeout and WriteTimeout stay 0
+	// so long-lived SSE streams and large tus uploads are never cut short.
+	DefaultIdleTimeout = 120 * time.Second
+)
+
+func (i *Instance) httpIdleTimeout() time.Duration {
+	if i.opts.HTTPIdleTimeout > 0 {
+		return i.opts.HTTPIdleTimeout
+	}
+	return DefaultIdleTimeout
+}
+
+func (i *Instance) newHTTPServer(cfg *config.Config) *http.Server {
+	return &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           i.Handler(),
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		IdleTimeout:       i.httpIdleTimeout(),
+	}
+}
 
 // Serve runs the HTTP(S) server until ctx is canceled, closing active SSE
 // streams and performing a bounded graceful shutdown of in-flight HTTP requests
 // and background worker jobs.
 func (i *Instance) Serve(ctx context.Context, tlsReload <-chan os.Signal) error {
 	cfg := i.Config()
-	handler := i.Handler()
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := i.newHTTPServer(cfg)
 
 	if cfg.TLSCertFile != "" {
 		cert, err := loadTLSCertificate(cfg.TLSCertFile, cfg.TLSKeyFile)
@@ -749,12 +774,6 @@ func (i *Instance) Serve(ctx context.Context, tlsReload <-chan os.Signal) error 
 		srv.TLSConfig = &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			GetCertificate: cert.getCertificate,
-		}
-		if cfg.IsHTTPS() {
-			srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Strict-Transport-Security", "max-age=31536000")
-				handler.ServeHTTP(w, r)
-			})
 		}
 		watchCtx, stop := context.WithCancel(ctx)
 		watchDone := make(chan struct{})
@@ -774,6 +793,15 @@ func (i *Instance) Serve(ctx context.Context, tlsReload <-chan os.Signal) error 
 	}
 	defer ln.Close()
 
+	return i.serveHTTPServer(ctx, cfg, srv, ln)
+}
+
+func (i *Instance) serveListener(ctx context.Context, ln net.Listener) error {
+	cfg := i.Config()
+	return i.serveHTTPServer(ctx, cfg, i.newHTTPServer(cfg), ln)
+}
+
+func (i *Instance) serveHTTPServer(ctx context.Context, cfg *config.Config, srv *http.Server, ln net.Listener) error {
 	metricsSrv, err := i.startMetricsServer(cfg)
 	if err != nil {
 		return err
