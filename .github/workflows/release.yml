@@ -9,7 +9,7 @@ name: Release
 # can test the exact digest. Only when every build and gate job succeeds does
 # the final `release` job promote that digest to the release tag in GHCR and
 # create (or update) a draft GitHub Release. Publishing that draft triggers
-# .github/workflows/publish-release.yml to move :release and deploy to the VPS.
+# .github/workflows/publish-release.yml to promote :release in GHCR.
 on:
   push:
     tags: ["v*"]
@@ -226,14 +226,9 @@ jobs:
             --ref "$IMAGE_DIGEST" \
             --platforms linux/amd64,linux/arm64
 
-  # Release gate jobs go here. Each later ticket adds one job and appends its
-  # job ID to the `release` job's `needs:` list below. Jobs that pull the built
-  # container image should use the pinned digest `needs.image.outputs.ref`
-  # rather than the moving candidate tag.
-  #   - #381 vulnerability scan:             needs: [prepare]
-  #   - #382 packaging checks:               needs: [prepare, binaries, image]
-  #   - #383 backup, restore & upgrade:      needs: [prepare, binaries]
-  #   - #385 seeded-Workspace load gate:     needs: [prepare, binaries]
+  # Release gate jobs. Each gate is listed in the `release` job's `needs:` list
+  # below; jobs that pull the built container image use the pinned digest
+  # `needs.image.outputs.ref` rather than the moving candidate tag.
 
   vuln-scan:
     name: Vulnerability scan
