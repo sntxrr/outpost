@@ -85,7 +85,7 @@ func registerAdminSettings(adminAPI, stepUpAPI huma.API, deps Dependencies) {
 
 	downloadPath := noticePath + "/download"
 	check := accountOperation("checkMasterKeyDownload", http.MethodPost, downloadPath, "Check Master Key download authorization", adminTag)
-	check.Security = []map[string][]string{{"sessionCookie": {}}}
+	check.Security = sessionSecurity
 	check.DefaultStatus = http.StatusNoContent
 	check.Errors = []int{http.StatusForbidden, http.StatusNotFound}
 	huma.Register(adminAPI, check, func(ctx context.Context, _ *struct{}) (*struct{}, error) {

@@ -492,7 +492,9 @@ function getOutputDirs(): OutputDirs {
   };
 }
 
-async function loginSessionCookie(origin: string, email: string, password: string): Promise<string> {
+type SessionCookie = { name: string; value: string };
+
+async function loginSessionCookie(origin: string, email: string, password: string): Promise<SessionCookie> {
   const response = await fetch(origin + '/api/v1/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: origin },
@@ -503,19 +505,19 @@ async function loginSessionCookie(origin: string, email: string, password: strin
   }
   const setCookies = typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
   for (const header of setCookies) {
-    const match = /^outpost_session=([^;]+)/.exec(header);
-    if (match?.[1]) return match[1];
+    const match = /^((?:__Host-)?outpost_session)=([^;]+)/.exec(header);
+    if (match?.[1] && match[2]) return { name: match[1], value: match[2] };
   }
-  throw new Error('Showcase login returned no outpost_session cookie');
+  throw new Error('Showcase login returned no session cookie');
 }
 
-async function patchPreferences(origin: string, sessionCookie: string, prefs: Record<string, unknown>): Promise<void> {
+async function patchPreferences(origin: string, sessionCookie: SessionCookie, prefs: Record<string, unknown>): Promise<void> {
   const response = await fetch(origin + '/api/v1/me/preferences', {
     method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
       Origin: origin,
-      Cookie: `outpost_session=${sessionCookie}`,
+      Cookie: `${sessionCookie.name}=${sessionCookie.value}`,
     },
     body: JSON.stringify(prefs),
   });
@@ -599,7 +601,7 @@ async function waitForVisualSettle(page: Page): Promise<void> {
 if (!process.env.VITEST) {
   test.describe.serial('docs screenshots', () => {
     let instance: DocsInstance;
-    let sessionCookie = '';
+    let sessionCookie: SessionCookie;
     let optimizeFile: ((filePath: string) => Promise<void>) | undefined;
     const results: ShotWriteResult[] = [];
     let skippedWikiCount = 0;
@@ -614,7 +616,7 @@ if (!process.env.VITEST) {
         method: 'POST',
         headers: {
           Origin: instance.origin,
-          Cookie: `outpost_session=${sessionCookie}`,
+          Cookie: `${sessionCookie.name}=${sessionCookie.value}`,
         },
       });
       if (!backupConfirm.ok) {
@@ -662,12 +664,12 @@ if (!process.env.VITEST) {
 
         try {
           await context.addCookies([{
-            name: 'outpost_session',
-            value: sessionCookie,
+            name: sessionCookie.name,
+            value: sessionCookie.value,
             url: instance.origin,
             httpOnly: true,
             sameSite: 'Lax',
-            secure: false,
+            secure: instance.origin.startsWith('https:'),
           }]);
           await installStabilizers(context, instance);
 

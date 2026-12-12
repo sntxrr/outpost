@@ -406,8 +406,14 @@ func TestHumaHelpersAndTrustedProxy(t *testing.T) {
 		t.Parallel()
 		oas := &huma.OpenAPI{Components: &huma.Components{Schemas: huma.NewMapRegistry("#/components/schemas/", huma.DefaultSchemaNamer)}}
 		httpx.RegisterSecuritySchemes(oas)
-		if oas.Components.SecuritySchemes["sessionCookie"] == nil || oas.Components.SecuritySchemes["oauthBearer"] == nil {
+		if oas.Components.SecuritySchemes["hostSessionCookie"] == nil || oas.Components.SecuritySchemes["sessionCookie"] == nil || oas.Components.SecuritySchemes["oauthBearer"] == nil {
 			t.Fatalf("security schemes not registered: %+v", oas.Components.SecuritySchemes)
+		}
+		if oas.Components.SecuritySchemes["hostSessionCookie"].Name != "__Host-outpost_session" {
+			t.Fatalf("hostSessionCookie name = %q", oas.Components.SecuritySchemes["hostSessionCookie"].Name)
+		}
+		if oas.Components.SecuritySchemes["sessionCookie"].Name != "outpost_session" {
+			t.Fatalf("sessionCookie name = %q", oas.Components.SecuritySchemes["sessionCookie"].Name)
 		}
 
 		type widget struct {
@@ -419,7 +425,7 @@ func TestHumaHelpersAndTrustedProxy(t *testing.T) {
 		}
 
 		op := httpx.AuthenticatedOperation("getWidget", http.MethodGet, "/api/v1/widgets", "Get widget", "Widgets")
-		if op.OperationID != "getWidget" || op.MaxBodyBytes != 64<<10 || len(op.Security) != 2 {
+		if op.OperationID != "getWidget" || op.MaxBodyBytes != 64<<10 || len(op.Security) != 3 {
 			t.Fatalf("unexpected operation: %+v", op)
 		}
 

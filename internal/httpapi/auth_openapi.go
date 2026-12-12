@@ -49,7 +49,7 @@ func registerAuthProtocolOperations(api huma.API) {
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthApprove", Method: http.MethodPost, Path: auth.OAuthAuthorizePath, Tags: []string{"OAuth"},
 		Summary:     "Approve or deny the authorization request in the browser",
-		Security:    []map[string][]string{{"sessionCookie": {}}},
+		Security:    sessionSecurity,
 		RequestBody: oauthFormSchema([]string{"approval", "decision"}, "approval", "decision"),
 		Responses:   map[string]*huma.Response{"303": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError},
 	})

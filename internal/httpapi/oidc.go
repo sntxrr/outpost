@@ -109,6 +109,8 @@ func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminSt
 		}
 		if result.Session != nil {
 			http.SetCookie(w, buildSessionCookie(deps.Config(), deps.Clock, result.Session.SessionToken, result.Session.SessionExpires))
+		} else if p != nil {
+			reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
 		}
 		http.Redirect(w, r, result.RedirectTo, http.StatusFound)
 	})
@@ -176,7 +178,7 @@ func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminSt
 
 func oidcSessionOperation(id, method, path, summary string) huma.Operation {
 	op := accountOperation(id, method, path, summary, "Auth")
-	op.Security = []map[string][]string{{"sessionCookie": {}}}
+	op.Security = sessionSecurity
 	return op
 }
 

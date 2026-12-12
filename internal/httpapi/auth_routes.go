@@ -387,7 +387,7 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		}
 		return &logoutOutput{
 			Status:    status,
-			SetCookie: []string{buildClearSessionCookie(deps.Config()).String()},
+			SetCookie: buildClearSessionCookieHeaders(deps.Config()),
 			Location:  location, CacheControl: "no-store", ReferrerPolicy: "no-referrer",
 		}, nil
 	})
@@ -762,29 +762,53 @@ func buildSessionCookie(cfg *config.Config, clk clock.Clock, rawToken string, ex
 	if maxAge < 1 {
 		maxAge = 1
 	}
+	isHTTPS := cfg != nil && cfg.IsHTTPS()
 	return &http.Cookie{
-		Name:     auth.SessionCookieName,
+		Name:     auth.SessionCookieNameForHTTPS(isHTTPS),
 		Value:    rawToken,
 		Path:     "/",
+		Domain:   "",
 		HttpOnly: true,
-		Secure:   cfg != nil && cfg.IsHTTPS(),
+		Secure:   isHTTPS,
 		SameSite: http.SameSiteLaxMode,
 		Expires:  expiresAt.UTC(),
 		MaxAge:   maxAge,
 	}
 }
 
-func buildClearSessionCookie(cfg *config.Config) *http.Cookie {
+func buildClearCookie(name string, secure bool) *http.Cookie {
 	return &http.Cookie{
-		Name:     auth.SessionCookieName,
+		Name:     name,
 		Value:    "",
 		Path:     "/",
+		Domain:   "",
 		HttpOnly: true,
-		Secure:   cfg != nil && cfg.IsHTTPS(),
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Unix(0, 0).UTC(),
 		MaxAge:   -1,
 	}
+}
+
+func buildClearSessionCookies(cfg *config.Config) []*http.Cookie {
+	if cfg != nil && cfg.IsHTTPS() {
+		return []*http.Cookie{
+			buildClearCookie(auth.HostSessionCookieName, true),
+			buildClearCookie(auth.SessionCookieName, true),
+		}
+	}
+	return []*http.Cookie{
+		buildClearCookie(auth.SessionCookieName, false),
+	}
+}
+
+func buildClearSessionCookieHeaders(cfg *config.Config) []string {
+	cookies := buildClearSessionCookies(cfg)
+	headers := make([]string, len(cookies))
+	for i, c := range cookies {
+		headers[i] = c.String()
+	}
+	return headers
 }
 
 // userProfile is the User's own profile, with the tag of their profile photo
