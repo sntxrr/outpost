@@ -1,16 +1,16 @@
 name: Protocol interop
 
-# Runs Outpost's protocol code against real implementations (README, "Protocol
-# interop (DAV and mail)"): the sync client against a pinned Radicale server,
-# the embedded DAV server against the vdirsyncer client, and the mail client
-# against pinned Dovecot (IMAP/POP3) and Mailpit (sandboxed SMTP) Docker
-# containers. The required go and contract checks never run this; it is not a
-# required check and blocks no merge. The Release workflow calls it as a gate,
-# so a release whose interop tests fail is never promoted. It also runs by
+# Runs Outpost's protocol code against real implementations (docs/development.md,
+# "Protocol interop (DAV and mail)"): the sync client against a pinned Radicale
+# server, the embedded DAV server against the vdirsyncer client, and the mail
+# client against pinned Dovecot (IMAP/POP3) and Mailpit (sandboxed SMTP) Docker
+# containers. The required all-go and all-contract checks never run this; it is
+# not a required check and blocks no merge. The Release workflow calls it as a
+# gate, so a release whose interop tests fail is never promoted. It also runs by
 # hand, and on a pull request labeled "interop": when the label is added, and
-# on every push while it stays. Nothing runs it on a schedule. A spec that
-# touches sync, DAV server or mail code runs make test-interop locally before
-# its PR opens, or labels the PR (AGENTS.md, "Testing").
+# on every push while it stays. Nothing runs it on a schedule. PRs touching
+# sync, DAV server, or mail code should run make test-interop locally or add the
+# "interop" label.
 on:
   workflow_call:
     inputs:

@@ -179,14 +179,6 @@ _Avoid_: Postpone, defer, reschedule
 The read-only calendar in the Calendar sidebar that shows every open Task and Subtask with a due date, plus the ones finished that day, crossed out. Like Birthdays, it is built in and on by default: turning it off in Calendar settings removes it, and while it is on its sidebar checkbox shows or hides it, and it is exposed as a read-only `VEVENT` calendar over CalDAV (`/dav/<handle>/calendars/_tasks/`) unless the User turns off "Show on other devices" in Calendar settings. It has no events of its own and can't be edited, shared or deleted. Every task on it is the same height as an all-day chip, timed or not.
 _Avoid_: Task overlay, due-date calendar, task layer
 
-**Spec Branch**:
-The shared git branch (`spec/<issue>-<slug>`) that every ticket of one spec is merged into as it finishes, and that lands on `main` as a single PR. The spec issue names it on its `Branch:` line.
-_Avoid_: Integration branch, feature branch, dev branch
-
-**Critic Review**:
-The one review each ticket gets before it joins its Spec Branch, done by a capable model from a different provider than the one that wrote the code.
-_Avoid_: Ticket review, Opus review, code review
-
 **Write Origin** (`Origin`):
 An explicit value passed to every Calendar or Contacts mutation that says who initiated the change (a User edit, an MCP client, an import, a DAV client, an email invitation, a provider mirror, or an internal startup repair via `OriginRepair()`). It decides whether the write triggers outbound provider sync, organizer invitation emails (blocked on attendee-bearing events for MCP in v1), or neither, so mirrored provider updates and idempotent startup repairs never echo back to the upstream server and MCP safety rules stay enforced inside the domain service.
 _Avoid_: Write source, sync flag, echo flag

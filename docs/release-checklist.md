@@ -59,10 +59,10 @@ that ship.
    text. List any deliberate API change, and link the results tables from
    this checklist.
 2. **Refresh the README, wiki, and screenshots.** Once the release notes and
-   `CHANGELOG.md` are on `main`, run `/update-docs` so `README.md`,
-   `docs/images/`, and the GitHub Wiki reflect the release before tagging.
-   Review the text diffs and before/after screenshots at the review stop
-   before approving the push.
+   `CHANGELOG.md` are on `main`, refresh `README.md`, `docs/images/`, and the
+   GitHub Wiki (`make docs-screenshots WIKI_DIR=<wiki checkout>`) so they
+   reflect the release before tagging. Review the text diffs and screenshot
+   changes before pushing.
 3. **Try a dry run** (optional). Start the workflow by hand on the branch
    about to be tagged:
 
@@ -115,7 +115,7 @@ the first release workflow run will fail its load gate. Record the entry once:
 2. Copy the `baseline_entry` object from its `results.json` into
    `internal/loadgate/baseline.json`, under `runners` as
    `"github-ubuntu-latest"`.
-3. Land that change as code (on the fixes branch, or in the spec PR), then
+3. Commit and merge that change through a pull request, then
    run the workflow again.
 
 A dry run before the first tag gets the artifact without failing a real
