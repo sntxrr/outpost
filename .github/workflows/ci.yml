@@ -1,22 +1,26 @@
 name: CI
 
-# The jobs behind the two required checks, go and contract. They normally run
-# on the Mac in a Linux container (scripts/ci-local, `make ci-local`), which
-# posts go and contract on the PR's commit; GitHub bills every minute on its
-# runners. This workflow is the fallback for when the Mac can't run them:
-# start it by hand on the PR's branch (gh workflow run ci.yml --ref <branch>)
-# after merging origin/main into it, because a dispatched run tests the
-# branch as it is. Its all-go and all-contract jobs each pass only when every
-# job behind it passed, and post-statuses posts go and contract as commit
-# statuses on the branch's head commit: GitHub leaves a dispatched run's own
-# jobs out of the ruleset's required checks.
+# Runs the two required checks, all-go and all-contract, on GitHub-hosted
+# runners for every pull request (including fork PRs), every push to main, and
+# manual runs (workflow_dispatch). Each check is a short aggregator job that
+# passes only when every job behind it passed; the work itself runs side by
+# side across several runners so a run waits for the slowest slice instead of
+# the sum. On pull_request, GitHub checks out the merge of the PR into its base
+# branch; on push and workflow_dispatch, it tests the pushed or chosen ref as
+# it stands. All jobs use read-only token permissions so fork pull requests run
+# without write access.
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
-# A second run started on the same branch cancels the first.
+# A newer run on the same pull request or non-main branch cancels the previous
+# one; in-progress runs on main are never cancelled (GitHub queues the latest
+# push behind the active run).
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -67,9 +71,9 @@ jobs:
           go-version-file: go.mod
       - run: make ci-go-rest
 
-  # Passes only when every Go job passed. always() matters: without it a
-  # failed job above would skip this one. It is not named go, so only the
-  # status post-statuses posts carries a required check's name.
+  # Required check for the Go suite. Passes only when every Go job passed.
+  # always() matters: without it a failed job above would skip this one, and
+  # GitHub treats a skipped required check as passing.
   all-go:
     if: ${{ always() }}
     needs: [go-vet, go-app, go-rest]
@@ -122,15 +126,26 @@ jobs:
       - run: make ci-contract-checks
       - name: Check OpenAPI breaking changes
         if: ${{ !cancelled() }}
-        # Before tag v1.0.0 exists, reports breaking changes against main
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        # Before tag v1.0.0 exists, reports breaking changes against BASE
         # without failing the job. Once refs/tags/v1.0.0 exists, compares
         # against v1.0.0 and fails on breaking changes. On a PR the checkout is
-        # GitHub's merge of the PR into main, so main is HEAD^1; a
-        # dispatched run compares against where the branch left main
-        # (fetch-depth is 0 above).
+        # GitHub's merge of the PR into its base branch, so the base is HEAD^1;
+        # on a push to main it compares against github.event.before when
+        # non-zero; a dispatched run compares against where the branch left
+        # origin/main (fetch-depth is 0 above).
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             base="$(git rev-parse HEAD^1)"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != 0000000000000000000000000000000000000000 ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              base="$BEFORE_SHA"
+            elif git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              base="$(git rev-parse HEAD^1)"
+            else
+              base="$(git rev-parse HEAD)"
+            fi
           else
             base="$(git merge-base HEAD origin/main)"
           fi
@@ -172,7 +187,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The same for contract; see the note on all-go.
+  # Required check for contract checks and browser scenarios; see the note on
+  # all-go.
   all-contract:
     if: ${{ always() }}
     needs: [contract-checks, e2e]
@@ -201,30 +217,3 @@ jobs:
           green=$(printf '%s\n' "$jobs" | grep -c '^success ' || true)
           total=$(printf '%s\n' "$jobs" | grep -c . || true)
           [ "$green" -eq "$EXPECTED" ] && [ "$total" -eq "$EXPECTED" ]
-
-  # Posts go and contract as commit statuses, which is what the ruleset
-  # counts (scripts/ci-local posts the same two).
-  post-statuses:
-    if: ${{ always() }}
-    needs: [all-go, all-contract]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-    steps:
-      - name: Post go and contract
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GO_RESULT: ${{ needs.all-go.result }}
-          CONTRACT_RESULT: ${{ needs.all-contract.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          post() {
-            state=failure
-            [ "$2" = success ] && state=success
-            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" --silent \
-              -f context="$1" -f state="$state" -f target_url="$RUN_URL" \
-              -f description="GitHub runners: $2"
-          }
-          post go "$GO_RESULT"
-          post contract "$CONTRACT_RESULT"
