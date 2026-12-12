@@ -92,6 +92,17 @@ func FindCookie(resp *http.Response, name string) *http.Cookie {
 	return nil
 }
 
+// SessionCookieName returns the canonical session cookie name for ti's public
+// URL scheme (__Host-outpost_session on HTTPS, outpost_session on plain HTTP).
+func SessionCookieName(ti *testutil.TestInstance) string {
+	if ti != nil && ti.Instance != nil {
+		if cfg := ti.Instance.Config(); cfg != nil {
+			return auth.SessionCookieNameForHTTPS(cfg.IsHTTPS())
+		}
+	}
+	return auth.SessionCookieName
+}
+
 // SameOriginHeaders marks a request as sent by the Outpost web app. An
 // Instance with an HTTPS public URL only trusts that origin.
 func SameOriginHeaders(ti *testutil.TestInstance) map[string]string {
@@ -141,9 +152,10 @@ func SetupAdmin(t testing.TB, ti *testutil.TestInstance, email, username, passwo
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/v1/auth/setup status = %d, want 201 (body=%s)", resp.StatusCode, string(body))
 	}
-	cookie := FindCookie(resp, auth.SessionCookieName)
+	cookieName := SessionCookieName(ti)
+	cookie := FindCookie(resp, cookieName)
 	if cookie == nil || cookie.Value == "" {
-		t.Fatalf("expected %s cookie on setup response", auth.SessionCookieName)
+		t.Fatalf("expected %s cookie on setup response", cookieName)
 	}
 	var out struct {
 		User httpapi.UserProfileResponse `json:"user"`
@@ -175,9 +187,10 @@ func Login(t testing.TB, ti *testutil.TestInstance, identifier, password string)
 		"password":   password,
 	}, nil, nil)
 	AssertStatus(t, resp, body, http.StatusOK, "")
-	cookie := FindCookie(resp, auth.SessionCookieName)
+	cookieName := SessionCookieName(ti)
+	cookie := FindCookie(resp, cookieName)
 	if cookie == nil || cookie.Value == "" {
-		t.Fatal("login did not issue a session")
+		t.Fatalf("login did not issue a %s session cookie", cookieName)
 	}
 	return cookie
 }

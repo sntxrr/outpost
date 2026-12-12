@@ -18,10 +18,21 @@ import (
 // Re-authentication inside the same SQLite write transaction as a mutation.
 type AuthorizeMutationFunc func(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal, requireAdmin, requireStepUp bool) error
 
+// SessionSecurity returns the OpenAPI security requirement allowing a web
+// session cookie (either the HTTPS __Host- cookie or the plain-HTTP / legacy
+// transition cookie).
+func SessionSecurity() []map[string][]string {
+	return []map[string][]string{
+		{"hostSessionCookie": {}},
+		{"sessionCookie": {}},
+	}
+}
+
 // AuthenticatedSecurity returns the OpenAPI security requirement allowing
 // either a session cookie or an OAuth bearer token.
 func AuthenticatedSecurity() []map[string][]string {
 	return []map[string][]string{
+		{"hostSessionCookie": {}},
 		{"sessionCookie": {}},
 		{"oauthBearer": {}},
 	}
@@ -36,11 +47,17 @@ func RegisterSecuritySchemes(oas *huma.OpenAPI) {
 	if oas.Components.SecuritySchemes == nil {
 		oas.Components.SecuritySchemes = make(map[string]*huma.SecurityScheme)
 	}
+	oas.Components.SecuritySchemes["hostSessionCookie"] = &huma.SecurityScheme{
+		Type:        "apiKey",
+		In:          "cookie",
+		Name:        "__Host-outpost_session",
+		Description: "Server-side revocable Outpost web session cookie issued on HTTPS Instances (Secure, HttpOnly, SameSite=Lax, Path=/, no Domain).",
+	}
 	oas.Components.SecuritySchemes["sessionCookie"] = &huma.SecurityScheme{
 		Type:        "apiKey",
 		In:          "cookie",
 		Name:        "outpost_session",
-		Description: "Server-side revocable Outpost web session cookie.",
+		Description: "Server-side revocable Outpost web session cookie on plain HTTP Instances (and accepted as a one-release transition fallback on HTTPS Instances, where it is transparently reissued as __Host-outpost_session).",
 	}
 	oas.Components.SecuritySchemes["oauthBearer"] = &huma.SecurityScheme{
 		Type:        "http",

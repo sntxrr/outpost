@@ -38,6 +38,8 @@ export function PDFPreview({ href, etag, fallback }: { href: string; etag: strin
         wasmUrl: new URL('wasm/', base).href,
         useSystemFonts: true,
         enableXfa: false,
+        // pdfjs-dist v6 removed eval()/isEvalSupported and compiles PostScript
+        // functions via WebAssembly (covered by 'wasm-unsafe-eval' in CSP).
         maxImageSize: 24_000_000,
         canvasMaxAreaInBytes: 32 << 20,
       });

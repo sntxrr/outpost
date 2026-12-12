@@ -340,12 +340,17 @@ func (s *tlsSubprocess) verifyShutdown(t *testing.T, stop os.Signal) {
 	setup.Body.Close()
 	var session *http.Cookie
 	for _, cookie := range setup.Cookies() {
-		if cookie.Name == auth.SessionCookieName {
+		if cookie.Name == auth.HostSessionCookieName {
 			session = cookie
 		}
+		if cookie.Name == auth.SessionCookieName {
+			t.Fatalf("HTTPS setup unexpectedly issued legacy %s cookie", auth.SessionCookieName)
+		}
 	}
-	if setup.StatusCode != http.StatusCreated || session == nil || !session.Secure {
-		t.Fatalf("HTTPS setup returned %d, expected a Secure session cookie", setup.StatusCode)
+	if setup.StatusCode != http.StatusCreated || session == nil || !session.Secure || !session.HttpOnly ||
+		session.SameSite != http.SameSiteLaxMode || session.Path != "/" || session.Domain != "" {
+		t.Fatalf("HTTPS setup returned %d with cookie %+v, expected %s with Secure/HttpOnly/SameSite=Lax/Path=/ and empty Domain",
+			setup.StatusCode, session, auth.HostSessionCookieName)
 	}
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/v1/events", nil)

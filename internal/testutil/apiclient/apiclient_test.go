@@ -78,4 +78,18 @@ func TestSameOriginHeadersUsesHTTPSPublicURL(t *testing.T) {
 	if got := headers["Sec-Fetch-Site"]; got != "same-origin" {
 		t.Fatalf("Sec-Fetch-Site = %q, want same-origin", got)
 	}
+	if got := apiclient.SessionCookieName(ti); got != auth.HostSessionCookieName {
+		t.Fatalf("SessionCookieName(https) = %q, want %q", got, auth.HostSessionCookieName)
+	}
+
+	const password = "correct horse battery staple"
+	_, adminCookie := apiclient.SetupAdmin(t, ti, "httpsadmin@example.test", "httpsadmin", password)
+	if adminCookie.Name != auth.HostSessionCookieName || !adminCookie.Secure || !adminCookie.HttpOnly ||
+		adminCookie.SameSite != http.SameSiteLaxMode || adminCookie.Path != "/" || adminCookie.Domain != "" {
+		t.Fatalf("HTTPS SetupAdmin cookie = %+v", adminCookie)
+	}
+	loginCookie := apiclient.Login(t, ti, "httpsadmin", password)
+	if loginCookie.Name != auth.HostSessionCookieName || !loginCookie.Secure {
+		t.Fatalf("HTTPS Login cookie = %+v", loginCookie)
+	}
 }

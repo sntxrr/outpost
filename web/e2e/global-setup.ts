@@ -14,7 +14,7 @@ const defaultAdmin = { email: 'admin@example.test', password: 'outpost smoke adm
 function extractSessionCookie(headers: Headers): string {
   const cookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
   for (const header of cookies) {
-    const match = /^outpost_session=([^;]+)/.exec(header);
+    const match = /^(?:__Host-)?outpost_session=([^;]+)/.exec(header);
     if (match?.[1]) return match[1];
   }
   throw new Error(`Expected outpost_session cookie from auth response, got: ${JSON.stringify(cookies)}`);

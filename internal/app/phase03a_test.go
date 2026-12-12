@@ -456,14 +456,15 @@ func TestSessionSlidingAbsoluteExpiryAndRevocation(t *testing.T) {
 func TestCSRFCookieAttributesAndNextRedirectValidation(t *testing.T) {
 	t.Parallel()
 
-	// 1. HTTPS OUTPOST_PUBLIC_URL -> Secure=true, HttpOnly=true, SameSite=Lax.
+	// 1. HTTPS OUTPOST_PUBLIC_URL -> __Host-outpost_session with Secure=true, HttpOnly=true, SameSite=Lax, Path=/, empty Domain.
 	tiHTTPS := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
 		"OUTPOST_PUBLIC_URL": "https://outpost.example.com",
 	}))
 	_, httpsCookie := setupAdminHTTP(t, tiHTTPS, "sec@example.com", "secuser", "secure-password-123")
-	if !httpsCookie.Secure || !httpsCookie.HttpOnly || httpsCookie.SameSite != http.SameSiteLaxMode {
-		t.Fatalf("HTTPS session cookie flags = {Secure:%v HttpOnly:%v SameSite:%v}, want Secure=true HttpOnly=true SameSite=Lax",
-			httpsCookie.Secure, httpsCookie.HttpOnly, httpsCookie.SameSite)
+	if httpsCookie.Name != auth.HostSessionCookieName || !httpsCookie.Secure || !httpsCookie.HttpOnly ||
+		httpsCookie.SameSite != http.SameSiteLaxMode || httpsCookie.Path != "/" || httpsCookie.Domain != "" {
+		t.Fatalf("HTTPS session cookie = {Name:%q Secure:%v HttpOnly:%v SameSite:%v Path:%q Domain:%q}, want %q with Secure=true HttpOnly=true SameSite=Lax Path=/ empty Domain",
+			httpsCookie.Name, httpsCookie.Secure, httpsCookie.HttpOnly, httpsCookie.SameSite, httpsCookie.Path, httpsCookie.Domain, auth.HostSessionCookieName)
 	}
 
 	// 2. HTTP OUTPOST_PUBLIC_URL -> Secure=false, HttpOnly=true, SameSite=Lax.
