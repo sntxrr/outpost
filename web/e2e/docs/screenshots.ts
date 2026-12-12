@@ -2,7 +2,10 @@ import { fileURLToPath } from 'node:url';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import type { ModePref, ShellVariant, ThemeId } from '../../src/appearance/theme';
 import {
+  DEFAULT_IMAGE_DIFF_OPTIONS,
   formatShotSummary,
+  optimizePNGFile,
+  resolveOxipngBin,
   writeImageIfChanged,
   type ShotWriteResult,
 } from './image-diff';
@@ -597,10 +600,13 @@ if (!process.env.VITEST) {
   test.describe.serial('docs screenshots', () => {
     let instance: DocsInstance;
     let sessionCookie = '';
+    let optimizeFile: ((filePath: string) => Promise<void>) | undefined;
     const results: ShotWriteResult[] = [];
     let skippedWikiCount = 0;
 
     test.beforeAll(async () => {
+      const oxipngBin = resolveOxipngBin();
+      optimizeFile = oxipngBin ? (filePath) => optimizePNGFile(filePath, oxipngBin) : undefined;
       instance = await startShowcaseInstance();
       sessionCookie = await loginSessionCookie(instance.origin, instance.seed.email, instance.seed.password);
       // Confirm Master Key backup so the setup banner does not appear over workspace shots.
@@ -686,7 +692,10 @@ if (!process.env.VITEST) {
             type: 'png',
             animations: 'disabled',
           });
-          const written = await writeImageIfChanged(outputPath, png);
+          const written = await writeImageIfChanged(outputPath, png, {
+            ...DEFAULT_IMAGE_DIFF_OPTIONS,
+            optimizeFile,
+          });
           results.push({
             ...written,
             fileName: shot.fileName,

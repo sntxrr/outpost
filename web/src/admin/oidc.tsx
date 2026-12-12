@@ -12,7 +12,7 @@
  */
 import { useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { AlertTriangle, KeyRound } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { apiClient } from '../api/client';
 import { instanceQuery } from '../api/queries';
 import { requireData } from '../api/result';
@@ -43,12 +43,42 @@ const failures: Record<string, string> = {
   failed: 'The sign-in didn’t finish. Try again.',
 };
 
-const toggles = [
-  ['jit_provisioning', 'Create an Outpost account the first time someone signs in'],
-  ['auto_link_email', 'Link to an existing account with the same verified email'],
-  ['sync_admin_groups', 'Make people admins when they are in an admin group'],
-  ['rp_initiated_logout', 'Also sign out of the provider when signing out of Outpost'],
-] as const;
+type ToggleKey = 'jit_provisioning' | 'auto_link_email' | 'sync_admin_groups' | 'rp_initiated_logout';
+
+const toggles: readonly { key: ToggleKey; label: string; hint?: string }[] = [
+  { key: 'jit_provisioning', label: 'Create an Outpost account the first time someone signs in' },
+  {
+    key: 'auto_link_email',
+    label: 'Link to an existing account with the same verified email',
+    hint: 'Only turn this on if you trust your provider’s email verification. Anyone your provider reports with a verified email matching an Outpost account can sign in to it.',
+  },
+  { key: 'sync_admin_groups', label: 'Make people admins when they are in an admin group' },
+  { key: 'rp_initiated_logout', label: 'Also sign out of the provider when signing out of Outpost' },
+];
+
+export function OIDCToggles({ settings, locked }: { settings: Pick<Settings, ToggleKey>; locked: (key: string) => boolean }) {
+  const idPrefix = useId();
+  return (
+    <>
+      {toggles.map(({ key, label, hint }) => {
+        const inputID = `${idPrefix}-${key}`;
+        const hintID = hint ? `${inputID}-hint` : undefined;
+        return (
+          <div key={key} className="check-field">
+            <input type="hidden" name={key + '_shown'} value="1" />
+            <input id={inputID} type="checkbox" name={key} defaultChecked={settings[key]} disabled={locked(key)}
+              aria-describedby={hintID} />
+            <span>
+              <label htmlFor={inputID}>{label}</label>
+              {hint && <small id={hintID} className="block muted">{hint}</small>}
+              {locked(key) && <small className="config-lock">{lockText}</small>}
+            </span>
+          </div>
+        );
+      })}
+    </>
+  );
+}
 
 export function OIDC({ userID }: { userID: string }) {
   const queryKey = ['admin', 'oidc', userID];
@@ -219,7 +249,7 @@ function SetupDialog({ settings, step, setStep, tested, linked, locked, testFail
       const list = field(key).split('\n').map((group) => group.trim()).filter(Boolean);
       if (JSON.stringify(list) !== JSON.stringify(settings[key] ?? [])) patch[key] = list;
     }
-    for (const [key] of toggles) {
+    for (const { key } of toggles) {
       if (!locked(key) && form.has(key + '_shown') && form.has(key) !== settings[key]) patch[key] = form.has(key);
     }
     return patch;
@@ -281,13 +311,7 @@ function SetupDialog({ settings, step, setStep, tested, linked, locked, testFail
                   <textarea name={key} rows={2} defaultValue={settings[key]?.join('\n')} disabled={locked(key)} spellCheck={false} />
                 </label>
               ))}
-              {toggles.map(([key, label]) => (
-                <label key={key} className="check-field">
-                  <input type="hidden" name={key + '_shown'} value="1" />
-                  <input type="checkbox" name={key} defaultChecked={settings[key]} disabled={locked(key)} />
-                  <span>{label}{locked(key) && <small className="config-lock">{lockText}</small>}</span>
-                </label>
-              ))}
+              <OIDCToggles settings={settings} locked={locked} />
             </details>
             <p className="muted">{settings.login_mode === 'built_in'
               ? 'Saving doesn’t change the sign-in page. The “Sign in with …” button appears there only after your test sign-in works.'

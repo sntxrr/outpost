@@ -18,7 +18,7 @@ func oidcFields() []FieldSpec {
 		{Key: "auth.oidc.client_id", EnvVar: "OUTPOST_OIDC_CLIENT_ID", Type: TypeString, Default: "", Scope: ScopeRuntime, Description: "Outpost's registered client ID at the provider."},
 		{Key: "auth.oidc.client_secret", EnvVar: "OUTPOST_OIDC_CLIENT_SECRET", Type: TypeString, Default: "", Scope: ScopeRuntime, Sensitive: true, Description: "Client secret, encrypted when stored in SQLite."},
 		{Key: "auth.oidc.display_name", EnvVar: "OUTPOST_OIDC_DISPLAY_NAME", Type: TypeString, Default: "Single sign-on", Scope: ScopeRuntime, Description: "Provider label shown on the sign-in page."},
-		{Key: "auth.oidc.auto_link_email", EnvVar: "OUTPOST_OIDC_AUTO_LINK_EMAIL", Type: TypeBool, Default: false, Scope: ScopeRuntime, Description: "Automatically link an existing account on verified email match."},
+		{Key: "auth.oidc.auto_link_email", EnvVar: "OUTPOST_OIDC_AUTO_LINK_EMAIL", Type: TypeBool, Default: false, Scope: ScopeRuntime, Description: "Automatically link an existing account on verified email match. Enable only with an identity provider whose email verification you trust."},
 		{Key: "auth.oidc.jit_provisioning", EnvVar: "OUTPOST_OIDC_JIT_PROVISIONING", Type: TypeBool, Default: false, Scope: ScopeRuntime, Description: "Create accounts for eligible new OIDC identities with verified email."},
 		{Key: "auth.oidc.allowed_groups", EnvVar: "OUTPOST_OIDC_ALLOWED_GROUPS", Type: TypeStringList, Default: []string{}, Scope: ScopeRuntime, Description: "Groups permitted to sign in via the provider."},
 		{Key: "auth.oidc.admin_groups", EnvVar: "OUTPOST_OIDC_ADMIN_GROUPS", Type: TypeStringList, Default: []string{}, Scope: ScopeRuntime, Description: "Provider groups mapped to the Outpost Admin role when sync is enabled."},
