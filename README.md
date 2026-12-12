@@ -12,7 +12,7 @@ A self-hosted personal cloud for individuals, families, and small teams. Outpost
 
 **[User Guide (GitHub Wiki)](https://github.com/tumbleweedlabs/outpost/wiki)** · **[Install](docs/install.md)** · **[Changelog](CHANGELOG.md)** · **[Discussions](https://github.com/tumbleweedlabs/outpost/discussions)**
 
-> **Latest release:** [v1.0.0](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.0) — the first stable release of Outpost, adding Outpost-run Mail Rules, multiple signatures, thread-connected drafts, an inline Styled Table Editor and `@` Item Links in Notes, virtual CalDAV Birthdays & Tasks, mail-first meeting invites and counter-proposals, Admin email delivery with self-service Forgot Password, and pre-creation storage assignment. See the [v1.0.0 release notes](docs/releases/v1.0.0.md) for what's new and upgrade steps.
+> **Latest release:** [v1.0.1](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.1) — adds optional Pin-to-Dock mode and visual polish for **Workbench** on wide monitors (`≥1440px`), restorable 30-day **Trash** bins for both **Calendar** and **Contacts** (including synced CalDAV, CardDAV, and Google collections), and a Notes `@` Item Link search fix, building on the [v1.0.0](docs/releases/v1.0.0.md) release. See the [v1.0.1 release notes](docs/releases/v1.0.1.md) for what's new and upgrade steps.
 
 ![Outpost workspace showing Notes alongside Mail, Calendar, Contacts, Tasks, and Drive](docs/images/outpost-workspace.png)
 
@@ -59,11 +59,11 @@ Outpost is built on open standards, fitting naturally into the world you already
     <tr>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-mail.png" alt="Outpost Mail showing Comfortable rows, Contacts avatars, Pin, linked tasks, and attachments" />
-        <p>An email client, not a mail server — no SMTP hosting or DNS records required. Connect Gmail, Microsoft 365, Fastmail, iCloud, Proton Mail Bridge, or any IMAP/POP3/SMTP account, with pinning, snoozing, scheduled send, Contacts avatars, and linked tasks.</p>
+        <p>An email client, not a mail server — no SMTP hosting or DNS records required. Connect Gmail, Microsoft 365, Fastmail, iCloud, Proton Mail Bridge, or any IMAP/POP3/SMTP account, with Mail Rules, multiple Signatures, thread-connected drafts, mail-first meeting invites, pinning, snoozing, scheduled send, Contacts avatars, and linked tasks.</p>
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-calendar.png" alt="Outpost Calendar showing a multi-calendar Week view with Birthdays and Tasks overlays" />
-        <p>A native CalDAV server that syncs directly with Apple Calendar, DAVx⁵, and Thunderbird, and syncs two-way with Google, iCloud, Fastmail, and other DAV servers. Includes Day, Week, Month, and Agenda views, Birthdays and Tasks overlays, and private Linked Emails.</p>
+        <p>A native CalDAV server that syncs directly with Apple Calendar, DAVx⁵, and Thunderbird (including virtual Birthdays and Tasks calendars), and syncs two-way with Google, iCloud, Fastmail, and other DAV servers. Includes Day, Week, Month, and Agenda views, video meeting links, single-occurrence RSVPs and counter-proposals, private Linked Emails, and 30-day Trash.</p>
       </td>
     </tr>
     <tr>
@@ -73,7 +73,7 @@ Outpost is built on open standards, fitting naturally into the world you already
     <tr>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-contacts.png" alt="Outpost Contacts showing Address Books, Contact Groups, and linked tasks" />
-        <p>A native CardDAV server and two-way sync hub for Google, iCloud, Fastmail, and standard CardDAV servers. Organize Address Books and Contact Groups, merge duplicates, import or export vCards, and link contacts directly to tasks.</p>
+        <p>A native CardDAV server and two-way sync hub for Google, iCloud, Fastmail, and standard CardDAV servers. Organize Address Books and Contact Groups, jump quickly with the A–Z rail, recover deleted contacts from 30-day Trash, merge duplicates, import or export vCards, and link contacts directly to tasks.</p>
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-tasks.png" alt="Outpost Tasks showing Kanban Board columns, subtasks, tags, Waiting On blockers, and links" />
@@ -100,11 +100,11 @@ Outpost is built on open standards, fitting naturally into the world you already
     </tr>
     <tr>
       <td valign="top" width="50%">
-        <img src="docs/images/outpost-workbench.png" alt="Outpost Workbench right-edge drawer floating over Mail with Mini Calendar, Tasks tab, and private Scratchpad" />
-        <p>Press <code>Ctrl+]</code> from any app on desktop to open a resizable right-edge drawer without shifting your workspace. Keeps a Mini Calendar, grouped Tasks list, and private on-disk Markdown Scratchpad (with one-click <strong>Save as Note</strong>) within reach wherever you are working.</p>
+        <img src="docs/images/outpost-workbench.png" alt="Outpost Workbench right-edge drawer over Mail with Mini Calendar, Tasks tab, and private Scratchpad" />
+        <p>Press <code>Ctrl+]</code> from any app on desktop to open a resizable right-edge drawer that floats over your workspace — or pin it beside the active app on wide monitors (<code>≥1440px</code>). Keeps a Mini Calendar, grouped Tasks list, and private on-disk Markdown Scratchpad (with one-click <strong>Save as Note</strong>) within reach wherever you work.</p>
       </td>
       <td valign="top" width="50%">
-        <img src="docs/images/outpost-themes.png" alt="Outpost Mail rendered in the Tokyo Night dark theme" />
+        <img src="docs/images/outpost-themes.png" alt="User Settings Profile and Appearance rendered in the Tokyo Night dark theme" />
         <p>Ships with 14 built-in themes (shown here in <strong>Tokyo Night</strong>), native Light, Dark, and System modes, three Surface styles (<em>Inset &amp; Cards</em>, <em>Inset &amp; Flat</em>, and <em>Flat Architectural</em>), and customizable keyboard shortcuts. Every app and tool across Outpost is natively theme-aware, built on clean CSS tokens you can extend with your own palettes.</p>
       </td>
     </tr>
