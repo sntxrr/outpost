@@ -121,7 +121,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-land-group check-renumber-migrations check-interop-scripts check-new-tests test-check-new-tests test-loaded test-clean-worktrees test-vps-backup test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-update-docs lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-land-group check-renumber-migrations check-interop-scripts check-new-tests test-check-new-tests test-loaded test-clean-worktrees test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-update-docs lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -223,10 +223,6 @@ test-loaded: build-binary
 test-clean-worktrees:
 	scripts/clean-worktrees.test.sh
 
-# Lints scripts/vps-backup and runs it against a stand-in for Docker.
-test-vps-backup:
-	scripts/vps-backup.test.sh
-
 # Lints scripts/build-release and runs it against stand-in go and npm binaries.
 test-build-release:
 	scripts/build-release.test.sh
@@ -303,7 +299,7 @@ ci-contract: ci-contract-checks
 # Chromium scenarios (ci-e2e).
 ci-contract-checks:
 	$(MAKE) -j8 check-land-group check-renumber-migrations check-interop-scripts \
-		test-go-test-shard test-vps-backup test-build-release test-ghcr-manifest \
+		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-update-docs test-check-deploy \
 		test-check-binary test-check-new-tests test-clean-worktrees
 	$(MAKE) check-openapi
