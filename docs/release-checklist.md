@@ -44,8 +44,8 @@ GitHub's machines. It runs when a `v*` tag is pushed, and by hand. Its jobs:
   `SHA256SUMS`. A tag with a `-` in it, such as `v1.0.0-rc.1`, is marked a
   prerelease.
 
-The API-break check runs elsewhere: on every PR, in the required `contract`
-check ([development.md](development.md#api-contract)), so a release never finds a break for the
+The API-break check runs elsewhere: on every PR, in the required `all-contract`
+GitHub check ([development.md](development.md#api-contract)), so a release never finds a break for the
 first time.
 
 `make build-release TAG=v1.0.0` builds the same binary archives on your own
