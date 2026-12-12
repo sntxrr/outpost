@@ -76,9 +76,12 @@ func TestHTTPServerIdleTimeoutClosesIdleKeepAliveConnections(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = ln.Close() })
 
+		dir := t.TempDir()
+		dbtest.SeedMigratedDB(t, dir)
+
 		inst, err := New(Options{
 			Env: map[string]string{
-				"OUTPOST_DATA_DIR":   t.TempDir(),
+				"OUTPOST_DATA_DIR":   dir,
 				"OUTPOST_PUBLIC_URL": "http://" + ln.Addr().String(),
 			},
 			LogSink:         io.Discard,
@@ -113,9 +116,12 @@ func TestHTTPServerIdleTimeoutClosesIdleKeepAliveConnections(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = ln.Close() })
 
+		dir := t.TempDir()
+		dbtest.SeedMigratedDB(t, dir)
+
 		inst, err := New(Options{
 			Env: map[string]string{
-				"OUTPOST_DATA_DIR":            t.TempDir(),
+				"OUTPOST_DATA_DIR":            dir,
 				"OUTPOST_METRICS_ENABLED":     "true",
 				"OUTPOST_METRICS_LISTEN_ADDR": ln.Addr().String(),
 			},
@@ -411,6 +417,8 @@ func probeIdleKeepAliveClose(addr, path string) error {
 		return fmt.Errorf("dial %s: %w", addr, err)
 	}
 	defer conn.Close()
+	// Generous hang-guard safety net only; the probe waits on the server's
+	// actual TCP close (io.EOF) triggered by the injected short IdleTimeout.
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return fmt.Errorf("set deadline: %w", err)
 	}

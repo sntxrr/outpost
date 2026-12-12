@@ -36,33 +36,41 @@ func SessionCookieNameForHTTPS(isHTTPS bool) string {
 	return SessionCookieName
 }
 
-func (s *Service) sessionCookieToken(r *http.Request) (string, bool) {
+// ResolveSessionCookieToken extracts the active browser session token from r.
+// On HTTPS Instances it checks __Host-outpost_session first and falls back to
+// legacy outpost_session only when __Host-outpost_session is absent or empty
+// and exactly one non-empty outpost_session cookie is present (rejecting
+// ambiguous duplicate legacy cookies so a sibling-subdomain cookie cannot win
+// cookie ordering and be promoted into __Host-outpost_session).
+func ResolveSessionCookieToken(r *http.Request, isHTTPS bool) (token string, isLegacy bool, ok bool) {
 	if r == nil {
-		return "", false
+		return "", false, false
 	}
+	if isHTTPS {
+		if cookie, err := r.Cookie(HostSessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+			return cookie.Value, false, true
+		}
+		legacyCookies := r.CookiesNamed(SessionCookieName)
+		if len(legacyCookies) != 1 || strings.TrimSpace(legacyCookies[0].Value) == "" {
+			return "", false, false
+		}
+		return legacyCookies[0].Value, true, true
+	}
+	if cookie, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		return cookie.Value, false, true
+	}
+	return "", false, false
+}
+
+func (s *Service) sessionCookieToken(r *http.Request) (string, bool) {
 	isHTTPS := false
 	if s.cfgFn != nil {
 		if cfg := s.cfgFn(); cfg != nil {
 			isHTTPS = cfg.IsHTTPS()
 		}
 	}
-	if isHTTPS {
-		if cookie, err := r.Cookie(HostSessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
-			return cookie.Value, true
-		}
-		// Reject ambiguous duplicate legacy cookies on HTTPS so a sibling-subdomain
-		// cookie (e.g. Domain=example.com; Path=/api) cannot win cookie ordering
-		// and be promoted into __Host-outpost_session during the transition release.
-		legacyCookies := r.CookiesNamed(SessionCookieName)
-		if len(legacyCookies) != 1 || strings.TrimSpace(legacyCookies[0].Value) == "" {
-			return "", false
-		}
-		return legacyCookies[0].Value, true
-	}
-	if cookie, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
-		return cookie.Value, true
-	}
-	return "", false
+	token, _, ok := ResolveSessionCookieToken(r, isHTTPS)
+	return token, ok
 }
 
 // Session represents a revocable server-side web session.

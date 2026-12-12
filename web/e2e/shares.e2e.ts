@@ -2,19 +2,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Page } from '@playwright/test';
-import { admin, blockExternalRequests, expect, openAdminUser, post, previewPDF, regularUser, test } from './instance';
+import { admin, blockExternalRequests, expect, openAdminUser, post, previewPDF, regularUser, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
-
-function trackCSPViolations(page: Page): string[] {
-  const violations: string[] = [];
-  page.on('console', (message) => {
-    const text = message.text();
-    if (/content[- ]security[- ]policy/i.test(text)) {
-      violations.push(`[${message.type()}] ${text}`);
-    }
-  });
-  return violations;
-}
 
 test.describe('Read-only Share Links', () => {
   test.use({ driveSeed: admin });

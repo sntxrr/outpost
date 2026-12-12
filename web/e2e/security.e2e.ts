@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, openUserMenu, post, test, timeStep, totp } from './instance';
+import { admin, expect, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
 
 const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 
@@ -261,9 +261,14 @@ test.describe('HTTPS session cookie', () => {
     expect(hostCookie!.path).toBe('/');
     expect(cookiesAfterSetup.some((c) => c.name === 'outpost_session')).toBe(false);
 
-    // Chromium sends __Host-outpost_session and stays signed in.
+    // Chromium sends __Host-outpost_session and stays signed in; loading `/` and `/settings/security`
+    // produces zero Content-Security-Policy violation console errors.
+    const cspViolations = trackCSPViolations(page);
+    await page.goto('/');
+    await expect(page.getByTestId('notification-bell')).toBeVisible();
     await page.goto('/settings/security');
     await expect(page.getByRole('heading', { name: 'Signing in' })).toBeVisible();
+    expect(cspViolations, `unexpected CSP violations on / and /settings/security: ${cspViolations.join('; ')}`).toEqual([]);
 
     // 2. Replace __Host-outpost_session with legacy outpost_session holding the same token.
     // Reloading authenticates via legacy fallback, transparently reissues __Host-outpost_session,

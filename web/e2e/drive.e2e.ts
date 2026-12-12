@@ -1,19 +1,8 @@
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
-import { admin, driveMenuItem, expect, openUserMenu, post, previewPDF, searchIn, test } from './instance';
+import { admin, driveMenuItem, expect, openUserMenu, post, previewPDF, searchIn, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
-
-function trackCSPViolations(page: Page): string[] {
-  const violations: string[] = [];
-  page.on('console', (message) => {
-    const text = message.text();
-    if (/content[- ]security[- ]policy/i.test(text)) {
-      violations.push(`[${message.type()}] ${text}`);
-    }
-  });
-  return violations;
-}
 
 test.describe('Drive downloads', () => {
   test.use({ driveSeed: admin, driveArchiveMaxEntries: 3 });

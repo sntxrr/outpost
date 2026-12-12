@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, blockExternalRequests, connectLocalBridgeMailAccount, expect, type FakeMailServer, post, test } from './instance';
+import { admin, blockExternalRequests, connectLocalBridgeMailAccount, expect, type FakeMailServer, post, test, trackCSPViolations } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -23,17 +23,6 @@ function photoMessage(): string {
     `<html><head><style>h1 { color: rgb(11, 95, 255); }</style></head><body><h1>Ridge photos</h1><img src="${photoURL}" alt="Ridge photo"></body></html>`,
     '',
   ].join('\r\n');
-}
-
-function trackCSPViolations(page: Page): string[] {
-  const violations: string[] = [];
-  page.on('console', (message) => {
-    const text = message.text();
-    if (/content[- ]security[- ]policy/i.test(text)) {
-      violations.push(`[${message.type()}] ${text}`);
-    }
-  });
-  return violations;
 }
 
 async function deliverAndSync(context: BrowserContext, origin: string, fakeMail: FakeMailServer) {

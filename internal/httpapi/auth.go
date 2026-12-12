@@ -124,14 +124,11 @@ func reissueLegacySessionCookieWithClock(w http.ResponseWriter, r *http.Request,
 	if cfg == nil || !cfg.IsHTTPS() {
 		return
 	}
-	if hostCookie, err := r.Cookie(auth.HostSessionCookieName); err == nil && strings.TrimSpace(hostCookie.Value) != "" {
+	token, isLegacy, ok := auth.ResolveSessionCookieToken(r, true)
+	if !ok || !isLegacy {
 		return
 	}
-	legacyCookies := r.CookiesNamed(auth.SessionCookieName)
-	if len(legacyCookies) != 1 || strings.TrimSpace(legacyCookies[0].Value) == "" {
-		return
-	}
-	http.SetCookie(w, buildSessionCookie(cfg, clk, legacyCookies[0].Value, *cookieExp))
+	http.SetCookie(w, buildSessionCookie(cfg, clk, token, *cookieExp))
 	http.SetCookie(w, buildClearCookie(auth.SessionCookieName, true))
 }
 

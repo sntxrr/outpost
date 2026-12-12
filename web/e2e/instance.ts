@@ -976,3 +976,15 @@ export async function searchIn(
   }
   return input;
 }
+
+/** Collects browser Content-Security-Policy violation console messages emitted by page. */
+export function trackCSPViolations(page: Page): string[] {
+  const violations: string[] = [];
+  page.on('console', (message) => {
+    const text = message.text();
+    if (/content[- ]security[- ]policy/i.test(text)) {
+      violations.push(`[${message.type()}] ${text}`);
+    }
+  });
+  return violations;
+}
