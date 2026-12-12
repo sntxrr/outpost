@@ -1,15 +1,19 @@
 /*
- * Critical Admin notice above every screen: a one-line reminder to back up the
- * generated Master Key. Routine notices (such as insecure HTTP) live in the
- * Workspace Header Notification Bell so they never push page content down.
- * The reminder's details (where the file is, how to store it, download,
- * confirm) open in a dialog. Hiding the reminder lasts until the next sign-in;
- * confirming the backup ends it for good.
+ * Critical Admin notices:
+ * - AdminNotices: a one-line reminder above every screen to back up the
+ *   generated Master Key. Its details (where the file is, how to store it,
+ *   download, confirm) open in a dialog. Hiding the reminder lasts until the
+ *   next sign-in; confirming the backup ends it for good.
+ * - InsecureHTTPNotice: a permanent, non-dismissible warning banner inside
+ *   /admin/* whenever OUTPOST_PUBLIC_URL uses non-loopback plain HTTP
+ *   (GET /api/v1/meta reports insecure_http_warning: true), paired with the
+ *   non-dismissible Notification Bell alert.
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, TriangleAlert, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { apiClient } from '../api/client';
+import { instanceQuery } from '../api/queries';
 import { checkResponse, requireData } from '../api/result';
 import { ActionError, useAction } from '../account/controls';
 import { useStepUp } from '../account/step-up';
@@ -17,6 +21,23 @@ import { Dialog } from '../components/ui/dialog';
 import { IconButton } from '../components/ui/icon-button';
 import { hideNotice, useHiddenNotice } from './hidden-notices';
 import './notices.css';
+
+export function InsecureHTTPNotice() {
+  const { data: instance } = useQuery(instanceQuery);
+  if (!instance?.insecure_http_warning) return null;
+  return (
+    <aside className="shell-notice insecure-http-notice" aria-label="Insecure HTTP" data-testid="insecure-http-notice">
+      <TriangleAlert size={18} aria-hidden="true" />
+      <div>
+        <strong>Insecure HTTP</strong>
+        <p>
+          Outpost is using unencrypted HTTP on a non-loopback address. Configure an HTTPS public URL to protect
+          credentials and sessions in transit.
+        </p>
+      </div>
+    </aside>
+  );
+}
 
 export function AdminNotices({ userID }: { userID: string }) {
   const backup = useQuery({
