@@ -10,9 +10,23 @@ machine.
 | **Master Key** | The key that unlocks saved passwords, sign-in secrets and TOTP | Copy it once, and after each rotation, to somewhere separate from the other backups |
 | **Storage Backend and data directory files** | Drive and Notes files, downloaded mail, and the backup archives themselves | Your own file backup tool, or S3 bucket versioning |
 
-The database archive never contains the Master Key, Drive or Notes files, or
-downloaded mail. That keeps it small enough to take every day, and means a
-stolen archive does not unlock the saved passwords inside it.
+The database archive never contains the Master Key, raw Drive or Notes files
+from the Storage Backend, or the raw downloaded mail store under `cache/mail/`.
+That keeps it smaller and means a stolen archive cannot unlock saved passwords
+on its own.
+
+> **Warning: Current database archives are unencrypted.** Each
+> `outpost-backup-*.tar.gz` archive is an unencrypted SQLite snapshot written
+> with mode `0600` (readable only by the Outpost OS user). Saved external
+> passwords, OIDC/SMTP secrets, TOTP secrets, and Share Link tokens inside it
+> stay encrypted under the Master Key, **but everything else in the database is
+> plaintext — including Users, Calendars, Contacts, Tasks, Scratchpads, audit
+> logs, and SQLite full-text search tables holding readable email bodies, Note
+> contents, and extracted Drive document text.** Encrypt every copy you send
+> off the machine (for example with `restic`, with `Borg` using repository
+> encryption, or by encrypting the offsite backup before uploading to S3, a
+> NAS, or cloud storage) until optional built-in archive encryption
+> ([ADR-0032](adr/0032-optional-encrypted-backup-archives.md)) ships.
 
 **Mail downloaded over POP3 and then deleted from the mail server exists only
 in Outpost's data directory**, under `cache/mail/`. It is not in the database
@@ -71,12 +85,19 @@ Everything is under `backups/` in the data directory
 | `manual/` | Archives from `outpost backup` and **Back up now** | Never |
 | `pre-migration/` | A copy of the database Outpost saves before an upgrade changes it | Newest 5 kept |
 
-Archives are named `outpost-backup-<UTC time>.tar.gz`. Each holds a snapshot
-of the database and a `manifest.json` with the Outpost version, database
-schema version, time and checksum.
+Archives are named `outpost-backup-<UTC time>.tar.gz` and created with file
+mode `0600`. Each holds an unencrypted SQLite snapshot of the database and a
+`manifest.json` with the Outpost version, database schema version, time and
+checksum.
 
 These folders sit on the same disk as the Instance. Copy them off the machine
-with the data directory backup below.
+with the data directory backup below, and **encrypt any offsite copy** (using an
+encrypted backup tool such as `restic` or `Borg` with repository encryption
+enabled, or encrypting your offsite backup before sending it with `rsync` or to
+an object store or cloud folder) until optional archive encryption
+([ADR-0032](adr/0032-optional-encrypted-backup-archives.md)) ships. Note that
+`pre-migration/` holds plain `.db` copies too — exclude it if you sync only
+encrypted archives offsite.
 
 ### Check an archive
 
@@ -195,9 +216,14 @@ the secrets it can no longer read.
 
 ## Storage Backend and data directory files
 
-Back these up with a tool that copies files off the machine, such as restic,
-Borg or rsync. Run it after the day's scheduled backup, or run `outpost backup`
-just before it, so the newest database archive goes along.
+Back these up with a tool that copies files off the machine, such as `restic`,
+`Borg` or `rsync`. Run it after the day's scheduled backup, or run `outpost backup`
+just before it, so the newest database archive goes along. `restic` always
+encrypts data before sending it offsite, and `Borg` does so when initialized
+with repository encryption (do not use `--encryption=none`). If you use `rsync`,
+plain S3 copies, or a cloud sync folder, encrypt the entire offsite copy —
+otherwise `backups/` (including `backups/pre-migration/*.db`), `scratchpads/`,
+`cache/mail/`, and local `storage/` all land offsite in plaintext.
 
 **Back up:**
 
