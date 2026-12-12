@@ -65,6 +65,33 @@ What the stack does:
 - The image runs as user and group `10001:10001` and includes FFmpeg, libvips
   and Poppler, so every Drive preview works.
 
+### Master Key placement (Docker Compose)
+
+On a fresh install, Outpost generates `/var/lib/outpost/master.key` inside the
+`outpost-data` volume so first boot works without extra setup. Keeping the key
+inside `OUTPOST_DATA_DIR` means a backup or snapshot of the volume can bundle
+the Master Key with the encrypted database secrets, so `outpost doctor` emits a
+non-failing `master_key_location` warning until you move it. Outpost never moves
+an existing key file on its own.
+
+For a hardened setup, place the Master Key file outside `OUTPOST_DATA_DIR` and
+point `OUTPOST_MASTER_KEY_FILE` at it (or supply `OUTPOST_MASTER_KEY` from your
+secret store). For example, mount a host file owned by `10001:10001` with mode
+`0600` (or `0400`) read-only into the container:
+
+```yaml
+services:
+  outpost:
+    environment:
+      OUTPOST_MASTER_KEY_FILE: "/run/secrets/outpost_master_key"
+    volumes:
+      - outpost-data:/var/lib/outpost
+      - /etc/outpost/master.key:/run/secrets/outpost_master_key:ro
+```
+
+See [Back up and restore](backup-and-restore.md#keep-the-master-key-outside-the-data-directory)
+for the steps to move an existing generated `master.key` safely.
+
 To change a setting that `.env` does not cover, add it under `environment:` in
 the `outpost` service and run `docker compose up -d` again. Run Outpost's
 commands inside the running container:
@@ -134,6 +161,21 @@ Outpost in a sandbox that can write only to its data directory. Change the
 unit with `sudo systemctl edit outpost.service`; the comments at the top of
 `outpost.service` show the overrides for an `outpost.toml` file, Drive storage
 outside `/var/lib/outpost` (`ReadWritePaths=`), and direct TLS on port 443.
+
+### Master Key placement (bare metal)
+
+On a fresh install, Outpost generates `/var/lib/outpost/master.key` inside
+`OUTPOST_DATA_DIR`, and `outpost doctor` emits a non-failing
+`master_key_location` warning until you move it outside the data directory.
+Outpost never moves an existing key file on its own.
+
+To keep the Master Key separate from `/var/lib/outpost` backups, store it at
+`/etc/outpost/master.key` owned by `outpost:outpost` with mode `0600` (or
+`0400`), and set `OUTPOST_MASTER_KEY_FILE=/etc/outpost/master.key` in
+`/etc/outpost/outpost.env`. The `outpost.service` unit already gives the
+`outpost` user read access to `/etc/outpost`. See
+[Back up and restore](backup-and-restore.md#keep-the-master-key-outside-the-data-directory)
+for the steps to move an existing key file safely.
 
 ### Running commands on bare metal
 
@@ -254,7 +296,10 @@ safe to run while Outpost is serving. It checks:
 
 - the settings, and the permissions on the data directory and key file;
 - the database's integrity, Tasks search index, and pending migrations;
-- that the Master Key opens the stored keys;
+- that the Master Key opens the stored keys, and whether the key file sits
+  inside `OUTPOST_DATA_DIR` (a default fresh install emits a non-failing
+  `master_key_location` warning until you move the key outside the data
+  directory);
 - that each Storage Backend can be reached and written;
 - the Drive preview tools;
 - the public address and proxy settings;
