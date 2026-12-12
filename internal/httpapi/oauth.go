@@ -59,6 +59,7 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 			http.Redirect(w, r, "/login?"+url.Values{"next": {next}}.Encode(), http.StatusFound)
 			return
 		}
+		reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
 		approval, err := svc.BeginOAuthApproval(r.Context(), p, auth.OAuthAuthorization{
 			ClientID: clientID, RedirectURI: redirect, Challenge: challenge, Scopes: scopes, State: state,
 		})
@@ -84,6 +85,7 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 			WriteProblem(w, r, problem)
 			return
 		}
+		reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
 		form := oauthPostedForm(w, r)
 		decision := form.Get("decision")
 		if decision != "allow" && decision != "deny" {

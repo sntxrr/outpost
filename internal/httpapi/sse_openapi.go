@@ -10,7 +10,10 @@ import (
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
-var authenticatedSecurity = httpx.AuthenticatedSecurity()
+var (
+	authenticatedSecurity = httpx.AuthenticatedSecurity()
+	sessionSecurity       = httpx.SessionSecurity()
+)
 
 func registerSecuritySchemes(oas *huma.OpenAPI) {
 	httpx.RegisterSecuritySchemes(oas)

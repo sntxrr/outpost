@@ -106,109 +106,105 @@ export const test = base.extend<{
     }
   },
   origin: async ({ httpsProxy, dataDir, driveSeed, preSeedAdmin, driveArchiveMaxEntries, managedStorageSlug, driveMaxSimpleUploadBytes, driveTUSChunkBytes, idp }, use, testInfo) => {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OUTPOST_')));
-    const instanceEnv = {
-      ...env,
-      OUTPOST_DATA_DIR: dataDir,
-      OUTPOST_LISTEN_ADDR: '127.0.0.1:0',
-      OUTPOST_PUBLIC_URL: 'http://127.0.0.1',
-      OUTPOST_LOG_FORMAT: 'json',
-      ...(httpsProxy ? { OUTPOST_TRUSTED_PROXIES: '127.0.0.1/32' } : {}),
-    };
-    let seededSession: PreSeededSession | undefined;
-    if (driveSeed) {
-      seededSession = await copyOrBuildDriveSeed(dataDir, instanceEnv, driveSeed);
-    } else if (process.env.OUTPOST_E2E_TEMPLATES_DIR) {
-      if (preSeedAdmin && !httpsProxy && !idp && !managedStorageSlug) {
-        await cp(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'admin'), dataDir, { recursive: true });
-        const raw = await readFile(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'admin.session.json'), 'utf8');
-        const parsed = JSON.parse(raw) as { cookie: string; body: unknown };
-        seededSession = { kind: 'setup', email: admin.email, password: admin.password, cookie: parsed.cookie, body: parsed.body };
-      } else {
-        await cp(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'empty'), dataDir, { recursive: true });
-      }
-    }
-    const child = spawn(binary, ['serve'], {
-      cwd: dataDir,
-      env: {
-        ...instanceEnv,
-        ...(driveArchiveMaxEntries === null ? {} : { OUTPOST_DRIVE_ARCHIVE_MAX_ENTRIES: String(driveArchiveMaxEntries) }),
-        ...(managedStorageSlug ? { OUTPOST_WORKSPACE_LOCAL_ROOTS: JSON.stringify({ [managedStorageSlug]: '' }) } : {}),
-        ...(driveMaxSimpleUploadBytes === null ? {} : { OUTPOST_DRIVE_MAX_SIMPLE_UPLOAD_BYTES: String(driveMaxSimpleUploadBytes) }),
-        ...(driveTUSChunkBytes === null ? {} : { OUTPOST_DRIVE_TUS_CHUNK_BYTES: String(driveTUSChunkBytes) }),
-        // Go on Linux reads trusted roots from here, so the Instance trusts the fake provider.
-        ...(idp ? { SSL_CERT_FILE: idp.certPath } : {}),
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let logs = '';
-    let origin: string | undefined;
-    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
-    child.on('error', (error) => { logs += error.message + '\n'; });
-    child.stderr.on('data', (data) => { logs += String(data); });
-    const stdout = createInterface({ input: child.stdout });
-    stdout.on('line', (line) => {
-      logs += line + '\n';
-      // Let the OS assign the port while the binary binds. No port reservation
-      // gap, fixed port, or possibility of reusing a running developer server.
-      if (!line.startsWith('{')) return;
-      const entry = JSON.parse(line);
-      if (entry.msg === 'listening') origin = 'http://' + entry.addr;
-    });
-
+    const proxy = httpsProxy ? await startHTTPSProxy(dataDir) : null;
     try {
-      await expect.poll(async () => {
-        if (origin) {
-          try {
-            const response = await fetch(origin + '/readyz', { signal: AbortSignal.timeout(1_000) });
-            if (response.ok) return 'ready';
-          } catch {
-            // The socket can be bound before the server starts accepting.
-          }
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OUTPOST_')));
+      const instanceEnv = {
+        ...env,
+        OUTPOST_DATA_DIR: dataDir,
+        OUTPOST_LISTEN_ADDR: '127.0.0.1:0',
+        OUTPOST_PUBLIC_URL: proxy ? proxy.origin : 'http://127.0.0.1',
+        OUTPOST_LOG_FORMAT: 'json',
+        ...(proxy ? { OUTPOST_TRUSTED_PROXIES: '127.0.0.1/32' } : {}),
+      };
+      let seededSession: PreSeededSession | undefined;
+      if (driveSeed) {
+        seededSession = await copyOrBuildDriveSeed(dataDir, instanceEnv, driveSeed);
+      } else if (process.env.OUTPOST_E2E_TEMPLATES_DIR) {
+        if (preSeedAdmin && !httpsProxy && !idp && !managedStorageSlug) {
+          await cp(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'admin'), dataDir, { recursive: true });
+          const raw = await readFile(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'admin.session.json'), 'utf8');
+          const parsed = JSON.parse(raw) as { cookie: string; body: unknown };
+          seededSession = { kind: 'setup', email: admin.email, password: admin.password, cookie: parsed.cookie, body: parsed.body };
+        } else {
+          await cp(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'empty'), dataDir, { recursive: true });
         }
-        return child.exitCode === null && child.signalCode === null ? 'starting' : 'exited';
-      }, { message: 'Compiled Outpost becomes ready (build it with make build)', timeout: 10_000, intervals: [15, 25, 50, 100] })
-        .toBe('ready');
-      if (httpsProxy) {
-        await withHTTPSProxy(origin!, dataDir, async (proxyOrigin) => {
-          if (seededSession) preSeededSessions.set(proxyOrigin, seededSession);
-          try {
-            await use(proxyOrigin);
-          } finally {
-            preSeededSessions.delete(proxyOrigin);
+      }
+      const child = spawn(binary, ['serve'], {
+        cwd: dataDir,
+        env: {
+          ...instanceEnv,
+          ...(driveArchiveMaxEntries === null ? {} : { OUTPOST_DRIVE_ARCHIVE_MAX_ENTRIES: String(driveArchiveMaxEntries) }),
+          ...(managedStorageSlug ? { OUTPOST_WORKSPACE_LOCAL_ROOTS: JSON.stringify({ [managedStorageSlug]: '' }) } : {}),
+          ...(driveMaxSimpleUploadBytes === null ? {} : { OUTPOST_DRIVE_MAX_SIMPLE_UPLOAD_BYTES: String(driveMaxSimpleUploadBytes) }),
+          ...(driveTUSChunkBytes === null ? {} : { OUTPOST_DRIVE_TUS_CHUNK_BYTES: String(driveTUSChunkBytes) }),
+          // Go on Linux reads trusted roots from here, so the Instance trusts the fake provider.
+          ...(idp ? { SSL_CERT_FILE: idp.certPath } : {}),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let logs = '';
+      let origin: string | undefined;
+      const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+      child.on('error', (error) => { logs += error.message + '\n'; });
+      child.stderr.on('data', (data) => { logs += String(data); });
+      const stdout = createInterface({ input: child.stdout });
+      stdout.on('line', (line) => {
+        logs += line + '\n';
+        // Let the OS assign the port while the binary binds. No port reservation
+        // gap, fixed port, or possibility of reusing a running developer server.
+        if (!line.startsWith('{')) return;
+        const entry = JSON.parse(line);
+        if (entry.msg === 'listening') origin = 'http://' + entry.addr;
+      });
+
+      try {
+        await expect.poll(async () => {
+          if (origin) {
+            try {
+              const response = await fetch(origin + '/readyz', { signal: AbortSignal.timeout(1_000) });
+              if (response.ok) return 'ready';
+            } catch {
+              // The socket can be bound before the server starts accepting.
+            }
           }
-        });
-      } else {
-        if (seededSession) preSeededSessions.set(origin!, seededSession);
+          return child.exitCode === null && child.signalCode === null ? 'starting' : 'exited';
+        }, { message: 'Compiled Outpost becomes ready (build it with make build)', timeout: 10_000, intervals: [15, 25, 50, 100] })
+          .toBe('ready');
+        const exposedOrigin = proxy ? proxy.origin : origin!;
+        if (proxy) proxy.setUpstream(origin!);
+        if (seededSession) preSeededSessions.set(exposedOrigin, seededSession);
         try {
-          await use(origin!);
+          await use(exposedOrigin);
         } finally {
-          preSeededSessions.delete(origin!);
+          preSeededSessions.delete(exposedOrigin);
+        }
+      } finally {
+        try {
+          child.kill('SIGTERM');
+          const timeout = new AbortController();
+          try {
+            const stopped = await Promise.race([
+              closed.then(() => true),
+              setTimeout(13_000, false, { signal: timeout.signal }),
+            ]);
+            if (!stopped) {
+              child.kill('SIGKILL');
+              await closed;
+              throw new Error('Outpost did not exit before its shutdown deadline');
+            }
+          } finally {
+            timeout.abort();
+          }
+        } finally {
+          stdout.close();
+          if (testInfo.status !== testInfo.expectedStatus) {
+            await testInfo.attach('outpost.log', { body: logs, contentType: 'text/plain' });
+          }
         }
       }
     } finally {
-      try {
-        child.kill('SIGTERM');
-        const timeout = new AbortController();
-        try {
-          const stopped = await Promise.race([
-            closed.then(() => true),
-            setTimeout(13_000, false, { signal: timeout.signal }),
-          ]);
-          if (!stopped) {
-            child.kill('SIGKILL');
-            await closed;
-            throw new Error('Outpost did not exit before its shutdown deadline');
-          }
-        } finally {
-          timeout.abort();
-        }
-      } finally {
-        stdout.close();
-        if (testInfo.status !== testInfo.expectedStatus) {
-          await testInfo.attach('outpost.log', { body: logs, contentType: 'text/plain' });
-        }
-      }
+      await proxy?.close();
     }
   },
 
@@ -395,12 +391,21 @@ export const test = base.extend<{
   },
 });
 
-async function withHTTPSProxy(upstream: string, dataDir: string, use: (origin: string) => Promise<void>) {
+async function startHTTPSProxy(dataDir: string): Promise<{
+  origin: string;
+  setUpstream: (url: string) => void;
+  close: () => Promise<void>;
+}> {
   const keyPath = join(dataDir, 'proxy.key');
   const certPath = join(dataDir, 'proxy.crt');
   await promisify(execFile)('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
     '-subj', '/CN=127.0.0.1', '-days', '1', '-keyout', keyPath, '-out', certPath]);
+  let upstream = '';
   const proxy = createServer({ key: await readFile(keyPath), cert: await readFile(certPath) }, (incoming, outgoing) => {
+    if (!upstream) {
+      outgoing.writeHead(503).end();
+      return;
+    }
     const upstreamRequest = request(upstream + incoming.url, {
       method: incoming.method,
       headers: { ...incoming.headers, 'x-forwarded-proto': 'https', 'x-forwarded-host': incoming.headers.host },
@@ -413,15 +418,20 @@ async function withHTTPSProxy(upstream: string, dataDir: string, use: (origin: s
   });
   proxy.listen(0, '127.0.0.1');
   await once(proxy, 'listening');
-  try {
-    const address = proxy.address();
-    if (!address || typeof address === 'string') throw new Error('HTTPS proxy did not bind a TCP port');
-    await use('https://127.0.0.1:' + address.port);
-  } finally {
+  const address = proxy.address();
+  if (!address || typeof address === 'string') {
     proxy.close();
-    proxy.closeAllConnections();
-    await once(proxy, 'close');
+    throw new Error('HTTPS proxy did not bind a TCP port');
   }
+  return {
+    origin: 'https://127.0.0.1:' + address.port,
+    setUpstream(url: string) { upstream = url; },
+    async close() {
+      proxy.close();
+      proxy.closeAllConnections();
+      await once(proxy, 'close');
+    },
+  };
 }
 
 export { expect };
@@ -508,10 +518,10 @@ async function captureLoginSession(dir: string, instanceEnv: Record<string, stri
     const cookies = typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
     let cookie = '';
     for (const h of cookies) {
-      const m = /^outpost_session=([^;]+)/.exec(h);
+      const m = /^(?:__Host-)?outpost_session=([^;]+)/.exec(h);
       if (m?.[1]) { cookie = m[1]; break; }
     }
-    if (!cookie) throw new Error('driveSeed session login returned no outpost_session cookie');
+    if (!cookie) throw new Error('driveSeed session login returned no session cookie');
     return { cookie, body: await resp.json() };
   } finally {
     child.kill('SIGTERM');
@@ -602,15 +612,17 @@ export async function post<Result = unknown>(context: BrowserContext, origin: st
       && keys.length === 2 && rec.identifier === seeded.email && rec.password === seeded.password;
     if (matchesSetup || matchesLogin) {
       const existing = await context.cookies(origin);
-      if (!existing.some((c) => c.name === 'outpost_session')) {
+      const isHTTPS = origin.startsWith('https:');
+      const cookieName = isHTTPS ? '__Host-outpost_session' : 'outpost_session';
+      if (!existing.some((c) => c.name === cookieName || c.name === 'outpost_session')) {
         preSeededSessions.delete(origin);
         await context.addCookies([{
-          name: 'outpost_session',
+          name: cookieName,
           value: seeded.cookie,
           url: origin,
           httpOnly: true,
           sameSite: 'Lax',
-          secure: origin.startsWith('https:'),
+          secure: isHTTPS,
         }]);
         return structuredClone(seeded.body) as Result;
       }

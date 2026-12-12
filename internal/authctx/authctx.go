@@ -31,15 +31,16 @@ type AuthError interface {
 // Per ADR-0013, workspace_id is derived exclusively from the authenticated session or
 // OAuth 2.0 Bearer token — never from URL path segments.
 type Principal struct {
-	UserID        string
-	WorkspaceID   string
-	IsAdmin       bool
-	AuthKind      AuthKind
-	TokenID       string
-	OAuthFamilyID string
-	ExpiresAt     *time.Time
-	StepUpAt      *time.Time
-	Scopes        []string
+	UserID                 string
+	WorkspaceID            string
+	IsAdmin                bool
+	AuthKind               AuthKind
+	TokenID                string
+	OAuthFamilyID          string
+	ExpiresAt              *time.Time
+	SessionCookieExpiresAt *time.Time
+	StepUpAt               *time.Time
+	Scopes                 []string
 }
 
 // HasScope reports whether the Principal holds the named OAuth scope.

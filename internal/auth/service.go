@@ -357,6 +357,11 @@ func (s *Service) WithInviteStorageLock(fn func() error) error {
 	return s.withSettingsLock(fn)
 }
 
+// Clock returns the clock used by the auth service for session timestamps and expiries.
+func (s *Service) Clock() clock.Clock {
+	return s.clock
+}
+
 // Authenticate accepts either an explicit OAuth Bearer credential or a web session.
 func (s *Service) Authenticate(ctx context.Context, r *http.Request) (*authctx.Principal, error) {
 	if values := r.Header.Values("Authorization"); len(values) != 0 {
