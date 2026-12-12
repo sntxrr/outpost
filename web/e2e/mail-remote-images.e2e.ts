@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, blockExternalRequests, connectLocalBridgeMailAccount, expect, type FakeMailServer, post, test } from './instance';
+import { admin, blockExternalRequests, connectLocalBridgeMailAccount, expect, type FakeMailServer, post, test, trackCSPViolations } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -20,7 +20,7 @@ function photoMessage(): string {
     'MIME-Version: 1.0',
     'Content-Type: text/html; charset=utf-8',
     '',
-    `<html><body><h1>Ridge photos</h1><img src="${photoURL}" alt="Ridge photo"></body></html>`,
+    `<html><head><style>h1 { color: rgb(11, 95, 255); }</style></head><body><h1>Ridge photos</h1><img src="${photoURL}" alt="Ridge photo"></body></html>`,
     '',
   ].join('\r\n');
 }
@@ -59,6 +59,7 @@ test('loads remote images through the image proxy on request and for allowed sen
   await post(context, origin, '/auth/setup', admin);
   await deliverAndSync(context, origin, fakeMail);
   const externalRequests = await blockExternalRequests(context, origin);
+  const cspViolations = trackCSPViolations(page);
 
   // The proxy's own fetch is covered by the Go tests against a fake
   // internet. Here the browser half is checked: the sandboxed frame's policy
@@ -75,6 +76,8 @@ test('loads remote images through the image proxy on request and for allowed sen
   });
 
   let { readingPane, photo } = await openMessage(page);
+  await expect(page.frameLocator('[data-testid=mail-html-frame]').getByRole('heading', { name: 'Ridge photos' }))
+    .toHaveCSS('color', 'rgb(11, 95, 255)');
   await expect(readingPane.getByTestId('mail-remote-blocked')).toContainText('Remote images in this message are blocked');
   await expect(photo).not.toHaveAttribute('src', /.+/);
 
@@ -111,8 +114,9 @@ test('loads remote images through the image proxy on request and for allowed sen
   ({ readingPane, photo } = await openMessage(page));
   await expect(readingPane.getByTestId('mail-remote-blocked')).toBeVisible();
 
-  // Nothing left the Instance: every image came through the proxy.
+  // Nothing left the Instance: every image came through the proxy, with zero CSP violations.
   expect(externalRequests).toEqual([]);
+  expect(cspViolations).toEqual([]);
 });
 
 // Direct mode leaves the Instance by design, so this scenario runs in its own
@@ -216,6 +220,7 @@ test('shows verified BIMI logos in Comfortable rows only when the sender is allo
     .toBe(true);
 
   const externalRequests = await blockExternalRequests(context, origin);
+  const cspViolations = trackCSPViolations(page);
 
   // Real backend refuses the logo route while remote images are blocked.
   const blockedLogoResp = await context.request.get(origin + `/api/v1/mail/messages/${verifiedMsgID}/bimi-logo`);
@@ -333,6 +338,7 @@ test('shows verified BIMI logos in Comfortable rows only when the sender is allo
   await expect(returnedAvatar).toHaveAttribute('data-avatar-source', 'initials');
   expect(logoRequests).toHaveLength(logoCountBeforeReturn);
 
-  // No Gravatar or third-party requests ever left the Instance.
+  // No Gravatar or third-party requests ever left the Instance, and zero CSP violations occurred.
   expect(externalRequests).toEqual([]);
+  expect(cspViolations).toEqual([]);
 });

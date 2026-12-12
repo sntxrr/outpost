@@ -67,6 +67,7 @@ func RequireAuthMiddleware(authFn func() authctx.Authenticator, cfgFn func() *co
 				WriteProblem(w, r, prob)
 				return
 			}
+			reissueLegacySessionCookie(w, r, p, authFn, cfgFn)
 			next.ServeHTTP(w, r.WithContext(authctx.WithPrincipal(r.Context(), p)))
 		})
 	}
@@ -74,14 +75,61 @@ func RequireAuthMiddleware(authFn func() authctx.Authenticator, cfgFn func() *co
 
 func humaAuthMiddleware(api huma.API, authFn func() authctx.Authenticator, cfgFn func() *config.Config) func(ctx huma.Context, next func(huma.Context)) {
 	return func(ctx huma.Context, next func(huma.Context)) {
-		r, _ := humachi.Unwrap(ctx)
+		r, w := humachi.Unwrap(ctx)
 		p, prob := authenticateRequest(r, authFn, cfgFn)
 		if prob != nil {
 			_ = huma.WriteErr(api, ctx, prob.Status, prob.Detail, prob)
 			return
 		}
+		reissueLegacySessionCookie(w, r, p, authFn, cfgFn)
 		next(huma.WithContext(ctx, authctx.WithPrincipal(ctx.Context(), p)))
 	}
+}
+
+// clockProvider is implemented by auth.Service so legacy session cookie reissue
+// reuses the authenticator's clock (including FakeClock in tests) without
+// changing middleware signatures. Any wrapper around auth.Service must forward
+// Clock() to preserve deterministic cookie Max-Age calculations.
+type clockProvider interface {
+	Clock() clock.Clock
+}
+
+func reissueLegacySessionCookie(w http.ResponseWriter, r *http.Request, p *authctx.Principal, authFn func() authctx.Authenticator, cfgFn func() *config.Config) {
+	if cfgFn == nil {
+		return
+	}
+	var clk clock.Clock
+	if authFn != nil {
+		if cp, ok := authFn().(clockProvider); ok {
+			clk = cp.Clock()
+		}
+	}
+	reissueLegacySessionCookieWithClock(w, r, p, cfgFn(), clk)
+}
+
+func reissueLegacySessionCookieWithClock(w http.ResponseWriter, r *http.Request, p *authctx.Principal, cfg *config.Config, clk clock.Clock) {
+	if w == nil || r == nil || p == nil || p.AuthKind != authctx.AuthKindSession {
+		return
+	}
+	cookieExp := p.SessionCookieExpiresAt
+	if cookieExp == nil {
+		cookieExp = p.ExpiresAt
+	}
+	if cookieExp == nil {
+		return
+	}
+	if r.URL != nil && r.URL.Path == "/api/v1/auth/logout" {
+		return
+	}
+	if cfg == nil || !cfg.IsHTTPS() {
+		return
+	}
+	token, isLegacy, ok := auth.ResolveSessionCookieToken(r, true)
+	if !ok || !isLegacy {
+		return
+	}
+	http.SetCookie(w, buildSessionCookie(cfg, clk, token, *cookieExp))
+	http.SetCookie(w, buildClearCookie(auth.SessionCookieName, true))
 }
 
 // humaStepUpMiddleware enforces User-level 15-minute step-up re-authentication

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
@@ -41,6 +40,15 @@ type metricsServer struct {
 	errCh chan error
 }
 
+func (i *Instance) newMetricsServer(cfg *config.Config) *http.Server {
+	return &http.Server{
+		Addr:              cfg.Metrics.ListenAddr,
+		Handler:           i.metricsHandler,
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		IdleTimeout:       i.httpIdleTimeout(),
+	}
+}
+
 func (i *Instance) startMetricsServer(cfg *config.Config) (*metricsServer, error) {
 	if cfg == nil || !cfg.Metrics.Enabled {
 		return nil, nil
@@ -49,17 +57,17 @@ func (i *Instance) startMetricsServer(cfg *config.Config) (*metricsServer, error
 	if err != nil {
 		return nil, fmt.Errorf("app: listen metrics on %s: %w", cfg.Metrics.ListenAddr, err)
 	}
-	srv := &http.Server{
-		Addr:              cfg.Metrics.ListenAddr,
-		Handler:           i.metricsHandler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	return i.startMetricsServerListener(cfg, ln), nil
+}
+
+func (i *Instance) startMetricsServerListener(cfg *config.Config, ln net.Listener) *metricsServer {
+	srv := i.newMetricsServer(cfg)
 	errCh := make(chan error, 1)
 	i.logger.Info("listening for prometheus metrics", "addr", ln.Addr().String())
 	go func() {
 		errCh <- srv.Serve(ln)
 	}()
-	return &metricsServer{srv: srv, errCh: errCh}, nil
+	return &metricsServer{srv: srv, errCh: errCh}
 }
 
 func (m *metricsServer) shutdown(ctx context.Context) error {

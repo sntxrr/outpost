@@ -15,11 +15,63 @@ import (
 )
 
 const (
-	// SessionCookieName is the canonical HTTP cookie name for web sessions.
+	// SessionCookieName is the HTTP cookie name for web sessions on plain HTTP
+	// Instances (and the one-release legacy fallback name on HTTPS Instances).
+	// TODO(v1.2): remove the HTTPS legacy outpost_session fallback and reissue
+	// after one release cycle (#793, #799).
 	SessionCookieName = "outpost_session"
+	// HostSessionCookieName is the __Host-prefixed cookie name for web sessions
+	// on HTTPS Instances.
+	HostSessionCookieName = "__Host-outpost_session"
 
 	sessionTokenBytes = 32
 )
+
+// SessionCookieNameForHTTPS returns the canonical session cookie name for the
+// given HTTPS configuration.
+func SessionCookieNameForHTTPS(isHTTPS bool) string {
+	if isHTTPS {
+		return HostSessionCookieName
+	}
+	return SessionCookieName
+}
+
+// ResolveSessionCookieToken extracts the active browser session token from r.
+// On HTTPS Instances it checks __Host-outpost_session first and falls back to
+// legacy outpost_session only when __Host-outpost_session is absent or empty
+// and exactly one non-empty outpost_session cookie is present (rejecting
+// ambiguous duplicate legacy cookies so a sibling-subdomain cookie cannot win
+// cookie ordering and be promoted into __Host-outpost_session).
+func ResolveSessionCookieToken(r *http.Request, isHTTPS bool) (token string, isLegacy bool, ok bool) {
+	if r == nil {
+		return "", false, false
+	}
+	if isHTTPS {
+		if cookie, err := r.Cookie(HostSessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+			return cookie.Value, false, true
+		}
+		legacyCookies := r.CookiesNamed(SessionCookieName)
+		if len(legacyCookies) != 1 || strings.TrimSpace(legacyCookies[0].Value) == "" {
+			return "", false, false
+		}
+		return legacyCookies[0].Value, true, true
+	}
+	if cookie, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		return cookie.Value, false, true
+	}
+	return "", false, false
+}
+
+func (s *Service) sessionCookieToken(r *http.Request) (string, bool) {
+	isHTTPS := false
+	if s.cfgFn != nil {
+		if cfg := s.cfgFn(); cfg != nil {
+			isHTTPS = cfg.IsHTTPS()
+		}
+	}
+	token, _, ok := ResolveSessionCookieToken(r, isHTTPS)
+	return token, ok
+}
 
 // Session represents a revocable server-side web session.
 type Session struct {
@@ -46,13 +98,15 @@ type preparedSession struct {
 }
 
 // AuthenticateSession accepts only the browser session cookie.
+// On HTTPS Instances it checks __Host-outpost_session first and falls back to
+// legacy outpost_session only when __Host-outpost_session is absent or empty.
 func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*authctx.Principal, error) {
-	cookie, err := r.Cookie(SessionCookieName)
-	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+	rawToken, ok := s.sessionCookieToken(r)
+	if !ok {
 		return nil, authctx.ErrUnauthenticated
 	}
 
-	tokenHash := hashOpaqueToken("session", cookie.Value)
+	tokenHash := hashOpaqueToken("session", rawToken)
 	row, err := s.store.Queries().GetActiveSessionWithUserByTokenHash(ctx, tokenHash)
 	if err != nil || row.UserStatus != "active" {
 		return nil, authctx.ErrUnauthenticated
@@ -101,13 +155,14 @@ func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*au
 	}
 
 	return &authctx.Principal{
-		UserID:      row.UserID,
-		WorkspaceID: row.WorkspaceID,
-		IsAdmin:     row.IsAdmin != 0,
-		AuthKind:    authctx.AuthKindSession,
-		TokenID:     row.ID,
-		ExpiresAt:   &effectiveExp,
-		StepUpAt:    stepUpAt,
+		UserID:                 row.UserID,
+		WorkspaceID:            row.WorkspaceID,
+		IsAdmin:                row.IsAdmin != 0,
+		AuthKind:               authctx.AuthKindSession,
+		TokenID:                row.ID,
+		ExpiresAt:              &effectiveExp,
+		SessionCookieExpiresAt: &absExp,
+		StepUpAt:               stepUpAt,
 	}, nil
 }
 

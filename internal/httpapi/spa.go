@@ -17,7 +17,7 @@ const immutableCacheControl = "public, max-age=31536000, immutable"
 // hashed /assets/* files and index.html deep-link fallback on non-API/non-DAV
 // GET/HEAD routes. Unknown /api/* paths always receive RFC 9457 404 JSON.
 func SPAHandler(distFS fs.FS) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return HTMLSecurityHeadersMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := path.Clean("/" + r.URL.Path)
 
 		// Never serve SPA HTML for API routes.
@@ -58,7 +58,7 @@ func SPAHandler(distFS fs.FS) http.Handler {
 		if !serveStaticFile(w, r, distFS, "index.html", "no-cache") {
 			http.NotFound(w, r)
 		}
-	})
+	}))
 }
 
 func serveStaticFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, cacheControl string) bool {

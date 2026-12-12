@@ -55,6 +55,12 @@ export interface NotificationItem {
   testID?: string;
   calendarReminderKey?: string;
   taskReminderKey?: string;
+  /** Defaults to true; false marks a persistent alert that cannot be dismissed. */
+  dismissible?: boolean;
+}
+
+export function isNotificationDismissible(item: Pick<NotificationItem, 'dismissible'>): boolean {
+  return item.dismissible !== false;
 }
 
 /**
@@ -135,6 +141,7 @@ export function buildAdminSystemNotifications(instance?: { insecure_http_warning
     actionLabel: 'System overview',
     destination: { to: '/admin/system' },
     testID: 'notification-insecure-http',
+    dismissible: false,
   }];
 }
 
@@ -335,7 +342,12 @@ export function filterDismissedNotifications(
   const active: NotificationItem[] = [];
   let dismissedCount = 0;
   for (const item of items) {
-    if (!item.calendarReminderKey && !item.taskReminderKey && dismissed[item.id] === item.revision) {
+    if (
+      isNotificationDismissible(item) &&
+      !item.calendarReminderKey &&
+      !item.taskReminderKey &&
+      dismissed[item.id] === item.revision
+    ) {
       dismissedCount++;
       continue;
     }
@@ -381,7 +393,10 @@ export function pruneDismissedForLoadedSources(
 ): Record<string, string> | null {
   if (loadedPrefixes.length === 0) return null;
   const activeByID = new Map<string, string>();
-  for (const item of currentItems) activeByID.set(item.id, item.revision);
+  for (const item of currentItems) {
+    if (!isNotificationDismissible(item)) continue;
+    activeByID.set(item.id, item.revision);
+  }
 
   let changed = false;
   const next: Record<string, string> = {};
@@ -474,10 +489,15 @@ function useDismissedNotifications(userID: string) {
   );
 }
 
+export function readDismissedNotifications(userID: string): Readonly<Record<string, string>> {
+  return readDismissed(userID);
+}
+
 export function dismissNotification(
   userID: string,
-  item: Pick<NotificationItem, 'id' | 'revision' | 'calendarReminderKey' | 'taskReminderKey'>,
+  item: Pick<NotificationItem, 'id' | 'revision' | 'calendarReminderKey' | 'taskReminderKey' | 'dismissible'>,
 ) {
+  if (!isNotificationDismissible(item)) return;
   if (item.calendarReminderKey) {
     dismissCalendarReminder(userID, item.calendarReminderKey);
     return;
@@ -495,6 +515,7 @@ export function dismissAllNotifications(userID: string, items: readonly Notifica
   const next = { ...readDismissed(userID) };
   let changed = false;
   for (const item of items) {
+    if (!isNotificationDismissible(item)) continue;
     if (item.calendarReminderKey) {
       dismissCalendarReminder(userID, item.calendarReminderKey);
       continue;
@@ -618,6 +639,10 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     () => filterDismissedNotifications(allItems, dismissed),
     [allItems, dismissed],
   );
+  const dismissibleCount = useMemo(
+    () => active.filter(isNotificationDismissible).length,
+    [active],
+  );
   const groups = useMemo(() => groupNotifications(active), [active]);
   const tone = useMemo(() => highestNotificationTone(active), [active]);
 
@@ -625,6 +650,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     items: active,
     groups,
     count: active.length,
+    dismissibleCount,
     dismissedCount,
     tone,
     dismiss: (item: NotificationItem) => dismissNotification(userID, item),

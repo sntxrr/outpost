@@ -270,6 +270,7 @@ func registerSyncOAuthFlow(root chi.Router, api huma.API, deps Dependencies) {
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return
 		}
+		reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
 		query, err := url.ParseQuery(r.URL.RawQuery)
 		state := query.Get("state")
 		if err != nil || !singleFormValues(query) || state == "" || len(state) > 128 {

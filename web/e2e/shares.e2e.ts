@@ -1,7 +1,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, blockExternalRequests, expect, openAdminUser, post, previewPDF, regularUser, test } from './instance';
+import type { Page } from '@playwright/test';
+import { admin, blockExternalRequests, expect, openAdminUser, post, previewPDF, regularUser, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
 
 test.describe('Read-only Share Links', () => {
@@ -114,12 +115,20 @@ test.describe('Read-only Share Links', () => {
     try {
       const externalRequests = await blockExternalRequests(anon, origin);
       const recipient = await anon.newPage();
+      const cspViolations = trackCSPViolations(recipient);
       const requests: string[] = [];
       recipient.on('request', (req) => requests.push(new URL(req.url()).pathname));
       const notePage = new URL(shareNote.url!).pathname;
       const noteAPI = '/api/v1/public/shares/' + notePage.slice(3);
       const shell = await recipient.goto(notePage);
-      expect(await shell?.text()).not.toContain('Field notes');
+      expect(shell?.headers()['content-security-policy']).toBe("frame-ancestors 'none'");
+      expect(shell?.headers()['content-security-policy-report-only']).toContain("default-src 'self'");
+      expect(shell?.headers()['x-frame-options']).toBe('DENY');
+      expect(shell?.headers()['referrer-policy']).toBe('no-referrer');
+      const shellHTML = await shell?.text() ?? '';
+      expect(shellHTML).not.toContain('Field notes');
+      expect(shellHTML).toMatch(/<script src="\/assets\/appearance-bootstrap-[a-f0-9]+\.js"><\/script>/);
+      expect(shellHTML).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/i);
       await expect(recipient.getByRole('heading', { name: 'Unlock Share Link' })).toBeVisible();
       expect(requests.filter((path) => path.startsWith(noteAPI + '/'))).toEqual([]);
       await recipient.getByLabel('Password', { exact: true }).fill(password);
@@ -172,6 +181,7 @@ test.describe('Read-only Share Links', () => {
       await expect(image).toHaveAttribute('src', /^blob:/);
       await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(3);
       expect(externalRequests).toEqual([]);
+      expect(cspViolations).toEqual([]);
     } finally {
       await anon.close();
     }
@@ -582,6 +592,7 @@ test.describe('Read-only Share Links', () => {
     const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
     try {
       const recipient = await anon.newPage();
+      const cspViolations = trackCSPViolations(recipient);
       const assetRequests: string[] = [];
       recipient.on('request', (req) => {
         const pathname = new URL(req.url()).pathname;
@@ -603,6 +614,7 @@ test.describe('Read-only Share Links', () => {
         assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|views)-[^/]+\.css$/.test(path)),
         'Public share page must not fetch drive.css or other Pillar/Settings/Admin stylesheets',
       ).toEqual([]);
+      expect(cspViolations).toEqual([]);
     } finally {
       await anon.close();
     }

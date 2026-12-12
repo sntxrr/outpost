@@ -3,7 +3,7 @@
  *
  * Shows a compact Notification Bell icon button with a quiet attention dot when
  * active alerts exist, opening a grouped popover for Calendar reminders, sync
- * errors, storage warnings, and routine Admin notices.
+ * errors, storage warnings, and Admin notices.
  */
 import { Tooltip } from '@base-ui/react/tooltip';
 import { Link } from '@tanstack/react-router';
@@ -13,6 +13,7 @@ import { Popover } from '../components/ui/popover';
 import { shellNavigationProps } from './chrome';
 import type { HeaderSlotProps } from './header-slots';
 import {
+  isNotificationDismissible,
   useWorkspaceNotifications,
   type NotificationGroupId,
   type NotificationItem,
@@ -185,22 +186,24 @@ function NotificationRow({
   return (
     <li className="notifications-item" data-tone={item.tone} data-testid={item.testID}>
       {link}
-      <button
-        type="button"
-        className="notifications-item-dismiss"
-        aria-label={`Dismiss ${item.title}`}
-        title="Dismiss"
-        onClick={() => onDismiss(item)}
-      >
-        <X size={14} strokeWidth={1.75} aria-hidden="true" />
-      </button>
+      {isNotificationDismissible(item) && (
+        <button
+          type="button"
+          className="notifications-item-dismiss"
+          aria-label={`Dismiss ${item.title}`}
+          title="Dismiss"
+          onClick={() => onDismiss(item)}
+        >
+          <X size={14} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      )}
     </li>
   );
 }
 
 export function HeaderNotifications({ user }: HeaderSlotProps) {
   const [open, setOpen] = useState(false);
-  const { groups, count, dismissedCount, tone, dismiss, dismissAll, restoreDismissed } = useWorkspaceNotifications(
+  const { groups, count, dismissibleCount, dismissedCount, tone, dismiss, dismissAll, restoreDismissed } = useWorkspaceNotifications(
     user.id,
     user.is_admin,
   );
@@ -221,7 +224,7 @@ export function HeaderNotifications({ user }: HeaderSlotProps) {
         <>
           <div className="notifications-header">
             <h2 className="notifications-title">Notifications</h2>
-            {count > 0 && (
+            {dismissibleCount > 0 && (
               <button type="button" className="notifications-clear" onClick={dismissAll}>
                 Dismiss all
               </button>

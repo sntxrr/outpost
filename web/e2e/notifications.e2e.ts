@@ -15,13 +15,14 @@ async function advanceToReminder(page: Page, milliseconds: number) {
   await page.clock.runFor(16_000);
 }
 
-test('keeps the Master Key banner inline while collecting routine Admin notices in the bell with per-device dismissal and phone fit', async ({ page, context, origin }) => {
+test('keeps the Master Key banner inline, makes Insecure HTTP non-dismissible in the bell and permanent inside /admin/*, and fits phone viewports', async ({ page, context, origin }) => {
   await post(context, origin, '/auth/setup', admin);
   await page.setViewportSize({ width: 1440, height: 900 });
 
   await page.goto('/drive');
   // Critical Admin Master Key backup notice remains inline, never hidden in the bell.
   await expect(page.getByTestId('master-key-notice')).toBeVisible();
+  await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
 
   const bell = page.getByTestId('notification-bell');
   await expect(bell).toBeVisible();
@@ -36,61 +37,112 @@ test('keeps the Master Key banner inline while collecting routine Admin notices 
   await expect(popover).toHaveCount(0);
   await expect(bell).toBeFocused();
 
-  // Routine Admin insecure-HTTP notice appears in the bell instead of an inline banner.
+  // Insecure-HTTP warning appears in the bell (non-dismissible) and as a permanent banner inside /admin/* only.
   await page.route(origin + '/api/v1/meta', async (route) => {
     const upstream = await route.fetch();
     const json = await upstream.json() as Record<string, unknown>;
     await route.fulfill({ response: upstream, json: { ...json, insecure_http_warning: true } });
   });
 
-  await page.reload();
-  await expect(page.getByTestId('master-key-notice')).toBeVisible();
-  await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
-  await expect(page.getByTestId('notification-bell-indicator')).toBeVisible();
-  await expect(bell).toHaveAccessibleName('Notifications (1 active)');
+  try {
+    await page.reload();
+    await expect(page.getByTestId('master-key-notice')).toBeVisible();
+    await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
+    await expect(page.getByTestId('notification-bell-indicator')).toBeVisible();
+    await expect(bell).toHaveAccessibleName('Notifications (1 active)');
 
-  await bell.click();
-  const adminGroup = popover.getByTestId('notifications-group-admin');
-  await expect(adminGroup).toBeVisible();
-  const httpItem = adminGroup.getByTestId('notification-insecure-http');
-  await expect(httpItem).toContainText('Insecure HTTP');
-  await httpItem.getByRole('link').click();
-  await expect(page).toHaveURL(origin + '/admin/system');
-  await expect(popover).toHaveCount(0);
+    await bell.click();
+    const adminGroup = popover.getByTestId('notifications-group-admin');
+    await expect(adminGroup).toBeVisible();
+    const httpItem = adminGroup.getByTestId('notification-insecure-http');
+    await expect(httpItem).toContainText('Insecure HTTP');
+    await expect(popover.getByRole('button', { name: 'Dismiss Insecure HTTP' })).toHaveCount(0);
+    await expect(popover.getByRole('button', { name: 'Dismiss all' })).toHaveCount(0);
+    await httpItem.getByRole('link').click();
+    await expect(page).toHaveURL(origin + '/admin/system');
+    await expect(popover).toHaveCount(0);
 
-  // Per-device dismissal clears the indicator and persists across reloads, with optional restore.
-  await bell.click();
-  await popover.getByRole('button', { name: 'Dismiss Insecure HTTP' }).click();
-  await expect(popover.getByTestId('notifications-empty')).toContainText('All caught up');
-  await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
-  await page.keyboard.press('Escape');
+    // Inside /admin/*, the permanent non-dismissible Insecure HTTP banner is visible.
+    const adminBanner = page.getByTestId('insecure-http-notice');
+    await expect(adminBanner).toBeVisible();
+    await expect(adminBanner).toContainText('Insecure HTTP');
+    await expect(adminBanner.getByRole('button')).toHaveCount(0);
 
-  await page.reload();
-  await expect(bell).toBeVisible();
-  await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
+    // Alongside a dismissible alert, "Dismiss all" clears only dismissible items, leaving Insecure HTTP active,
+    // while per-device dismissal + restore continues working for dismissible alerts across reloads.
+    await page.route(origin + '/api/v1/sync/connections*', async (route) => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      await route.fulfill({
+        status: 200,
+        json: {
+          items: [
+            {
+              id: 'conn_mixed',
+              kind: 'google',
+              calendar_id: '',
+              name: 'Google Calendar',
+              origin: 'https://www.googleapis.com',
+              state: 'reauthorization_required',
+              detail: 'Token revoked',
+              refreshable: false,
+            },
+          ],
+        },
+      });
+    });
 
-  await bell.click();
-  await expect(popover.getByTestId('notifications-empty')).toBeVisible();
-  await popover.getByRole('button', { name: 'Show dismissed (1)' }).click();
-  await expect(popover.getByTestId('notification-insecure-http')).toBeVisible();
-  await expect(page.getByTestId('notification-bell-indicator')).toBeVisible();
-  await page.keyboard.press('Escape');
+    try {
+      await page.reload();
+      await expect(adminBanner).toBeVisible();
+      await expect(bell).toHaveAccessibleName('Notifications (2 active)');
 
-  // On a 390px phone viewport, both the bell button and popover stay within bounds with no sideways overflow.
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto('/calendar');
-  await expect(bell).toBeVisible();
-  const bellBox = (await bell.boundingBox())!;
-  expect(bellBox.x).toBeGreaterThanOrEqual(0);
-  expect(bellBox.x + bellBox.width).toBeLessThanOrEqual(390);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+      await bell.click();
+      await expect(popover.getByTestId('notification-sync-conn_mixed')).toBeVisible();
+      await expect(popover.getByTestId('notification-insecure-http')).toBeVisible();
+      await expect(popover.getByRole('button', { name: 'Dismiss Insecure HTTP' })).toHaveCount(0);
+      await popover.getByRole('button', { name: 'Dismiss all' }).click();
 
-  await bell.click();
-  await expect(popover).toBeVisible();
-  const popBox = (await popover.boundingBox())!;
-  expect(popBox.x).toBeGreaterThanOrEqual(0);
-  expect(popBox.x + popBox.width).toBeLessThanOrEqual(390);
-  await page.unroute(origin + '/api/v1/meta');
+      await expect(popover.getByTestId('notification-sync-conn_mixed')).toHaveCount(0);
+      await expect(popover.getByTestId('notification-insecure-http')).toBeVisible();
+      await expect(popover.getByRole('button', { name: 'Dismiss all' })).toHaveCount(0);
+      await expect(page.getByTestId('notification-bell-indicator')).toBeVisible();
+      await expect(bell).toHaveAccessibleName('Notifications (1 active)');
+      await page.keyboard.press('Escape');
+
+      await page.reload();
+      await expect(adminBanner).toBeVisible();
+      await expect(bell).toHaveAccessibleName('Notifications (1 active)');
+
+      await bell.click();
+      await expect(popover.getByTestId('notification-insecure-http')).toBeVisible();
+      await expect(popover.getByTestId('notification-sync-conn_mixed')).toHaveCount(0);
+      await popover.getByRole('button', { name: 'Show dismissed (1)' }).click();
+      await expect(popover.getByTestId('notification-sync-conn_mixed')).toBeVisible();
+      await expect(popover.getByTestId('notification-insecure-http')).toBeVisible();
+      await expect(bell).toHaveAccessibleName('Notifications (2 active)');
+      await page.keyboard.press('Escape');
+    } finally {
+      await page.unroute(origin + '/api/v1/sync/connections*');
+    }
+
+    // On a 390px phone viewport, both the bell button and popover stay within bounds with no sideways overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/calendar');
+    await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
+    await expect(bell).toBeVisible();
+    const bellBox = (await bell.boundingBox())!;
+    expect(bellBox.x).toBeGreaterThanOrEqual(0);
+    expect(bellBox.x + bellBox.width).toBeLessThanOrEqual(390);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+
+    await bell.click();
+    await expect(popover).toBeVisible();
+    const popBox = (await popover.boundingBox())!;
+    expect(popBox.x).toBeGreaterThanOrEqual(0);
+    expect(popBox.x + popBox.width).toBeLessThanOrEqual(390);
+  } finally {
+    await page.unroute(origin + '/api/v1/meta');
+  }
 });
 
 test('aggregates Mail reconnect errors, DAV sync errors, and storage warnings with direct navigation and escalation re-surfacing', async ({

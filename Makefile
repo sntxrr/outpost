@@ -121,7 +121,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-land-group check-renumber-migrations check-interop-scripts check-new-tests test-check-new-tests test-loaded test-clean-worktrees test-vps-backup test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-update-docs lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests test-check-new-tests test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -186,17 +186,9 @@ test-interop:
 	bin=$$(scripts/interop/setup) && \
 		OUTPOST_INTEROP_BIN=$$bin go test -race -tags=interop -run '^TestInterop' -count=1 -timeout=20m $(INTEROP_PACKAGES)
 
-# Lints scripts/land-group and runs it against a throwaway repository.
-check-land-group:
-	scripts/land-group.test.sh
-
-# Lints scripts/renumber-migrations and runs it against throwaway repositories.
-check-renumber-migrations:
-	scripts/renumber-migrations.test.sh
-
-# Stresses the Go tests and Chromium scenarios added or changed since BASE
-# before handoff (AGENTS.md, Testing): repeated and shuffled, then once more
-# on a busy processor. Does nothing when no test changed.
+# Stresses the Go tests and Chromium scenarios added or changed since BASE:
+# repeated and shuffled, then once more on a busy processor. Does nothing when
+# no test changed.
 check-new-tests:
 	scripts/check-new-tests $(BASE)
 
@@ -207,9 +199,8 @@ test-check-new-tests:
 
 # Runs the whole Go suite and every Chromium scenario once while every
 # processor core is kept busy (scripts/under-load), with few cores for each
-# Go package and CI's browser timeouts. A spec or fixes branch gets one such
-# run before its PR opens (docs/agents/landing.md): a test that only passes
-# on an idle machine fails here instead of on GitHub's small runners.
+# Go package and CI's browser timeouts: a test that only passes on an idle
+# machine fails here instead of on GitHub's small runners.
 # The Chromium half runs even when the Go half fails, so one run finds both.
 test-loaded: build-binary
 	@status=0; \
@@ -218,14 +209,6 @@ test-loaded: build-binary
 	echo "CI=1 PLAYWRIGHT_WORKERS=8 scripts/under-load npm --prefix web run test:e2e"; \
 	CI=1 PLAYWRIGHT_WORKERS=8 scripts/under-load npm --prefix web run test:e2e || status=1; \
 	exit $$status
-
-# Lints scripts/clean-worktrees and runs it against throwaway repositories.
-test-clean-worktrees:
-	scripts/clean-worktrees.test.sh
-
-# Lints scripts/vps-backup and runs it against a stand-in for Docker.
-test-vps-backup:
-	scripts/vps-backup.test.sh
 
 # Lints scripts/build-release and runs it against stand-in go and npm binaries.
 test-build-release:
@@ -246,10 +229,6 @@ test-check-api-break:
 # Runs scripts/test-release-upgrade.py's unit and stand-in drill tests.
 test-release-upgrade:
 	python3 -I scripts/test-release-upgrade.test.py
-
-# Runs the /update-docs skill helper unit tests.
-test-update-docs:
-	python3 -I .agents/skills/update-docs/scripts/test_update_docs.py
 
 .PHONY: check-deploy test-check-deploy test-check-binary check-packaging
 
@@ -302,10 +281,10 @@ ci-contract: ci-contract-checks
 # The contract check's two halves, run side by side: these checks, and the
 # Chromium scenarios (ci-e2e).
 ci-contract-checks:
-	$(MAKE) -j8 check-land-group check-renumber-migrations check-interop-scripts \
-		test-go-test-shard test-vps-backup test-build-release test-ghcr-manifest \
-		test-check-vulns test-check-api-break test-release-upgrade test-update-docs test-check-deploy \
-		test-check-binary test-check-new-tests test-clean-worktrees
+	$(MAKE) -j8 check-interop-scripts \
+		test-go-test-shard test-build-release test-ghcr-manifest \
+		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
+		test-check-binary test-check-new-tests
 	$(MAKE) check-openapi
 	$(MAKE) check-config-docs
 	npm --prefix web test
@@ -318,11 +297,5 @@ ci-contract-checks:
 # runs them all.
 ci-e2e: build-binary
 	npm --prefix web run test:e2e -- $(if $(SHARD),--shard=$(SHARD))
-
-# Runs the go and contract checks for a pushed commit in a Linux container
-# and posts them on GitHub (docs/agents/landing.md). COMMIT defaults to HEAD.
-.PHONY: ci-local
-ci-local:
-	scripts/ci-local $(COMMIT)
 
 preflight: ci-go ci-contract

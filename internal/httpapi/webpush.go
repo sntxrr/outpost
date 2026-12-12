@@ -119,7 +119,7 @@ func registerWebPush(api huma.API, deps Dependencies) {
 
 	createOp := accountOperation("createPushSubscription", http.MethodPost, "/api/v1/push/subscriptions", "Register a browser for Web Push notifications", pushTag)
 	createOp.DefaultStatus = http.StatusCreated
-	createOp.Security = []map[string][]string{{"sessionCookie": {}}}
+	createOp.Security = sessionSecurity
 	createOp.Errors = []int{http.StatusForbidden, http.StatusUnprocessableEntity}
 	huma.Register(api, createOp, func(ctx context.Context, input *createPushSubscriptionInput) (*pushSubscriptionOutput, error) {
 		svc, p, err := resolvePush(ctx)

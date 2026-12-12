@@ -1,17 +1,16 @@
 name: Publish release
 
-# Puts a release on the VPS Instance (docs/release-checklist.md, "Publish to
-# the VPS"). It runs when a GitHub Release is published, and by hand for a
-# release that already exists. It never runs on a PR or a push.
+# Promotes a published GitHub Release's multi-arch image to the moving
+# `:release` tag in GHCR, and optionally notifies a private ops repository via
+# `repository_dispatch`. It runs when a GitHub Release is published, and by
+# hand for a release that already exists. It never runs on a PR or a push.
 #
 # The image job verifies that the multi-arch manifest built and pushed by
 # .github/workflows/release.yml is in GHCR under <tag> for linux/amd64 and
 # linux/arm64, and points the moving `release` tag at that exact manifest.
-# Nothing is rebuilt or loaded from a tarball. The deploy job backs up the
-# Instance's data on the VPS, asks Coolify to load the new image, and passes
-# only when the Instance reports the released version. It is skipped until the
-# VPS settings exist in the repository, and checks all of them before it
-# touches the VPS.
+# Nothing is rebuilt or loaded from a tarball. The dispatch job emits an
+# `outpost-release` repository_dispatch event when OPS_DISPATCH_TOKEN is
+# configured, and skips cleanly on forks or unconfigured repositories.
 on:
   release:
     types: [published]
@@ -56,8 +55,8 @@ jobs:
             exit 1
           fi
       # The release workflow already pushed the multi-arch manifest under
-      # <tag>. Point `release` (which the VPS follows) at that exact manifest
-      # digest and verify both tags resolve to it in GHCR.
+      # <tag>. Point `release` at that exact manifest digest and verify both
+      # tags resolve to it in GHCR.
       - name: Point release at the multi-arch manifest in GHCR
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -68,126 +67,26 @@ jobs:
             --target release \
             --platforms linux/amd64,linux/arm64
 
-  deploy:
-    name: Load it on the VPS
+  dispatch:
+    name: Notify private ops repository
     needs: image
-    # Set once the Coolify application exists (docs/release-checklist.md).
-    if: vars.VPS_OUTPOST_URL != ''
     runs-on: ubuntu-latest
-    # One release at a time reaches the VPS. GitHub keeps only the newest
-    # waiting run, which is the one the VPS should end on.
-    concurrency:
-      group: publish-release-deploy
-      cancel-in-progress: false
-    timeout-minutes: 30
-    env:
-      VPS_OUTPOST_URL: ${{ vars.VPS_OUTPOST_URL }}
-      VPS_DATA_VOLUME: ${{ vars.VPS_DATA_VOLUME }}
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # Everything is checked before the backup stops the Instance, so a
-      # half-finished setup fails here with the Instance still running.
-      - name: Check the settings
+      - name: Dispatch outpost-release to tumbleweedlabs/outpost-ops
         env:
-          VPS_SSH_HOST: ${{ vars.VPS_SSH_HOST }}
-          VPS_SSH_USER: ${{ vars.VPS_SSH_USER }}
-          VPS_SSH_PORT: ${{ vars.VPS_SSH_PORT || '22' }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
-          COOLIFY_DEPLOY_URL: ${{ secrets.COOLIFY_DEPLOY_URL }}
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          OPS_DISPATCH_TOKEN: ${{ secrets.OPS_DISPATCH_TOKEN }}
         run: |
-          # The volume name is passed to a shell on the VPS.
-          if [[ ! $VPS_DATA_VOLUME =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-            echo "VPS_DATA_VOLUME is not a Docker volume name" >&2
-            exit 1
+          if [[ -z $OPS_DISPATCH_TOKEN ]]; then
+            echo "OPS_DISPATCH_TOKEN is not configured; skipping private ops dispatch"
+            exit 0
           fi
-          if [[ ! $VPS_OUTPOST_URL =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
-            echo "VPS_OUTPOST_URL must be an https:// address with no path" >&2
-            exit 1
-          fi
-          # These three are written into the SSH configuration.
-          if [[ ! $VPS_SSH_HOST =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]]; then
-            echo "VPS_SSH_HOST must be a host name or an IP address" >&2
-            exit 1
-          fi
-          if [[ ! $VPS_SSH_USER =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
-            echo "VPS_SSH_USER must be a user name" >&2
-            exit 1
-          fi
-          if [[ ! $VPS_SSH_PORT =~ ^[0-9]{1,5}$ ]]; then
-            echo "VPS_SSH_PORT must be a port number" >&2
-            exit 1
-          fi
-          if [[ -z $VPS_SSH_KEY || -z $VPS_SSH_KNOWN_HOSTS ]]; then
-            echo "The secrets VPS_SSH_KEY and VPS_SSH_KNOWN_HOSTS must be set" >&2
-            exit 1
-          fi
-          # The token goes to this address, so it must be HTTPS.
-          if [[ $COOLIFY_DEPLOY_URL != https://* || -z $COOLIFY_TOKEN ]]; then
-            echo "The secrets COOLIFY_DEPLOY_URL (an https:// address) and COOLIFY_TOKEN must be set" >&2
-            exit 1
-          fi
-      # The host key is pinned: the runner connects only to the VPS whose key
-      # is in VPS_SSH_KNOWN_HOSTS.
-      - name: Set up SSH
-        env:
-          VPS_SSH_HOST: ${{ vars.VPS_SSH_HOST }}
-          VPS_SSH_USER: ${{ vars.VPS_SSH_USER }}
-          VPS_SSH_PORT: ${{ vars.VPS_SSH_PORT || '22' }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
-        run: |
-          install -d -m 700 ~/.ssh
-          (umask 077 && printf '%s\n' "$VPS_SSH_KEY" >~/.ssh/vps)
-          printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" >~/.ssh/vps_known_hosts
-          {
-            echo "Host vps"
-            echo "  HostName $VPS_SSH_HOST"
-            echo "  User $VPS_SSH_USER"
-            echo "  Port $VPS_SSH_PORT"
-            echo "  IdentityFile ~/.ssh/vps"
-            echo "  IdentitiesOnly yes"
-            echo "  UserKnownHostsFile ~/.ssh/vps_known_hosts"
-            echo "  StrictHostKeyChecking yes"
-            echo "  BatchMode yes"
-            echo "  ConnectTimeout 20"
-          } >~/.ssh/config
-      # Stops the Instance and archives its data volume. A failed backup
-      # starts the Instance again and ends the run here.
-      - name: Back up the Instance
-        id: backup
-        run: ssh vps bash -s -- backup "$VPS_DATA_VOLUME" "before-$TAG" <scripts/vps-backup
-      - name: Ask Coolify to load the release
-        env:
-          COOLIFY_DEPLOY_URL: ${{ secrets.COOLIFY_DEPLOY_URL }}
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-        run: |
-          # Coolify takes the deploy webhook as a POST and answers 405 to a GET.
-          curl --request POST --fail-with-body --silent --show-error --max-time 60 \
-            --proto '=https' --header "Authorization: Bearer $COOLIFY_TOKEN" "$COOLIFY_DEPLOY_URL"
-      # Coolify answers before the new container is up, so the proof is the
-      # version the Instance itself reports.
-      - name: Wait for the Instance to report the release
-        run: |
-          want=${TAG#v}
-          deadline=$((SECONDS + 900))
-          got=""
-          until [[ $got == "$want" ]]; do
-            if ((SECONDS >= deadline)); then
-              echo "$VPS_OUTPOST_URL reports '${got:-nothing}', not $want" >&2
-              exit 1
-            fi
-            sleep 5
-            got=$(curl --fail --silent --max-time 10 "$VPS_OUTPOST_URL/api/v1/meta" | jq -r '.server_version // empty' || true)
-          done
-          echo "$VPS_OUTPOST_URL reports $got"
-      # Runs once the backup has stopped the Instance and a later step failed
-      # or the run was cancelled. Nothing is started when a container, old or
-      # new, is already running on the data, and the step fails when nothing
-      # is running afterwards.
-      - name: Start the old container again
-        if: (failure() || cancelled()) && steps.backup.outcome == 'success'
-        run: ssh vps bash -s -- restart "$VPS_DATA_VOLUME" <scripts/vps-backup
+          jq -nc --arg tag "$TAG" '{event_type: "outpost-release", client_payload: {tag: $tag}}' | \
+            GH_TOKEN="$OPS_DISPATCH_TOKEN" gh api \
+              --method POST \
+              --header "Accept: application/vnd.github+json" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              repos/tumbleweedlabs/outpost-ops/dispatches \
+              --input -
+          echo "Dispatched outpost-release for $TAG to tumbleweedlabs/outpost-ops"

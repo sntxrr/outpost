@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs a command while every processor core is kept busy, the way a small
 # shared CI machine is. A test that only passes on an idle machine fails
-# here instead of in the PR's CI run. See AGENTS.md (Testing).
+# here instead of in the PR's CI run.
 set -euo pipefail
 
 if (($# == 0)); then

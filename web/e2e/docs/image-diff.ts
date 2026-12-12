@@ -1,9 +1,43 @@
+import { execFile as execFileCallback, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import type { ShotDestination } from './paths';
 
 const require = createRequire(import.meta.url);
+const execFile = promisify(execFileCallback);
+
+export const OXIPNG_ARGS = ['-o', '4', '--strip', 'safe', '--quiet'] as const;
+
+function findOxipngOnPath(): string | undefined {
+  try {
+    execFileSync('oxipng', ['--version'], { stdio: 'ignore' });
+    return 'oxipng';
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveOxipngBin(
+  env: NodeJS.ProcessEnv = process.env,
+  findOnPath: () => string | undefined = findOxipngOnPath,
+): string | undefined {
+  if (env.OUTPOST_DOCS_OXIPNG !== undefined) {
+    const trimmed = env.OUTPOST_DOCS_OXIPNG.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return findOnPath();
+}
+
+export async function optimizePNGFile(filePath: string, oxipngBin = 'oxipng'): Promise<void> {
+  try {
+    await execFile(oxipngBin, [...OXIPNG_ARGS, '--', filePath]);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`oxipng failed for ${filePath}: ${detail}`, { cause: error });
+  }
+}
 
 interface DecodedPNG {
   width: number;
@@ -120,12 +154,24 @@ export interface WriteImageResult {
   message?: string;
 }
 
-async function writeFileAtomic(filePath: string, content: Buffer): Promise<void> {
+export interface WriteImageOptions extends ImageDiffOptions {
+  /** Optional in-place lossless optimizer run on staged PNGs before atomic rename. */
+  optimizeFile?: (filePath: string) => Promise<void>;
+}
+
+async function writeFileAtomic(
+  filePath: string,
+  content: Buffer,
+  optimizeFile?: (filePath: string) => Promise<void>,
+): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tempPath = join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.png`);
   try {
     await writeFile(tempPath, content);
+    if (optimizeFile) {
+      await optimizeFile(tempPath);
+    }
     await rename(tempPath, filePath);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
@@ -136,7 +182,7 @@ async function writeFileAtomic(filePath: string, content: Buffer): Promise<void>
 export async function writeImageIfChanged(
   filePath: string,
   next: Buffer,
-  options: ImageDiffOptions = DEFAULT_IMAGE_DIFF_OPTIONS,
+  options: WriteImageOptions = DEFAULT_IMAGE_DIFF_OPTIONS,
 ): Promise<WriteImageResult> {
   let existing: Buffer | null = null;
   try {
@@ -147,7 +193,7 @@ export async function writeImageIfChanged(
   }
 
   if (existing === null) {
-    await writeFileAtomic(filePath, next);
+    await writeFileAtomic(filePath, next, options.optimizeFile);
     return { status: 'created', filePath };
   }
 
@@ -156,7 +202,7 @@ export async function writeImageIfChanged(
     return { status: 'unchanged', filePath, reason: 'identical' };
   }
 
-  await writeFileAtomic(filePath, next);
+  await writeFileAtomic(filePath, next, options.optimizeFile);
   return {
     status: 'updated',
     filePath,

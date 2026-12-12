@@ -11,10 +11,6 @@ Both serve the Instance on an `https://` address. Every setting is listed in
 the [settings reference](configuration.md). After installing, set up
 [backups](backup-and-restore.md) before you put real data in.
 
-The repository and its container image are private. You need a GitHub account
-with access to `tumbleweedlabs/outpost` and a token with the `read:packages`
-scope to pull the image.
-
 ## Before you start
 
 - A domain name (for example `outpost.example.com`) whose DNS points at the
@@ -31,14 +27,7 @@ The reference stack is in the repository's `deploy/` folder:
 `deploy/docker-compose.yml`, `deploy/Caddyfile` and `deploy/.env.example`.
 Use the copies from the tag you are installing.
 
-1. Log in to the GitHub container registry with a token that has
-   `read:packages`:
-
-   ```sh
-   docker login ghcr.io -u <github-user>
-   ```
-
-2. Copy the three files into a folder on the server, naming the example
+1. Copy the three files into a folder on the server, naming the example
    `.env`:
 
    ```sh
@@ -47,17 +36,17 @@ Use the copies from the tag you are installing.
    cp <checkout>/deploy/.env.example .env
    ```
 
-3. Edit `.env` and set `OUTPOST_DOMAIN` to your domain. To stay on one release
+2. Edit `.env` and set `OUTPOST_DOMAIN` to your domain. To stay on one release
    instead of following the newest, also set `OUTPOST_IMAGE`, for example
    `ghcr.io/tumbleweedlabs/outpost:v1.0.0`. Without it the stack runs the
    `release` tag.
-4. Start it:
+3. Start it:
 
    ```sh
    docker compose up -d
    ```
 
-5. Open `https://<your domain>` and create the first Admin.
+4. Open `https://<your domain>` and create the first Admin.
 
 What the stack does:
 
@@ -76,6 +65,33 @@ What the stack does:
 - The image runs as user and group `10001:10001` and includes FFmpeg, libvips
   and Poppler, so every Drive preview works.
 
+### Master Key placement (Docker Compose)
+
+On a fresh install, Outpost generates `/var/lib/outpost/master.key` inside the
+`outpost-data` volume so first boot works without extra setup. Keeping the key
+inside `OUTPOST_DATA_DIR` means a backup or snapshot of the volume can bundle
+the Master Key with the encrypted database secrets, so `outpost doctor` emits a
+non-failing `master_key_location` warning until you move it. Outpost never moves
+an existing key file on its own.
+
+For a hardened setup, place the Master Key file outside `OUTPOST_DATA_DIR` and
+point `OUTPOST_MASTER_KEY_FILE` at it (or supply `OUTPOST_MASTER_KEY` from your
+secret store). For example, mount a host file owned by `10001:10001` with mode
+`0600` (or `0400`) read-only into the container:
+
+```yaml
+services:
+  outpost:
+    environment:
+      OUTPOST_MASTER_KEY_FILE: "/run/secrets/outpost_master_key"
+    volumes:
+      - outpost-data:/var/lib/outpost
+      - /etc/outpost/master.key:/run/secrets/outpost_master_key:ro
+```
+
+See [Back up and restore](backup-and-restore.md#keep-the-master-key-outside-the-data-directory)
+for the steps to move an existing generated `master.key` safely.
+
 To change a setting that `.env` does not cover, add it under `environment:` in
 the `outpost` service and run `docker compose up -d` again. Run Outpost's
 commands inside the running container:
@@ -84,9 +100,9 @@ commands inside the running container:
 docker compose exec outpost outpost doctor
 ```
 
-To turn on HSTS (browsers then refuse plain HTTP for the domain for a year),
-uncomment the `header Strict-Transport-Security` line in the Caddyfile once
-HTTPS works.
+The reference Caddyfile sends HSTS (`Strict-Transport-Security: max-age=31536000`)
+so browsers enforce HTTPS for a year, including on proxy error pages. Outpost
+also sends the same header on verified HTTPS requests.
 
 ## Bare metal with systemd
 
@@ -146,6 +162,21 @@ unit with `sudo systemctl edit outpost.service`; the comments at the top of
 `outpost.service` show the overrides for an `outpost.toml` file, Drive storage
 outside `/var/lib/outpost` (`ReadWritePaths=`), and direct TLS on port 443.
 
+### Master Key placement (bare metal)
+
+On a fresh install, Outpost generates `/var/lib/outpost/master.key` inside
+`OUTPOST_DATA_DIR`, and `outpost doctor` emits a non-failing
+`master_key_location` warning until you move it outside the data directory.
+Outpost never moves an existing key file on its own.
+
+To keep the Master Key separate from `/var/lib/outpost` backups, store it at
+`/etc/outpost/master.key` owned by `outpost:outpost` with mode `0600` (or
+`0400`), and set `OUTPOST_MASTER_KEY_FILE=/etc/outpost/master.key` in
+`/etc/outpost/outpost.env`. The `outpost.service` unit already gives the
+`outpost` user read access to `/etc/outpost`. See
+[Back up and restore](backup-and-restore.md#keep-the-master-key-outside-the-data-directory)
+for the steps to move an existing key file safely.
+
 ### Running commands on bare metal
 
 Outpost's commands (`doctor`, `backup`, `restore` and the rest) must run as the
@@ -189,6 +220,13 @@ Outpost needs to know its public address and which proxy it can trust:
   `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` headers only
   when a request comes from one of these. Leave out anything else: a trusted
   address can claim to be any visitor.
+
+When `OUTPOST_PUBLIC_URL` uses `https://` and a request arrives over HTTPS
+(direct TLS or `X-Forwarded-Proto: https` from a proxy listed in
+`OUTPOST_TRUSTED_PROXIES`), Outpost sends HSTS
+(`Strict-Transport-Security: max-age=31536000`), skipping `localhost` and
+`*.localhost`. Plain HTTP requests and untrusted proxy headers never receive
+HSTS.
 
 Any proxy that forwards those headers works. The proxy must also:
 
@@ -258,7 +296,10 @@ safe to run while Outpost is serving. It checks:
 
 - the settings, and the permissions on the data directory and key file;
 - the database's integrity, Tasks search index, and pending migrations;
-- that the Master Key opens the stored keys;
+- that the Master Key opens the stored keys, and whether the key file sits
+  inside `OUTPOST_DATA_DIR` (a default fresh install emits a non-failing
+  `master_key_location` warning until you move the key outside the data
+  directory);
 - that each Storage Backend can be reached and written;
 - the Drive preview tools;
 - the public address and proxy settings;

@@ -4,7 +4,7 @@ How a release is cut, and the checks a person runs before tagging it or
 before landing a major protocol change
 ([ADR-0017](adr/0017-phased-mvp-build-sequence-and-testing-strategy.md)).
 The release workflow builds and tests everything a machine can. The sections
-after "Publish to the VPS" cover what it cannot: real hardware, real phones
+below "Cut a release" cover what it cannot: real hardware, real phones
 and real accounts. Record each run in the results table at the end of its
 section, and link the table from the release notes in `docs/releases/`.
 
@@ -44,8 +44,8 @@ GitHub's machines. It runs when a `v*` tag is pushed, and by hand. Its jobs:
   `SHA256SUMS`. A tag with a `-` in it, such as `v1.0.0-rc.1`, is marked a
   prerelease.
 
-The API-break check runs elsewhere: on every PR, in the required `contract`
-check ([development.md](development.md#api-contract)), so a release never finds a break for the
+The API-break check runs elsewhere: on every PR, in the required `all-contract`
+GitHub check ([development.md](development.md#api-contract)), so a release never finds a break for the
 first time.
 
 `make build-release TAG=v1.0.0` builds the same binary archives on your own
@@ -59,10 +59,10 @@ that ship.
    text. List any deliberate API change, and link the results tables from
    this checklist.
 2. **Refresh the README, wiki, and screenshots.** Once the release notes and
-   `CHANGELOG.md` are on `main`, run `/update-docs` so `README.md`,
-   `docs/images/`, and the GitHub Wiki reflect the release before tagging.
-   Review the text diffs and before/after screenshots at the review stop
-   before approving the push.
+   `CHANGELOG.md` are on `main`, refresh `README.md`, `docs/images/`, and the
+   GitHub Wiki (`make docs-screenshots WIKI_DIR=<wiki checkout>`) so they
+   reflect the release before tagging. Review the text diffs and screenshot
+   changes before pushing.
 3. **Try a dry run** (optional). Start the workflow by hand on the branch
    about to be tagged:
 
@@ -91,7 +91,18 @@ that ship.
 
 5. **Review the draft Release.** Check that the text and the five files are
    there, and that the manual sections below have results for this release.
-6. **Publish it.** Publishing starts the **Publish release** workflow below.
+6. **Publish it.** Publishing starts the **Publish release** workflow
+   (`.github/workflows/publish-release.yml`), which points
+   `ghcr.io/tumbleweedlabs/outpost:release` at the published multi-arch
+   manifest. To re-run it by hand for an existing release:
+
+   ```sh
+   gh workflow run publish-release.yml -f tag=v1.0.0
+   ```
+
+   Running it for an older tag moves `:release` back to that tag and triggers
+   any configured downstream release dispatch, so only re-run it for the
+   release you intend to publish.
 
 ### The load-gate baseline
 
@@ -104,7 +115,7 @@ the first release workflow run will fail its load gate. Record the entry once:
 2. Copy the `baseline_entry` object from its `results.json` into
    `internal/loadgate/baseline.json`, under `runners` as
    `"github-ubuntu-latest"`.
-3. Land that change as code (on the fixes branch, or in the spec PR), then
+3. Commit and merge that change through a pull request, then
    run the workflow again.
 
 A dry run before the first tag gets the artifact without failing a real
@@ -116,132 +127,10 @@ against the baseline for `local-<os>-<arch>`, and
 `baseline.json`. Record a new baseline only for a change that is meant to
 make Outpost slower, and say why in the commit.
 
-## Publish to the VPS
-
-One Instance on the VPS always runs the newest release. It is a beta
-environment that real devices can reach, and it keeps its data from one
-release to the next, so each release upgrades data that earlier releases
-wrote. Day-to-day review stays on the Mac's live Instance.
-
-Publishing the GitHub Release starts the **Publish release** workflow
-(`.github/workflows/publish-release.yml`). It rebuilds nothing:
-
-1. It checks that the image the release workflow pushed as `<tag>` is in
-   GHCR for both `linux/amd64` and `linux/arm64`, then points the `release`
-   tag at that same image and checks both tags agree.
-2. It checks every setting below, then stops the Instance on the VPS and
-   archives its data volume to
-   `~/outpost-backups/<volume>/outpost-<UTC time>-before-<tag>.tar.gz`
-   (`scripts/vps-backup`). The newest three archives are kept. A failed backup
-   starts the Instance again and ends the run. A volume name that does not
-   exist ends the run before anything is stopped.
-3. It calls Coolify's deploy webhook, which pulls `release` and starts it on
-   the same volume. Outpost saves its own copy of the database before it
-   applies a new migration ([Upgrade](upgrade.md#after-the-upgrade)).
-4. It waits until `/api/v1/meta` at the Instance's address reports the
-   released version. When it does not within 15 minutes, the run fails and
-   the old container is started again, unless a container is already running
-   on the data. When Coolify has already removed the old container, that
-   step fails too and says nothing is running: start the Instance in
-   Coolify.
-
-After each release:
-
-- [ ] The **Publish release** run for the tag is green.
-- [ ] The Instance opens and you can sign in with the account you already
-      had. Data from before the release is still there.
-
-To publish a release that already exists, start the run by hand:
-
-```sh
-gh workflow run publish-release.yml -f tag=v1.0.0
-```
-
-To go back to an older release, restore the backup taken before the newer
-one (below), then set the application's image tag in Coolify to the older
-version tag and deploy it. Outpost does not undo migrations, so the older
-image on the newer data is not enough.
-
-### One-time setup
-
-Menu names move between Coolify versions; follow the closest match.
-
-In Coolify:
-
-1. Add a registry login for `ghcr.io` on the server, with a GitHub token
-   that has the `read:packages` scope. The image is private.
-2. Create an application from a Docker image, `ghcr.io/tumbleweedlabs/outpost`
-   with the tag `release`, listening on port 8080.
-3. Give it the Instance's domain with `https://`, so Coolify's proxy gets the
-   certificate.
-4. Add one persistent volume mounted at `/var/lib/outpost`. It holds the
-   database, the Master Key and the Drive files. Never remove it or mount a
-   new one in its place: that is a fresh Instance.
-5. Set `OUTPOST_PUBLIC_URL` to the same `https://` address. Set
-   `OUTPOST_TRUSTED_PROXIES` to the proxy's address as the container sees it
-   ([Install](install.md#reverse-proxy-and-tls)).
-6. Turn off any option that starts the new container before the old one
-   stops. Outpost locks its data folder, so a second container on the same
-   volume fails to start.
-7. Create an API token with the `deploy` permission only, and copy the
-   application's deploy webhook address.
-8. Deploy the application once by hand. The workflow backs up a volume that
-   exists, so the first install is not its job.
-
-On the VPS, as a user that may run `docker`: add an SSH key made for this
-workflow to `~/.ssh/authorized_keys`, and find the volume's real name with
-`docker volume ls` once the application has been deployed the first time.
-Coolify adds its own prefix to the name you gave.
-
-In the GitHub repository, under **Settings → Secrets and variables →
-Actions**:
-
-| Kind     | Name                  | Value                                                         |
-| -------- | --------------------- | ------------------------------------------------------------- |
-| Variable | `VPS_OUTPOST_URL`     | The Instance's address, such as `https://cloud.example.com`   |
-| Variable | `VPS_DATA_VOLUME`     | The Docker volume's name on the VPS                           |
-| Variable | `VPS_SSH_HOST`        | The VPS's host name or IP address                             |
-| Variable | `VPS_SSH_USER`        | The user to connect as                                        |
-| Variable | `VPS_SSH_PORT`        | The SSH port, when it is not 22                               |
-| Secret   | `VPS_SSH_KEY`         | The private half of the workflow's SSH key                    |
-| Secret   | `VPS_SSH_KNOWN_HOSTS` | The VPS's host key lines (see below)                          |
-| Secret   | `COOLIFY_DEPLOY_URL`  | The application's deploy webhook address, `https://` only     |
-| Secret   | `COOLIFY_TOKEN`       | The Coolify API token                                         |
-
-For `VPS_SSH_KNOWN_HOSTS`, use the key your own machine already trusts for
-the VPS: `ssh-keygen -F <host>` prints its lines (`ssh-keygen -F
-'[<host>]:<port>'` for a port other than 22). A key fetched fresh with
-`ssh-keyscan` proves nothing until its fingerprint matches the one
-`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the VPS itself.
-
-Set `VPS_OUTPOST_URL` last. Until it is set, the workflow points `release` at
-the new image and skips the VPS. Once it is set, every other setting must be
-there, and a run that finds one missing fails before it touches the VPS.
-
-### Restore a backup
-
-On the VPS, with the Instance's container stopped in Coolify:
-
-```sh
-docker run --rm --user 0:0 --entrypoint sh \
-  -v <volume>:/data -v ~/outpost-backups/<volume>:/backup:ro \
-  ghcr.io/tumbleweedlabs/outpost:<tag the backup was taken before> \
-  -c 'tar -tzf /backup/<archive> >/dev/null && find /data -mindepth 1 -delete && tar -xzf /backup/<archive> -C /data'
-```
-
-The command reads the whole archive before it deletes anything, so a wrong
-name or a damaged archive leaves the volume as it was.
-
-Then set the application's image tag in Coolify to the release that wrote
-that data and deploy it. The archive holds everything in the volume except
-`cache/previews`, which Outpost rebuilds. The backups sit on the VPS's own
-disk: they undo a bad upgrade, and they do not survive losing the VPS.
-
-## Restore from an Outpost backup, on the VPS
+## Restore from an Outpost backup
 
 The release workflow's drill restores archives on a throwaway machine. This
-run restores one on the VPS's real data, with `outpost restore` rather than
-the volume archive above.
+run restores one on a real Instance's data, with `outpost restore`.
 
 1. Make something you will recognize: a test event and a Note.
 2. List the database archives and pick the newest scheduled one, which was
@@ -251,13 +140,15 @@ the volume archive above.
    docker exec <container> ls -l /var/lib/outpost/backups/scheduled/
    ```
 
-3. From a checkout on your own machine, take a volume archive so the run can
-   be undone. This stops the Instance and leaves it stopped:
+3. Stop the Instance container and take a safety copy of its data volume so
+   the run can be undone:
 
    ```sh
-   ssh <vps> bash -s -- backup <volume> before-restore-test <scripts/vps-backup
+   docker run --rm --network none --user 0:0 --entrypoint sh \
+     -v <volume>:/data:ro -v "$PWD":/backup \
+     ghcr.io/tumbleweedlabs/outpost:<tag> \
+     -c 'umask 077 && tar -czf /backup/outpost-before-restore-test.tar.gz --exclude=./cache/previews -C /data .'
    ```
-
 4. Restore with the running release's image:
 
    ```sh
@@ -266,7 +157,7 @@ the volume archive above.
      restore /var/lib/outpost/backups/scheduled/<archive>
    ```
 
-5. Start the Instance in Coolify, then run
+5. Start the Instance container again, then run
    `docker exec <container> outpost doctor`.
 
 - [ ] Restore printed `Backup restored` and the path of the safety copy.
@@ -283,15 +174,14 @@ the volume archive above.
 
 ## Master Key rotation
 
-Run on the VPS, or on a throwaway Instance with real data in it. Read
+Run on a staging or throwaway Instance with real data in it. Read
 [Instance Master Key rotation](account-api.md#instance-master-key-rotation)
-first. With the generated `master.key` (the VPS's mode), rotation removes the
-old key at once, so every DAV App Password stops working and Users must make
-new ones.
+first. With the generated `master.key`, rotation removes the old key at once,
+so every DAV App Password stops working and Users must make new ones.
 
 1. Take an `outpost backup`, and copy the current `master.key` somewhere
    safe.
-2. Stop the Instance in Coolify, then rotate:
+2. Stop the Instance container, then rotate:
 
    ```sh
    docker run --rm -v <volume>:/var/lib/outpost \

@@ -66,29 +66,15 @@ Common targets:
 - `make test-loaded` — run the full Go suite and all Playwright scenarios once under CPU load
 - `make test-smoke` — build the embedded binary and run Chromium end-to-end tests against fresh temporary Instances (fails if Chromium requests any external HTTP origin; traces and logs saved to `web/test-results/` on failure)
 - `make lint-workflows` — lint `.github/workflows/` with `actionlint`
-- Script self-tests: `make check-land-group`, `make check-renumber-migrations`, `make check-interop-scripts`, `make test-go-test-shard`, `make test-vps-backup`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`, `make test-clean-worktrees`
+- Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`
 
-### Required checks (`make ci-local`)
+### Required checks
 
-`main` requires the `go` and `contract` commit statuses on every pull request. Push your branch, then run:
-
-```sh
-make ci-local                  # tests pushed HEAD merged with origin/main
-make ci-local COMMIT=<commit>  # tests any pushed commit
-```
-
-`scripts/ci-local` merges the pushed commit with `origin/main` inside a Linux container (`scripts/ci-local.Dockerfile`: Go, Node 26, and Chromium) without touching your checkout, runs every job behind both checks, and posts `go` and `contract` statuses to GitHub. Requires Docker (on macOS, e.g. `colima start --cpu 10 --memory 24`). Use `scripts/ci-local --no-post` to run without posting statuses. Job logs are kept in `~/.cache/outpost-ci-local/<commit>-<time>/`.
-
-| Check      | Jobs behind it                                | Run one by hand                                                |
-| ---------- | --------------------------------------------- | -------------------------------------------------------------- |
-| `go`       | `go-vet`, `go-rest`, `go-app-1` to `go-app-6` | `make ci-go-vet`, `make ci-go-rest`, `make ci-go-app SHARD=2/6` |
-| `contract` | `contract-checks`, `e2e`                      | `make ci-contract-checks`, `make ci-e2e`                       |
-
-`.github/workflows/ci.yml` can also be triggered manually on GitHub's runners (`gh workflow run ci.yml --ref <branch>`, after merging `origin/main`), where `internal/app` runs in 4 slices (`scripts/go-test-shard`) and Playwright scenarios run in 3 slices.
+Pull requests merge into `main` only when GitHub Actions checks (`all-go` and `all-contract` in `.github/workflows/ci.yml`) pass.
 
 ### Notices, seeding, and the load gate
 
-- **Dependency notices:** `NOTICE` and `notices/` record licenses for every Go and web dependency shipped in the binary. Run `make generate-notices` after adding or upgrading dependencies and commit the result. `make check-notices` and `make check-licenses` run in `contract`; release builds refuse to start without valid notices.
+- **Dependency notices:** `NOTICE` and `notices/` record licenses for every Go and web dependency shipped in the binary. Run `make generate-notices` after adding or upgrading dependencies and commit the result. `make check-notices` and `make check-licenses` run in `all-contract`; release builds refuse to start without valid notices.
 - **Reference & Showcase Workspace seeder:** `cmd/outpost-seed` populates a data directory with either a realistic Reference Workspace ([ADR-0017](adr/0017-phased-mvp-build-sequence-and-testing-strategy.md) — ~10,000 emails, 5,000 Drive files, 1,000 Notes, 2,000 events, and 2,000 Contacts, using an ephemeral fake mail server unless `-imap-addr` is given) or the deterministic Showcase Workspace (`-showcase`, Maya Lin's demo Workspace used for README and wiki screenshots, anchored to a fixed date with `-anchor`, defaulting to `2026-12-08T09:00:00` local):
 
   ```sh
@@ -117,6 +103,6 @@ Requires `python3` with `venv` and a running Docker daemon. Pinned Python packag
 After changing HTTP API endpoints or schemas, run `make generate-openapi` and commit both [`api/openapi.json`](../api/openapi.json) and [`web/src/api/schema.d.ts`](../web/src/api/schema.d.ts).
 
 - `make check-openapi` diffs the live CLI OpenAPI dump against `api/openapi.json`, verifies generated TypeScript types, and runs `tsc --noEmit`.
-- `make oasdiff BASE=origin/main` runs `scripts/check-api-break` (also part of `contract`). Before the `v1.0.0` tag exists it reports changes against `BASE`; once `v1.0.0` is tagged it fails on any breaking change to `/api/v1` ([ADR-0013](adr/0013-api-contract-delta-sync-streaming-and-versioning.md)).
+- `make oasdiff BASE=origin/main` runs `scripts/check-api-break` (also part of `all-contract`). Before the `v1.0.0` tag exists it reports changes against `BASE`; once `v1.0.0` is tagged it fails on any breaking change to `/api/v1` ([ADR-0013](adr/0013-api-contract-delta-sync-streaming-and-versioning.md)).
 - `go test ./internal/app -run TestOpenAPIWorkspaceIDIsolation` verifies that every authenticated `{id}` operation has a workspace-isolation test covering authorized access and cross-Workspace denial.
 - Share Link policy is exposed as `limits.share_max_lifetime_hours` on `GET /api/v1/me/capabilities`, updated via `shares_max_lifetime_hours` on `PATCH /api/v1/admin/settings`, and bulk-revoked per User via `POST /api/v1/admin/users/{id}/share-links/revoke`.

@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
-import { admin, driveMenuItem, expect, openUserMenu, post, previewPDF, searchIn, test } from './instance';
+import { admin, driveMenuItem, expect, openUserMenu, post, previewPDF, searchIn, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
 
 test.describe('Drive downloads', () => {
@@ -1278,6 +1278,7 @@ test.describe('Drive', () => {
 
   test('shows standard thumbnails in Drive Grid and image details', async ({ page, context, origin, dataDir }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const cspViolations = trackCSPViolations(page);
     const photos = join(dataDir, 'storage', 'users', 'drive-smoke', 'Photos');
     await writeFile(join(photos, 'External Photo.bin'), Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGMQb7sIQQxwFgBRgAiV5c0rZAAAAABJRU5ErkJggg==', 'base64',
@@ -1303,6 +1304,7 @@ test.describe('Drive', () => {
     await expect.poll(() => details.locator('img').evaluateAll(
       (images) => (images[0] as HTMLImageElement | undefined)?.naturalWidth,
     )).toBe(3);
+    expect(cspViolations).toEqual([]);
   });
 
   test('previews images, source, tables, SVG safely, and fallback cards in the lightbox', async ({ page, context, origin, dataDir }) => {
@@ -1444,6 +1446,7 @@ test.describe('Drive', () => {
 
   test('loads a PDF on demand, seeks native audio and video, and downloads unplayable media', async ({ page, context, origin, dataDir }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const cspViolations = trackCSPViolations(page);
     const root = join(dataDir, 'storage', 'users', 'drive-smoke', 'Files');
     const pdf = previewPDF();
     await writeFile(join(root, 'pages.pdf'), pdf);
@@ -1547,6 +1550,7 @@ test.describe('Drive', () => {
     const download = page.waitForEvent('download');
     await lightbox.getByRole('button', { name: 'Download', exact: true }).last().click();
     expect((await download).suggestedFilename()).toBe('legacy.avi');
+    expect(cspViolations).toEqual([]);
   });
 
   test('searches Drive with slash focus, filters, sorting, safe highlights, and editor guards', async ({ page, context, origin, dataDir }) => {
@@ -2314,5 +2318,32 @@ test.describe('Drive', () => {
       await page.unroute(matchEventsStream);
       await page.unroute(matchAnyDriveListing);
     }
+  });
+});
+
+test.describe('SPA shell CSP and Web Push Service Worker', () => {
+  test.use({ preSeedAdmin: true, serviceWorkers: 'allow' });
+
+  test('serves enforced and report-only CSP on / and registers /sw.js with zero CSP violations', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const cspViolations = trackCSPViolations(page);
+
+    const response = await page.goto('/');
+    expect(response?.status()).toBe(200);
+    expect(response?.headers()['content-security-policy']).toBe("frame-ancestors 'none'");
+    expect(response?.headers()['content-security-policy-report-only']).toContain("default-src 'self'");
+    expect(response?.headers()['x-frame-options']).toBe('DENY');
+    expect(response?.headers()['referrer-policy']).toBe('same-origin');
+    const html = await response?.text() ?? '';
+    expect(html).toMatch(/<script src="\/assets\/appearance-bootstrap-[a-f0-9]+\.js"><\/script>/);
+    expect(html).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/i);
+
+    const scope = await page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      await navigator.serviceWorker.ready;
+      return registration.scope;
+    });
+    expect(scope).toBe(origin + '/');
+    expect(cspViolations).toEqual([]);
   });
 });

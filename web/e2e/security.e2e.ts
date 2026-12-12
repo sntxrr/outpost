@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, post, test, timeStep, totp } from './instance';
+import { admin, expect, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
 
 const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 
@@ -227,4 +227,91 @@ test('Security activity auto-loads subsequent pages on scroll without a Load mor
   await expect(rows).toHaveCount(totalCount);
   await expect(listEnd).toHaveCount(0);
   expect(page3FailureCount).toBe(2);
+});
+
+test.describe('HTTPS session cookie', () => {
+  test.use({ httpsProxy: true, ignoreHTTPSErrors: true });
+
+  test('issues __Host-outpost_session, transparently upgrades legacy outpost_session, and clears both on sign out', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    // 1. Setup over HTTPS issues __Host-outpost_session with strict attributes and no Domain=.
+    const setupResp = await context.request.post(origin + '/api/v1/auth/setup', {
+      data: admin,
+      headers: { Origin: origin },
+    });
+    await expect(setupResp).toBeOK();
+    const setCookies = setupResp
+      .headersArray()
+      .filter((h) => h.name.toLowerCase() === 'set-cookie')
+      .map((h) => h.value);
+    const hostHeader = setCookies.find((h) => h.startsWith('__Host-outpost_session='));
+    expect(hostHeader, `expected __Host-outpost_session Set-Cookie, got ${JSON.stringify(setCookies)}`).toBeTruthy();
+    expect(hostHeader!.toLowerCase()).not.toContain('domain=');
+    expect(setCookies.some((h) => h.startsWith('outpost_session='))).toBe(false);
+
+    const cookiesAfterSetup = await context.cookies(origin);
+    const hostCookie = cookiesAfterSetup.find((c) => c.name === '__Host-outpost_session');
+    expect(hostCookie).toBeTruthy();
+    expect(hostCookie!.secure).toBe(true);
+    expect(hostCookie!.httpOnly).toBe(true);
+    expect(hostCookie!.sameSite).toBe('Lax');
+    expect(hostCookie!.path).toBe('/');
+    expect(cookiesAfterSetup.some((c) => c.name === 'outpost_session')).toBe(false);
+
+    // Chromium sends __Host-outpost_session and stays signed in; loading `/` and `/settings/security`
+    // produces zero Content-Security-Policy violation console errors.
+    const cspViolations = trackCSPViolations(page);
+    await page.goto('/');
+    await expect(page.getByTestId('notification-bell')).toBeVisible();
+    await page.goto('/settings/security');
+    await expect(page.getByRole('heading', { name: 'Signing in' })).toBeVisible();
+    expect(cspViolations, `unexpected CSP violations on / and /settings/security: ${cspViolations.join('; ')}`).toEqual([]);
+
+    // 2. Replace __Host-outpost_session with legacy outpost_session holding the same token.
+    // Reloading authenticates via legacy fallback, transparently reissues __Host-outpost_session,
+    // and clears outpost_session without signing the User out.
+    const token = hostCookie!.value;
+    await context.clearCookies();
+    await context.addCookies([{
+      name: 'outpost_session',
+      value: token,
+      url: origin,
+      httpOnly: true,
+      secure: true,
+      sameSite: 'Lax',
+    }]);
+
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Signing in' })).toBeVisible();
+
+    const cookiesAfterUpgrade = await context.cookies(origin);
+    const upgradedHost = cookiesAfterUpgrade.find((c) => c.name === '__Host-outpost_session');
+    expect(upgradedHost, 'expected transparent upgrade to __Host-outpost_session').toBeTruthy();
+    expect(upgradedHost!.value).toBe(token);
+    expect(upgradedHost!.secure).toBe(true);
+    expect(upgradedHost!.httpOnly).toBe(true);
+    expect(upgradedHost!.sameSite).toBe('Lax');
+    expect(upgradedHost!.path).toBe('/');
+    expect(cookiesAfterUpgrade.some((c) => c.name === 'outpost_session')).toBe(false);
+
+    // 3. Sign out clears both __Host-outpost_session and any lingering legacy outpost_session.
+    await context.addCookies([{
+      name: 'outpost_session',
+      value: 'stale-legacy-value',
+      url: origin,
+      httpOnly: true,
+      secure: true,
+      sameSite: 'Lax',
+    }]);
+    await (await openUserMenu(page)).getByRole('menuitem', { name: 'Sign out' }).click();
+    await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/login');
+
+    const cookiesAfterLogout = await context.cookies(origin);
+    expect(cookiesAfterLogout.some((c) => c.name === '__Host-outpost_session')).toBe(false);
+    expect(cookiesAfterLogout.some((c) => c.name === 'outpost_session')).toBe(false);
+  });
 });
