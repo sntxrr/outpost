@@ -16,8 +16,8 @@ var migrationName = regexp.MustCompile(`^([0-9]{5})_[a-z0-9_]+\.sql$`)
 // TestMigrationNumbersUniqueAndContiguous fails a branch whose migration
 // collides with one main gained after the branch started. Two PRs that each
 // add a migration with the same number merge without a git conflict, so this
-// test is what stops the second one. Fix it with
-// scripts/renumber-migrations origin/main (see docs/agents/landing.md).
+// test is what stops the second one. Fix it by renumbering the branch's new
+// migrations after main's highest and regenerating sqlc (see ADR-0025).
 func TestMigrationNumbersUniqueAndContiguous(t *testing.T) {
 	t.Parallel()
 	entries, err := fs.ReadDir(db.MigrationsFS(), ".")
@@ -73,7 +73,7 @@ func checkMigrationNumbers(names []string) error {
 			return fmt.Errorf("migration %s: %w", name, err)
 		}
 		if other, ok := byNumber[number]; ok {
-			return fmt.Errorf("migrations %s and %s share number %d; run scripts/renumber-migrations origin/main", other, name, number)
+			return fmt.Errorf("migrations %s and %s share number %d; renumber the newer migration and regenerate sqlc (see ADR-0025)", other, name, number)
 		}
 		byNumber[number] = name
 		if number != i+1 {

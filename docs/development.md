@@ -66,7 +66,7 @@ Common targets:
 - `make test-loaded` — run the full Go suite and all Playwright scenarios once under CPU load
 - `make test-smoke` — build the embedded binary and run Chromium end-to-end tests against fresh temporary Instances (fails if Chromium requests any external HTTP origin; traces and logs saved to `web/test-results/` on failure)
 - `make lint-workflows` — lint `.github/workflows/` with `actionlint`
-- Script self-tests: `make check-land-group`, `make check-renumber-migrations`, `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`, `make test-clean-worktrees`
+- Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`
 
 ### Required checks
 
