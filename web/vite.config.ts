@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -167,23 +168,62 @@ const forwardClient: ProxyOptions['configure'] = (proxy) => {
   });
 };
 
+function appearanceBootstrap(): Plugin {
+  const renderScript = () => {
+    const key = JSON.stringify(appearanceKey);
+    const media = JSON.stringify(schemeQuery);
+    const palettes = JSON.stringify(themeIDs);
+    return '(' + bootstrapAppearance.toString() + ')(document.documentElement,()=>localStorage.getItem(' +
+      key + '),matchMedia(' + media + ').matches,' + palettes + ');\n';
+  };
+  const devPath = '/appearance-bootstrap.js';
+  let isBuild = false;
+  let buildFileName = '';
+  let buildSource = '';
+
+  return {
+    name: 'outpost-appearance-bootstrap',
+    configResolved(config) {
+      isBuild = config.command === 'build';
+      if (isBuild) {
+        buildSource = renderScript();
+        const hash = createHash('sha256').update(buildSource).digest('hex').slice(0, 8);
+        buildFileName = `assets/appearance-bootstrap-${hash}.js`;
+      }
+    },
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        const urlPath = request.url?.split('?')[0];
+        if (urlPath !== devPath) return next();
+        response.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+        response.setHeader('Cache-Control', 'no-cache');
+        response.end(renderScript());
+      });
+    },
+    transformIndexHtml: {
+      order: 'post',
+      handler(html) {
+        const src = isBuild ? `/${buildFileName}` : devPath;
+        return html.replace('<!-- appearance-bootstrap -->', `<script src="${src}"></script>`);
+      },
+    },
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: buildFileName,
+        source: buildSource,
+      });
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
     pdfResources(),
     bundleModules(),
-    {
-      name: 'outpost-appearance-bootstrap',
-      transformIndexHtml(html) {
-        const key = JSON.stringify(appearanceKey);
-        const media = JSON.stringify(schemeQuery);
-        const palettes = JSON.stringify(themeIDs);
-        const script = '(' + bootstrapAppearance.toString() + ')(document.documentElement,()=>localStorage.getItem(' +
-          key + '),matchMedia(' + media + ').matches,' + palettes + ');';
-        return html.replace('<!-- appearance-bootstrap -->', '<script>' + script + '</script>');
-      },
-    },
+    appearanceBootstrap(),
   ],
   build: {
     outDir: 'build',

@@ -168,14 +168,15 @@ func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
 	shareUnavailableHandler := func(w http.ResponseWriter, r *http.Request) {
 		servePublicSharePage(w, r, deps, "")
 	}
-	root.Get("/s/{token}", sharePageHandler)
-	root.Head("/s/{token}", sharePageHandler)
-	root.Get("/s", shareUnavailableHandler)
-	root.Head("/s", shareUnavailableHandler)
-	root.Get("/s/", shareUnavailableHandler)
-	root.Head("/s/", shareUnavailableHandler)
-	root.Get("/s/*", shareUnavailableHandler)
-	root.Head("/s/*", shareUnavailableHandler)
+	sharePages := root.With(HTMLSecurityHeadersMiddleware())
+	sharePages.Get("/s/{token}", sharePageHandler)
+	sharePages.Head("/s/{token}", sharePageHandler)
+	sharePages.Get("/s", shareUnavailableHandler)
+	sharePages.Head("/s", shareUnavailableHandler)
+	sharePages.Get("/s/", shareUnavailableHandler)
+	sharePages.Head("/s/", shareUnavailableHandler)
+	sharePages.Get("/s/*", shareUnavailableHandler)
+	sharePages.Head("/s/*", shareUnavailableHandler)
 }
 
 func publicUnlockCookie(r *http.Request) string {
