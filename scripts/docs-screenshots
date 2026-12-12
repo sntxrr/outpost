@@ -16,7 +16,8 @@ Usage: scripts/docs-screenshots [--wiki-dir <path>] [--readme-dir <path>] [--ver
 Builds throwaway outpost and outpost-seed binaries into a temporary folder,
 seeds a fresh Showcase Workspace in a temporary data directory, captures all
 listed README screenshots (and wiki screenshots when --wiki-dir / WIKI_DIR is
-set), and writes only images that visibly changed.
+set), losslessly compresses newly written PNGs with oxipng when installed, and
+writes only images that visibly changed.
 EOF
     exit 2
 }
@@ -80,6 +81,25 @@ if [[ -n $wiki_dir ]]; then
     [[ -d $wiki_dir ]] || die "WIKI_DIR does not exist: $wiki_dir"
 fi
 
+oxipng_bin=${OUTPOST_DOCS_OXIPNG:-}
+if [[ -n $oxipng_bin ]]; then
+    if [[ $oxipng_bin == */* ]]; then
+        oxipng_bin=$(resolve_abs "$oxipng_bin")
+        [[ -x $oxipng_bin ]] || die "OUTPOST_DOCS_OXIPNG is not executable: $oxipng_bin"
+    else
+        oxipng_bin=$(command -v "$oxipng_bin" || true)
+        [[ -n $oxipng_bin ]] || die "OUTPOST_DOCS_OXIPNG not found on PATH: $OUTPOST_DOCS_OXIPNG"
+    fi
+elif [[ -z ${OUTPOST_DOCS_OXIPNG+x} ]]; then
+    oxipng_bin=$(command -v oxipng || true)
+    if [[ -z $oxipng_bin ]]; then
+        cat >&2 <<'EOF'
+docs-screenshots: oxipng not found; newly written screenshots will not be losslessly compressed.
+docs-screenshots: install oxipng with 'brew install oxipng' (macOS) or 'cargo install oxipng' / your OS package manager.
+EOF
+    fi
+fi
+
 cd "$repo_root"
 
 [[ -d web/node_modules ]] || die "web/node_modules is missing; run 'npm --prefix web ci' first"
@@ -107,5 +127,6 @@ OUTPOST_DOCS_SEED_BIN="$tmp_work/bin/outpost-seed" \
 OUTPOST_DOCS_DATA_DIR="$tmp_work/data" \
 OUTPOST_DOCS_README_DIR="$readme_dir" \
 OUTPOST_DOCS_WIKI_DIR="$wiki_dir" \
+OUTPOST_DOCS_OXIPNG="$oxipng_bin" \
     "$repo_root/web/node_modules/.bin/playwright" test -c "$repo_root/web/playwright.docs.config.ts" \
     ${playwright_args[@]+"${playwright_args[@]}"}

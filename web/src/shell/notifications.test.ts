@@ -11,12 +11,17 @@ import {
   buildTaskReminderNotifications,
   buildWorkspaceStorageNotifications,
   clearTaskNotifications,
+  dismissAllNotifications,
+  dismissNotification,
   filterDismissedNotifications,
   groupNotifications,
   highestNotificationTone,
+  isNotificationDismissible,
   pruneDismissedForLoadedSources,
   publishTaskNotifications,
+  readDismissedNotifications,
   readTaskNotificationsSnapshot,
+  restoreDismissedNotifications,
   type NotificationItem,
   type TaskNotificationNotice,
 } from './notifications';
@@ -116,7 +121,7 @@ describe('workspace notification builders', () => {
     });
   });
 
-  it('builds routine admin insecure HTTP notices', () => {
+  it('builds non-dismissible admin insecure HTTP notices', () => {
     expect(buildAdminSystemNotifications({ insecure_http_warning: false })).toEqual([]);
     const items = buildAdminSystemNotifications({ insecure_http_warning: true });
     expect(items).toHaveLength(1);
@@ -125,7 +130,9 @@ describe('workspace notification builders', () => {
       group: 'admin',
       tone: 'warn',
       destination: { to: '/admin/system' },
+      dismissible: false,
     });
+    expect(isNotificationDismissible(items[0]!)).toBe(false);
   });
 
   it('builds Mail reconnect and error alerts with direct reconnect hash links', () => {
@@ -384,6 +391,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
       detail: 'Use HTTPS',
       actionLabel: 'System overview',
       destination: { to: '/admin/system' },
+      dismissible: false,
     },
     {
       id: 'storage:workspace',
@@ -450,8 +458,9 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     ]);
   });
 
-  it('filters dismissed items matching the same revision and resurfaces items whose revision escalated', () => {
+  it('filters dismissed items matching the same revision, ignores stale dismissals for non-dismissible items, and resurfaces escalated items', () => {
     const dismissed = {
+      'admin:insecure-http': 'insecure-http',
       'storage:workspace': 'warning',
       'mail:acc_1': 'error:old error',
       'task-reminder:tk1': '456',
@@ -467,6 +476,31 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     ]);
   });
 
+  it('refuses to dismiss non-dismissible notifications individually or via dismissAll', () => {
+    const userID = 'usr_non_dismissible_test';
+    restoreDismissedNotifications(userID);
+    const insecureHTTP = sampleItems[0]!;
+    const workspaceStorage = sampleItems[1]!;
+
+    dismissNotification(userID, insecureHTTP);
+    expect(readDismissedNotifications(userID)).toEqual({});
+
+    dismissAllNotifications(userID, [insecureHTTP, workspaceStorage]);
+    expect(readDismissedNotifications(userID)).toEqual({
+      'storage:workspace': 'warning',
+    });
+
+    const { active, dismissedCount } = filterDismissedNotifications(
+      [insecureHTTP, workspaceStorage],
+      readDismissedNotifications(userID),
+    );
+    expect(dismissedCount).toBe(1);
+    expect(active.map((item) => item.id)).toEqual(['admin:insecure-http']);
+
+    restoreDismissedNotifications(userID);
+    expect(readDismissedNotifications(userID)).toEqual({});
+  });
+
   it('computes the highest attention tone across active alerts', () => {
     expect(highestNotificationTone([])).toBeNull();
     expect(highestNotificationTone([sampleItems[3]!])).toBe('info');
@@ -474,7 +508,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     expect(highestNotificationTone(sampleItems)).toBe('error');
   });
 
-  it('prunes dismissed entries only for loaded sources whose alert cleared', () => {
+  it('prunes dismissed entries for cleared sources and legacy dismissals of non-dismissible alerts', () => {
     const dismissed = {
       'storage:workspace': 'warning',
       'mail:acc_old': 'error:offline',
@@ -487,13 +521,22 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
       'admin:insecure-http': 'insecure-http',
     });
 
-    // If the alert is still active with the same revision, nothing is pruned.
+    // If a dismissible alert is still active with the same revision, nothing is pruned.
+    expect(
+      pruneDismissedForLoadedSources(
+        { 'storage:workspace': 'warning' },
+        ['storage:workspace'],
+        [sampleItems[1]!],
+      ),
+    ).toBeNull();
+
+    // A stale saved dismissal for a non-dismissible alert is pruned once its source loads.
     expect(
       pruneDismissedForLoadedSources(
         { 'admin:insecure-http': 'insecure-http' },
         ['admin:insecure-http'],
         [sampleItems[0]!],
       ),
-    ).toBeNull();
+    ).toEqual({});
   });
 });

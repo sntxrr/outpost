@@ -136,7 +136,7 @@ Both commands read the database without changing it, and run while Outpost is ru
 | `auth.oidc.client_id` | `OUTPOST_OIDC_CLIENT_ID` | `string` | `""` | `runtime` | No | Outpost's registered client ID at the provider. |
 | `auth.oidc.client_secret` | `OUTPOST_OIDC_CLIENT_SECRET` | `string` | `""` | `runtime` | No | Client secret, encrypted when stored in SQLite. *(Secret)* |
 | `auth.oidc.display_name` | `OUTPOST_OIDC_DISPLAY_NAME` | `string` | `Single sign-on` | `runtime` | No | Provider label shown on the sign-in page. |
-| `auth.oidc.auto_link_email` | `OUTPOST_OIDC_AUTO_LINK_EMAIL` | `bool` | `false` | `runtime` | No | Automatically link an existing account on verified email match. |
+| `auth.oidc.auto_link_email` | `OUTPOST_OIDC_AUTO_LINK_EMAIL` | `bool` | `false` | `runtime` | No | Automatically link an existing account on verified email match. Enable only with an identity provider whose email verification you trust. |
 | `auth.oidc.jit_provisioning` | `OUTPOST_OIDC_JIT_PROVISIONING` | `bool` | `false` | `runtime` | No | Create accounts for eligible new OIDC identities with verified email. |
 | `auth.oidc.allowed_groups` | `OUTPOST_OIDC_ALLOWED_GROUPS` | `string_list` | `[]` | `runtime` | No | Groups permitted to sign in via the provider. |
 | `auth.oidc.admin_groups` | `OUTPOST_OIDC_ADMIN_GROUPS` | `string_list` | `[]` | `runtime` | No | Provider groups mapped to the Outpost Admin role when sync is enabled. |

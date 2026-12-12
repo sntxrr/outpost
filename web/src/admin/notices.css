@@ -22,4 +22,43 @@
     background: var(--bg-subtle);
     overflow-wrap: anywhere;
   }
+
+  /* Permanent, non-dismissible plain-HTTP warning banner inside /admin/*. */
+  .insecure-http-notice {
+    @apply flex-nowrap items-start gap-2.5;
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-elevated));
+    border-block-end: 1px solid color-mix(in oklab, var(--status-warn) 38%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+    color: var(--text-primary);
+  }
+  .insecure-http-notice > svg {
+    @apply mt-0.5 shrink-0;
+    color: var(--status-warn);
+  }
+  .insecure-http-notice > div {
+    @apply grid min-w-0 flex-1 gap-0.5 text-sm leading-snug;
+  }
+  .insecure-http-notice strong {
+    @apply font-semibold;
+    color: var(--text-primary);
+  }
+  .insecure-http-notice > div p {
+    @apply text-xs leading-relaxed;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  :root[data-surface="hybrid"] .insecure-http-notice {
+    background: color-mix(in oklab, var(--status-warn) 9%, var(--bg-canvas));
+  }
+  :root[data-surface="flat"] .insecure-http-notice {
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+    border-inline-start-width: 2px;
+  }
+
+  @media (forced-colors: active) {
+    .insecure-http-notice {
+      border: 1px solid CanvasText;
+      border-inline-start: 3px solid CanvasText;
+    }
+  }
 }

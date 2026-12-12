@@ -11,10 +11,6 @@ Both serve the Instance on an `https://` address. Every setting is listed in
 the [settings reference](configuration.md). After installing, set up
 [backups](backup-and-restore.md) before you put real data in.
 
-The repository and its container image are private. You need a GitHub account
-with access to `tumbleweedlabs/outpost` and a token with the `read:packages`
-scope to pull the image.
-
 ## Before you start
 
 - A domain name (for example `outpost.example.com`) whose DNS points at the
@@ -31,14 +27,7 @@ The reference stack is in the repository's `deploy/` folder:
 `deploy/docker-compose.yml`, `deploy/Caddyfile` and `deploy/.env.example`.
 Use the copies from the tag you are installing.
 
-1. Log in to the GitHub container registry with a token that has
-   `read:packages`:
-
-   ```sh
-   docker login ghcr.io -u <github-user>
-   ```
-
-2. Copy the three files into a folder on the server, naming the example
+1. Copy the three files into a folder on the server, naming the example
    `.env`:
 
    ```sh
@@ -47,17 +36,17 @@ Use the copies from the tag you are installing.
    cp <checkout>/deploy/.env.example .env
    ```
 
-3. Edit `.env` and set `OUTPOST_DOMAIN` to your domain. To stay on one release
+2. Edit `.env` and set `OUTPOST_DOMAIN` to your domain. To stay on one release
    instead of following the newest, also set `OUTPOST_IMAGE`, for example
    `ghcr.io/tumbleweedlabs/outpost:v1.0.0`. Without it the stack runs the
    `release` tag.
-4. Start it:
+3. Start it:
 
    ```sh
    docker compose up -d
    ```
 
-5. Open `https://<your domain>` and create the first Admin.
+4. Open `https://<your domain>` and create the first Admin.
 
 What the stack does:
 
@@ -84,9 +73,9 @@ commands inside the running container:
 docker compose exec outpost outpost doctor
 ```
 
-To turn on HSTS (browsers then refuse plain HTTP for the domain for a year),
-uncomment the `header Strict-Transport-Security` line in the Caddyfile once
-HTTPS works.
+The reference Caddyfile sends HSTS (`Strict-Transport-Security: max-age=31536000`)
+so browsers enforce HTTPS for a year, including on proxy error pages. Outpost
+also sends the same header on verified HTTPS requests.
 
 ## Bare metal with systemd
 
@@ -189,6 +178,13 @@ Outpost needs to know its public address and which proxy it can trust:
   `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` headers only
   when a request comes from one of these. Leave out anything else: a trusted
   address can claim to be any visitor.
+
+When `OUTPOST_PUBLIC_URL` uses `https://` and a request arrives over HTTPS
+(direct TLS or `X-Forwarded-Proto: https` from a proxy listed in
+`OUTPOST_TRUSTED_PROXIES`), Outpost sends HSTS
+(`Strict-Transport-Security: max-age=31536000`), skipping `localhost` and
+`*.localhost`. Plain HTTP requests and untrusted proxy headers never receive
+HSTS.
 
 Any proxy that forwards those headers works. The proxy must also:
 
