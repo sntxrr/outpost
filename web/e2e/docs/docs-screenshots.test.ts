@@ -1,11 +1,15 @@
 import { createRequire } from 'node:module';
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   comparePNGs,
+  DEFAULT_IMAGE_DIFF_OPTIONS,
   formatShotSummary,
+  optimizePNGFile,
+  OXIPNG_ARGS,
+  resolveOxipngBin,
   writeImageIfChanged,
   type ShotWriteResult,
 } from './image-diff';
@@ -183,6 +187,130 @@ describe('image-diff', () => {
     expect(summary).toContain('Unchanged (1):');
     expect(summary).toContain('outpost-workspace.png');
     expect(summary).toContain('2 changed, 1 unchanged');
+  });
+
+  it('optimizes newly created and updated PNGs before rename and keeps comparePNGs idempotent on rerun', async () => {
+    const dir = await makeTempDir();
+    const target = join(dir, 'outpost-mail.png');
+    const raw = paintBlock(solidPNG(120, 120, [245, 245, 250, 255]), 10, 10, 40, 40, [40, 90, 210, 255]);
+    const calls: string[] = [];
+
+    // Lossless re-encode with a different PNG filter/deflate setting so bytes differ while pixels stay identical.
+    const losslessReencode = async (stagedPath: string) => {
+      calls.push(stagedPath);
+      const decoded = PNG.sync.read(await readFile(stagedPath));
+      const reencoded = (PNG.sync as unknown as {
+        write(png: { data: Buffer; width: number; height: number }, opts?: { deflateLevel?: number; filterType?: number }): Buffer;
+      }).write(decoded, { deflateLevel: 1, filterType: 0 });
+      await writeFile(stagedPath, reencoded);
+    };
+
+    const created = await writeImageIfChanged(target, raw, {
+      ...DEFAULT_IMAGE_DIFF_OPTIONS,
+      optimizeFile: losslessReencode,
+    });
+    expect(created.status).toBe('created');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toBe(target);
+
+    const optimizedOnDisk = await readFile(target);
+    expect(optimizedOnDisk.equals(raw)).toBe(false);
+    expect(comparePNGs(optimizedOnDisk, raw, { threshold: 0, maxDiffPixels: 0 })).toEqual({
+      changed: false,
+      reason: 'identical',
+    });
+
+    const past = new Date('2026-01-01T00:00:00Z');
+    await utimes(target, past, past);
+    const beforeStat = await stat(target);
+
+    // Rerunning with the unoptimized capture reports unchanged and skips optimization.
+    const rerun = await writeImageIfChanged(target, raw, {
+      ...DEFAULT_IMAGE_DIFF_OPTIONS,
+      optimizeFile: losslessReencode,
+    });
+    expect(rerun.status).toBe('unchanged');
+    expect(calls).toHaveLength(1);
+    expect((await stat(target)).mtimeMs).toBe(beforeStat.mtimeMs);
+
+    // A visible change rewrites and optimizes again.
+    const visibleChange = paintBlock(raw, 50, 50, 30, 30, [200, 40, 40, 255]);
+    const updated = await writeImageIfChanged(target, visibleChange, {
+      ...DEFAULT_IMAGE_DIFF_OPTIONS,
+      optimizeFile: losslessReencode,
+    });
+    expect(updated.status).toBe('updated');
+    expect(calls).toHaveLength(2);
+    expect(comparePNGs(await readFile(target), visibleChange, { threshold: 0, maxDiffPixels: 0 })).toEqual({
+      changed: false,
+      reason: 'identical',
+    });
+  });
+
+  it('cleans up the temp file and preserves the existing target if optimizeFile throws', async () => {
+    const dir = await makeTempDir();
+    const target = join(dir, 'outpost-drive.png');
+    const original = solidPNG(80, 80, [240, 240, 245, 255]);
+    await writeFile(target, original);
+
+    const changed = paintBlock(original, 10, 10, 30, 30, [10, 80, 220, 255]);
+    await expect(writeImageIfChanged(target, changed, {
+      ...DEFAULT_IMAGE_DIFF_OPTIONS,
+      optimizeFile: async () => {
+        throw new Error('simulated optimizer crash');
+      },
+    })).rejects.toThrow('simulated optimizer crash');
+
+    expect(await readFile(target)).toEqual(original);
+    expect(await readdir(dir)).toEqual(['outpost-drive.png']);
+  });
+
+  it('resolves oxipng binary from OUTPOST_DOCS_OXIPNG before PATH fallback', () => {
+    expect(resolveOxipngBin({ OUTPOST_DOCS_OXIPNG: '/custom/oxipng' }, () => 'oxipng')).toBe('/custom/oxipng');
+    expect(resolveOxipngBin({ OUTPOST_DOCS_OXIPNG: '' }, () => 'oxipng')).toBeUndefined();
+    expect(resolveOxipngBin({ OUTPOST_DOCS_OXIPNG: '   ' }, () => 'oxipng')).toBeUndefined();
+    expect(resolveOxipngBin({}, () => 'oxipng')).toBe('oxipng');
+    expect(resolveOxipngBin({}, () => undefined)).toBeUndefined();
+  });
+
+  it('invokes oxipng with lossless preset flags and surfaces non-zero exit errors', async () => {
+    const dir = await makeTempDir();
+    const argsLog = join(dir, 'args.txt');
+    const fakeBin = join(dir, 'fake-oxipng');
+    await writeFile(fakeBin, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsLog}"\n`);
+    await chmod(fakeBin, 0o755);
+
+    const target = join(dir, 'shot.png');
+    await writeFile(target, solidPNG(20, 20, [10, 20, 30, 255]));
+    await optimizePNGFile(target, fakeBin);
+
+    const recorded = (await readFile(argsLog, 'utf8')).trim().split('\n');
+    expect(recorded).toEqual([...OXIPNG_ARGS, '--', target]);
+
+    const failingBin = join(dir, 'failing-oxipng');
+    await writeFile(failingBin, '#!/bin/sh\necho "bad png" >&2\nexit 2\n');
+    await chmod(failingBin, 0o755);
+    await expect(optimizePNGFile(target, failingBin)).rejects.toThrow(`oxipng failed for ${target}`);
+  });
+
+  const realOxipng = resolveOxipngBin();
+  it.runIf(Boolean(realOxipng))('losslessly compresses PNGs with real oxipng and stays unchanged on rerun', async () => {
+    const dir = await makeTempDir();
+    const target = join(dir, 'real-oxipng.png');
+    const raw = paintBlock(solidPNG(200, 200, [245, 246, 250, 255]), 20, 20, 80, 80, [30, 100, 220, 255]);
+    const optimizeFile = (filePath: string) => optimizePNGFile(filePath, realOxipng!);
+
+    const created = await writeImageIfChanged(target, raw, { ...DEFAULT_IMAGE_DIFF_OPTIONS, optimizeFile });
+    expect(created.status).toBe('created');
+    const compressed = await readFile(target);
+    expect(compressed.length).toBeLessThan(raw.length);
+    expect(comparePNGs(compressed, raw, { threshold: 0, maxDiffPixels: 0 })).toEqual({
+      changed: false,
+      reason: 'identical',
+    });
+
+    const rerun = await writeImageIfChanged(target, raw, { ...DEFAULT_IMAGE_DIFF_OPTIONS, optimizeFile });
+    expect(rerun.status).toBe('unchanged');
   });
 });
 
