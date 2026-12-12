@@ -325,3 +325,114 @@ test('System screen shows failed scheduled backup warning, links to Backups, and
     await page.unroute(origin + '/api/v1/admin/system/overview');
   }
 });
+
+test('shows persistent non-dismissible Insecure HTTP banner across /admin/* for Admins only and renders cleanly across Surfaces and modes', async ({ page, context, browser, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  await post(context, origin, '/admin/users', { ...regularUser, display_name: 'Samira Patel' });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/admin/system');
+  await expect(page.getByTestId('admin-system')).toBeVisible();
+
+  // Loopback HTTP reports insecure_http_warning: false -> neither banner nor Bell alert appears.
+  await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
+  await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
+
+  // When GET /api/v1/meta reports insecure_http_warning: true, Admins see the permanent banner across /admin/*.
+  await page.route(origin + '/api/v1/meta', async (route) => {
+    const upstream = await route.fetch();
+    const json = await upstream.json() as Record<string, unknown>;
+    await route.fulfill({ response: upstream, json: { ...json, insecure_http_warning: true } });
+  });
+
+  try {
+    await page.reload();
+    const banner = page.getByTestId('insecure-http-notice');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('Insecure HTTP');
+    await expect(banner).toContainText('Configure an HTTPS public URL');
+    await expect(banner.getByRole('button')).toHaveCount(0);
+
+    // Persists across other /admin/* routes.
+    await page.getByRole('navigation', { name: 'Admin sections' }).getByRole('link', { name: 'Users & invites' }).click();
+    await expect(page).toHaveURL(origin + '/admin/users');
+    await expect(banner).toBeVisible();
+
+    // Renders cleanly across all 3 Surface styles and both Light/Dark modes without overlap or sideways overflow.
+    await page.goto('/admin/system');
+    await expect(banner).toBeVisible();
+    const borderWidths: Record<string, string> = {};
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
+        const metrics = await page.evaluate(({ nextSurface, nextMode }) => {
+          document.documentElement.dataset.surface = nextSurface;
+          document.documentElement.dataset.mode = nextMode;
+          const header = document.querySelector<HTMLElement>('header.workspace-heading')!;
+          const notice = document.querySelector<HTMLElement>('[data-testid="insecure-http-notice"]')!;
+          const layout = document.querySelector<HTMLElement>('[data-testid="admin-layout"]')!;
+          const headerBox = header.getBoundingClientRect();
+          const noticeBox = notice.getBoundingClientRect();
+          const layoutBox = layout.getBoundingClientRect();
+          const style = getComputedStyle(notice);
+          return {
+            height: noticeBox.height,
+            belowHeader: noticeBox.top >= headerBox.bottom - 1,
+            aboveLayout: noticeBox.bottom <= layoutBox.top + 1,
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+            borderInlineStartWidth: style.borderInlineStartWidth,
+          };
+        }, { nextSurface: surface, nextMode: mode });
+        expect(metrics.height, `${surface}/${mode} banner height`).toBeGreaterThan(20);
+        expect(metrics.belowHeader, `${surface}/${mode} banner sits below Admin header`).toBe(true);
+        expect(metrics.aboveLayout, `${surface}/${mode} banner sits above Admin section layout`).toBe(true);
+        expect(metrics.overflow, `${surface}/${mode} horizontal overflow`).toBeLessThanOrEqual(1);
+        borderWidths[surface] = metrics.borderInlineStartWidth;
+      }
+    }
+    expect(borderWidths.inset).toBe('3px');
+    expect(borderWidths.flat).toBe('2px');
+
+    // Phone viewport (390px): banner remains visible on both /admin list view and /admin/system with zero overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/admin');
+    await expect(banner).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+    await page.goto('/admin/system');
+    await expect(banner).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+
+    // Outside /admin/*, the inline banner does not appear.
+    await page.goto('/drive');
+    await expect(banner).toHaveCount(0);
+  } finally {
+    await page.unroute(origin + '/api/v1/meta');
+  }
+
+  // Non-Admin Users never see the /admin/* banner or the Notification Bell alert, even when insecure_http_warning is true.
+  const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+  try {
+    await blockExternalRequests(userContext, origin);
+    await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
+    const userPage = await userContext.newPage();
+    await userPage.route(origin + '/api/v1/meta', async (route) => {
+      const upstream = await route.fetch();
+      const json = await upstream.json() as Record<string, unknown>;
+      await route.fulfill({ response: upstream, json: { ...json, insecure_http_warning: true } });
+    });
+
+    await userPage.goto('/mail');
+    await expect(userPage.getByTestId('notification-bell')).toBeVisible();
+    await expect(userPage.getByTestId('insecure-http-notice')).toHaveCount(0);
+    await expect(userPage.getByTestId('notification-bell-indicator')).toHaveCount(0);
+    await userPage.getByTestId('notification-bell').click();
+    await expect(userPage.getByTestId('notifications-empty')).toContainText('All caught up');
+    await expect(userPage.getByTestId('notification-insecure-http')).toHaveCount(0);
+
+    await userPage.goto('/admin/system');
+    await expect(userPage).toHaveURL(origin + '/mail');
+    await expect(userPage.getByTestId('insecure-http-notice')).toHaveCount(0);
+    await expect(userPage.getByTestId('notification-bell-indicator')).toHaveCount(0);
+  } finally {
+    await userContext.close();
+  }
+});
