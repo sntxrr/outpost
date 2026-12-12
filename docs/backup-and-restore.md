@@ -97,8 +97,12 @@ Where it is depends on how you set it up:
 
 - **Generated (the default):** the file `master.key` in the data directory.
   Outpost creates it on first start. Until an Admin confirms they saved it,
-  Outpost shows a prompt that lets them download it.
-- **Your own file:** the path in `OUTPOST_MASTER_KEY_FILE`.
+  Outpost shows a prompt that lets them download it. Default fresh installs emit
+  a non-failing `master_key_location` warning in `outpost doctor` until you move
+  the key outside `OUTPOST_DATA_DIR`; Outpost never moves an existing key file
+  automatically.
+- **Your own file (recommended):** the path in `OUTPOST_MASTER_KEY_FILE`, kept
+  outside `OUTPOST_DATA_DIR`.
 - **A setting:** the value of `OUTPOST_MASTER_KEY`.
 
 Copy the generated key out:
@@ -113,6 +117,71 @@ sudo cat /var/lib/outpost/master.key
 
 Keep it in a password manager or another place separate from the database
 archives. Anyone with both can read the saved passwords.
+
+### Keep the Master Key outside the data directory
+
+Even if your backup command excludes `master.key`, a volume snapshot or full
+copy of `OUTPOST_DATA_DIR` can still sweep the key up alongside your database
+archives. Keeping the active key file outside `OUTPOST_DATA_DIR` with
+`OUTPOST_MASTER_KEY_FILE` (or supplying `OUTPOST_MASTER_KEY` from a secret
+manager) separates the two and clears the `master_key_location` warning in
+`outpost doctor`.
+
+**Docker Compose:**
+
+1. Copy the key out of the `outpost-data` volume to a host path outside the
+   volume (for example `/etc/outpost/master.key`), owned by `10001:10001` with
+   mode `0600` (or `0400`):
+
+   ```sh
+   sudo install -d -m 0755 /etc/outpost
+   sudo install -m 0600 -o 10001 -g 10001 /dev/null /etc/outpost/master.key
+   docker compose exec -T outpost cat /var/lib/outpost/master.key | sudo tee /etc/outpost/master.key >/dev/null
+   ```
+
+2. Mount that file read-only outside `/var/lib/outpost` in `docker-compose.yml`
+   and set `OUTPOST_MASTER_KEY_FILE`:
+
+   ```yaml
+   services:
+     outpost:
+       environment:
+         OUTPOST_MASTER_KEY_FILE: "/run/secrets/outpost_master_key"
+       volumes:
+         - outpost-data:/var/lib/outpost
+         - /etc/outpost/master.key:/run/secrets/outpost_master_key:ro
+   ```
+
+3. Apply the change, verify with `outpost doctor`, and remove the old copy
+   inside the volume once `master_key` and `master_key_location` both pass:
+
+   ```sh
+   docker compose up -d
+   docker compose exec outpost outpost doctor
+   docker compose exec outpost rm /var/lib/outpost/master.key
+   ```
+
+**Bare metal with systemd:**
+
+1. Stop Outpost and move `/var/lib/outpost/master.key` into `/etc/outpost/`,
+   owned by `outpost:outpost` with mode `0600`:
+
+   ```sh
+   sudo systemctl stop outpost
+   sudo mv /var/lib/outpost/master.key /etc/outpost/master.key
+   sudo chown outpost:outpost /etc/outpost/master.key
+   sudo chmod 0600 /etc/outpost/master.key
+   ```
+
+2. Add `OUTPOST_MASTER_KEY_FILE=/etc/outpost/master.key` to
+   `/etc/outpost/outpost.env` (for example with
+   `sudoedit /etc/outpost/outpost.env`).
+3. Start Outpost and verify:
+
+   ```sh
+   sudo systemctl start outpost
+   outpost-run doctor
+   ```
 
 After a [Master Key rotation](account-api.md#instance-master-key-rotation),
 save the new key. Keep the old one too, for as long as you keep archives taken
@@ -217,9 +286,11 @@ comparison on start.
 2. Put back the data directory and Storage Backend files from your file
    backup. On bare metal, make them owned by `outpost:outpost`. In Docker, by
    `10001:10001`.
-3. Put back the Master Key: copy `master.key` into the data directory with
-   mode `0600`, owned like the rest, or set `OUTPOST_MASTER_KEY` or
-   `OUTPOST_MASTER_KEY_FILE` as before.
+3. Put back the Master Key: place it outside `OUTPOST_DATA_DIR` with mode
+   `0600` (owned by `outpost:outpost` on bare metal or `10001:10001` in Docker)
+   and set `OUTPOST_MASTER_KEY_FILE`, or set `OUTPOST_MASTER_KEY`. If you still
+   use the default layout, copy `master.key` into the data directory with mode
+   `0600`, owned like the rest.
 4. Restore the newest database archive, as in
    [Roll back on the same machine](#roll-back-on-the-same-machine).
 5. Start Outpost and run `outpost doctor`.
