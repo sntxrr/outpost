@@ -151,16 +151,10 @@ ci-go-vet:
 # The package slow enough to need slicing.
 GO_SLICED_PACKAGE = ./internal/app/
 
-# Every package except the sliced one. The list is made first and checked, so
-# a failed go list stops the job instead of leaving nothing to test.
+# Every package except the sliced one. With SHARD=2/4, runs one slice of the
+# remaining packages; without SHARD, runs all of them.
 ci-go-rest:
-	@all=$$(go list -race ./...) || exit 1; \
-	rest=$$(printf '%s\n' "$$all" | grep -v '/internal/app$$'); \
-	[ -n "$$rest" ] || { echo "ci-go-rest: no packages to test" >&2; exit 1; }; \
-	[ "$$(printf '%s\n' "$$all" | wc -l)" -eq "$$(( $$(printf '%s\n' "$$rest" | wc -l) + 1 ))" ] || \
-		{ echo "ci-go-rest: expected to leave out exactly one package, internal/app" >&2; exit 1; }; \
-	echo "go test $(GO_RACE_FLAGS) -json -timeout=30m <every package but internal/app>"; \
-	go test $(GO_RACE_FLAGS) -json -timeout=30m $$rest
+	scripts/go-test-shard --packages --exclude /internal/app $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m
 
 # One slice of internal/app: make ci-go-app SHARD=2/4.
 ci-go-app:
