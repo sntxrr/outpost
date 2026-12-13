@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
 import type { components } from '../src/api/schema';
-import { admin, connectLocalBridgeMailAccount, expect, post, test, type FakeMailServer } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, pickDate, pickTime, post, test, type FakeMailServer } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -549,10 +549,10 @@ test('proposes a new time from Mail and handles incoming counter-proposals and d
   await expect(form.getByRole('radio', { name: 'Maybe' })).toBeChecked();
 
   // Changing Start auto-shifts End by the original 1-hour duration.
-  const startInput = form.getByLabel('Start', { exact: true });
-  const endInput = form.getByLabel('End', { exact: true });
-  await startInput.fill('2030-01-15T17:00');
-  await expect(endInput).toHaveValue(/^2030-01-15T18:00/);
+  await pickDate(form.getByTestId('counter-proposal-start-date'), '2030-01-15');
+  await pickTime(form.getByTestId('counter-proposal-start-time'), '17:00');
+  await expect(form.getByTestId('counter-proposal-end-date')).toHaveAttribute('data-value', '2030-01-15');
+  await expect(form.getByTestId('counter-proposal-end-time')).toHaveAttribute('data-value', '18:00');
   await form.getByRole('radio', { name: 'Decline' }).check();
   await form.getByLabel('Note (optional)').fill('Two hours later works better.');
   await form.getByRole('button', { name: 'Send proposal', exact: true }).click();

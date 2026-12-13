@@ -164,8 +164,12 @@ test('adds an email to Calendar with a private Linked Email (not in Description/
   await expect(formLinkedEmail).toContainText('Re: Quarterly design review');
   await expect(formLinkedEmail).toContainText('Bob Sato');
 
-  const startValue = await dialog.getByLabel('Start', { exact: true }).inputValue();
-  const endValue = await dialog.getByLabel('End', { exact: true }).inputValue();
+  const startDate = await dialog.getByTestId('calendar-event-start-date').getAttribute('data-value');
+  const startTime = await dialog.getByTestId('calendar-event-start-time').getAttribute('data-value');
+  const endDate = await dialog.getByTestId('calendar-event-end-date').getAttribute('data-value');
+  const endTime = await dialog.getByTestId('calendar-event-end-time').getAttribute('data-value');
+  const startValue = `${startDate}T${startTime}`;
+  const endValue = `${endDate}T${endTime}`;
   const validRanges = [
     expectedNextWholeHour(beforeClick, 'America/New_York'),
     expectedNextWholeHour(afterOpen, 'America/New_York'),
@@ -852,8 +856,10 @@ test('infers date/time, conferencing and fallback links, and labeled location on
 
   await expect(dialog.getByLabel('Event title')).toHaveValue('Architecture sync');
   await expect(dialog.getByLabel('All day')).not.toBeChecked();
-  expect((await dialog.getByLabel('Start', { exact: true }).inputValue()).slice(0, 16)).toBe('2026-12-15T07:00');
-  expect((await dialog.getByLabel('End', { exact: true }).inputValue()).slice(0, 16)).toBe('2026-12-15T08:30');
+  await expect(dialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2026-12-15');
+  await expect(dialog.getByTestId('calendar-event-start-time')).toHaveAttribute('data-value', '07:00');
+  await expect(dialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2026-12-15');
+  await expect(dialog.getByTestId('calendar-event-end-time')).toHaveAttribute('data-value', '08:30');
   await expect(dialog.getByLabel('Event time zone')).toHaveAttribute('aria-description', 'America/Los_Angeles');
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('https://us02web.zoom.us/j/81234567890');
   await expect(dialog.getByLabel('Location')).toHaveValue('Building 2, Room 305');
@@ -935,8 +941,8 @@ test('infers date/time, conferencing and fallback links, and labeled location on
   await expect(dialog).toBeVisible();
   await expect(dialog.getByTestId('calendar-inferred-hint')).toBeVisible();
   await expect(dialog.getByLabel('All day')).toBeChecked();
-  await expect(dialog.getByLabel('Start', { exact: true })).toHaveValue('2026-12-20');
-  await expect(dialog.getByLabel('End', { exact: true })).toHaveValue('2026-12-21');
+  await expect(dialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2026-12-20');
+  await expect(dialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2026-12-21');
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('https://events.example.com/2026-summit');
   await expect(dialog.getByLabel('Location')).toHaveValue('');
   await expect(dialog.getByLabel('Description')).toHaveValue('');
@@ -958,8 +964,8 @@ test('infers date/time, conferencing and fallback links, and labeled location on
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('');
   await expect(dialog.getByLabel('Location')).toHaveValue('');
   await expect(dialog.getByLabel('Description')).toHaveValue('');
-  const plainStart = await dialog.getByLabel('Start', { exact: true }).inputValue();
-  const plainEnd = await dialog.getByLabel('End', { exact: true }).inputValue();
+  const plainStart = `${await dialog.getByTestId('calendar-event-start-date').getAttribute('data-value')}T${await dialog.getByTestId('calendar-event-start-time').getAttribute('data-value')}`;
+  const plainEnd = `${await dialog.getByTestId('calendar-event-end-date').getAttribute('data-value')}T${await dialog.getByTestId('calendar-event-end-time').getAttribute('data-value')}`;
   expect([
     expectedNextWholeHour(beforePlain, 'America/Los_Angeles'),
     expectedNextWholeHour(afterPlain, 'America/Los_Angeles'),
