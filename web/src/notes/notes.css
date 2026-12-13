@@ -995,73 +995,6 @@
     color: var(--status-err);
   }
 
-  /* Tags opens with the same chevron as a folder. */
-  .notes-tag-browser > summary {
-    @apply flex cursor-pointer items-center rounded-md pe-1.5 text-sm;
-    min-block-size: 1.6875rem;
-    padding-block: 0.1875rem;
-    list-style: none;
-    color: var(--text-secondary);
-  }
-
-  .notes-tag-browser > summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .notes-tag-chevron {
-    @apply grid size-6 shrink-0 place-items-center;
-    color: var(--text-muted);
-  }
-
-  @media (pointer: coarse) {
-    .notes-tag-browser > summary {
-      min-block-size: var(--control-size);
-    }
-
-    .notes-tag-chevron {
-      inline-size: var(--control-size);
-      block-size: var(--control-size);
-    }
-  }
-
-  .notes-tag-browser[open] .notes-tag-chevron svg {
-    transform: rotate(90deg);
-  }
-
-  @media (hover: hover) {
-    .notes-tag-browser > summary:hover {
-      background: var(--bg-hover);
-      color: var(--text-primary);
-    }
-  }
-
-  .notes-tag-pills {
-    @apply flex flex-wrap items-center gap-1.5 px-1.5 pt-1.5 pb-1;
-  }
-
-  .notes-tag-pill-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .notes-tag-pill-count {
-    font-size: 0.6875rem;
-    font-variant-numeric: tabular-nums;
-    opacity: 0.72;
-    flex: none;
-  }
-
-  .notes-tag-pill[aria-pressed="true"] .notes-tag-pill-count {
-    color: var(--accent-text);
-    opacity: 0.85;
-  }
-
-  .notes-tag-actions {
-    @apply flex flex-wrap items-center gap-2 px-1.5 pt-1;
-  }
-
-  .notes-tag-toggle,
   .notes-search-clear-tags {
     @apply rounded-md px-1.5 py-0.5 text-xs font-medium;
     color: var(--text-secondary);
@@ -1069,16 +1002,10 @@
   }
 
   @media (hover: hover) {
-    .notes-tag-toggle:hover:not(:disabled),
     .notes-search-clear-tags:hover:not(:disabled) {
       background: var(--bg-hover);
       color: var(--text-primary);
     }
-  }
-
-  .notes-tag-toggle:disabled {
-    opacity: 0.55;
-    cursor: default;
   }
 
   .notes-search-tag-chip {
@@ -1091,12 +1018,6 @@
   }
 
   @media (pointer: coarse) {
-    .notes-tag-pill {
-      min-block-size: 2rem;
-      padding-inline: 0.625rem;
-    }
-
-    .notes-tag-toggle,
     .notes-search-clear-tags {
       min-block-size: 2rem;
     }

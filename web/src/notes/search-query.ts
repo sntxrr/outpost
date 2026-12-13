@@ -1,7 +1,11 @@
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components, operations } from '../api/schema';
-import { normalizeCanonicalTag } from './inline-tags';
+import {
+  MAX_TAG_FILTER_TAGS,
+  normalizeCanonicalTag,
+  toggleTagSelection,
+} from '../lib/tags';
 
 type SearchQuery = NonNullable<operations['searchNotes']['parameters']['query']>;
 export type NoteSearchSort = NonNullable<SearchQuery['sort']>;
@@ -11,7 +15,7 @@ export async function searchNotesRequest(query: SearchQuery, signal: AbortSignal
   return requireData(await apiClient.GET('/api/v1/notes/search', { signal, params: { query } }));
 }
 
-export const MAX_NOTE_SEARCH_TAGS = 20;
+export const MAX_NOTE_SEARCH_TAGS = MAX_TAG_FILTER_TAGS;
 
 /**
  * Mirrors Go `notemeta.NormalizeTag`: strips leading `#`, validates segments
@@ -68,15 +72,7 @@ export function validateNoteSearch(search: Record<string, unknown>): NoteSearchP
 }
 
 export function toggleNoteSearchTag(current: readonly string[] | undefined, tag: string): string[] | undefined {
-  const norm = normalizeNoteSearchTag(tag);
-  if (!norm) return current && current.length > 0 ? [...current] : undefined;
-  const list = current ?? [];
-  if (list.includes(norm)) {
-    const next = list.filter((item) => item !== norm);
-    return next.length > 0 ? next : undefined;
-  }
-  if (list.length >= MAX_NOTE_SEARCH_TAGS) return [...list];
-  return [...list, norm];
+  return toggleTagSelection(current, tag, MAX_NOTE_SEARCH_TAGS);
 }
 
 export function isNoteSearchActive(params: NoteSearchParams): boolean {
