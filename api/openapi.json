@@ -6886,6 +6886,15 @@
             "description": "True when the provider automatically saves sent mail so Outpost skips appending to Sent.",
             "type": "boolean"
           },
+          "search_all_mail": {
+            "description": "True when Outpost indexes plain text for older IMAP messages so full-text and semantic search find them without keeping raw copies on disk.",
+            "type": "boolean"
+          },
+          "search_archive": {
+            "$ref": "#/components/schemas/MailAccountSearchArchive",
+            "description": "Read-only full-history mail search archive progress, for IMAP accounts only.",
+            "readOnly": true
+          },
           "smtp_host": {
             "type": "string"
           },
@@ -6949,6 +6958,7 @@
           "has_smtp",
           "saves_sent_mail",
           "local_copy_window",
+          "search_all_mail",
           "include_in_all_inboxes",
           "plain_text_default",
           "smtp_max_message_bytes",
@@ -6957,6 +6967,40 @@
           "created_at",
           "updated_at",
           "etag"
+        ],
+        "type": "object"
+      },
+      "MailAccountSearchArchive": {
+        "additionalProperties": false,
+        "properties": {
+          "indexed_count": {
+            "description": "Number of older messages indexed for search in the current run.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "description": "Current full-history mail search archive state.",
+            "enum": [
+              "idle",
+              "running",
+              "paused",
+              "completed",
+              "purging"
+            ],
+            "type": "string"
+          },
+          "total_count": {
+            "description": "Estimated total older messages to index for search in the current run.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "indexed_count",
+          "total_count"
         ],
         "type": "object"
       },
@@ -18205,6 +18249,10 @@
           },
           "saves_sent_mail": {
             "description": "Updated provider auto-saves-sent-mail setting.",
+            "type": "boolean"
+          },
+          "search_all_mail": {
+            "description": "Whether Outpost indexes plain text for older IMAP messages so full-text and semantic search find them without storing raw copies on disk. Rejected for POP3 accounts.",
             "type": "boolean"
           },
           "tls_pinned_cert_pem": {

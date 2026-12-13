@@ -57,26 +57,51 @@ WHERE workspace_id = sqlc.arg(workspace_id) AND sha256 = sqlc.arg(sha256);
 
 -- name: ListMailMessagesNeedingBody :many
 -- The newest messages of an account, inside its local-copy window, whose
--- body has not been downloaded yet. Only messages of the folder's current
--- UIDVALIDITY can be fetched by UID. Messages over the blob size cap are
--- never stored, so they are left out rather than downloaded every run.
--- Evicted bodies keep body_fetched = 1 and download again only when opened.
-SELECT m.id, m.folder_id, f.imap_name AS folder_imap_name, m.uidvalidity, m.uid, m.received_at
-FROM mail_messages m
-JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
-WHERE m.workspace_id = sqlc.arg(workspace_id)
-  AND m.mail_account_id = sqlc.arg(mail_account_id)
-  AND m.body_fetched = 0
-  AND m.received_at >= sqlc.arg(received_since)
-  AND m.size_bytes <= sqlc.arg(max_size_bytes)
-  AND m.uidvalidity = f.uidvalidity
-  AND f.selectable = 1
-ORDER BY m.received_at DESC, m.id DESC
+-- full raw body has not been downloaded yet (including archived_text = 1 rows
+-- covered after widening local_copy_window). Split into two disjoint indexed
+-- branches (body_fetched = 0 via idx_mail_messages_account_body and
+-- archived_text = 1 via partial idx_mail_messages_account_archived_text) so
+-- SQLite avoids an unindexed OR scan. Evicted non-archived bodies keep
+-- body_fetched = 1 and archived_text = 0 and download again only when opened.
+SELECT id, folder_id, folder_imap_name, uidvalidity, uid, received_at
+FROM (
+    SELECT m.id, m.folder_id, f.imap_name AS folder_imap_name, m.uidvalidity, m.uid, m.received_at
+    FROM mail_messages m
+    JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+    WHERE m.workspace_id = sqlc.arg(workspace_id)
+      AND m.mail_account_id = sqlc.arg(mail_account_id)
+      AND m.body_fetched = 0
+      AND m.received_at >= sqlc.arg(received_since)
+      AND m.size_bytes <= sqlc.arg(max_size_bytes)
+      AND m.uidvalidity = f.uidvalidity
+      AND f.selectable = 1
+    ORDER BY m.received_at DESC, m.id DESC
+    LIMIT sqlc.arg(page_size)
+)
+UNION ALL
+SELECT id, folder_id, folder_imap_name, uidvalidity, uid, received_at
+FROM (
+    SELECT m.id, m.folder_id, f.imap_name AS folder_imap_name, m.uidvalidity, m.uid, m.received_at
+    FROM mail_messages m
+    JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+    WHERE m.workspace_id = sqlc.arg(workspace_id)
+      AND m.mail_account_id = sqlc.arg(mail_account_id)
+      AND m.body_fetched = 1
+      AND m.archived_text = 1
+      AND m.received_at >= sqlc.arg(received_since)
+      AND m.size_bytes <= sqlc.arg(max_size_bytes)
+      AND m.uidvalidity = f.uidvalidity
+      AND f.selectable = 1
+    ORDER BY m.received_at DESC, m.id DESC
+    LIMIT sqlc.arg(page_size)
+)
+ORDER BY received_at DESC, id DESC
 LIMIT sqlc.arg(page_size);
 
 -- name: SetMailMessageBody :execrows
 -- Stores a downloaded body on a message, unless the message was replaced
--- (a new UIDVALIDITY) while the body was downloading.
+-- (a new UIDVALIDITY) while the body was downloading. Clears archived_text
+-- because the message now has a real cached raw copy.
 UPDATE mail_messages
 SET snippet = sqlc.arg(snippet),
     text_body = sqlc.arg(text_body),
@@ -87,6 +112,7 @@ SET snippet = sqlc.arg(snippet),
     list_id = CASE WHEN mail_messages.list_id = '' THEN sqlc.arg(list_id) ELSE mail_messages.list_id END,
     list_unsubscribe = CASE WHEN mail_messages.list_unsubscribe = '' THEN sqlc.arg(list_unsubscribe) ELSE mail_messages.list_unsubscribe END,
     body_fetched = 1,
+    archived_text = 0,
     version = version + 1,
     updated_at = sqlc.arg(updated_at)
 WHERE workspace_id = sqlc.arg(workspace_id)

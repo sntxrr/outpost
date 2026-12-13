@@ -31,6 +31,7 @@ function account(overrides: Partial<MailAccount> & { id: string; name: string; e
     has_pinned_cert: false,
     state: 'ready',
     local_copy_window: '90d',
+    search_all_mail: false,
     include_in_all_inboxes: true,
     plain_text_default: false,
     etag: '"1"',

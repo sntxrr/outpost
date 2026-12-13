@@ -239,26 +239,48 @@ func (q *Queries) ListMailBlobsOutsideWindow(ctx context.Context, arg ListMailBl
 }
 
 const listMailMessagesNeedingBody = `-- name: ListMailMessagesNeedingBody :many
-SELECT m.id, m.folder_id, f.imap_name AS folder_imap_name, m.uidvalidity, m.uid, m.received_at
-FROM mail_messages m
-JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
-WHERE m.workspace_id = ?1
-  AND m.mail_account_id = ?2
-  AND m.body_fetched = 0
-  AND m.received_at >= ?3
-  AND m.size_bytes <= ?4
-  AND m.uidvalidity = f.uidvalidity
-  AND f.selectable = 1
-ORDER BY m.received_at DESC, m.id DESC
-LIMIT ?5
+SELECT id, folder_id, folder_imap_name, uidvalidity, uid, received_at
+FROM (
+    SELECT m.id, m.folder_id, f.imap_name AS folder_imap_name, m.uidvalidity, m.uid, m.received_at
+    FROM mail_messages m
+    JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+    WHERE m.workspace_id = ?2
+      AND m.mail_account_id = ?3
+      AND m.body_fetched = 0
+      AND m.received_at >= ?4
+      AND m.size_bytes <= ?5
+      AND m.uidvalidity = f.uidvalidity
+      AND f.selectable = 1
+    ORDER BY m.received_at DESC, m.id DESC
+    LIMIT ?1
+)
+UNION ALL
+SELECT id, folder_id, folder_imap_name, uidvalidity, uid, received_at
+FROM (
+    SELECT m.id, m.folder_id, f.imap_name AS folder_imap_name, m.uidvalidity, m.uid, m.received_at
+    FROM mail_messages m
+    JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+    WHERE m.workspace_id = ?2
+      AND m.mail_account_id = ?3
+      AND m.body_fetched = 1
+      AND m.archived_text = 1
+      AND m.received_at >= ?4
+      AND m.size_bytes <= ?5
+      AND m.uidvalidity = f.uidvalidity
+      AND f.selectable = 1
+    ORDER BY m.received_at DESC, m.id DESC
+    LIMIT ?1
+)
+ORDER BY received_at DESC, id DESC
+LIMIT ?1
 `
 
 type ListMailMessagesNeedingBodyParams struct {
+	PageSize      int64  `json:"page_size"`
 	WorkspaceID   string `json:"workspace_id"`
 	MailAccountID string `json:"mail_account_id"`
 	ReceivedSince string `json:"received_since"`
 	MaxSizeBytes  int64  `json:"max_size_bytes"`
-	PageSize      int64  `json:"page_size"`
 }
 
 type ListMailMessagesNeedingBodyRow struct {
@@ -271,17 +293,19 @@ type ListMailMessagesNeedingBodyRow struct {
 }
 
 // The newest messages of an account, inside its local-copy window, whose
-// body has not been downloaded yet. Only messages of the folder's current
-// UIDVALIDITY can be fetched by UID. Messages over the blob size cap are
-// never stored, so they are left out rather than downloaded every run.
-// Evicted bodies keep body_fetched = 1 and download again only when opened.
+// full raw body has not been downloaded yet (including archived_text = 1 rows
+// covered after widening local_copy_window). Split into two disjoint indexed
+// branches (body_fetched = 0 via idx_mail_messages_account_body and
+// archived_text = 1 via partial idx_mail_messages_account_archived_text) so
+// SQLite avoids an unindexed OR scan. Evicted non-archived bodies keep
+// body_fetched = 1 and archived_text = 0 and download again only when opened.
 func (q *Queries) ListMailMessagesNeedingBody(ctx context.Context, arg ListMailMessagesNeedingBodyParams) ([]ListMailMessagesNeedingBodyRow, error) {
 	rows, err := q.db.QueryContext(ctx, listMailMessagesNeedingBody,
+		arg.PageSize,
 		arg.WorkspaceID,
 		arg.MailAccountID,
 		arg.ReceivedSince,
 		arg.MaxSizeBytes,
-		arg.PageSize,
 	)
 	if err != nil {
 		return nil, err
@@ -342,6 +366,7 @@ SET snippet = ?1,
     list_id = CASE WHEN mail_messages.list_id = '' THEN ?7 ELSE mail_messages.list_id END,
     list_unsubscribe = CASE WHEN mail_messages.list_unsubscribe = '' THEN ?8 ELSE mail_messages.list_unsubscribe END,
     body_fetched = 1,
+    archived_text = 0,
     version = version + 1,
     updated_at = ?9
 WHERE workspace_id = ?10
@@ -367,7 +392,8 @@ type SetMailMessageBodyParams struct {
 }
 
 // Stores a downloaded body on a message, unless the message was replaced
-// (a new UIDVALIDITY) while the body was downloading.
+// (a new UIDVALIDITY) while the body was downloading. Clears archived_text
+// because the message now has a real cached raw copy.
 func (q *Queries) SetMailMessageBody(ctx context.Context, arg SetMailMessageBodyParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setMailMessageBody,
 		arg.Snippet,

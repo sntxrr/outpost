@@ -268,6 +268,7 @@ ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     has_html = CASE WHEN excluded.body_fetched = 1 OR mail_messages.body_fetched = 0 THEN excluded.has_html ELSE mail_messages.has_html END,
     raw_blob_sha256 = CASE WHEN excluded.body_fetched = 1 OR mail_messages.body_fetched = 0 THEN excluded.raw_blob_sha256 ELSE mail_messages.raw_blob_sha256 END,
     body_fetched = max(excluded.body_fetched, mail_messages.body_fetched),
+    archived_text = CASE WHEN excluded.body_fetched = 1 THEN 0 ELSE mail_messages.archived_text END,
     auth_dmarc_pass = excluded.auth_dmarc_pass,
     auth_bimi_selector = excluded.auth_bimi_selector,
     auth_sender_verified = excluded.auth_sender_verified,
