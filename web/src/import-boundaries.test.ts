@@ -207,6 +207,13 @@ describe('static runtime import boundaries', () => {
     const drawer = collectGraph('workbench/workbench-drawer.tsx');
     expect(drawer.local.filter((f) => /^notes\/(markdown-editor\.tsx|notes\.css)$/.test(f))).toEqual([]);
     expect(drawer.external.filter((pkg) => pkg.startsWith('@codemirror/'))).toEqual([]);
+
+    for (const entry of ['notes/editor-buffer.ts', 'notes/markdown-editor.tsx', 'notes/note-editor-pane.tsx']) {
+      expect(
+        collectGraph(entry).local.filter((f) => f === 'workbench/workbench-drawer.tsx'),
+        `${entry} imports lazy Workbench drawer bundle`,
+      ).toEqual([]);
+    }
   });
 
   it('keeps card-primitives, linked-tasks, Mail, and Drive link-pickers free of eager Drive/DnD bundles', () => {

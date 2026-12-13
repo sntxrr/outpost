@@ -153,7 +153,7 @@ export function NotesScratchpadPane({ userID, back }: NotesScratchpadPaneProps) 
   }
 
   return (
-    <section className="work-surface notes-editor-surface" aria-label="Scratchpad" data-testid="notes-scratchpad-pane">
+    <section className="work-surface notes-editor-surface" aria-label="Scratchpad" data-testid="notes-scratchpad-pane" tabIndex={-1}>
       <PillarBar className="notes-editor-header">
         <div className="notes-editor-meta">
           {back && (

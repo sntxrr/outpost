@@ -1673,3 +1673,109 @@ test('docked Workbench folds Notes folder sidebar via #workspace-main container 
   await expect(foldersPane).toBeVisible();
   await expect(folderPickerTrigger).toHaveCount(0);
 });
+
+test('Workbench Escape closes immediately from toggle and floating Scratchpad, blurs docked Scratchpad, and restores focus from TaskDialogHost', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const colsRes = await context.request.get(`${origin}/api/v1/tasks/columns`);
+  await expect(colsRes).toBeOK();
+  const cols = ((await colsRes.json()) as { items: Array<{ id: string; role?: string }> }).items;
+  const inboxID = cols.find((c) => c.role === 'inbox')!.id;
+  const task = (await post(context, origin, '/tasks', {
+    title: 'Workbench Escape Task',
+    column_id: inboxID,
+  })) as { id: string; ref: string };
+
+  await page.goto('/calendar');
+  const toggle = page.getByTestId('workbench-toggle');
+  const drawer = page.getByTestId('workbench-drawer');
+  const shortcutGuide = page.getByTestId('shortcut-guide');
+  await expect(toggle).toBeVisible();
+
+  // 1. Clicking workbench-toggle and immediately pressing Escape closes floating Workbench and keeps toggle focused.
+  await toggle.click();
+  await expect(drawer).toBeVisible();
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+
+  // 2. Floating Workbench Scratchpad: inner emoji popup consumes Escape first; plain Escape closes floating drawer in one press.
+  await toggle.click();
+  await expect(drawer).toBeVisible();
+  await page.getByTestId('workbench-tab-scratchpad').click();
+  const scratchPanel = page.getByTestId('workbench-scratchpad');
+  const scratchEditor = page.getByTestId('workbench-scratchpad-editor').locator('.cm-content');
+  await expect(scratchEditor).toBeVisible();
+  await scratchEditor.click();
+  await page.keyboard.type(':rocket');
+  const emojiMenu = page.getByTestId('emoji-shortcode-menu');
+  await expect(emojiMenu).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(emojiMenu).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(scratchEditor).toBeFocused();
+
+  await page.keyboard.type(' floating note');
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+
+  // Closing via the close button also restores focus to workbench-toggle.
+  await toggle.click();
+  await expect(drawer).toBeVisible();
+  await page.getByTestId('workbench-close').click();
+  await expect(drawer).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+
+  // 3. Docked Workbench Scratchpad: Escape blurs CodeMirror without closing Workbench so ? works, and further Escape stays swallowed.
+  await toggle.click();
+  await expect(drawer).toBeVisible();
+  await page.getByTestId('workbench-pin').click();
+  await expect(drawer).toHaveAttribute('data-docked', 'true');
+  await expect(scratchEditor).toBeVisible();
+  await scratchEditor.click();
+  await page.keyboard.type(' docked');
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeVisible();
+  await expect(scratchEditor).not.toBeFocused();
+  await expect(scratchPanel).toBeFocused();
+
+  await page.keyboard.press('?');
+  await expect(shortcutGuide).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(shortcutGuide).toHaveCount(0);
+
+  await scratchPanel.focus();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeVisible();
+
+  // 4. Opening TaskDialogHost from Workbench: single Escape from description closes dialog and restores focus to the Workbench row.
+  await page.getByTestId('workbench-pin').click();
+  await expect(drawer).not.toHaveAttribute('data-docked', 'true');
+  await page.getByTestId('workbench-tab-tasks').click();
+  const rowBtn = page.getByTestId(`workbench-task-open-${task.ref}`);
+  await expect(rowBtn).toBeVisible();
+  await rowBtn.click();
+
+  const taskDialog = page.getByTestId('task-dialog');
+  await expect(taskDialog).toBeVisible();
+  const taskDesc = taskDialog.getByTestId('task-dialog-description').getByRole('textbox', { name: 'Description' });
+  await taskDesc.click();
+  await page.keyboard.type(' description from workbench');
+  await page.keyboard.press('Escape');
+  await expect(taskDialog).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(rowBtn).toBeFocused();
+
+  // One more Escape closes floating Workbench and returns focus to workbench-toggle.
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+});

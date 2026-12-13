@@ -181,11 +181,13 @@ function isPhoneViewport(): boolean {
 /**
  * Moves focus out of Workbench before it closes (whether via Ctrl+], Esc, or
  * the close button) so unmounting the drawer never drops focus onto `<body>`.
+ * When `force` is true (explicit close via Escape or the close button), always
+ * returns focus to `workbench-toggle` (falling back to `#workspace-main`).
  */
-export function restoreFocusFromWorkbench(): void {
+export function restoreFocusFromWorkbench(force = false): void {
   if (typeof document === 'undefined') return;
   const active = document.activeElement;
-  if (!active || typeof active.closest !== 'function' || !active.closest('[data-workbench]')) {
+  if (!force && (!active || typeof active.closest !== 'function' || !active.closest('[data-workbench]'))) {
     return;
   }
   const toggle = document.querySelector<HTMLElement>('[data-testid="workbench-toggle"]');
@@ -270,6 +272,11 @@ export interface WorkbenchPinStorageOptions {
   storage?: Pick<Storage, 'setItem' | 'removeItem'> | null;
 }
 
+export interface WorkbenchCloseOptions extends WorkbenchPinStorageOptions {
+  /** Explicitly return focus to `workbench-toggle` even if activeElement left the drawer. */
+  restoreFocus?: boolean;
+}
+
 interface WorkbenchStoreState {
   userID: string | null;
   open: boolean;
@@ -291,7 +298,7 @@ interface WorkbenchStoreState {
   setPinned: (pinned: boolean, options?: WorkbenchPinStorageOptions) => void;
   togglePinned: (options?: WorkbenchPinStorageOptions) => void;
   openWorkbench: (tab?: WorkbenchTab, options?: WorkbenchPinStorageOptions) => void;
-  closeWorkbench: (options?: WorkbenchPinStorageOptions) => void;
+  closeWorkbench: (options?: WorkbenchCloseOptions) => void;
   toggle: (phone?: boolean, options?: WorkbenchPinStorageOptions) => void;
   setActiveTab: (tab: WorkbenchTab) => void;
   setWidth: (width: number, options?: SetWorkbenchWidthOptions) => void;
@@ -399,7 +406,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
       }));
     },
     closeWorkbench: (options) => {
-      if (get().open) restoreFocusFromWorkbench();
+      if (get().open) restoreFocusFromWorkbench(Boolean(options?.restoreFocus));
       persistPinnedOpenIfPinned(false, options);
       set({ open: false });
     },

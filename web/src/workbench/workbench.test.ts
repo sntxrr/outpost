@@ -427,6 +427,41 @@ describe('workbench store & helpers', () => {
     for (const part of queriedSelector.split(',').map((s) => s.trim())) {
       expect(part.startsWith('[data-workbench]'), `unscoped inner overlay selector: ${part}`).toBe(true);
     }
+
+    // Window-level floating Escape closes immediately when focus sits on workbench-toggle,
+    // stays passthrough when focus is outside Workbench (e.g. #workspace-main) or docked,
+    // and respects active modal dialogs / pillar switcher / shortcut guide.
+    const toggleTarget = {
+      closest: (sel: string) => (sel.includes('[data-testid="workbench-toggle"]') ? {} : null),
+    } as unknown as EventTarget;
+    const scratchpadContentTarget = {
+      closest: (sel: string) => (sel.includes('[data-workbench]') ? {} : null),
+    } as unknown as EventTarget;
+    const mainPageTarget = { closest: () => null } as unknown as EventTarget;
+
+    expect(workbenchEscapeAction({ ...baseEvent, target: toggleTarget }, { docked: false, fromWindow: true, doc: emptyDoc })).toBe('close');
+    expect(workbenchEscapeAction({ ...baseEvent, target: toggleTarget }, { docked: true, fromWindow: true, doc: emptyDoc })).toBe('passthrough');
+    expect(workbenchEscapeAction({ ...baseEvent, target: mainPageTarget }, { docked: false, fromWindow: true, doc: emptyDoc })).toBe('passthrough');
+
+    const modalDialogDoc = {
+      querySelector: (selector: string) => (selector.includes('dialog[open]') && !selector.startsWith('[data-workbench]') ? ({} as Element) : null),
+    };
+    const shortcutGuideDoc = {
+      querySelector: (selector: string) => (selector.includes('[data-testid="shortcut-guide"]') ? ({} as Element) : null),
+    };
+    expect(workbenchEscapeAction({ ...baseEvent, target: toggleTarget }, { docked: false, fromWindow: true, doc: modalDialogDoc })).toBe('passthrough');
+    expect(workbenchEscapeAction({ ...baseEvent, target: toggleTarget }, { docked: false, fromWindow: true, doc: shortcutGuideDoc })).toBe('passthrough');
+    expect(workbenchEscapeAction({ ...baseEvent, target: toggleTarget }, { docked: false, fromWindow: true, doc: overlayDoc })).toBe('passthrough');
+
+    // Floating and docked Workbench Scratchpad CodeMirror Escape:
+    // unhandled Escape closes when floating and swallows when docked; consumed Escape
+    // (open autocomplete/emoji/selection toolbar -> defaultPrevented) passes through in both.
+    expect(workbenchEscapeAction({ ...baseEvent, target: scratchpadContentTarget }, { docked: false, doc: emptyDoc })).toBe('close');
+    expect(workbenchEscapeAction({ ...baseEvent, target: scratchpadContentTarget }, { docked: true, doc: emptyDoc })).toBe('swallow');
+    expect(workbenchEscapeAction({ ...baseEvent, target: scratchpadContentTarget, defaultPrevented: true }, { docked: false, doc: emptyDoc })).toBe('passthrough');
+    expect(workbenchEscapeAction({ ...baseEvent, target: scratchpadContentTarget, defaultPrevented: true }, { docked: true, doc: emptyDoc })).toBe('passthrough');
+    expect(workbenchEscapeAction({ ...baseEvent, target: scratchpadContentTarget }, { docked: false, doc: overlayDoc })).toBe('passthrough');
+    expect(workbenchEscapeAction({ ...baseEvent, target: scratchpadContentTarget }, { docked: true, doc: overlayDoc })).toBe('passthrough');
   });
 });
 

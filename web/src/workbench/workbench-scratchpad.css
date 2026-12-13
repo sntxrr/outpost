@@ -9,6 +9,10 @@
     overflow: hidden;
   }
 
+  .workbench-scratchpad-panel:focus {
+    outline: none;
+  }
+
   .workbench-scratchpad-toolbar {
     display: flex;
     flex-shrink: 0;

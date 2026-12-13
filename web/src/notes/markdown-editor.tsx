@@ -1,6 +1,5 @@
 import {
   autocompletion,
-  completionStatus,
   pickedCompletion,
   type Completion,
   type CompletionSource,
@@ -39,6 +38,7 @@ import { canCompleteInMarkdown } from './attachment-actions';
 import { AttachmentPicker } from './attachment-picker';
 import {
   concealedFrontmatterMinPos,
+  createEditorEscapeExtension,
   createMarkdownEditorState,
   createRawExtension,
   createStyledExtension,
@@ -64,6 +64,7 @@ import { idleSourceDecorations, revealSource } from './idle-source';
 import { openItemLink, resolveItemLink, type WorkspaceCapabilities } from './item-link-api';
 import {
   completeItemLink,
+  guardedCompletionKeymap,
   itemLinkAutocompleteScope,
   notesAutocompletion,
   noteWikilinkStem,
@@ -539,23 +540,17 @@ export function createStandaloneMarkdownState({
     tooltips({ position: 'fixed' }),
     enableItemLinks
       ? notesAutocompletion([completeStandaloneWikilink, completeItemLink])
-      : autocompletion({ override: [completeStandaloneWikilink], interactionDelay: 0 }),
+      : [
+          autocompletion({ override: [completeStandaloneWikilink], defaultKeymap: false, interactionDelay: 0 }),
+          guardedCompletionKeymap,
+        ],
     emojiShortcodeExtension({ canComplete: canCompleteInMarkdown }),
     standaloneWikilinkWidgets,
     keymap.of([
       ...editorDefaultKeymap,
       ...historyKeymap,
     ]),
-    EditorView.domEventHandlers({
-      keydown(event, view) {
-        // Keep Escape inside CodeMirror while autocomplete is open so a parent
-        // modal <dialog> does not close on the same keystroke.
-        if (event.key === 'Escape' && completionStatus(view.state) !== null) {
-          event.stopPropagation();
-        }
-        return false;
-      },
-    }),
+    createEditorEscapeExtension(surface === 'task' ? 'dialog' : surface === 'workbench' ? 'workbench' : 'pane'),
     ...(onBlur
       ? [
           ViewPlugin.fromClass(class {
@@ -1403,7 +1398,7 @@ function NoteMarkdownEditor({
       ),
     });
 
-    if (hadEditorFocus && mode === 'raw') {
+    if (hadEditorFocus) {
       view.focus();
     }
   }, [mode, openTemplate]);

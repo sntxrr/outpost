@@ -1039,4 +1039,129 @@ test('Escape closes only the :shortcode: menu inside a Task dialog description w
   await page.keyboard.press('Tab');
   await expect(menu).toHaveCount(0);
   await expect(description).toContainText(':rocket 🔥');
+
+  // Typing plain text (no autocomplete/shortcode popup open) lets a single Escape close the Task dialog immediately.
+  await page.keyboard.type(' extra desc');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
+test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad, and Drive without trashing, and Raw/Styled toggles keep editor focus', async ({ page, context, origin, dataDir }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const notePath = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes', 'EscapeFocus.md');
+  const driveDir = join(dataDir, 'storage', 'users', 'drive-smoke', 'Docs');
+  await mkdir(driveDir, { recursive: true });
+  const driveMdPath = join(driveDir, 'DriveEscape.md');
+  await writeFile(notePath, '# EscapeFocus\n\nAlpha beta\n');
+  await writeFile(driveMdPath, '# DriveEscape\n\nDrive body\n');
+
+  await post(context, origin, '/auth/login', { identifier: account.email, password: account.password });
+  await rescanAndWaitForNote(context, origin, 'EscapeFocus');
+  await waitForDriveFile(context, origin, 'Docs', 'DriveEscape.md');
+
+  await page.goto('/notes');
+  await page.getByRole('navigation', { name: 'Notes list' }).getByRole('link', { name: /^EscapeFocus/ }).click();
+  const pane = page.getByTestId('note-editor-pane');
+  const editorHost = pane.getByTestId('markdown-editor');
+  const content = editorHost.locator('.cm-content');
+  const shortcutGuide = page.getByTestId('shortcut-guide');
+  await expect(content).toBeVisible();
+
+  // 1. Inner autocomplete popup consumes Escape first; second Escape blurs CodeMirror to note-editor-pane.
+  await content.click();
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('/head');
+  const completionPopup = page.locator('.cm-tooltip-autocomplete');
+  await expect(completionPopup).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(completionPopup).toHaveCount(0);
+  await expect(content).toBeFocused();
+
+  // Clear the slash text, then verify selection formatting toolbar also consumes Escape first.
+  await page.keyboard.press('Shift+Home');
+  await expect(page.locator('.cm-styled-toolbar')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.cm-styled-toolbar')).toHaveCount(0);
+  await expect(content).toBeFocused();
+
+  // Plain Escape blurs Styled CodeMirror to note-editor-pane (outside .notes-list-groups).
+  await page.keyboard.press('Escape');
+  await expect(pane).toBeFocused();
+  await expect(content).not.toBeFocused();
+
+  // Backspace right after Escape blur must NOT trash the open note; ? opens shortcut guide immediately.
+  await page.keyboard.press('Backspace');
+  await expect(pane).toBeVisible();
+  await expect(page.getByTestId('notes-list')).toContainText('EscapeFocus');
+  await page.keyboard.press('?');
+  await expect(shortcutGuide).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(shortcutGuide).toHaveCount(0);
+
+  // 2. Switching Styled <-> Raw from inside the editor preserves focus in both directions (shortcut and toolbar buttons).
+  const rawBtn = pane.getByRole('button', { name: 'Raw', exact: true });
+  const styledBtn = pane.getByRole('button', { name: 'Styled', exact: true });
+  await content.click();
+  await expect(content).toBeFocused();
+  await rawBtn.click();
+  await expect(editorHost).toHaveAttribute('data-mode', 'raw');
+  await expect(content).toBeFocused();
+
+  // Raw mode Escape blurs to note-editor-pane so ? opens shortcut guide immediately.
+  await page.keyboard.type(' raw');
+  await page.keyboard.press('Escape');
+  await expect(pane).toBeFocused();
+  await page.keyboard.press('?');
+  await expect(shortcutGuide).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(shortcutGuide).toHaveCount(0);
+
+  // Switching Raw -> Styled via toolbar button and back/forth via Mod+E keeps editor focus.
+  await content.click();
+  await expect(content).toBeFocused();
+  await styledBtn.click();
+  await expect(editorHost).toHaveAttribute('data-mode', 'styled');
+  await expect(content).toBeFocused();
+
+  await page.keyboard.press('ControlOrMeta+e');
+  await expect(editorHost).toHaveAttribute('data-mode', 'raw');
+  await expect(content).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+e');
+  await expect(editorHost).toHaveAttribute('data-mode', 'styled');
+  await expect(content).toBeFocused();
+
+  // 3. Notes Scratchpad Escape blurs CodeMirror to notes-scratchpad-pane so ? works immediately.
+  await page.goto('/notes?view=scratchpad');
+  const scratchPane = page.getByTestId('notes-scratchpad-pane');
+  const scratchContent = page.getByTestId('notes-scratchpad-editor').locator('.cm-content');
+  await expect(scratchContent).toBeVisible();
+  await scratchContent.click();
+  await page.keyboard.type('Scratch escape test');
+  await page.keyboard.press('Escape');
+  await expect(scratchPane).toBeFocused();
+  await expect(scratchContent).not.toBeFocused();
+  await page.keyboard.press('?');
+  await expect(shortcutGuide).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(shortcutGuide).toHaveCount(0);
+
+  // 4. Drive Markdown editor Escape blurs CodeMirror to note-editor-pane (outside Drive's file list).
+  await page.goto('/drive');
+  await page.getByTestId('drive-folder-tree').getByRole('link', { name: 'Docs' }).click();
+  await page.getByRole('link', { name: 'DriveEscape.md' }).click();
+  const drivePane = page.getByTestId('note-editor-pane');
+  const driveContent = drivePane.getByTestId('markdown-editor').locator('.cm-content');
+  await expect(driveContent).toBeVisible();
+  await driveContent.click();
+  await page.keyboard.type(' edited');
+  await page.keyboard.press('Escape');
+  await expect(drivePane).toBeFocused();
+  await expect(driveContent).not.toBeFocused();
+  await page.keyboard.press('Backspace');
+  await expect(drivePane).toBeVisible();
+  await page.keyboard.press('?');
+  await expect(shortcutGuide).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(shortcutGuide).toHaveCount(0);
 });
