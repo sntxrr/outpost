@@ -1,9 +1,11 @@
 // Snooze wake times re-exported from the shared time-presets helper.
 import {
+  customZonedDateTime,
   customZonedTime,
   formatScheduledTime,
   timePresets,
   userTimeZone,
+  wallClockParts,
   wallClockValue,
   zonedInstant,
   type TimePresetID,
@@ -20,7 +22,7 @@ export interface SnoozePreset {
   note?: string;
 }
 
-export { zonedInstant, wallClockValue };
+export { zonedInstant, wallClockParts, wallClockValue };
 
 export function snoozePresets(now: Date, zone: string): SnoozePreset[] {
   return timePresets(now, zone).map(({ id, label, at, note }) => ({
@@ -32,5 +34,6 @@ export function snoozePresets(now: Date, zone: string): SnoozePreset[] {
 }
 
 export const customWakeAt = customZonedTime;
+export const customWakeDateTime = customZonedDateTime;
 export const snoozeZone = userTimeZone;
 export const formatWakeAt = formatScheduledTime;

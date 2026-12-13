@@ -1,29 +1,51 @@
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Link2, Pencil, Trash2 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { PasswordField, value } from '../account/controls';
 import { useStepUp } from '../account/step-up';
 import { apiClient } from '../api/client';
 import { useCapabilities } from '../api/queries';
 import { APIError, checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
+import { DatePicker } from '../components/ui/date-picker';
 import { Dialog } from '../components/ui/dialog';
 import { ListEnd } from '../components/ui/list-end';
+import { TimeCombobox } from '../components/ui/time-combobox';
 import {
   formatDateTime,
   getDateTimePreferences,
-  resolveDateTimePrefs,
   subscribeDateTimePreferences,
-  toStrictWallClock,
-  toWallClock,
+  todayKey,
+  useDateTimePreferences,
+  type DateFormat,
+  type TimeFormat,
+  type WeekStart,
 } from '../lib/date-time';
 import type { Item } from './listing';
+import {
+  EMPTY_CUSTOM_EXPIRY,
+  resolveExpiryISO,
+  splitExpiryValue,
+  type CustomExpiryInvalidField,
+  type CustomExpiryValue,
+  type ExpiryPreset,
+  type ResolvedExpiry,
+} from './share-expiry';
 import '../shares/shares.css';
+
+export {
+  EMPTY_CUSTOM_EXPIRY,
+  resolveExpiryISO,
+  splitExpiryValue,
+  type CustomExpiryInvalidField,
+  type CustomExpiryValue,
+  type ExpiryPreset,
+  type ResolvedExpiry,
+};
 
 export type ShareLink = components['schemas']['ShareLink'];
 export type TrashImpact = components['schemas']['TrashImpact'];
 
-export type ExpiryPreset = 'never' | '1h' | '24h' | '7d' | '30d' | 'custom';
 type EditExpiryChoice = 'keep' | ExpiryPreset;
 
 const statusLabels: Record<ShareLink['status'], string> = {
@@ -36,56 +58,106 @@ const statusLabels: Record<ShareLink['status'], string> = {
 
 let lastCopyAnnouncement = '';
 
-function formatDateTimeLocalValue(iso?: string, timezone?: string) {
-  if (!iso) return '';
-  const wall = toWallClock(iso, timezone ? { timezone } : undefined);
-  return wall ? wall.slice(0, 16) : '';
+/** Focuses the DatePicker trigger or TimeCombobox input inside a ShareLinkCustomExpiryFields fieldset. */
+export function focusCustomExpiryField(
+  fieldset: HTMLFieldSetElement | null,
+  target?: CustomExpiryInvalidField,
+): void {
+  const selector = target === 'time' ? '.time-combobox-input' : '.date-picker-trigger';
+  fieldset?.querySelector<HTMLElement>(selector)?.focus();
 }
 
-function parseDateTimeLocalInZone(raw: string, timezone: string): number {
-  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(raw.trim());
-  if (!match) return Number.NaN;
-  const normalized = `${match[1]}T${match[2]}:${match[3] ?? '00'}`;
-  const guess = Date.parse(normalized + 'Z');
-  if (Number.isNaN(guess)) return Number.NaN;
-  try {
-    const offset = (at: number) => Date.parse(toStrictWallClock(at, timezone) + 'Z') - at;
-    const first = guess - offset(guess);
-    return guess - offset(first);
-  } catch {
-    return Number.NaN;
-  }
-}
+export function ShareLinkCustomExpiryFields({
+  value,
+  onChange,
+  timezone,
+  dateFormat,
+  timeFormat,
+  weekStart,
+  disabled = false,
+  error = '',
+  invalidField,
+  onTimeValidityChange,
+  dateName = 'expires_at_date',
+  timeName = 'expires_at_time',
+  dateTestID,
+  timeTestID,
+  containerRef,
+}: {
+  value: CustomExpiryValue;
+  onChange: (next: CustomExpiryValue) => void;
+  timezone: string;
+  dateFormat: DateFormat;
+  timeFormat: TimeFormat;
+  weekStart: WeekStart;
+  disabled?: boolean;
+  error?: string;
+  invalidField?: CustomExpiryInvalidField;
+  onTimeValidityChange?: (valid: boolean, errorMessage: string) => void;
+  dateName?: string;
+  timeName?: string;
+  dateTestID?: string;
+  timeTestID?: string;
+  containerRef?: RefObject<HTMLFieldSetElement | null>;
+}) {
+  const dateID = useId();
+  const dateLabelID = useId();
+  const timeID = useId();
+  const errorID = useId();
+  const today = todayKey({ timezone });
+  const dateInvalid = Boolean(error && (invalidField === 'date' || invalidField === 'both' || !invalidField));
+  const timeInvalid = Boolean(error && (invalidField === 'time' || invalidField === 'both' || !invalidField));
 
-export function resolveExpiryISO(
-  preset: ExpiryPreset,
-  customValue: string,
-  timezone?: string,
-): { iso?: string; error?: string } {
-  const now = Date.now();
-  switch (preset) {
-    case 'never':
-      return {};
-    case '1h':
-      return { iso: new Date(now + 60 * 60 * 1000).toISOString() };
-    case '24h':
-      return { iso: new Date(now + 24 * 60 * 60 * 1000).toISOString() };
-    case '7d':
-      return { iso: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString() };
-    case '30d':
-      return { iso: new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString() };
-    case 'custom': {
-      if (!customValue.trim()) {
-        return { error: 'Choose an expiration date and time.' };
-      }
-      const zone = resolveDateTimePrefs(timezone ? { timezone } : undefined).timezone;
-      const parsedMs = parseDateTimeLocalInZone(customValue, zone);
-      if (Number.isNaN(parsedMs) || parsedMs <= now) {
-        return { error: 'Choose an expiration date and time in the future.' };
-      }
-      return { iso: new Date(parsedMs).toISOString() };
-    }
-  }
+  return (
+    <fieldset ref={containerRef} className="share-custom-expiry">
+      <legend>Custom expiration</legend>
+      <div className="share-custom-expiry-fields">
+        <div className="account-field">
+          <label id={dateLabelID} htmlFor={dateID}>Expiration date</label>
+          <DatePicker
+            id={dateID}
+            name={dateName}
+            labelledBy={dateLabelID}
+            popoverLabel="Choose expiration date"
+            clearLabel="Clear expiration date"
+            value={value.date}
+            today={today}
+            min={today}
+            dateFormat={dateFormat}
+            weekStart={weekStart}
+            presets
+            allowClear
+            showTodayButton
+            disabled={disabled}
+            invalid={dateInvalid}
+            describedBy={dateInvalid ? errorID : undefined}
+            testID={dateTestID}
+            onChange={(date) => onChange({ ...value, date })}
+          />
+        </div>
+        <div className="account-field">
+          <label htmlFor={timeID}>Expiration time</label>
+          <TimeCombobox
+            id={timeID}
+            name={timeName}
+            popupLabel="Expiration time options"
+            clearLabel="Clear expiration time"
+            value={value.time}
+            timeFormat={timeFormat}
+            stepMinutes={30}
+            allowClear
+            disabled={disabled}
+            invalid={timeInvalid}
+            describedBy={timeInvalid ? errorID : undefined}
+            onValidityChange={onTimeValidityChange}
+            testID={timeTestID}
+            onChange={(time) => onChange({ ...value, time })}
+          />
+        </div>
+      </div>
+      {error && <p id={errorID} className="drive-error" role="alert">{error}</p>}
+    </fieldset>
+  );
 }
 
 function useShareLinks(userID: string, lifecycle: 'current' | 'archived', itemID?: string) {
@@ -255,11 +327,13 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
 }) {
   const queryClient = useQueryClient();
   const { enabled: sharingEnabled, maxHours } = useSharePolicy(userID);
+  const dateTimePrefs = useDateTimePreferences(userID);
 
   const [label, setLabel] = useState('');
   const [preset, setPreset] = useState<ExpiryPreset>('never');
-  const [customExpiry, setCustomExpiry] = useState('');
+  const [customExpiry, setCustomExpiry] = useState<CustomExpiryValue>(EMPTY_CUSTOM_EXPIRY);
   const [customError, setCustomError] = useState('');
+  const [customInvalidField, setCustomInvalidField] = useState<CustomExpiryInvalidField>();
   const [formError, setFormError] = useState('');
   const [notice, setNotice] = useState('');
   const [creating, setCreating] = useState(false);
@@ -269,9 +343,8 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
   const formHeadingID = useId();
   const labelID = useId();
   const presetID = useId();
-  const customID = useId();
-  const customErrorID = useId();
-  const customInput = useRef<HTMLInputElement>(null);
+  const customFieldset = useRef<HTMLFieldSetElement>(null);
+  const timeValidRef = useRef(true);
   const passwordName = useId() + '-share-password';
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['shares', userID] });
@@ -281,13 +354,20 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
     if (creating) return;
     setFormError('');
     setCustomError('');
+    setCustomInvalidField(undefined);
     setNotice('');
     setCreatedPassword(undefined);
 
-    const resolved = resolveExpiryISO(preset, customExpiry);
+    if (preset === 'custom' && !timeValidRef.current) {
+      focusCustomExpiryField(customFieldset.current, 'time');
+      return;
+    }
+
+    const resolved = resolveExpiryISO(preset, customExpiry, dateTimePrefs.timezone);
     if (resolved.error) {
       setCustomError(resolved.error);
-      customInput.current?.focus();
+      setCustomInvalidField(resolved.invalidField);
+      focusCustomExpiryField(customFieldset.current, resolved.invalidField);
       return;
     }
 
@@ -308,7 +388,9 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
       setPasswordInput('');
       if (password && created.url) setCreatedPassword({ link: created, password });
       setPreset('never');
-      setCustomExpiry('');
+      setCustomExpiry(EMPTY_CUSTOM_EXPIRY);
+      setCustomInvalidField(undefined);
+      timeValidRef.current = true;
       setNotice(`Created Share Link “${shareLinkName(created)}”.`);
       await refresh();
     } catch (reason) {
@@ -347,6 +429,8 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
             onChange={(e) => {
               setPreset(e.currentTarget.value as ExpiryPreset);
               setCustomError('');
+              setCustomInvalidField(undefined);
+              timeValidRef.current = true;
             }}>
             <option value="never">{maxHours ? maximumLifetimeLabel(maxHours) : 'Never expires'}</option>
             <option value="1h">1 hour</option>
@@ -357,19 +441,33 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
           </select>
         </div>
         {preset === 'custom' && (
-          <div className="account-field">
-            <label htmlFor={customID}>Custom expiration</label>
-            <input ref={customInput} id={customID} name="expires_at" type="datetime-local"
-              value={customExpiry}
-              aria-invalid={customError ? true : undefined}
-              aria-describedby={customError ? customErrorID : undefined}
-              disabled={creating || !sharingEnabled}
-              onChange={(e) => {
-                setCustomExpiry(e.currentTarget.value);
-                if (customError) setCustomError('');
-              }} />
-            {customError && <p id={customErrorID} className="drive-error" role="alert">{customError}</p>}
-          </div>
+          <ShareLinkCustomExpiryFields
+            containerRef={customFieldset}
+            value={customExpiry}
+            timezone={dateTimePrefs.timezone}
+            dateFormat={dateTimePrefs.dateFormat}
+            timeFormat={dateTimePrefs.timeFormat}
+            weekStart={dateTimePrefs.weekStart}
+            disabled={creating || !sharingEnabled}
+            error={customError}
+            invalidField={customInvalidField}
+            dateTestID="share-expiry-date"
+            timeTestID="share-expiry-time"
+            onTimeValidityChange={(valid) => {
+              timeValidRef.current = valid;
+              if (!valid && customError) {
+                setCustomError('');
+                setCustomInvalidField(undefined);
+              }
+            }}
+            onChange={(next) => {
+              setCustomExpiry(next);
+              if (customError) {
+                setCustomError('');
+                setCustomInvalidField(undefined);
+              }
+            }}
+          />
         )}
         {sharingEnabled && <SharePasswordInput name={passwordName} label="Password (optional)" required={false}
           password={passwordInput} setPassword={setPasswordInput} disabled={creating} />}
@@ -396,6 +494,7 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
 }
 
 export function ShareLinkList({ userID, item, onManage }: { userID: string; item?: Item; onManage?: () => void }) {
+  useDateTimePreferences(userID);
   const current = useShareLinks(userID, 'current', item?.id);
   const archive = useShareLinks(userID, 'archived', item?.id);
   const archiveHeadingID = useId();
@@ -441,7 +540,7 @@ export function ShareLinkList({ userID, item, onManage }: { userID: string; item
                 ? <p className="share-row-url"><code>{link.url}</code></p>
                 : <p className="muted">Link URL unavailable to copy.</p>}
               {editingID === link.id ? (
-                <ShareLinkEditForm link={link} maxHours={maxHours} onCancel={() => setEditingID(undefined)} onSaved={async (updated) => {
+                <ShareLinkEditForm userID={userID} link={link} maxHours={maxHours} onCancel={() => setEditingID(undefined)} onSaved={async (updated) => {
                   setEditingID(undefined);
                   setNotice(`Updated Share Link “${shareLinkName(updated)}”.`);
                   await refresh();
@@ -553,29 +652,29 @@ function ShareLinkRow({ link, showTarget, children }: {
   );
 }
 
-function ShareLinkEditForm({ link, maxHours, onCancel, onSaved }: {
+function ShareLinkEditForm({ userID, link, maxHours, onCancel, onSaved }: {
+  userID: string;
   link: ShareLink;
   maxHours: number;
   onCancel: () => void;
   onSaved: (updated: ShareLink) => Promise<void>;
 }) {
-  const { timezone } = useSyncExternalStore(
-    subscribeDateTimePreferences,
-    getDateTimePreferences,
-    getDateTimePreferences,
-  );
+  const dateTimePrefs = useDateTimePreferences(userID);
   const [label, setLabel] = useState(link.label);
   const [expiryChoice, setExpiryChoice] = useState<EditExpiryChoice>('keep');
   const [passwordChoice, setPasswordChoice] = useState('keep');
   const [passwordInput, setPasswordInput] = useState('');
-  const [customExpiry, setCustomExpiry] = useState(() => formatDateTimeLocalValue(link.expires_at, timezone));
+  const [customExpiry, setCustomExpiry] = useState<CustomExpiryValue>(() => splitExpiryValue(link.expires_at, dateTimePrefs.timezone));
+  const [customError, setCustomError] = useState('');
+  const [customInvalidField, setCustomInvalidField] = useState<CustomExpiryInvalidField>();
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const labelID = useId();
   const expiryID = useId();
-  const customID = useId();
-  const customRef = useRef<HTMLInputElement>(null);
+  const customFieldset = useRef<HTMLFieldSetElement>(null);
+  const customTouchedRef = useRef(false);
+  const timeValidRef = useRef(true);
   const passwordChoiceID = useId();
   const passwordName = useId() + '-new-share-password';
 
@@ -583,6 +682,8 @@ function ShareLinkEditForm({ link, maxHours, onCancel, onSaved }: {
     event.preventDefault();
     if (saving) return;
     setError('');
+    setCustomError('');
+    setCustomInvalidField(undefined);
 
     const body: components['schemas']['UpdateShareLinkInputBody'] = {
       label: label.trim(),
@@ -590,10 +691,15 @@ function ShareLinkEditForm({ link, maxHours, onCancel, onSaved }: {
     if (expiryChoice === 'never') {
       body.clear_expiration = true;
     } else if (expiryChoice !== 'keep') {
-      const resolved = resolveExpiryISO(expiryChoice, customExpiry, timezone);
+      if (expiryChoice === 'custom' && !timeValidRef.current) {
+        focusCustomExpiryField(customFieldset.current, 'time');
+        return;
+      }
+      const resolved = resolveExpiryISO(expiryChoice, customExpiry, dateTimePrefs.timezone);
       if (resolved.error) {
-        setError(resolved.error);
-        customRef.current?.focus();
+        setCustomError(resolved.error);
+        setCustomInvalidField(resolved.invalidField);
+        focusCustomExpiryField(customFieldset.current, resolved.invalidField);
         return;
       }
       body.expires_at = resolved.iso;
@@ -628,7 +734,17 @@ function ShareLinkEditForm({ link, maxHours, onCancel, onSaved }: {
         {maxHours > 0 && <small id={`${expiryID}-policy`}>Saving caps expiration at {shareLifetime(maxHours)} from now.</small>}
         <select id={expiryID} name="edit_expiration" value={expiryChoice} disabled={saving}
           aria-describedby={maxHours ? `${expiryID}-policy` : undefined}
-          onChange={(e) => { setExpiryChoice(e.currentTarget.value as EditExpiryChoice); setError(''); }}>
+          onChange={(e) => {
+            const nextChoice = e.currentTarget.value as EditExpiryChoice;
+            setExpiryChoice(nextChoice);
+            if (nextChoice === 'custom' && !customTouchedRef.current) {
+              setCustomExpiry(splitExpiryValue(link.expires_at, dateTimePrefs.timezone));
+            }
+            setError('');
+            setCustomError('');
+            setCustomInvalidField(undefined);
+            timeValidRef.current = true;
+          }}>
           <option value="keep">Keep current</option>
           <option value="never">{maxHours ? maximumLifetimeLabel(maxHours) : 'Never expires'}</option>
           <option value="1h">1 hour from now</option>
@@ -639,12 +755,37 @@ function ShareLinkEditForm({ link, maxHours, onCancel, onSaved }: {
         </select>
       </div>
       {expiryChoice === 'custom' && (
-        <div className="account-field">
-          <label htmlFor={customID}>Custom expiration</label>
-          <input ref={customRef} id={customID} name="edit_expires_at" type="datetime-local"
-            value={customExpiry} disabled={saving}
-            onChange={(e) => { setCustomExpiry(e.currentTarget.value); setError(''); }} />
-        </div>
+        <ShareLinkCustomExpiryFields
+          containerRef={customFieldset}
+          value={customExpiry}
+          timezone={dateTimePrefs.timezone}
+          dateFormat={dateTimePrefs.dateFormat}
+          timeFormat={dateTimePrefs.timeFormat}
+          weekStart={dateTimePrefs.weekStart}
+          disabled={saving}
+          error={customError}
+          invalidField={customInvalidField}
+          dateName="edit_expires_at_date"
+          timeName="edit_expires_at_time"
+          dateTestID="share-edit-expiry-date"
+          timeTestID="share-edit-expiry-time"
+          onTimeValidityChange={(valid) => {
+            timeValidRef.current = valid;
+            if (!valid && customError) {
+              setCustomError('');
+              setCustomInvalidField(undefined);
+            }
+          }}
+          onChange={(next) => {
+            customTouchedRef.current = true;
+            setCustomExpiry(next);
+            if (customError) {
+              setCustomError('');
+              setCustomInvalidField(undefined);
+            }
+            if (error) setError('');
+          }}
+        />
       )}
       {link.password_protected && <div className="account-field">
         <label htmlFor={passwordChoiceID}>Password protection</label>

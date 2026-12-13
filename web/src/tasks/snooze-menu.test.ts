@@ -1,6 +1,9 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resetDateTimePreferencesForTests, setDateTimePreferences } from '../lib/date-time';
-import { buildTaskSnoozePresets } from './snooze-menu';
+import type { Task } from './api/types';
+import { buildTaskSnoozePresets, TaskSnoozeDialog } from './snooze-menu';
 
 afterEach(() => {
   resetDateTimePreferencesForTests();
@@ -142,5 +145,62 @@ describe('buildTaskSnoozePresets', () => {
       taskDueTime: '14:30',
     });
     expect(ymd.find((p) => p.id === 'tomorrow')?.hint).toBe('Mon, 2026-12-07, 2:30 PM');
+  });
+});
+
+describe('TaskSnoozeDialog custom mode', () => {
+  const sampleTask: Task = {
+    id: 't1',
+    ref: 'T-01',
+    title: 'Review contract',
+    description: '',
+    column_id: 'c1',
+    position: 'a',
+    priority: 'none',
+    due_date: '2026-12-09',
+    due_time: '14:30',
+    task_number: 1,
+    version: 1,
+    etag: '"t1:1"',
+    has_recurrence: false,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+
+  it('uses shared TimeCombobox instead of a native datalist and honors 12h and 24h formats', () => {
+    const html12 = renderToStaticMarkup(
+      createElement(TaskSnoozeDialog, {
+        task: sampleTask,
+        initialMode: 'custom',
+        today: '2026-12-09',
+        timezone: 'UTC',
+        weekStart: 'sunday',
+        timeFormat: '12h',
+        onSnooze: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(html12).toContain('time-combobox-input');
+    expect(html12).toContain('data-testid="task-snooze-custom-time"');
+    expect(html12).toContain('data-value="14:30"');
+    expect(html12).toContain('data-time-format="12h"');
+    expect(html12).toContain('value="2:30 PM"');
+    expect(html12).not.toContain('<datalist');
+
+    const html24 = renderToStaticMarkup(
+      createElement(TaskSnoozeDialog, {
+        task: sampleTask,
+        initialMode: 'custom',
+        today: '2026-12-09',
+        timezone: 'UTC',
+        weekStart: 'monday',
+        timeFormat: '24h',
+        onSnooze: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(html24).toContain('data-time-format="24h"');
+    expect(html24).toContain('value="14:30"');
+    expect(html24).not.toContain('<datalist');
   });
 });

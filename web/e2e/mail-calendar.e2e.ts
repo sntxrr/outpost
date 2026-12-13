@@ -7,6 +7,8 @@ import {
   connectSendingAccount,
   expect,
   hoursAgo,
+  pickDate,
+  pickTime,
   post,
   setPreferences,
   test,
@@ -501,11 +503,29 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   await expect(strip.getByLabel('Calendar', { exact: true })).toHaveValue(workCalendar.id);
   await expect(strip.getByLabel('Time zone', { exact: true })).toHaveAttribute('aria-description', 'America/New_York');
 
-  // Start -> End duration auto-shift (set a 90-minute slot, then shift Start).
-  await strip.getByLabel('Start', { exact: true }).fill('2027-02-10T10:00');
-  await strip.getByLabel('End', { exact: true }).fill('2027-02-10T11:30');
-  await strip.getByLabel('Start', { exact: true }).fill('2027-02-10T14:00');
-  await expect(strip.getByLabel('End', { exact: true })).toHaveValue('2027-02-10T15:30');
+  // Start -> End duration auto-shift (set a 90-minute slot, then shift Start), type-then-Tab validation, and non-zero seconds preservation.
+  await expect(strip.locator('input[type="datetime-local"]')).toHaveCount(0);
+  await pickDate(strip.getByTestId('compose-invite-start-date'), '2027-02-10');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '10:00');
+  await pickDate(strip.getByTestId('compose-invite-end-date'), '2027-02-10');
+  // Typing an End time before Start and tabbing away shows the inline ordering error; fixing it and tabbing away clears it.
+  const endTimeInput = strip.getByTestId('compose-invite-end-time');
+  await endTimeInput.click();
+  await endTimeInput.fill('9:00 AM');
+  await endTimeInput.press('Tab');
+  await expect(strip.getByRole('alert')).toContainText('The end time must be after the start time.');
+  await expect(endTimeInput).toHaveAttribute('aria-invalid', 'true');
+  await endTimeInput.click();
+  await endTimeInput.fill('11:30 AM');
+  await endTimeInput.press('Tab');
+  await expect(strip.getByRole('alert')).toHaveCount(0);
+  await expect(endTimeInput).toHaveAttribute('data-value', '11:30');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '14:00:15');
+  await expect(strip.getByTestId('compose-invite-start-time')).toHaveAttribute('data-value', '14:00:15');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '15:30:15');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '14:00');
+  await expect(strip.getByTestId('compose-invite-end-date')).toHaveAttribute('data-value', '2027-02-10');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '15:30');
 
   // Fill Location, Video meeting link, and Repeat.
   await strip.getByLabel('Location', { exact: true }).fill('Room 4B');
@@ -540,9 +560,16 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   await sheet.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(sheet.locator('.compose-status')).toContainText('To or Cc');
 
-  // Add To and Cc recipients.
+  // Add To and Cc recipients, and observe the autosave that persists the final subject + recipients.
   await addRecipient(sheet, 'Samira Chen <samira@studio.example>', 'To');
   await sheet.getByRole('button', { name: 'Cc', exact: true }).click();
+  const draftSaved = page.waitForResponse(async (res) => {
+    if (!/\/api\/v1\/mail\/drafts(?:\/[^/]+)?$/u.test(new URL(res.url()).pathname)) return false;
+    if (res.request().method() !== 'POST' && res.request().method() !== 'PUT') return false;
+    if (!res.ok()) return false;
+    const body = (await res.json().catch(() => null)) as { subject?: string; cc?: unknown[] } | null;
+    return body?.subject === 'Design kickoff' && Array.isArray(body.cc) && body.cc.length === 1;
+  });
   await addRecipient(sheet, 'Rowan Park <rowan@studio.example>', 'Cc');
 
   // Verify clean, visually distinct rendering across all 3 Surface styles in Light and Dark modes.
@@ -586,6 +613,7 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   }, originalAppearance);
 
   // Wait for autosave, reload the page, and reopen the draft from Drafts view.
+  await draftSaved;
   await expect(sheet.locator('.compose-status')).toHaveText('Saved');
   await page.reload();
   const unifiedNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Unified views' });
@@ -595,8 +623,10 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   await expect(sheet).toBeVisible();
   await expect(strip).toBeVisible();
   await expect(strip.getByLabel('Calendar', { exact: true })).toHaveValue(workCalendar.id);
-  await expect(strip.getByLabel('Start', { exact: true })).toHaveValue('2027-02-10T14:00');
-  await expect(strip.getByLabel('End', { exact: true })).toHaveValue('2027-02-10T15:30');
+  await expect(strip.getByTestId('compose-invite-start-date')).toHaveAttribute('data-value', '2027-02-10');
+  await expect(strip.getByTestId('compose-invite-start-time')).toHaveAttribute('data-value', '14:00');
+  await expect(strip.getByTestId('compose-invite-end-date')).toHaveAttribute('data-value', '2027-02-10');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '15:30');
   await expect(strip.getByLabel('Location', { exact: true })).toHaveValue('Room 4B');
   await expect(strip.getByLabel('Video meeting link', { exact: true })).toHaveValue('https://meet.google.com/abc-defg-hij');
   await expect(strip.getByRole('combobox', { name: 'Repeat', exact: true })).toHaveValue('weekly');
@@ -664,8 +694,10 @@ test('shows inline notice when no local writable calendar exists and surfaces sk
   await expect(strip).toBeVisible();
   await addRecipient(sheet, 'samira@studio.example', 'To');
   await sheet.getByLabel('Subject', { exact: true }).fill('Orphaned calendar invite');
-  await strip.getByLabel('Start', { exact: true }).fill('2027-03-01T10:00');
-  await strip.getByLabel('End', { exact: true }).fill('2027-03-01T11:00');
+  await pickDate(strip.getByTestId('compose-invite-start-date'), '2027-03-01');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '10:00');
+  await pickDate(strip.getByTestId('compose-invite-end-date'), '2027-03-01');
+  await pickTime(strip.getByTestId('compose-invite-end-time'), '11:00');
 
   // Queue the send (held in Undo Send window).
   await sheet.getByRole('button', { name: 'Send', exact: true }).click();

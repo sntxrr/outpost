@@ -1,4 +1,4 @@
-import { admin, expect, post, test } from './instance';
+import { admin, expect, pickDate, pickTime, post, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -177,21 +177,30 @@ test('Task dialog MiniMonth & quick time pickers, Start date, and Snooze via men
     return body.due_date ?? '';
   }).toBe('');
 
-  // Story 37, 45, 46: Open Task dialog for T-02 -> MiniMonth due date, quick time entry ("5pm"), Show on Board from.
+  // Story 37, 45, 46: Open Task dialog for T-02 -> shared DatePicker due date, TimeCombobox ("17:00"), Show on Board from.
   await page.getByTestId('task-card-T-02').dblclick();
   const dialog = page.getByTestId('task-dialog');
   await expect(dialog).toBeVisible();
 
-  await dialog.getByTestId('task-dialog-due-date').click();
-  const duePopover = dialog.getByTestId('task-dialog-due-date-popover');
-  await expect(duePopover).toBeVisible();
-  await duePopover.locator(`[data-date="${today}"]`).click();
-  await expect(duePopover).toBeHidden();
+  // Opening DatePicker via keyboard focuses the active day on first open, and Escape closes only the popover while returning focus to the trigger.
+  const dueDateTrigger = dialog.getByTestId('task-dialog-due-date');
+  await dueDateTrigger.focus();
+  await page.keyboard.press('Enter');
+  const dueDatePopover = dialog.getByTestId('task-dialog-due-date-popover');
+  await expect(dueDatePopover).toBeVisible();
+  await expect(dueDatePopover.locator(`button[data-date="${today}"]`)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dueDatePopover).toBeHidden();
+  await expect(dialog).toBeVisible();
+  await expect(dueDateTrigger).toBeFocused();
+
+  await pickDate(dueDateTrigger, today);
+  await expect(dueDateTrigger).toHaveAttribute('data-value', today);
 
   const timeInput = dialog.getByTestId('task-dialog-due-time');
   await expect(timeInput).toBeEnabled();
-  await timeInput.fill('5pm');
-  await timeInput.press('Enter');
+  await pickTime(timeInput, '17:00');
+  await expect(timeInput).toHaveValue('5:00 PM');
 
   await expect.poll(async () => {
     const res = await context.request.get(`${origin}/api/v1/tasks/T-02`);
@@ -199,15 +208,15 @@ test('Task dialog MiniMonth & quick time pickers, Start date, and Snooze via men
     return `${body.due_date ?? ''}|${body.due_time ?? ''}`;
   }).toBe(`${today}|17:00`);
 
-  // Set "Show on Board from" to Tomorrow via MiniMonth popover -> moves to Upcoming.
+  // Set "Show on Board from" to Tomorrow via DatePicker quick preset -> moves to Upcoming.
   await dialog.getByTestId('task-dialog-start-date').click();
-  const startPopover = dialog.getByTestId('task-dialog-start-date-popover');
+  const startPopover = page.getByTestId('task-dialog-start-date-popover');
   await expect(startPopover).toBeVisible();
   await startPopover.getByRole('button', { name: 'Tomorrow' }).click();
   await expect(startPopover).toBeHidden();
   await expect(dialog.getByTestId('task-dialog-upcoming-hint')).toContainText('In Upcoming until Tomorrow');
 
-  // Snooze from inside the Task dialog using Pick a date... with MiniMonth + quick time.
+  // Snooze from inside the Task dialog using Pick a date... with MiniMonth + TimeCombobox.
   await dialog.getByTestId('task-dialog-menu').click();
   const dialogSnoozeTrigger = dialog.getByTestId('tasks-snooze-submenu-trigger');
   await expect(dialogSnoozeTrigger).toBeVisible();
@@ -216,8 +225,16 @@ test('Task dialog MiniMonth & quick time pickers, Start date, and Snooze via men
 
   const pickDialog = page.getByTestId('task-snooze-dialog');
   await expect(pickDialog).toBeVisible();
-  await pickDialog.locator(`[data-date="${in3Days}"]`).click();
-  await pickDialog.getByTestId('task-snooze-custom-time').fill('9:30am');
+  await pickDate(pickDialog, in3Days);
+  const snoozeTime = pickDialog.getByTestId('task-snooze-custom-time');
+  // Pressing Escape while the TimeCombobox popup is open closes only the popup and keeps Snooze open.
+  await snoozeTime.click();
+  await expect(page.getByTestId('task-snooze-custom-time-popup')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('task-snooze-custom-time-popup')).toBeHidden();
+  await expect(pickDialog).toBeVisible();
+  await pickTime(snoozeTime, '09:30');
+  await expect(snoozeTime).toHaveValue('9:30 AM');
   await pickDialog.getByTestId('task-snooze-custom-submit').click();
   await expect(pickDialog).toBeHidden();
 

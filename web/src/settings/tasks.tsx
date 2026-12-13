@@ -5,6 +5,8 @@ import { apiClient } from '../api/client';
 import { preferencesQuery } from '../api/queries';
 import type { components } from '../api/schema';
 import { SettingName, useSavedMarks } from '../components/ui/switch-row';
+import { TimeCombobox } from '../components/ui/time-combobox';
+import { useDateTimePreferences } from '../lib/date-time';
 import { savePreferences } from './save-preferences';
 import './settings.css';
 import './tasks.css';
@@ -62,10 +64,10 @@ export function TasksSettings({ userID }: { userID: string }) {
   const client = useQueryClient();
   const options = preferencesQuery(userID);
   const { data: prefs, isError } = useQuery(options);
+  const { timeFormat } = useDateTimePreferences(userID);
   const marks = useSavedMarks();
   // Show each pick immediately while sequential mutations commit with the latest ETag.
   const [draft, setDraft] = useState<TasksPreferencePatch>({});
-  const [timeInput, setTimeInput] = useState<string | null>(null);
   const mutationKey = ['settings', 'tasks', userID];
   const change = useMutation({
     mutationKey,
@@ -88,7 +90,6 @@ export function TasksSettings({ userID }: { userID: string }) {
     },
     onError: () => {
       setDraft({});
-      setTimeInput(null);
     },
     onSettled: () => {
       if (client.isMutating({ mutationKey }) <= 1) setDraft({});
@@ -101,12 +102,12 @@ export function TasksSettings({ userID }: { userID: string }) {
   const dateReminder: TasksDefaultDateReminder =
     draft.tasks_default_date_reminder ?? prefs?.tasks_default_date_reminder ?? 'none';
   const savedDateReminderTime = draft.tasks_date_reminder_time ?? prefs?.tasks_date_reminder_time ?? '09:00';
-  const dateReminderTimeValue = timeInput ?? savedDateReminderTime;
 
   const autoArchiveID = useId();
   const timedReminderID = useId();
   const dateReminderID = useId();
   const dateReminderTimeID = useId();
+  const dateReminderTimeHelpID = useId();
 
   const archiveSectionError = Boolean(change.error && change.variables && 'tasks_auto_archive' in change.variables);
   const remindersSectionError = Boolean(
@@ -125,9 +126,9 @@ export function TasksSettings({ userID }: { userID: string }) {
   }
 
   function commitReminderTime(value: string) {
-    setTimeInput(null);
-    if (CLOCK_TIME_PATTERN.test(value) && value !== savedDateReminderTime) {
-      save({ tasks_date_reminder_time: value });
+    const hhmm = value.trim().slice(0, 5);
+    if (CLOCK_TIME_PATTERN.test(hhmm) && hhmm !== savedDateReminderTime) {
+      save({ tasks_date_reminder_time: hhmm });
     }
   }
 
@@ -202,21 +203,20 @@ export function TasksSettings({ userID }: { userID: string }) {
             <SettingName htmlFor={dateReminderTimeID} saved={marks.count('tasks_date_reminder_time')}>
               Time of day for date-only reminders
             </SettingName>
-            <input
+            <TimeCombobox
               id={dateReminderTimeID}
-              type="time"
-              data-testid="tasks-date-reminder-time-input"
-              value={dateReminderTimeValue}
+              label="Time of day for date-only reminders"
+              describedBy={dateReminderTimeHelpID}
+              value={savedDateReminderTime}
+              timeFormat={timeFormat}
+              required
               disabled={!prefs}
-              onChange={(event) => setTimeInput(event.currentTarget.value)}
-              onBlur={(event) => commitReminderTime(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  commitReminderTime(event.currentTarget.value);
-                }
-              }}
+              testID="tasks-date-reminder-time-input"
+              onChange={commitReminderTime}
             />
-            <p className="muted settings-help">Used whenever a date-only task has a reminder.</p>
+            <p id={dateReminderTimeHelpID} className="muted settings-help">
+              Used whenever a date-only task has a reminder.
+            </p>
           </div>
         </div>
         {remindersSectionError && change.error && <p className="inline-error" role="alert">{change.error.message}</p>}

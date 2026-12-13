@@ -1,4 +1,4 @@
-import { admin, connectLocalBridgeMailAccount, expect, hoursAgo, post, setPreferences, test, type FakeMailServer } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, hoursAgo, pickDate, pickTime, post, setPreferences, test, type FakeMailServer } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -12,11 +12,11 @@ async function serverHas(fakeMail: FakeMailServer, mailbox: string, uid: number)
   }
 }
 
-/** A datetime-local value three days from now, at 10:30. */
-function inThreeDays(): string {
-  const at = new Date(Date.now() + 3 * 24 * 3_600_000);
+/** A civil YYYY-MM-DD date N days from now in local time. */
+function dateDaysFromNow(days: number): string {
+  const at = new Date(Date.now() + days * 24 * 3_600_000);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T10:30`;
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
 }
 
 test('snoozes with B, lists it in Snoozed with a count, changes the time and unsnoozes', async ({
@@ -78,7 +78,16 @@ test('snoozes with B, lists it in Snoozed with a count, changes the time and uns
   await readingPane.getByTestId('mail-snooze-toolbar').click();
   await page.getByRole('menu').filter({ visible: true }).getByRole('menuitem', { name: /^Pick a date and time/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Snooze until' });
-  await dialog.getByLabel('Date and time').fill(inThreeDays());
+  await expect(dialog.locator('input[type="datetime-local"]')).toHaveCount(0);
+  // Pressing Escape inside the DatePicker popover closes only the popover, keeping the Snooze dialog open.
+  const dateTrigger = dialog.getByTestId('mail-snooze-custom-date');
+  await dateTrigger.click();
+  await expect(dateTrigger).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Escape');
+  await expect(dateTrigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(dialog).toBeVisible();
+  await pickDate(dateTrigger, dateDaysFromNow(3));
+  await pickTime(dialog.getByTestId('mail-snooze-custom-time'), '10:30');
   await dialog.getByRole('button', { name: 'Snooze', exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(until).not.toHaveAttribute('datetime', firstWake ?? '');
@@ -94,4 +103,38 @@ test('snoozes with B, lists it in Snoozed with a count, changes the time and uns
   await unified.getByRole('button', { name: /^All Inboxes/ }).click();
   await expect(row('Lunch plans')).toBeVisible();
   await expect(row('Quarterly report')).toBeVisible();
+
+  // Context-menu SnoozePickerDialog also uses shared DatePicker & TimeCombobox and honors date_format, 24h, and weekStart.
+  await setPreferences(context, origin, {
+    date_format: 'ymd',
+    calendar_time_format: '24h',
+    calendar_week_start: 'monday',
+  });
+  await page.reload();
+  await expect(row('Quarterly report')).toBeVisible();
+  await row('Quarterly report').click({ button: 'right' });
+  await page.getByRole('menu').filter({ visible: true }).getByRole('menuitem', { name: 'Snooze', exact: true }).click();
+  const pickerDialog = page.getByTestId('mail-snooze-dialog');
+  await expect(pickerDialog).toBeVisible();
+  await pickerDialog.getByRole('button', { name: /^Pick a date and time/ }).click();
+  await expect(pickerDialog.locator('input[type="datetime-local"]')).toHaveCount(0);
+  const targetDate = dateDaysFromNow(4);
+  const pickerDate = pickerDialog.getByTestId('mail-snooze-custom-date');
+  const pickerTime = pickerDialog.getByTestId('mail-snooze-custom-time');
+  await expect(pickerTime).toHaveAttribute('data-time-format', '24h');
+  await pickerDate.click();
+  const pickerId = await pickerDate.getAttribute('data-date-picker-id');
+  const datePopover = page.locator(`[data-date-picker-popover="true"][data-date-picker-id=${JSON.stringify(pickerId)}]`);
+  await expect(datePopover.getByRole('columnheader').first()).toHaveAccessibleName('Monday');
+  await page.keyboard.press('Escape');
+  await expect(datePopover).toBeHidden();
+  await expect(pickerDialog).toBeVisible();
+  await pickDate(pickerDate, targetDate);
+  await expect(pickerDate).toContainText(targetDate);
+  await pickTime(pickerTime, '14:30');
+  await expect(pickerTime).toHaveValue('14:30');
+  await pickerDialog.getByRole('button', { name: 'Snooze', exact: true }).click();
+  await expect(pickerDialog).toBeHidden();
+  await expect(row('Quarterly report')).toHaveCount(0);
+  await expect(snoozedNav).toHaveAccessibleName(/^Snoozed\s*1$/);
 });

@@ -1,12 +1,12 @@
-import { addRecipient, connectSendingAccount, expect, setPreferences, test } from './instance';
+import { addRecipient, connectSendingAccount, expect, pickDate, pickTime, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
-/** A datetime-local value N days from now at 10:30 local time. */
-function daysFromNow(days: number): string {
+/** A civil YYYY-MM-DD date N days from now in local time. */
+function dateDaysFromNow(days: number): string {
   const at = new Date(Date.now() + days * 24 * 3_600_000);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T10:30`;
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
 }
 
 test('schedules a send, lists it in Scheduled with a count, reschedules, turns back into a draft and sends now', async ({
@@ -58,7 +58,9 @@ test('schedules a send, lists it in Scheduled with a count, reschedules, turns b
   await firstRow.getByTestId('mail-scheduled-reschedule').click();
   await page.getByRole('menu').filter({ visible: true }).getByRole('menuitem', { name: /^Pick a date and time/ }).click();
   const rescheduleDialog = page.getByRole('dialog', { name: 'Reschedule send' });
-  await rescheduleDialog.getByLabel('Date and time').fill(daysFromNow(4));
+  await expect(rescheduleDialog.locator('input[type="datetime-local"]')).toHaveCount(0);
+  await pickDate(rescheduleDialog.getByTestId('mail-schedule-custom-date'), dateDaysFromNow(4));
+  await pickTime(rescheduleDialog.getByTestId('mail-schedule-custom-time'), '10:30');
   await rescheduleDialog.getByRole('button', { name: 'Reschedule', exact: true }).click();
   await expect(rescheduleDialog).toBeHidden();
   await expect(firstTime).not.toHaveAttribute('datetime', initialDeliverAt ?? '');
@@ -74,7 +76,15 @@ test('schedules a send, lists it in Scheduled with a count, reschedules, turns b
   await sheet.getByTestId('compose-schedule-send').click();
   await page.getByRole('menu').filter({ visible: true }).getByRole('menuitem', { name: /^Pick a date and time/ }).click();
   const scheduleDialog = page.getByRole('dialog', { name: 'Schedule send' });
-  await scheduleDialog.getByLabel('Date and time').fill(daysFromNow(3));
+  await expect(scheduleDialog.locator('input[type="datetime-local"]')).toHaveCount(0);
+  const scheduleTimeInput = scheduleDialog.getByTestId('mail-schedule-custom-time');
+  await scheduleTimeInput.click();
+  await expect(scheduleTimeInput).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Escape');
+  await expect(scheduleTimeInput).toHaveAttribute('aria-expanded', 'false');
+  await expect(scheduleDialog).toBeVisible();
+  await pickDate(scheduleDialog.getByTestId('mail-schedule-custom-date'), dateDaysFromNow(3));
+  await pickTime(scheduleTimeInput, '10:30');
   await scheduleDialog.getByRole('button', { name: 'Schedule send', exact: true }).click();
   await expect(scheduleDialog).toBeHidden();
   await expect(sheet).toHaveCount(0);
@@ -129,8 +139,10 @@ test('schedules a Mail-first meeting invite, restores invite on Back to draft, a
 
   await addRecipient(sheet, 'samira@studio.example');
   await sheet.getByLabel('Subject', { exact: true }).fill('Scheduled roadmap review');
-  await strip.getByLabel('Start', { exact: true }).fill('2027-05-14T13:00');
-  await strip.getByLabel('End', { exact: true }).fill('2027-05-14T14:00');
+  await pickDate(strip.getByTestId('compose-invite-start-date'), '2027-05-14');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '13:00');
+  await pickDate(strip.getByTestId('compose-invite-end-date'), '2027-05-14');
+  await pickTime(strip.getByTestId('compose-invite-end-time'), '14:00');
   await strip.getByLabel('Location', { exact: true }).fill('North Hall');
   await strip.getByLabel('Video meeting link', { exact: true }).fill('https://meet.google.com/sch-edul-edd');
 
@@ -157,8 +169,10 @@ test('schedules a Mail-first meeting invite, restores invite on Back to draft, a
 
   await expect(sheet).toBeVisible();
   await expect(strip).toBeVisible();
-  await expect(strip.getByLabel('Start', { exact: true })).toHaveValue('2027-05-14T13:00');
-  await expect(strip.getByLabel('End', { exact: true })).toHaveValue('2027-05-14T14:00');
+  await expect(strip.getByTestId('compose-invite-start-date')).toHaveAttribute('data-value', '2027-05-14');
+  await expect(strip.getByTestId('compose-invite-start-time')).toHaveAttribute('data-value', '13:00');
+  await expect(strip.getByTestId('compose-invite-end-date')).toHaveAttribute('data-value', '2027-05-14');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '14:00');
   await expect(strip.getByLabel('Location', { exact: true })).toHaveValue('North Hall');
   await expect(strip.getByLabel('Video meeting link', { exact: true })).toHaveValue('https://meet.google.com/sch-edul-edd');
 

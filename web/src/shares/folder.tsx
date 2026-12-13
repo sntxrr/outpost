@@ -8,7 +8,7 @@ import { APIError, requireData } from '../api/result';
 import { Standalone } from '../account/standalone';
 import { ListEnd } from '../components/ui/list-end';
 import { DriveDownloadButton } from '../drive/download';
-import { formatSize } from '../drive/views';
+import { formatSize } from '../drive/format-size';
 import { SharedFilePreview } from './file-preview';
 import { parentFolder, shareAPIURL, sharePageURL } from './paths';
 
