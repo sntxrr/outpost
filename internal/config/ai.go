@@ -339,6 +339,26 @@ func sourceRank(src Source) int {
 	}
 }
 
+// ResolveAIModelPath validates raw and resolves it to a clean filesystem path.
+// Relative paths resolve inside <dataDir>/models and reject path traversal.
+func ResolveAIModelPath(dataDir, raw string) (string, error) {
+	if strings.ContainsFunc(raw, unicode.IsControl) {
+		return "", fmt.Errorf("config %s must not contain control characters", AIEmbeddingsModelFileKey)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("config %s is required", AIEmbeddingsModelFileKey)
+	}
+	cleaned, err := validateAIModelFile(dataDir, trimmed)
+	if err != nil {
+		return "", fmt.Errorf("config %s: %w", AIEmbeddingsModelFileKey, err)
+	}
+	if filepath.IsAbs(cleaned) {
+		return cleaned, nil
+	}
+	return filepath.Join(dataDir, "models", cleaned), nil
+}
+
 func validateAIModelFile(dataDir, raw string) (string, error) {
 	if strings.ContainsRune(raw, 0) || strings.ContainsRune(raw, '\\') {
 		return "", fmt.Errorf("invalid model file path %q", raw)

@@ -1851,3 +1851,55 @@ func TestServiceUpgradesStaleStage1NomicIndexAutomatically(t *testing.T) {
 		t.Fatalf("ListIndexes after upgrade = (%+v, %v), want only new index %d", indexes, err, active.ID)
 	}
 }
+
+func TestProbeBuiltInValidation(t *testing.T) {
+	t.Parallel()
+
+	f := newTestFixtures(t)
+	modelsDir := t.TempDir()
+	svc, err := embeddings.NewService(embeddings.ServiceOptions{
+		DB:        f.dbStore,
+		ModelsDir: modelsDir,
+		Clock:     f.clk,
+		ProbeAvailability: func() aihelper.Availability {
+			return aihelper.Availability{LlamaServerFound: true, PrlimitRequired: false, PrlimitFound: true}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// 1. Non-.gguf path is rejected immediately without probing host files.
+	nonGGUF := filepath.Join(modelsDir, "secret.txt")
+	if err := os.WriteFile(nonGGUF, []byte("plain text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := svc.ProbeBuiltIn(t.Context(), nonGGUF); res.OK || res.ErrorCode != "invalid_model_file" {
+		t.Fatalf("ProbeBuiltIn(non-.gguf) = %+v, want invalid_model_file", res)
+	}
+
+	// 2. Missing .gguf file returns missing_model.
+	if res := svc.ProbeBuiltIn(t.Context(), filepath.Join(modelsDir, "missing.gguf")); res.OK || res.ErrorCode != "missing_model" {
+		t.Fatalf("ProbeBuiltIn(missing) = %+v, want missing_model", res)
+	}
+
+	// 3. Corrupt / non-GGUF-header .gguf file returns invalid_model_file.
+	badGGUF := filepath.Join(modelsDir, "corrupt.gguf")
+	if err := os.WriteFile(badGGUF, []byte("NOTG1234"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := svc.ProbeBuiltIn(t.Context(), badGGUF); res.OK || res.ErrorCode != "invalid_model_file" {
+		t.Fatalf("ProbeBuiltIn(bad magic) = %+v, want invalid_model_file", res)
+	}
+
+	// 4. Valid GGUF header for a curated catalog model succeeds and reports catalog dimensions.
+	goodGGUF := filepath.Join(modelsDir, "bge-small-en-v1.5-q8_0.gguf")
+	if err := os.WriteFile(goodGGUF, []byte("GGUF\x03\x00\x00\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := svc.ProbeBuiltIn(t.Context(), goodGGUF)
+	if !res.OK || res.Dimensions != 384 {
+		t.Fatalf("ProbeBuiltIn(valid curated GGUF) = %+v, want ok=true dims=384", res)
+	}
+}

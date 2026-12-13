@@ -967,6 +967,7 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 	reqID := logging.RequestIDFromContext(ctx)
 	var p *Problem
 	var prefConflict *settings.PreferenceConflict
+	var modelSwitchErr *settings.ModelSwitchConfirmationError
 	switch {
 	case errors.Is(err, settings.ErrIfMatchRequired):
 		p = NewProblem(http.StatusPreconditionRequired, "precondition_required", err.Error())
@@ -975,6 +976,14 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 		if prefConflict.UpdatedAt != nil {
 			p.WithExtension("updated_at", prefConflict.UpdatedAt)
 		}
+	case errors.As(err, &modelSwitchErr):
+		p = NewProblem(http.StatusConflict, "model_switch_confirmation_required", modelSwitchErr.Error()).
+			WithExtension("current_model", modelSwitchErr.CurrentModel).
+			WithExtension("target_model", modelSwitchErr.TargetModel)
+	case errors.Is(err, settings.ErrAIEmbeddingsNotConfigured):
+		p = NewProblem(http.StatusUnprocessableEntity, "ai_embeddings_not_configured", err.Error())
+	case errors.Is(err, settings.ErrServiceUnavailable):
+		p = NewProblem(http.StatusServiceUnavailable, "service_unavailable", err.Error())
 	case errors.Is(err, settings.ErrValidation):
 		p = NewProblem(http.StatusUnprocessableEntity, "validation_failed", err.Error())
 	case errors.Is(err, settings.ErrNotFound):
