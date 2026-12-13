@@ -343,6 +343,7 @@ describe('static runtime import boundaries', () => {
     expect(uiRelative).toContain('components/ui/date-picker.tsx');
     expect(uiRelative).toContain('components/ui/time-combobox.tsx');
     expect(uiRelative).toContain('components/ui/tag-browser.tsx');
+    expect(uiRelative).toContain('components/ui/tag-pill-list.tsx');
 
     const violations: string[] = [];
     for (const file of uiFiles) {
