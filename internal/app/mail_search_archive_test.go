@@ -191,6 +191,11 @@ func TestMailSearchAllSettingAndPurgeHTTP(t *testing.T) {
 		t.Fatalf("expected ETag to advance on search_all_mail toggle: %q", afterOn.ETag)
 	}
 
+	// Wait for the real backfill job enqueued by enabling search_all_mail to
+	// index the older message and finish before testing state-update ETag
+	// stability and opt-out purge deterministically.
+	stream.waitJob(t, "", mail.KindSearchArchiveBackfill, "succeeded")
+
 	// 5. Simulate background backfill progress updates in mail_search_archive_state:
 	//    GET must reflect updated progress while keeping the EXACT same ETag,
 	//    and a sibling Settings PATCH with If-Match: afterOn.ETag must succeed
@@ -272,10 +277,10 @@ func TestMailSearchAllSettingAndPurgeHTTP(t *testing.T) {
 		t.Fatalf("unexpected account after rename during backfill: %+v", renamed)
 	}
 
-	// 6. Store archived_text = 1 on the old headers-only message via the
-	//    generation-guarded StoreArchivedMailMessageText query while leaving
-	//    the recent prefetched message at archived_text = 0, then turn
-	//    search_all_mail OFF and wait on the SSE job.updated event.
+	// 6. Verify the real backfill indexed the old headers-only message with
+	//    archived_text = 1 while leaving the recent prefetched message at
+	//    archived_text = 0, then turn search_all_mail OFF and wait on the SSE
+	//    job.updated event.
 	var archivedMsgID, agedOutMsgID string
 	if err := f.ti.DB.Reader().QueryRowContext(ctx,
 		`SELECT id FROM mail_messages WHERE workspace_id = ? AND mail_account_id = ? AND message_id_header = 'arch@example.test'`,
@@ -289,26 +294,12 @@ func TestMailSearchAllSettingAndPurgeHTTP(t *testing.T) {
 	).Scan(&agedOutMsgID); err != nil {
 		t.Fatalf("find recent message: %v", err)
 	}
-	if err := f.ti.DB.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		n, err := q.StoreArchivedMailMessageText(ctx, sqlcgen.StoreArchivedMailMessageTextParams{
-			TextBody:           "Archived body text",
-			Snippet:            "Archived snip",
-			RawBlobSha256:      "arch-sha",
-			UpdatedAt:          nowStr,
-			WorkspaceID:        wsID,
-			MailAccountID:      imapAcct.ID,
-			ID:                 archivedMsgID,
-			ExpectedGeneration: 1,
-		})
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			t.Fatalf("StoreArchivedMailMessageText affected %d rows, want 1", n)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("store archived text: %v", err)
+	beforeOffArchived, err := f.ti.DB.Queries().GetMailMessage(ctx, sqlcgen.GetMailMessageParams{WorkspaceID: wsID, ID: archivedMsgID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeOffArchived.BodyFetched != 1 || beforeOffArchived.ArchivedText != 1 || beforeOffArchived.TextBody != "Archived body text" {
+		t.Fatalf("expected real backfill to archive old message, got %+v", beforeOffArchived)
 	}
 
 	offHeaders := sameOriginHeaders(f.ti)

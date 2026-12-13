@@ -28,6 +28,7 @@ const JOB_NAMES: Record<string, string> = {
   'mail.wake_snooze': 'Bring back snoozed email',
   'maintenance.auto_archive_tasks': 'Auto-archive finished tasks',
   'maintenance.mail_html_text_backfill': 'Extract text from HTML email',
+  'maintenance.mail_search_archive_backfill': 'Index older mail for search',
   'maintenance.mail_search_archive_purge': 'Clear archived mail search text',
   'maintenance.mail_thread_backfill': 'Group mail into conversations',
   'maintenance.manual_backup': 'Back up now',
