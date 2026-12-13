@@ -32,6 +32,11 @@ type StorageSummary = components['schemas']['UserStorageSummary'];
 // and filters as the admin types.
 const maxPages = 100;
 
+// Persists focus restoration across the `/admin/users/$userId` -> `/admin/users`
+// route transition, where TanStack Router swaps sibling route components and
+// unmounts `UserSheet` synchronously.
+let pendingUsersFocus: { userID: string | null } | null = null;
+
 async function allPages<Item>(fetch: (cursor: string | undefined) => Promise<{ items: Item[] | null; next_cursor: string | null; has_more: boolean }>) {
   const items: Item[] = [];
   let cursor: string | undefined;
@@ -110,6 +115,8 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
   const invites = useInvites(userID);
   const storage = useStorageTotals(userID);
   const smtp = useSMTPConfigured(userID);
+  const sectionRef = useRef<HTMLElement>(null);
+  const addUserRef = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [adding, setAdding] = useState(false);
@@ -123,8 +130,24 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
   const loading = users.isPending || invites.isPending;
   const empty = !loading && shownUsers.length === 0 && shownInvites.length === 0;
 
+  useEffect(() => {
+    if (openUserID) {
+      pendingUsersFocus = null;
+      return;
+    }
+    if (loading || !pendingUsersFocus) return;
+    const pending = pendingUsersFocus;
+    pendingUsersFocus = null;
+    const root = sectionRef.current;
+    const rowLink = pending.userID && root
+      ? root.querySelector<HTMLElement>(`a[data-admin-user-link="${CSS.escape(pending.userID)}"]`)
+      : null;
+    const target = rowLink?.isConnected ? rowLink : addUserRef.current;
+    target?.focus({ preventScroll: true });
+  }, [openUserID, loading]);
+
   return (
-    <section className="admin-users" aria-labelledby="users-title" data-testid="admin-users">
+    <section ref={sectionRef} className="admin-users" aria-labelledby="users-title" data-testid="admin-users">
       <h2 id="users-title" className="sr-only">Users and invites</h2>
       <div className="admin-users-toolbar">
         <search className="admin-users-search" aria-label="Find Users">
@@ -132,7 +155,7 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
           <input type="search" aria-label="Find by name or email" placeholder="Find by name or email" value={query}
             autoComplete="off" spellCheck={false} onChange={(event) => setQuery(event.target.value)} />
         </search>
-        <button type="button" className="primary-button admin-users-add" onClick={() => setAdding(true)}>
+        <button ref={addUserRef} type="button" className="primary-button admin-users-add" onClick={() => setAdding(true)}>
           <UserPlus size={16} aria-hidden="true" />Add user
         </button>
       </div>
@@ -161,14 +184,19 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
               ))}
               {shownInvites.map((invite) => (
                 <InviteRow key={invite.id} invite={invite} adminID={userID}
-                  smtpConfigured={smtp.configured} smtpLoaded={smtp.loaded} smtpPending={smtp.pending} showLink={setLink} />
+                  smtpConfigured={smtp.configured} smtpLoaded={smtp.loaded} smtpPending={smtp.pending}
+                  fallbackFocus={addUserRef} showLink={setLink} />
               ))}
             </tbody>
           </table>
         </div>
       )}
       {link && (
-        <Dialog variant="account" title="New invite link" testID="invite-link-result" close={() => setLink(undefined)}>
+        <Dialog variant="account" title="New invite link" testID="invite-link-result"
+          finalFocus={() =>
+            sectionRef.current?.querySelector<HTMLElement>(`button[data-invite-renew="${CSS.escape(link.email)}"]`)
+            ?? addUserRef.current}
+          close={() => setLink(undefined)}>
           <InviteLink invite={link} onNavigate={() => setLink(undefined)} />
           <button type="button" className="secondary-button" onClick={() => setLink(undefined)}>Done</button>
         </Dialog>
@@ -180,7 +208,10 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
       {openUserID && openUser && (
         <UserSheet key={openUser.id} user={openUser} adminID={userID} users={allUsers} storage={storage.get(openUser.id)}
           smtpConfigured={smtp.configured} smtpLoaded={smtp.loaded} smtpPending={smtp.pending}
-          close={() => void navigate({ to: '/admin/users' })} />
+          close={() => {
+            pendingUsersFocus = { userID: openUser.id };
+            void navigate({ to: '/admin/users' });
+          }} />
       )}
       {openUserID && users.isSuccess && !openUser && (
         <p role="alert" className="inline-error">That user no longer exists. <Link to="/admin/users">Back to Users & invites</Link></p>
@@ -202,7 +233,8 @@ function UserRow({ user, isSelf, storage }: { user: User; isSelf: boolean; stora
         <span className="admin-users-avatar" aria-hidden="true">{initialsOf(name)}</span>
         <span className="admin-users-name">
           <span>
-            <Link to="/admin/users/$userId" params={{ userId: user.id }} className="admin-users-open">{name}</Link>
+            <Link to="/admin/users/$userId" params={{ userId: user.id }} className="admin-users-open"
+              data-admin-user-link={user.id}>{name}</Link>
             {isSelf && <span className="muted"> (you)</span>}
           </span>
           <span className="admin-users-phone-email">{user.email} · {user.is_admin ? 'Admin' : 'User'}</span>
@@ -217,13 +249,15 @@ function UserRow({ user, isSelf, storage }: { user: User; isSelf: boolean; stora
   );
 }
 
-function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, showLink }: {
+function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, fallbackFocus, showLink }: {
   invite: Invite; adminID: string; smtpConfigured: boolean; smtpLoaded: boolean; smtpPending: boolean;
+  fallbackFocus: RefObject<HTMLButtonElement | null>;
   showLink: (link: CreatedInvite) => void;
 }) {
   const queryClient = useQueryClient();
   const stepUp = useStepUp();
   const [revoking, setRevoking] = useState(false);
+  const revokeButtonRef = useRef<HTMLButtonElement>(null);
   const renew = useAction();
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['admin', 'invites', adminID] });
   const storageSummary = formatInviteStorage(invite.storage);
@@ -245,7 +279,7 @@ function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, s
       <td className="admin-users-storage" data-kind="invite">{storageSummary}</td>
       <td className="admin-users-actions">
         {/* Outpost keeps only a hash of each link, so a lost link is replaced with a new one. */}
-        <button type="button" className="secondary-button" disabled={renew.pending || smtpPending}
+        <button type="button" className="secondary-button" data-invite-renew={invite.email} disabled={renew.pending || smtpPending}
           onClick={() => void renew.run(() => {
             const runRenew = async () => {
               const body = smtpConfigured ? { send_email: true } : !smtpLoaded ? { send_email: false } : {};
@@ -258,13 +292,14 @@ function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, s
             };
             return hasCustomStorage ? stepUp(runRenew) : runRenew();
           })}>{renew.pending ? 'Working…' : 'New link'}</button>
-        <button type="button" className="secondary-button" onClick={() => setRevoking(true)}>
+        <button ref={revokeButtonRef} type="button" className="secondary-button" onClick={() => setRevoking(true)}>
           {invite.status === 'pending' ? 'Revoke' : 'Remove'}
         </button>
         <ActionError error={renew.error} />
         {revoking && (
           <ConfirmDialog title={'Revoke the invite for ' + invite.email + '?'} confirmLabel="Revoke invite" destructive
             message="The link stops working. You can send a new invite later."
+            finalFocus={() => (revokeButtonRef.current?.isConnected ? revokeButtonRef.current : fallbackFocus.current)}
             onConfirm={async () => {
               checkResponse(await apiClient.DELETE('/api/v1/admin/invites/{id}', { params: { path: { id: invite.id } } }));
               await refresh();
@@ -567,6 +602,8 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
   const [reset, setReset] = useState<ResetLink>();
   const [storageOpen, setStorageOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const resetTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const deletedRef = useRef(false);
   const name = nameOf(user);
   const path = { id: user.id };
   const endpoint = '/api/v1/admin/users/{id}' as const;
@@ -575,23 +612,32 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
   const isSelf = user.id === adminID;
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['admin', 'users', adminID] });
 
+  useEffect(() => () => {
+    if (!pendingUsersFocus && typeof window !== 'undefined' && window.location.pathname === '/admin/users') {
+      pendingUsersFocus = { userID: deletedRef.current ? null : user.id };
+    }
+  }, [user.id]);
+
   const update = (body: UserPatch) => stepUp(async () => {
     checkResponse(await apiClient.PATCH(endpoint, { params: { path }, body }));
     if (isSelf) await queryClient.invalidateQueries({ queryKey: profileQuery.queryKey });
     await refresh();
   });
 
-  const resetLink = (kind: 'password' | 'totp') => void action.run(() => stepUp(async () => {
-    const body = smtpConfigured
-      ? { kind, send_email: emailResetLink }
-      : !smtpLoaded
-        ? { kind, send_email: false }
-        : { kind };
-    setReset(requireData(await apiClient.POST('/api/v1/admin/users/{id}/reset-links', { params: { path }, body })));
-  }));
+  const resetLink = (kind: 'password' | 'totp', trigger: HTMLButtonElement | null) => {
+    resetTriggerRef.current = trigger;
+    void action.run(() => stepUp(async () => {
+      const body = smtpConfigured
+        ? { kind, send_email: emailResetLink }
+        : !smtpLoaded
+          ? { kind, send_email: false }
+          : { kind };
+      setReset(requireData(await apiClient.POST('/api/v1/admin/users/{id}/reset-links', { params: { path }, body })));
+    }));
+  };
 
   return (
-    <Sheet title={name} testID="admin-user-sheet" size="full" close={close}>
+    <Sheet title={name} testID="admin-user-sheet" size="full" finalFocus={() => false} close={close}>
       <div className="admin-user-sheet">
         <div className="admin-user-summary">
           <span className="admin-users-avatar" data-size="large" aria-hidden="true">{initialsOf(name)}</span>
@@ -630,8 +676,8 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
                 </label>
               )}
               <div className="admin-user-actions">
-                <button type="button" className="secondary-button" disabled={action.pending || smtpPending} onClick={() => resetLink('password')}>Password reset link</button>
-                <button type="button" className="secondary-button" disabled={action.pending || smtpPending} onClick={() => resetLink('totp')}>2FA reset link</button>
+                <button type="button" className="secondary-button" disabled={action.pending || smtpPending} onClick={(event) => resetLink('password', event.currentTarget)}>Password reset link</button>
+                <button type="button" className="secondary-button" disabled={action.pending || smtpPending} onClick={(event) => resetLink('totp', event.currentTarget)}>2FA reset link</button>
               </div>
               {smtpLoaded && !smtpConfigured && (
                 <p className="muted admin-users-email-note" data-testid="reset-email-off-note">
@@ -695,8 +741,11 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
       {confirming === 'delete' && (
         <ConfirmDialog title={`Delete ${name}?`} confirmLabel="Delete user" destructive typeToConfirm={user.email}
           message={`${name}’s account, mail, files, notes, calendars and contacts are deleted for good. This can’t be undone.`}
+          finalFocus={() => (deletedRef.current ? false : true)}
           onConfirm={() => stepUp(async () => {
             checkResponse(await apiClient.DELETE(endpoint, { params: { path } }));
+            deletedRef.current = true;
+            pendingUsersFocus = { userID: null };
             await refresh();
             showToast({ message: name + ' was deleted' });
             void navigate({ to: '/admin/users' });
@@ -706,7 +755,7 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
       {storageOpen && <WorkspaceStorageDialog userID={user.id} label={name} close={() => setStorageOpen(false)} />}
       {reset && (
         <Dialog variant="account" title={reset.kind === 'password' ? 'Password reset link' : '2FA reset link'}
-          testID="reset-link-result" close={() => setReset(undefined)}>
+          testID="reset-link-result" finalFocus={resetTriggerRef} close={() => setReset(undefined)}>
           <ResetLinkResult reset={reset} name={name} email={user.email} onNavigate={() => setReset(undefined)} />
           <button type="button" className="secondary-button" onClick={() => setReset(undefined)}>Done</button>
         </Dialog>

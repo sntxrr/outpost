@@ -116,6 +116,35 @@
     @apply grid min-w-0 gap-4 p-4 pt-0;
   }
 
+  /* Single-message HTML conversation: stretch the single open card to fill the
+     reading pane so its HTML frame is the sole vertical scroll container with
+     zero nested .mail-reader-body overflow. */
+  .mail-reader-body:has(> .mail-conversation > li:only-child > .mail-conversation-message[open] .mail-html-frame):not(:has(.compose-sheet[data-view="inline"])) {
+    & > .mail-conversation,
+    & > .mail-conversation > li,
+    & > .mail-conversation > li > .mail-conversation-message[open],
+    & > .mail-conversation > li > .mail-conversation-message[open]::details-content,
+    & > .mail-conversation > li > .mail-conversation-message[open] .mail-conversation-content,
+    & > .mail-conversation > li > .mail-conversation-message[open] .mail-html-body {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 0;
+    }
+
+    & > .mail-conversation > li > .mail-conversation-message[open] > summary,
+    & > .mail-conversation > li > .mail-conversation-message[open] .mail-conversation-content > :not(.mail-html-body),
+    & > .mail-conversation > li > .mail-conversation-message[open] .mail-html-body > .mail-remote-notice {
+      flex: none;
+    }
+
+    & > .mail-conversation > li > .mail-conversation-message[open] .mail-html-frame {
+      flex: 1 1 0;
+      min-block-size: min(6rem, 35cqb);
+      block-size: auto;
+      max-block-size: none;
+    }
+  }
+
   .mail-conversation-message[data-focused-message="true"] {
     outline: 2px solid color-mix(in oklab, var(--accent) 55%, transparent);
     outline-offset: -1px;
