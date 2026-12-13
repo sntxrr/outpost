@@ -2,6 +2,7 @@ import { skipToken, useInfiniteQuery } from '@tanstack/react-query';
 import { ChevronDown, ListFilter, X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { APIError } from '../api/result';
+import { DatePicker } from '../components/ui/date-picker';
 import { HighlightedTextView } from '../components/ui/highlighted-text';
 import { IconButton } from '../components/ui/icon-button';
 import { ListEnd } from '../components/ui/list-end';
@@ -79,6 +80,11 @@ export function CalendarSearchPanel({ userID, timezone, calendars, query, format
   const ready = active && settled === q && !rangeError && !needsDate;
   const searchKey = [q, calendarID, start, through, timezone].join('\0');
   const title = useId();
+  const fromId = `${title}-from`;
+  const fromLabelId = `${title}-from-label`;
+  const throughId = `${title}-through`;
+  const throughLabelId = `${title}-through-label`;
+  const rangeErrorId = `${title}-range-error`;
   const results = useInfiniteQuery({
     queryKey: ['calendar', userID, 'search', q, calendarID, start, through, timezone],
     initialPageParam: undefined as string | undefined,
@@ -171,8 +177,42 @@ export function CalendarSearchPanel({ userID, timezone, calendars, query, format
             {calendars.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select>
         </label>
-        <label>From<input type="date" value={start} onChange={(event) => setStart(event.currentTarget.value)} /></label>
-        <label>Through<input type="date" value={through} onChange={(event) => setThrough(event.currentTarget.value)} /></label>
+        <div className="calendar-search-field">
+          <label id={fromLabelId} htmlFor={fromId}>From</label>
+          <DatePicker
+            id={fromId}
+            labelledBy={fromLabelId}
+            popoverLabel="Choose start date"
+            placeholder="Any date"
+            today={today}
+            value={start}
+            allowClear
+            clearLabel="Clear from date"
+            invalid={rangeError}
+            describedBy={rangeError ? rangeErrorId : undefined}
+            size="compact"
+            testID="calendar-search-from"
+            onChange={setStart}
+          />
+        </div>
+        <div className="calendar-search-field">
+          <label id={throughLabelId} htmlFor={throughId}>Through</label>
+          <DatePicker
+            id={throughId}
+            labelledBy={throughLabelId}
+            popoverLabel="Choose end date"
+            placeholder="Any date"
+            today={today}
+            value={through}
+            allowClear
+            clearLabel="Clear through date"
+            invalid={rangeError}
+            describedBy={rangeError ? rangeErrorId : undefined}
+            size="compact"
+            testID="calendar-search-through"
+            onChange={setThrough}
+          />
+        </div>
       </div>}
       {(calendarName || rangeLabel) && <ul className="calendar-search-chips" aria-label="Filters">
         {calendarName && <li><button type="button" className="calendar-search-chip" aria-label={'Remove filter: ' + calendarName}
@@ -181,7 +221,7 @@ export function CalendarSearchPanel({ userID, timezone, calendars, query, format
           onClick={() => { setStart(''); setThrough(''); }}>{rangeLabel}<X size={12} aria-hidden="true" /></button></li>}
       </ul>}
       {needsDate && <p role="status">Choose both dates to filter by date.</p>}
-      {rangeError && <p role="alert">Choose a date range of 1 to 93 days.</p>}
+      {rangeError && <p id={rangeErrorId} role="alert">Choose a date range of 1 to 93 days.</p>}
       {!active && <p role="status">Type to search event titles, places, people and notes.</p>}
       {active && !needsDate && !rangeError && (!ready || results.isPending) && <p role="status">Searching…</p>}
       {ready && results.isError && !pages && <p role="alert">
