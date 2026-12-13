@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
 import { admin, expect, post, setPreferences, test } from './instance';
@@ -189,5 +189,56 @@ test.describe('Drive embedded Markdown editor', () => {
       await expect(page.locator('.pillar-bar-top')).toBeVisible();
       await expect(page.locator('.drive-phone-header')).toBeVisible();
     });
+  });
+
+  test('renders inline #tag pills in Drive Styled Markdown that unfold on cursor entry and stay plain in Raw mode', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    const filesDir = join(dataDir, 'storage', 'users', 'drive-smoke', 'Files');
+    const docPath = join(filesDir, 'TaggedGuide.md');
+    const source = '# TaggedGuide\n\nReview #design/system alongside `#code` and #123.\n\nFooter line.\n';
+    await writeFile(docPath, source);
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/drive');
+    await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
+    await page.getByRole('table', { name: 'Files list', exact: true }).getByRole('link', { name: 'TaggedGuide.md', exact: true }).click();
+
+    const editorPane = page.getByTestId('note-editor-pane');
+    const editorHost = editorPane.getByTestId('markdown-editor');
+    const content = editorHost.locator('.cm-content');
+    await expect(editorHost).toHaveAttribute('data-mode', 'styled');
+    await expect(content).toContainText('Review #design/system');
+
+    const pill = content.locator('.cm-styled-tag.tag-pill[data-tag="design/system"]');
+    await expect(pill).toHaveText('#design/system');
+    await expect(content.locator('.cm-styled-tag[data-tag="code"]')).toHaveCount(0);
+    await expect(content.locator('.cm-styled-tag[data-tag="123"]')).toHaveCount(0);
+
+    // Normal click places cursor inside the tag and unfolds it; moving cursor away folds it back.
+    await pill.click();
+    await expect(content).toBeFocused();
+    await expect(pill).toHaveCount(0);
+    await content.press('ControlOrMeta+End');
+    await expect(pill).toHaveText('#design/system');
+
+    // Raw mode keeps literal text with zero pills; bytes on disk remain lossless.
+    await editorPane.getByRole('button', { name: 'Raw', exact: true }).click();
+    await expect(editorHost).toHaveAttribute('data-mode', 'raw');
+    await expect(content.locator('.cm-styled-tag')).toHaveCount(0);
+    await editorPane.getByRole('button', { name: 'Styled', exact: true }).click();
+    await expect(pill).toHaveText('#design/system');
+    expect(await readFile(docPath, 'utf8')).toBe(source);
+
+    // Cmd/Ctrl+Click on a styled #tag pill in Drive Markdown navigates to Notes filtered by that Tag.
+    const modKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+    await pill.click({ modifiers: [modKey] });
+    await expect(page).toHaveURL(/\/notes\?.*tags=.*design%2Fsystem/);
+    await expect(page.getByRole('button', { name: 'Remove tag #design/system' })).toBeVisible();
   });
 });

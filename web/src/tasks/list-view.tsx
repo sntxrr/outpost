@@ -785,7 +785,7 @@ function DraggableListRow({
       {(task.tags?.length ?? 0) > 0 && (
         <span className="tasks-row-tags">
           {task.tags!.slice(0, 2).map((tag) => (
-            <span key={tag} className="task-tag">#{tag}</span>
+            <span key={tag} className="tag-pill task-tag" data-size="compact">#{tag}</span>
           ))}
         </span>
       )}

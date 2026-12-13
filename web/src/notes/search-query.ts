@@ -1,7 +1,7 @@
-import { caseFold } from 'unicode-case-folding';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components, operations } from '../api/schema';
+import { normalizeCanonicalTag } from './inline-tags';
 
 type SearchQuery = NonNullable<operations['searchNotes']['parameters']['query']>;
 export type NoteSearchSort = NonNullable<SearchQuery['sort']>;
@@ -12,10 +12,6 @@ export async function searchNotesRequest(query: SearchQuery, signal: AbortSignal
 }
 
 export const MAX_NOTE_SEARCH_TAGS = 20;
-const MAX_TAG_BYTES = 256;
-const TAG_SEGMENT_RE = /^[\p{L}\p{M}\p{N}_-]+$/u;
-const TAG_NON_DIGIT_RE = /[^\p{N}/]/u;
-const utf8Encoder = new TextEncoder();
 
 /**
  * Mirrors Go `notemeta.NormalizeTag`: strips leading `#`, validates segments
@@ -23,16 +19,7 @@ const utf8Encoder = new TextEncoder();
  * case folding + NFC normalization.
  */
 export function normalizeNoteSearchTag(raw: string): string | null {
-  let value = raw.trim();
-  if (value.startsWith('#')) value = value.slice(1);
-  if (!value) return null;
-  if (utf8Encoder.encode(value).length > MAX_TAG_BYTES) return null;
-  const segments = value.split('/');
-  for (const seg of segments) {
-    if (!seg || !TAG_SEGMENT_RE.test(seg)) return null;
-  }
-  if (!TAG_NON_DIGIT_RE.test(value)) return null;
-  return caseFold(value).normalize('NFC');
+  return normalizeCanonicalTag(raw);
 }
 
 export type VirtualNoteView = 'all' | 'pinned' | 'deleted';

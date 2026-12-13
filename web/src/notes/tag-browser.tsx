@@ -91,7 +91,8 @@ export function TagBrowser({ userID, selected, onToggle }: {
               <button
                 key={tag.key}
                 type="button"
-                className="notes-tag-pill"
+                className="tag-pill notes-tag-pill"
+                data-interactive=""
                 aria-pressed={active}
                 disabled={!active && atLimit}
                 onClick={() => onToggle(tag.path)}

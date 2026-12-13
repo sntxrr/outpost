@@ -528,3 +528,130 @@ test('names single Trash toasts with fixed-width subject ellipsis, subjectless f
   await expect(row('Rapid alpha')).toBeVisible();
   await expect(row('Rapid beta')).toBeVisible();
 });
+
+test('Delete and Backspace move Inbox mail to Trash with Undo, stay no-ops in Trash and Spam, and respect text-entry and repeat guards', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await fakeMail.createMailbox('Junk', { specialUse: ['\\Junk'] });
+  await seed(fakeMail, ['Alder report', 'Beech notes']);
+  await fakeMail.deliverMessage({
+    mailbox: 'Trash',
+    from: 'Rowan Park <rowan@grove.example>',
+    to: [fakeMail.username],
+    subject: 'Already trashed item',
+    body: 'Must stay in Trash.',
+    headers: { 'Message-ID': '<already-trashed@grove.example>' },
+    date: hoursAgo(4),
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'Junk',
+    from: 'Promo <promo@spam.example>',
+    to: [fakeMail.username],
+    subject: 'Spam offer item',
+    body: 'Must stay in Spam.',
+    headers: { 'Message-ID': '<already-spam@grove.example>' },
+    date: hoursAgo(5),
+  });
+  await connectSendingAccount(context, origin, fakeMail);
+  await setPreferences(context, origin, { mail_mark_read_delay: 'manual', mail_conversation_grouping: false });
+
+  await page.goto('/mail');
+  const listPane = page.getByTestId('mail-list-pane');
+  const rows = listPane.locator('.mail-message-row');
+  const row = (subject: string) => listPane.locator('.mail-message-row', { hasText: subject });
+  const accountNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Mail Accounts' });
+
+  await expect(rows).toHaveCount(2);
+  await row('Alder report').click();
+  await expect(row('Alder report')).toHaveAttribute('aria-current', 'true');
+
+  // Repeated key-hold Delete / Backspace events are ignored.
+  await page.evaluate(() => {
+    for (const key of ['Delete', 'Backspace']) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, repeat: true, bubbles: true, cancelable: true }));
+    }
+  });
+  await expect(row('Alder report')).toBeVisible();
+  await expect(page.getByTestId('toast')).toHaveCount(0);
+
+  // Typing Delete / Backspace in a text input edits text normally and never trashes mail behind it.
+  const searchInput = page.getByTestId('header-search-input');
+  await searchInput.click();
+  await searchInput.fill('abc');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Delete');
+  await expect(searchInput).toHaveValue('a');
+  await searchInput.fill('');
+  await page.keyboard.press('Escape');
+  await expect(row('Alder report')).toBeVisible();
+
+  // Pressing Backspace/Delete while focus is on a composer control (or dropped to body while composing)
+  // never trashes the open message behind the composer.
+  await page.getByRole('button', { name: 'Compose', exact: true }).click();
+  const composeSheet = page.getByTestId('compose-sheet');
+  await expect(composeSheet).toBeVisible();
+  const closeComposeBtn = composeSheet.getByRole('button', { name: 'Close', exact: true });
+  await closeComposeBtn.focus();
+  await expect(closeComposeBtn).toBeFocused();
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Delete');
+  await expect(row('Alder report')).toBeVisible();
+  await closeComposeBtn.evaluate((el: HTMLElement) => el.blur());
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Delete');
+  await expect(row('Alder report')).toBeVisible();
+  await closeComposeBtn.click();
+  await expect(composeSheet).toHaveCount(0);
+
+  // Plain Delete moves the open message to Trash with Undo, and Undo puts it back.
+  await row('Alder report').click();
+  await page.keyboard.press('Delete');
+  await expect(row('Alder report')).toHaveCount(0);
+  const deleteToast = liveToast(page, "Moved 'Alder report' to Trash");
+  await expect(deleteToast).toBeVisible();
+  await deleteToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Alder report')).toBeVisible();
+
+  // Plain Backspace moves the open message to Trash with Undo, and Undo puts it back.
+  await row('Beech notes').click();
+  await page.keyboard.press('Backspace');
+  await expect(row('Beech notes')).toHaveCount(0);
+  const backspaceToast = liveToast(page, "Moved 'Beech notes' to Trash");
+  await expect(backspaceToast).toBeVisible();
+  await backspaceToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Beech notes')).toBeVisible();
+
+  // Track triage action requests while checking Trash and Spam no-ops.
+  let actionRequests = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().includes('/api/v1/mail/messages/actions')) {
+      actionRequests += 1;
+    }
+  });
+
+  // Mail Trash folder: Delete, Backspace, and # are strict no-ops (never permanently delete or confirm).
+  await accountNav.getByRole('button', { name: /^Trash\b/ }).click();
+  await expect(row('Already trashed item')).toBeVisible();
+  await row('Already trashed item').click();
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('#');
+  await expect(row('Already trashed item')).toBeVisible();
+  await expect(page.getByTestId('confirm-dialog')).toHaveCount(0);
+
+  // Mail Spam folder: Delete, Backspace, and # are strict no-ops (never move to Trash or permanently delete).
+  await accountNav.getByRole('button', { name: /^(Junk|Spam)\b/ }).click();
+  await expect(row('Spam offer item')).toBeVisible();
+  await row('Spam offer item').click();
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('#');
+  await expect(row('Spam offer item')).toBeVisible();
+  await expect(page.getByTestId('confirm-dialog')).toHaveCount(0);
+
+  expect(actionRequests).toBe(0);
+});

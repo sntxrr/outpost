@@ -1348,6 +1348,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
         secondary={
           noteID ? (
             <NoteEditorPane key={noteID} userID={userID} itemID={noteID} surface="notes" onOpen={revealNote} highlight={search.q}
+              onFilterTag={(tag) => updateSearch({ ...search, tags: toggleNoteSearchTag(search.tags, tag) })}
               back={phone ? { label: deletedView ? 'Recently deleted' : searching ? 'Search' : title || 'Notes', onBack: backToList } : undefined}
               autoFocusTitle={focusTitleID === noteID} onTitleFocused={() => setFocusTitleID(null)} handleRef={editor}
               menu={(doc) => menuFor(doc, listed(doc.id)?.pinned ?? false, false)} />
@@ -1355,6 +1356,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
             <NotesScratchpadPane
               userID={userID}
               back={phone ? { label: title || 'Notes', onBack: backToList } : undefined}
+              onFilterTag={(tag) => updateSearch({ ...search, tags: toggleNoteSearchTag(search.tags, tag) })}
             />
           ) : (
             <section className="work-surface notes-empty-surface" aria-label="Notes">

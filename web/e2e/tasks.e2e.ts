@@ -533,3 +533,101 @@ test('Tasks quick-add Escape restores focus to the focused Card or Column + butt
   const inboxAddBtn = page.getByTestId('tasks-column-inbox').getByRole('button', { name: 'Add a task to Inbox' });
   await expect(inboxAddBtn).toBeFocused();
 });
+
+test('Delete and Backspace move selected Tasks to Trash on Board and List with Undo, stay no-ops in Tasks Trash, and respect ? card and text-entry guards', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const colsRes = await context.request.get(origin + '/api/v1/tasks/columns');
+  await expect(colsRes).toBeOK();
+  const cols = (await colsRes.json() as { items: { id: string; name: string; role?: string }[] }).items;
+  const inboxCol = cols.find((c) => c.role === 'inbox')!;
+
+  const t1 = (await post(context, origin, '/tasks', { title: 'Board Delete target', column_id: inboxCol.id })) as { id: string; ref: string };
+  const t2 = (await post(context, origin, '/tasks', { title: 'Board Backspace target', column_id: inboxCol.id })) as { id: string; ref: string };
+  const t3 = (await post(context, origin, '/tasks', { title: 'List Backspace target', column_id: inboxCol.id })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const card1 = page.getByTestId(`task-card-${t1.ref}`);
+  const card2 = page.getByTestId(`task-card-${t2.ref}`);
+  const card3 = page.getByTestId(`task-card-${t3.ref}`);
+  await expect(card1).toBeVisible();
+  await expect(card2).toBeVisible();
+  await expect(card3).toBeVisible();
+
+  // 1. ? shortcut card blocks Delete and Backspace on a selected Task and shows `#` as the primary binding.
+  await card1.click();
+  await expect(card1).toHaveAttribute('data-selected', 'true');
+  await page.keyboard.press('?');
+  const card = page.getByTestId('shortcut-guide');
+  await expect(card).toBeVisible();
+  const tasksTrashRow = card.locator('.shortcut-card-row', { hasText: 'Move to Trash' });
+  await expect(tasksTrashRow.locator('kbd')).toHaveText(['#']);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Backspace');
+  await expect(card).toBeVisible();
+  await expect(card1).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+
+  // 2. Typing Delete / Backspace inside quick-add edits text normally and never trashes a Task.
+  await page.keyboard.press('c');
+  const quickAdd = page.getByTestId('tasks-quick-add-input');
+  await expect(quickAdd).toBeFocused();
+  await quickAdd.fill('draft');
+  await page.keyboard.press('Backspace');
+  await expect(quickAdd).toHaveValue('draf');
+  await quickAdd.press('Escape');
+  await expect(quickAdd).toHaveCount(0);
+  await expect(card1).toBeVisible();
+
+  // 3. On Board, Delete moves selected Task to Trash with Undo, and Undo restores it.
+  await card1.click();
+  await page.keyboard.press('Delete');
+  await expect(card1).toHaveCount(0);
+  const deleteToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Moved .* to Trash/ });
+  await expect(deleteToast).toBeVisible();
+  await deleteToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(card1).toBeVisible();
+
+  // 4. On Board, Backspace moves selected Task to Trash (and leave it in Trash to test Trash no-ops).
+  await card2.click();
+  await page.keyboard.press('Backspace');
+  await expect(card2).toHaveCount(0);
+  await expect(page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Moved .* to Trash/ })).toBeVisible();
+
+  // 5. On List view, Backspace moves selected Task to Trash with Undo.
+  await page.getByRole('radio', { name: 'List' }).click();
+  const listRow3 = page.getByTestId(`tasks-row-${t3.ref}`);
+  await expect(listRow3).toBeVisible();
+  await listRow3.click();
+  await page.keyboard.press('Backspace');
+  await expect(listRow3).toHaveCount(0);
+  const listToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Moved .* to Trash/ });
+  await expect(listToast).toBeVisible();
+  await listToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(listRow3).toBeVisible();
+
+  // 6. In Tasks Trash view, Delete, Backspace, and # are no-ops even with a Trash row clicked/focused.
+  await page.getByTestId('tasks-sidebar').getByRole('button', { name: 'Trash', exact: true }).click();
+  const trashView = page.getByTestId('tasks-trash');
+  const trashedRow = trashView.getByTestId(`tasks-trash-row-${t2.ref}`);
+  await expect(trashedRow).toBeVisible();
+  await expect(trashedRow).toContainText('Board Backspace target');
+  let deleteCalls = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'DELETE' && req.url().includes('/api/v1/tasks/')) {
+      deleteCalls += 1;
+    }
+  });
+  await trashedRow.click();
+  const restoreBtn = trashView.getByTestId(`tasks-restore-${t2.ref}`);
+  await restoreBtn.focus();
+  await expect(restoreBtn).toBeFocused();
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('#');
+  await expect(trashedRow).toBeVisible();
+  await expect(page.getByTestId('confirm-dialog')).toHaveCount(0);
+  expect(deleteCalls).toBe(0);
+});

@@ -40,7 +40,7 @@ export function TasksToolbar({
       {activeTags.length > 0 && (
         <div className="tasks-tag-filter-chips" data-testid="tasks-tag-filter-chips">
           {activeTags.map((tag) => (
-            <span key={tag} className="task-chip tasks-tag-filter-chip" data-testid={`tasks-tag-chip-${tag}`}>
+            <span key={tag} className="tag-pill task-chip tasks-tag-filter-chip" data-testid={`tasks-tag-chip-${tag}`}>
               <span>#{tag}</span>
               <button
                 type="button"

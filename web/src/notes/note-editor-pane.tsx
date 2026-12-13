@@ -94,6 +94,8 @@ export interface NoteEditorPaneProps {
   onOpen?: (note: NoteDocument) => void;
   /** A Notes search to mark in the note's text. */
   highlight?: string;
+  /** Optional Notes tag filter triggered by Cmd/Ctrl+Click on inline `#tag` pills. */
+  onFilterTag?: (tag: string) => void;
   /** The note's ⋯ menu and the toolbar's Delete button, read each time the menu opens. */
   menu?: (doc: NoteDocument) => NoteMenuActions;
   handleRef?: RefObject<NoteEditorHandle | null>;
@@ -109,6 +111,7 @@ export function NoteEditorPane({
   onTitleFocused,
   onOpen,
   highlight,
+  onFilterTag,
   menu,
   handleRef,
 }: NoteEditorPaneProps) {
@@ -683,6 +686,7 @@ export function NoteEditorPane({
             formatSlot={formatSlot}
             onLeadingHeading={onLeadingHeading}
             highlight={highlight}
+            onFilterTag={onFilterTag}
             autoFocusTitle={autoFocusTitle}
           />
         </Suspense>
