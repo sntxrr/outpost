@@ -11,8 +11,8 @@ The Tasks App is a Kanban Board of compact Cards, also viewable as a List. Two l
 ### Layout and sidebar
 
 - **The usual App shape:** a toolbar row, a collapsible sidebar and the main area. A Columns / List switch sits in the toolbar.
-- **The sidebar** lists Board, then Today, Upcoming, Archive and Trash, then a Tags section with nested tags and counts, as in Notes.
-- **Tag filter.** Clicking a tag filters the Board or List to tasks carrying that tag or a tag nested under it, and a chip with × appears in the toolbar. Cmd-clicking a second tag shows tasks with either tag. Anything more complex goes through search.
+- **The sidebar** lists Board, then Today, Upcoming, Archive and Trash, then the shared collapsible **Tags** pill cloud (`#tag <count>`, sorted by most used, top 10 + *Show more*) matching Notes and Drive ([ADR-0033](0033-universal-workspace-tags-and-drive-tagging.md)).
+- **Tag filter.** Clicking any tag pill toggles it on or off to filter the Board or List to tasks carrying that tag or a tag nested under it (OR across selected sidebar pills, touch-friendly without modifier keys), and a chip with × appears in the toolbar. Anything more complex goes through search (`#tag`, `-#tag`).
 - **Phones** get List view only, and a task opens full screen.
 
 ### Board and Columns
@@ -112,3 +112,4 @@ The Tasks App is a Kanban Board of compact Cards, also viewable as a List. Two l
 - **Settings for starting Columns and a default "days before due".** Each would be used once at most, and both are easier to set where they show.
 - **Task export.** The Instance backup and the API cover getting tasks out for now. Export and import are left for later.
 - **Per-app `Count`-default badge preferences and bottom-right reminder trays.** Separate Mail/Tasks `Count` defaults kept noisy numbers on the Rail and left Workbench out of sync, while bottom-right reminder trays collided with corner chrome. Replaced by one Workspace-wide `Dot`-default badge setting (`badge_mode`) covering Mail, Tasks, and Workbench, and bottom-center reminder trays clearing `--workbench-offset`.
+- **Alphabetical indented tag tree with `Cmd/Ctrl+Click` multi-select in the Tasks sidebar.** Diverged visually from Notes' collapsible `.tag-pill` cloud and required modifier keys for multi-tag filtering on touchscreens; replaced by the shared collapsible `#tag <count>` pill cloud across Notes, Tasks, and Drive ([ADR-0033](0033-universal-workspace-tags-and-drive-tagging.md)).

@@ -160,7 +160,7 @@ A Task nested one level beneath a parent Task, shown as a single checkbox line i
 _Avoid_: Checklist item, child card, sub-item
 
 **Tag**:
-A `#tag` label shared across a Workspace's Notes and Tasks and auto-completed everywhere to prevent near-duplicates. A Tag exists while any Note or Task uses it; there is no separate list to manage.
+A `#tag` label shared across a Workspace's Notes, Tasks, and Drive and auto-completed everywhere to prevent near-duplicates. A Tag exists while any Note, Task, or Drive item uses it; there is no separate list to manage.
 _Avoid_: Category, badge, keyword
 
 **Upcoming**:

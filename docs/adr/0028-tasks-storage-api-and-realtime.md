@@ -32,8 +32,8 @@ Tasks is the sixth App: one Board per User, with Columns, Cards, one level of Su
 
 ### Tags
 
-- **There is no tag registry.** A Tag exists while any Note or Task uses it. Task tags are stored per task with every parent of a nested tag, the same way `note_tag_paths` works, and are case-folded and shown in lowercase as in Notes. Renaming a tag everywhere is not in v1, because it would mean rewriting note files.
-- **`GET /api/v1/tags` merges Notes and Task tags.** It matches without regard to case, sums the counts, keeps the newest last-used time, and takes a prefix and a limit so the `#` picker asks for its eight rows as the User types. `GET /api/v1/notes/tags` stays.
+- **There is no tag registry.** A Tag exists while any Note, Task, or Drive item uses it ([ADR-0033](0033-universal-workspace-tags-and-drive-tagging.md)). Task tags are stored per task with every parent of a nested tag, the same way `note_tag_paths` and `drive_item_tag_paths` work, and are case-folded and shown in lowercase as in Notes. Renaming a tag everywhere is not in v1, because it would mean rewriting note files.
+- **`GET /api/v1/tags` merges Notes, Task, and Drive tags.** It matches without regard to case, sums the counts, keeps the newest last-used time, and takes a prefix and a limit so the `#` picker across Notes, Tasks, Drive, and Unified Search asks for its top rows as the User types. `GET /api/v1/notes/tags` stays.
 
 ### Completion, Done, Archive and Trash
 
