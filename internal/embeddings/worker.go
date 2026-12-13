@@ -2,11 +2,13 @@ package embeddings
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 )
@@ -444,6 +446,13 @@ func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) e
 		return summarizeJobError(err, "list dirty embedding items failed")
 	}
 	if len(dirty) == 0 {
+		hasRemaining, err := s.completeDrainDirtyIfEmpty(ctx, rc, rc.Job.Progress)
+		if err != nil {
+			return summarizeJobError(err, "complete empty dirty embedding drain failed")
+		}
+		if hasRemaining {
+			return jobs.Defer(s.deferDelay, func() bool { return false })
+		}
 		return nil
 	}
 
@@ -479,25 +488,51 @@ func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) e
 	prog.Failed += int64(outcome.failed)
 	prog.Batches++
 
-	if rc.UpdateProgress != nil {
-		if raw, merr := json.Marshal(prog); merr == nil {
-			if uerr := rc.UpdateProgress(ctx, raw); uerr != nil {
-				return uerr
-			}
-		}
+	var progRaw json.RawMessage
+	if raw, merr := json.Marshal(prog); merr == nil {
+		progRaw = raw
 	}
 
-	remaining, err := s.store.ListDirtyItems(ctx, 1)
+	// Atomically check whether embedding_dirty_items is empty and complete the
+	// drain job inside the same SQLite write transaction so a concurrent edit +
+	// WakeDirtyWorker can never be swallowed by DedupeKey while the finished
+	// handler is waiting to mark the job succeeded.
+	hasRemaining, err := s.completeDrainDirtyIfEmpty(ctx, rc, progRaw)
 	if err != nil {
 		return summarizeJobError(err, "check remaining dirty embedding items failed")
 	}
-	if len(remaining) > 0 {
+	if hasRemaining {
+		if rc.UpdateProgress != nil && len(progRaw) > 0 {
+			if uerr := rc.UpdateProgress(ctx, progRaw); uerr != nil {
+				return uerr
+			}
+		}
 		if outcome.embedded+outcome.skipped+outcome.requeued == 0 && outcome.failed > 0 {
 			return errors.New("embeddings dirty batch failed with no completed items")
 		}
 		return jobs.Defer(s.deferDelay, func() bool { return false })
 	}
 	return nil
+}
+
+func (s *Service) completeDrainDirtyIfEmpty(ctx context.Context, rc jobs.RunContext, progress json.RawMessage) (bool, error) {
+	var hasRemaining bool
+	err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var exists int
+		err := q.DB().QueryRowContext(ctx, `SELECT 1 FROM embedding_dirty_items LIMIT 1`).Scan(&exists)
+		if err == nil {
+			hasRemaining = true
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if rc.CompleteTx != nil {
+			return rc.CompleteTx(ctx, q, progress)
+		}
+		return nil
+	})
+	return hasRemaining, err
 }
 
 func (s *Service) handleSweepOrphansJob(ctx context.Context, rc jobs.RunContext) error {
