@@ -622,3 +622,105 @@ test('Page-load keyboard navigation across Columns, x check-off keeping selectio
   await expect(page.getByTestId('tasks-column-done').getByTestId('task-card-T-02')).toBeVisible();
 });
 
+test('Single Escape inside task-dialog-description closes dialog (stepping Subtask to parent first) and returns focus to Card or Workbench row', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const parent = (await post(context, origin, '/tasks', {
+    title: 'Parent task',
+    description: 'Initial notes',
+  })) as { id: string; ref: string };
+  const child = (await post(context, origin, '/tasks', {
+    title: 'Child subtask',
+    parent_id: parent.id,
+  })) as { id: string; ref: string };
+  const lookup = (await post(context, origin, '/tasks', {
+    title: 'Lookup target',
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const parentCard = page.getByTestId(`task-card-${parent.ref}`);
+  await expect(parentCard).toBeVisible();
+
+  // 1. Open top-level Task, type in description (no autocomplete popup), and press Escape ONCE.
+  await parentCard.dblclick();
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+  const descContent = dialog.locator('[data-testid="task-dialog-description"] .cm-content');
+  await descContent.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' extra desc');
+  await expect(dialog.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/tasks$/);
+  await expect(parentCard).toBeFocused();
+  await expect(parentCard).toHaveAttribute('data-selected', 'true');
+
+  // Verify the typed description flushed cleanly on close.
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/tasks/${parent.ref}`);
+    const body = (await res.json()) as { description: string };
+    return body.description;
+  }).toContain('extra desc');
+
+  // 2. Open Subtask from parent dialog, type in Subtask description -> 1st Escape steps back to parent, 2nd closes and returns focus to parent Card.
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
+  await dialog.getByTestId(`task-dialog-subtask-${child.ref}`).click();
+  await expect(page).toHaveURL(new RegExp(`/tasks/${child.ref}$`));
+  await expect(dialog.getByTestId('task-dialog-title')).toHaveValue('Child subtask');
+
+  const subDesc = dialog.locator('[data-testid="task-dialog-description"] .cm-content');
+  await subDesc.click();
+  await page.keyboard.type('subtask detail');
+  await expect(dialog.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/tasks/${parent.ref}$`));
+  await expect(dialog.getByTestId('task-dialog-title')).toHaveValue('Parent task');
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/tasks$/);
+  await expect(parentCard).toBeFocused();
+
+  // 3. When [[ autocomplete popup IS open, 1st Escape dismisses popup only and 2nd Escape closes dialog.
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
+  await descContent.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(` [[${lookup.ref}`);
+  await expect(page.locator('.cm-tooltip-autocomplete')).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(parentCard).toBeFocused();
+
+  // 4. Opened from Workbench: single Escape from description closes Task dialog and returns focus to the triggering Workbench row.
+  await page.goto('/calendar');
+  await page.getByTestId('workbench-toggle').click();
+  const drawer = page.getByTestId('workbench-drawer');
+  await expect(drawer).toBeVisible();
+  const wbRow = page.getByTestId(`workbench-task-open-${parent.ref}`);
+  await expect(wbRow).toBeVisible();
+  await wbRow.click();
+
+  await expect(dialog).toBeVisible();
+  await descContent.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' via workbench');
+  await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(drawer).toBeVisible();
+  await expect(wbRow).toBeFocused();
+});
+

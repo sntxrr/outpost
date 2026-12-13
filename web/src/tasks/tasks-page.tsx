@@ -1,5 +1,5 @@
 import { Outlet, useParams } from '@tanstack/react-router';
-import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MenuItem, MenuSeparator } from '../components/ui/menu';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { useMediaQuery } from '../notes/use-media-query';
@@ -25,6 +25,11 @@ import type {
 } from './api/types';
 import { groupArchivedTasksByMonth } from './archive-trash-views';
 import { TasksBulkBar } from './bulk-bar';
+import {
+  captureQuickAddReturnTarget,
+  resolveQuickAddReturnTarget,
+  type QuickAddReturnTarget,
+} from './keys';
 import { validateTasksSearch, type TasksSearch, type TasksView } from './search-params';
 import { TaskSnoozeSubmenu } from './snooze-menu';
 import { TaskDialogHost } from './task-dialog';
@@ -112,13 +117,65 @@ export function TasksPage({
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const quickAddInputRef = useRef<HTMLInputElement>(null);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const addingColumnIDRef = useRef<string | null>(null);
+  addingColumnIDRef.current = addingColumnID;
+  const quickAddReturnFocusRef = useRef<QuickAddReturnTarget | null>(null);
+  const pendingQuickAddFocusReturnRef = useRef<QuickAddReturnTarget | null>(null);
 
   const dialogOpen = Boolean(routeTaskRef) || Boolean(draftColumnID);
 
   const clearDraftColumn = useCallback(() => setDraftColumnID(null), []);
   const handleColumnDeleted = useCallback((columnID: string) => {
     setDeletingColumn(null);
+    if (addingColumnIDRef.current === columnID) {
+      quickAddReturnFocusRef.current = null;
+      pendingQuickAddFocusReturnRef.current = null;
+    }
     setAddingColumnID((cur) => (cur === columnID ? null : cur));
+  }, []);
+
+  const openQuickAdd = useCallback(
+    (columnID: string, options?: { seed?: string; trigger?: HTMLElement | null }) => {
+      pendingQuickAddFocusReturnRef.current = null;
+      if (addingColumnIDRef.current !== columnID || !quickAddReturnFocusRef.current) {
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const captured = captureQuickAddReturnTarget(active, options?.trigger ?? null);
+        quickAddReturnFocusRef.current = { element: captured, columnID };
+      }
+      if (options?.seed !== undefined) {
+        setQuickAddSeed(options.seed);
+      }
+      setAddingColumnID(columnID);
+    },
+    [],
+  );
+
+  const toggleQuickAdd = useCallback(
+    (columnID: string, trigger?: HTMLElement | null) => {
+      setQuickAddSeed('');
+      if (addingColumnIDRef.current === columnID) {
+        quickAddReturnFocusRef.current = null;
+        pendingQuickAddFocusReturnRef.current = null;
+        setAddingColumnID(null);
+        return;
+      }
+      openQuickAdd(columnID, { trigger });
+    },
+    [openQuickAdd],
+  );
+
+  const closeQuickAdd = useCallback(() => {
+    const saved = quickAddReturnFocusRef.current;
+    quickAddReturnFocusRef.current = null;
+    const columnID = saved?.columnID ?? addingColumnIDRef.current;
+    if (columnID) {
+      pendingQuickAddFocusReturnRef.current = {
+        element: saved?.element ?? null,
+        columnID,
+      };
+    }
+    setQuickAddSeed('');
+    setAddingColumnID(null);
   }, []);
 
   const {
@@ -225,8 +282,7 @@ export function TasksPage({
     quickAddInputRef,
     actionExtensions,
     onSetDraftColumnID: setDraftColumnID,
-    onSetAddingColumnID: setAddingColumnID,
-    onSetQuickAddSeed: setQuickAddSeed,
+    onOpenQuickAdd: openQuickAdd,
     onOpenTask: openTask,
     onDropMoveTask: mutations.handleDropMoveTask,
     onMoveTasks: mutations.handleMoveTasks,
@@ -322,6 +378,19 @@ export function TasksPage({
     addingColumnID === 'inbox' ? (inboxColumn?.id ?? null) : addingColumnID;
   const effectiveDraftColumnID =
     draftColumnID === 'inbox' ? (inboxColumn?.id ?? null) : draftColumnID;
+
+  useLayoutEffect(() => {
+    if (effectiveAddingColumnID !== null) return;
+    const pending = pendingQuickAddFocusReturnRef.current;
+    if (!pending) return;
+    pendingQuickAddFocusReturnRef.current = null;
+    const resolvedColumnID = pending.columnID === 'inbox' ? (inboxColumn?.id ?? 'inbox') : pending.columnID;
+    const target = resolveQuickAddReturnTarget(
+      { element: pending.element, columnID: resolvedColumnID },
+      surfaceRef.current,
+    );
+    target?.focus({ preventScroll: true });
+  }, [effectiveAddingColumnID, inboxColumn?.id]);
   const pendingToggle =
     mutations.pending.toggleDone ||
     mutations.pending.dismissDeletedBlocker ||
@@ -380,14 +449,8 @@ export function TasksPage({
         onChangeListPrefs={handleChangeListPrefs}
         onToggleListDoneOpen={() => setListDoneOpen((open) => !open)}
         onOpenTask={openTask}
-        onToggleAdd={(colID) => {
-          setQuickAddSeed('');
-          setAddingColumnID((cur) => (cur === colID ? null : colID));
-        }}
-        onCloseAdd={() => {
-          setQuickAddSeed('');
-          setAddingColumnID(null);
-        }}
+        onToggleAdd={toggleQuickAdd}
+        onCloseAdd={closeQuickAdd}
         onSubmitAdd={mutations.handleQuickAdd}
         onToggleDone={(task, nextDone) => mutations.handleToggleDone(task, nextDone)}
         onMoveTasks={mutations.handleMoveTasks}

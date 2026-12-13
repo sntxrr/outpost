@@ -428,6 +428,7 @@ export function TaskQuickAdd({
                 return;
               }
             } else if (event.key === 'Escape') {
+              event.preventDefault();
               event.stopPropagation();
               onClose?.();
             }
