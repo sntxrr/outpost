@@ -74,6 +74,31 @@ func NormalizeTag(value string) string {
 	return norm.NFC.String(cases.Fold().String(value))
 }
 
+// ParseSearchTagShorthand parses an unquoted #<token> or -#<token> search
+// shorthand into its canonical normalized tag name and whether the token itself
+// carried a leading '-' negation prefix. Quoted tokens (such as "#tag"),
+// double-hash tokens ("##heading"), numeric tokens ("#828"), and invalid tag
+// tokens ("#foo!") return ("", false, false) so search parsers fall back to
+// plain text instead of rejecting the query.
+func ParseSearchTagShorthand(token string, quoted bool) (tag string, negated bool, ok bool) {
+	if quoted {
+		return "", false, false
+	}
+	if rest, hasNeg := strings.CutPrefix(token, "-"); hasNeg {
+		negated = true
+		token = rest
+	}
+	body, hasHash := strings.CutPrefix(token, "#")
+	if !hasHash || body == "" || strings.HasPrefix(body, "#") || strings.TrimSpace(body) != body {
+		return "", false, false
+	}
+	normalized := NormalizeTag(body)
+	if normalized == "" {
+		return "", false, false
+	}
+	return normalized, negated, true
+}
+
 func tagRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || r == '-' || r == '_'
 }

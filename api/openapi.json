@@ -14724,6 +14724,13 @@
           },
           "starred": {
             "type": "boolean"
+          },
+          "tags": {
+            "description": "Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -37397,18 +37404,35 @@
     },
     "/api/v1/drive/search": {
       "get": {
-        "description": "Searches Drive filenames, paths, extensions, media types, and available file contents inside the authenticated Workspace using SQLite FTS5 with prefix and accent-insensitive matching, phrases, exclusions, typed filters, sorting, cursor pagination, and safe plain-text highlight spans. Excludes Trash and dotfiles by default and omits external tool directories entirely.",
+        "description": "Searches Drive filenames, paths, extensions, media types, tags, and available file contents inside the authenticated Workspace using SQLite FTS5 with prefix and accent-insensitive matching, phrases, exclusions, #tag/-#tag shorthand, repeatable OR tag filters, typed filters, sorting, cursor pagination, and safe plain-text highlight spans. Excludes Trash and dotfiles by default and omits external tool directories entirely.",
         "operationId": "searchDriveItems",
         "parameters": [
           {
-            "description": "Search query supporting prefix/accent-insensitive terms, \"exact phrases\", -exclusions, and operators (type:, ext:, folder:, in:trash, is:hidden, include:hidden, is:starred).",
+            "description": "Search query supporting prefix/accent-insensitive terms, \"exact phrases\", -exclusions, #tag/-#tag shorthand, and operators (tag:, -tag:, type:, ext:, folder:, in:trash, is:hidden, include:hidden, is:starred).",
             "explode": false,
             "in": "query",
             "name": "q",
             "schema": {
-              "description": "Search query supporting prefix/accent-insensitive terms, \"exact phrases\", -exclusions, and operators (type:, ext:, folder:, in:trash, is:hidden, include:hidden, is:starred).",
+              "description": "Search query supporting prefix/accent-insensitive terms, \"exact phrases\", -exclusions, #tag/-#tag shorthand, and operators (tag:, -tag:, type:, ext:, folder:, in:trash, is:hidden, include:hidden, is:starred).",
               "maxLength": 1024,
               "type": "string"
+            }
+          },
+          {
+            "description": "Repeatable tag filter with OR semantics; matches Drive items carrying any specified tag or a nested descendant. Case-insensitive.",
+            "explode": true,
+            "in": "query",
+            "name": "tag",
+            "schema": {
+              "description": "Repeatable tag filter with OR semantics; matches Drive items carrying any specified tag or a nested descendant. Case-insensitive.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 20,
+              "type": [
+                "array",
+                "null"
+              ]
             }
           },
           {

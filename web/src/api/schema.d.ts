@@ -2077,7 +2077,7 @@ export interface paths {
         };
         /**
          * Search Drive items in the authenticated Workspace
-         * @description Searches Drive filenames, paths, extensions, media types, and available file contents inside the authenticated Workspace using SQLite FTS5 with prefix and accent-insensitive matching, phrases, exclusions, typed filters, sorting, cursor pagination, and safe plain-text highlight spans. Excludes Trash and dotfiles by default and omits external tool directories entirely.
+         * @description Searches Drive filenames, paths, extensions, media types, tags, and available file contents inside the authenticated Workspace using SQLite FTS5 with prefix and accent-insensitive matching, phrases, exclusions, #tag/-#tag shorthand, repeatable OR tag filters, typed filters, sorting, cursor pagination, and safe plain-text highlight spans. Excludes Trash and dotfiles by default and omits external tool directories entirely.
          */
         get: operations["searchDriveItems"];
         put?: never;
@@ -10664,6 +10664,8 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             starred: boolean;
+            /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
+            tags?: string[];
         };
         SearchMailRemoteInputBody: {
             /** @description The Email search to run on the mail servers, in the same syntax as GET /api/v1/mail/search. Words, quoted phrases, from:, to:, with:, is: (and -is:), before:, after:, account:, folder: and in: are sent to the server; has:attachment and excluded words, phrases and addresses (-word, -from:, -with:) are applied when the results are searched locally. */
@@ -24410,8 +24412,10 @@ export interface operations {
     searchDriveItems: {
         parameters: {
             query?: {
-                /** @description Search query supporting prefix/accent-insensitive terms, "exact phrases", -exclusions, and operators (type:, ext:, folder:, in:trash, is:hidden, include:hidden, is:starred). */
+                /** @description Search query supporting prefix/accent-insensitive terms, "exact phrases", -exclusions, #tag/-#tag shorthand, and operators (tag:, -tag:, type:, ext:, folder:, in:trash, is:hidden, include:hidden, is:starred). */
                 q?: string;
+                /** @description Repeatable tag filter with OR semantics; matches Drive items carrying any specified tag or a nested descendant. Case-insensitive. */
+                tag?: string[] | null;
                 /** @description Optional comma-separated media category or MIME type filter (folder, file, image, video, audio, pdf, document, markdown, spreadsheet, presentation, text, code, archive, other, or MIME type). */
                 type?: string;
                 /** @description Optional comma-separated file extension filter without leading dots. */

@@ -64,9 +64,13 @@ type parsedNoteSearch struct {
 }
 
 func parseNoteSearch(opts NoteSearchOptions) (parsedNoteSearch, error) {
-	parsed := parsedNoteSearch{parsedSearchQuery: parseSearchQuery(SearchOptions{
+	baseParsed, err := parseSearchQuery(SearchOptions{
 		Folder: opts.Folder, FolderID: opts.FolderID,
-	})}
+	})
+	if err != nil {
+		return parsedNoteSearch{}, err
+	}
+	parsed := parsedNoteSearch{parsedSearchQuery: baseParsed}
 	anyTags, err := noteTagFilters(opts.Tags)
 	if err != nil {
 		return parsed, err
