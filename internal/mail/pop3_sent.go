@@ -70,5 +70,8 @@ func (s *Service) saveLocalSentCopy(ctx context.Context, acct sqlcgen.GetMailAcc
 	if change.Seq != 0 && s.syncSvc != nil {
 		s.syncSvc.NotifyChange(change)
 	}
+	if change.Seq != 0 {
+		s.wakeEmbeddingsDirtyWorker(ctx)
+	}
 	return SentCopyAppended, nil
 }

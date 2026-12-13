@@ -19,6 +19,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/mail/bimi"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
@@ -40,6 +41,7 @@ type Options struct {
 	SSE             *sse.Hub
 	Drive           *drive.Service
 	Shares          *shares.Service
+	Embeddings      *embeddings.Service
 	ProviderOAuth   *provideroauth.Service
 	ProviderNetwork outbound.Network
 	// CalendarInvites creates local Calendar events for Mail-composer meeting
@@ -100,6 +102,7 @@ type Service struct {
 
 	mu           sync.Mutex
 	closed       bool
+	embeddings   *embeddings.Service
 	blobs        *BlobStore
 	bimiResolver *bimi.Resolver
 	testInFlight sync.Map
@@ -177,6 +180,7 @@ func NewService(opts Options) (*Service, error) {
 		sse:                opts.SSE,
 		drive:              opts.Drive,
 		shares:             opts.Shares,
+		embeddings:         opts.Embeddings,
 		providerOAuth:      providerOAuthSvc,
 		providerNetwork:    opts.ProviderNetwork,
 		calendarInvites:    opts.CalendarInvites,

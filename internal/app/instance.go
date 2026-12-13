@@ -472,6 +472,10 @@ func (i *Instance) Start(ctx context.Context) error {
 	if err := i.registerRestoreReconcileJob(ctx, jobsMgr, driveSvc, cfg.DataDir); err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: register restore reconcile job: %w", err))
 	}
+	mailSvc.SetEmbeddings(embeddingsSvc)
+	if err := embeddingsSvc.RegisterProvider(mailSvc.EmbeddingsProvider()); err != nil && !errors.Is(err, embeddings.ErrDuplicateProvider) {
+		return i.closeOnStartErr(fmt.Errorf("app: register mail embeddings provider: %w", err))
+	}
 	if err := jobsMgr.Start(context.Background()); err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: start jobs manager: %w", err))
 	}

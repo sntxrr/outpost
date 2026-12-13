@@ -220,20 +220,38 @@ func (s *Service) processItemBatch(
 		prepared = append(prepared, p)
 	}
 
-	// Collect all uncached chunks across the batch and embed them in bounded
-	// sub-batches so slow endpoints renew leases and never blow request memory.
-	type chunkSlot struct {
+	// Collect all uncached chunks across the batch, deduplicating identical
+	// chunks within the same Workspace so multi-folder copies (such as Gmail
+	// All Mail) landing in the same dirty or backfill batch embed only once,
+	// then embed in bounded sub-batches so slow endpoints renew leases and
+	// never blow request memory.
+	type chunkTarget struct {
 		itemIdx  int
 		chunkPos int
-		text     string
+	}
+	type chunkSlot struct {
+		text    string
+		targets []chunkTarget
+	}
+	type batchChunkKey struct {
+		workspaceID string
+		chunkHash   string
 	}
 	var slots []chunkSlot
+	slotByKey := make(map[batchChunkKey]int)
 	for i := range prepared {
+		wsID := prepared[i].item.WorkspaceID
 		for _, pos := range prepared[i].missingIdxs {
+			ch := prepared[i].chunks[pos]
+			key := batchChunkKey{workspaceID: wsID, chunkHash: ch.Hash}
+			if idx, exists := slotByKey[key]; exists {
+				slots[idx].targets = append(slots[idx].targets, chunkTarget{itemIdx: i, chunkPos: pos})
+				continue
+			}
+			slotByKey[key] = len(slots)
 			slots = append(slots, chunkSlot{
-				itemIdx:  i,
-				chunkPos: pos,
-				text:     prepared[i].chunks[pos].Text,
+				text:    ch.Text,
+				targets: []chunkTarget{{itemIdx: i, chunkPos: pos}},
 			})
 		}
 	}
@@ -287,7 +305,9 @@ func (s *Service) processItemBatch(
 					ErrInvalidVector, len(vec), targetIndex.Dimensions, targetIndex.ID)
 			}
 			sl := sub[i]
-			prepared[sl.itemIdx].vectors[sl.chunkPos] = vec
+			for _, target := range sl.targets {
+				prepared[target.itemIdx].vectors[target.chunkPos] = vec
+			}
 		}
 		s.mu.Lock()
 		if s.verifiedDims == 0 {

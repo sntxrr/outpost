@@ -376,6 +376,9 @@ func (s *Service) SetFolderRoles(ctx context.Context, workspaceID, userID, accou
 			s.syncSvc.NotifyChange(ch)
 		}
 	}
+	if len(changes) > 0 {
+		s.wakeEmbeddingsDirtyWorker(ctx)
+	}
 	return out, nil
 }
 
