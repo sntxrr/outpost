@@ -139,7 +139,7 @@ func isEmptyValue(v any) bool {
 
 // Schema returns the canonical ordered list of all Outpost configuration fields.
 func Schema() []FieldSpec {
-	return append(append(append(append(append([]FieldSpec{
+	return append(append(append(append(append(append([]FieldSpec{
 		{
 			Key:             "server.listen_addr",
 			EnvVar:          "OUTPOST_LISTEN_ADDR",
@@ -506,7 +506,7 @@ func Schema() []FieldSpec {
 			RestartRequired: true,
 			Description:     "Optional headless first-run Admin display name.",
 		},
-	}, oidcFields()...), s3Fields()...), smtpFields()...), backupFields()...), metricsFields()...)
+	}, oidcFields()...), s3Fields()...), smtpFields()...), backupFields()...), metricsFields()...), aiFields()...)
 }
 
 // Input supplies explicit configuration sources so resolution never reads
@@ -557,6 +557,7 @@ type Config struct {
 	SMTP                       SMTPSettings
 	Backup                     BackupSettings
 	Metrics                    MetricsSettings
+	AI                         AISettings
 	AuthRegistrationMode       string
 	AuthSessionIdleDays        int
 	AuthSessionMaxDays         int
@@ -1022,7 +1023,7 @@ func assignField(cfg *Config, key string, val any) {
 	case "bootstrap.admin_display_name":
 		cfg.BootstrapAdminDisplayName = strings.TrimSpace(val.(string))
 	default:
-		if !cfg.StorageS3.assign(key, val) && !cfg.SMTP.assign(key, val) && !cfg.Backup.assign(key, val) && !cfg.Metrics.assign(key, val) {
+		if !cfg.StorageS3.assign(key, val) && !cfg.SMTP.assign(key, val) && !cfg.Backup.assign(key, val) && !cfg.Metrics.assign(key, val) && !cfg.AI.assign(key, val) {
 			cfg.OIDC.assign(key, val)
 		}
 	}
@@ -1165,6 +1166,9 @@ func (c *Config) validate() error {
 	if err := c.Metrics.validate(); err != nil {
 		return err
 	}
+	if err := c.AI.validate(c.DataDir); err != nil {
+		return err
+	}
 	return c.OIDC.validate()
 }
 
@@ -1302,6 +1306,9 @@ func (c *Config) EffectiveSettings() []ResolvedSetting {
 		SMTPUsernameKey:                c.SMTP.Username,
 		SMTPFromAddressKey:             c.SMTP.FromAddress,
 		MetricsListenAddrKey:           c.Metrics.ListenAddr,
+		AIEmbeddingsURLKey:             c.AI.Embeddings.URL,
+		AIEmbeddingsModelFileKey:       c.AI.Embeddings.ModelFile,
+		AIEmbeddingsModelKey:           c.AI.Embeddings.Model,
 	}
 	out := c.AllSettings()
 	for i, s := range out {
