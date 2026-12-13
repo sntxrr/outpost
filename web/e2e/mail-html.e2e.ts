@@ -271,6 +271,8 @@ test('reclaims focus after HTML iframe link click so shortcuts work while keepin
     { subject: 'Alpha HTML link', id: '<alpha-link@studio.example>', date: hoursAgo(1) },
     { subject: 'Beta HTML link', id: '<beta-link@studio.example>', date: hoursAgo(2) },
     { subject: 'Gamma HTML link', id: '<gamma-link@studio.example>', date: hoursAgo(3) },
+    { subject: 'Delta HTML link', id: '<delta-link@studio.example>', date: hoursAgo(4) },
+    { subject: 'Epsilon HTML link', id: '<epsilon-link@studio.example>', date: hoursAgo(5) },
   ];
   for (const msg of messages) {
     await fakeMail.deliverMessage({
@@ -301,7 +303,7 @@ test('reclaims focus after HTML iframe link click so shortcuts work while keepin
   const listPane = page.getByTestId('mail-list-pane');
   const readingPane = page.getByTestId('mail-reading-pane');
   const rows = listPane.locator('.mail-message-row');
-  await expect(rows).toHaveCount(3);
+  await expect(rows).toHaveCount(5);
 
   await listPane.getByRole('button', { name: /Alpha HTML link/ }).click();
   const frameEl = readingPane.getByTestId('mail-html-frame');
@@ -381,7 +383,7 @@ test('reclaims focus after HTML iframe link click so shortcuts work while keepin
   await expect(frame.getByRole('link', { name: 'Open trail link' })).toBeVisible();
   await clickFrameLinkAndReturn('focus');
   await page.keyboard.press('e');
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(4);
   await expect(listPane.getByRole('button', { name: /Alpha HTML link/ })).toHaveCount(0);
 
   // Link click -> return via visibilitychange -> `#` trashes immediately.
@@ -389,8 +391,24 @@ test('reclaims focus after HTML iframe link click so shortcuts work while keepin
   await expect(frame.getByRole('link', { name: 'Open trail link' })).toBeVisible();
   await clickFrameLinkAndReturn('visibilitychange');
   await page.keyboard.press('#');
-  await expect(rows).toHaveCount(1);
+  await expect(rows).toHaveCount(3);
   await expect(listPane.getByRole('button', { name: /Beta HTML link/ })).toHaveCount(0);
+
+  // Link click -> return via window focus -> `Delete` trashes immediately.
+  await expect(readingPane.getByRole('heading', { name: 'Gamma HTML link', exact: true })).toBeVisible();
+  await expect(frame.getByRole('link', { name: 'Open trail link' })).toBeVisible();
+  await clickFrameLinkAndReturn('focus');
+  await page.keyboard.press('Delete');
+  await expect(rows).toHaveCount(2);
+  await expect(listPane.getByRole('button', { name: /Gamma HTML link/ })).toHaveCount(0);
+
+  // Link click -> return via visibilitychange -> `Backspace` trashes immediately.
+  await expect(readingPane.getByRole('heading', { name: 'Delta HTML link', exact: true })).toBeVisible();
+  await expect(frame.getByRole('link', { name: 'Open trail link' })).toBeVisible();
+  await clickFrameLinkAndReturn('visibilitychange');
+  await page.keyboard.press('Backspace');
+  await expect(rows).toHaveCount(1);
+  await expect(listPane.getByRole('button', { name: /Delta HTML link/ })).toHaveCount(0);
 });
 
 test('sizes single-message HTML reading frame to remaining height with zero double scroll on desktop and phone', async ({

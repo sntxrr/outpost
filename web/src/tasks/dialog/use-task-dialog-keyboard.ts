@@ -37,7 +37,13 @@ export function useTaskDialogKeyboard({
 }) {
   const allShortcuts = useContext(ShellShortcuts);
   const dialogShortcutMatcher = useMemo(() => {
-    const taskDefs = allShortcuts.filter((s) => s.scope === 'Tasks');
+    const taskDefs = allShortcuts
+      .filter((s) => s.scope === 'Tasks')
+      .map((s) =>
+        s.id === 'tasks.trash' && s.fallbackBindings
+          ? { ...s, fallbackBindings: s.fallbackBindings.filter((b) => b !== 'backspace') }
+          : s,
+      );
     return createShortcutMatcher(taskDefs, 'Tasks');
   }, [allShortcuts]);
 
@@ -46,7 +52,7 @@ export function useTaskDialogKeyboard({
   // Keyboard stepping (ArrowUp/ArrowDown + customized tasks.next/tasks.previous) and task actions while not typing.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (paused || menuOpen || hasPendingDetach || event.defaultPrevented || isTypingTarget(event.target)) return;
+      if (paused || menuOpen || hasPendingDetach || event.defaultPrevented || event.isComposing || isTypingTarget(event.target)) return;
       const openDialogs = document.querySelectorAll('dialog[open]');
       if (openDialogs.length > 0 && dialogEl && openDialogs[openDialogs.length - 1] !== dialogEl) {
         return;
@@ -93,7 +99,9 @@ export function useTaskDialogKeyboard({
         event.preventDefault();
         onArchive();
       } else if (match.action === 'tasks.trash') {
-        if (latestTaskRef.current.deleted_at) return;
+        if (latestTaskRef.current.deleted_at || event.repeat) return;
+        // Keep plain Backspace out of the Task dialog so pressing Enter in the title followed by Backspace never deletes the Task.
+        if (event.key.toLowerCase() === 'backspace' && !event.shiftKey) return;
         event.preventDefault();
         onDelete();
       }
