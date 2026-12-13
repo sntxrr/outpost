@@ -743,5 +743,12 @@ func TestEmbeddingsStartupDBEncryptedAPIKeyHTTP(t *testing.T) {
 		if logs := ti.Logs.String(); !strings.Contains(logs, "failed to decrypt stored ai.embeddings.api_key") {
 			t.Fatalf("startup logs missing decrypt degradation error:\n%s", logs)
 		}
+		status, err := ti.Embeddings.Status(t.Context())
+		if err != nil {
+			t.Fatalf("Embeddings.Status(): %v", err)
+		}
+		if status.State != embeddings.RuntimeStateError || status.ErrorCode != "api_key_decrypt_failed" || status.Error == "" {
+			t.Fatalf("expected api_key_decrypt_failed error status on corrupt startup key, got state=%q code=%q err=%q", status.State, status.ErrorCode, status.Error)
+		}
 	})
 }

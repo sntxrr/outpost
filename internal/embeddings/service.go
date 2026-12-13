@@ -185,6 +185,10 @@ type ServiceOptions struct {
 	// OnBackfillBatch is an optional test/observer callback invoked right after
 	// a backfill slice persists its durable checkpoint.
 	OnBackfillBatch func(BackfillCheckpoint)
+	// StartupError and StartupErrorCode optionally surface a degraded startup
+	// condition (for example an unreadable DB-stored API key) in Status().
+	StartupError     string
+	StartupErrorCode string
 }
 
 type runtimeSnapshot struct {
@@ -386,6 +390,8 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		enabled:              enabled,
 		model:                model,
 		profile:              profile,
+		statusError:          strings.TrimSpace(opts.StartupError),
+		statusErrorCode:      strings.TrimSpace(opts.StartupErrorCode),
 		jobs:                 opts.Jobs,
 		providers:            make(map[ItemKind]Provider),
 	}

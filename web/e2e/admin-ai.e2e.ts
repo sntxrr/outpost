@@ -490,7 +490,9 @@ envLockedTest.describe('Admin Settings -> AI (Managed by config)', () => {
 
       const externalPanel = page.getByTestId('ai-external-panel');
       await expect(externalPanel).toBeVisible();
-      await expect(page.getByTestId('config-lock-badge')).toHaveCount(3);
+      // Mode selector, Base URL, Model name, and API key (locked when URL is managed by config)
+      // all show Managed by config badges.
+      await expect(page.getByTestId('config-lock-badge')).toHaveCount(4);
 
       const urlInput = externalPanel.getByLabel('Base URL');
       const modelInput = externalPanel.getByLabel('Model name');
@@ -500,13 +502,8 @@ envLockedTest.describe('Admin Settings -> AI (Managed by config)', () => {
       await expect(urlInput).toHaveValue(mockEmbeddings.url);
       await expect(modelInput).toBeDisabled();
       await expect(modelInput).toHaveValue('env-locked-embed');
-      await expect(apiKeyInput).toBeEnabled();
-      await expect(page.getByTestId('ai-save-btn')).toBeDisabled();
-
-      // Editing the unlocked API key field works in the UI and marks the form dirty.
-      await apiKeyInput.fill('temporary-test-token');
-      await expect(page.getByTestId('ai-save-btn')).toBeEnabled();
-      await apiKeyInput.fill('');
+      await expect(apiKeyInput).toBeDisabled();
+      await expect(externalPanel).toContainText('OUTPOST_AI_EMBEDDINGS_API_KEY');
       await expect(page.getByTestId('ai-save-btn')).toBeDisabled();
 
       // Test connection still probes the env-configured loopback server cleanly.

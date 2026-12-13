@@ -209,8 +209,8 @@ func (s *Service) ProbeBuiltIn(ctx context.Context, modelPath string) BuiltInPro
 		}
 	}
 	// Collapse missing, non-regular, empty, and unreadable states into a single
-	// error code so the probe cannot distinguish inaccessible host files from
-	// absent ones.
+	// missing_model error code; readable .gguf files lacking the GGUF magic
+	// header report invalid_model_file.
 	info, err := os.Stat(cleanPath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 4 {
 		return BuiltInProbeResult{
@@ -466,6 +466,9 @@ func (s *Service) helperRuntimeInfo(snap runtimeSnapshot, refreshAvailability bo
 
 func deriveRuntimeState(snap runtimeSnapshot, helperInfo HelperRuntimeInfo) (RuntimeStateKind, string, string) {
 	if !snap.enabled || snap.mode == config.AIEmbeddingsDisabled {
+		if snap.statusError != "" {
+			return RuntimeStateError, snap.statusError, snap.statusErrorCode
+		}
 		return RuntimeStateOff, "", ""
 	}
 	if snap.mode == config.AIEmbeddingsExternal {

@@ -425,6 +425,38 @@ describe('Managed by config locks', () => {
     expect(patch).toEqual({ mode: 'external' });
   });
 
+  it('locks the API key input whenever url is config-managed even if api_key itself is unset', () => {
+    const resource = makeResource({
+      settings: {
+        mode: 'external',
+        url: 'http://127.0.0.1:11434/v1',
+        model_file: '',
+        model: 'nomic-embed-text',
+        effective_model: 'nomic-embed-text',
+        threads: 0,
+        api_key_set: false,
+        managed_fields: ['url'],
+        sources: {
+          url: { source: 'env', locked: true },
+          model_file: { source: 'default', locked: false },
+          model: { source: 'db', locked: false },
+          api_key: { source: 'default', locked: false },
+          threads: { source: 'default', locked: false },
+        },
+      },
+    });
+
+    const html = renderAdminAI(resource);
+    const apiKeyInput = html.match(/<input[^>]*name="ai_api_key"[^>]*>/);
+    expect(apiKeyInput?.[0]).toContain('disabled=""');
+    expect(html).toContain('OUTPOST_AI_EMBEDDINGS_API_KEY');
+    const draft = createDraftFromSettings(resource.settings, []);
+    expect(buildEmbeddingsPatch(resource, { ...draft, apiKey: 'should-not-be-sent' })).toEqual({
+      mode: 'external',
+      model: 'nomic-embed-text',
+    });
+  });
+
   it('preserves a config-locked model when switching from disabled to external', () => {
     const resource = makeResource({
       settings: {

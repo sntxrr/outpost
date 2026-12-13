@@ -43,6 +43,7 @@ import {
   hasDraftChanges,
   hasStoredVectors,
   helperStateLabel,
+  isAPIKeyManaged,
   isBackfillInFlight,
   isDownloadInFlight,
   isFieldLocked,
@@ -977,7 +978,8 @@ export function AIExternalPanel({
 }) {
   const urlLocked = isFieldLocked(settings, 'url');
   const modelLocked = isFieldLocked(settings, 'model');
-  const apiKeyLocked = isFieldLocked(settings, 'api_key');
+  const apiKeyFieldLocked = isFieldLocked(settings, 'api_key');
+  const apiKeyLocked = isAPIKeyManaged(settings);
   const clearKeyID = useId();
 
   const publicRemoteHost = resolvePublicRemoteHost(draft.url, testResult);
@@ -1039,13 +1041,15 @@ export function AIExternalPanel({
             autoComplete="off"
             placeholder={settings.api_key_set && !draft.clearApiKey ? 'Saved' : 'Optional Bearer token'}
             hint={
-              apiKeyLocked
+              apiKeyFieldLocked
                 ? LOCK_TEXT
-                : urlChangedWithKey
-                  ? 'You changed the Base URL while a key is saved. Enter a new key or check Clear key before saving.'
-                  : settings.api_key_set
-                    ? 'A key is saved and encrypted. Leave blank to keep it, type a new one to replace it, or check Clear key.'
-                    : 'Leave blank for local endpoints that do not require authentication.'
+                : apiKeyLocked
+                  ? 'Managed by config — set OUTPOST_AI_EMBEDDINGS_API_KEY when the Base URL is set by config.'
+                  : urlChangedWithKey
+                    ? 'You changed the Base URL while a key is saved. Enter a new key or check Clear key before saving.'
+                    : settings.api_key_set
+                      ? 'A key is saved and encrypted. Leave blank to keep it, type a new one to replace it, or check Clear key.'
+                      : 'Leave blank for local endpoints that do not require authentication.'
             }
             onChange={(event) => onChange({ apiKey: event.currentTarget.value, clearApiKey: false })}
           />

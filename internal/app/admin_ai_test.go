@@ -956,15 +956,48 @@ func TestAdminAIEmbeddingsTestEndpointOptionBAndSecretSafety(t *testing.T) {
 		t.Fatalf("expected unauthorized when clear_api_key: true omits saved key, got %+v", tr)
 	}
 
-	// 8. Built-in readiness probe rejects non-.gguf paths immediately and reports missing_binary/missing_model cleanly.
+	// 8. Built-in readiness probe and PATCH restrict browser-supplied model_file
+	// strictly to plain .gguf filenames contained inside <data.dir>/models/.
+	outsideFile := filepath.Join(t.TempDir(), "outside.gguf")
+	if err := os.WriteFile(outsideFile, []byte("GGUF\x03\x00\x00\x00"), 0o600); err != nil {
+		t.Fatalf("write outside gguf: %v", err)
+	}
+	modelsDir := f.ti.Instance.Config().AIModelsDir()
+	if err := os.MkdirAll(modelsDir, 0o750); err != nil {
+		t.Fatalf("mkdir models dir: %v", err)
+	}
+	escapeLink := filepath.Join(modelsDir, "escape-link.gguf")
+	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	corruptLocal := filepath.Join(modelsDir, "corrupt-local.gguf")
+	if err := os.WriteFile(corruptLocal, []byte("NOTG\x00\x00\x00\x00"), 0o600); err != nil {
+		t.Fatalf("write corrupt local gguf: %v", err)
+	}
+
+	for _, badPath := range []string{"/etc/passwd", outsideFile, "../outside.gguf", "escape-link.gguf", "plain.txt"} {
+		resp, body = doJSONReq(t, f.ti, http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{
+			"mode":       "built_in",
+			"model_file": badPath,
+		}, f.adminCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "validation_failed")
+
+		resp, body = doJSONReq(t, f.ti, http.MethodPatch, adminAIEmbeddingsPath, map[string]any{
+			"mode":                 "built_in",
+			"model_file":           badPath,
+			"confirm_model_switch": true,
+		}, f.adminCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "validation_failed")
+	}
+
 	resp, body = doJSONReq(t, f.ti, http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{
 		"mode":       "built_in",
-		"model_file": "/etc/passwd",
+		"model_file": "corrupt-local.gguf",
 	}, f.adminCookie, headers)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	tr = decodeIsolation[settings.AIEmbeddingsTestResult](t, body)
-	if tr.OK || tr.Mode != config.AIEmbeddingsBuiltIn || tr.ErrorCode != "invalid_model_file" {
-		t.Fatalf("expected invalid_model_file for non-.gguf path, got %+v", tr)
+	if tr.OK || tr.Mode != config.AIEmbeddingsBuiltIn || (tr.ErrorCode != "invalid_model_file" && tr.ErrorCode != "missing_binary" && tr.ErrorCode != "missing_prlimit") {
+		t.Fatalf("unexpected built-in corrupt local file test result: %+v", tr)
 	}
 
 	resp, body = doJSONReq(t, f.ti, http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{

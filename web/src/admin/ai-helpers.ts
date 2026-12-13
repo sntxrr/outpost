@@ -51,6 +51,16 @@ export function isFieldLocked(settings: AIEmbeddingsSettingsView, field: AIEmbed
 }
 
 /**
+ * Reports whether the API key input cannot be saved from the Admin UI — either
+ * because `api_key` itself is set by env/`outpost.toml`, or because `url` is
+ * set by env/`outpost.toml` (the backend refuses storing a DB API key against
+ * a config-managed URL).
+ */
+export function isAPIKeyManaged(settings: AIEmbeddingsSettingsView): boolean {
+  return isFieldLocked(settings, 'api_key') || (isFieldLocked(settings, 'url') && settings.url !== '');
+}
+
+/**
  * Reports whether switching to `targetMode` is blocked by an environment variable
  * or `outpost.toml` override on `url` or `model_file`.
  */
@@ -274,7 +284,7 @@ export function hasDraftChanges(settings: AIEmbeddingsSettingsView, draft: AIEmb
   if (draft.mode === 'external') {
     if (!isFieldLocked(settings, 'url') && draft.url.trim() !== settings.url) return true;
     if (!isFieldLocked(settings, 'model') && draft.model.trim() !== settings.model) return true;
-    if (!isFieldLocked(settings, 'api_key') && (draft.apiKey !== '' || draft.clearApiKey)) return true;
+    if (!isAPIKeyManaged(settings) && (draft.apiKey !== '' || draft.clearApiKey)) return true;
     return false;
   }
   return false;
@@ -314,7 +324,7 @@ export function buildEmbeddingsPatch(
   if (!isFieldLocked(settings, 'model')) {
     patch.model = draft.model.trim();
   }
-  if (!isFieldLocked(settings, 'api_key')) {
+  if (!isAPIKeyManaged(settings)) {
     if (draft.clearApiKey) {
       patch.clear_api_key = true;
     } else if (draft.apiKey !== '') {

@@ -180,6 +180,37 @@ func ValidateModelFilename(filename string) error {
 	return nil
 }
 
+// ResolveManagedModelPath validates that filename is a plain .gguf basename
+// inside <data.dir>/models and, if a file or symlink already exists at that
+// location, rejects symlinks escaping <data.dir>/models.
+func (s *Service) ResolveManagedModelPath(filename string) (string, error) {
+	if err := ValidateModelFilename(filename); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(s.modelsDir) == "" {
+		return "", fmt.Errorf("%w: models directory is not configured", ErrInvalidModelFilename)
+	}
+	fullPath := filepath.Join(s.modelsDir, filename)
+	linfo, err := os.Lstat(fullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fullPath, nil
+		}
+		return "", fmt.Errorf("%w: model file cannot be inspected", ErrInvalidModelFilename)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		realModelsDir, rerr := filepath.EvalSymlinks(s.modelsDir)
+		if rerr != nil {
+			return "", fmt.Errorf("%w: models directory cannot be resolved", ErrInvalidModelFilename)
+		}
+		resolved, rerr := filepath.EvalSymlinks(fullPath)
+		if rerr != nil || !isPathWithinDir(realModelsDir, resolved) {
+			return "", fmt.Errorf("%w: symlink escapes models directory", ErrInvalidModelFilename)
+		}
+	}
+	return fullPath, nil
+}
+
 // CheckModelsDirWritable ensures <data.dir>/models exists (mode 0750) and is
 // writable by creating and immediately removing a probe temp file.
 func (s *Service) CheckModelsDirWritable() error {

@@ -425,6 +425,7 @@ func (i *Instance) Start(ctx context.Context) error {
 	i.mu.Unlock()
 
 	embeddingsCfg, err := effectiveEmbeddingsConfig(ctx, cfg, cryptoSvc)
+	var embeddingsStartupErr, embeddingsStartupErrCode string
 	if err != nil {
 		// Never block Instance boot on a corrupt/unreadable DB embeddings API key:
 		// degrade gracefully to FTS5-only search so the Instance and Admin UI stay up.
@@ -432,6 +433,8 @@ func (i *Instance) Start(ctx context.Context) error {
 			"error", err,
 		)
 		embeddingsCfg = config.AIEmbeddingsSettings{}
+		embeddingsStartupErrCode = "api_key_decrypt_failed"
+		embeddingsStartupErr = "Saved API key could not be decrypted. Enter a new API key or clear it to re-enable semantic search."
 	}
 	embeddingsModelPath := ""
 	if embeddingsCfg.Mode() == config.AIEmbeddingsBuiltIn {
@@ -454,6 +457,8 @@ func (i *Instance) Start(ctx context.Context) error {
 		OnBackfillBatch:      i.opts.OnEmbeddingsBackfillBatch,
 		ModelDownloadClient:  i.opts.ModelDownloadClient,
 		ModelCatalogOverride: i.opts.ModelCatalogOverride,
+		StartupError:         embeddingsStartupErr,
+		StartupErrorCode:     embeddingsStartupErrCode,
 	})
 	if err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: init embeddings service: %w", err))

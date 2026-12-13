@@ -343,7 +343,22 @@ func (s *Service) UpdateAIEmbeddings(ctx context.Context, p *authctx.Principal, 
 
 		nextModelPath := ""
 		if targetMode == config.AIEmbeddingsBuiltIn {
-			nextModelPath = next.AIEmbeddingsModelPath()
+			modelFileField, _ := next.Setting(config.AIEmbeddingsModelFileKey)
+			if patch.ModelFile != nil && strings.TrimSpace(*patch.ModelFile) != "" {
+				resolved, rerr := embSvc.ResolveManagedModelPath(strings.TrimSpace(*patch.ModelFile))
+				if rerr != nil {
+					return fmt.Errorf("%w: %v", ErrValidation, rerr)
+				}
+				nextModelPath = resolved
+			} else if modelFileField.Source == config.SourceDB {
+				resolved, rerr := embSvc.ResolveManagedModelPath(next.AI.Embeddings.ModelFile)
+				if rerr != nil {
+					return fmt.Errorf("%w: %v", ErrValidation, rerr)
+				}
+				nextModelPath = resolved
+			} else {
+				nextModelPath = next.AIEmbeddingsModelPath()
+			}
 		}
 
 		// Verify any retained DB-stored API key decrypts cleanly BEFORE committing
@@ -479,6 +494,11 @@ func validateAIEmbeddingsPatchSyntax(patch AIEmbeddingsPatch) error {
 	hasNonEmptyModelFile := patch.ModelFile != nil && strings.TrimSpace(*patch.ModelFile) != ""
 	if hasNonEmptyURL && hasNonEmptyModelFile {
 		return fmt.Errorf("%w: url and model_file cannot both be set", ErrValidation)
+	}
+	if hasNonEmptyModelFile {
+		if err := embeddings.ValidateModelFilename(strings.TrimSpace(*patch.ModelFile)); err != nil {
+			return fmt.Errorf("%w: %v", ErrValidation, err)
+		}
 	}
 	return nil
 }
@@ -636,15 +656,31 @@ func (s *Service) TestAIEmbeddings(ctx context.Context, p *authctx.Principal, re
 			return AIEmbeddingsTestResult{}, fmt.Errorf("%w: cannot provide url when testing built_in mode", ErrValidation)
 		}
 		modelFile := current.AI.Embeddings.ModelFile
+		modelFileField, _ := current.Setting(config.AIEmbeddingsModelFileKey)
+		var resolvedPath string
 		if req.ModelFile != nil {
 			modelFile = strings.TrimSpace(*req.ModelFile)
-		}
-		if modelFile == "" {
-			return AIEmbeddingsTestResult{}, fmt.Errorf("%w: model_file is required when testing built_in mode", ErrValidation)
-		}
-		resolvedPath, err := config.ResolveAIModelPath(current.DataDir, modelFile)
-		if err != nil {
-			return AIEmbeddingsTestResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
+			if modelFile == "" {
+				return AIEmbeddingsTestResult{}, fmt.Errorf("%w: model_file is required when testing built_in mode", ErrValidation)
+			}
+			var rerr error
+			resolvedPath, rerr = embSvc.ResolveManagedModelPath(modelFile)
+			if rerr != nil {
+				return AIEmbeddingsTestResult{}, fmt.Errorf("%w: %v", ErrValidation, rerr)
+			}
+		} else {
+			if modelFile == "" {
+				return AIEmbeddingsTestResult{}, fmt.Errorf("%w: model_file is required when testing built_in mode", ErrValidation)
+			}
+			var rerr error
+			if modelFileField.Source == config.SourceDB {
+				resolvedPath, rerr = embSvc.ResolveManagedModelPath(modelFile)
+			} else {
+				resolvedPath, rerr = config.ResolveAIModelPath(current.DataDir, modelFile)
+			}
+			if rerr != nil {
+				return AIEmbeddingsTestResult{}, fmt.Errorf("%w: %v", ErrValidation, rerr)
+			}
 		}
 		effectiveModel := config.AIEmbeddingsSettings{ModelFile: modelFile}.EffectiveModel()
 		if req.Model != nil && strings.TrimSpace(*req.Model) != "" {
