@@ -49,16 +49,19 @@ func (i *Instance) startCoreServices(
 		ProviderNetwork: i.opts.ProviderNetwork,
 	})
 	settingsSvc, err := settings.NewService(settings.Options{
-		Store:             store,
-		Crypto:            cryptoSvc,
-		Drive:             driveSvc,
-		Clock:             i.clock,
-		Config:            i.Config,
-		ApplyConfig:       i.applyConfig,
-		Logger:            logging.WithSubsystem(i.logger, "settings"),
-		AuthorizeMutation: i.authorizeMutation,
-		OnWorkspaceChange: syncSvc.NotifyChange,
-		Mailer:            mailerSvc,
+		Store:                   store,
+		Crypto:                  cryptoSvc,
+		Drive:                   driveSvc,
+		Clock:                   i.clock,
+		Config:                  i.Config,
+		ApplyConfig:             i.applyConfig,
+		ApplyAIEmbeddingsConfig: i.applyConfigWithEmbeddings,
+		Embeddings:              i.Embeddings,
+		ProviderNetwork:         i.opts.ProviderNetwork,
+		Logger:                  logging.WithSubsystem(i.logger, "settings"),
+		AuthorizeMutation:       i.authorizeMutation,
+		OnWorkspaceChange:       syncSvc.NotifyChange,
+		Mailer:                  mailerSvc,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("app: init settings service: %w", err)

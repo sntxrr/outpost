@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
@@ -160,6 +163,178 @@ func (s *Service) Status(ctx context.Context) (StatusSnapshot, error) {
 		Backfill:          backfill,
 		EligibleItems:     eligible,
 	}, nil
+}
+
+// BuiltInProbeResult reports built-in AI helper readiness and (when already
+// running for the same model) live probe dimensions.
+type BuiltInProbeResult struct {
+	OK         bool
+	Dimensions int
+	ErrorCode  string
+	Error      string
+}
+
+// ProbeBuiltIn checks host binary/prlimit availability, validates that
+// modelPath names a readable GGUF file (".gguf" extension and "GGUF" magic
+// header), and (when the live supervisor is already running the same model
+// file) probes the running helper's /v1/embeddings endpoint.
+func (s *Service) ProbeBuiltIn(ctx context.Context, modelPath string) BuiltInProbeResult {
+	cleanPath := filepath.Clean(strings.TrimSpace(modelPath))
+	if !strings.EqualFold(filepath.Ext(cleanPath), ".gguf") {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "invalid_model_file",
+			Error:     "Configured embedding model file must have a .gguf extension.",
+		}
+	}
+	avail := s.cachedOrFreshAvailability(true)
+	if !avail.LlamaServerFound {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "missing_binary",
+			Error:     "llama-server binary not found on PATH.",
+		}
+	}
+	if avail.PrlimitRequired && !avail.PrlimitFound {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "missing_prlimit",
+			Error:     "prlimit binary not found on PATH.",
+		}
+	}
+	// Collapse missing, non-regular, empty, and unreadable states into a single
+	// error code so the probe cannot distinguish inaccessible host files from
+	// absent ones.
+	info, err := os.Stat(cleanPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 4 {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "missing_model",
+			Error:     "Configured embedding model file was not found or cannot be read.",
+		}
+	}
+	f, openErr := os.Open(cleanPath)
+	if openErr != nil {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "missing_model",
+			Error:     "Configured embedding model file was not found or cannot be read.",
+		}
+	}
+	var magic [4]byte
+	n, readErr := f.Read(magic[:])
+	_ = f.Close()
+	if readErr != nil || n < 4 {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "missing_model",
+			Error:     "Configured embedding model file was not found or cannot be read.",
+		}
+	}
+	if string(magic[:]) != "GGUF" {
+		return BuiltInProbeResult{
+			OK:        false,
+			ErrorCode: "invalid_model_file",
+			Error:     "The selected file is not a valid GGUF model file.",
+		}
+	}
+
+	snap := s.snapshot()
+	if snap.mode == config.AIEmbeddingsBuiltIn && snap.modelPath == cleanPath {
+		if snap.helperStartFailed {
+			code := snap.statusErrorCode
+			if code == "" {
+				code = "helper_start_failed"
+			}
+			msg := snap.statusError
+			if msg == "" {
+				msg = "Built-in AI helper failed to start."
+			}
+			return BuiltInProbeResult{OK: false, ErrorCode: code, Error: msg}
+		}
+		if snap.supervisor != nil {
+			st := snap.supervisor.Status()
+			switch st.State {
+			case aihelper.StateReady:
+				client, cerr := s.currentClientForSnapshot(snap)
+				if cerr != nil {
+					return BuiltInProbeResult{
+						OK:        false,
+						ErrorCode: "helper_not_ready",
+						Error:     "Built-in AI helper client is not ready.",
+					}
+				}
+				dims, perr := client.Probe(ctx)
+				if perr != nil {
+					return BuiltInProbeResult{
+						OK:        false,
+						ErrorCode: "helper_probe_failed",
+						Error:     logging.SummarizeError(perr.Error(), "Built-in AI helper probe failed."),
+					}
+				}
+				return BuiltInProbeResult{OK: true, Dimensions: dims}
+			case aihelper.StateStarting:
+				return BuiltInProbeResult{
+					OK:        false,
+					ErrorCode: "helper_starting",
+					Error:     "The built-in AI helper is still starting. Try again in a moment.",
+				}
+			case aihelper.StateUnhealthy, aihelper.StateBackoff:
+				msg := st.LastError
+				if msg == "" {
+					msg = "The built-in AI helper is unhealthy."
+				}
+				return BuiltInProbeResult{
+					OK:        false,
+					ErrorCode: "helper_unhealthy",
+					Error:     msg,
+				}
+			default:
+				return BuiltInProbeResult{
+					OK:        false,
+					ErrorCode: "helper_not_ready",
+					Error:     "The built-in AI helper is not running.",
+				}
+			}
+		}
+	}
+
+	var dims int
+	if m, ok := LookupCatalogModel(cleanPath); ok {
+		dims = m.Dimensions
+	}
+	return BuiltInProbeResult{OK: true, Dimensions: dims}
+}
+
+// RequiresModelSwitchConfirmation reports whether applying nextCfg would replace
+// an existing active embedding index (different model, similarity floor, or
+// switching between built-in and external modes while an active index exists).
+func (s *Service) RequiresModelSwitchConfirmation(ctx context.Context, nextCfg config.AIEmbeddingsSettings, nextModelPath string) (required bool, currentModel string, err error) {
+	norm := normalizeSettings(nextCfg)
+	nextMode := norm.Mode()
+	if nextMode == config.AIEmbeddingsDisabled {
+		return false, "", nil
+	}
+	activeIdx, hasActive, err := s.store.GetActiveIndex(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	if !hasActive {
+		return false, "", nil
+	}
+	snap := s.snapshot()
+	nextModel := strings.TrimSpace(norm.EffectiveModel())
+	resolvedPath := resolveModelPath(s.modelsDir, norm, nextModelPath)
+	nextProfile := resolveProfileForMode(nextMode, resolvedPath, nextModel)
+
+	modelOrProfileChanged := activeIdx.Model != nextModel ||
+		activeIdx.Quantization != QuantizationFloat32 ||
+		!similarityFloorsEqual(activeIdx.SimilarityFloor, nextProfile.SimilarityFloor)
+	activeModeSwitched := snap.mode != config.AIEmbeddingsDisabled && snap.mode != nextMode
+	if modelOrProfileChanged || activeModeSwitched {
+		return true, activeIdx.Model, nil
+	}
+	return false, "", nil
 }
 
 func (s *Service) hostCores() int {

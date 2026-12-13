@@ -167,6 +167,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ai/embeddings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get AI embeddings settings, runtime status, and model catalog */
+        get: operations["getAdminAIEmbeddings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update AI embeddings settings */
+        patch: operations["patchAdminAIEmbeddings"];
+        trace?: never;
+    };
+    "/api/v1/admin/ai/embeddings/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Test AI embeddings connection or built-in readiness */
+        post: operations["testAdminAIEmbeddings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/audit-log": {
         parameters: {
             query?: never;
@@ -5591,6 +5626,132 @@ export interface components {
              */
             total_bytes: number;
         };
+        AIEmbeddingsFieldMeta: {
+            /** @description True when overridden by an environment variable or outpost.toml and locked against live Admin edits. */
+            locked: boolean;
+            /**
+             * @description Precedence layer providing the effective value.
+             * @enum {string}
+             */
+            source: "env" | "toml" | "db" | "default";
+        };
+        AIEmbeddingsPatch: {
+            /** @description Optional Bearer API key for an external endpoint. Encrypted under the Instance key when saved. */
+            api_key?: string;
+            /** @description When true, removes any DB-stored external embeddings API key. */
+            clear_api_key?: boolean;
+            /** @description When turning semantic search off, also delete all stored embedding indexes and vectors to reclaim space. */
+            clear_vectors?: boolean;
+            /** @description Must be true when switching away from an existing active indexed embedding model. */
+            confirm_model_switch?: boolean;
+            /**
+             * @description Target semantic search mode. Omit to keep the current mode when updating fields such as threads or api_key.
+             * @enum {string}
+             */
+            mode?: "disabled" | "built_in" | "external";
+            /** @description Model name sent to /v1/embeddings (required for external endpoints; optional override in built-in mode). */
+            model?: string;
+            /** @description GGUF model file path for the built-in AI helper (relative to <data.dir>/models or absolute). */
+            model_file?: string;
+            /**
+             * Format: int64
+             * @description CPU thread cap for the built-in AI helper (0 = auto).
+             */
+            threads?: number;
+            /** @description Base URL of an external OpenAI-compatible embeddings endpoint. */
+            url?: string;
+        };
+        AIEmbeddingsResource: {
+            /** @description Curated built-in GGUF embedding model catalog. */
+            catalog: components["schemas"]["CatalogModel"][] | null;
+            /** @description Effective semantic search embeddings settings and per-field config lock metadata. */
+            settings: components["schemas"]["AIEmbeddingsSettingsView"];
+            /** @description Live embeddings runtime status, helper availability, index metadata, backfill progress, and aggregate eligible item counts. */
+            status: components["schemas"]["StatusSnapshot"];
+        };
+        AIEmbeddingsSettingsView: {
+            /** @description True when an external API key is configured. The plaintext key is never returned. */
+            api_key_set: boolean;
+            /** @description Effective embedding model name sent to /v1/embeddings (derived from model_file stem in built-in mode when model is unset). */
+            effective_model: string;
+            /** @description Field names overridden by OUTPOST_AI_EMBEDDINGS_* environment variables or outpost.toml. */
+            managed_fields: string[] | null;
+            /**
+             * @description Effective semantic search embeddings mode.
+             * @enum {string}
+             */
+            mode: "disabled" | "built_in" | "external";
+            /** @description Configured embedding model name (empty in built-in mode when derived from model_file). */
+            model: string;
+            /** @description Effective built-in GGUF model file path (relative to <data.dir>/models or absolute). */
+            model_file: string;
+            /** @description Per-field configuration source and lock status. */
+            sources: components["schemas"]["AIEmbeddingsSources"];
+            /**
+             * Format: int64
+             * @description Configured CPU thread cap for the built-in AI helper (0 = auto).
+             */
+            threads: number;
+            /** @description Effective external OpenAI-compatible embeddings base URL. */
+            url: string;
+        };
+        AIEmbeddingsSources: {
+            api_key: components["schemas"]["AIEmbeddingsFieldMeta"];
+            model: components["schemas"]["AIEmbeddingsFieldMeta"];
+            model_file: components["schemas"]["AIEmbeddingsFieldMeta"];
+            threads: components["schemas"]["AIEmbeddingsFieldMeta"];
+            url: components["schemas"]["AIEmbeddingsFieldMeta"];
+        };
+        AIEmbeddingsTestRequest: {
+            /** @description Optional Bearer API key for this probe (never persisted). */
+            api_key?: string;
+            /** @description When true, probes without sending any saved API key. */
+            clear_api_key?: boolean;
+            /**
+             * @description Mode to test. Omit to infer from url/model_file or test the currently configured mode.
+             * @enum {string}
+             */
+            mode?: "built_in" | "external";
+            /** @description Model name sent to /v1/embeddings. Defaults to the saved model when omitted. */
+            model?: string;
+            /** @description Built-in GGUF model file path to validate. Defaults to the saved model_file when omitted. */
+            model_file?: string;
+            /** @description External endpoint base URL to probe. Defaults to the saved URL when omitted. */
+            url?: string;
+        };
+        AIEmbeddingsTestResult: {
+            /**
+             * Format: int64
+             * @description Vector dimensions returned by the probe.
+             */
+            dimensions?: number;
+            /** @description Plain-English failure summary when ok is false. */
+            error?: string;
+            /** @description Machine-readable error code when ok is false. */
+            error_code?: string;
+            /** @description Target hostname (used for privacy warnings and private-origin guidance). */
+            host?: string;
+            /**
+             * Format: int64
+             * @description Round-trip probe latency in milliseconds.
+             */
+            latency_ms: number;
+            /**
+             * @description Mode that was tested.
+             * @enum {string}
+             */
+            mode: "built_in" | "external";
+            /** @description Effective model name that was tested. */
+            model?: string;
+            /** @description True when the embeddings probe succeeded. */
+            ok: boolean;
+            /** @description Normalized origin (scheme://host[:port]) to approve in Connected accounts -> Servers on your own network when private_origin_blocked is true. */
+            private_origin?: string;
+            /** @description True when Option B outbound policy blocked an unapproved private LAN or Docker origin. */
+            private_origin_blocked: boolean;
+            /** @description True when the target external URL sends Note, Drive, and Email text to a public remote host outside loopback and private networks. */
+            remote_public_host: boolean;
+        };
         AIIndexSummary: {
             /**
              * Format: int64
@@ -6170,6 +6331,24 @@ export interface components {
             cover_art?: components["schemas"]["AudioCoverArt"];
             title?: string;
         };
+        BackfillStatus: {
+            completed_kinds?: string[] | null;
+            current_kind?: string;
+            /** Format: int64 */
+            embedded: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            index_id?: number;
+            job_id?: string;
+            /** Format: int64 */
+            processed: number;
+            /** Format: int64 */
+            skipped: number;
+            status: string;
+            /** Format: int64 */
+            total_eligible?: number;
+        };
         BirthdayOccurrence: {
             /** @description Contact that owns this birthday. */
             contact_id: string;
@@ -6494,6 +6673,30 @@ export interface components {
             drive: components["schemas"]["DriveStruct"];
             features: components["schemas"]["FeaturesStruct"];
             limits: components["schemas"]["LimitsStruct"];
+        };
+        CatalogModel: {
+            commit_sha: string;
+            /** Format: int64 */
+            context_tokens: number;
+            /** Format: int64 */
+            dimensions: number;
+            display_name: string;
+            download_url: string;
+            filename: string;
+            id: string;
+            license_name: string;
+            license_url: string;
+            prohibited_use_url?: string;
+            quantization: string;
+            repo: string;
+            requires_license_acceptance: boolean;
+            sha256: string;
+            /** Format: double */
+            similarity_floor: number;
+            /** Format: int64 */
+            size_bytes: number;
+            tier: string;
+            tier_label: string;
         };
         ChangePasswordRequestBody: {
             /** @description Current User password. */
@@ -7501,6 +7704,16 @@ export interface components {
             /** @description HTTP or HTTPS event URL (generic link, separate from conference_url). */
             url?: string;
         };
+        EligibleItemCounts: {
+            /** Format: int64 */
+            drive: number;
+            /** Format: int64 */
+            mail: number;
+            /** Format: int64 */
+            notes: number;
+            /** Format: int64 */
+            total: number;
+        };
         EmailDelivery: {
             /**
              * @description Whether Outpost queued an email for this link.
@@ -7651,6 +7864,21 @@ export interface components {
             line: number;
             text: string;
         };
+        HelperRuntimeInfo: {
+            /** Format: int64 */
+            configured_threads: number;
+            /** Format: int64 */
+            effective_threads: number;
+            /** Format: int64 */
+            host_cores: number;
+            last_error?: string;
+            llama_server_found: boolean;
+            prlimit_found: boolean;
+            prlimit_required: boolean;
+            /** Format: int64 */
+            restarts: number;
+            state: string;
+        };
         HighlightSpan: {
             /**
              * Format: int64
@@ -7684,6 +7912,26 @@ export interface components {
             entry: number;
             message: string;
             uid?: string;
+        };
+        IndexStats: {
+            activated_at?: string;
+            /** Format: int64 */
+            approx_vector_bytes: number;
+            /** Format: int64 */
+            chunk_count: number;
+            created_at?: string;
+            /** Format: int64 */
+            dimensions: number;
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            item_count: number;
+            model: string;
+            quantization: string;
+            /** Format: double */
+            similarity_floor: number;
+            status: string;
+            updated_at?: string;
         };
         InsertNoteTemplateInputBody: {
             /** @description Markdown template ID in the configured Templates folder. */
@@ -10949,6 +11197,26 @@ export interface components {
         StartSyncOAuthResponse: {
             authorization_url: string;
         };
+        StatusSnapshot: {
+            active_index?: components["schemas"]["IndexStats"];
+            backfill?: components["schemas"]["BackfillStatus"];
+            building_index?: components["schemas"]["IndexStats"];
+            eligible_items: components["schemas"]["EligibleItemCounts"];
+            enabled: boolean;
+            error?: string;
+            error_code?: string;
+            helper: components["schemas"]["HelperRuntimeInfo"];
+            mode: string;
+            model?: string;
+            operational: boolean;
+            /** Format: int64 */
+            pending_dirty_count: number;
+            state: string;
+            /** Format: int64 */
+            total_chunk_count: number;
+            /** Format: int64 */
+            total_vector_bytes: number;
+        };
         StepUpRequestBody: {
             /** @description Authorize download of the pending generated Master Key after verification over HTTPS. */
             master_key_download?: boolean;
@@ -13785,6 +14053,167 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAdminAIEmbeddings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIEmbeddingsResource"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchAdminAIEmbeddings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AIEmbeddingsPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIEmbeddingsResource"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    testAdminAIEmbeddings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AIEmbeddingsTestRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIEmbeddingsTestResult"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

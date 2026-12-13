@@ -553,12 +553,45 @@ func (i *Instance) ReloadConfig(ctx context.Context) error {
 	return nil
 }
 
-func (i *Instance) applyConfig(cfg *config.Config) {
+func (i *Instance) storeConfig(cfg *config.Config) {
 	if svc := i.Shares(); svc != nil {
 		svc.ApplyConfig(cfg, i.cfg.Store)
 		return
 	}
 	i.cfg.Store(cfg)
+}
+
+func (i *Instance) applyConfig(cfg *config.Config) {
+	prev := i.Config()
+	i.storeConfig(cfg)
+	if prev != nil && cfg != nil &&
+		prev.AI.Embeddings == cfg.AI.Embeddings &&
+		prev.AIEmbeddingsModelPath() == cfg.AIEmbeddingsModelPath() {
+		return
+	}
+	if err := i.reconfigureEmbeddings(context.Background(), cfg, embeddings.ReconfigureOptions{}); err != nil {
+		i.logger.Error("live embeddings reconfigure failed during config reload", "error", err)
+	}
+}
+
+func (i *Instance) applyConfigWithEmbeddings(ctx context.Context, cfg *config.Config, opts embeddings.ReconfigureOptions) error {
+	i.storeConfig(cfg)
+	return i.reconfigureEmbeddings(context.WithoutCancel(ctx), cfg, opts)
+}
+
+func (i *Instance) reconfigureEmbeddings(ctx context.Context, cfg *config.Config, opts embeddings.ReconfigureOptions) error {
+	svc := i.Embeddings()
+	if svc == nil || cfg == nil {
+		return nil
+	}
+	embCfg, err := effectiveEmbeddingsConfig(ctx, cfg, i.Crypto())
+	if err != nil {
+		return err
+	}
+	if embCfg.Mode() == config.AIEmbeddingsBuiltIn && opts.ModelPath == "" {
+		opts.ModelPath = cfg.AIEmbeddingsModelPath()
+	}
+	return svc.Reconfigure(ctx, embCfg, opts)
 }
 
 func (i *Instance) resolveConfig(dbSettings map[string]string) (*config.Config, error) {

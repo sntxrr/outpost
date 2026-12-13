@@ -140,6 +140,69 @@ func DetectRemotePublicAIHost(ctx context.Context, raw string, policy Policy) (b
 	return false, nil
 }
 
+// ClassifyAIDestinationBlock inspects why a non-loopback AI URL failed with
+// ErrDestination under policy. It reports:
+//   - privateOriginBlocked: true when adding origin to Admin PrivateOrigins
+//     would allow the connection (either an unapproved single-label Docker host
+//     or a multi-label DNS name whose resolved IPs are all allowed once
+//     allowPrivate is enabled, with at least one private/CGNAT IP).
+//   - insecureHTTPWithKey: true when the block is due to sending an API key
+//     over plain http:// to a non-private, unapproved host.
+//   - origin: the normalized PrivateOrigin string when privateOriginBlocked is true.
+func ClassifyAIDestinationBlock(ctx context.Context, raw string, hasAPIKey bool, policy Policy) (privateOriginBlocked bool, insecureHTTPWithKey bool, origin string) {
+	u, err := AIURL(raw)
+	if err != nil || IsAILoopbackURL(u) {
+		return false, false, ""
+	}
+	host := u.Hostname()
+	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if u.Scheme == "http" && hasAPIKey && allowedIP(ip, false) {
+			return false, true, ""
+		}
+		return false, false, ""
+	}
+	privOrigin, privErr := PrivateOrigin(Origin(u))
+	if privErr != nil {
+		return false, false, ""
+	}
+	if policy.allowsPrivateOrigin(u) {
+		// Already approved; ErrDestination came from a blocked IP (e.g. metadata/loopback) or redirect.
+		return false, false, ""
+	}
+	if !strings.Contains(host, ".") {
+		// Unapproved single-label Docker service name (such as http://ollama:11434).
+		return true, false, privOrigin
+	}
+	ips, lookupErr := policy.lookupIP(ctx, "ip", host+".")
+	if lookupErr != nil || len(ips) == 0 {
+		if u.Scheme == "http" && hasAPIKey {
+			return false, true, ""
+		}
+		return false, false, ""
+	}
+	allAllowedWithPrivate := true
+	hasPrivateIP := false
+	allPublic := true
+	for _, ip := range ips {
+		if !allowedIP(ip, true) {
+			allAllowedWithPrivate = false
+		}
+		if !allowedIP(ip, false) {
+			allPublic = false
+			if allowedIP(ip, true) {
+				hasPrivateIP = true
+			}
+		}
+	}
+	if allAllowedWithPrivate && hasPrivateIP {
+		return true, false, privOrigin
+	}
+	if allPublic && u.Scheme == "http" && hasAPIKey {
+		return false, true, ""
+	}
+	return false, false, ""
+}
+
 // DialAILoopback opens a TCP connection strictly to loopback addresses
 // (127.0.0.0/8, ::1, localhost, or *.localhost) for Admin-configured AI
 // endpoints. Any non-loopback host or resolved IP is refused at dial time.
