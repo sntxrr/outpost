@@ -68,6 +68,7 @@ type storageMutation struct {
 	s3                 *s3StorageBackend
 	workspaceID        string
 	noteProjections    noteProjectionOptions
+	driveTagsEnabled   bool
 	queries            *sqlcgen.Queries
 	applied            []appliedMutation
 	createdFolderToken string
@@ -79,10 +80,13 @@ type storageMutation struct {
 }
 
 type appliedMutation struct {
-	entries         []foundItem // Parent before children.
-	move            *sqlcgen.DriveItem
-	trashTransition string
-	uploaded        bool
+	entries                     []foundItem // Parent before children.
+	move                        *sqlcgen.DriveItem
+	moveContentTags             map[string][]string // Keyed by item_id; present entries replace source='content' tags on relocate.
+	copyExplicitTags            map[string][]string // Snapshotted source explicit tags keyed by NFC source rel_path (S3 Copy).
+	copyExplicitTagsSnapshotted bool                // True when copyExplicitTags was captured durably at plan creation.
+	trashTransition             string
+	uploaded                    bool
 }
 
 func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*storageMutation) error) ([]Item, error) {
@@ -141,7 +145,7 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 	// writer. If an external editor won the race, the original fingerprint
 	// still lets the next scan report that edit.
 	var folders []sqlcgen.DriveItem
-	if s.noteMetadataEnabled {
+	if s.noteMetadataEnabled || s.driveTagsEnabled {
 		var err error
 		folders, err = m.queries.ListRegisteredNoteFolders(ctx, m.workspaceID)
 		if err != nil {
@@ -149,7 +153,8 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 		}
 	}
 	refreshNotes := false
-	for _, op := range m.applied {
+	for idx := range m.applied {
+		op := &m.applied[idx]
 		refreshNotes = refreshNotes || op.move != nil
 		for i := range op.entries {
 			found := &op.entries[i]
@@ -157,8 +162,12 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 				found.contentHash, _ = hashObservation(ctx, m.root, *found)
 				if op.move == nil {
 					s.prepareNoteMetadata(m.root, found, folders)
+					s.prepareLocalDriveContentTags(m.root, found, folders)
 				}
 			}
+		}
+		if op.move != nil {
+			s.prepareLocalMoveDriveContentTags(ctx, m, op, folders)
 		}
 	}
 	var items []Item
@@ -244,21 +253,23 @@ func (s *Service) openMutation(ctx context.Context, q *sqlcgen.Queries, workspac
 		return nil, err
 	}
 	return &storageMutation{
-		backend:     newLocalStorageBackend(root, workspaceID, true),
-		root:        root,
-		workspaceID: workspaceID,
-		queries:     q,
+		backend:          newLocalStorageBackend(root, workspaceID, true),
+		root:             root,
+		workspaceID:      workspaceID,
+		driveTagsEnabled: s.driveTagsEnabled,
+		queries:          q,
 	}, nil
 }
 
 func (s *Service) newS3Mutation(workspaceID string, target s3WorkspaceTarget, q *sqlcgen.Queries) *storageMutation {
 	remote := s.newS3WriteBackend(target)
 	return &storageMutation{
-		backend:         remote,
-		s3:              remote,
-		workspaceID:     workspaceID,
-		noteProjections: s.noteProjectionOptions(),
-		queries:         q,
+		backend:          remote,
+		s3:               remote,
+		workspaceID:      workspaceID,
+		noteProjections:  s.noteProjectionOptions(),
+		driveTagsEnabled: s.driveTagsEnabled,
+		queries:          q,
 	}
 }
 
@@ -274,24 +285,26 @@ func (m *storageMutation) close() {
 
 func (m *storageMutation) commitStagedAt(ctx context.Context, staging *os.Root, stage, sibling, parentPath, name string, options FileCommitOptions) (string, error) {
 	var projection *noteProjection
+	var driveContentTags *[]string
 	if m.backend.Kind() == StorageBackendS3 {
 		var err error
-		projection, err = m.prepareStagedNoteProjection(ctx, staging, stage, parentPath, name)
+		projection, driveContentTags, err = m.prepareStagedMarkdownMetadata(ctx, staging, stage, parentPath, name)
 		if err != nil {
 			return "", err
 		}
 	}
 	res, err := m.backend.WriteStaged(ctx, storageStagedWrite{
-		Staging:        staging,
-		Stage:          stage,
-		Sibling:        sibling,
-		ParentPath:     parentPath,
-		Name:           name,
-		KeepBoth:       options.KeepBoth,
-		IfMatch:        options.IfMatch,
-		ExactName:      options.exactName,
-		PreserveMode:   options.preserveMode,
-		NoteProjection: projection,
+		Staging:          staging,
+		Stage:            stage,
+		Sibling:          sibling,
+		ParentPath:       parentPath,
+		Name:             name,
+		KeepBoth:         options.KeepBoth,
+		IfMatch:          options.IfMatch,
+		ExactName:        options.exactName,
+		PreserveMode:     options.preserveMode,
+		NoteProjection:   projection,
+		DriveContentTags: driveContentTags,
 	})
 	if res.Partial {
 		m.needsScan = true
@@ -313,32 +326,48 @@ func (m *storageMutation) commitStagedAt(ctx context.Context, staging *os.Root, 
 	return res.WriteETag, err
 }
 
-func (m *storageMutation) prepareStagedNoteProjection(ctx context.Context, staging *os.Root, stage, parent, name string) (*noteProjection, error) {
+func (m *storageMutation) prepareStagedMarkdownMetadata(ctx context.Context, staging *os.Root, stage, parent, name string) (*noteProjection, *[]string, error) {
+	if !IsMarkdownName(name) || (!m.noteProjections.metadata && !m.driveTagsEnabled) {
+		return nil, nil, nil
+	}
 	rel := itemPath(parent, name)
-	if !m.noteProjections.metadata || !IsMarkdownName(name) || s3Class(rel, false) != visible {
-		return nil, nil
+	class := s3Class(rel, false)
+	if class != visible && class != hidden {
+		return nil, nil, nil
 	}
 	folders, err := m.queries.ListRegisteredNoteFolders(ctx, m.workspaceID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, ok := owningNoteFolder(rel, folders); !ok {
-		return nil, nil
+	if class == visible {
+		if _, ok := owningNoteFolder(rel, folders); ok {
+			if !m.noteProjections.metadata {
+				return nil, nil, nil
+			}
+			file, err := staging.Open(stage)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer file.Close()
+			info, err := file.Stat()
+			if err != nil {
+				return nil, nil, err
+			}
+			parsed, err := readNoteMetadata(io.NewSectionReader(file, 0, info.Size()), info.Size(), m.noteProjections)
+			if err != nil {
+				return nil, nil, err
+			}
+			return &parsed, nil, nil
+		}
 	}
-	file, err := staging.Open(stage)
+	if !m.driveTagsEnabled || !isStandaloneDriveMarkdown(rel, name, class, folders) {
+		return nil, nil, nil
+	}
+	tags, err := readStagedDriveContentTags(staging, stage)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	parsed, err := readNoteMetadata(io.NewSectionReader(file, 0, info.Size()), info.Size(), m.noteProjections)
-	if err != nil {
-		return nil, err
-	}
-	return &parsed, nil
+	return nil, &tags, nil
 }
 
 func (m *storageMutation) rollbackCreatedFolder(ctx context.Context) error {
@@ -388,17 +417,24 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 	items := make([]Item, 0, len(m.applied))
 	var changes []wsync.Change
 	var embeddingsDirty bool
+	var tagNowStr string
+	getTagNow := func() string {
+		if tagNowStr == "" {
+			tagNowStr = db.FormatTime(s.clock.Now())
+		}
+		return tagNowStr
+	}
 	for _, op := range m.applied {
 		var sourceExplicitTags map[string][]string
-		var copyNowStr string
 		if op.move == nil && len(op.entries) > 0 && op.entries[0].sourceRelPath != "" {
-			var err error
-			sourceExplicitTags, err = s.loadSourceExplicitTagsForCopyTx(ctx, q, m.workspaceID, op.entries[0].sourceRelPath)
-			if err != nil {
-				return nil, nil, false, err
-			}
-			if len(sourceExplicitTags) > 0 {
-				copyNowStr = db.FormatTime(s.clock.Now())
+			if op.copyExplicitTagsSnapshotted {
+				sourceExplicitTags = op.copyExplicitTags
+			} else {
+				var err error
+				sourceExplicitTags, err = s.loadSourceExplicitTagsForCopyTx(ctx, q, m.workspaceID, op.entries[0].sourceRelPath)
+				if err != nil {
+					return nil, nil, false, err
+				}
 			}
 		}
 		target := op.entries[0].relPath
@@ -410,7 +446,7 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 			changes = append(changes, removed...)
 		}
 		if op.move != nil {
-			row, moved, dirty, err := s.relocateSubtree(ctx, q, m.workspaceID, *op.move, op.entries, op.trashTransition == trashMoving)
+			row, moved, dirty, err := s.relocateSubtree(ctx, q, m.workspaceID, *op.move, op.entries, op.trashTransition == trashMoving, op.moveContentTags)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -438,7 +474,12 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 				return nil, nil, false, err
 			}
 			if srcTags := sourceExplicitTags[norm.NFC.String(found.sourceRelPath)]; len(srcTags) > 0 {
-				if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, m.workspaceID, row.ID, DriveTagSourceExplicit, srcTags, copyNowStr); err != nil {
+				if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, m.workspaceID, row.ID, DriveTagSourceExplicit, srcTags, getTagNow()); err != nil {
+					return nil, nil, false, err
+				}
+			}
+			if found.driveContentTags != nil {
+				if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, m.workspaceID, row.ID, DriveTagSourceContent, *found.driveContentTags, getTagNow()); err != nil {
 					return nil, nil, false, err
 				}
 			}
@@ -490,7 +531,7 @@ func (s *Service) removeStaleSubtree(ctx context.Context, q *sqlcgen.Queries, wo
 	return changes, nil
 }
 
-func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, workspaceID string, old sqlcgen.DriveItem, entries []foundItem, toTrash bool) (sqlcgen.DriveItem, []wsync.Change, bool, error) {
+func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, workspaceID string, old sqlcgen.DriveItem, entries []foundItem, toTrash bool, moveContentTags map[string][]string) (sqlcgen.DriveItem, []wsync.Change, bool, error) {
 	target := entries[0]
 	rows, err := driveSubtree(ctx, q, workspaceID, old.RelPath)
 	if err != nil {
@@ -595,6 +636,27 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 				return old, nil, false, err
 			}
 			driveEmbeddingsDirty = driveEmbeddingsDirty || dirty
+			if s.driveTagsEnabled && row.Kind == "file" {
+				if tags, ok := moveContentTags[row.ID]; ok {
+					if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, row.ID, DriveTagSourceContent, tags, db.FormatTime(s.clock.Now())); err != nil {
+						return old, nil, false, err
+					}
+				} else if (IsMarkdownName(originalName) && !IsMarkdownName(row.Name)) || (originalClass != externalTool && row.Classification == externalTool) {
+					if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, row.ID, DriveTagSourceContent, nil, db.FormatTime(s.clock.Now())); err != nil {
+						return old, nil, false, err
+					}
+				} else if IsMarkdownName(row.Name) && (row.SizeBytes == 0 || row.SizeBytes > maxIndexedNoteBytes) {
+					standalone, err := isStandaloneDriveMarkdownRowTx(ctx, q, row)
+					if err != nil {
+						return old, nil, false, err
+					}
+					if standalone {
+						if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, row.ID, DriveTagSourceContent, nil, db.FormatTime(s.clock.Now())); err != nil {
+							return old, nil, false, err
+						}
+					}
+				}
+			}
 		}
 		rows[i] = row
 		op, eventParent := wsync.OpUpsert, row.ParentID

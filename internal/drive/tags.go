@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -733,4 +737,175 @@ func (s *Service) loadSourceExplicitTagsForCopyTx(ctx context.Context, q *sqlcge
 		byPath[key] = append(byPath[key], row.Tag)
 	}
 	return byPath, nil
+}
+
+// parseDriveMarkdownContentTags extracts normalized inline #tags and YAML tags:
+// from a standalone Drive Markdown document without mutating file bytes.
+func parseDriveMarkdownContentTags(raw []byte) []string {
+	if len(raw) == 0 || len(raw) > maxIndexedNoteBytes || !utf8.Valid(raw) {
+		return nil
+	}
+	return notemeta.Parse(raw).Tags
+}
+
+// isStandaloneDriveMarkdown reports whether a non-trashed Markdown file at
+// relPath belongs to Drive rather than an active Note Folder or ignored tree.
+func isStandaloneDriveMarkdown(relPath, name, class string, noteFolders []sqlcgen.DriveItem) bool {
+	if !IsMarkdownName(name) {
+		return false
+	}
+	if class != visible && class != hidden {
+		return false
+	}
+	if strings.HasPrefix(relPath, trashDirectory+"/") {
+		return false
+	}
+	if class == visible {
+		if strings.HasPrefix(relPath, notesRoot+"/") {
+			return false
+		}
+		if _, inNoteFolder := owningNoteFolder(relPath, noteFolders); inNoteFolder {
+			return false
+		}
+	}
+	return true
+}
+
+func isStandaloneDriveMarkdownRowTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.DriveItem) (bool, error) {
+	if row.Kind != "file" || !IsMarkdownName(row.Name) {
+		return false, nil
+	}
+	if row.Classification != visible && row.Classification != hidden {
+		return false, nil
+	}
+	if strings.HasPrefix(row.RelPath, trashDirectory+"/") {
+		return false, nil
+	}
+	inNoteFolder, err := isNoteFolderMarkdownTx(ctx, q, row)
+	if err != nil {
+		return false, err
+	}
+	return !inNoteFolder, nil
+}
+
+func readLocalDriveContentTags(root *os.Root, relPath, expectedVersion string) ([]string, error) {
+	file, info, err := openIndexedFile(root, sqlcgen.DriveItem{
+		RelPath: relPath,
+		Name:    path.Base(relPath),
+		Kind:    "file",
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	version := selfWriteFingerprint(info)
+	if expectedVersion != "" && version != expectedVersion {
+		return nil, ErrSourceChanged
+	}
+	if info.Size() == 0 || info.Size() > maxIndexedNoteBytes {
+		return nil, nil
+	}
+	reader := &contentReader{
+		section: io.NewSectionReader(file, 0, info.Size()),
+		file:    file,
+		version: version,
+	}
+	raw, err := io.ReadAll(io.LimitReader(reader, maxIndexedNoteBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) != info.Size() {
+		return nil, ErrSourceChanged
+	}
+	return parseDriveMarkdownContentTags(raw), nil
+}
+
+func readStagedDriveContentTags(staging *os.Root, stage string) ([]string, error) {
+	file, err := staging.Open(stage)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() == 0 || info.Size() > maxIndexedNoteBytes {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxIndexedNoteBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) != info.Size() {
+		return nil, ErrSourceChanged
+	}
+	return parseDriveMarkdownContentTags(raw), nil
+}
+
+func (s *Service) prepareLocalDriveContentTags(root *os.Root, found *foundItem, folders []sqlcgen.DriveItem) {
+	if !s.driveTagsEnabled || root == nil || found.info == nil || found.info.IsDir() {
+		return
+	}
+	if !isStandaloneDriveMarkdown(found.relPath, path.Base(found.relPath), found.class, folders) {
+		return
+	}
+	tags, err := readLocalDriveContentTags(root, found.relPath, found.version())
+	if err == nil {
+		found.driveContentTags = &tags
+	}
+}
+
+func (s *Service) prepareLocalMoveDriveContentTags(ctx context.Context, m *storageMutation, op *appliedMutation, folders []sqlcgen.DriveItem) {
+	if !s.driveTagsEnabled || m.root == nil || op.move == nil || op.trashTransition == trashMoving || len(op.entries) == 0 {
+		return
+	}
+	rows, err := driveSubtree(ctx, m.queries, m.workspaceID, op.move.RelPath)
+	if err != nil || len(rows) == 0 || rows[0].ID != op.move.ID {
+		return
+	}
+	target := op.entries[0]
+	classes := make(map[string]string, len(rows))
+	for i, row := range rows {
+		newRel := target.relPath + strings.TrimPrefix(row.RelPath, op.move.RelPath)
+		newName := path.Base(newRel)
+		var newClass string
+		if i == 0 {
+			newClass = target.class
+		} else {
+			newClass = classify(newName, row.Kind == "folder", classes[row.ParentID])
+		}
+		classes[row.ID] = newClass
+		if row.Kind != "file" {
+			continue
+		}
+		wasStandalone := isStandaloneDriveMarkdown(row.RelPath, row.Name, row.Classification, folders)
+		nowStandalone := isStandaloneDriveMarkdown(newRel, newName, newClass, folders)
+		if nowStandalone {
+			contentChanged := i == 0 && (row.SizeBytes != target.size() || row.ModifiedNs != target.modified())
+			if i == 0 && row.ContentHash != "" && target.contentHash != "" {
+				contentChanged = row.ContentHash != target.contentHash
+			}
+			if !wasStandalone || contentChanged {
+				tags, readErr := readLocalDriveContentTags(m.root, newRel, "")
+				if readErr == nil {
+					if op.moveContentTags == nil {
+						op.moveContentTags = make(map[string][]string)
+					}
+					op.moveContentTags[row.ID] = tags
+				}
+			}
+			continue
+		}
+		// Moving into an active Note Folder relies on query-time active_note_folders
+		// exclusion (preserving explicit tags without mutating DB tag rows).
+		// Renaming away from .md or moving into an ignored tool tree clears
+		// content-sourced tags while leaving explicit tags intact.
+		if wasStandalone && (!IsMarkdownName(newName) || newClass == externalTool) {
+			if op.moveContentTags == nil {
+				op.moveContentTags = make(map[string][]string)
+			}
+			op.moveContentTags[row.ID] = nil
+		}
+	}
 }

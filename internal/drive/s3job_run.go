@@ -420,7 +420,53 @@ func (s *Service) copyS3Plan(ctx context.Context, m *s3StorageBackend, plan *s3M
 	if len(entries) == 0 || entries[0].relPath != plan.Target {
 		return nil, ErrDestinationChanged
 	}
+	if action == S3Copy {
+		attachS3CopySourcePaths(entries, *plan)
+	}
 	return entries, nil
+}
+
+// attachS3CopySourcePaths maps each copied S3 entry back to its source rel_path
+// using the durable plan.Source, plan.Target, and plan.Objects mapping so explicit
+// Drive tags clone cleanly across single files, folders, inferred virtual subfolders,
+// normalized child names, and S3 job checkpoint/resume.
+func attachS3CopySourcePaths(entries []foundItem, plan s3MutationPlan) {
+	if plan.Source == "" || plan.Target == "" {
+		return
+	}
+	targetToSource := make(map[string]string, len(plan.Objects)+1)
+	targetToSource[plan.Target] = plan.Source
+	for _, obj := range plan.Objects {
+		if obj.Source == "" || obj.Target == "" {
+			continue
+		}
+		src := strings.TrimSuffix(obj.Source, "/")
+		dst := strings.TrimSuffix(obj.Target, "/")
+		if src == "" || dst == "" {
+			continue
+		}
+		targetToSource[dst] = src
+		// Walk inferred intermediate folder segments in lockstep with planS3Child's
+		// 1:1 segment normalization so virtual S3 subfolders without trailing-slash
+		// placeholders also inherit their source rel_path for explicit tag cloning.
+		for dst != plan.Target && src != plan.Source {
+			dst = path.Dir(dst)
+			src = path.Dir(src)
+			if dst == "." || src == "." || dst == plan.Target || src == plan.Source {
+				break
+			}
+			if _, exists := targetToSource[dst]; !exists {
+				targetToSource[dst] = src
+			}
+		}
+	}
+	for i := range entries {
+		if src, ok := targetToSource[entries[i].relPath]; ok {
+			entries[i].sourceRelPath = src
+		} else if suffix, ok := strings.CutPrefix(entries[i].relPath, plan.Target+"/"); ok {
+			entries[i].sourceRelPath = plan.Source + "/" + suffix
+		}
+	}
 }
 
 func (m *s3StorageBackend) deleteS3Plan(ctx context.Context, plan *s3MutationPlan, token string, purge bool, update func() error) error {
@@ -574,7 +620,11 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 		case plan.Source != plan.Target:
 			mutation := &storageMutation{workspaceID: workspaceID, queries: q}
 			if action == S3Copy {
-				mutation.applied = append(mutation.applied, appliedMutation{entries: entries})
+				mutation.applied = append(mutation.applied, appliedMutation{
+					entries:                     entries,
+					copyExplicitTags:            plan.ExplicitTags,
+					copyExplicitTagsSnapshotted: plan.ExplicitTagsSnapshotted,
+				})
 			} else {
 				row, err := q.GetDriveItemByPath(ctx, sqlcgen.GetDriveItemByPathParams{WorkspaceID: workspaceID, RelPath: plan.Source})
 				if err != nil || row.ID != plan.ItemID {

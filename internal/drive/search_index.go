@@ -102,6 +102,11 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 	}
 	keepBody := preserveBody && format == bodyFormatForExtension(oldExt) && body.Valid &&
 		(eligible || (inTrash && body.String != "" && body.String != pendingDriveBody))
+	if s.driveTagsEnabled && eligible && IsMarkdownName(name) && oldName != "" && !IsMarkdownName(oldName) {
+		// Renaming a non-Markdown text file to .md must trigger extraction so
+		// standalone Markdown content tags are parsed (including on S3).
+		keepBody = false
+	}
 	if retryPending && body.String == pendingDriveBody {
 		keepBody = false
 	}
