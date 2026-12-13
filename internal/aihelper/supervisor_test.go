@@ -36,6 +36,7 @@ type fakeHelperSpec struct {
 	CrashCount       int    `json:"crash_count,omitempty"`
 	NotifyURL        string `json:"notify_url,omitempty"`
 	SpawnGrandchild  bool   `json:"spawn_grandchild,omitempty"`
+	MaxCtxSize       int    `json:"max_ctx_size,omitempty"`
 }
 
 type fakeHelperReport struct {
@@ -169,6 +170,16 @@ func runFakeLlamaServer(args []string) int {
 	case "crash_n_times":
 		if attempt <= spec.CrashCount {
 			return 42
+		}
+	}
+
+	if spec.MaxCtxSize > 0 {
+		for _, flag := range []string{"--ctx-size", "--batch-size", "--ubatch-size"} {
+			v, err := strconv.Atoi(flags[flag])
+			if err != nil || v <= 0 || v > spec.MaxCtxSize {
+				fmt.Fprintf(os.Stderr, "fake llama-server: %s=%q exceeds max_ctx_size=%d\n", flag, flags[flag], spec.MaxCtxSize)
+				return 5
+			}
 		}
 	}
 
@@ -1422,5 +1433,268 @@ func TestSupervisorUnexpectedCleanExitAndStderrLogging(t *testing.T) {
 	}
 	if strings.Contains(logged, ep.APIKey) {
 		t.Errorf("API key leaked into warning logs: %s", logged)
+	}
+}
+
+func TestEffectiveThreads(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		configured int
+		numCPU     int
+		want       int
+	}{
+		{configured: 0, numCPU: 8, want: 4},
+		{configured: -2, numCPU: 8, want: 4},
+		{configured: 0, numCPU: 1, want: 1},
+		{configured: 0, numCPU: 0, want: 1},
+		{configured: 1, numCPU: 8, want: 1},
+		{configured: 3, numCPU: 8, want: 3},
+		{configured: 8, numCPU: 8, want: 8},
+		{configured: 16, numCPU: 8, want: 8},
+		{configured: 64, numCPU: 2, want: 2},
+		{configured: 4, numCPU: 0, want: 1},
+	}
+
+	for _, tc := range cases {
+		if got := EffectiveThreads(tc.configured, tc.numCPU); got != tc.want {
+			t.Errorf("EffectiveThreads(%d, %d) = %d, want %d", tc.configured, tc.numCPU, got, tc.want)
+		}
+	}
+}
+
+func TestCheckAvailability(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	binFile := filepath.Join(tmpDir, "llama-server")
+	if err := os.WriteFile(binFile, []byte("bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	linuxBoth := CheckAvailability(ProbeOptions{
+		GOOS: "linux",
+		LookPath: func(name string) (string, error) {
+			switch name {
+			case DefaultBinaryName:
+				return "/usr/local/bin/llama-server", nil
+			case "prlimit":
+				return "/usr/bin/prlimit", nil
+			default:
+				return "", exec.ErrNotFound
+			}
+		},
+	})
+	if !linuxBoth.LlamaServerFound || !linuxBoth.PrlimitRequired || !linuxBoth.PrlimitFound || !linuxBoth.Ready() {
+		t.Fatalf("linuxBoth = %+v, want all found and Ready", linuxBoth)
+	}
+
+	linuxMissingPrlimit := CheckAvailability(ProbeOptions{
+		GOOS: "linux",
+		LookPath: func(name string) (string, error) {
+			if name == DefaultBinaryName {
+				return "/usr/local/bin/llama-server", nil
+			}
+			return "", exec.ErrNotFound
+		},
+	})
+	if !linuxMissingPrlimit.LlamaServerFound || !linuxMissingPrlimit.PrlimitRequired || linuxMissingPrlimit.PrlimitFound || linuxMissingPrlimit.Ready() {
+		t.Fatalf("linuxMissingPrlimit = %+v, want LlamaServerFound=true PrlimitFound=false Ready=false", linuxMissingPrlimit)
+	}
+
+	darwinNoPrlimit := CheckAvailability(ProbeOptions{
+		GOOS: "darwin",
+		LookPath: func(name string) (string, error) {
+			if name == DefaultBinaryName {
+				return "/opt/homebrew/bin/llama-server", nil
+			}
+			return "", exec.ErrNotFound
+		},
+	})
+	if !darwinNoPrlimit.LlamaServerFound || darwinNoPrlimit.PrlimitRequired || darwinNoPrlimit.PrlimitFound || !darwinNoPrlimit.Ready() {
+		t.Fatalf("darwinNoPrlimit = %+v, want Ready=true without prlimit on darwin", darwinNoPrlimit)
+	}
+
+	explicitFile := CheckAvailability(ProbeOptions{
+		GOOS:       "darwin",
+		BinaryPath: binFile,
+		LookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
+	})
+	if !explicitFile.LlamaServerFound || explicitFile.LlamaServerPath != binFile || !explicitFile.Ready() {
+		t.Fatalf("explicitFile = %+v, want found at %q", explicitFile, binFile)
+	}
+
+	explicitDir := CheckAvailability(ProbeOptions{
+		GOOS:       "darwin",
+		BinaryPath: tmpDir,
+		LookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
+	})
+	if explicitDir.LlamaServerFound || explicitDir.Ready() {
+		t.Fatalf("explicitDir = %+v, want LlamaServerFound=false for directory", explicitDir)
+	}
+}
+
+func TestBuildCommandSpecContextNormalization(t *testing.T) {
+	t.Parallel()
+
+	// Providing only CtxSize=512 must align BatchSize and UBatchSize to 512.
+	spec512, err := BuildCommandSpec(CommandParams{
+		GOOS:       "darwin",
+		BinaryPath: "/usr/local/bin/llama-server",
+		ModelFile:  "/var/lib/outpost/models/bge-small-en-v1.5-q8_0.gguf",
+		Port:       41236,
+		Threads:    2,
+		CtxSize:    512,
+		APIKeyFile: "/tmp/key",
+	})
+	if err != nil {
+		t.Fatalf("BuildCommandSpec(512): %v", err)
+	}
+	flags512 := parseFakeFlags(spec512.Args)
+	if flags512["--ctx-size"] != "512" || flags512["--batch-size"] != "512" || flags512["--ubatch-size"] != "512" {
+		t.Fatalf("512 flags = %v, want ctx/batch/ubatch=512", flags512)
+	}
+
+	// Oversized BatchSize/UBatchSize are clamped to CtxSize/BatchSize.
+	specClamped, err := BuildCommandSpec(CommandParams{
+		GOOS:       "darwin",
+		BinaryPath: "/usr/local/bin/llama-server",
+		ModelFile:  "/var/lib/outpost/models/all-MiniLM-L6-v2-Q8_0.gguf",
+		Port:       41237,
+		Threads:    2,
+		CtxSize:    512,
+		BatchSize:  2048,
+		UBatchSize: 2048,
+		APIKeyFile: "/tmp/key",
+	})
+	if err != nil {
+		t.Fatalf("BuildCommandSpec(clamped): %v", err)
+	}
+	flagsClamped := parseFakeFlags(specClamped.Args)
+	if flagsClamped["--ctx-size"] != "512" || flagsClamped["--batch-size"] != "512" || flagsClamped["--ubatch-size"] != "512" {
+		t.Fatalf("clamped flags = %v, want ctx/batch/ubatch=512", flagsClamped)
+	}
+}
+
+func TestSupervisorStartupWith512And2048ContextModelsAndThreadClamping(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		numCPU         int
+		configThreads  int
+		wantThreads    int
+		ctxSize        int
+		batchSize      int
+		ubatchSize     int
+		maxCtxSize     int
+		wantCtxSize    string
+		wantBatchSize  string
+		wantUBatchSize string
+	}{
+		{
+			name:           "512-context model with clamped threads",
+			numCPU:         4,
+			configThreads:  32,
+			wantThreads:    4,
+			ctxSize:        512,
+			batchSize:      0, // auto-matches CtxSize
+			ubatchSize:     0, // auto-matches BatchSize
+			maxCtxSize:     512,
+			wantCtxSize:    "512",
+			wantBatchSize:  "512",
+			wantUBatchSize: "512",
+		},
+		{
+			name:           "2048-context model with auto threads",
+			numCPU:         6,
+			configThreads:  0,
+			wantThreads:    3,
+			ctxSize:        2048,
+			batchSize:      2048,
+			ubatchSize:     2048,
+			maxCtxSize:     2048,
+			wantCtxSize:    "2048",
+			wantBatchSize:  "2048",
+			wantUBatchSize: "2048",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			controlDir := filepath.Join(t.TempDir(), "control")
+			_, modelPath, lookPath := setupFakeHelperEnv(t, fakeHelperSpec{
+				Mode:       "healthy",
+				ControlDir: controlDir,
+				MaxCtxSize: tc.maxCtxSize,
+			})
+
+			sup, err := New(Config{
+				Enabled:             true,
+				ModelFile:           modelPath,
+				TempDir:             t.TempDir(),
+				GOOS:                "darwin",
+				DisableNice:         true,
+				NumCPU:              func() int { return tc.numCPU },
+				Threads:             tc.configThreads,
+				CtxSize:             tc.ctxSize,
+				BatchSize:           tc.batchSize,
+				UBatchSize:          tc.ubatchSize,
+				LookPath:            lookPath,
+				StartupPollInterval: 10 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = sup.Stop(context.Background()) })
+
+			if sup.Threads() != tc.wantThreads {
+				t.Fatalf("sup.Threads() = %d, want %d", sup.Threads(), tc.wantThreads)
+			}
+
+			if err := sup.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			ep, err := sup.WaitReady(t.Context())
+			if err != nil {
+				t.Fatalf("WaitReady: %v", err)
+			}
+
+			report := readHelperReport(t, controlDir, 1)
+			flags := parseFakeFlags(report.Args[1:])
+			if flags["--threads"] != strconv.Itoa(tc.wantThreads) {
+				t.Errorf("--threads = %q, want %d", flags["--threads"], tc.wantThreads)
+			}
+			if flags["--ctx-size"] != tc.wantCtxSize || flags["--batch-size"] != tc.wantBatchSize || flags["--ubatch-size"] != tc.wantUBatchSize {
+				t.Errorf("ctx/batch/ubatch = (%q, %q, %q), want (%q, %q, %q)",
+					flags["--ctx-size"], flags["--batch-size"], flags["--ubatch-size"],
+					tc.wantCtxSize, tc.wantBatchSize, tc.wantUBatchSize)
+			}
+
+			// Verify /v1/embeddings responds cleanly with auth.
+			client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+			defer client.CloseIdleConnections()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ep.BaseURL+"/v1/embeddings", strings.NewReader(`{"input":["hello"]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+ep.APIKey)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("POST /v1/embeddings: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("POST /v1/embeddings status = %d, want 200", resp.StatusCode)
+			}
+
+			if err := sup.Stop(t.Context()); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		})
 	}
 }

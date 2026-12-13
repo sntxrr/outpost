@@ -158,6 +158,7 @@ type Service struct {
 	mode                config.AIEmbeddingsMode
 	enabled             bool
 	model               string
+	profile             ModelProfile
 	interactiveTimeout  time.Duration
 	batchTimeout        time.Duration
 	batchSize           int
@@ -229,6 +230,19 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	mode := opts.Config.Mode()
 	enabled := mode != config.AIEmbeddingsDisabled
 	model := strings.TrimSpace(opts.Config.EffectiveModel())
+	modelPath := strings.TrimSpace(opts.ModelPath)
+	if modelPath == "" {
+		modelPath = strings.TrimSpace(opts.Config.ModelFile)
+	}
+	var profile ModelProfile
+	switch mode {
+	case config.AIEmbeddingsBuiltIn:
+		profile = ResolveModelProfile(modelPath, model)
+	case config.AIEmbeddingsExternal:
+		profile = ResolveModelProfile(model)
+	default:
+		profile = GenericModelProfile()
+	}
 
 	svc := &Service{
 		db:                  opts.DB,
@@ -239,6 +253,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		mode:                mode,
 		enabled:             enabled,
 		model:               model,
+		profile:             profile,
 		interactiveTimeout:  interactiveTimeout,
 		batchTimeout:        batchTimeout,
 		batchSize:           batchSize,
@@ -259,18 +274,17 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	case config.AIEmbeddingsDisabled:
 		// Disabled: no helper supervisor and no HTTP client.
 	case config.AIEmbeddingsBuiltIn:
-		modelPath := strings.TrimSpace(opts.ModelPath)
-		if modelPath == "" {
-			modelPath = strings.TrimSpace(opts.Config.ModelFile)
-		}
 		if model == "" {
 			return nil, errors.New("embeddings: effective model name is required in built-in mode")
 		}
 		helperCfg := aihelper.Config{
-			Enabled:   true,
-			ModelFile: modelPath,
-			Logger:    logging.WithSubsystem(logger, "aihelper"),
-			Clock:     clk,
+			Enabled:    true,
+			ModelFile:  modelPath,
+			CtxSize:    profile.HelperCtxSize,
+			BatchSize:  profile.HelperBatchSize,
+			UBatchSize: profile.HelperUBatchSize,
+			Logger:     logging.WithSubsystem(logger, "aihelper"),
+			Clock:      clk,
 		}
 		if opts.CustomizeHelper != nil {
 			opts.CustomizeHelper(&helperCfg)
@@ -298,6 +312,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		client, err := NewClient(ClientOptions{
 			BaseURL:            opts.Config.URL,
 			Model:              model,
+			Profile:            &profile,
 			APIKey:             opts.Config.APIKey,
 			InteractiveTimeout: interactiveTimeout,
 			BatchTimeout:       batchTimeout,
@@ -352,6 +367,10 @@ func (s *Service) IsOperational() bool { return s.enabled && !s.isHelperStartFai
 
 // Model returns the effective configured embedding model name, or empty when disabled.
 func (s *Service) Model() string { return s.model }
+
+// Profile returns the resolved prompt, chunking, similarity-floor, and helper
+// profile for the active embedding model.
+func (s *Service) Profile() ModelProfile { return s.profile }
 
 // HelperStatus returns the current snapshot of the built-in AI helper
 // supervisor, or a StateDisabled snapshot when not in built-in mode.
@@ -492,12 +511,13 @@ func (s *Service) Start(ctx context.Context) error {
 		return nil
 	}
 
-	// If a building index already exists for the configured model (e.g. an
-	// interrupted dimension-change rebuild), record its dimensions so
-	// ActiveIndex stays FTS5-only until that building index promotes.
+	// If a building index already exists for the configured model and profile
+	// (e.g. an interrupted dimension-change or profile-upgrade rebuild), record
+	// its dimensions so ActiveIndex stays FTS5-only until that building index
+	// promotes.
 	if indexes, err := s.store.ListIndexes(ctx); err == nil {
 		for _, idx := range indexes {
-			if idx.Status == IndexStatusBuilding && idx.Model == s.model && idx.Quantization == QuantizationFloat32 {
+			if idx.Status == IndexStatusBuilding && s.indexMatchesConfig(idx) {
 				s.mu.Lock()
 				s.verifiedDims = idx.Dimensions
 				s.mu.Unlock()
@@ -602,13 +622,14 @@ func (s *Service) needsStartupBackfill(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	// Resume any interrupted building index (model switch or dimension change).
+	// Resume any interrupted building index (model switch, profile upgrade, or
+	// dimension change).
 	indexes, err := s.store.ListIndexes(ctx)
 	if err != nil {
 		return false, err
 	}
 	for _, idx := range indexes {
-		if idx.Status == IndexStatusBuilding && idx.Model == s.model && idx.Quantization == QuantizationFloat32 {
+		if idx.Status == IndexStatusBuilding && s.indexMatchesConfig(idx) {
 			return true, nil
 		}
 	}
@@ -617,9 +638,11 @@ func (s *Service) needsStartupBackfill(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// Fresh install, restored DB with empty vectors, or model switch across
-	// restart (active index belongs to an older model) all require backfill.
-	if !hasActive || active.Model != s.model || active.Quantization != QuantizationFloat32 {
+	// Fresh install, restored DB with empty vectors, model switch across
+	// restart, or profile upgrade (e.g., Stage 1 external nomic/bge/minilm
+	// index created with 0.30 floor before per-model profiles shipped) all
+	// require a clean background rebuild.
+	if !hasActive || !s.indexMatchesConfig(active) {
 		return true, nil
 	}
 
@@ -696,13 +719,25 @@ func (s *Service) ActiveIndex(ctx context.Context) (Index, bool, error) {
 	if err != nil || !ok {
 		return Index{}, false, err
 	}
-	if active.Model != s.model || active.Quantization != QuantizationFloat32 {
+	if !s.indexMatchesConfig(active) {
 		return Index{}, false, nil
 	}
 	if verifiedDims > 0 && active.Dimensions != verifiedDims {
 		return Index{}, false, nil
 	}
 	return active, true, nil
+}
+
+// indexMatchesConfig reports whether idx matches the configured model,
+// float32 quantization, and active profile's calibrated similarity floor.
+// Checking the floor ensures Stage 1 external indexes (created with 0.30 and
+// without model-specific prefixes/chunk limits) rebuild cleanly in a new
+// building index instead of mixing old and new vectors in place, while
+// EmbeddingGemma indexes (0.30, empty HashTag) stay active without re-embedding.
+func (s *Service) indexMatchesConfig(idx Index) bool {
+	return idx.Model == s.model &&
+		idx.Quantization == QuantizationFloat32 &&
+		similarityFloorsEqual(idx.SimilarityFloor, s.profile.SimilarityFloor)
 }
 
 // EmbedQuery embeds a single interactive search query with the short (~2 s)
@@ -834,9 +869,11 @@ func (s *Service) currentClient() (*Client, error) {
 		if s.helperClient != nil && s.helperClientURL == ep.BaseURL && s.helperClientKey == ep.APIKey {
 			return s.helperClient, nil
 		}
+		profile := s.profile
 		client, err := NewClient(ClientOptions{
 			BaseURL:            ep.BaseURL,
 			Model:              s.model,
+			Profile:            &profile,
 			APIKey:             ep.APIKey,
 			InteractiveTimeout: s.interactiveTimeout,
 			BatchTimeout:       s.batchTimeout,
