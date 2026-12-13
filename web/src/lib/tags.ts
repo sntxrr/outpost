@@ -7,6 +7,10 @@ const TAG_SEGMENT_RE = /^[\p{L}\p{M}\p{N}_-]+$/u;
 const TAG_NON_DIGIT_RE = /[^\p{N}/]/u;
 const utf8Encoder = new TextEncoder();
 
+export function foldTagPrefix(raw: string): string {
+  return caseFold(raw).normalize('NFC');
+}
+
 /**
  * Mirrors Go `notemeta.NormalizeTag`: strips whitespace and a single leading `#`,
  * validates non-empty `/`-separated segments and max 256 UTF-8 bytes, rejects

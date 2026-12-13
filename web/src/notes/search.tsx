@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { HighlightedTextView } from '../components/ui/highlighted-text';
 import { ListEnd } from '../components/ui/list-end';
+import { TagPillList } from '../components/ui/tag-pill-list';
 import { isIndexing } from '../drive/listing';
 import { registerSearchFocusFirstResult } from '../shell/search-adapter';
 import { formatOperatorChipLabel, parseQueryOperators, removeOperatorToken } from '../shell/search-operators';
@@ -133,12 +134,16 @@ export function NoteSearchResultList({ userID, params, folder, noteID, onChange,
           )}
           {typedOperators.map((op) => {
             const label = formatOperatorChipLabel(op, 'notes');
+            const isTag = op.key === 'tag';
             return (
               <button
                 key={`${op.key}-${op.canonicalValue}-${op.start}`}
                 type="button"
-                className="drive-chip"
-                aria-pressed="true"
+                className={isTag ? 'tag-pill notes-search-tag-chip' : 'drive-chip'}
+                data-interactive={isTag ? '' : undefined}
+                data-active={isTag && !op.negated ? 'true' : undefined}
+                data-negated={isTag && op.negated ? 'true' : undefined}
+                aria-pressed={isTag ? undefined : 'true'}
                 aria-label={`Remove filter: ${label}`}
                 onClick={() => {
                   const nextQ = removeOperatorToken(q ?? '', op).trim() || undefined;
@@ -177,6 +182,14 @@ export function NoteSearchResultList({ userID, params, folder, noteID, onChange,
             </Link>
             <p className="notes-search-path"><bdi><HighlightedTextView value={hit.path_highlight} markClassName="notes-search-mark" /></bdi></p>
             {hit.snippet && <p className="notes-search-snippet"><bdi><HighlightedTextView value={hit.snippet} markClassName="notes-search-mark" /></bdi></p>}
+            {hit.tags && hit.tags.length > 0 && (
+              <TagPillList
+                tags={hit.tags}
+                maxVisible={3}
+                className="notes-search-hit-tags"
+                testID={`notes-search-hit-tags-${hit.id}`}
+              />
+            )}
           </li>
         ))}
       </ul>

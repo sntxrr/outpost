@@ -13,12 +13,13 @@
  *   the header bar; subsequent edits refine results live in place.
  */
 import { Combobox } from '@base-ui/react/combobox';
-import { skipToken, useQueries, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, skipToken, useQueries, useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate, useParams } from '@tanstack/react-router';
 import {
   ArrowLeft,
   ArrowUpRight,
   Clock,
+  Hash,
   Keyboard,
   ListFilter,
   PanelLeft,
@@ -39,7 +40,9 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { preferencesQuery, useCapabilities } from '../api/queries';
+import { sharedTagsQuery } from '../api/tags';
 import { HighlightedTextView } from '../components/ui/highlighted-text';
+import { TagPillList } from '../components/ui/tag-pill-list';
 import { getBrowserTimeZone, resolveTimeZone } from '../lib/date-time';
 import { useMailAccounts } from '../mail/accounts-query';
 import { settingsControls, settingsSearchText, settingsSection, settingsSections } from '../settings/sections';
@@ -74,7 +77,7 @@ import {
   type SearchGroup,
   type SearchPillar,
 } from './search-entries';
-import { hasCanonicalOperator, type SearchMailAccount } from './search-operators';
+import { hasCanonicalOperator, type SearchMailAccount, type SearchTagSuggestion } from './search-operators';
 import { ShellShortcutActions } from './shortcut-actions';
 import { useShellState } from './state';
 import { createActionIcons, useCreateActions } from './use-create-actions';
@@ -194,7 +197,7 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     getAdapter: getPillarSearchAdapter,
   }), [executeNavigation, focusInput, user.id]);
 
-  const controllerEnv = useMemo<SearchControllerEnvironment>(() => ({
+  const baseControllerEnv = useMemo<SearchControllerEnvironment>(() => ({
     activePillar,
     locationSearch,
     routeParams: routeNoteID ? { noteId: routeNoteID } : undefined,
@@ -204,9 +207,29 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     isPhoneViewport,
   }), [activePillar, capabilities, locationSearch, mailAccounts, routeNoteID, searchablePillars]);
 
-  const [controller] = useState(() => createSearchController(controllerEnv, controllerHost));
+  const [controller] = useState(() => createSearchController(baseControllerEnv, controllerHost));
 
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+
+  const tagAutocompleteEnabled = Boolean(
+    (state.open || state.inLiveRefinement)
+    && state.activeTagQuery !== null
+    && !state.parsed.commandsOnly
+    && !state.parsed.createMode,
+  );
+  const sharedTagsResult = useQuery({
+    ...sharedTagsQuery(user.id, state.activeTagQuery?.prefix ?? '', 8),
+    enabled: tagAutocompleteEnabled,
+    placeholderData: keepPreviousData,
+  });
+  const tagSuggestions = useMemo<readonly SearchTagSuggestion[]>(
+    () => (tagAutocompleteEnabled ? (sharedTagsResult.data ?? []) : []),
+    [sharedTagsResult.data, tagAutocompleteEnabled],
+  );
+  const controllerEnv = useMemo<SearchControllerEnvironment>(() => ({
+    ...baseControllerEnv,
+    tagSuggestions,
+  }), [baseControllerEnv, tagSuggestions]);
 
   useLayoutEffect(() => {
     controller.setHost(controllerHost);
@@ -235,7 +258,7 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     return () => media.removeEventListener('change', onChange);
   }, [controller, state.phoneOpen]);
 
-  const { open, phoneOpen, search, filterPills, parsed, operatorSuggestions, bareOperatorOnly, seeAllPillar, inLiveRefinement, searching, ready, placeholder } = state;
+  const { open, phoneOpen, search, filterPills, parsed, activeTagQuery, operatorSuggestions, bareOperatorOnly, seeAllPillar, inLiveRefinement, searching, ready, placeholder } = state;
   const { term, commandsOnly, createMode, typedPillar, effectiveScope, scopeSource, q } = parsed;
   const lowerQ = q.toLowerCase();
 
@@ -485,7 +508,7 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     path: suggestion.description,
     kind: 'operator',
     pillar: suggestion.pillar,
-    icon: ListFilter,
+    icon: suggestion.isTag ? Hash : ListFilter,
     operatorSuggestion: suggestion,
     run: () => {},
   }));
@@ -609,8 +632,11 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     .filter(Boolean)
     .join(' ');
 
+  const tagAutocompletePending = Boolean(
+    tagAutocompleteEnabled && bareOperatorOnly && sharedTagsResult.isPending && !sharedTagsResult.data,
+  );
   const emptyText = bareOperatorOnly
-    ? `Type a value after ${q}`
+    ? (activeTagQuery ? 'No matching tags' : `Type a value after ${q}`)
     : (typedPillar || effectiveScope) && !q
       ? 'Enter a search term'
       : 'No matches';
@@ -685,21 +711,28 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
                 <X size={12} aria-hidden="true" />
               </button>
             )}
-            {!commandsOnly && !createMode && filterPills.map((pill) => (
-              <button
-                key={pill.id}
-                type="button"
-                className="header-search-filter-pill"
-                data-testid="header-search-filter"
-                data-filter={pill.label}
-                aria-label={`Remove filter: ${pill.label}`}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => controller.removeFilterPill(pill.id)}
-              >
-                <bdi>{pill.label}</bdi>
-                <X size={12} aria-hidden="true" />
-              </button>
-            ))}
+            {!commandsOnly && !createMode && filterPills.map((pill) => {
+              const isTag = pill.operator.key === 'tag';
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  className={isTag ? 'tag-pill header-search-tag-pill' : 'header-search-filter-pill'}
+                  data-testid="header-search-filter"
+                  data-filter={pill.label}
+                  data-tag-filter={isTag ? pill.operator.canonicalValue : undefined}
+                  data-negated={isTag && pill.operator.negated ? 'true' : undefined}
+                  data-interactive={isTag ? '' : undefined}
+                  data-active={isTag && !pill.operator.negated ? 'true' : undefined}
+                  aria-label={`Remove filter: ${pill.label}`}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => controller.removeFilterPill(pill.id)}
+                >
+                  <bdi>{pill.label}</bdi>
+                  <X size={12} aria-hidden="true" />
+                </button>
+              );
+            })}
             <Combobox.Input
               ref={inputRef}
               type="text"
@@ -713,13 +746,13 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
               spellCheck={false}
               maxLength={1024}
               aria-description={canSearch
-                ? `Use ${searchablePillars.map((name) => name + ':').join(', ')} or in:<app> to search one app, typed filters like from:, has:attachments, and type:pdf, create: to create items, or > for commands.`
+                ? `Use ${searchablePillars.map((name) => name + ':').join(', ')} or in:<app> to search one app, typed filters like from:, has:attachments, type:pdf, and #tag, create: to create items, or > for commands.`
                 : 'Type create: to create items or > for commands.'}
               onKeyDown={(event) => {
                 const outcome = controller.handleKeyDown({
                   key: event.key,
                   shiftKey: event.shiftKey,
-                  isComposing: event.nativeEvent.isComposing,
+                  isComposing: event.nativeEvent.isComposing || event.keyCode === 229,
                   selectionStart: event.currentTarget.selectionStart,
                   selectionEnd: event.currentTarget.selectionEnd,
                   highlightedEntry: highlightedEntryRef.current,
@@ -816,11 +849,14 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
               {pending && !hasResultEntries && !errorText && (
                 <div className="header-search-status">Searching…</div>
               )}
+              {tagAutocompletePending && visible.length === 0 && !errorText && (
+                <div className="header-search-status">Loading tags…</div>
+              )}
               {!pending && !errorText && !hasResultEntries && visible.length > 0 && visible.every((entry) => entry.kind === 'see-all') && (
                 <div className="header-search-status">No matches</div>
               )}
               <Combobox.Empty className="header-search-status">
-                {!pending && !errorText ? emptyText : null}
+                {!pending && !tagAutocompletePending && !errorText ? emptyText : null}
               </Combobox.Empty>
               <Combobox.List className="header-search-results">
                 {groups.map((group) => (
@@ -864,21 +900,30 @@ function HeaderSearchOption({ entry }: { entry: SearchEntry }) {
       ? `header-search-create-${entry.createAction.id}`
       : undefined;
   return (
-    <Combobox.Item
-      value={entry}
-      disabled={entry.disabled}
-      className="header-search-item"
-      data-kind={entry.kind}
-      data-operator={entry.operatorSuggestion ? entry.operatorSuggestion.insertText.trim() : undefined}
-      data-testid={testID}
-    >
-      <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
-      <span className="header-search-item-text">
-        <bdi>{entry.highlight ? <HighlightedTextView value={entry.highlight} /> : entry.label}</bdi>
-        {entry.path && <bdi>{entry.path}</bdi>}
-        {entry.snippet && <bdi><HighlightedTextView value={entry.snippet} /></bdi>}
-      </span>
-      {KindIcon && <KindIcon size={14} strokeWidth={1.75} aria-hidden="true" />}
-    </Combobox.Item>
+      <Combobox.Item
+        value={entry}
+        disabled={entry.disabled}
+        className="header-search-item"
+        data-kind={entry.kind}
+        data-operator={entry.operatorSuggestion ? entry.operatorSuggestion.insertText.trim() : undefined}
+        data-tag-suggestion={entry.operatorSuggestion?.isTag ? 'true' : undefined}
+        data-testid={testID}
+      >
+        <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+        <span className="header-search-item-text">
+          <bdi>{entry.highlight ? <HighlightedTextView value={entry.highlight} /> : entry.label}</bdi>
+          {entry.path && <bdi>{entry.path}</bdi>}
+          {entry.snippet && <bdi><HighlightedTextView value={entry.snippet} /></bdi>}
+          {entry.tags && entry.tags.length > 0 && (
+            <TagPillList
+              tags={entry.tags}
+              maxVisible={3}
+              className="header-search-item-tags"
+              testID={`header-search-item-tags-${entry.id}`}
+            />
+          )}
+        </span>
+        {KindIcon && <KindIcon size={14} strokeWidth={1.75} aria-hidden="true" />}
+      </Combobox.Item>
   );
 }

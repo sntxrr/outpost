@@ -1017,6 +1017,10 @@
     flex: none;
   }
 
+  .notes-search-tag-chip[data-negated="true"] {
+    border-color: var(--border-strong);
+  }
+
   @media (pointer: coarse) {
     .notes-search-clear-tags {
       min-block-size: 2rem;
@@ -1129,6 +1133,10 @@
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
     overflow: hidden;
+  }
+
+  .notes-search-hit-tags {
+    margin-block-start: 0.125rem;
   }
 
   .notes-search-scope {

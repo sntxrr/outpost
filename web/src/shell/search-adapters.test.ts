@@ -276,8 +276,12 @@ describe('driveSearchAdapter', () => {
     expect(driveSearchAdapter.extractQuery({ q: 'quarterly', preview: 'itm_1' })).toBe('');
     expect(driveSearchAdapter.extractQuery({ q: 'quarterly', file: 'itm_1' })).toBe('');
     expect(driveSearchAdapter.isResultsOpen({ type: 'pdf' })).toBe(true);
+    expect(driveSearchAdapter.isResultsOpen({ tags: ['project'] })).toBe(true);
     expect(driveSearchAdapter.isResultsOpen({ hidden: true })).toBe(true);
     expect(driveSearchAdapter.isResultsOpen({ preview: 'itm_1', hidden: true })).toBe(false);
+    expect(validateDriveSearch({ tags: ['#Project', 'work/q2'], tag: 'legacy' })).toEqual({
+      tags: ['project', 'work/q2', 'legacy'],
+    });
   });
 
   it('builds same-Pillar, cross-Pillar, and clear navigation descriptors cleanly', () => {
@@ -288,10 +292,11 @@ describe('driveSearchAdapter', () => {
       currentSearch: {},
     });
     expect(resolveSearch(samePlan.navigation, {
-      folder: 'fld_1', type: 'pdf', scope: 'folder', hidden: true, sort: 'name',
+      folder: 'fld_1', tags: ['project'], type: 'pdf', scope: 'folder', hidden: true, sort: 'name',
     })).toEqual({
       folder: 'fld_1',
       view: undefined,
+      tags: ['project'],
       type: 'pdf',
       scope: 'folder',
       hidden: true,
@@ -341,8 +346,8 @@ describe('driveSearchAdapter', () => {
     };
     const hits = [
       { ...baseHit, id: 'note_dup', kind: 'file' as const, name: 'Dup.md', path: 'Notes/Dup.md', name_highlight: { text: 'Dup.md', spans: [] } },
-      { ...baseHit, id: 'md_in_notes', kind: 'file' as const, name: 'Guide.md', path: 'Notes/Guide.md', name_highlight: { text: 'Guide.md', spans: [] } },
-      { ...baseHit, id: 'md_outside', kind: 'file' as const, name: 'Readme.md', path: 'Docs/Readme.md', parent_id: 'fld_docs', name_highlight: { text: 'Readme.md', spans: [] } },
+      { ...baseHit, id: 'md_in_notes', kind: 'file' as const, name: 'Guide.md', path: 'Notes/Guide.md', name_highlight: { text: 'Guide.md', spans: [] }, tags: ['project', 'docs'] },
+      { ...baseHit, id: 'md_outside', kind: 'file' as const, name: 'Readme.md', path: 'Docs/Readme.md', parent_id: 'fld_docs', name_highlight: { text: 'Readme.md', spans: [] }, tags: [] },
       { ...baseHit, id: 'fld_sub', kind: 'folder' as const, name: 'Reports', path: 'Files/Reports', name_highlight: { text: 'Reports', spans: [] } },
       { ...baseHit, id: 'trashed_1', kind: 'file' as const, in_trash: true, name: 'Old.pdf', path: 'Old.pdf', name_highlight: { text: 'Old.pdf', spans: [] } },
       { ...baseHit, id: 'hidden_1', kind: 'file' as const, hidden: true, name: '.env', path: 'Files/.env', parent_id: 'fld_files', name_highlight: { text: '.env', spans: [] } },
@@ -372,6 +377,8 @@ describe('driveSearchAdapter', () => {
       'drive-trashed_1',
       'drive-hidden_1',
     ]);
+    expect(entries[0]!.tags).toEqual(['project', 'docs']);
+    expect(entries[1]!.tags).toBeUndefined();
 
     entries[0]!.run();
     expect(navigate).toHaveBeenLastCalledWith({ to: '/notes/$noteId', params: { noteId: 'md_in_notes' }, search: {} });
@@ -449,6 +456,7 @@ describe('notesSearchAdapter', () => {
       path_highlight: { text: 'Notes/Roadmap.md', spans: [] },
       title: 'Roadmap',
       title_highlight: { text: 'Roadmap', spans: [{ start: 0, end: 4 }] },
+      tags: ['project', 'work/q2'],
     }], { query: 'road', limit: 5, browserTimezone: 'UTC', navigate });
 
     expect(adapter.getHitId?.({
@@ -460,6 +468,7 @@ describe('notesSearchAdapter', () => {
       title_highlight: { text: 'Roadmap', spans: [] },
     })).toBe('itm_note_1');
     expect(entries[0]!.id).toBe('note-itm_note_1');
+    expect(entries[0]!.tags).toEqual(['project', 'work/q2']);
     entries[0]!.run();
     expect(navigate).toHaveBeenCalledWith({ to: '/notes/$noteId', params: { noteId: 'itm_note_1' }, search: {} });
     expect(adapter.formatError(new APIError(503, 'drive_indexing', 'Indexing'))).toBe('Indexing Notes…');
@@ -648,6 +657,7 @@ describe('tasksSearchAdapter', () => {
         has_recurrence: false,
         is_done: false,
         pinned: true,
+        tags: ['project', 'urgent'],
         title_highlight: { text: 'Plan trip', spans: [{ start: 0, end: 4 }] },
       },
       {
@@ -707,7 +717,9 @@ describe('tasksSearchAdapter', () => {
       pillar: 'tasks',
       pinned: true,
       path: 'T-12 · To Do',
+      tags: ['project', 'urgent'],
     });
+    expect(entries[1]!.tags).toBeUndefined();
     entries[0]!.run();
     expect(navigate).toHaveBeenLastCalledWith({
       to: '/tasks/$taskRef',

@@ -76,6 +76,7 @@ export function createNotesSearchAdapter(
       path: hit.path,
       highlight: hit.title_highlight,
       snippet: hit.snippet,
+      tags: hit.tags && hit.tags.length > 0 ? hit.tags : undefined,
       run: () => navigate({ to: '/notes/$noteId', params: { noteId: hit.id }, search: {} }),
     })),
     focusFirstResult: focusFn,
