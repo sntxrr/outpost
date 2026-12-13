@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run one slice of a Go package's tests, so CI can spread a slow package over
-# several runners. The package's top-level tests, examples and fuzz tests are
-# listed, sorted by name and dealt out in turn, so every one lands in exactly
-# one slice and a new test needs no list kept by hand.
+# Run one slice of a Go package's tests (or, with --packages, one slice of the
+# module's packages) so CI can spread slow test suites over several runners.
+# Names or package paths are listed, sorted and dealt out round-robin, so every
+# one lands in exactly one slice and nothing needs a list kept by hand.
 set -euo pipefail
 
 die() {
@@ -12,29 +12,98 @@ die() {
 
 usage() {
     cat >&2 <<'EOF'
-Usage: scripts/go-test-shard [--list] <package> <index>/<total> [go test flags...]
+Usage:
+  scripts/go-test-shard [--list] <package> <index>/<total> [go test flags...]
+  scripts/go-test-shard --packages [--list] [--exclude <suffix>] <index>/<total> [go test flags...]
 
 Runs slice <index> of <total> of <package>'s tests:
   go test [flags] -run '^(TestA|TestB)$' <package>
-<index> counts from 1. --list prints the slice's test names and exits.
+Or with --packages, runs slice <index> of <total> of the module's packages
+(optionally excluding one package matching <suffix>).
+<index> counts from 1. --list prints the slice's test or package names and exits.
 The tests are listed with -race alone, so a build tag among the flags does
 not add its tests to any slice.
 EOF
     exit 2
 }
 
+packages_mode=0
 list=0
-if [[ ${1:-} == --list ]]; then
-    list=1
-    shift
+exclude=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --packages)
+            packages_mode=1
+            shift
+            ;;
+        --list)
+            list=1
+            shift
+            ;;
+        --exclude)
+            [[ $# -ge 2 ]] || usage
+            exclude=$2
+            shift 2
+            ;;
+        --exclude=*)
+            exclude=${1#--exclude=}
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if ((packages_mode)); then
+    [[ $# -ge 1 ]] || usage
+    readonly shard=$1
+    shift 1
+else
+    [[ -z $exclude ]] || die "--exclude is only valid with --packages"
+    [[ $# -ge 2 ]] || usage
+    readonly pkg=$1 shard=$2
+    shift 2
 fi
-[[ $# -ge 2 ]] || usage
-readonly pkg=$1 shard=$2
-shift 2
 
 [[ $shard =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || die "slice must look like 2/4, got '$shard'"
 readonly index=${BASH_REMATCH[1]} total=${BASH_REMATCH[2]}
 ((index <= total)) || die "slice $index is past the last of $total"
+
+if ((packages_mode)); then
+    all_pkgs=$(go list -race ./...) || die "could not list module packages"
+    all_pkgs=$(printf '%s\n' "$all_pkgs" | LC_ALL=C sort)
+    [[ -n $all_pkgs ]] || die "module has no packages to slice"
+    if [[ -n $exclude ]]; then
+        filtered_pkgs=$(printf '%s\n' "$all_pkgs" | awk -v suf="$exclude" 'length($0) < length(suf) || substr($0, length($0) - length(suf) + 1) != suf')
+        all_count=$(printf '%s\n' "$all_pkgs" | wc -l | tr -d ' ')
+        filtered_count=$(printf '%s\n' "$filtered_pkgs" | grep -c . || true)
+        ((all_count == filtered_count + 1)) || die "expected --exclude '$exclude' to leave out exactly one package (matched $((all_count - filtered_count)))"
+        all_pkgs=$filtered_pkgs
+    fi
+    [[ -n $all_pkgs ]] || die "no packages left to slice"
+    picked=$(printf '%s\n' "$all_pkgs" | awk -v i="$index" -v n="$total" '(NR - 1) % n == i - 1')
+    [[ -n $picked ]] || die "package slice $shard is empty: module has fewer than $total packages"
+    if ((list)); then
+        printf '%s\n' "$picked"
+        exit 0
+    fi
+    picked_arr=()
+    while IFS= read -r line; do
+        picked_arr+=("$line")
+    done <<<"$picked"
+    total_pkgs=$(printf '%s\n' "$all_pkgs" | wc -l | tr -d ' ')
+    printf 'go-test-shard: package slice %s runs %d of %d packages\n' \
+        "$shard" "${#picked_arr[@]}" "$total_pkgs" >&2
+    exec go test "$@" "${picked_arr[@]}"
+fi
 
 # Forward any -gcflags from the caller so the -list build shares the exact
 # build cache as the execution below.
