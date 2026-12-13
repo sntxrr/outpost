@@ -465,7 +465,9 @@ func TestHTMLTextBackfillCursorRestartImageOnlyAndEmbeddings(t *testing.T) {
 		t.Fatalf("msgDelta version after backfill = %d, want 2", deltaVersion)
 	}
 
-	// Verify both backfilled messages match in mail_fts, untouched rows stayed intact.
+	// Verify both backfilled messages match in mail_fts (ranked #1 with FTS
+	// highlights; any additional hybrid hits from the synthetic 8-dim vector
+	// server have empty highlight spans), and untouched rows stayed intact.
 	for _, tc := range []struct {
 		query  string
 		wantID string
@@ -477,8 +479,16 @@ func TestHTMLTextBackfillCursorRestartImageOnlyAndEmbeddings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Search(%q): %v", tc.query, err)
 		}
-		if len(res.Items) != 1 || res.Items[0].ID != tc.wantID {
-			t.Fatalf("Search(%q) = %+v, want [%s]", tc.query, res.Items, tc.wantID)
+		if len(res.Items) == 0 || res.Items[0].ID != tc.wantID {
+			t.Fatalf("Search(%q) top hit = %+v, want %s", tc.query, res.Items, tc.wantID)
+		}
+		if res.Items[0].Excerpt == nil || len(res.Items[0].Excerpt.Spans) == 0 {
+			t.Fatalf("Search(%q) top hit %s missing FTS highlight spans: %+v", tc.query, tc.wantID, res.Items[0].Excerpt)
+		}
+		for _, item := range res.Items[1:] {
+			if item.Excerpt != nil && len(item.Excerpt.Spans) > 0 {
+				t.Fatalf("Search(%q) unexpected FTS hit %s with spans: %+v", tc.query, item.ID, item.Excerpt)
+			}
 		}
 	}
 
