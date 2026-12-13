@@ -343,6 +343,15 @@ export interface PillarViewOption<T extends string = string> {
   shortcut?: string;
 }
 
+export function resolvePillarViewSelection<T extends string>(
+  next: T,
+  current: T | undefined,
+  allowReselect = false,
+): T | null {
+  if (!allowReselect && current !== undefined && next === current) return null;
+  return next;
+}
+
 /**
  * Compact segmented view switcher for Pillar bars (e.g. Email reading layouts,
  * Calendar Day / Work Week / Week / Month, Drive List / Grid).
@@ -352,22 +361,30 @@ export function PillarViewSwitcher<T extends string>({
   options,
   value,
   onChange,
+  allowReselect = false,
   mode = 'text',
   disabled = false,
   className,
 }: {
   label: string;
   options: readonly PillarViewOption<T>[];
-  value: T;
+  value?: T;
   onChange: (next: T) => void;
+  /** When true, clicking an already-active option still invokes `onChange` (e.g. exiting an overlay view). */
+  allowReselect?: boolean;
   mode?: 'icons' | 'text';
   disabled?: boolean;
   className?: string;
 }) {
+  const handleSelect = (optionID: T) => {
+    const resolved = resolvePillarViewSelection(optionID, value, allowReselect);
+    if (resolved !== null) onChange(resolved);
+  };
+
   return (
     <div className={'pillar-view-switcher' + (className ? ' ' + className : '')} role="group" aria-label={label}>
       {options.map((option) => {
-        const active = value === option.id;
+        const active = value !== undefined && value === option.id;
         if (mode === 'icons' && option.icon) {
           return (
             <IconButton
@@ -379,7 +396,7 @@ export function PillarViewSwitcher<T extends string>({
               className="pillar-view-option"
               aria-pressed={active}
               disabled={disabled}
-              onClick={() => onChange(option.id)}
+              onClick={() => handleSelect(option.id)}
             />
           );
         }
@@ -391,7 +408,7 @@ export function PillarViewSwitcher<T extends string>({
               className="pillar-view-option"
               aria-pressed={active}
               disabled={disabled}
-              onClick={() => onChange(option.id)}
+              onClick={() => handleSelect(option.id)}
             >
               {Icon && <Icon size={16} strokeWidth={1.5} aria-hidden="true" />}
               <span>{option.label}</span>
