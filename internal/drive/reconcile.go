@@ -221,6 +221,7 @@ func (s *Service) reconcileItems(
 	}
 	for batch := range slices.Chunk(updates, indexBatchSize) {
 		var changes []wsync.Change
+		var embeddingsDirty bool
 		err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 			for _, update := range batch {
 				if update.displaced.ID != "" {
@@ -238,12 +239,24 @@ func (s *Service) reconcileItems(
 					changes = append(changes, change)
 				}
 			}
-			return s.syncDriveFTSBatchTx(ctx, q, workspaceID, batch)
+			driveDirty, err := s.syncDriveFTSBatchTx(ctx, q, workspaceID, batch)
+			if err != nil {
+				return err
+			}
+			dirty, err := s.syncReconciledNoteEmbeddingsTx(ctx, q.DB(), workspaceID, batch)
+			if err != nil {
+				return err
+			}
+			embeddingsDirty = dirty || driveDirty
+			return nil
 		})
 		if err != nil {
 			return outcome, err
 		}
 		s.notifyChanges(changes)
+		if embeddingsDirty {
+			s.wakeEmbeddingsDirtyWorker(ctx)
+		}
 	}
 	var absent []sqlcgen.DriveItem
 	for _, row := range rows {
@@ -524,11 +537,21 @@ func (s *Service) expireDriveItem(ctx context.Context, q *sqlcgen.Queries, row s
 		}
 		changes = append(changes, extra...)
 	}
+	if row.Kind == "file" {
+		if err := s.purgeNoteEmbeddingsTx(ctx, q.DB(), row.WorkspaceID, []string{row.ID}); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.deleteDriveFTSTx(ctx, q, row.WorkspaceID, row.ID); err != nil {
 		return nil, err
 	}
 	if err := q.DeleteDriveItem(ctx, sqlcgen.DeleteDriveItemParams{WorkspaceID: row.WorkspaceID, ID: row.ID}); err != nil {
 		return nil, err
+	}
+	if row.Kind == "folder" && row.RelPath == notesRoot {
+		if err := s.purgeIneligibleNoteEmbeddingsTx(ctx, q.DB(), row.WorkspaceID); err != nil {
+			return nil, err
+		}
 	}
 	if row.MissingSince != 0 {
 		return changes, nil // Clients already saw the disappearance.

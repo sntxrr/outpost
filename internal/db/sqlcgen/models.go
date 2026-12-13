@@ -508,6 +508,58 @@ type EligibleNote struct {
 	ContentVersion interface{} `json:"content_version"`
 }
 
+type EmbeddingChunk struct {
+	ChunkRowid  int64  `json:"chunk_rowid"`
+	IndexID     int64  `json:"index_id"`
+	WorkspaceID string `json:"workspace_id"`
+	ContentHash string `json:"content_hash"`
+	ChunkIndex  int64  `json:"chunk_index"`
+	ChunkHash   string `json:"chunk_hash"`
+	ExcerptText string `json:"excerpt_text"`
+	CreatedAt   string `json:"created_at"`
+}
+
+type EmbeddingDirtyItem struct {
+	WorkspaceID string `json:"workspace_id"`
+	ItemKind    string `json:"item_kind"`
+	ItemID      string `json:"item_id"`
+	DirtySeq    int64  `json:"dirty_seq"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type EmbeddingIndex struct {
+	ID              int64   `json:"id"`
+	Model           string  `json:"model"`
+	Dimensions      int64   `json:"dimensions"`
+	Quantization    string  `json:"quantization"`
+	VecTableName    string  `json:"vec_table_name"`
+	SimilarityFloor float64 `json:"similarity_floor"`
+	Status          string  `json:"status"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
+	ActivatedAt     string  `json:"activated_at"`
+}
+
+type EmbeddingItemRef struct {
+	IndexID       int64          `json:"index_id"`
+	WorkspaceID   string         `json:"workspace_id"`
+	ItemKind      string         `json:"item_kind"`
+	ItemID        string         `json:"item_id"`
+	ContentHash   string         `json:"content_hash"`
+	NoteItemID    sql.NullString `json:"note_item_id"`
+	DriveItemID   sql.NullString `json:"drive_item_id"`
+	MailMessageID sql.NullString `json:"mail_message_id"`
+	UpdatedAt     string         `json:"updated_at"`
+}
+
+type EmbeddingRuntimeState struct {
+	ID               int64  `json:"id"`
+	Enabled          int64  `json:"enabled"`
+	ActiveModel      string `json:"active_model"`
+	ActiveDimensions int64  `json:"active_dimensions"`
+	UpdatedAt        string `json:"updated_at"`
+}
+
 type EncryptionKey struct {
 	OwnerID    string `json:"owner_id"`
 	WrappedDek string `json:"wrapped_dek"`
@@ -646,42 +698,44 @@ type Job struct {
 }
 
 type MailAccount struct {
-	ID                     string         `json:"id"`
-	WorkspaceID            string         `json:"workspace_id"`
-	Name                   string         `json:"name"`
-	Email                  string         `json:"email"`
-	Color                  string         `json:"color"`
-	Provider               string         `json:"provider"`
-	Protocol               string         `json:"protocol"`
-	AuthKind               string         `json:"auth_kind"`
-	ImapHost               string         `json:"imap_host"`
-	ImapPort               int64          `json:"imap_port"`
-	ImapSecurity           string         `json:"imap_security"`
-	ImapUsername           string         `json:"imap_username"`
-	SmtpHost               string         `json:"smtp_host"`
-	SmtpPort               int64          `json:"smtp_port"`
-	SmtpSecurity           string         `json:"smtp_security"`
-	SmtpUsername           string         `json:"smtp_username"`
-	CredentialCipher       string         `json:"credential_cipher"`
-	State                  string         `json:"state"`
-	LastError              string         `json:"last_error"`
-	LastSyncedAt           string         `json:"last_synced_at"`
-	Version                int64          `json:"version"`
-	CreatedAt              string         `json:"created_at"`
-	UpdatedAt              string         `json:"updated_at"`
-	SavesSentMail          bool           `json:"saves_sent_mail"`
-	TlsPinnedCertPem       string         `json:"tls_pinned_cert_pem"`
-	TlsPinnedCertSha256    string         `json:"tls_pinned_cert_sha256"`
-	LocalCopyWindow        string         `json:"local_copy_window"`
-	IncludeInAllInboxes    bool           `json:"include_in_all_inboxes"`
-	PlainTextDefault       bool           `json:"plain_text_default"`
-	SmtpMaxMessageBytes    int64          `json:"smtp_max_message_bytes"`
-	Pop3Retention          string         `json:"pop3_retention"`
-	Pop3RetentionDays      int64          `json:"pop3_retention_days"`
-	Pop3DeleteOnEmptyTrash bool           `json:"pop3_delete_on_empty_trash"`
-	OauthApplicationID     sql.NullString `json:"oauth_application_id"`
-	CredentialGeneration   int64          `json:"credential_generation"`
-	SortPosition           int64          `json:"sort_position"`
+	ID                      string         `json:"id"`
+	WorkspaceID             string         `json:"workspace_id"`
+	Name                    string         `json:"name"`
+	Email                   string         `json:"email"`
+	Color                   string         `json:"color"`
+	Provider                string         `json:"provider"`
+	Protocol                string         `json:"protocol"`
+	AuthKind                string         `json:"auth_kind"`
+	ImapHost                string         `json:"imap_host"`
+	ImapPort                int64          `json:"imap_port"`
+	ImapSecurity            string         `json:"imap_security"`
+	ImapUsername            string         `json:"imap_username"`
+	SmtpHost                string         `json:"smtp_host"`
+	SmtpPort                int64          `json:"smtp_port"`
+	SmtpSecurity            string         `json:"smtp_security"`
+	SmtpUsername            string         `json:"smtp_username"`
+	CredentialCipher        string         `json:"credential_cipher"`
+	State                   string         `json:"state"`
+	LastError               string         `json:"last_error"`
+	LastSyncedAt            string         `json:"last_synced_at"`
+	Version                 int64          `json:"version"`
+	CreatedAt               string         `json:"created_at"`
+	UpdatedAt               string         `json:"updated_at"`
+	SavesSentMail           bool           `json:"saves_sent_mail"`
+	TlsPinnedCertPem        string         `json:"tls_pinned_cert_pem"`
+	TlsPinnedCertSha256     string         `json:"tls_pinned_cert_sha256"`
+	LocalCopyWindow         string         `json:"local_copy_window"`
+	IncludeInAllInboxes     bool           `json:"include_in_all_inboxes"`
+	PlainTextDefault        bool           `json:"plain_text_default"`
+	SmtpMaxMessageBytes     int64          `json:"smtp_max_message_bytes"`
+	Pop3Retention           string         `json:"pop3_retention"`
+	Pop3RetentionDays       int64          `json:"pop3_retention_days"`
+	Pop3DeleteOnEmptyTrash  bool           `json:"pop3_delete_on_empty_trash"`
+	OauthApplicationID      sql.NullString `json:"oauth_application_id"`
+	CredentialGeneration    int64          `json:"credential_generation"`
+	SortPosition            int64          `json:"sort_position"`
+	SearchAllMail           int64          `json:"search_all_mail"`
+	SearchAllMailGeneration int64          `json:"search_all_mail_generation"`
 }
 
 type MailAccountSyncState struct {
@@ -834,6 +888,18 @@ type MailFtsEntry struct {
 	MessageID string `json:"message_id"`
 }
 
+type MailHtmlTextBackfillState struct {
+	ID                      int64  `json:"id"`
+	Status                  string `json:"status"`
+	CursorReceivedAt        string `json:"cursor_received_at"`
+	CursorMessageID         string `json:"cursor_message_id"`
+	ScannedCount            int64  `json:"scanned_count"`
+	UpdatedCount            int64  `json:"updated_count"`
+	SkippedMissingBlobCount int64  `json:"skipped_missing_blob_count"`
+	SkippedEmptyTextCount   int64  `json:"skipped_empty_text_count"`
+	UpdatedAt               string `json:"updated_at"`
+}
+
 type MailIdentity struct {
 	ID                 string `json:"id"`
 	WorkspaceID        string `json:"workspace_id"`
@@ -902,6 +968,7 @@ type MailMessage struct {
 	ListID             string `json:"list_id"`
 	ListUnsubscribe    string `json:"list_unsubscribe"`
 	AuthSenderVerified int64  `json:"auth_sender_verified"`
+	ArchivedText       int64  `json:"archived_text"`
 }
 
 type MailMessageRef struct {
@@ -978,6 +1045,21 @@ type MailRule struct {
 	Version        int64          `json:"version"`
 	CreatedAt      string         `json:"created_at"`
 	UpdatedAt      string         `json:"updated_at"`
+}
+
+type MailSearchArchiveState struct {
+	MailAccountID     string `json:"mail_account_id"`
+	WorkspaceID       string `json:"workspace_id"`
+	Status            string `json:"status"`
+	IndexedCount      int64  `json:"indexed_count"`
+	TotalCount        int64  `json:"total_count"`
+	CursorReceivedAt  string `json:"cursor_received_at"`
+	CursorMessageID   string `json:"cursor_message_id"`
+	DailyBytesUsed    int64  `json:"daily_bytes_used"`
+	DailyBudgetDay    string `json:"daily_budget_day"`
+	PurgeGeneration   int64  `json:"purge_generation"`
+	PendingRebackfill int64  `json:"pending_rebackfill"`
+	UpdatedAt         string `json:"updated_at"`
 }
 
 type MailSearchUpdate struct {

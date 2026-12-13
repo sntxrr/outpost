@@ -23,6 +23,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -70,11 +71,13 @@ type Service struct {
 	searchEnabled  bool
 	logger         *slog.Logger
 
-	noteMetadataEnabled   bool
-	notePreviewEnabled    bool
-	noteSearchEnabled     bool
-	notePropertiesEnabled bool
-	noteLinksEnabled      bool
+	noteMetadataEnabled    bool
+	notePreviewEnabled     bool
+	noteSearchEnabled      bool
+	notePropertiesEnabled  bool
+	noteLinksEnabled       bool
+	embeddingsTableEnabled bool
+	embeddings             atomic.Pointer[embeddings.Service]
 
 	storageData    localDirectory
 	storageUsers   localDirectory
@@ -215,6 +218,7 @@ func OpenWithOptions(ctx context.Context, opts Options) (*Service, error) {
 	s.noteSearchEnabled = detectNoteSearch(ctx, opts.Store)
 	s.notePropertiesEnabled = detectNoteProperties(ctx, opts.Store)
 	s.noteLinksEnabled = detectNoteLinks(ctx, opts.Store)
+	s.embeddingsTableEnabled = detectEmbeddingsTables(ctx, opts.Store)
 	if err := s.loadWorkspaceStorage(ctx, cfg); err != nil {
 		if users != nil {
 			users.Close()

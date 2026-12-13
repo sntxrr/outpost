@@ -52,7 +52,7 @@ INSERT INTO mail_accounts (
     (SELECT COALESCE(MAX(sort_position) + 1, 0) FROM mail_accounts WHERE workspace_id = ?2),
     1, ?24, ?25
 )
-RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 `
 
 type CreateMailAccountParams struct {
@@ -149,12 +149,14 @@ func (q *Queries) CreateMailAccount(ctx context.Context, arg CreateMailAccountPa
 		&i.OauthApplicationID,
 		&i.CredentialGeneration,
 		&i.SortPosition,
+		&i.SearchAllMail,
+		&i.SearchAllMailGeneration,
 	)
 	return i, err
 }
 
 const getMailAccount = `-- name: GetMailAccount :one
-SELECT id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+SELECT id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 FROM mail_accounts
 WHERE workspace_id = ?1 AND id = ?2
 `
@@ -204,12 +206,14 @@ func (q *Queries) GetMailAccount(ctx context.Context, arg GetMailAccountParams) 
 		&i.OauthApplicationID,
 		&i.CredentialGeneration,
 		&i.SortPosition,
+		&i.SearchAllMail,
+		&i.SearchAllMailGeneration,
 	)
 	return i, err
 }
 
 const listAllMailAccounts = `-- name: ListAllMailAccounts :many
-SELECT id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+SELECT id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 FROM mail_accounts
 WHERE workspace_id = ?1
 ORDER BY sort_position ASC, id ASC
@@ -261,6 +265,8 @@ func (q *Queries) ListAllMailAccounts(ctx context.Context, workspaceID string) (
 			&i.OauthApplicationID,
 			&i.CredentialGeneration,
 			&i.SortPosition,
+			&i.SearchAllMail,
+			&i.SearchAllMailGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -276,7 +282,7 @@ func (q *Queries) ListAllMailAccounts(ctx context.Context, workspaceID string) (
 }
 
 const listMailAccounts = `-- name: ListMailAccounts :many
-SELECT id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+SELECT id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 FROM mail_accounts
 WHERE workspace_id = ?1
   AND (
@@ -346,6 +352,8 @@ func (q *Queries) ListMailAccounts(ctx context.Context, arg ListMailAccountsPara
 			&i.OauthApplicationID,
 			&i.CredentialGeneration,
 			&i.SortPosition,
+			&i.SearchAllMail,
+			&i.SearchAllMailGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -370,24 +378,28 @@ SET name = ?1,
     local_copy_window = ?6,
     include_in_all_inboxes = ?7,
     plain_text_default = ?8,
+    search_all_mail = ?9,
+    search_all_mail_generation = ?10,
     version = version + 1,
-    updated_at = ?9
-WHERE workspace_id = ?10 AND id = ?11
-RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+    updated_at = ?11
+WHERE workspace_id = ?12 AND id = ?13
+RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 `
 
 type UpdateMailAccountParams struct {
-	Name                string `json:"name"`
-	Color               string `json:"color"`
-	SavesSentMail       bool   `json:"saves_sent_mail"`
-	TlsPinnedCertPem    string `json:"tls_pinned_cert_pem"`
-	TlsPinnedCertSha256 string `json:"tls_pinned_cert_sha256"`
-	LocalCopyWindow     string `json:"local_copy_window"`
-	IncludeInAllInboxes bool   `json:"include_in_all_inboxes"`
-	PlainTextDefault    bool   `json:"plain_text_default"`
-	UpdatedAt           string `json:"updated_at"`
-	WorkspaceID         string `json:"workspace_id"`
-	ID                  string `json:"id"`
+	Name                    string `json:"name"`
+	Color                   string `json:"color"`
+	SavesSentMail           bool   `json:"saves_sent_mail"`
+	TlsPinnedCertPem        string `json:"tls_pinned_cert_pem"`
+	TlsPinnedCertSha256     string `json:"tls_pinned_cert_sha256"`
+	LocalCopyWindow         string `json:"local_copy_window"`
+	IncludeInAllInboxes     bool   `json:"include_in_all_inboxes"`
+	PlainTextDefault        bool   `json:"plain_text_default"`
+	SearchAllMail           int64  `json:"search_all_mail"`
+	SearchAllMailGeneration int64  `json:"search_all_mail_generation"`
+	UpdatedAt               string `json:"updated_at"`
+	WorkspaceID             string `json:"workspace_id"`
+	ID                      string `json:"id"`
 }
 
 func (q *Queries) UpdateMailAccount(ctx context.Context, arg UpdateMailAccountParams) (MailAccount, error) {
@@ -400,6 +412,8 @@ func (q *Queries) UpdateMailAccount(ctx context.Context, arg UpdateMailAccountPa
 		arg.LocalCopyWindow,
 		arg.IncludeInAllInboxes,
 		arg.PlainTextDefault,
+		arg.SearchAllMail,
+		arg.SearchAllMailGeneration,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,
@@ -442,6 +456,8 @@ func (q *Queries) UpdateMailAccount(ctx context.Context, arg UpdateMailAccountPa
 		&i.OauthApplicationID,
 		&i.CredentialGeneration,
 		&i.SortPosition,
+		&i.SearchAllMail,
+		&i.SearchAllMailGeneration,
 	)
 	return i, err
 }
@@ -451,7 +467,7 @@ UPDATE mail_accounts
 SET sort_position = ?1,
     updated_at = ?2
 WHERE workspace_id = ?3 AND id = ?4
-RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 `
 
 type UpdateMailAccountSortPositionParams struct {
@@ -506,6 +522,8 @@ func (q *Queries) UpdateMailAccountSortPosition(ctx context.Context, arg UpdateM
 		&i.OauthApplicationID,
 		&i.CredentialGeneration,
 		&i.SortPosition,
+		&i.SearchAllMail,
+		&i.SearchAllMailGeneration,
 	)
 	return i, err
 }

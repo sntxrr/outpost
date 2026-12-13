@@ -24,21 +24,43 @@ const accountStatePaused = "reauthorization_required"
 // connection while the account was paused. It matches ErrMailAuthFailed.
 var errAccountPaused = fmt.Errorf("%w (sync is paused until the account is reconnected)", ErrMailAuthFailed)
 
-// acquireDialSlot waits for the account's one command connection, then checks
-// the account still exists, its owner is active and it was not paused while
-// this waited: the credentials the caller read before waiting may be the ones
-// the server just refused, and a paused account never dials. Reconnect and
-// the connection test use acquireCommandSlot, since they sign in with
-// credentials not yet refused.
+// acquireDialSlot waits for the account's one command connection at normal
+// priority, then checks the account still exists, its owner is active and it
+// was not paused while this waited: the credentials the caller read before
+// waiting may be the ones the server just refused, and a paused account never
+// dials. Reconnect and the connection test use acquireCommandSlot, since they
+// sign in with credentials not yet refused.
 //
 // Use the returned context for the connection: it ends when the account is
 // removed or its owner suspended or deleted, which closes the connection
 // mid-command. release frees the slot and ends that context.
 func (s *Service) acquireDialSlot(ctx context.Context, workspaceID, accountID string) (context.Context, func(), error) {
+	return s.acquireDialSlotWithPriority(ctx, workspaceID, accountID, commandSlotPriorityNormal)
+}
+
+// acquireLowPriorityDialSlot is acquireDialSlot for low-priority background
+// work (such as full-history mail text archive backfill). It waits behind all
+// normal-priority callers, cancels cleanly via the returned context when the
+// account is removed or its owner is suspended or deleted, and returns a
+// lowPriorityCommandSlot handle whose Release, ShouldYield, and YieldCh
+// methods let the caller yield immediately between work slices whenever a
+// normal-priority caller queues for the account.
+func (s *Service) acquireLowPriorityDialSlot(ctx context.Context, workspaceID, accountID string) (context.Context, *lowPriorityCommandSlot, error) {
+	opCtx, release, err := s.acquireDialSlotWithPriority(ctx, workspaceID, accountID, commandSlotPriorityLow)
+	if err != nil {
+		return nil, nil, err
+	}
+	return opCtx, &lowPriorityCommandSlot{
+		slot:    s.commandSlotFor(accountID),
+		release: release,
+	}, nil
+}
+
+func (s *Service) acquireDialSlotWithPriority(ctx context.Context, workspaceID, accountID string, priority commandSlotPriority) (context.Context, func(), error) {
 	// Track before the check, so removal that commits after the check still
 	// cancels this connection.
 	opCtx, stopOp := s.trackAccountOp(ctx, workspaceID, accountID)
-	releaseSlot, err := s.acquireCommandSlot(opCtx, accountID)
+	releaseSlot, err := s.acquireCommandSlotWithPriority(opCtx, accountID, priority)
 	if err != nil {
 		stopOp()
 		if ctx.Err() == nil {
@@ -53,6 +75,9 @@ func (s *Service) acquireDialSlot(ctx context.Context, workspaceID, accountID st
 	row, err := s.store.Queries().GetMailAccountForSync(opCtx, sqlcgen.GetMailAccountForSyncParams{WorkspaceID: workspaceID, ID: accountID})
 	switch {
 	case errors.Is(err, sql.ErrNoRows), err == nil && row.UserStatus != "active":
+		release()
+		return nil, nil, ErrAccountNotFound
+	case err != nil && ctx.Err() == nil && opCtx.Err() != nil:
 		release()
 		return nil, nil, ErrAccountNotFound
 	case err != nil:

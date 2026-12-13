@@ -55,11 +55,19 @@ func pathClassification(relPath, kind string) string {
 // is true, any previously stored body_text is retained across metadata-only
 // updates (such as renames or reconciled moves with an unchanged content hash).
 func (s *Service) syncDriveFTSTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, name, relPath, kind, classification string, knownNew, preserveBody bool) error {
+	_, err := s.syncDriveFTSWithDirtyTx(ctx, q, workspaceID, itemID, name, relPath, kind, classification, knownNew, preserveBody)
+	return err
+}
+
+func (s *Service) syncDriveFTSWithDirtyTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, name, relPath, kind, classification string, knownNew, preserveBody bool) (bool, error) {
 	var batch driveBodyBatch
 	if err := s.syncDriveFTSItemTx(ctx, q, workspaceID, itemID, name, relPath, kind, classification, knownNew, preserveBody, false, &batch); err != nil {
-		return err
+		return false, err
 	}
-	return s.enqueueDriveBodyBatchTx(ctx, q, workspaceID, batch)
+	if err := s.enqueueDriveBodyBatchTx(ctx, q, workspaceID, batch); err != nil {
+		return false, err
+	}
+	return batch.embeddingsDirty, nil
 }
 
 func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, name, relPath, kind, classification string,
@@ -78,11 +86,11 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 	format := driveBodyFormat(name, kind)
 	var body sql.NullString
 	var rowID int64
-	var oldExt string
+	var oldExt, oldName, oldRelPath string
 	if !knownNew {
-		err := q.DB().QueryRowContext(ctx, `SELECT e.fts_rowid, COALESCE(f.extension, ''), f.body_text
+		err := q.DB().QueryRowContext(ctx, `SELECT e.fts_rowid, COALESCE(f.extension, ''), COALESCE(f.name, ''), COALESCE(f.rel_path, ''), f.body_text
 			FROM drive_fts_entries AS e LEFT JOIN drive_fts AS f ON f.rowid = e.fts_rowid
-			WHERE e.workspace_id = ? AND e.item_id = ?`, workspaceID, itemID).Scan(&rowID, &oldExt, &body)
+			WHERE e.workspace_id = ? AND e.item_id = ?`, workspaceID, itemID).Scan(&rowID, &oldExt, &oldName, &oldRelPath, &body)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("drive search: read previous FTS row: %w", err)
 		}
@@ -105,16 +113,38 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 	if needsExtraction {
 		nextBody = sql.NullString{String: pendingDriveBody, Valid: true}
 	}
+	purgedEmbeddings := false
 	if rowID != 0 {
 		if !keepBody && (body.Valid || nextBody.Valid) {
 			// A fresh mapping is a new extraction generation. Jobs for old
 			// bytes or old Note Folder membership can never publish to it.
-			if err := s.deleteDriveFTSTx(ctx, q, workspaceID, itemID); err != nil {
-				return err
+			if needsExtraction {
+				// Preserve existing Drive chunk vectors until the new
+				// extraction publishes so unchanged chunks can be skipped via
+				// chunk_hash reuse; if the new extraction yields an empty or
+				// unsupported body, publishExtractedDriveBodies purges them.
+				if err := s.deleteDriveFTSRowOnlyTx(ctx, q, workspaceID, itemID); err != nil {
+					return err
+				}
+			} else {
+				if err := s.deleteDriveFTSTx(ctx, q, workspaceID, itemID); err != nil {
+					return err
+				}
+				purgedEmbeddings = true
 			}
 			rowID = 0
 		} else if _, err := q.DB().ExecContext(ctx, "DELETE FROM drive_fts WHERE rowid = ?", rowID); err != nil {
 			return fmt.Errorf("drive search: delete prior FTS row: %w", err)
+		}
+	}
+	if !eligible && !purgedEmbeddings && !knownNew && kind == "file" && (inTrash || body.Valid || bodyFormatForExtension(oldExt) != bodyUnsupported) {
+		// Top-level Trash moves preserve drive_fts.body_text for in:trash FTS
+		// search, and ineligible files without prior body_text skip the branch
+		// above; always purge Drive vectors/dirty rows whenever an existing
+		// potentially-embedded file is no longer eligible (trashed, moved into
+		// Notes, renamed to an unsupported extension, etc.).
+		if err := s.purgeDriveEmbeddingsTx(ctx, q.DB(), workspaceID, []string{itemID}); err != nil {
+			return err
 		}
 	}
 	if rowID == 0 {
@@ -137,6 +167,29 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 	}
 	if needsExtraction {
 		batch.add(driveBodyTask{ItemID: itemID, RowID: rowID}, format)
+	} else if eligible && keepBody && !retryPending && hasExtractedDriveBody(nextBody) {
+		// Re-queue relocated (renamed/moved) or restored-from-Trash extracted
+		// files when embeddings are enabled so metadata updates and restored
+		// items are reflected without re-reading storage.
+		metadataChanged := oldName != name || oldRelPath != relPath
+		if !metadataChanged && s.embeddingsTableEnabled {
+			if svc := s.embeddings.Load(); svc == nil || svc.Enabled() {
+				hasRef, err := s.hasDriveEmbeddingRefTx(ctx, q.DB(), workspaceID, itemID)
+				if err != nil {
+					return err
+				}
+				metadataChanged = !hasRef
+			}
+		}
+		if metadataChanged {
+			marked, err := s.markDriveEmbeddingDirtyTx(ctx, q.DB(), workspaceID, itemID)
+			if err != nil {
+				return err
+			}
+			if marked {
+				batch.embeddingsDirty = true
+			}
+		}
 	}
 	return nil
 }
@@ -144,9 +197,9 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 // syncDriveFTSBatchTx inserts newly created items into drive_fts_entries and
 // drive_fts using batched multi-row INSERT statements (2 SQL statements per
 // batch instead of 2*N), keeping bulk scans fast under SQLite's single writer.
-func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, batch []reconciledItem) error {
+func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, batch []reconciledItem) (bool, error) {
 	if !s.searchEnabled {
-		return nil
+		return false, nil
 	}
 	var newItems []reconciledItem
 	var extraction driveBodyBatch
@@ -163,14 +216,14 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 		}
 		if err := s.syncDriveFTSItemTx(ctx, q, workspaceID, item.id, path.Base(item.found.relPath), item.found.relPath, item.kind, item.found.class,
 			item.created, !item.contentChanged, false, &extraction); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := s.enqueueDriveBodyBatchTx(ctx, q, workspaceID, extraction); err != nil {
-		return err
+		return false, err
 	}
 	if len(newItems) == 0 {
-		return nil
+		return extraction.embeddingsDirty, nil
 	}
 
 	var entrySQL strings.Builder
@@ -187,7 +240,7 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 
 	rows, err := q.DB().QueryContext(ctx, entrySQL.String(), entryArgs...)
 	if err != nil {
-		return fmt.Errorf("drive search: batch insert FTS entries: %w", err)
+		return false, fmt.Errorf("drive search: batch insert FTS entries: %w", err)
 	}
 	rowIDs := make(map[string]int64, len(newItems))
 	for rows.Next() {
@@ -195,16 +248,16 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 		var itemID string
 		if err := rows.Scan(&rowID, &itemID); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("drive search: scan FTS entry rowid: %w", err)
+			return false, fmt.Errorf("drive search: scan FTS entry rowid: %w", err)
 		}
 		rowIDs[itemID] = rowID
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return fmt.Errorf("drive search: iterate FTS entry rowids: %w", err)
+		return false, fmt.Errorf("drive search: iterate FTS entry rowids: %w", err)
 	}
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("drive search: close FTS entry rowids: %w", err)
+		return false, fmt.Errorf("drive search: close FTS entry rowids: %w", err)
 	}
 
 	wsToken := fts.WorkspaceToken(workspaceID)
@@ -214,7 +267,7 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 	for i, item := range newItems {
 		rowID, ok := rowIDs[item.id]
 		if !ok {
-			return fmt.Errorf("drive search: missing FTS entry rowid for %s", item.id)
+			return false, fmt.Errorf("drive search: missing FTS entry rowid for %s", item.id)
 		}
 		name := path.Base(item.found.relPath)
 		ext := fileExtension(name, item.kind)
@@ -226,15 +279,22 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 		ftsArgs = append(ftsArgs, rowID, wsToken, item.id, name, item.found.relPath, ext, mediaTokens, nil)
 	}
 	if _, err := q.DB().ExecContext(ctx, ftsSQL.String(), ftsArgs...); err != nil {
-		return fmt.Errorf("drive search: batch insert FTS rows: %w", err)
+		return false, fmt.Errorf("drive search: batch insert FTS rows: %w", err)
 	}
-	return nil
+	return extraction.embeddingsDirty, nil
 }
 
 func (s *Service) deleteDriveFTSTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID string) error {
+	if err := s.purgeDriveEmbeddingsTx(ctx, q.DB(), workspaceID, []string{itemID}); err != nil {
+		return err
+	}
 	if !s.searchEnabled {
 		return nil
 	}
+	return s.deleteDriveFTSRowOnlyTx(ctx, q, workspaceID, itemID)
+}
+
+func (s *Service) deleteDriveFTSRowOnlyTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID string) error {
 	rowID, err := q.GetDriveFTSEntryRowID(ctx, sqlcgen.GetDriveFTSEntryRowIDParams{
 		WorkspaceID: workspaceID,
 		ItemID:      itemID,
@@ -257,11 +317,14 @@ func (s *Service) deleteDriveFTSTx(ctx context.Context, q *sqlcgen.Queries, work
 	return nil
 }
 
-// DeleteWorkspaceSearchIndexTx removes every Drive FTS5 row owned by
-// workspaceID inside the caller's SQLite write transaction (used on Workspace
-// deletion and Storage Backend rebinding because SQLite foreign-key cascades do
-// not fire on FTS5 virtual tables).
+// DeleteWorkspaceSearchIndexTx removes every Drive FTS5 row and Note/Drive
+// embedding artifact owned by workspaceID inside the caller's SQLite write
+// transaction (used on Workspace deletion and Storage Backend rebinding
+// because SQLite foreign-key cascades do not fire on FTS5 virtual tables).
 func (s *Service) DeleteWorkspaceSearchIndexTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) error {
+	if err := s.purgeWorkspaceDriveAndNoteEmbeddingsTx(ctx, q.DB(), workspaceID); err != nil {
+		return err
+	}
 	if !s.searchEnabled {
 		return nil
 	}
@@ -467,7 +530,9 @@ func (s *Service) RebuildSearchIndex(ctx context.Context, workspaceID string) er
 		if err != nil {
 			return fmt.Errorf("drive search rebuild: list orphans: %w", err)
 		}
+		orphanIDs := make([]string, 0, len(orphans))
 		for _, orphan := range orphans {
+			orphanIDs = append(orphanIDs, orphan.ItemID)
 			if _, err := q.DB().ExecContext(ctx, "DELETE FROM drive_fts WHERE rowid = ?", orphan.FtsRowid); err != nil {
 				return fmt.Errorf("drive search rebuild: delete orphan FTS row: %w", err)
 			}
@@ -476,6 +541,11 @@ func (s *Service) RebuildSearchIndex(ctx context.Context, workspaceID string) er
 				ItemID:      orphan.ItemID,
 			}); err != nil {
 				return fmt.Errorf("drive search rebuild: delete orphan entry: %w", err)
+			}
+		}
+		if len(orphanIDs) > 0 {
+			if err := s.purgeDriveEmbeddingsTx(ctx, q.DB(), workspaceID, orphanIDs); err != nil {
+				return fmt.Errorf("drive search rebuild: purge orphan drive embeddings: %w", err)
 			}
 		}
 		wsMatch := "ws_token : " + fts.WorkspaceToken(workspaceID)

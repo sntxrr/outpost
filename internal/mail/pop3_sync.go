@@ -199,6 +199,11 @@ func (s *Service) pop3Session(ctx context.Context, c *pop3Conn, acct sqlcgen.Get
 		s.emitNewMail(ctx, runArrivals)
 	}()
 	downloaded, downloadedBytes := 0, int64(0)
+	defer func() {
+		if downloaded > 0 {
+			s.wakeEmbeddingsDirtyWorker(ctx)
+		}
+	}()
 	for _, l := range listing {
 		if err := ctx.Err(); err != nil {
 			return result, err

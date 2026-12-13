@@ -67,9 +67,9 @@ func insideLocalCopyWindow(receivedAt, cutoff time.Time) bool {
 }
 
 // onMessageBodyStoredTx runs inside the transaction that stores a message's
-// body, whether it was prefetched by sync or downloaded when opened. Search
-// needs nothing here: the mail_fts triggers index the stored text body in
-// this same transaction (ADR-0010).
+// body, whether it was prefetched by sync or downloaded when opened. Both
+// mail_fts and the gated embedding_dirty_items triggers run in this same
+// transaction (ADR-0010).
 func (s *Service) onMessageBodyStoredTx(_ context.Context, _ *sqlcgen.Queries, _, _ string, _ ParsedMIME) error {
 	return nil
 }
@@ -198,6 +198,25 @@ func (s *Service) holdStoredBody(ctx context.Context, workspaceID, messageID str
 	if !bs.Has(workspaceID, row.RawBlobSha256) {
 		release()
 		return row, nil, nil
+	}
+	if row.ArchivedText != 0 {
+		// Any on-demand body read (opening a message, rendering HTML/parts,
+		// downloading attachments, or viewing invitations) upgrades a message
+		// whose raw blob is already cached on disk out of archived_text so
+		// turning search_all_mail off keeps it intact.
+		nowStr := db.FormatTime(s.clock.Now().UTC())
+		if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			_, err := q.ClearMailMessageArchivedText(ctx, sqlcgen.ClearMailMessageArchivedTextParams{
+				UpdatedAt:   nowStr,
+				WorkspaceID: workspaceID,
+				ID:          messageID,
+			})
+			return err
+		}); err != nil {
+			release()
+			return sqlcgen.MailMessage{}, nil, err
+		}
+		row.ArchivedText = 0
 	}
 	return row, release, nil
 }
@@ -520,6 +539,9 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 	if changed && s.syncSvc != nil {
 		s.syncSvc.NotifyChange(change)
 	}
+	if changed {
+		s.wakeEmbeddingsDirtyWorker(ctx)
+	}
 	return func() {
 		for _, r := range held {
 			r()
@@ -582,6 +604,9 @@ func (s *Service) prefetchWindowBodies(ctx context.Context, run *accountSyncRun)
 	acct := run.acct
 	if acct.Protocol != protocolIMAP {
 		return res, nil
+	}
+	if acct.SearchAllMail != 0 {
+		defer s.wakeSearchArchiveAfterSync(ctx, acct.WorkspaceID, acct.ID, acct.LastSyncedAt)
 	}
 	cutoff := localCopyCutoff(acct.LocalCopyWindow, s.clock.Now().UTC())
 	// Free what a narrower window no longer keeps before filling the rest.

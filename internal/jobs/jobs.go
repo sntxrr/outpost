@@ -124,6 +124,10 @@ type RunContext struct {
 	// CancelRequested reports whether an Admin has requested cancellation for
 	// this running attempt so cooperative handlers can stop at their next checkpoint.
 	CancelRequested func() bool
+	// RenewLease extends this running attempt's lease immediately during slow
+	// batches, returning ErrJobCancelled if an Admin requested cancellation or
+	// ErrLeaseLost if the lease was reclaimed.
+	RenewLease func(ctx context.Context) error
 }
 
 // Permanent marks a handler error that another automatic attempt cannot fix.
@@ -1050,6 +1054,7 @@ func (m *Manager) executeJob(job Job) {
 	}
 
 	var completedInTx bool
+	latestProgress := job.Progress
 	updateProgress := func(ctx context.Context, q *sqlcgen.Queries, progress json.RawMessage) (Job, error) {
 		if m.execCtx.Err() != nil {
 			return Job{}, m.execCtx.Err()
@@ -1082,9 +1087,36 @@ func (m *Manager) executeJob(job Job) {
 	rc := RunContext{
 		Job:             job,
 		CancelRequested: cancelFlag.requested.Load,
+		RenewLease: func(ctx context.Context) error {
+			if m.execCtx.Err() != nil {
+				return m.execCtx.Err()
+			}
+			if cancelFlag.requested.Load() {
+				return ErrJobCancelled
+			}
+			now := m.clock.Now().UTC()
+			affected, err := m.store.WriteQueries().RenewJobLease(ctx, sqlcgen.RenewJobLeaseParams{
+				LeaseExpiresAt: sql.NullString{String: now.Add(m.leaseDuration).Format(TimestampFormat), Valid: true},
+				UpdatedAt:      now.Format(TimestampFormat),
+				ID:             job.ID,
+				LeaseOwner:     sql.NullString{String: job.LeaseOwner, Valid: true},
+			})
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				if m.isJobCancelRequested(ctx, m.store.Queries(), job) {
+					cancelFlag.requested.Store(true)
+					return ErrJobCancelled
+				}
+				return ErrLeaseLost
+			}
+			return nil
+		},
 		UpdateProgress: func(ctx context.Context, progress json.RawMessage) error {
 			updated, err := updateProgress(ctx, m.store.WriteQueries(), progress)
 			if err == nil {
+				latestProgress = append(json.RawMessage(nil), updated.Progress...)
 				m.notifyProgress(updated)
 			}
 			return err
@@ -1092,7 +1124,10 @@ func (m *Manager) executeJob(job Job) {
 		UpdateProgressTx: func(ctx context.Context, q *sqlcgen.Queries, progress json.RawMessage) error {
 			updated, err := updateProgress(ctx, q, progress)
 			if err == nil {
-				db.AfterCommit(ctx, func() { m.notifyProgress(updated) })
+				db.AfterCommit(ctx, func() {
+					latestProgress = append(json.RawMessage(nil), updated.Progress...)
+					m.notifyProgress(updated)
+				})
 			}
 			return err
 		},
@@ -1140,6 +1175,7 @@ func (m *Manager) executeJob(job Job) {
 	runErr := m.invokeHandlerSafely(m.execCtx, entry.fn, rc)
 	close(hbDone)
 	hbWG.Wait()
+	job.Progress = latestProgress
 	if completedInTx {
 		return
 	}

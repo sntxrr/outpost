@@ -109,8 +109,9 @@ type driveBodyTask struct {
 }
 
 type driveBodyBatch struct {
-	text []driveBodyTask
-	pdf  []driveBodyTask
+	text           []driveBodyTask
+	pdf            []driveBodyTask
+	embeddingsDirty bool
 }
 
 func (b *driveBodyBatch) add(task driveBodyTask, format bodyFormat) {
@@ -213,22 +214,56 @@ func (s *Service) publishExtractedDriveBodies(ctx context.Context, workspaceID s
 	if len(results) == 0 {
 		return nil
 	}
-	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	var anyDirty bool
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		anyDirty = false
+		var purgeIDs []string
 		for _, result := range results {
 			// Invalidation and Note Folder changes replace the mapped row ID.
 			// The workspace and canonical item still have to be live at publish.
-			if _, err := q.DB().ExecContext(ctx, `UPDATE drive_fts SET body_text = ?
+			res, err := q.DB().ExecContext(ctx, `UPDATE drive_fts SET body_text = ?
 				WHERE rowid = ? AND body_text = ? AND EXISTS (
 					SELECT 1 FROM drive_fts_entries AS e JOIN drive_items AS i
 						ON i.workspace_id = e.workspace_id AND i.id = e.item_id
 					WHERE e.workspace_id = ? AND e.item_id = ? AND e.fts_rowid = ?
 					AND (i.rel_path < '.trash/' OR i.rel_path >= '.trash0')
-				)`, result.body, result.task.RowID, pendingDriveBody, workspaceID, result.task.ItemID, result.task.RowID); err != nil {
+				)`, result.body, result.task.RowID, pendingDriveBody, workspaceID, result.task.ItemID, result.task.RowID)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				continue
+			}
+			if hasExtractedDriveBody(result.body) {
+				marked, err := s.markDriveEmbeddingDirtyTx(ctx, q.DB(), workspaceID, result.task.ItemID)
+				if err != nil {
+					return err
+				}
+				if marked {
+					anyDirty = true
+				}
+			} else {
+				purgeIDs = append(purgeIDs, result.task.ItemID)
+			}
+		}
+		if len(purgeIDs) > 0 {
+			if err := s.purgeDriveEmbeddingsTx(ctx, q.DB(), workspaceID, purgeIDs); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if anyDirty {
+		s.wakeEmbeddingsDirtyWorker(ctx)
+	}
+	return nil
 }
 
 func (s *Service) extractDriveBody(ctx context.Context, workspaceID string, task driveBodyTask) (sql.NullString, error) {

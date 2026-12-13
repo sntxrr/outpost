@@ -15,7 +15,6 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
-	"github.com/tumbleweedlabs/outpost/internal/search"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
@@ -97,9 +96,6 @@ func (i *Instance) startJobsManager(
 	}
 	if err := driveSvc.RegisterSearchJobs(jobsMgr); err != nil {
 		return nil, fmt.Errorf("app: register Drive search jobs: %w", err)
-	}
-	if err := search.RegisterReindexJob(jobsMgr, store, driveSvc); err != nil {
-		return nil, fmt.Errorf("app: register search reindex job: %w", err)
 	}
 	if err := jobsMgr.Register("maintenance.prune_auth_state", jobs.PoolMaintenance, func(jctx context.Context, _ jobs.RunContext) error {
 		pruned, perr := authSvc.PruneExpiredAuthState(jctx)

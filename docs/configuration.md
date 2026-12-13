@@ -163,6 +163,15 @@ Both commands read the database without changing it, and run while Outpost is ru
 | `backup.keep_scheduled` | `OUTPOST_BACKUP_KEEP_SCHEDULED` | `int` | `7` | `infra` | Yes | Number of newest scheduled database backups retained by automatic pruning (1 to 1000; default 7). The newest archive is always kept. |
 | `backup.keep_pre_migration` | `OUTPOST_BACKUP_KEEP_PRE_MIGRATION` | `int` | `5` | `infra` | Yes | Number of newest pre-migration database copies retained by automatic pruning (1 to 1000; default 5). The newest copy is always kept. |
 
+## AI & Semantic Search
+
+| Key | Environment variable | Type | Default | Scope | Restart | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ai.embeddings.url` | `OUTPOST_AI_EMBEDDINGS_URL` | `string` | `""` | `infra` | Yes | Base URL of an external OpenAI-compatible embeddings endpoint (for example http://127.0.0.1:11434, http://ollama:11434, or https://api.openai.com). Empty selects the built-in AI helper when ai.embeddings.model_file is set. Private LAN and Docker short-name origins (such as http://ollama:11434) must be approved in Admin under Connected Accounts -> Servers on your own network. Privacy warning: configuring a remote public API sends Note, Drive, and Email text outside your Instance. |
+| `ai.embeddings.model_file` | `OUTPOST_AI_EMBEDDINGS_MODEL_FILE` | `string` | `""` | `infra` | Yes | Path to a GGUF embedding model file for the built-in AI helper. Relative paths resolve inside <data.dir>/models and reject path traversal. Leave empty when using an external URL or keeping embeddings disabled. |
+| `ai.embeddings.model` | `OUTPOST_AI_EMBEDDINGS_MODEL` | `string` | `""` | `infra` | Yes | Model name sent to /v1/embeddings for external endpoints (required when ai.embeddings.url is set; defaults to the ai.embeddings.model_file filename stem for the built-in helper). |
+| `ai.embeddings.api_key` | `OUTPOST_AI_EMBEDDINGS_API_KEY` | `string` | `""` | `infra` | Yes | Optional Bearer API key sent to an external OpenAI-compatible embeddings endpoint. *(Secret)* |
+
 ## Prometheus Metrics
 
 | Key | Environment variable | Type | Default | Scope | Restart | Description |

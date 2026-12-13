@@ -11,13 +11,18 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/emersion/go-imap/v2"
 
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/mail/bimi"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
@@ -39,6 +44,7 @@ type Options struct {
 	SSE             *sse.Hub
 	Drive           *drive.Service
 	Shares          *shares.Service
+	Embeddings      *embeddings.Service
 	ProviderOAuth   *provideroauth.Service
 	ProviderNetwork outbound.Network
 	// CalendarInvites creates local Calendar events for Mail-composer meeting
@@ -99,6 +105,7 @@ type Service struct {
 
 	mu           sync.Mutex
 	closed       bool
+	embeddings   *embeddings.Service
 	blobs        *BlobStore
 	bimiResolver *bimi.Resolver
 	testInFlight sync.Map
@@ -108,6 +115,9 @@ type Service struct {
 	// commandSlots holds each Mail Account's one command connection slot
 	// (connslot.go).
 	commandSlots sync.Map
+	// onCommandSlotWait is a test hook invoked after a caller queues on an
+	// account's command slot and before it blocks waiting for handoff.
+	onCommandSlotWait atomic.Pointer[func(accountID string, priority commandSlotPriority)]
 	// syncDirty marks accounts whose server reported a change while a sync
 	// was queued or running (connslot.go).
 	syncDirty sync.Map
@@ -115,6 +125,9 @@ type Service struct {
 	cache blobCache
 	// ops tracks cancel funcs for in-flight background operations per account/Workspace.
 	ops activeOpTracker
+	// archiveBackfillOps tracks cancel funcs for in-flight per-account search
+	// archive backfill slices so turning search_all_mail off cancels them at once.
+	archiveBackfillOps searchArchiveOpTracker
 	// idle holds each active account's IDLE connection on INBOX (idle.go).
 	idle *idleCoordinator
 	// beforeApplyDeltaTx is a test hook invoked inside applyFolderDelta just
@@ -128,6 +141,38 @@ type Service struct {
 	// List-Unsubscribe and found to have neither, so repeat opens avoid disk I/O.
 	noListHeadersMu sync.Mutex
 	noListHeaders   map[string]struct{}
+
+	// Tuning and test hooks for maintenance.mail_html_text_backfill (guarded by mu).
+	htmlBackfillBatchSize          int
+	htmlBackfillSliceBudget        time.Duration
+	htmlBackfillDeferDelay         time.Duration
+	htmlBackfillMaxBatchesPerSlice int
+	onHTMLBackfillSlice            func(htmlTextBackfillProgress)
+
+	// Tuning and hooks for maintenance.mail_search_archive_purge and backfill (guarded by mu).
+	searchArchivePurgeBatchSize             int
+	searchArchivePurgeSliceBudget           time.Duration
+	searchArchivePurgeDeferDelay            time.Duration
+	searchArchivePurgeMaxBatchesPerSlice    int
+	onSearchArchivePurgeSlice               func(searchArchivePurgeProgress)
+	onEnqueueSearchArchiveBackfill          func(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string) error
+	onCancelSearchArchiveBackfill           func(accountID string)
+	searchArchiveBackfillBatchSize          int
+	searchArchiveBackfillBatchMaxBytes      int64
+	searchArchiveBackfillBatchTimeout       time.Duration
+	searchArchiveBackfillSliceBudget        time.Duration
+	searchArchiveBackfillDeferDelay         time.Duration
+	searchArchiveBackfillMaxBatchesPerSlice int
+	searchArchiveDailyBudgetBytes           int64
+	searchArchiveGmailDailyBudgetBytes      int64
+	searchArchiveSelectReadWrite            bool
+	onSearchArchiveBackfillSlice            func(searchArchiveBackfillAdminProgress)
+	beforeSearchArchiveBackfillStore        func(ctx context.Context, accountID string)
+	onSearchArchiveBackfillIMAPFetch        func(accountID string, uid imap.UID, section []int)
+	// archiveSkipped remembers per-account message keys (id:uidvalidity:uid)
+	// permanently skipped as empty-text or server-refused so post-completion
+	// wakes for newly arrived mail never re-fetch them over IMAP (bounded).
+	archiveSkipped map[string]map[string]struct{}
 }
 
 // NewService constructs a Mail service bound to an Instance's collaborators.
@@ -173,6 +218,7 @@ func NewService(opts Options) (*Service, error) {
 		sse:                opts.SSE,
 		drive:              opts.Drive,
 		shares:             opts.Shares,
+		embeddings:         opts.Embeddings,
 		providerOAuth:      providerOAuthSvc,
 		providerNetwork:    opts.ProviderNetwork,
 		calendarInvites:    opts.CalendarInvites,
@@ -248,6 +294,15 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if err := s.registerThreadJobs(mgr); err != nil {
 		return err
 	}
+	if err := s.registerHTMLTextBackfillJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerSearchArchivePurgeJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerSearchArchiveBackfillJobs(mgr); err != nil {
+		return err
+	}
 	if err := s.registerSnoozeJobs(mgr); err != nil {
 		return err
 	}
@@ -261,6 +316,15 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 // is running.
 func (s *Service) Start(ctx context.Context) error {
 	if err := s.enqueueThreadBackfill(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueueHTMLTextBackfill(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueuePendingSearchArchivePurges(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueuePendingSearchArchiveBackfill(ctx); err != nil {
 		return err
 	}
 	s.idle.start()

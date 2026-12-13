@@ -119,6 +119,8 @@ func EvaluateRuleCondition(cond MailRuleCondition, msg RuleEvalMessage) bool {
 	case RuleFieldSubject:
 		return matchTextValue(msg.Subject, cond.Operator, cond.Value)
 	case RuleFieldBody:
+		// HTML-only messages populate TextBody via paragraph-aware HTML-to-text
+		// extraction in ParseMIME, so "body" rules intentionally match them too.
 		if msg.BodyUnavailable {
 			return false
 		}

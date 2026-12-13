@@ -112,6 +112,7 @@ type MailAccountResource struct {
 	HasSMTP               bool   `json:"has_smtp" doc:"True when outgoing SMTP settings are configured."`
 	SavesSentMail         bool   `json:"saves_sent_mail" doc:"True when the provider automatically saves sent mail so Outpost skips appending to Sent."`
 	LocalCopyWindow       string `json:"local_copy_window" enum:"30d,90d,1y,all" doc:"How far back Outpost keeps full messages from this account: mail received in the last 30 days, 90 days, year, or all mail. Older messages download when opened."`
+	SearchAllMail         bool   `json:"search_all_mail" doc:"True when Outpost indexes plain text for older IMAP messages so full-text and semantic search find them without keeping raw copies on disk."`
 	IncludeInAllInboxes   bool   `json:"include_in_all_inboxes" doc:"True when this account's Inbox shows in the All Inboxes view. Other unified views always include every account."`
 	PlainTextDefault      bool   `json:"plain_text_default" doc:"True when new messages from this account start in plain text."`
 	SMTPMaxMessageBytes   int64  `json:"smtp_max_message_bytes" doc:"The largest message the account's SMTP server accepts, as it last reported it, or 0 when not known yet."`
@@ -126,6 +127,9 @@ type MailAccountResource struct {
 	UpdatedAt             string `json:"updated_at"`
 	ETag                  string `json:"etag"`
 
+	// SearchArchive is read-only progress of full-history mail search indexing,
+	// set for IMAP accounts only.
+	SearchArchive *MailAccountSearchArchive `json:"search_archive,omitempty" readOnly:"true" doc:"Read-only full-history mail search archive progress, for IMAP accounts only."`
 	// POP3 is set for a POP3 account only.
 	POP3 *MailAccountPOP3 `json:"pop3,omitempty" doc:"Server retention, for a POP3 account only."`
 }
@@ -162,6 +166,7 @@ type UpdateAccountParams struct {
 	LocalCopyWindow  *string
 	IncludeInAll     *bool
 	PlainTextDefault *bool
+	SearchAllMail    *bool
 	IfMatch          string
 }
 
@@ -503,9 +508,22 @@ func (s *Service) ListAccounts(ctx context.Context, workspaceID, after string, l
 	if err != nil {
 		return pagination.Page[MailAccountResource]{}, err
 	}
+	archiveStates, err := s.store.Queries().ListMailSearchArchiveStatesForWorkspace(ctx, workspaceID)
+	if err != nil {
+		return pagination.Page[MailAccountResource]{}, err
+	}
+	archiveByAcct := make(map[string]sqlcgen.MailSearchArchiveState, len(archiveStates))
+	for _, st := range archiveStates {
+		archiveByAcct[st.MailAccountID] = st
+	}
+
 	items := make([]MailAccountResource, 0, len(page.Items))
 	for _, r := range page.Items {
-		items = append(items, accountFromRow(r))
+		res := accountFromRow(r)
+		if st, ok := archiveByAcct[r.ID]; ok {
+			res.SearchArchive = searchArchiveFromState(r.Protocol, &st)
+		}
+		items = append(items, res)
 	}
 	return pagination.Page[MailAccountResource]{
 		Items:      items,
@@ -578,12 +596,25 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 			return fmt.Errorf("%w: account_ids must include every Mail Account in the Workspace", ErrInvalidAccount)
 		}
 
+		archiveStates, err := q.ListMailSearchArchiveStatesForWorkspace(ctx, workspaceID)
+		if err != nil {
+			return err
+		}
+		archiveByAcct := make(map[string]sqlcgen.MailSearchArchiveState, len(archiveStates))
+		for _, st := range archiveStates {
+			archiveByAcct[st.MailAccountID] = st
+		}
+
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		resources = make([]MailAccountResource, 0, len(accountIDs))
 		for pos, aid := range accountIDs {
 			cur := existingByID[aid]
 			if cur.SortPosition == int64(pos) {
-				resources = append(resources, accountFromRow(cur))
+				res := accountFromRow(cur)
+				if st, ok := archiveByAcct[cur.ID]; ok {
+					res.SearchArchive = searchArchiveFromState(cur.Protocol, &st)
+				}
+				resources = append(resources, res)
 				continue
 			}
 			updated, err := q.UpdateMailAccountSortPosition(ctx, sqlcgen.UpdateMailAccountSortPositionParams{
@@ -596,6 +627,9 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 				return err
 			}
 			res := accountFromRow(updated)
+			if st, ok := archiveByAcct[updated.ID]; ok {
+				res.SearchArchive = searchArchiveFromState(updated.Protocol, &st)
+			}
 			resources = append(resources, res)
 			ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 				WorkspaceID:  workspaceID,
@@ -638,17 +672,29 @@ func (s *Service) GetAccount(ctx context.Context, workspaceID, accountID string)
 	if err != nil {
 		return MailAccountResource{}, err
 	}
-	return accountFromRow(row), nil
+	res := accountFromRow(row)
+	if row.Protocol == protocolIMAP {
+		st, err := s.store.Queries().GetMailSearchArchiveState(ctx, sqlcgen.GetMailSearchArchiveStateParams{
+			WorkspaceID:   workspaceID,
+			MailAccountID: accountID,
+		})
+		if err == nil {
+			res.SearchArchive = searchArchiveFromState(row.Protocol, &st)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return MailAccountResource{}, err
+		}
+	}
+	return res, nil
 }
 
-// UpdateAccount renames a Mail Account and/or changes its display color.
+// UpdateAccount renames a Mail Account and/or changes its settings.
 // If in.IfMatch is provided and does not match the current ETag, it returns
 // *VersionConflictError.
 func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accountID string, in UpdateAccountParams) (MailAccountResource, error) {
 	if !id.IsValid(id.PrefixMailAccount, accountID) {
 		return MailAccountResource{}, ErrAccountNotFound
 	}
-	if in.Name == nil && in.Color == nil && in.SavesSentMail == nil && in.TLSPinnedCertPEM == nil && in.LocalCopyWindow == nil && in.IncludeInAll == nil && in.PlainTextDefault == nil {
+	if in.Name == nil && in.Color == nil && in.SavesSentMail == nil && in.TLSPinnedCertPEM == nil && in.LocalCopyWindow == nil && in.IncludeInAll == nil && in.PlainTextDefault == nil && in.SearchAllMail == nil {
 		return MailAccountResource{}, fmt.Errorf("%w: provide at least one field to update", ErrInvalidAccount)
 	}
 	if in.Name != nil {
@@ -687,10 +733,12 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 	}
 
 	var (
-		resource MailAccountResource
-		change   wsync.Change
+		resource              MailAccountResource
+		change                wsync.Change
+		cancelArchiveBackfill bool
 	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		cancelArchiveBackfill = false
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -703,6 +751,9 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 		}
 		if err != nil {
 			return err
+		}
+		if in.SearchAllMail != nil && existing.Protocol != protocolIMAP {
+			return fmt.Errorf("%w: search_all_mail is only supported for IMAP accounts", ErrInvalidAccount)
 		}
 		currentETag := mailAccountETag(existing.ID, existing.Version)
 		if in.IfMatch != "" && !etagMatches(in.IfMatch, currentETag) {
@@ -733,6 +784,13 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 		if in.PlainTextDefault != nil {
 			plainTextDefault = *in.PlainTextDefault
 		}
+		prevSearchAllMail := existing.SearchAllMail != 0
+		nextSearchAllMail := prevSearchAllMail
+		nextSearchAllMailGen := existing.SearchAllMailGeneration
+		if in.SearchAllMail != nil && *in.SearchAllMail != prevSearchAllMail {
+			nextSearchAllMail = *in.SearchAllMail
+			nextSearchAllMailGen++
+		}
 		pinnedPEM := existing.TlsPinnedCertPem
 		pinnedSHA := existing.TlsPinnedCertSha256
 		if updatePinnedCert {
@@ -744,22 +802,36 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 		}
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		updated, err := q.UpdateMailAccount(ctx, sqlcgen.UpdateMailAccountParams{
-			Name:                name,
-			Color:               color,
-			SavesSentMail:       savesSent,
-			TlsPinnedCertPem:    pinnedPEM,
-			TlsPinnedCertSha256: pinnedSHA,
-			LocalCopyWindow:     window,
-			IncludeInAllInboxes: includeInAll,
-			PlainTextDefault:    plainTextDefault,
-			UpdatedAt:           nowStr,
-			WorkspaceID:         workspaceID,
-			ID:                  accountID,
+			Name:                    name,
+			Color:                   color,
+			SavesSentMail:           savesSent,
+			TlsPinnedCertPem:        pinnedPEM,
+			TlsPinnedCertSha256:     pinnedSHA,
+			LocalCopyWindow:         window,
+			IncludeInAllInboxes:     includeInAll,
+			PlainTextDefault:        plainTextDefault,
+			SearchAllMail:           boolToInt64(nextSearchAllMail),
+			SearchAllMailGeneration: nextSearchAllMailGen,
+			UpdatedAt:               nowStr,
+			WorkspaceID:             workspaceID,
+			ID:                      accountID,
 		})
 		if err != nil {
 			return err
 		}
 		resource = accountFromRow(updated)
+		if updated.Protocol == protocolIMAP {
+			archiveState, shouldCancel, err := s.transitionSearchAllMailTx(
+				ctx, q, workspaceID, accountID,
+				prevSearchAllMail, nextSearchAllMail,
+				nextSearchAllMailGen, nowStr,
+			)
+			if err != nil {
+				return err
+			}
+			resource.SearchArchive = searchArchiveFromState(updated.Protocol, archiveState)
+			cancelArchiveBackfill = shouldCancel
+		}
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,
 			Pillar:       "mail",
@@ -783,6 +855,9 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 	})
 	if err != nil {
 		return MailAccountResource{}, err
+	}
+	if cancelArchiveBackfill {
+		s.cancelSearchArchiveBackfill(accountID)
 	}
 	if s.syncSvc != nil {
 		s.syncSvc.NotifyChange(change)
@@ -812,6 +887,7 @@ func accountFromRow(r sqlcgen.MailAccount) MailAccountResource {
 		HasSMTP:             r.SmtpHost != "",
 		SavesSentMail:       r.SavesSentMail,
 		LocalCopyWindow:     r.LocalCopyWindow,
+		SearchAllMail:       r.SearchAllMail != 0,
 		IncludeInAllInboxes: r.IncludeInAllInboxes,
 		PlainTextDefault:    r.PlainTextDefault,
 		SMTPMaxMessageBytes: r.SmtpMaxMessageBytes,
@@ -823,6 +899,7 @@ func accountFromRow(r sqlcgen.MailAccount) MailAccountResource {
 		CreatedAt:           r.CreatedAt,
 		UpdatedAt:           r.UpdatedAt,
 		ETag:                mailAccountETag(r.ID, r.Version),
+		SearchArchive:       searchArchiveFromState(r.Protocol, nil),
 	}
 	res.POP3 = pop3FromRow(r)
 	if r.TlsPinnedCertPem != "" {
