@@ -1473,3 +1473,343 @@ func TestResetKindEmbeddingsDuringInFlightBackfillSliceIsNotLost(t *testing.T) {
 		t.Fatalf("drive_race ref missing after backfill: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestServiceNomicPrefixesRawExcerptsFloorAndMailEligibility(t *testing.T) {
+	t.Parallel()
+	f := newTestFixtures(t)
+	f.seedWorkspace(t, "ws_1")
+	f.seedNote(t, "ws_1", "note_nomic", "Nomic Note")
+	f.seedMailAccount(t, "ws_1", "mac_nomic")
+	f.seedMailFolder(t, "ws_1", "mac_nomic", "mfl_inbox", "INBOX")
+	f.seedMailMessageFull(t, "ws_1", "mac_nomic", "mfl_inbox", "msg_nomic", 1, "Quarterly review", "Revenue grew this quarter.", "", 1, 0)
+	f.seedMailMessageFull(t, "ws_1", "mac_nomic", "mfl_inbox", "msg_nomic_dup", 2, "Quarterly review", "Revenue grew this quarter.", "", 1, 0)
+
+	fs := newFakeEmbedServer(t, 4)
+
+	noteProv := newFakeProvider(embeddings.ItemKindNote)
+	noteProv.setItem("ws_1", "note_nomic", "Nomic architecture notes for semantic search", true)
+
+	mailProv := newFakeProvider(embeddings.ItemKindMail)
+	mailText, ok := embeddings.FormatMailEmbeddingText("Quarterly review", "Revenue grew this quarter.", "")
+	if !ok {
+		t.Fatal("FormatMailEmbeddingText returned false")
+	}
+	mailProv.setItem("ws_1", "msg_nomic", mailText, true)
+	mailProv.setItem("ws_1", "msg_nomic_dup", mailText, true)
+
+	mgr, updates := newTestJobsManager(t, f, 0)
+	svc, err := embeddings.NewService(embeddings.ServiceOptions{
+		DB:         f.dbStore,
+		Jobs:       mgr,
+		Config:     config.AIEmbeddingsSettings{URL: fs.srv.URL, Model: "nomic-embed-text:latest"},
+		Clock:      f.clk,
+		DeferDelay: 10 * time.Millisecond,
+		Providers:  []embeddings.Provider{noteProv, mailProv},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.RegisterJobs(mgr); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+	ctx := t.Context()
+	active, ok, err := svc.ActiveIndex(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ActiveIndex = (%+v, %v, %v), want active index", active, ok, err)
+	}
+	if active.SimilarityFloor != embeddings.NomicSimilarityFloor {
+		t.Fatalf("active.SimilarityFloor = %v, want %v", active.SimilarityFloor, embeddings.NomicSimilarityFloor)
+	}
+
+	// Stored note excerpt must NEVER carry the "search_document: " prefix.
+	noteRef, found, err := f.store.GetItemRef(ctx, active.ID, "ws_1", embeddings.ItemKindNote, "note_nomic")
+	if err != nil || !found {
+		t.Fatalf("GetItemRef(note_nomic) = (%+v, %v, %v)", noteRef, found, err)
+	}
+	wantNoteHash := embeddings.ContentHashForModel("nomic-embed-text:latest", "Nomic architecture notes for semantic search")
+	if noteRef.ContentHash != wantNoteHash {
+		t.Fatalf("note_nomic ContentHash = %q, want profile-tagged %q", noteRef.ContentHash, wantNoteHash)
+	}
+	chunks, err := f.store.ListChunksForContent(ctx, active.ID, "ws_1", noteRef.ContentHash)
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("ListChunksForContent = (%+v, %v), want 1 chunk", chunks, err)
+	}
+	if strings.HasPrefix(chunks[0].ExcerptText, embeddings.NomicDocumentPrefix) {
+		t.Fatalf("stored excerpt leaked document prefix: %q", chunks[0].ExcerptText)
+	}
+	if chunks[0].ExcerptText != "Nomic architecture notes for semantic search" {
+		t.Fatalf("stored excerpt = %q", chunks[0].ExcerptText)
+	}
+
+	// Both mail messages (including duplicate linked via LinkExistingContent) must
+	// pass transactional mail eligibility verification under Nomic's HashTag.
+	for _, msgID := range []string{"msg_nomic", "msg_nomic_dup"} {
+		ref, found, err := f.store.GetItemRef(ctx, active.ID, "ws_1", embeddings.ItemKindMail, msgID)
+		if err != nil || !found {
+			t.Fatalf("GetItemRef(%s) = (%+v, %v, %v), want stored mail ref", msgID, ref, found, err)
+		}
+		mailChunks, err := f.store.ListChunksForContent(ctx, active.ID, "ws_1", ref.ContentHash)
+		if err != nil || len(mailChunks) != 1 {
+			t.Fatalf("ListChunksForContent(%s) = (%+v, %v)", msgID, mailChunks, err)
+		}
+		if strings.HasPrefix(mailChunks[0].ExcerptText, embeddings.NomicDocumentPrefix) {
+			t.Fatalf("mail excerpt leaked document prefix: %q", mailChunks[0].ExcerptText)
+		}
+	}
+
+	// Interactive query must send "search_query: ".
+	if _, ok := svc.EmbedQuery(ctx, "quarterly revenue"); !ok {
+		t.Fatal("EmbedQuery returned false")
+	}
+
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	sawDocPrefix := false
+	sawQueryPrefix := false
+	for _, batch := range fs.inputsSeen {
+		for _, in := range batch {
+			if in == "search_document: Nomic architecture notes for semantic search" {
+				sawDocPrefix = true
+			}
+			if in == "search_query: quarterly revenue" {
+				sawQueryPrefix = true
+			}
+		}
+	}
+	if !sawDocPrefix {
+		t.Errorf("endpoint never received Nomic document prefix; inputs=%v", fs.inputsSeen)
+	}
+	if !sawQueryPrefix {
+		t.Errorf("endpoint never received Nomic query prefix; inputs=%v", fs.inputsSeen)
+	}
+}
+
+func TestServiceBuiltIn512ContextHelperSizingChunkCapAndFloor(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		filename  string
+		wantFloor float64
+	}{
+		{
+			name:      "bge-small-en-v1.5",
+			filename:  "bge-small-en-v1.5-q8_0.gguf",
+			wantFloor: embeddings.BGESmallSimilarityFloor,
+		},
+		{
+			name:      "all-MiniLM-L6-v2",
+			filename:  "all-MiniLM-L6-v2-Q8_0.gguf",
+			wantFloor: embeddings.AllMiniLMSimilarityFloor,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newTestFixtures(t)
+			f.seedWorkspace(t, "ws_1")
+			f.seedNote(t, "ws_1", "note_long", "Long 512 Note")
+
+			binDir := t.TempDir()
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeBin := filepath.Join(binDir, "llama-server")
+			if err := os.Symlink(exe, fakeBin); err != nil {
+				t.Fatal(err)
+			}
+			modelFile := filepath.Join(t.TempDir(), tc.filename)
+			if err := os.WriteFile(modelFile, []byte("fake-gguf"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			longDoc := strings.Repeat("compact context semantic retrieval sentence ", 40) // ~1760 chars
+			prov := newFakeProvider(embeddings.ItemKindNote)
+			prov.setItem("ws_1", "note_long", longDoc, true)
+
+			var gotCtx, gotBatch, gotUBatch int
+			readyCh := make(chan struct{}, 1)
+
+			mgr, updates := newTestJobsManager(t, f, 0)
+			svc, err := embeddings.NewService(embeddings.ServiceOptions{
+				DB:        f.dbStore,
+				Jobs:      mgr,
+				Config:    config.AIEmbeddingsSettings{ModelFile: modelFile},
+				ModelPath: modelFile,
+				Clock:     f.clk,
+				Providers: []embeddings.Provider{prov},
+				CustomizeHelper: func(cfg *aihelper.Config) {
+					gotCtx = cfg.CtxSize
+					gotBatch = cfg.BatchSize
+					gotUBatch = cfg.UBatchSize
+					cfg.BinaryPath = fakeBin
+					cfg.GOOS = "darwin"
+					cfg.DisableNice = true
+					cfg.StartupPollInterval = 10 * time.Millisecond
+					cfg.OnEvent = func(ev aihelper.Event) {
+						if ev.Kind == aihelper.EventReady {
+							select {
+							case readyCh <- struct{}{}:
+							default:
+							}
+						}
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+			if gotCtx != 512 || gotBatch != 512 || gotUBatch != 512 {
+				t.Fatalf("aihelper context/batch/ubatch = (%d, %d, %d), want (512, 512, 512)", gotCtx, gotBatch, gotUBatch)
+			}
+
+			if err := svc.RegisterJobs(mgr); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Start(t.Context()); err != nil {
+				t.Fatalf("svc.Start: %v", err)
+			}
+
+			select {
+			case <-readyCh:
+			case <-t.Context().Done():
+				t.Fatalf("timed out waiting for helper EventReady (status=%+v)", svc.HelperStatus())
+			}
+
+			waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+			active, ok, err := svc.ActiveIndex(t.Context())
+			if err != nil || !ok {
+				t.Fatalf("ActiveIndex = (%+v, %v, %v)", active, ok, err)
+			}
+			if active.SimilarityFloor != tc.wantFloor {
+				t.Fatalf("active.SimilarityFloor = %v, want %v", active.SimilarityFloor, tc.wantFloor)
+			}
+
+			// 1760-char document must be split into multiple chunks under the 512-token profile.
+			ref, found, err := f.store.GetItemRef(t.Context(), active.ID, "ws_1", embeddings.ItemKindNote, "note_long")
+			if err != nil || !found {
+				t.Fatalf("GetItemRef = (%+v, %v, %v)", ref, found, err)
+			}
+			chunks, err := f.store.ListChunksForContent(t.Context(), active.ID, "ws_1", ref.ContentHash)
+			if err != nil {
+				t.Fatalf("ListChunksForContent: %v", err)
+			}
+			if len(chunks) < 4 {
+				t.Fatalf("512-context model stored %d chunk(s) for 1760-char note, want >= 4", len(chunks))
+			}
+		})
+	}
+}
+
+func TestServiceUpgradesStaleStage1NomicIndexAutomatically(t *testing.T) {
+	t.Parallel()
+	f := newTestFixtures(t)
+	f.seedWorkspace(t, "ws_1")
+	f.seedNote(t, "ws_1", "note_legacy", "Legacy Note")
+
+	ctx := t.Context()
+	// Simulate a pre-upgrade Stage 1 active index for external "nomic-embed-text"
+	// created with the old hardcoded 0.30 similarity floor and untagged Stage 1 hash.
+	legacyIdx, _, err := f.store.EnsureBuildingIndex(ctx, embeddings.IndexSpec{
+		Model:           "nomic-embed-text",
+		Dimensions:      4,
+		SimilarityFloor: embeddings.DefaultIndexSimilarityFloor,
+	})
+	if err != nil {
+		t.Fatalf("EnsureBuildingIndex(legacy): %v", err)
+	}
+	if _, err := f.store.PromoteIndex(ctx, legacyIdx.ID); err != nil {
+		t.Fatalf("PromoteIndex(legacy): %v", err)
+	}
+	const noteText = "Pre-upgrade note embedded without search_document prefix"
+	legacyHash := embeddings.ContentHash(noteText)
+	if err := f.store.UpsertItemChunks(ctx, legacyIdx.ID, "ws_1", embeddings.ItemKindNote, "note_legacy", legacyHash, []embeddings.ChunkInput{
+		{ChunkIndex: 0, ChunkHash: legacyHash, ExcerptText: noteText, Vector: []float32{1, 0, 0, 0}},
+	}); err != nil {
+		t.Fatalf("UpsertItemChunks(legacy): %v", err)
+	}
+	if err := f.store.SetEnabled(ctx, true); err != nil {
+		t.Fatalf("SetEnabled: %v", err)
+	}
+
+	fs := newFakeEmbedServer(t, 4)
+	noteProv := newFakeProvider(embeddings.ItemKindNote)
+	noteProv.setItem("ws_1", "note_legacy", noteText, true)
+
+	mgr, updates := newTestJobsManager(t, f, 0)
+	svc, err := embeddings.NewService(embeddings.ServiceOptions{
+		DB:         f.dbStore,
+		Jobs:       mgr,
+		Config:     config.AIEmbeddingsSettings{URL: fs.srv.URL, Model: "nomic-embed-text"},
+		Clock:      f.clk,
+		DeferDelay: 10 * time.Millisecond,
+		Providers:  []embeddings.Provider{noteProv},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.RegisterJobs(mgr); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before the rebuild promotes, ActiveIndex must stay FTS5-only instead of
+	// mixing Nomic's search_query prefix against unprefixed Stage 1 vectors.
+	if _, ok, err := svc.ActiveIndex(ctx); err != nil || ok {
+		t.Fatalf("ActiveIndex before upgrade backfill = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// Startup must automatically enqueue and complete a background rebuild into
+	// a fresh index generation with Nomic's calibrated floor and profile-tagged hashes.
+	waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+	active, ok, err := svc.ActiveIndex(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ActiveIndex after upgrade = (%+v, %v, %v), want promoted index", active, ok, err)
+	}
+	if active.ID == legacyIdx.ID {
+		t.Fatalf("expected new promoted index ID, still on legacy index %d", legacyIdx.ID)
+	}
+	if active.SimilarityFloor != embeddings.NomicSimilarityFloor {
+		t.Fatalf("active.SimilarityFloor = %v, want %v", active.SimilarityFloor, embeddings.NomicSimilarityFloor)
+	}
+
+	ref, found, err := f.store.GetItemRef(ctx, active.ID, "ws_1", embeddings.ItemKindNote, "note_legacy")
+	if err != nil || !found {
+		t.Fatalf("GetItemRef after upgrade = (%+v, %v, %v)", ref, found, err)
+	}
+	wantHash := embeddings.ContentHashForModel("nomic-embed-text", noteText)
+	if ref.ContentHash != wantHash {
+		t.Fatalf("upgraded ContentHash = %q, want %q", ref.ContentHash, wantHash)
+	}
+
+	// Legacy index must have been retired and dropped on promotion.
+	if indexes, err := f.store.ListIndexes(ctx); err != nil || len(indexes) != 1 || indexes[0].ID != active.ID {
+		t.Fatalf("ListIndexes after upgrade = (%+v, %v), want only new index %d", indexes, err, active.ID)
+	}
+}

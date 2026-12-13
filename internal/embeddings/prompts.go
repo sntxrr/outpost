@@ -25,21 +25,54 @@ func SanitizeUTF8(s string) string {
 // RequiresEmbeddingGemmaQueryPrefix reports whether model needs the
 // EmbeddingGemma search query prefix.
 func RequiresEmbeddingGemmaQueryPrefix(model string) bool {
-	return strings.Contains(strings.ToLower(model), "embeddinggemma")
+	return ResolveModelProfile(model).QueryPrefix == EmbeddingGemmaQueryPrefix
 }
 
 // FormatQueryForModel sanitizes query and applies model-specific search query
-// formatting when required (such as EmbeddingGemma's search query prefix).
+// formatting when required (for example EmbeddingGemma, Nomic, or BGE-small
+// retrieval query prefixes).
 func FormatQueryForModel(model, query string) string {
+	return FormatQueryForProfile(ResolveModelProfile(model), query)
+}
+
+// FormatQueryForProfile sanitizes query and applies profile.QueryPrefix when
+// configured, normalizing an existing prefix idempotently.
+func FormatQueryForProfile(profile ModelProfile, query string) string {
 	clean := strings.TrimSpace(SanitizeUTF8(query))
 	if clean == "" {
 		return ""
 	}
-	if RequiresEmbeddingGemmaQueryPrefix(model) {
-		if len(clean) >= len(EmbeddingGemmaQueryPrefix) && strings.EqualFold(clean[:len(EmbeddingGemmaQueryPrefix)], EmbeddingGemmaQueryPrefix) {
-			return EmbeddingGemmaQueryPrefix + clean[len(EmbeddingGemmaQueryPrefix):]
-		}
-		return EmbeddingGemmaQueryPrefix + clean
+	return applyPromptPrefix(clean, profile.QueryPrefix)
+}
+
+// FormatDocumentForModel sanitizes document text and applies model-specific
+// document formatting when required (for example Nomic's "search_document: "
+// prefix). Document prefixes must only be applied to text sent to
+// /v1/embeddings — never to stored search excerpts.
+func FormatDocumentForModel(model, text string) string {
+	return FormatDocumentForProfile(ResolveModelProfile(model), text)
+}
+
+// FormatDocumentForProfile sanitizes document text and applies
+// profile.DocumentPrefix when configured. Document prefixes must only be
+// applied to text sent to /v1/embeddings — never to stored search excerpts.
+func FormatDocumentForProfile(profile ModelProfile, text string) string {
+	clean := SanitizeUTF8(text)
+	if profile.DocumentPrefix == "" {
+		return clean
 	}
-	return clean
+	if strings.TrimSpace(clean) == "" {
+		return ""
+	}
+	return applyPromptPrefix(clean, profile.DocumentPrefix)
+}
+
+func applyPromptPrefix(text, prefix string) string {
+	if prefix == "" {
+		return text
+	}
+	if len(text) >= len(prefix) && strings.EqualFold(text[:len(prefix)], prefix) {
+		return prefix + text[len(prefix):]
+	}
+	return prefix + text
 }

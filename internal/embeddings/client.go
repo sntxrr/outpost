@@ -51,6 +51,10 @@ type ClientOptions struct {
 	BaseURL string
 	// Model is the model name sent in each /v1/embeddings request.
 	Model string
+	// Profile optionally overrides the resolved ModelProfile (for example when
+	// built-in mode resolves a catalog profile from model_file before model).
+	// When nil, NewClient resolves the profile from Model.
+	Profile *ModelProfile
 	// APIKey is an optional Bearer token sent in the Authorization header.
 	APIKey string
 	// InteractiveTimeout caps EmbedQuery calls (defaults to DefaultInteractiveTimeout).
@@ -75,6 +79,7 @@ type Client struct {
 	baseURL            string
 	endpointURL        string
 	model              string
+	profile            ModelProfile
 	apiKey             string
 	loopback           bool
 	interactiveTimeout time.Duration
@@ -127,10 +132,16 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		}
 	}
 
+	profile := ResolveModelProfile(model)
+	if opts.Profile != nil {
+		profile = *opts.Profile
+	}
+
 	return &Client{
 		baseURL:            strings.TrimRight(parsed.String(), "/"),
 		endpointURL:        embeddingsEndpointURL(parsed),
 		model:              model,
+		profile:            profile,
 		apiKey:             opts.APIKey,
 		loopback:           loopback,
 		interactiveTimeout: interactiveTimeout,
@@ -161,6 +172,9 @@ func (c *Client) EndpointURL() string { return c.endpointURL }
 
 // Model returns the configured model name sent to /v1/embeddings.
 func (c *Client) Model() string { return c.model }
+
+// Profile returns the resolved prompt and chunking profile used by this client.
+func (c *Client) Profile() ModelProfile { return c.profile }
 
 // IsLoopback reports whether the client targets a same-host loopback address.
 func (c *Client) IsLoopback() bool { return c.loopback }
@@ -193,9 +207,10 @@ func (c *Client) IsRemotePublicHost(ctx context.Context) (bool, error) {
 }
 
 // EmbedQuery embeds a single search query using the short interactive timeout
-// and model-aware query formatting (such as EmbeddingGemma's query prefix).
+// and model-aware query formatting (such as EmbeddingGemma, Nomic, or BGE-small
+// retrieval query prefixes).
 func (c *Client) EmbedQuery(ctx context.Context, query string) ([]float32, error) {
-	formatted := FormatQueryForModel(c.model, query)
+	formatted := FormatQueryForProfile(c.profile, query)
 	if formatted == "" {
 		return nil, ErrEmptyInput
 	}
@@ -207,16 +222,18 @@ func (c *Client) EmbedQuery(ctx context.Context, query string) ([]float32, error
 }
 
 // EmbedDocuments embeds a batch of document chunks using the batch timeout.
-// Every input string is sanitized for valid UTF-8 before JSON encoding.
+// Every input string is sanitized for valid UTF-8 and formatted with any
+// model-required document prefix (such as Nomic's "search_document: ") before
+// JSON encoding.
 func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
-	sanitized := make([]string, len(texts))
+	formatted := make([]string, len(texts))
 	for i, text := range texts {
-		sanitized[i] = SanitizeUTF8(text)
+		formatted[i] = FormatDocumentForProfile(c.profile, text)
 	}
-	return c.embed(ctx, sanitized, c.batchTimeout)
+	return c.embed(ctx, formatted, c.batchTimeout)
 }
 
 // Probe embeds a short fixed string to verify endpoint connectivity and return

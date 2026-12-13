@@ -36,8 +36,21 @@ func FormatMailEmbeddingText(subject, textBody, snippet string) (string, bool) {
 }
 
 // MailContentHash computes the exact normalized ContentHash that the embedding
-// worker writes for a Mail message's canonical embedding text.
+// worker writes for a Mail message's canonical embedding text under the default
+// (EmbeddingGemma/generic) profile.
 func MailContentHash(subject, textBody, snippet string) (string, bool) {
+	return MailContentHashForProfile(GenericModelProfile(), subject, textBody, snippet)
+}
+
+// MailContentHashForModel computes the profile-tagged ContentHash for a Mail
+// message under the resolved profile for model.
+func MailContentHashForModel(model, subject, textBody, snippet string) (string, bool) {
+	return MailContentHashForProfile(ResolveModelProfile(model), subject, textBody, snippet)
+}
+
+// MailContentHashForProfile computes the profile-tagged ContentHash that the
+// embedding worker writes for a Mail message's canonical embedding text.
+func MailContentHashForProfile(profile ModelProfile, subject, textBody, snippet string) (string, bool) {
 	text, ok := FormatMailEmbeddingText(subject, textBody, snippet)
 	if !ok {
 		return "", false
@@ -46,7 +59,7 @@ func MailContentHash(subject, textBody, snippet string) (string, bool) {
 	if normalized == "" {
 		return "", false
 	}
-	return ContentHash(normalized), true
+	return ContentHashForProfile(profile, normalized), true
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

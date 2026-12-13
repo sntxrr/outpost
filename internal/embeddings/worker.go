@@ -119,7 +119,7 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 	if err != nil {
 		return Index{}, err
 	}
-	if hasActive && active.Model == s.model && active.Quantization == QuantizationFloat32 {
+	if hasActive && s.indexMatchesConfig(active) {
 		if verifiedDims == 0 || active.Dimensions == verifiedDims {
 			return active, nil
 		}
@@ -130,7 +130,7 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 		return Index{}, err
 	}
 	for _, idx := range indexes {
-		if idx.Status == IndexStatusBuilding && idx.Model == s.model && idx.Quantization == QuantizationFloat32 {
+		if idx.Status == IndexStatusBuilding && s.indexMatchesConfig(idx) {
 			if verifiedDims == 0 || idx.Dimensions == verifiedDims {
 				if err := s.store.EnsureVecTableAndTrigger(ctx, idx.ID); err != nil {
 					return Index{}, err
@@ -158,7 +158,7 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 	idx, _, err := s.store.EnsureBuildingIndex(ctx, IndexSpec{
 		Model:           s.model,
 		Dimensions:      dims,
-		SimilarityFloor: DefaultIndexSimilarityFloor,
+		SimilarityFloor: s.profile.SimilarityFloor,
 	})
 	if err != nil {
 		return Index{}, err
@@ -300,7 +300,7 @@ func (s *Service) processItemBatch(
 					_, _, _ = s.store.EnsureBuildingIndex(ctx, IndexSpec{
 						Model:           s.model,
 						Dimensions:      len(vec),
-						SimilarityFloor: DefaultIndexSimilarityFloor,
+						SimilarityFloor: s.profile.SimilarityFloor,
 					})
 					_ = s.EnqueueBackfill(ctx)
 				}
@@ -334,7 +334,7 @@ func (s *Service) processItemBatch(
 				Vector:      p.vectors[j],
 			}
 		}
-		if err := s.store.UpsertItemChunks(ctx, targetIndex.ID, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.contentHash, inputs); err != nil {
+		if err := s.store.upsertItemChunksWithProfile(ctx, &s.profile, targetIndex.ID, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.contentHash, inputs); err != nil {
 			outcome.failed++
 			s.logger.WarnContext(ctx, "failed to store item embeddings",
 				"item_kind", string(p.item.Kind),
@@ -396,7 +396,7 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 	}
 
 	normalized := normalizeDocumentText(text)
-	chunks := ChunkText(normalized, DefaultChunkOptions())
+	chunks := ChunkTextForProfile(s.profile, normalized)
 	if len(chunks) == 0 {
 		if err := s.store.PurgeItems(ctx, it.WorkspaceID, it.Kind, []string{it.ItemID}); err != nil {
 			p.failedErr = err
@@ -406,7 +406,7 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 		return p
 	}
 
-	contentHash := ContentHash(normalized)
+	contentHash := ContentHashForProfile(s.profile, normalized)
 	if ref, exists, err := s.store.GetItemRef(ctx, targetIndex.ID, it.WorkspaceID, it.Kind, it.ItemID); err != nil {
 		p.failedErr = err
 		return p
@@ -415,7 +415,7 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 		return p
 	}
 
-	if linked, err := s.store.LinkExistingContent(ctx, targetIndex.ID, it.WorkspaceID, it.Kind, it.ItemID, contentHash); err != nil {
+	if linked, err := s.store.linkExistingContentWithProfile(ctx, &s.profile, targetIndex.ID, it.WorkspaceID, it.Kind, it.ItemID, contentHash); err != nil {
 		p.failedErr = err
 		return p
 	} else if linked {

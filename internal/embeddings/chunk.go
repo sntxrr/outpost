@@ -56,10 +56,34 @@ type Chunk struct {
 // ContentHash computes a stable, version-prefixed SHA-256 hex digest over
 // UTF-8-sanitized text.
 func ContentHash(text string) string {
+	return contentHashWithTag("", text)
+}
+
+// ContentHashForProfile computes a stable, version-prefixed SHA-256 hex digest
+// over UTF-8-sanitized text, mixing profile.HashTag when non-empty so prompt or
+// chunk-budget changes for non-default profiles invalidate cached hashes cleanly.
+// When profile.HashTag is empty (EmbeddingGemma and generic defaults), the
+// digest is byte-identical to ContentHash(text) so existing indexes do not
+// re-embed on upgrade.
+func ContentHashForProfile(profile ModelProfile, text string) string {
+	return contentHashWithTag(profile.HashTag, text)
+}
+
+// ContentHashForModel resolves the profile for model and computes its
+// profile-tagged content hash.
+func ContentHashForModel(model, text string) string {
+	return ContentHashForProfile(ResolveModelProfile(model), text)
+}
+
+func contentHashWithTag(hashTag, text string) string {
 	clean := SanitizeUTF8(text)
 	h := sha256.New()
 	_, _ = h.Write([]byte(ChunkVersion))
 	_, _ = h.Write([]byte{0})
+	if hashTag != "" {
+		_, _ = h.Write([]byte(hashTag))
+		_, _ = h.Write([]byte{0})
+	}
 	_, _ = h.Write([]byte(clean))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -68,6 +92,23 @@ func ContentHash(text string) string {
 // into deterministic, paragraph- and line-aware chunks with overlap. Short
 // inputs stay a single chunk; empty or whitespace-only inputs return nil.
 func ChunkText(text string, opts ChunkOptions) []Chunk {
+	return chunkTextWithTag(text, opts, "")
+}
+
+// ChunkTextForProfile chunks text using profile.ChunkOptions and computes each
+// chunk's hash using profile.HashTag. Returned Chunk.Text values are always
+// raw (never prefixed with profile.DocumentPrefix) so stored search excerpts
+// stay clean.
+func ChunkTextForProfile(profile ModelProfile, text string) []Chunk {
+	return chunkTextWithTag(text, profile.ChunkOptions, profile.HashTag)
+}
+
+// ChunkTextForModel resolves the profile for model and chunks text accordingly.
+func ChunkTextForModel(model, text string) []Chunk {
+	return ChunkTextForProfile(ResolveModelProfile(model), text)
+}
+
+func chunkTextWithTag(text string, opts ChunkOptions, hashTag string) []Chunk {
 	clean := SanitizeUTF8(text)
 	clean = strings.ReplaceAll(clean, "\r\n", "\n")
 	clean = strings.ReplaceAll(clean, "\r", "\n")
@@ -101,7 +142,7 @@ func ChunkText(text string, opts ChunkOptions) []Chunk {
 		return []Chunk{{
 			Index: 0,
 			Text:  clean,
-			Hash:  ContentHash(clean),
+			Hash:  contentHashWithTag(hashTag, clean),
 		}}
 	}
 
@@ -126,7 +167,7 @@ func ChunkText(text string, opts ChunkOptions) []Chunk {
 			chunks = append(chunks, Chunk{
 				Index: len(chunks),
 				Text:  part,
-				Hash:  ContentHash(part),
+				Hash:  contentHashWithTag(hashTag, part),
 			})
 		}
 

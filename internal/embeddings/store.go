@@ -272,6 +272,10 @@ func validateSimilarityFloor(floor float64) error {
 	return nil
 }
 
+func similarityFloorsEqual(a, b float64) bool {
+	return math.Abs(a-b) <= 1e-9
+}
+
 // GetRuntimeState reads the singleton embedding_runtime_state row. When no row
 // exists yet (or on pre-embeddings migration upgrade fixtures), it returns a
 // disabled zero RuntimeState.
@@ -392,12 +396,21 @@ func (s *Store) EnsureBuildingIndex(ctx context.Context, spec IndexSpec) (Index,
 			return err
 		}
 		if ok {
-			if err := ensureVecTableAndTriggerTx(ctx, dbtx, existing.ID, existing.VecTableName, existing.Dimensions); err != nil {
+			if similarityFloorsEqual(existing.SimilarityFloor, spec.SimilarityFloor) {
+				if err := ensureVecTableAndTriggerTx(ctx, dbtx, existing.ID, existing.VecTableName, existing.Dimensions); err != nil {
+					return err
+				}
+				out = existing
+				created = false
+				return nil
+			}
+			// Stale building index for the same (model, dimensions, quantization)
+			// has an outdated similarity floor (for example an interrupted Stage 1
+			// build superseded by a per-model profile); drop it cleanly before
+			// creating the replacement building index.
+			if err := dropIndexTx(ctx, dbtx, existing.ID, now); err != nil {
 				return err
 			}
-			out = existing
-			created = false
-			return nil
 		}
 
 		placeholder := "pending_" + uuid.NewString()
@@ -742,6 +755,10 @@ func (s *Store) HasContentChunks(ctx context.Context, indexID int64, workspaceID
 // Returns (true, nil) if chunks existed and the reference was upserted, or
 // (false, nil) if no chunks exist for contentHash yet.
 func (s *Store) LinkExistingContent(ctx context.Context, indexID int64, workspaceID string, kind ItemKind, itemID, contentHash string) (bool, error) {
+	return s.linkExistingContentWithProfile(ctx, nil, indexID, workspaceID, kind, itemID, contentHash)
+}
+
+func (s *Store) linkExistingContentWithProfile(ctx context.Context, profile *ModelProfile, indexID int64, workspaceID string, kind ItemKind, itemID, contentHash string) (bool, error) {
 	if !kind.Valid() {
 		return false, fmt.Errorf("%w: %q", ErrInvalidItemKind, kind)
 	}
@@ -788,7 +805,11 @@ func (s *Store) LinkExistingContent(ctx context.Context, indexID int64, workspac
 				return nil
 			}
 		} else if kind == ItemKindMail {
-			state, err := isMailEligibleTx(ctx, dbtx, workspaceID, itemID, contentHash)
+			effectiveProfile := ResolveModelProfile(idx.Model)
+			if profile != nil {
+				effectiveProfile = *profile
+			}
+			state, err := isMailEligibleTx(ctx, dbtx, effectiveProfile, workspaceID, itemID, contentHash)
 			if err != nil {
 				return err
 			}
@@ -839,6 +860,10 @@ func (s *Store) LinkExistingContent(ctx context.Context, indexID int64, workspac
 // pointed to a different contentHash that has no other references, the old
 // chunks and their vec0 rows are removed in the same transaction.
 func (s *Store) UpsertItemChunks(ctx context.Context, indexID int64, workspaceID string, kind ItemKind, itemID, contentHash string, chunks []ChunkInput) error {
+	return s.upsertItemChunksWithProfile(ctx, nil, indexID, workspaceID, kind, itemID, contentHash, chunks)
+}
+
+func (s *Store) upsertItemChunksWithProfile(ctx context.Context, profile *ModelProfile, indexID int64, workspaceID string, kind ItemKind, itemID, contentHash string, chunks []ChunkInput) error {
 	if !kind.Valid() {
 		return fmt.Errorf("%w: %q", ErrInvalidItemKind, kind)
 	}
@@ -899,7 +924,11 @@ func (s *Store) UpsertItemChunks(ctx context.Context, indexID int64, workspaceID
 				return PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID})
 			}
 		} else if kind == ItemKindMail {
-			state, err := isMailEligibleTx(ctx, dbtx, workspaceID, itemID, contentHash)
+			effectiveProfile := ResolveModelProfile(idx.Model)
+			if profile != nil {
+				effectiveProfile = *profile
+			}
+			state, err := isMailEligibleTx(ctx, dbtx, effectiveProfile, workspaceID, itemID, contentHash)
 			if err != nil {
 				return err
 			}
@@ -2284,7 +2313,7 @@ const (
 	mailContentMismatch
 )
 
-func isMailEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, itemID, expectedContentHash string) (mailEligibility, error) {
+func isMailEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, profile ModelProfile, workspaceID, itemID, expectedContentHash string) (mailEligibility, error) {
 	var (
 		subject     string
 		textBody    string
@@ -2312,7 +2341,7 @@ func isMailEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, itemI
 	if bodyFetched == 0 || isDraft != 0 || folderRole == "drafts" {
 		return mailIneligible, nil
 	}
-	currentHash, ok := MailContentHash(subject, textBody, snippet)
+	currentHash, ok := MailContentHashForProfile(profile, subject, textBody, snippet)
 	if !ok {
 		return mailIneligible, nil
 	}

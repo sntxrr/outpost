@@ -148,3 +148,92 @@ func TestExcerptNormalizesWhitespaceAndRespectsRuneBudget(t *testing.T) {
 		t.Fatalf("short Excerpt = %q, want %q", short, "compact text")
 	}
 }
+
+func TestProfileChunkingAndHashCompatibility(t *testing.T) {
+	t.Parallel()
+
+	sample := "Steve suggested trying Ripgrep for fast code search across repositories."
+
+	// EmbeddingGemma must keep Stage 1 ContentHash and ChunkHash byte-identical
+	// so existing indexes do not re-embed on upgrade.
+	gemmaProfile := embeddings.ResolveModelProfile("embeddinggemma-300M-Q8_0.gguf")
+	if got, want := embeddings.ContentHashForProfile(gemmaProfile, sample), embeddings.ContentHash(sample); got != want {
+		t.Fatalf("EmbeddingGemma ContentHashForProfile = %q, want byte-identical %q", got, want)
+	}
+	gemmaChunks := embeddings.ChunkTextForProfile(gemmaProfile, sample)
+	defaultChunks := embeddings.ChunkText(sample, embeddings.DefaultChunkOptions())
+	if len(gemmaChunks) != len(defaultChunks) || gemmaChunks[0] != defaultChunks[0] {
+		t.Fatalf("EmbeddingGemma ChunkTextForProfile = %+v, want %+v", gemmaChunks, defaultChunks)
+	}
+
+	// Non-default profiles mix profile tags into ContentHash and Chunk.Hash so
+	// prompt or chunk-budget changes invalidate cached hashes cleanly.
+	nomicProfile := embeddings.ResolveModelProfile("nomic-embed-text-v1.5.Q8_0.gguf")
+	bgeProfile := embeddings.ResolveModelProfile("bge-small-en-v1.5-q8_0.gguf")
+	minilmProfile := embeddings.ResolveModelProfile("all-MiniLM-L6-v2-Q8_0.gguf")
+
+	hGemma := embeddings.ContentHashForProfile(gemmaProfile, sample)
+	hNomic := embeddings.ContentHashForProfile(nomicProfile, sample)
+	hBGE := embeddings.ContentHashForProfile(bgeProfile, sample)
+	hMiniLM := embeddings.ContentHashForProfile(minilmProfile, sample)
+	if hNomic == hGemma || hBGE == hGemma || hMiniLM == hGemma || hNomic == hBGE || hBGE == hMiniLM {
+		t.Fatalf("expected distinct profile hashes: gemma=%s nomic=%s bge=%s minilm=%s", hGemma, hNomic, hBGE, hMiniLM)
+	}
+
+	// Nomic chunks must retain raw unprefixed Text so excerpts never store search_document:.
+	nomicChunks := embeddings.ChunkTextForProfile(nomicProfile, sample)
+	if len(nomicChunks) != 1 || nomicChunks[0].Text != sample {
+		t.Fatalf("Nomic ChunkTextForProfile text = %+v, want raw %q", nomicChunks, sample)
+	}
+	if nomicChunks[0].Hash != hNomic {
+		t.Fatalf("Nomic chunk hash = %q, want %q", nomicChunks[0].Hash, hNomic)
+	}
+
+	// 512-token models cap chunk length below the 2048-token default on long prose and CJK.
+	longProse := strings.Repeat("semantic search chunking boundary verification ", 32) // ~1500 chars
+	if got2048 := embeddings.ChunkTextForProfile(gemmaProfile, longProse); len(got2048) != 1 {
+		t.Fatalf("2048-token model chunk count = %d, want 1", len(got2048))
+	}
+	for _, p := range []embeddings.ModelProfile{bgeProfile, minilmProfile} {
+		chunks := embeddings.ChunkTextForProfile(p, longProse)
+		if len(chunks) < 2 {
+			t.Fatalf("%s produced %d chunks for 1500-char prose, want >= 2", p.Name, len(chunks))
+		}
+		for i, ch := range chunks {
+			if n := len([]rune(ch.Text)); n > embeddings.SmallContextMaxChunkChars {
+				t.Errorf("%s chunk %d len = %d runes, exceeds %d", p.Name, i, n, embeddings.SmallContextMaxChunkChars)
+			}
+			if len(ch.Text) > embeddings.SmallContextMaxChunkBytes {
+				t.Errorf("%s chunk %d bytes = %d, exceeds %d", p.Name, i, len(ch.Text), embeddings.SmallContextMaxChunkBytes)
+			}
+			if ch.Hash != embeddings.ContentHashForProfile(p, ch.Text) {
+				t.Errorf("%s chunk %d hash mismatch", p.Name, i)
+			}
+		}
+
+		cjk := strings.Repeat("日本語テスト", 120) // 720 runes, 2160 UTF-8 bytes
+		cjkChunks := embeddings.ChunkTextForProfile(p, cjk)
+		if len(cjkChunks) < 4 {
+			t.Fatalf("%s produced %d chunks for 2160-byte CJK, want >= 4", p.Name, len(cjkChunks))
+		}
+		for i, ch := range cjkChunks {
+			if !utf8.ValidString(ch.Text) || len(ch.Text) > embeddings.SmallContextMaxChunkBytes {
+				t.Errorf("%s cjk chunk %d invalid or exceeds %d bytes (len=%d)", p.Name, i, embeddings.SmallContextMaxChunkBytes, len(ch.Text))
+			}
+		}
+
+		// Punctuation-heavy Markdown tables and URLs tokenize near ~1 token/char
+		// under BERT WordPiece; chunks must stay <= 460 chars/bytes so they fit
+		// inside the 512-token budget.
+		densePunct := strings.Repeat("|---|---|===|https://example.test/a?b=1&c=2|", 25)
+		punctChunks := embeddings.ChunkTextForProfile(p, densePunct)
+		if len(punctChunks) < 3 {
+			t.Fatalf("%s produced %d chunks for dense punctuation, want >= 3", p.Name, len(punctChunks))
+		}
+		for i, ch := range punctChunks {
+			if n := len([]rune(ch.Text)); n > embeddings.SmallContextMaxChunkChars || len(ch.Text) > embeddings.SmallContextMaxChunkBytes {
+				t.Errorf("%s punct chunk %d = (%d runes, %d bytes), exceeds %d", p.Name, i, n, len(ch.Text), embeddings.SmallContextMaxChunkChars)
+			}
+		}
+	}
+}
