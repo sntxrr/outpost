@@ -2,9 +2,11 @@ import { availableParallelism } from 'node:os';
 import { defineConfig } from '@playwright/test';
 
 // Each scenario starts its own Outpost instance on an OS-assigned port with a
-// fresh data directory, so files can run side by side. PLAYWRIGHT_WORKERS
+// fresh data directory, so files can run side by side. Each worker runs both
+// Chromium and an `outpost serve` process, so default to half the logical CPUs
+// (clamped to 1–8) to avoid oversubscribing small CI runners. PLAYWRIGHT_WORKERS
 // overrides how many run at once.
-const defaultWorkers = Math.min(8, Math.max(4, Math.floor(availableParallelism() / 2)));
+const defaultWorkers = Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2)));
 const workers = Number(process.env.PLAYWRIGHT_WORKERS || defaultWorkers);
 if (!Number.isInteger(workers) || workers < 1) {
   throw new Error('PLAYWRIGHT_WORKERS must be a positive whole number, got ' + JSON.stringify(process.env.PLAYWRIGHT_WORKERS));

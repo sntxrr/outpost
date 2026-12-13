@@ -184,7 +184,13 @@ jobs:
           key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
       # --with-deps installs Chromium's system libraries with apt.
       - run: make preflight-setup PLAYWRIGHT_INSTALL_FLAGS=--with-deps
+      # Each worker runs both Chromium and an outpost serve process. Pinned
+      # explicitly to 2 for 4-vCPU ubuntu-latest runners (matching
+      # playwright.config.ts's default on 4 CPUs); raise if moving to larger
+      # runners.
       - run: make ci-e2e SHARD=${{ matrix.slice }}/6
+        env:
+          PLAYWRIGHT_WORKERS: 2
       - name: Upload browser diagnostics
         if: failure()
         uses: actions/upload-artifact@v7

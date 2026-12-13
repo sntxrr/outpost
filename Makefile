@@ -273,9 +273,11 @@ ci-contract: ci-contract-checks
 	npm --prefix web run test:e2e
 
 # The contract check's two halves, run side by side: these checks, and the
-# Chromium scenarios (ci-e2e).
+# Chromium scenarios (ci-e2e). Cap script-test parallelism to the host's CPU
+# count (at most 8) so 4-vCPU CI runners are not oversubscribed.
+CONTRACT_JOBS = $(shell (nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null) | awk '{n=int($$1); if (n<1) n=4; if (n>8) n=8; print n} END {if (NR==0) print 4}')
 ci-contract-checks:
-	$(MAKE) -j8 check-interop-scripts \
+	$(MAKE) -j$(CONTRACT_JOBS) check-interop-scripts \
 		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
 		test-check-binary test-check-new-tests
