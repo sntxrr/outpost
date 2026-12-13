@@ -190,7 +190,7 @@ export function ComposeSheet({
     [calendarsQueryResult.data, prefs?.calendar_default_id],
   );
   const zone = userTimeZone(prefs?.calendar_timezone);
-  const timeFormat = prefs?.calendar_time_format ?? '12h';
+  const timeFormat = prefs?.calendar_time_format;
   const maxFileBytes = capabilities?.limits.max_simple_upload_bytes ?? 0;
   // Set while the User is asked to confirm that plain text drops formatting.
   const [plainWarning, setPlainWarning] = useState<{ images: boolean } | null>(null);
@@ -201,6 +201,10 @@ export function ComposeSheet({
   const inviteBaselineRef = useRef<MailDraftCalendarInvite | null>(
     session.seed.startWithInvite && !session.seed.calendarInvite ? fields.calendarInvite : null,
   );
+  const inviteTimingErrorRef = useRef<string | null>(null);
+  const handleInviteTimingValidity = useCallback((error: string | null) => {
+    inviteTimingErrorRef.current = error;
+  }, []);
   const userEditedInviteRef = useRef(false);
   const syncedStartWithInviteRef = useRef(!session.seed.startWithInvite || session.seed.calendarInvite !== undefined);
   // A reply or reopened draft keeps the account it started from. If that
@@ -572,6 +576,9 @@ export function ComposeSheet({
     if (uploading.current > 0) return setStatus({ text: 'Wait for the files to finish attaching.', error: true });
     if (invalid) return setStatus({ text: `${invalid} is not an email address.`, error: true });
     if (message.calendarInvite) {
+      if (inviteTimingErrorRef.current) {
+        return setStatus({ text: inviteTimingErrorRef.current, error: true });
+      }
       const inviteError = validateCalendarInviteForSend(message.calendarInvite, {
         to: message.to,
         cc: message.cc,
@@ -959,6 +966,7 @@ export function ComposeSheet({
   const clearCalendarInvite = useCallback((restoreFocus = false) => {
     setRemoveInviteWarning(false);
     inviteBaselineRef.current = null;
+    inviteTimingErrorRef.current = null;
     userEditedInviteRef.current = false;
     update({ calendarInvite: null });
     if (restoreFocus) {
@@ -1135,6 +1143,7 @@ export function ComposeSheet({
           disabled={busy}
           removeButtonRef={inviteRemoveBtnRef}
           onRetryCalendars={() => void calendarsQueryResult.refetch()}
+          onTimingValidityChange={handleInviteTimingValidity}
           onChange={updateCalendarInvite}
           onRemove={requestRemoveInvite}
         />

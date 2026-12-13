@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { CalendarResource } from '../../calendar/dates';
 import {
+  combineInviteWallDateTime,
   defaultCalendarInvite,
   formatInviteSummary,
   hasFilledInviteDetails,
   shiftInviteStart,
+  splitInviteWallDateTime,
   toggleInviteAllDay,
   validateCalendarInviteForSend,
   validateConferenceURL,
@@ -173,7 +175,38 @@ describe('invite-strip helpers', () => {
       ),
     ).toContain('Work');
     expect(
+      formatInviteSummary(
+        { start: '2026-12-10T11:00:15', end: '2026-12-10T12:00:45', all_day: false },
+        'Work',
+        '24h',
+      ),
+    ).toContain('11:00:15–12:00:45');
+    expect(
       formatInviteSummary({ start: '2026-12-10', end: '2026-12-11', all_day: true }, 'Personal'),
     ).toContain('All day');
+  });
+
+  it('splits and combines invite wall-clock values while preserving non-zero seconds and rolling 24:00 to next day', () => {
+    expect(splitInviteWallDateTime('2027-02-10T10:15:00')).toEqual({ date: '2027-02-10', time: '10:15' });
+    expect(splitInviteWallDateTime('2027-02-10T10:15:30')).toEqual({ date: '2027-02-10', time: '10:15:30' });
+    expect(splitInviteWallDateTime('2027-02-10')).toEqual({ date: '2027-02-10', time: '' });
+    expect(splitInviteWallDateTime('')).toEqual({ date: '', time: '' });
+
+    expect(combineInviteWallDateTime('2027-02-10', '10:15')).toBe('2027-02-10T10:15:00');
+    expect(combineInviteWallDateTime('2027-02-10', '10:15:30')).toBe('2027-02-10T10:15:30');
+    expect(combineInviteWallDateTime('2027-02-10', '24:00')).toBe('2027-02-11T00:00:00');
+    expect(combineInviteWallDateTime('2027-02-10', '', '09:00')).toBe('2027-02-10T09:00:00');
+    expect(combineInviteWallDateTime('', '10:15')).toBe('');
+
+    const withSeconds: MailDraftCalendarInvite = {
+      calendar_id: 'cal_local',
+      start: '2027-02-10T10:15:30',
+      end: '2027-02-10T11:45:45',
+      all_day: false,
+      timezone: 'America/New_York',
+    };
+    const shiftedDate = shiftInviteStart(withSeconds, combineInviteWallDateTime('2027-02-12', '10:15:30'));
+    expect(shiftedDate.start).toBe('2027-02-12T10:15:30');
+    expect(shiftedDate.end).toBe('2027-02-12T11:45:45');
   });
 });

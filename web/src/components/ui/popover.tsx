@@ -24,8 +24,10 @@
  * for anything larger than a short form.
  */
 import { Popover as BasePopover } from '@base-ui/react/popover';
-import { useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
 import './popover.css';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 type Anchor = DOMRect | Element | (() => DOMRect | Element | null | undefined);
 
@@ -81,27 +83,38 @@ export function Popover({
   const triggerRef = useRef<HTMLElement | null>(null);
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null);
   const [inTopLayer, setInTopLayer] = useState(false);
+  const [modalDialogEl, setModalDialogEl] = useState<HTMLElement | null>(null);
 
-  useLayoutEffect(() => {
+  const resolveAnchorElement = () =>
+    triggerRef.current ??
+    (anchor instanceof Element
+      ? anchor
+      : typeof anchor === 'function'
+        ? (() => {
+            const target = anchor();
+            return target instanceof Element ? target : null;
+          })()
+        : null) ??
+    opener.current;
+
+  // When rendered inside a native modal <dialog>, portal inside that <dialog> so the
+  // popup stays outside the browser's modal inert subtree and receives pointer events.
+  useIsomorphicLayoutEffect(() => {
+    const dialog = resolveAnchorElement()?.closest('dialog:modal');
+    setModalDialogEl(dialog instanceof HTMLElement ? dialog : null);
+  }, [anchor, isOpen]);
+
+  useIsomorphicLayoutEffect(() => {
     if (!portalEl || typeof portalEl.showPopover !== 'function') {
       setInTopLayer(false);
       return;
     }
-    const resolvedAnchor =
-      triggerRef.current ??
-      (anchor instanceof Element
-        ? anchor
-        : typeof anchor === 'function'
-          ? (() => {
-              const target = anchor();
-              return target instanceof Element ? target : null;
-            })()
-          : null) ??
-      opener.current;
+    const resolvedAnchor = resolveAnchorElement();
     // Promote ONLY when this Popover's own trigger/anchor sits inside an open
-    // top-layer surface (such as the docked Compose <dialog popover="manual">),
-    // so ordinary Popovers elsewhere in the app stay in the normal stacking
-    // context and never cover their own nested Menus or Tooltips.
+    // top-layer surface (such as the docked Compose <dialog popover="manual">
+    // or a native modal <dialog>), so ordinary Popovers elsewhere in the app
+    // stay in the normal stacking context and never cover their own nested
+    // Menus or Tooltips.
     if (!resolvedAnchor?.closest(':popover-open, dialog:modal')) {
       setInTopLayer(false);
       return;
@@ -124,14 +137,14 @@ export function Popover({
       portalEl.removeAttribute('popover');
       setInTopLayer(false);
     };
-  }, [anchor, portalEl]);
+  }, [anchor, portalEl, modalDialogEl]);
 
   const positioned = useMemo(() => virtualAnchor(anchor), [anchor]);
   const close = () => setOpen(false, { reason: 'close-press' });
   return (
     <BasePopover.Root open={isOpen} onOpenChange={setOpen}>
       {trigger && <BasePopover.Trigger ref={(node: HTMLElement | null) => { triggerRef.current = node; }} render={trigger} />}
-      <BasePopover.Portal ref={setPortalEl}>
+      <BasePopover.Portal ref={setPortalEl} container={modalDialogEl ?? undefined}>
         <BasePopover.Positioner className="popover-positioner" side={side} align={align} sideOffset={6}
           positionMethod={inTopLayer ? 'fixed' : undefined} anchor={positioned} collisionPadding={8}>
           <BasePopover.Popup className={'popover' + (className ? ' ' + className : '')} aria-label={title ? undefined : label}

@@ -1,11 +1,9 @@
 import { Calendar, ChevronDown, ChevronUp, CircleAlert, Video, X } from 'lucide-react';
-import { useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   addDays,
   createCalendarClock,
   formatDate,
-  formatMinutes,
-  wallMinutes,
   type CalendarResource,
   type TimeFormat,
 } from '../../calendar/dates';
@@ -15,6 +13,11 @@ import { nextWholeHourRange } from '../../calendar/quick-time';
 import { RecurrenceEditor, type RecurrenceRule } from '../../calendar/recurrence-editor';
 import { TimeZoneField } from '../../calendar/time-zone-field';
 import { calendarTimeZones } from '../../calendar/time-zones';
+import { DatePicker } from '../../components/ui/date-picker';
+import { TimeCombobox } from '../../components/ui/time-combobox';
+import { isValidCivilDate } from '../../lib/civil-date';
+import { clockTimeToMinutes, formatClockTimeValue, normalizeClockTimeValue } from '../../lib/clock-time';
+import { useDateTimePreferences } from '../../lib/date-time';
 import type { MailDraftCalendarInvite } from './drafts';
 import './invite-strip.css';
 
@@ -23,8 +26,31 @@ function normalizeWall(value: string, allDay: boolean): string {
   return value.length === 16 ? `${value}:00` : value;
 }
 
-function secondsStep(allDay: boolean, value: string): number | undefined {
-  return allDay || /T\d\d:\d\d(:00)?$/.test(value) ? undefined : 1;
+/** Splits a timed or all-day invite wall-clock string into civil date (`YYYY-MM-DD`) and canonical clock time (`HH:MM` or `HH:MM:SS` for non-zero seconds). */
+export function splitInviteWallDateTime(value: string): { date: string; time: string } {
+  const trimmed = value.trim();
+  const dateCandidate = trimmed.slice(0, 10);
+  const date = isValidCivilDate(dateCandidate) ? dateCandidate : '';
+  if (trimmed.length <= 10 || trimmed[10] !== 'T') {
+    return { date, time: '' };
+  }
+  return { date, time: normalizeClockTimeValue(trimmed.slice(11)) };
+}
+
+/**
+ * Combines a civil date (`YYYY-MM-DD`) and canonical `TimeCombobox` value (`HH:MM`, `HH:MM:SS`, or `24:00`)
+ * into a strict API wall-clock string (`YYYY-MM-DDTHH:MM:SS`), preserving non-zero seconds and rolling
+ * `24:00` onto the next day at `00:00:00`.
+ */
+export function combineInviteWallDateTime(date: string, time: string, fallbackTime = '09:00'): string {
+  if (!isValidCivilDate(date)) return '';
+  const normalized = normalizeClockTimeValue(time, { allowMidnightEnd: true })
+    || normalizeClockTimeValue(fallbackTime);
+  if (!normalized) return '';
+  if (normalized === '24:00') {
+    return `${addDays(date, 1)}T00:00:00`;
+  }
+  return normalized.length === 5 ? `${date}T${normalized}:00` : `${date}T${normalized}`;
 }
 
 function safeClock(timezone: string) {
@@ -237,12 +263,16 @@ export function formatInviteSummary(
       const startDay = formatDate(start.slice(0, 10), { month: 'short', day: 'numeric' });
       if (invite.all_day) {
         parts.push(`${startDay} · All day`);
-      } else if (start.length >= 16) {
-        const startTime = formatMinutes(wallMinutes(start), timeFormat);
-        const endTime = end.length >= 16 ? formatMinutes(wallMinutes(end), timeFormat) : '';
-        parts.push(endTime ? `${startDay} · ${startTime}–${endTime}` : `${startDay} · ${startTime}`);
       } else {
-        parts.push(startDay);
+        const startClock = splitInviteWallDateTime(start).time;
+        const endClock = splitInviteWallDateTime(end).time;
+        if (startClock) {
+          const startTime = formatClockTimeValue(startClock, timeFormat);
+          const endTime = endClock ? formatClockTimeValue(endClock, timeFormat) : '';
+          parts.push(endTime ? `${startDay} · ${startTime}–${endTime}` : `${startDay} · ${startTime}`);
+        } else {
+          parts.push(startDay);
+        }
       }
     } catch {
       parts.push(start.slice(0, 10));
@@ -273,11 +303,12 @@ export function InviteStrip({
   calendars,
   calendarsState,
   defaultTimezone,
-  timeFormat = '12h',
+  timeFormat,
   recurrenceKey,
   disabled,
   removeButtonRef,
   onRetryCalendars,
+  onTimingValidityChange,
   onChange,
   onRemove,
 }: {
@@ -290,13 +321,30 @@ export function InviteStrip({
   disabled?: boolean;
   removeButtonRef?: RefObject<HTMLButtonElement | null>;
   onRetryCalendars?: () => void;
+  onTimingValidityChange?: (error: string | null) => void;
   onChange: (next: MailDraftCalendarInvite) => void;
   onRemove: () => void;
 }) {
   const id = useId();
+  const dateTimePrefs = useDateTimePreferences();
+  const resolvedTimeFormat = timeFormat ?? dateTimePrefs.timeFormat;
   const [collapsed, setCollapsed] = useState(false);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [timeError, setTimeError] = useState<string | null>(null);
+  const startTimeErrorRef = useRef('');
+  const endTimeErrorRef = useRef('');
+
+  const reportTimingValidity = (nextStartError: string, nextEndError: string) => {
+    startTimeErrorRef.current = nextStartError;
+    endTimeErrorRef.current = nextEndError;
+    onTimingValidityChange?.(nextStartError || nextEndError || null);
+  };
+
+  useEffect(() => {
+    return () => {
+      onTimingValidityChange?.(null);
+    };
+  }, [onTimingValidityChange]);
 
   const allDay = Boolean(invite.all_day);
   const start = invite.start ?? '';
@@ -304,6 +352,9 @@ export function InviteStrip({
   const timezone = invite.timezone ?? '';
   const location = invite.location ?? '';
   const conferenceURL = invite.conference_url ?? '';
+
+  const latestTimingRef = useRef({ start, end, allDay });
+  latestTimingRef.current = { start, end, allDay };
 
   const lastValidDurationRef = useRef<{ allDay: boolean; duration: number } | undefined>(undefined);
   const currentDuration = validEventDuration(start, end, allDay);
@@ -325,9 +376,13 @@ export function InviteStrip({
   }, [defaultTimezone, timezone]);
 
   const chosenCalendar = calendars.find((cal) => cal.id === invite.calendar_id);
-  const summary = formatInviteSummary(invite, chosenCalendar?.name, timeFormat);
+  const summary = formatInviteSummary(invite, chosenCalendar?.name, resolvedTimeFormat);
   const hasVideoLink = Boolean(safeHttpURL(conferenceURL));
-  const dateType = allDay ? 'date' : 'datetime-local';
+  const todayInZone = safeClock(timezone || defaultTimezone).clock.wallClock(new Date()).slice(0, 10);
+  const startParts = splitInviteWallDateTime(start);
+  const endParts = splitInviteWallDateTime(end);
+  const sameDay = !allDay && Boolean(startParts.date && endParts.date && startParts.date === endParts.date);
+  const startMinutes = !allDay && startParts.time ? clockTimeToMinutes(startParts.time) : undefined;
   const bodyID = `${id}-body`;
   const urlErrorID = `${id}-url-error`;
   const timeErrorID = `${id}-time-error`;
@@ -338,7 +393,10 @@ export function InviteStrip({
       ? lastValidDurationRef.current.duration
       : undefined;
     const next = shiftInviteStart(invite, rawValue, preserved);
-    if (timeError && validEventDuration(next.start ?? '', next.end ?? '', allDay) !== undefined) {
+    const nextStart = next.start ?? '';
+    const nextEnd = next.end ?? '';
+    latestTimingRef.current = { start: nextStart, end: nextEnd, allDay };
+    if (timeError && validEventDuration(nextStart, nextEnd, allDay) !== undefined) {
       setTimeError(null);
     }
     onChange(next);
@@ -346,16 +404,24 @@ export function InviteStrip({
 
   function handleEndChange(rawValue: string) {
     const nextEnd = normalizeWall(rawValue, allDay);
-    if (timeError && validEventDuration(start, nextEnd, allDay) !== undefined) {
+    latestTimingRef.current = { start, end: nextEnd, allDay };
+    if (start && nextEnd) {
+      if (validEventDuration(start, nextEnd, allDay) === undefined) {
+        setTimeError(allDay ? 'The end date must be after the start date.' : 'The end time must be after the start time.');
+      } else {
+        setTimeError(null);
+      }
+    } else if (timeError) {
       setTimeError(null);
     }
     onChange({ ...invite, end: nextEnd });
   }
 
   function handleTimingBlur() {
-    if (!start || !end) return;
-    if (validEventDuration(start, end, allDay) === undefined) {
-      setTimeError(allDay ? 'The end date must be after the start date.' : 'The end time must be after the start time.');
+    const { start: currentStart, end: currentEnd, allDay: currentAllDay } = latestTimingRef.current;
+    if (!currentStart || !currentEnd) return;
+    if (validEventDuration(currentStart, currentEnd, currentAllDay) === undefined) {
+      setTimeError(currentAllDay ? 'The end date must be after the start date.' : 'The end time must be after the start time.');
     } else {
       setTimeError(null);
     }
@@ -453,47 +519,178 @@ export function InviteStrip({
               disabled={disabled}
               onChange={(event) => {
                 setTimeError(null);
-                onChange(toggleInviteAllDay(invite, event.currentTarget.checked, defaultTimezone, new Date(), lastTimedRef.current));
+                reportTimingValidity('', '');
+                const toggled = toggleInviteAllDay(invite, event.currentTarget.checked, defaultTimezone, new Date(), lastTimedRef.current);
+                latestTimingRef.current = {
+                  start: toggled.start ?? '',
+                  end: toggled.end ?? '',
+                  allDay: Boolean(toggled.all_day),
+                };
+                onChange(toggled);
               }}
             />
             <span>All day</span>
           </label>
         </div>
 
-        <div className="compose-invite-grid">
-          <div className="compose-invite-field">
-            <label className="compose-invite-label" htmlFor={`${id}-start`}>Start</label>
-            <input
-              id={`${id}-start`}
-              className="compose-invite-control"
-              type={dateType}
-              step={secondsStep(allDay, start)}
-              value={start}
-              disabled={disabled}
-              aria-invalid={timeError ? 'true' : 'false'}
-              aria-describedby={timeError ? timeErrorID : undefined}
-              onChange={(event) => handleStartChange(event.currentTarget.value)}
-              onBlur={handleTimingBlur}
-            />
+        {allDay ? (
+          <div className="compose-invite-grid">
+            <div className="compose-invite-field">
+              <label id={`${id}-start-date-label`} className="compose-invite-label" htmlFor={`${id}-start-date`}>
+                Start date
+              </label>
+              <DatePicker
+                id={`${id}-start-date`}
+                label="Start date"
+                labelledBy={`${id}-start-date-label`}
+                value={startParts.date}
+                today={todayInZone}
+                dateFormat={dateTimePrefs.dateFormat}
+                weekStart={dateTimePrefs.weekStart}
+                size="compact"
+                disabled={disabled}
+                invalid={Boolean(timeError)}
+                describedBy={timeError ? timeErrorID : undefined}
+                testID="compose-invite-start-date"
+                onChange={(nextDate) => handleStartChange(nextDate)}
+                onBlur={handleTimingBlur}
+              />
+            </div>
+            <div className="compose-invite-field">
+              <label id={`${id}-end-date-label`} className="compose-invite-label" htmlFor={`${id}-end-date`}>
+                End date
+              </label>
+              <DatePicker
+                id={`${id}-end-date`}
+                label="End date"
+                labelledBy={`${id}-end-date-label`}
+                value={endParts.date}
+                today={todayInZone}
+                dateFormat={dateTimePrefs.dateFormat}
+                weekStart={dateTimePrefs.weekStart}
+                size="compact"
+                disabled={disabled}
+                invalid={Boolean(timeError)}
+                describedBy={[allDayHintID, timeError ? timeErrorID : ''].filter(Boolean).join(' ') || undefined}
+                testID="compose-invite-end-date"
+                onChange={(nextDate) => handleEndChange(nextDate)}
+                onBlur={handleTimingBlur}
+              />
+            </div>
           </div>
-          <div className="compose-invite-field">
-            <label className="compose-invite-label" htmlFor={`${id}-end`}>End</label>
-            <input
-              id={`${id}-end`}
-              className="compose-invite-control"
-              type={dateType}
-              step={secondsStep(allDay, end)}
-              value={end}
-              disabled={disabled}
-              aria-invalid={timeError ? 'true' : 'false'}
-              aria-describedby={
-                [allDay ? allDayHintID : '', timeError ? timeErrorID : ''].filter(Boolean).join(' ') || undefined
-              }
-              onChange={(event) => handleEndChange(event.currentTarget.value)}
-              onBlur={handleTimingBlur}
-            />
+        ) : (
+          <div className="compose-invite-timing">
+            <div className="compose-invite-datetime-row">
+              <div className="compose-invite-field">
+                <label id={`${id}-start-date-label`} className="compose-invite-label" htmlFor={`${id}-start-date`}>
+                  Start date
+                </label>
+                <DatePicker
+                  id={`${id}-start-date`}
+                  label="Start date"
+                  labelledBy={`${id}-start-date-label`}
+                  value={startParts.date}
+                  today={todayInZone}
+                  dateFormat={dateTimePrefs.dateFormat}
+                  weekStart={dateTimePrefs.weekStart}
+                  size="compact"
+                  disabled={disabled}
+                  invalid={Boolean(timeError)}
+                  describedBy={timeError ? timeErrorID : undefined}
+                  testID="compose-invite-start-date"
+                  onChange={(nextDate) => {
+                    const nextWall = combineInviteWallDateTime(nextDate, startParts.time, '09:00');
+                    if (nextWall) handleStartChange(nextWall);
+                  }}
+                  onBlur={handleTimingBlur}
+                />
+              </div>
+              <div className="compose-invite-field">
+                <label className="compose-invite-label" htmlFor={`${id}-start-time`}>
+                  Start time
+                </label>
+                <TimeCombobox
+                  id={`${id}-start-time`}
+                  popupLabel="Start time options"
+                  value={startParts.time}
+                  timeFormat={resolvedTimeFormat}
+                  stepMinutes={30}
+                  required
+                  size="compact"
+                  disabled={disabled}
+                  invalid={Boolean(timeError)}
+                  describedBy={timeError ? timeErrorID : undefined}
+                  testID="compose-invite-start-time"
+                  onValidityChange={(valid, errorMessage) => {
+                    reportTimingValidity(valid ? '' : errorMessage, endTimeErrorRef.current);
+                  }}
+                  onChange={(nextTime) => {
+                    const baseDate = startParts.date || todayInZone;
+                    const nextWall = combineInviteWallDateTime(baseDate, nextTime, '09:00');
+                    if (nextWall) handleStartChange(nextWall);
+                  }}
+                  onBlur={handleTimingBlur}
+                />
+              </div>
+            </div>
+            <div className="compose-invite-datetime-row">
+              <div className="compose-invite-field">
+                <label id={`${id}-end-date-label`} className="compose-invite-label" htmlFor={`${id}-end-date`}>
+                  End date
+                </label>
+                <DatePicker
+                  id={`${id}-end-date`}
+                  label="End date"
+                  labelledBy={`${id}-end-date-label`}
+                  value={endParts.date}
+                  today={todayInZone}
+                  dateFormat={dateTimePrefs.dateFormat}
+                  weekStart={dateTimePrefs.weekStart}
+                  size="compact"
+                  disabled={disabled}
+                  invalid={Boolean(timeError)}
+                  describedBy={timeError ? timeErrorID : undefined}
+                  testID="compose-invite-end-date"
+                  onChange={(nextDate) => {
+                    const nextWall = combineInviteWallDateTime(nextDate, endParts.time, '10:00');
+                    if (nextWall) handleEndChange(nextWall);
+                  }}
+                  onBlur={handleTimingBlur}
+                />
+              </div>
+              <div className="compose-invite-field">
+                <label className="compose-invite-label" htmlFor={`${id}-end-time`}>
+                  End time
+                </label>
+                <TimeCombobox
+                  id={`${id}-end-time`}
+                  popupLabel="End time options"
+                  value={endParts.time}
+                  timeFormat={resolvedTimeFormat}
+                  stepMinutes={sameDay ? 15 : 30}
+                  referenceMinutes={sameDay ? startMinutes : undefined}
+                  showDuration={sameDay}
+                  allowMidnightEnd={sameDay}
+                  required
+                  size="compact"
+                  disabled={disabled}
+                  invalid={Boolean(timeError)}
+                  describedBy={timeError ? timeErrorID : undefined}
+                  testID="compose-invite-end-time"
+                  onValidityChange={(valid, errorMessage) => {
+                    reportTimingValidity(startTimeErrorRef.current, valid ? '' : errorMessage);
+                  }}
+                  onChange={(nextTime) => {
+                    const baseDate = endParts.date || startParts.date || todayInZone;
+                    const nextWall = combineInviteWallDateTime(baseDate, nextTime, '10:00');
+                    if (nextWall) handleEndChange(nextWall);
+                  }}
+                  onBlur={handleTimingBlur}
+                />
+              </div>
+            </div>
           </div>
-        </div>
+        )}
         {allDay && (
           <small id={allDayHintID} className="compose-invite-hint">
             The end date is the first day after the event.

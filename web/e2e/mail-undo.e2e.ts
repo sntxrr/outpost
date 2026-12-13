@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { addRecipient, admin, connectLocalBridgeMailAccount, connectSendingAccount, expect, hoursAgo, post, setPreferences, test, type FakeMailServer } from './instance';
+import { addRecipient, admin, connectLocalBridgeMailAccount, connectSendingAccount, expect, hoursAgo, pickDate, pickTime, post, setPreferences, test, type FakeMailServer } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -181,8 +181,10 @@ test('Undo Send on a Mail-first meeting invite restores invite fields with zero 
 
   await addRecipient(sheet, 'samira@studio.example', 'To');
   await sheet.getByLabel('Subject', { exact: true }).fill('Undoable sync');
-  await strip.getByLabel('Start', { exact: true }).fill('2027-04-12T10:00');
-  await strip.getByLabel('End', { exact: true }).fill('2027-04-12T11:00');
+  await pickDate(strip.getByTestId('compose-invite-start-date'), '2027-04-12');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '10:00');
+  await pickDate(strip.getByTestId('compose-invite-end-date'), '2027-04-12');
+  await pickTime(strip.getByTestId('compose-invite-end-time'), '11:00');
   await strip.getByLabel('Location', { exact: true }).fill('Studio B');
   await strip.getByLabel('Video meeting link', { exact: true }).fill('https://meet.google.com/xyz-abcd-efg');
   await strip.getByRole('combobox', { name: 'Repeat', exact: true }).selectOption('daily');
@@ -198,8 +200,10 @@ test('Undo Send on a Mail-first meeting invite restores invite fields with zero 
   await expect(sheet).toBeVisible();
   await expect(strip).toBeVisible();
   await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Undoable sync');
-  await expect(strip.getByLabel('Start', { exact: true })).toHaveValue('2027-04-12T10:00');
-  await expect(strip.getByLabel('End', { exact: true })).toHaveValue('2027-04-12T11:00');
+  await expect(strip.getByTestId('compose-invite-start-date')).toHaveAttribute('data-value', '2027-04-12');
+  await expect(strip.getByTestId('compose-invite-start-time')).toHaveAttribute('data-value', '10:00');
+  await expect(strip.getByTestId('compose-invite-end-date')).toHaveAttribute('data-value', '2027-04-12');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '11:00');
   await expect(strip.getByLabel('Location', { exact: true })).toHaveValue('Studio B');
   await expect(strip.getByLabel('Video meeting link', { exact: true })).toHaveValue('https://meet.google.com/xyz-abcd-efg');
   await expect(strip.getByRole('combobox', { name: 'Repeat', exact: true })).toHaveValue('daily');

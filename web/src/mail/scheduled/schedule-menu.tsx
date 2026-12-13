@@ -1,11 +1,13 @@
 import { CalendarClock, ChevronDown } from 'lucide-react';
 import { useId, useRef, useState, type KeyboardEvent } from 'react';
+import { DatePicker } from '../../components/ui/date-picker';
+import { TimeCombobox } from '../../components/ui/time-combobox';
 import { useDateTimePreferences } from '../../lib/date-time';
 import {
-  customZonedTime,
+  customZonedDateTime,
   formatScheduledTime,
   timePresets,
-  wallClockValue,
+  wallClockParts,
   type TimePreset,
 } from '../time-presets';
 import './scheduled.css';
@@ -40,8 +42,14 @@ export function ScheduleMenu({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [presets, setPresets] = useState<TimePreset[]>(() => timePresets(new Date(), zone));
-  const [custom, setCustom] = useState('');
+  const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
+  const [customDate, setCustomDate] = useState('');
+  const [customTime, setCustomTime] = useState('');
   const [customError, setCustomError] = useState('');
+  const [customSession, setCustomSession] = useState(0);
+  const customDateRef = useRef('');
+  const customTimeRef = useRef('');
+  const customTimeValidRef = useRef(true);
   const enterOnOpen = useRef(false);
 
   const items = () =>
@@ -70,14 +78,23 @@ export function ScheduleMenu({
 
   const openCustom = () => {
     close();
-    const start = presets.find((p) => p.id === 'tomorrow')?.at ?? new Date(Date.now() + 60 * 60 * 1000);
-    setCustom(wallClockValue(currentDeliverAt ? new Date(currentDeliverAt) : start, zone));
+    const now = new Date();
+    const start = presets.find((p) => p.id === 'tomorrow')?.at ?? new Date(now.getTime() + 60 * 60 * 1000);
+    const initial = wallClockParts(currentDeliverAt ? new Date(currentDeliverAt) : start, zone);
+    setCustomToday(wallClockParts(now, zone).date);
+    customDateRef.current = initial.date;
+    customTimeRef.current = initial.time;
+    customTimeValidRef.current = true;
+    setCustomDate(initial.date);
+    setCustomTime(initial.time);
     setCustomError('');
+    setCustomSession((n) => n + 1);
     dialogRef.current?.showModal();
   };
 
   const submitCustom = () => {
-    const deliverAt = customZonedTime(custom, zone);
+    if (!customTimeValidRef.current) return;
+    const deliverAt = customZonedDateTime(customDateRef.current, customTimeRef.current, zone);
     if (!deliverAt) {
       setCustomError('Pick a date and time.');
       return;
@@ -215,28 +232,63 @@ export function ScheduleMenu({
         onClose={() => triggerRef.current?.focus()}
       >
         <form
+          key={customSession}
           method="dialog"
+          noValidate
           onSubmit={(event) => {
             event.preventDefault();
             submitCustom();
           }}
         >
           <h2 id={`${menuID}-custom`}>{dialogTitle}</h2>
-          <label>
-            <span>Date and time</span>
-            <input
-              type="datetime-local"
-              value={custom}
-              min={wallClockValue(new Date(), zone)}
-              onChange={(event) => {
-                setCustom(event.target.value);
-                setCustomError('');
-              }}
-              aria-invalid={customError ? true : undefined}
-              aria-describedby={`${menuID}-zone ${menuID}-error`}
-              required
-            />
-          </label>
+          <div className="mail-schedule-fields">
+            <div className="mail-schedule-field">
+              <label id={`${menuID}-date-label`} htmlFor={`${menuID}-date`}>Date</label>
+              <DatePicker
+                id={`${menuID}-date`}
+                label="Date"
+                labelledBy={`${menuID}-date-label`}
+                value={customDate}
+                today={customToday}
+                min={customToday}
+                dateFormat={dateTimePrefs.dateFormat}
+                weekStart={dateTimePrefs.weekStart}
+                size="compact"
+                invalid={Boolean(customError)}
+                describedBy={customError ? `${menuID}-zone ${menuID}-error` : `${menuID}-zone`}
+                testID="mail-schedule-custom-date"
+                onChange={(nextDate) => {
+                  customDateRef.current = nextDate;
+                  setCustomDate(nextDate);
+                  setCustomError('');
+                }}
+              />
+            </div>
+            <div className="mail-schedule-field">
+              <label htmlFor={`${menuID}-time`}>Time</label>
+              <TimeCombobox
+                id={`${menuID}-time`}
+                popupLabel="Schedule time options"
+                value={customTime}
+                timeFormat={dateTimePrefs.timeFormat}
+                stepMinutes={30}
+                required
+                size="compact"
+                invalid={Boolean(customError)}
+                describedBy={customError ? `${menuID}-zone ${menuID}-error` : `${menuID}-zone`}
+                testID="mail-schedule-custom-time"
+                onValidityChange={(valid) => {
+                  customTimeValidRef.current = valid;
+                  if (!valid) setCustomError('');
+                }}
+                onChange={(nextTime) => {
+                  customTimeRef.current = nextTime;
+                  setCustomTime(nextTime);
+                  setCustomError('');
+                }}
+              />
+            </div>
+          </div>
           <p id={`${menuID}-zone`} className="mail-schedule-zone">
             Times are in {zone.replaceAll('_', ' ')}.
           </p>

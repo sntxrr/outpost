@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { customWakeAt, snoozePresets, wallClockValue } from './snooze-times';
+import { customWakeAt, customWakeDateTime, snoozePresets, wallClockParts, wallClockValue } from './snooze-times';
 
 const NY = 'America/New_York';
 const at = (iso: string) => new Date(iso);
@@ -77,6 +77,16 @@ describe('custom time', () => {
   it('rejects a value that is not a date and time', () => {
     expect(customWakeAt('', NY)).toBeNull();
     expect(customWakeAt('tomorrow', NY)).toBeNull();
+    expect(customWakeAt('2026-02-30T10:00', NY)).toBeNull();
+  });
+
+  it('supports optional seconds and split DatePicker/TimeCombobox parts', () => {
+    expect(customWakeAt('2026-12-24T08:15:30', NY)?.toISOString()).toBe('2026-12-24T13:15:30.000Z');
+    expect(customWakeDateTime('2026-12-24', '08:15', NY)?.toISOString()).toBe('2026-12-24T13:15:00.000Z');
+    expect(customWakeDateTime('2026-12-24', '08:15:45', NY)?.toISOString()).toBe('2026-12-24T13:15:45.000Z');
+    expect(customWakeDateTime('', '08:15', NY)).toBeNull();
+    expect(customWakeDateTime('2026-12-24', '', NY)).toBeNull();
+    expect(wallClockParts(at('2026-12-24T13:15:00Z'), NY)).toEqual({ date: '2026-12-24', time: '08:15' });
   });
 
   it('formats an instant as the picker’s wall-clock value', () => {
