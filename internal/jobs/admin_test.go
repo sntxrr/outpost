@@ -860,3 +860,101 @@ func TestAdminClearFailedJobsAndRetryRefusal(t *testing.T) {
 		t.Fatalf("requeued S3 job = (status=%s cleared_at=%+v), want queued with NULL cleared_at", requeuedS3.Status, requeuedS3.ClearedAt)
 	}
 }
+
+func TestRequestCancelActiveByKindsAndWaitDone(t *testing.T) {
+	t.Parallel()
+
+	clk := clock.NewFake(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	_, mgr := openTestJobsEnv(t, clk)
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	cancelObserved := make(chan bool, 1)
+
+	if err := mgr.Register("test.cancel_kind_run", jobs.PoolMaintenance, func(_ context.Context, rc jobs.RunContext) error {
+		started <- struct{}{}
+		<-release
+		cancelObserved <- rc.CancelRequested()
+		return jobs.ErrJobCancelled
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Register("test.cancel_kind_queued", jobs.PoolMaintenance, func(_ context.Context, _ jobs.RunContext) error {
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Register("test.cancel_kind_other", jobs.PoolMaintenance, func(_ context.Context, _ jobs.RunContext) error {
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue one running job, one future queued job of a matching kind, and one unrelated queued job.
+	jRun, err := mgr.Enqueue(t.Context(), jobs.EnqueueInput{
+		Pool: jobs.PoolMaintenance,
+		Kind: "test.cancel_kind_run",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jQueued, err := mgr.Enqueue(t.Context(), jobs.EnqueueInput{
+		Pool:  jobs.PoolMaintenance,
+		Kind:  "test.cancel_kind_queued",
+		RunAt: clk.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jOther, err := mgr.Enqueue(t.Context(), jobs.EnqueueInput{
+		Pool:  jobs.PoolMaintenance,
+		Kind:  "test.cancel_kind_other",
+		RunAt: clk.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	<-started
+
+	waiters, err := mgr.RequestCancelActiveByKinds(t.Context(), "test.cancel_kind_run", "test.cancel_kind_queued")
+	if err != nil {
+		t.Fatalf("RequestCancelActiveByKinds: %v", err)
+	}
+	if len(waiters) != 1 {
+		t.Fatalf("waiters len = %d, want 1 (for running job)", len(waiters))
+	}
+
+	// Queued matching job is cancelled immediately; unrelated job remains queued.
+	gotQueued, err := mgr.GetJob(t.Context(), jQueued.ID)
+	if err != nil || gotQueued.Status != jobs.StatusCancelled {
+		t.Fatalf("jQueued = (%+v, %v), want cancelled", gotQueued, err)
+	}
+	gotOther, err := mgr.GetJob(t.Context(), jOther.ID)
+	if err != nil || gotOther.Status != jobs.StatusQueued {
+		t.Fatalf("jOther = (%+v, %v), want queued", gotOther, err)
+	}
+
+	// WaitDone honours ctx cancellation while the running job is still blocked.
+	shortCtx, cancelShort := context.WithCancel(t.Context())
+	cancelShort()
+	if err := jobs.WaitDone(shortCtx, waiters); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitDone(cancelled ctx) = %v, want context.Canceled", err)
+	}
+
+	// Release running handler: WaitDone unblocks only AFTER executeJob commits StatusCancelled.
+	close(release)
+	if err := jobs.WaitDone(t.Context(), waiters); err != nil {
+		t.Fatalf("WaitDone: %v", err)
+	}
+	if !<-cancelObserved {
+		t.Fatal("expected running handler to observe rc.CancelRequested() == true")
+	}
+	gotRun, err := mgr.GetJob(t.Context(), jRun.ID)
+	if err != nil || gotRun.Status != jobs.StatusCancelled {
+		t.Fatalf("jRun after WaitDone = (%+v, %v), want cancelled", gotRun, err)
+	}
+}

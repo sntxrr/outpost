@@ -440,6 +440,8 @@ func (i *Instance) Start(ctx context.Context) error {
 		Jobs:               jobsMgr,
 		Config:             embeddingsCfg,
 		ModelPath:          embeddingsModelPath,
+		ModelsDir:          cfg.AIModelsDir(),
+		AdminStream:        adminStream,
 		Clock:              i.clock,
 		Logger:             logging.WithSubsystem(i.logger, "embeddings"),
 		ProviderNetwork:    i.opts.ProviderNetwork,

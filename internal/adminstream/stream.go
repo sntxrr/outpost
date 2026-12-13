@@ -12,6 +12,7 @@
 //   - System overview (#364): Hub.Publish(EventSystemOverview, "", snapshot)
 //   - Monitoring readings (#365): Hub.Publish(EventSystemReading, "", reading)
 //   - Instance job updates (#366): Hub.Publish(EventJobUpdated, "", jobUpdate)
+//   - AI status updates (#860): Hub.Publish(EventAIStatus, "", aiStatus)
 //
 // Publish is safe for concurrent use, never blocks on slow subscribers, and is
 // a no-op when no Admin subscriber is connected or after Shutdown.
@@ -41,6 +42,9 @@ const (
 	EventSystemReading = "system.reading"
 	// EventJobUpdated carries an Instance-wide background job state change.
 	EventJobUpdated = "job.updated"
+	// EventAIStatus carries a privacy-safe Admin AI runtime status update
+	// (helper state, embeddings backfill progress, or model download progress).
+	EventAIStatus = "ai.status"
 	// EventAuthExpired is sent before closing a stream whose credential expired.
 	EventAuthExpired = "auth.expired"
 
@@ -52,6 +56,59 @@ const (
 // whose session or OAuth access token has expired.
 type AdminAuthExpiredEvent struct {
 	Reason string `json:"reason" doc:"Reason the Admin stream closed due to credential expiration."`
+}
+
+// AIStatusEvent is emitted on EventAIStatus ("ai.status") over the dedicated
+// Admin-only SSE stream. All fields are strictly privacy-safe (aggregate counts,
+// model/index metadata, helper state, and opaque job IDs — never Workspace
+// content, titles, paths, subjects, or per-Workspace cursors).
+type AIStatusEvent struct {
+	Reason        string            `json:"reason" doc:"Category of AI status update (helper, backfill, reconfigure, download)."`
+	Mode          string            `json:"mode,omitempty" doc:"Configured semantic search embeddings mode (disabled, built_in, external)."`
+	State         string            `json:"state,omitempty" doc:"Live embeddings runtime state (off, starting, running, external, unhealthy, backoff, missing_binary, error)."`
+	Model         string            `json:"model,omitempty" doc:"Effective configured embedding model name."`
+	Error         string            `json:"error,omitempty" doc:"Redacted runtime status error when embeddings are degraded."`
+	ErrorCode     string            `json:"error_code,omitempty" doc:"Machine-readable status error code when embeddings are degraded."`
+	ActiveIndex   *AIIndexSummary   `json:"active_index,omitempty" doc:"Currently active embedding index metadata, if any."`
+	BuildingIndex *AIIndexSummary   `json:"building_index,omitempty" doc:"In-progress building embedding index metadata during model switches, if any."`
+	Backfill      *AIBackfillStatus `json:"backfill,omitempty" doc:"Privacy-safe aggregate embeddings backfill progress, if active or just completed."`
+	Download      *AIDownloadStatus `json:"download,omitempty" doc:"Curated model download progress, if a model download is active or finished."`
+	UpdatedAt     time.Time         `json:"updated_at" doc:"Timestamp when this status snapshot was emitted."`
+}
+
+// AIIndexSummary describes aggregate metadata for one embedding index generation.
+type AIIndexSummary struct {
+	ID                int64  `json:"id" doc:"Embedding index generation ID."`
+	Model             string `json:"model" doc:"Embedding model name."`
+	Dimensions        int    `json:"dimensions" doc:"Vector dimensions (for example 768 or 384)."`
+	Status            string `json:"status" doc:"Index lifecycle status (building, active, retiring)."`
+	ChunkCount        int64  `json:"chunk_count" doc:"Total indexed chunks in this generation."`
+	ItemCount         int64  `json:"item_count" doc:"Total indexed items referencing this generation."`
+	ApproxVectorBytes int64  `json:"approx_vector_bytes" doc:"Approximate stored float32 vector payload size in bytes."`
+}
+
+// AIBackfillStatus carries privacy-safe aggregate progress for embeddings.backfill.
+type AIBackfillStatus struct {
+	JobID          string   `json:"job_id,omitempty" doc:"Opaque background job ID for embeddings.backfill."`
+	Status         string   `json:"status" doc:"Backfill lifecycle status (queued, running, completed, cancelled)."`
+	IndexID        int64    `json:"index_id,omitempty" doc:"Target embedding index generation ID."`
+	CurrentKind    string   `json:"current_kind,omitempty" doc:"Item kind currently being scanned (note, drive, mail)."`
+	CompletedKinds []string `json:"completed_kinds,omitempty" doc:"Item kinds finished in the current backfill run."`
+	Processed      int64    `json:"processed" doc:"Total items inspected so far."`
+	Embedded       int64    `json:"embedded" doc:"Total items newly embedded so far."`
+	Skipped        int64    `json:"skipped" doc:"Total items skipped via content-hash reuse or ineligibility."`
+	Failed         int64    `json:"failed" doc:"Total items that failed and were requeued."`
+	TotalEligible  int64    `json:"total_eligible,omitempty" doc:"Total eligible items across Notes, Drive, and Mail when known."`
+}
+
+// AIDownloadStatus carries privacy-safe progress for curated GGUF model downloads.
+type AIDownloadStatus struct {
+	JobID           string `json:"job_id,omitempty" doc:"Opaque background job ID for maintenance.download_ai_model."`
+	ModelID         string `json:"model_id" doc:"Curated catalog model identifier."`
+	Stage           string `json:"stage" doc:"Download stage (queued, downloading, verifying, ready, failed, cancelled)."`
+	BytesDownloaded int64  `json:"bytes_downloaded" doc:"Bytes downloaded so far."`
+	TotalBytes      int64  `json:"total_bytes" doc:"Expected total file size in bytes."`
+	Error           string `json:"error,omitempty" doc:"Redacted error summary when stage is failed."`
 }
 
 // HubOptions configures the dedicated Admin-only SSE Hub.

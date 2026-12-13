@@ -273,6 +273,9 @@ func TestNoteEmbeddingsLifecycleCreateSaveExternalEditRenameMoveAndChunkReuse(t 
 	if err != nil || !eligible {
 		t.Fatalf("FetchText(v1) = (%q, %v, %v), want eligible", wantTextV1, eligible, err)
 	}
+	if noteCount, cerr := f.TI.Instance.Drive().NoteEmbeddingsProvider().CountEligibleItems(ctx); cerr != nil || noteCount != 1 {
+		t.Fatalf("NoteEmbeddingsProvider.CountEligibleItems() = (%d, %v), want (1, nil)", noteCount, cerr)
+	}
 	for _, mustContain := range []string{"Field Atlas", "North Ridge\nStrata", "unique tail paragraph version one."} {
 		if !strings.Contains(wantTextV1, mustContain) {
 			t.Fatalf("FetchText(v1) missing %q: %q", mustContain, wantTextV1)

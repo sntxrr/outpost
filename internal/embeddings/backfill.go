@@ -31,39 +31,60 @@ type BackfillCheckpoint struct {
 }
 
 func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) error {
-	if !s.enabled || s.isHelperStartFailed() {
-		return nil
-	}
 	if !s.tryAcquireWorker() {
 		return jobs.Defer(s.deferDelay, s.isWorkerBusy)
 	}
 	defer s.releaseWorker(JobKindDrainDirty)
 
-	if isCancelled(ctx, rc) {
+	snap := s.snapshot()
+	if !snap.enabled || snap.helperStartFailed || snap.closed {
+		return nil
+	}
+
+	workCtx, cancelWork := s.withGenerationCancel(ctx, snap)
+	defer cancelWork()
+
+	if !s.isGenerationCurrent(snap.generation) {
+		return s.staleGenerationResult(rc)
+	}
+	if isCancelled(workCtx, rc) {
 		return jobs.ErrJobCancelled
 	}
 
-	client, err := s.currentClient()
+	client, err := s.currentClientForSnapshot(snap)
 	if err != nil {
+		if errors.Is(err, errStaleGeneration) {
+			return s.staleGenerationResult(rc)
+		}
 		if errors.Is(err, ErrHelperNotReady) {
 			return jobs.Defer(s.deferDelay, s.isHelperNotReady)
 		}
 		return summarizeJobError(err, "embeddings client unavailable")
 	}
 
-	targetIndex, err := s.ensureWriteTargetIndex(ctx, rc, client)
+	targetIndex, err := s.ensureWriteTargetIndex(workCtx, rc, snap, client)
 	if err != nil {
+		if errors.Is(err, errStaleGeneration) {
+			return s.staleGenerationResult(rc)
+		}
 		return summarizeJobError(err, "resolve embedding backfill target index failed")
 	}
 
-	cp, err := s.loadBackfillCheckpoint(ctx, rc, targetIndex.ID)
+	cp, err := s.loadBackfillCheckpoint(workCtx, rc, targetIndex.ID, snap.backfillFreshScanNeeded)
 	if err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
 		return summarizeJobError(err, "load embedding backfill checkpoint failed")
 	}
 
 	providers := s.orderedProviders()
 	for _, prov := range providers {
-		if isCancelled(ctx, rc) {
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
+		if isCancelled(workCtx, rc) {
+			s.emitBackfillStatus(ctx, rc.Job.ID, "cancelled", cp, true)
 			return jobs.ErrJobCancelled
 		}
 		kind := prov.Kind()
@@ -77,8 +98,11 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 			cp.Cursor = BackfillCursor{}
 		}
 
-		batch, err := prov.ListBackfillBatch(ctx, targetIndex.ID, cp.Cursor, s.batchSize)
+		batch, err := prov.ListBackfillBatch(workCtx, targetIndex.ID, cp.Cursor, s.batchSize)
 		if err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return s.staleGenerationResult(rc)
+			}
 			return summarizeJobError(err, "list embedding backfill batch failed")
 		}
 		if len(batch) == 0 {
@@ -97,9 +121,18 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 			}
 		}
 
-		outcome, err := s.processItemBatch(ctx, rc, client, targetIndex, work, false)
+		outcome, err := s.processItemBatch(workCtx, rc, snap, client, targetIndex, work, false)
 		if err != nil {
+			if errors.Is(err, errStaleGeneration) {
+				return s.staleGenerationResult(rc)
+			}
+			if errors.Is(err, jobs.ErrJobCancelled) && s.isGenerationCurrent(snap.generation) {
+				s.emitBackfillStatus(ctx, rc.Job.ID, "cancelled", cp, true)
+			}
 			return summarizeJobError(err, "embedding backfill batch failed")
+		}
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
 		}
 
 		last := batch[len(batch)-1]
@@ -134,17 +167,32 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 		}
 
 		if moreProviders {
-			savedCP, _, err := s.saveBackfillCheckpoint(ctx, rc, cp, false)
+			if !s.isGenerationCurrent(snap.generation) {
+				return s.staleGenerationResult(rc)
+			}
+			savedCP, _, err := s.saveBackfillCheckpoint(workCtx, rc, cp, false)
 			if err != nil {
+				if !s.isGenerationCurrent(snap.generation) {
+					return s.staleGenerationResult(rc)
+				}
+				if errors.Is(err, jobs.ErrJobCancelled) {
+					s.emitBackfillStatus(ctx, rc.Job.ID, "cancelled", cp, true)
+				}
 				return err
 			}
 			cp = savedCP
+			s.clearBackfillFreshScan(snap.generation)
 			if s.onBackfillBatch != nil {
 				s.onBackfillBatch(cp)
 			}
-			if isCancelled(ctx, rc) {
+			if !s.isGenerationCurrent(snap.generation) {
+				return s.staleGenerationResult(rc)
+			}
+			if isCancelled(workCtx, rc) {
+				s.emitBackfillStatus(ctx, rc.Job.ID, "cancelled", cp, true)
 				return jobs.ErrJobCancelled
 			}
+			s.emitBackfillStatus(workCtx, rc.Job.ID, "running", cp, false)
 			// Yield the maintenance worker slot between slices so interactive
 			// dirty-item drains, mail polling, and backups never starve, and
 			// Admin cancellation is honored promptly between batches.
@@ -158,38 +206,61 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 		}
 	}
 
-	if isCancelled(ctx, rc) {
+	if !s.isGenerationCurrent(snap.generation) {
+		return s.staleGenerationResult(rc)
+	}
+	if isCancelled(workCtx, rc) {
+		s.emitBackfillStatus(ctx, rc.Job.ID, "cancelled", cp, true)
 		return jobs.ErrJobCancelled
 	}
 
 	if targetIndex.Status == IndexStatusBuilding {
-		if _, err := s.store.PromoteIndex(ctx, targetIndex.ID); err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
+		if _, err := s.store.PromoteIndex(workCtx, targetIndex.ID); err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return s.staleGenerationResult(rc)
+			}
 			return summarizeJobError(err, "promote embedding index failed")
 		}
-		if _, err := s.store.DropRetiringIndexes(ctx); err != nil {
-			s.logger.WarnContext(ctx, "failed to drop retiring embedding indexes after promotion",
+		if _, err := s.store.DropRetiringIndexes(workCtx); err != nil {
+			s.logger.WarnContext(workCtx, "failed to drop retiring embedding indexes after promotion",
 				"error_summary", logging.SummarizeError(err.Error(), "drop retiring indexes failed"),
 			)
 		}
 	}
 
+	if !s.isGenerationCurrent(snap.generation) {
+		return s.staleGenerationResult(rc)
+	}
+
 	cp.CurrentKind = ""
 	cp.Cursor = BackfillCursor{}
 	cp.Done = true
-	savedCP, rewound, err := s.saveBackfillCheckpoint(ctx, rc, cp, true)
+	savedCP, rewound, err := s.saveBackfillCheckpoint(workCtx, rc, cp, true)
 	if err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
+		if errors.Is(err, jobs.ErrJobCancelled) {
+			s.emitBackfillStatus(ctx, rc.Job.ID, "cancelled", cp, true)
+		}
 		return err
 	}
 	cp = savedCP
+	s.clearBackfillFreshScan(snap.generation)
 	if rewound {
+		s.emitBackfillStatus(workCtx, rc.Job.ID, "running", cp, false)
 		// A concurrent search.reindex reset at least one kind while this slice
 		// was in flight; stay active and defer so the next slice scans it.
 		return jobs.Defer(s.deferDelay, func() bool { return false })
 	}
+	s.emitBackfillStatus(workCtx, rc.Job.ID, "completed", cp, true)
 	// If any items encountered per-item errors during backfill, they were
 	// re-queued into embedding_dirty_items; wake the dirty worker to retry them.
 	if cp.Failed > 0 {
-		_ = s.WakeDirtyWorker(ctx)
+		_ = s.WakeDirtyWorker(workCtx)
 	}
 	return nil
 }
@@ -259,7 +330,15 @@ func (s *Service) saveBackfillCheckpoint(ctx context.Context, rc jobs.RunContext
 	return merged, rewound, err
 }
 
-func (s *Service) loadBackfillCheckpoint(ctx context.Context, rc jobs.RunContext, targetIndexID int64) (BackfillCheckpoint, error) {
+func (s *Service) clearBackfillFreshScan(gen uint64) {
+	s.mu.Lock()
+	if s.generation == gen {
+		s.backfillFreshScanNeeded = false
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) loadBackfillCheckpoint(ctx context.Context, rc jobs.RunContext, targetIndexID int64, skipPriorJobs bool) (BackfillCheckpoint, error) {
 	// 1. Prefer progress already persisted on this running/deferred job.
 	if len(rc.Job.Progress) > 0 {
 		var cp BackfillCheckpoint
@@ -272,6 +351,13 @@ func (s *Service) loadBackfillCheckpoint(ctx context.Context, rc jobs.RunContext
 				return cp, nil
 			}
 		}
+	}
+
+	// When re-enabling after a disabled period, start a fresh scan from the
+	// beginning rather than resuming a pre-disable cursor so items edited while
+	// gated triggers were off are not skipped.
+	if skipPriorJobs {
+		return BackfillCheckpoint{IndexID: targetIndexID}, nil
 	}
 
 	// 2. Otherwise inspect the most recent prior embeddings.backfill job so a
