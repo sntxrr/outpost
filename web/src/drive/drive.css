@@ -68,6 +68,10 @@
     border-block-start: 1px solid var(--border-hairline);
     padding-block-start: 0.625rem;
   }
+  .drive-tag-browser {
+    border-block-start: 1px solid var(--border-hairline);
+    padding-block-start: 0.5rem;
+  }
   .drive-tree-section-head { @apply flex min-w-0 items-center rounded-md; }
   .drive-tree-section-toggle {
     @apply flex min-h-7 w-full min-w-0 items-center gap-1 rounded-md px-1.5 text-start text-xs font-semibold;
@@ -667,6 +671,44 @@
   }
   .drive-search-results { @apply grid w-full min-w-0 justify-items-start gap-3 text-sm; color: var(--text-secondary); }
   .drive-search-results > .list-end { justify-self: stretch; }
+  .drive-active-tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+  .drive-active-tag-chip {
+    min-block-size: 1.75rem;
+    padding-inline-end: 0.375rem;
+  }
+  .drive-active-tag-chip svg {
+    flex: none;
+  }
+  .drive-clear-tags {
+    @apply rounded-md px-1.5 py-0.5 text-xs font-medium;
+    min-block-size: 1.75rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  @media (hover: hover) {
+    .drive-clear-tags:hover:not(:disabled) {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+  }
+  .drive-active-tag-chip:focus-visible,
+  .drive-clear-tags:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+  @media (pointer: coarse) {
+    .drive-active-tag-chip,
+    .drive-clear-tags {
+      min-block-size: 2rem;
+    }
+  }
   .drive-search-toolbar { @apply flex w-full flex-wrap items-center justify-between gap-2; }
   .drive-search-summary { @apply text-sm; color: var(--text-secondary); }
   .drive-search-controls { @apply ms-auto flex flex-wrap items-center gap-2; }

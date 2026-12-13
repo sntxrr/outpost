@@ -457,7 +457,7 @@ const drive = createRoute({
   validateSearch: validateDriveSearch,
   pendingComponent: WorkspacePending,
   component: withPreload(function DriveRoute() {
-    const { folder, view, file, preview, select, q, type, scope, hidden, sort } = drive.useSearch();
+    const { folder, view, file, preview, select, q, tags, type, scope, hidden, sort } = drive.useSearch();
     return (
       <LazyDriveBrowser
         userID={drive.useRouteContext().user.id}
@@ -467,7 +467,7 @@ const drive = createRoute({
         preview={preview}
         select={select}
         showHiddenPreview={preview ? hidden : undefined}
-        search={{ q, type, scope, hidden: preview ? undefined : hidden, sort }}
+        search={{ q, tags, type, scope, hidden: preview ? undefined : hidden, sort }}
       />
     );
   }, LazyDriveBrowser),
