@@ -3,17 +3,28 @@ package drive
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
+	"github.com/tumbleweedlabs/outpost/internal/notemeta"
 )
 
-const driveFTSUserColumns = "{name rel_path extension media_category body_text}"
+const (
+	driveFTSUserColumns       = "{name rel_path extension media_category body_text tags}"
+	driveFTSUserColumnsLegacy = "{name rel_path extension media_category body_text}"
+	maxDriveSearchTagFilters  = 20
+)
 
 type parsedSearchQuery struct {
 	positiveTerms       []fts.Term
 	excludedTerms       []fts.Term
+	anyTags             []string
+	includeTags         []string
+	excludeTags         []string
 	includeTypes        []string
 	excludeTypes        []string
 	includeExts         []string
@@ -28,8 +39,71 @@ type parsedSearchQuery struct {
 	hasUserFilter       bool
 }
 
-func parseSearchQuery(opts SearchOptions) parsedSearchQuery {
+// extractDrivePositiveFreeText extracts positive free-text terms for Drive
+// semantic query embedding by stripping valid unquoted #tag shorthand first
+// and then delegating operator, negation, and property-equality stripping to
+// embeddings.ExtractPositiveFreeText (until Unified Search migrates the shared
+// helper).
+func extractDrivePositiveFreeText(raw string) string {
+	trimmed := strings.TrimSpace(embeddings.SanitizeUTF8(raw))
+	if trimmed == "" {
+		return ""
+	}
+	kept := make([]string, 0, 8)
+	for _, lex := range fts.Lex(trimmed) {
+		if lex.Negated {
+			continue
+		}
+		if !lex.Quoted {
+			if _, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !shorthandNeg {
+				continue
+			}
+			kept = append(kept, lex.Text)
+			continue
+		}
+		kept = append(kept, `"`+lex.Text+`"`)
+	}
+	return embeddings.ExtractPositiveFreeText(strings.Join(kept, " "))
+}
+
+func parseDriveSearchTagFilters(values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(values) > maxDriveSearchTagFilters {
+		return nil, ErrInvalidSearch
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		tag := notemeta.NormalizeTag(raw)
+		if tag == "" {
+			return nil, fmt.Errorf("%w: invalid tag %q", ErrInvalidTag, raw)
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func parseSearchQuery(opts SearchOptions) (parsedSearchQuery, error) {
 	var parsed parsedSearchQuery
+
+	anyTags, err := parseDriveSearchTagFilters(opts.Tags)
+	if err != nil {
+		return parsed, err
+	}
+	if len(anyTags) > 0 {
+		parsed.anyTags = anyTags
+		parsed.hasUserFilter = true
+	}
 
 	if opts.InTrash {
 		parsed.inTrash = true
@@ -68,6 +142,10 @@ func parseSearchQuery(opts SearchOptions) parsedSearchQuery {
 			addSearchTextTerm(&parsed, lex.Text, true, lex.Negated)
 			continue
 		}
+		if tag, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !(lex.Negated && shorthandNeg) {
+			addDriveTagFilter(&parsed, tag, lex.Negated || shorthandNeg)
+			continue
+		}
 		if key, val, ok := splitFilterOperator(lex.Text); ok {
 			if applyFilterOperator(&parsed, key, val, lex.Negated) {
 				continue
@@ -76,7 +154,16 @@ func parseSearchQuery(opts SearchOptions) parsedSearchQuery {
 		addSearchTextTerm(&parsed, lex.Text, false, lex.Negated)
 	}
 
-	return parsed
+	return parsed, nil
+}
+
+func addDriveTagFilter(parsed *parsedSearchQuery, tag string, negated bool) {
+	if negated {
+		parsed.excludeTags = appendUnique(parsed.excludeTags, tag)
+	} else {
+		parsed.includeTags = appendUnique(parsed.includeTags, tag)
+	}
+	parsed.hasUserFilter = true
 }
 
 func splitFilterOperator(token string) (key, val string, ok bool) {
@@ -140,6 +227,13 @@ func applyFilterOperator(parsed *parsedSearchQuery, key, val string, negated boo
 			parsed.includeFolders = appendUnique(parsed.includeFolders, norm)
 		}
 		parsed.hasUserFilter = true
+		return true
+	case "tag":
+		norm := notemeta.NormalizeTag(val)
+		if norm == "" {
+			return false
+		}
+		addDriveTagFilter(parsed, norm, negated)
 		return true
 	case "in":
 		switch strings.ToLower(strings.TrimSpace(val)) {
@@ -242,13 +336,25 @@ func appendUnique(items []string, value string) []string {
 
 // buildDriveFTSMatch builds a sanitized SQLite FTS5 MATCH expression that
 // unconditionally intersects with the auth-derived ws_token and scopes all user
-// terms strictly to metadata/content columns (never ws_token).
+// terms strictly to metadata/content/tag columns (never ws_token).
 func buildDriveFTSMatch(wsToken string, parsed parsedSearchQuery) string {
-	return fts.Match(wsToken, driveFTSUserColumns, parsed.positiveTerms, parsed.excludedTerms)
+	return buildDriveFTSMatchForSchema(wsToken, parsed, true)
 }
 
-func searchCursorFingerprint(workspaceID string, opts SearchOptions, sort string) string {
-	return searchFingerprint(
+func driveFTSColumns(ftsTagsEnabled bool) string {
+	if ftsTagsEnabled {
+		return driveFTSUserColumns
+	}
+	return driveFTSUserColumnsLegacy
+}
+
+func buildDriveFTSMatchForSchema(wsToken string, parsed parsedSearchQuery, ftsTagsEnabled bool) string {
+	return fts.Match(wsToken, driveFTSColumns(ftsTagsEnabled), parsed.positiveTerms, parsed.excludedTerms)
+}
+
+func searchCursorFingerprint(workspaceID string, opts SearchOptions, anyTags []string, sort string) string {
+	parts := make([]string, 0, 10+len(anyTags))
+	parts = append(parts,
 		workspaceID,
 		opts.Query,
 		opts.Type,
@@ -258,7 +364,10 @@ func searchCursorFingerprint(workspaceID string, opts SearchOptions, sort string
 		boolString(opts.InTrash),
 		boolString(opts.IncludeHidden),
 		sort,
+		strconv.Itoa(len(anyTags)),
 	)
+	parts = append(parts, anyTags...)
+	return searchFingerprint(parts...)
 }
 
 func searchFingerprint(parts ...string) string {

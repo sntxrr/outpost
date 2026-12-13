@@ -253,6 +253,19 @@ func (s *Service) reindexWorkspaceDriveSearch(ctx context.Context, workspaceID s
 							if err == nil && rowID != 0 {
 								refreshTasks = append(refreshTasks, driveBodyRefreshTask{itemID: live.ID, rowID: rowID})
 							}
+						} else if s.driveTagsEnabled && live.Kind == "file" && IsMarkdownName(live.Name) && (live.SizeBytes == 0 || live.SizeBytes > maxIndexedNoteBytes) {
+							// driveBodyEligibility skips empty and >2 MiB Markdown files (matching
+							// maxIndexedNoteBytes), so clear any stale content-sourced tags here
+							// because those rows never reach refreshExistingDriveBodiesInline.
+							standalone, checkErr := isStandaloneDriveMarkdownRowTx(ctx, q, live)
+							if checkErr != nil {
+								return checkErr
+							}
+							if standalone {
+								if _, tagErr := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, live.ID, DriveTagSourceContent, nil, db.FormatTime(s.clock.Now())); tagErr != nil {
+									return tagErr
+								}
+							}
 						}
 					}
 				}

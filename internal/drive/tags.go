@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,6 +92,16 @@ func detectDriveTags(ctx context.Context, store *db.Store) bool {
 		WHERE (type = 'table' AND name IN ('drive_item_tags', 'drive_item_tag_paths'))
 		   OR (type = 'view' AND name = 'active_note_folders')`).Scan(&count)
 	return err == nil && count == 3
+}
+
+func detectDriveFTSTags(ctx context.Context, store *db.Store) bool {
+	if store == nil || store.Reader() == nil {
+		return false
+	}
+	var count int
+	err := store.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM pragma_table_info('drive_fts') WHERE name = 'tags'`).Scan(&count)
+	return err == nil && count > 0
 }
 
 // normalizeDriveTags validates, case-folds, deduplicates, and sorts explicit Drive tags.
@@ -293,55 +304,172 @@ func (s *Service) replaceDriveItemTagsBySourceTx(
 		changed = true
 	}
 
-	// Hook point for downstream drive_fts.tags synchronization when changed is true.
+	if changed && s.searchEnabled && s.driveFTSTagsEnabled {
+		mergedTags := make([]string, 0, len(mergedTagTS))
+		for tag := range mergedTagTS {
+			mergedTags = append(mergedTags, tag)
+		}
+		slices.Sort(mergedTags)
+		if err := s.syncDriveFTSTagsForItemTx(ctx, q, workspaceID, itemID, mergedTags); err != nil {
+			return false, err
+		}
+	}
 	return changed, nil
 }
 
-// attachDriveItemTagsTx batch-loads tags, explicit_tags, and content_tags onto
-// items in one SQL query (zero N+1), enforcing the active_note_folders .md
-// boundary at query time.
-func (s *Service) attachDriveItemTagsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, items []Item) error {
-	if !s.driveTagsEnabled || len(items) == 0 {
+// syncDriveFTSTagsForItemTx updates drive_fts.tags for an existing FTS entry in
+// place, preserving rowid, body_text, and all other columns while enforcing the
+// active_note_folders .md boundary.
+func (s *Service) syncDriveFTSTagsForItemTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	workspaceID, itemID string,
+	mergedTags []string,
+) error {
+	if !s.searchEnabled || !s.driveFTSTagsEnabled {
 		return nil
 	}
-	ids := make([]string, 0, len(items))
-	seen := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		if item.ID == "" {
-			continue
-		}
-		if _, dup := seen[item.ID]; dup {
-			continue
-		}
-		seen[item.ID] = struct{}{}
-		ids = append(ids, item.ID)
-	}
-	if len(ids) == 0 {
+	rowID, err := q.GetDriveFTSEntryRowID(ctx, sqlcgen.GetDriveFTSEntryRowIDParams{
+		WorkspaceID: workspaceID,
+		ItemID:      itemID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	idsJSON, err := json.Marshal(ids)
 	if err != nil {
-		return fmt.Errorf("drive: marshal tag item ids: %w", err)
+		return fmt.Errorf("drive search: lookup FTS entry for tag sync: %w", err)
+	}
+	tagsText := ""
+	if len(mergedTags) > 0 {
+		live, err := q.GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
+			WorkspaceID: workspaceID,
+			ID:          itemID,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("drive search: read item for tag sync: %w", err)
+		}
+		inNoteFolder, err := isNoteFolderMarkdownTx(ctx, q, live)
+		if err != nil {
+			return fmt.Errorf("drive search: check note folder boundary for tag sync: %w", err)
+		}
+		if !inNoteFolder {
+			tagsText = strings.Join(mergedTags, " ")
+		}
+	}
+	if _, err := q.DB().ExecContext(ctx, `UPDATE drive_fts SET tags = ? WHERE rowid = ?`, tagsText, rowID); err != nil {
+		return fmt.Errorf("drive search: update FTS tags: %w", err)
+	}
+	return nil
+}
+
+// loadDriveFTSTagsTextTx returns the space-joined deduplicated normalized tags
+// for drive_fts.tags, returning "" for visible Markdown files currently inside
+// an active Note Folder. Checking the live drive_items row keeps active items
+// and trashed items (.trash/...) consistent with ListDriveItemTagsByItemIDs
+// and Drive search tag predicates.
+func (s *Service) loadDriveFTSTagsTextTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	workspaceID, itemID, name, relPath, kind, classification string,
+) (string, error) {
+	if !s.driveTagsEnabled || !s.driveFTSTagsEnabled {
+		return "", nil
+	}
+	if kind == "file" && IsMarkdownName(name) {
+		live, err := q.GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
+			WorkspaceID: workspaceID,
+			ID:          itemID,
+		})
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("drive search: read item for FTS tags: %w", err)
+		}
+		if err == nil {
+			inNoteFolder, nfErr := isNoteFolderMarkdownTx(ctx, q, live)
+			if nfErr != nil {
+				return "", fmt.Errorf("drive search: check note folder boundary: %w", nfErr)
+			}
+			if inNoteFolder {
+				return "", nil
+			}
+		} else if classification == visible {
+			inNoteFolder, nfErr := q.IsDriveItemInActiveNoteFolder(ctx, sqlcgen.IsDriveItemInActiveNoteFolderParams{
+				WorkspaceID: workspaceID,
+				RelPath:     relPath,
+			})
+			if nfErr != nil {
+				return "", fmt.Errorf("drive search: check note folder boundary: %w", nfErr)
+			}
+			if inNoteFolder {
+				return "", nil
+			}
+		}
+	}
+	rows, err := q.ListDriveItemTagsByItem(ctx, sqlcgen.ListDriveItemTagsByItemParams{
+		WorkspaceID: workspaceID,
+		ItemID:      itemID,
+	})
+	if err != nil {
+		return "", fmt.Errorf("drive search: load item tags for FTS: %w", err)
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	tags := make([]string, 0, len(rows))
+	var lastTag string
+	for _, row := range rows {
+		if row.Tag != lastTag {
+			tags = append(tags, row.Tag)
+			lastTag = row.Tag
+		}
+	}
+	return strings.Join(tags, " "), nil
+}
+
+type driveItemTagBucket struct {
+	tags     []string
+	explicit []string
+	content  []string
+	lastTag  string
+}
+
+func (s *Service) loadDriveTagBucketsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, ids []string) (map[string]*driveItemTagBucket, error) {
+	if !s.driveTagsEnabled || len(ids) == 0 {
+		return nil, nil
+	}
+	deduped := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, itemID := range ids {
+		if itemID == "" {
+			continue
+		}
+		if _, dup := seen[itemID]; dup {
+			continue
+		}
+		seen[itemID] = struct{}{}
+		deduped = append(deduped, itemID)
+	}
+	if len(deduped) == 0 {
+		return nil, nil
+	}
+	idsJSON, err := json.Marshal(deduped)
+	if err != nil {
+		return nil, fmt.Errorf("drive: marshal tag item ids: %w", err)
 	}
 	rows, err := q.ListDriveItemTagsByItemIDs(ctx, sqlcgen.ListDriveItemTagsByItemIDsParams{
 		WorkspaceID: workspaceID,
 		IdsJson:     string(idsJSON),
 	})
 	if err != nil {
-		return fmt.Errorf("drive: batch load item tags: %w", err)
+		return nil, fmt.Errorf("drive: batch load item tags: %w", err)
 	}
-
-	type itemTagBucket struct {
-		tags     []string
-		explicit []string
-		content  []string
-		lastTag  string
-	}
-	byItem := make(map[string]*itemTagBucket, len(ids))
+	byItem := make(map[string]*driveItemTagBucket, len(deduped))
 	for _, row := range rows {
 		bucket := byItem[row.ItemID]
 		if bucket == nil {
-			bucket = &itemTagBucket{}
+			bucket = &driveItemTagBucket{}
 			byItem[row.ItemID] = bucket
 		}
 		if bucket.lastTag != row.Tag {
@@ -355,7 +483,24 @@ func (s *Service) attachDriveItemTagsTx(ctx context.Context, q *sqlcgen.Queries,
 			bucket.content = append(bucket.content, row.Tag)
 		}
 	}
+	return byItem, nil
+}
 
+// attachDriveItemTagsTx batch-loads tags, explicit_tags, and content_tags onto
+// items in one SQL query (zero N+1), enforcing the active_note_folders .md
+// boundary at query time.
+func (s *Service) attachDriveItemTagsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, items []Item) error {
+	if !s.driveTagsEnabled || len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	byItem, err := s.loadDriveTagBucketsTx(ctx, q, workspaceID, ids)
+	if err != nil {
+		return err
+	}
 	for i := range items {
 		bucket := byItem[items[i].ID]
 		if bucket == nil {
@@ -367,6 +512,32 @@ func (s *Service) attachDriveItemTagsTx(ctx context.Context, q *sqlcgen.Queries,
 		items[i].Tags = bucket.tags
 		items[i].ExplicitTags = bucket.explicit
 		items[i].ContentTags = bucket.content
+	}
+	return nil
+}
+
+// attachDriveSearchHitTagsTx batch-loads merged normalized tags onto Drive
+// search hits in one SQL query (zero N+1), enforcing the active_note_folders
+// .md boundary at query time.
+func (s *Service) attachDriveSearchHitTagsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, hits []SearchHit) error {
+	if !s.driveTagsEnabled || len(hits) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(hits))
+	for _, hit := range hits {
+		ids = append(ids, hit.ID)
+	}
+	byItem, err := s.loadDriveTagBucketsTx(ctx, q, workspaceID, ids)
+	if err != nil {
+		return err
+	}
+	for i := range hits {
+		bucket := byItem[hits[i].ID]
+		if bucket == nil {
+			hits[i].Tags = nil
+			continue
+		}
+		hits[i].Tags = bucket.tags
 	}
 	return nil
 }

@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
@@ -745,5 +747,209 @@ func TestDriveStandaloneMarkdownContentTagsMergeBytesAndNotesBoundary(t *testing
 		!slices.Equal(asMD.ContentTags, []string{"edited-in-notes", "vault-yaml"}) ||
 		!slices.Equal(asMD.Tags, []string{"edited-in-notes", "survived-roundtrip", "vault-yaml"}) {
 		t.Fatalf("renamed .txt -> .md tags = %+v", asMD)
+	}
+}
+
+func TestDriveTagSearchShorthandCombinationSortingTrashAndBM25(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserFixture(t)
+
+	hitIDs := func(res drive.SearchResults) []string {
+		ids := make([]string, len(res.Items))
+		for i, item := range res.Items {
+			ids[i] = item.ID
+		}
+		return ids
+	}
+
+	projects := driveCreateFolder(t, f, "", "Projects", nil)
+	sub := driveCreateFolder(t, f, projects.ID, "Q2", nil)
+
+	// Items with distinct sizes and modification times for sort + cursor testing.
+	fileA := successfulUpload(t, f, sub.ID, "alpha-budget.pdf", []byte("%PDF-1.4\n"+strings.Repeat("a", 500)), nil).Item
+	f.ti.Clock.Advance(time.Minute)
+	fileB := successfulUpload(t, f, projects.ID, "beta-spec.txt", []byte("plain spec #828 and #foo! literal \"#tag\" text"), nil).Item
+	waitForDriveBodyHit(t, f, "828", fileB.ID)
+	f.ti.Clock.Advance(time.Minute)
+	fileMD := successfulUpload(t, f, projects.ID, "gamma-runbook.md", []byte("---\ntags:\n  - pillb\n---\n# Guide\n\nBody with #urgent/ops.\n"), nil).Item
+	f.ti.Clock.Advance(time.Minute)
+	hiddenFile := successfulUpload(t, f, projects.ID, ".secret-tagged.txt", []byte("hidden file"), nil).Item
+	f.ti.Clock.Advance(time.Minute)
+	archivedFile := successfulUpload(t, f, projects.ID, "delta-old.txt", []byte("old doc"), nil).Item
+	f.ti.Clock.Advance(time.Minute)
+	// BM25 ranking trio: filename match vs tag match vs body match for "zephyr".
+	bm25Name := successfulUpload(t, f, "", "zephyr-summary.txt", []byte("unrelated body"), nil).Item
+	bm25Tag := successfulUpload(t, f, "", "misc-card.txt", []byte("unrelated body"), nil).Item
+	bm25Body := successfulUpload(t, f, "", "notes-archive.txt", []byte("mentions zephyr inside bm25bodyready text"), nil).Item
+	waitForDriveBodyHit(t, f, "bm25bodyready", bm25Body.ID)
+
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, fileA.ID, []string{"pilla/sub", "urgent"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, fileB.ID, []string{"pillb"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, archivedFile.ID, []string{"pilla", "urgent", "archived"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, hiddenFile.ID, []string{"pilla", "urgent"}, true)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, sub.ID, []string{"pilla"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, bm25Tag.ID, []string{"zephyr"}, false)
+
+	// 1. Repeatable ?tag= params (OR semantics + nested ancestor match) with no free-text query
+	//    returns matching Drive items (files and folders) with parent paths and structured tags[].
+	orRes := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"pillA", "PILLB"}, "sort": {"name"}})
+	wantOR := []string{fileA.ID, fileB.ID, archivedFile.ID, fileMD.ID, sub.ID}
+	if !slices.Equal(hitIDs(orRes), wantOR) || orRes.TotalCount != len(wantOR) {
+		t.Fatalf("GET /api/v1/drive/search?tag=pillA&tag=PILLB = %v (total=%d), want %v", hitIDs(orRes), orRes.TotalCount, wantOR)
+	}
+	if orRes.Items[0].Path != "Projects/Q2/alpha-budget.pdf" || orRes.Items[0].ParentID != sub.ID {
+		t.Fatalf("expected parent path and parent_id on tag-only hit, got %+v", orRes.Items[0])
+	}
+	if !slices.Equal(orRes.Items[0].Tags, []string{"pilla/sub", "urgent"}) {
+		t.Fatalf("fileA search hit tags = %v, want [pilla/sub urgent]", orRes.Items[0].Tags)
+	}
+	if !slices.Equal(orRes.Items[3].Tags, []string{"pillb", "urgent/ops"}) {
+		t.Fatalf("fileMD search hit tags = %v, want [pillb urgent/ops]", orRes.Items[3].Tags)
+	}
+
+	// 2. Combined (pillA OR pillB) AND #urgent -#archived (both #tag shorthand and tag: alias).
+	for _, q := range []string{"#urgent -#archived", "tag:urgent -tag:archived"} {
+		comb := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{
+			"tag":  {"pilla", "pillb"},
+			"q":    {q},
+			"sort": {"name"},
+		})
+		wantComb := []string{fileA.ID, fileMD.ID}
+		if !slices.Equal(hitIDs(comb), wantComb) || comb.TotalCount != 2 {
+			t.Fatalf("combined query %q = %v (total=%d), want %v", q, hitIDs(comb), comb.TotalCount, wantComb)
+		}
+	}
+
+	// 3. include_hidden=true surfaces tagged hidden dotfiles; default hides them.
+	withHidden := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{
+		"tag":            {"pilla"},
+		"q":              {"#urgent -#archived"},
+		"include_hidden": {"true"},
+		"sort":           {"name"},
+	})
+	wantHidden := []string{hiddenFile.ID, fileA.ID}
+	if !slices.Equal(hitIDs(withHidden), wantHidden) {
+		t.Fatalf("include_hidden tag search = %v, want %v", hitIDs(withHidden), wantHidden)
+	}
+
+	// 4. Sorting (newest, oldest, size) and cursor pagination on pure tag queries + mismatched cursor 422.
+	p1 := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"pilla", "pillb"}, "q": {"#urgent -#archived"}, "sort": {"size"}, "limit": {"1"}})
+	if p1.TotalCount != 2 || len(p1.Items) != 1 || p1.Items[0].ID != fileA.ID || !p1.HasMore || p1.NextCursor == nil {
+		t.Fatalf("sort=size page1 = %+v, want fileA first", p1)
+	}
+	p2 := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"pilla", "pillb"}, "q": {"#urgent -#archived"}, "sort": {"size"}, "limit": {"1"}, "cursor": {*p1.NextCursor}})
+	if p2.TotalCount != 2 || len(p2.Items) != 1 || p2.Items[0].ID != fileMD.ID || p2.HasMore || p2.NextCursor != nil {
+		t.Fatalf("sort=size page2 = %+v, want fileMD second", p2)
+	}
+	// Mismatched tag param with cursor returns 422.
+	badCurResp, badCurBody := doJSONReq(t, f.ti, http.MethodGet,
+		driveSearchPath+"?"+url.Values{"tag": {"pilla"}, "q": {"#urgent -#archived"}, "sort": {"size"}, "cursor": {*p1.NextCursor}}.Encode(),
+		nil, f.aliceCookie, nil)
+	assertAccountStatus(t, badCurResp, badCurBody, http.StatusUnprocessableEntity, "")
+
+	newest := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"pilla", "pillb"}, "q": {"#urgent -#archived"}, "sort": {"newest"}})
+	if !slices.Equal(hitIDs(newest), []string{fileMD.ID, fileA.ID}) {
+		t.Fatalf("sort=newest = %v, want [fileMD fileA]", hitIDs(newest))
+	}
+	oldest := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"pilla", "pillb"}, "q": {"#urgent -#archived"}, "sort": {"oldest"}})
+	if !slices.Equal(hitIDs(oldest), []string{fileA.ID, fileMD.ID}) {
+		t.Fatalf("sort=oldest = %v, want [fileA fileMD]", hitIDs(oldest))
+	}
+
+	// 5. Invalid repeatable tag param returns 422 invalid_tag; >20 tags returns 422.
+	badTagResp, badTagBody := doJSONReq(t, f.ti, http.MethodGet, driveSearchPath+"?tag=%23828", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, badTagResp, badTagBody, http.StatusUnprocessableEntity, "invalid_tag")
+	manyTags := url.Values{}
+	for i := range 21 {
+		manyTags.Add("tag", fmt.Sprintf("many-%02d", i))
+	}
+	tooManyResp, tooManyBody := doJSONReq(t, f.ti, http.MethodGet, driveSearchPath+"?"+manyTags.Encode(), nil, f.aliceCookie, nil)
+	assertAccountStatus(t, tooManyResp, tooManyBody, http.StatusUnprocessableEntity, "")
+
+	// 6. Plain-text fallback for #828, #foo!, and "#tag" never returns 422 and finds literal content.
+	for _, plainQ := range []string{"#828", "#foo!", `"#tag"`} {
+		res := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {plainQ}})
+		if res.TotalCount != 1 || len(res.Items) != 1 || res.Items[0].ID != fileB.ID {
+			t.Fatalf("plain-text fallback query %q = %+v, want fileB %s", plainQ, res, fileB.ID)
+		}
+	}
+
+	// 7. BM25 ranking: name (10.0) > tags (8.0) > body_text (1.0).
+	bm25Res := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"zephyr"}, "sort": {"relevance"}})
+	wantBM25 := []string{bm25Name.ID, bm25Tag.ID, bm25Body.ID}
+	if !slices.Equal(hitIDs(bm25Res), wantBM25) {
+		t.Fatalf("BM25 relevance order for zephyr = %v, want [name=%s tag=%s body=%s]", hitIDs(bm25Res), bm25Name.ID, bm25Tag.ID, bm25Body.ID)
+	}
+
+	// 8. Note Folder .md boundary: moving a tagged .md into Notes/ hides it from Drive #tag search;
+	//    moving it back out restores Drive #tag search immediately.
+	notesFolder := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Notes")
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, fileMD.ID, []string{"roundtrip-only"}, false)
+	if beforeMove := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#roundtrip-only"}}); beforeMove.TotalCount != 1 {
+		t.Fatalf("expected fileMD before moving into Notes/, got %+v", beforeMove)
+	}
+	driveTransfer(t, f, notesFolder.ID, "move", []string{fileMD.ID})
+	if inNotes := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#roundtrip-only"}}); inNotes.TotalCount != 0 {
+		t.Fatalf("Note Folder .md leaked into Drive #tag search: %+v", inNotes)
+	}
+	if inNotesPlain := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"roundtrip-only"}}); inNotesPlain.TotalCount != 0 {
+		t.Fatalf("Note Folder .md leaked into Drive drive_fts.tags plain search: %+v", inNotesPlain)
+	}
+	driveTransfer(t, f, projects.ID, "move", []string{fileMD.ID})
+	if backOut := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#roundtrip-only"}}); backOut.TotalCount != 1 || backOut.Items[0].ID != fileMD.ID {
+		t.Fatalf("expected fileMD after moving back out of Notes/, got %+v", backOut)
+	}
+
+	// 9. Trash lifecycle: trashing removes item from active #tag search, surfaces in in:trash #tag
+	//    with tags[] hydrated, restoring brings it back, and permanent purge removes it.
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, driveTrashPath, map[string]any{"item_ids": []string{fileA.ID}}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	if activeAfterTrash := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#pilla #urgent -#archived"}}); activeAfterTrash.TotalCount != 0 {
+		t.Fatalf("trashed item appeared in active #tag search: %+v", activeAfterTrash)
+	}
+	trashTagRes := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"in:trash #pilla #urgent"}})
+	if trashTagRes.TotalCount != 1 || len(trashTagRes.Items) != 1 || trashTagRes.Items[0].ID != fileA.ID || !trashTagRes.Items[0].InTrash {
+		t.Fatalf("in:trash #pilla #urgent = %+v, want trashed fileA %s", trashTagRes, fileA.ID)
+	}
+	if !slices.Equal(trashTagRes.Items[0].Tags, []string{"pilla/sub", "urgent"}) {
+		t.Fatalf("trashed search hit tags = %v, want [pilla/sub urgent]", trashTagRes.Items[0].Tags)
+	}
+	trashParamRes := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"in_trash": {"true"}, "tag": {"pilla"}})
+	if trashParamRes.TotalCount != 1 || trashParamRes.Items[0].ID != fileA.ID {
+		t.Fatalf("in_trash=true&tag=pilla = %+v, want fileA %s", trashParamRes, fileA.ID)
+	}
+
+	// Restore and verify active search returns fileA again.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveTrashPath+"/"+fileA.ID+"/restore", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if restored := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#pilla #urgent -#archived"}}); restored.TotalCount != 1 || restored.Items[0].ID != fileA.ID {
+		t.Fatalf("restored item missing from active #tag search: %+v", restored)
+	}
+
+	// Bulk tag mutation makes tags immediately searchable.
+	bulkUpdateDriveItemTagsHTTP(t, f, f.aliceCookie, map[string]any{
+		"item_ids": []string{fileA.ID, fileB.ID},
+		"add":      []string{"bulk-searchable"},
+	})
+	bulkSearch := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#bulk-searchable"}, "sort": {"name"}})
+	if !slices.Equal(hitIDs(bulkSearch), []string{fileA.ID, fileB.ID}) {
+		t.Fatalf("bulk tagged search = %v, want [%s %s]", hitIDs(bulkSearch), fileA.ID, fileB.ID)
+	}
+
+	// 10. Trashed .md file that came from Notes/ behaves consistently across in:trash #tag,
+	//     in:trash plain-text drive_fts.tags, and SearchHit.Tags (once trashed it is no longer
+	//     in an active Note Folder).
+	driveTransfer(t, f, notesFolder.ID, "move", []string{fileMD.ID})
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveTrashPath, map[string]any{"item_ids": []string{fileMD.ID}}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	trashedNoteTag := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"in:trash #roundtrip-only"}})
+	if trashedNoteTag.TotalCount != 1 || trashedNoteTag.Items[0].ID != fileMD.ID || !slices.Contains(trashedNoteTag.Items[0].Tags, "roundtrip-only") {
+		t.Fatalf("in:trash #roundtrip-only = %+v, want trashed fileMD with tag", trashedNoteTag)
+	}
+	trashedNotePlain := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"in:trash roundtrip-only"}})
+	if trashedNotePlain.TotalCount != 1 || trashedNotePlain.Items[0].ID != fileMD.ID {
+		t.Fatalf("in:trash plain-text roundtrip-only = %+v, want trashed fileMD", trashedNotePlain)
 	}
 }

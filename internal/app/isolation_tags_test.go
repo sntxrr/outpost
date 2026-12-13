@@ -71,6 +71,13 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 	if aliceDriveNamePage.NextCursor == nil {
 		t.Fatalf("expected Alice drive sort=name next_cursor, got %+v", aliceDriveNamePage)
 	}
+	// Create a second tagged Alice Drive file so Alice gets a Drive tag-search cursor for cross-workspace rejection checks.
+	aliceDrive2 := successfulUpload(t, f, "", "alice-secret-2.txt", []byte("alice drive 2"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, aliceDrive2.ID, []string{"alicesecret/extra"}, false)
+	aliceDriveSearchPage := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"alicesecret"}, "sort": {"name"}, "limit": {"1"}})
+	if aliceDriveSearchPage.NextCursor == nil {
+		t.Fatalf("expected Alice drive tag-search next_cursor, got %+v", aliceDriveSearchPage)
+	}
 
 	callers := []struct {
 		name            string
@@ -78,16 +85,17 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 		headers         map[string]string
 		wantTaskID      string
 		wantNoteID      string
+		wantDriveID     string
 		wantOwnTag      string
 		wantOwnNoteTag  string
 		wantOwnDriveTag string
 		wantCommonCnt   int64
 		forbiddenTags   []string
 	}{
-		{"Alice session", f.aliceCookie, nil, aliceTask.ID, aliceNote.ID, "alicesecret/task", "alicesecret/note", "alicesecret/drive", 3, []string{"bobsecret", "bobsecret/note", "bobsecret/task", "bobsecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
-		{"Bob session", f.bobCookie, nil, bobTask.ID, bobNote.ID, "bobsecret/task", "bobsecret/note", "bobsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
-		{"Bob Bearer", nil, bearer(tokens.Access), bobTask.ID, bobNote.ID, "bobsecret/task", "bobsecret/note", "bobsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
-		{"Admin session", f.adminCookie, nil, adminTask.ID, adminNote.ID, "adminsecret/task", "adminsecret/note", "adminsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "bobsecret", "bobsecret/note", "bobsecret/task", "bobsecret/drive"}},
+		{"Alice session", f.aliceCookie, nil, aliceTask.ID, aliceNote.ID, aliceDrive.ID, "alicesecret/task", "alicesecret/note", "alicesecret/drive", 3, []string{"bobsecret", "bobsecret/note", "bobsecret/task", "bobsecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
+		{"Bob session", f.bobCookie, nil, bobTask.ID, bobNote.ID, bobDrive.ID, "bobsecret/task", "bobsecret/note", "bobsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "alicesecret/extra", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
+		{"Bob Bearer", nil, bearer(tokens.Access), bobTask.ID, bobNote.ID, bobDrive.ID, "bobsecret/task", "bobsecret/note", "bobsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "alicesecret/extra", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
+		{"Admin session", f.adminCookie, nil, adminTask.ID, adminNote.ID, adminDrive.ID, "adminsecret/task", "adminsecret/note", "adminsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "alicesecret/extra", "bobsecret", "bobsecret/note", "bobsecret/task", "bobsecret/drive"}},
 	}
 
 	for _, caller := range callers {
@@ -220,6 +228,36 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 				resp, body = doJSONReq(t, f.ti, http.MethodGet, driveTagsPath+"?sort=count&cursor="+url.QueryEscape(*aliceDriveTagsPage.NextCursor), nil, caller.cookie, caller.headers)
 				assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
 				resp, body = doJSONReq(t, f.ti, http.MethodGet, driveTagsPath+"?sort=name&cursor="+url.QueryEscape(*aliceDriveNamePage.NextCursor), nil, caller.cookie, caller.headers)
+				assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+			}
+
+			// 3e. GET /api/v1/drive/search with repeatable tag params and #tag shorthand never leaks foreign Drive items,
+			//     never exposes foreign tags on hits, and rejects foreign Drive tag-search cursors.
+			driveMultiTag := searchDrive(t, f.ti, caller.cookie, caller.headers, url.Values{
+				"tag": {"common", "alicesecret/drive", "bobsecret/drive", "adminsecret/drive"},
+			})
+			if driveMultiTag.TotalCount != 1 || len(driveMultiTag.Items) != 1 || driveMultiTag.Items[0].ID != caller.wantDriveID {
+				t.Fatalf("GET /api/v1/drive/search multi-tag for %s = %+v, want only %s", caller.name, driveMultiTag, caller.wantDriveID)
+			}
+			for _, tag := range driveMultiTag.Items[0].Tags {
+				for _, bad := range caller.forbiddenTags {
+					if tag == bad {
+						t.Fatalf("GET /api/v1/drive/search hit leaked foreign tag %q to %s", bad, caller.name)
+					}
+				}
+			}
+			driveHash := searchDrive(t, f.ti, caller.cookie, caller.headers, url.Values{"q": {"#common"}})
+			if driveHash.TotalCount != 1 || len(driveHash.Items) != 1 || driveHash.Items[0].ID != caller.wantDriveID {
+				t.Fatalf("GET /api/v1/drive/search?q=#common for %s = %+v, want only %s", caller.name, driveHash, caller.wantDriveID)
+			}
+			if caller.wantDriveID != aliceDrive.ID {
+				probeDrive := searchDrive(t, f.ti, caller.cookie, caller.headers, url.Values{"q": {"#alicesecret"}})
+				if probeDrive.TotalCount != 0 || len(probeDrive.Items) != 0 {
+					t.Fatalf("GET /api/v1/drive/search?q=#alicesecret leaked to %s: %+v", caller.name, probeDrive)
+				}
+				resp, body = doJSONReq(t, f.ti, http.MethodGet,
+					driveSearchPath+"?"+url.Values{"tag": {"alicesecret"}, "sort": {"name"}, "limit": {"1"}, "cursor": {*aliceDriveSearchPage.NextCursor}}.Encode(),
+					nil, caller.cookie, caller.headers)
 				assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
 			}
 		})
