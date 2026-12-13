@@ -4,6 +4,7 @@
   /* Settings pages sit in a ~720px column; tables and dashboards use the full width. */
   .admin-content { inline-size: 100%; min-inline-size: 0; }
   .admin-content[data-width="narrow"] { max-inline-size: 45rem; }
+  .admin-content[data-fit-viewport="true"] { @apply flex min-h-0 flex-1 flex-col; }
   @media (width >= 768px) {
     [data-testid="admin-layout"] > .section-layout-content { @apply p-6; }
   }

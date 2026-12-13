@@ -30,11 +30,14 @@
   }
 
   /* The frame can't report its content height (it runs no script and has no
-     origin of its own), so it fills the reading pane and scrolls inside. */
+     origin of its own). Single-message views stretch it to fill remaining pane
+     height; multi-message conversations cap each frame cleanly inside the pane
+     so .mail-reader-body owns one scroll. */
   .mail-html-frame {
     display: block;
     inline-size: 100%;
-    block-size: max(24rem, calc(100dvh - 15rem));
+    block-size: clamp(10rem, 55dvh, 32rem);
+    max-block-size: calc(100dvh - 12rem);
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-md, 0.5rem);
     background: #fff;

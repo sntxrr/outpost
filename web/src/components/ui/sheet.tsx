@@ -26,6 +26,7 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { X } from 'lucide-react';
 import type { ReactNode, RefObject } from 'react';
+import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
 import './sheet.css';
 
 interface SheetProps {
@@ -39,19 +40,20 @@ interface SheetProps {
   width?: 'narrow' | 'medium' | 'wide';
   initialFocus?: RefObject<HTMLElement | null>;
   /** Where focus returns. A function returning false leaves focus to the caller. */
-  finalFocus?: RefObject<HTMLElement | null> | ((closeType: string) => void | boolean | HTMLElement | null);
+  finalFocus?: OverlayFinalFocus;
   leading?: ReactNode;
   trailing?: ReactNode;
 }
 
 export function Sheet({ title, testID, close, children, footer, size = 'auto', width = 'medium', initialFocus, finalFocus, leading, trailing }: SheetProps) {
+  const { popupRef, finalFocus: resolvedFinalFocus } = useOverlayFinalFocus(finalFocus);
   return (
     <BaseDialog.Root open onOpenChange={(open, details) => { if (!open) close(details?.reason); }}>
       <BaseDialog.Portal>
         <BaseDialog.Backdrop className="dialog-backdrop sheet-backdrop" />
         {/* .dialog keeps app shortcuts paused while the sheet is open. */}
-        <BaseDialog.Popup className="dialog sheet" data-size={size} data-width={width} data-testid={testID}
-          initialFocus={initialFocus} finalFocus={finalFocus}>
+        <BaseDialog.Popup ref={popupRef} className="dialog sheet" data-size={size} data-width={width} data-testid={testID}
+          initialFocus={initialFocus} finalFocus={resolvedFinalFocus}>
           <div className="dialog-heading" data-actions={leading || trailing ? '' : undefined}>
             {leading}
             <BaseDialog.Title>{title}</BaseDialog.Title>
