@@ -7,8 +7,9 @@ import { useParams } from '@tanstack/react-router';
 import {
   Archive, Bell, CalendarDays, Clock, Columns2, Inbox, Keyboard, List, MessageSquare, PanelRight, Reply, ReplyAll, Rows2, Square, Trash2,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmDialog } from './confirm-dialog';
+import { DatePicker } from './date-picker';
 import { EmptyState } from './empty-state';
 import { IconButton, IconToolbar } from './icon-button';
 import { KeyChips } from './key-chips';
@@ -17,7 +18,10 @@ import { RelativeTime } from './relative-time';
 import { SectionLayout, type SectionGroup } from './section-layout';
 import { Sheet } from './sheet';
 import { SidebarSettingsLink } from './sidebar-settings-link';
+import { TimeCombobox } from './time-combobox';
 import { showToast } from './toast';
+import { clockTimeToMinutes } from '../../lib/clock-time';
+import type { TimeFormat } from '../../lib/date-time';
 import { PillarBar, PillarSelectionBar, PillarViewSwitcher } from '../../shell/pillar-frame';
 
 const groups: SectionGroup[] = [
@@ -40,6 +44,7 @@ const groups: SectionGroup[] = [
     label: 'Controls',
     sections: [
       { id: 'buttons', label: 'Icon buttons', description: 'With key chips', icon: Keyboard, to: '/ui-kit/$section', params: { section: 'buttons' } },
+      { id: 'date-time', label: 'Date & time', description: 'DatePicker & TimeCombobox', icon: CalendarDays, to: '/ui-kit/$section', params: { section: 'date-time' } },
       { id: 'time', label: 'Relative time', icon: Clock, to: '/ui-kit/$section', params: { section: 'time' } },
     ],
   },
@@ -58,6 +63,7 @@ export function UIKit() {
         {section === 'popover' && <PopoverDemo />}
         {section === 'sheet' && <SheetDemo />}
         {section === 'buttons' && <ButtonsDemo />}
+        {section === 'date-time' && <DateTimeDemo />}
         {section === 'time' && <TimeDemo />}
         {section === null && <p className="muted">Choose a piece to try it.</p>}
       </SectionLayout>
@@ -194,6 +200,188 @@ function ButtonsDemo() {
         <SidebarSettingsLink to="/settings/mail" label="Mail settings" testID="kit-settings-link" />
       </div>
       <p role="status">{last}</p>
+    </div>
+  );
+}
+
+function DateTimeDemo() {
+  const dateLabelId = useId();
+  const startId = useId();
+  const endId = useId();
+  const popoverTimeId = useId();
+  const dialogTimeId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [clockFormat, setClockFormat] = useState<TimeFormat>('12h');
+  const [date, setDate] = useState('2026-12-15');
+  const [startTime, setStartTime] = useState('14:00');
+  const [endTime, setEndTime] = useState('15:00');
+  const [popoverTime, setPopoverTime] = useState('09:30:15');
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [dialogTime, setDialogTime] = useState('11:00');
+  const [dialogOpen, setDialogOpen] = useState(false);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (dialogOpen && !dialog.open) {
+      dialog.showModal();
+    } else if (!dialogOpen && dialog.open) {
+      dialog.close();
+    }
+  }, [dialogOpen]);
+
+  const startMinutes = clockTimeToMinutes(startTime);
+  const endMinutes = clockTimeToMinutes(endTime, { allowMidnightEnd: true });
+  const endOrderError =
+    startMinutes !== undefined && endMinutes !== undefined && endMinutes <= startMinutes
+      ? 'End time must be after start time.'
+      : '';
+
+  return (
+    <div className="grid max-w-md gap-4">
+      <div className="account-actions" role="group" aria-label="Clock format">
+        <button
+          type="button"
+          className="secondary-button"
+          aria-pressed={clockFormat === '12h'}
+          data-testid="kit-clock-12h"
+          onClick={() => setClockFormat('12h')}
+        >
+          12-hour
+        </button>
+        <button
+          type="button"
+          className="secondary-button"
+          aria-pressed={clockFormat === '24h'}
+          data-testid="kit-clock-24h"
+          onClick={() => setClockFormat('24h')}
+        >
+          24-hour
+        </button>
+      </div>
+
+      <div className="account-field">
+        <span id={dateLabelId}>Date</span>
+        <DatePicker
+          value={date}
+          onChange={setDate}
+          labelledBy={dateLabelId}
+          today="2026-12-12"
+          presets
+          allowClear
+          testID="kit-date-picker"
+          clearTestID="kit-date-picker-clear"
+        />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div className="account-field">
+          <label htmlFor={startId}>Start time</label>
+          <TimeCombobox
+            id={startId}
+            popupLabel="Start time options"
+            value={startTime}
+            onChange={setStartTime}
+            timeFormat={clockFormat}
+            stepMinutes={30}
+            required
+            testID="kit-time-start"
+          />
+        </div>
+        <div className="account-field">
+          <label htmlFor={endId}>End time</label>
+          <TimeCombobox
+            id={endId}
+            popupLabel="End time options"
+            value={endTime}
+            onChange={setEndTime}
+            timeFormat={clockFormat}
+            stepMinutes={15}
+            referenceMinutes={startMinutes}
+            showDuration
+            allowMidnightEnd
+            error={endOrderError || undefined}
+            required
+            testID="kit-time-end"
+          />
+        </div>
+      </div>
+
+      <div className="account-actions">
+        <Popover
+          label="Quick schedule"
+          title="Quick schedule"
+          open={popoverOpen}
+          onOpenChange={setPopoverOpen}
+          testID="kit-time-popover"
+          trigger={
+            <button type="button" className="secondary-button w-fit" data-testid="kit-time-popover-trigger">
+              Time inside popover
+            </button>
+          }
+        >
+          <div className="account-field">
+            <label htmlFor={popoverTimeId}>Exact time</label>
+            <TimeCombobox
+              id={popoverTimeId}
+              popupLabel="Exact time options"
+              value={popoverTime}
+              onChange={setPopoverTime}
+              timeFormat={clockFormat}
+              allowClear
+              size="compact"
+              testID="kit-time-popover-input"
+            />
+          </div>
+        </Popover>
+
+        <button
+          type="button"
+          className="secondary-button w-fit"
+          data-testid="kit-time-dialog-trigger"
+          onClick={() => setDialogOpen(true)}
+        >
+          Time inside modal dialog
+        </button>
+      </div>
+
+      {dialogOpen && (
+        <dialog
+          ref={dialogRef}
+          className="dialog"
+          data-testid="kit-time-dialog"
+          aria-label="Schedule time"
+          onCancel={(event) => {
+            event.preventDefault();
+            setDialogOpen(false);
+          }}
+        >
+          <header className="dialog-heading">
+            <h2>Schedule time</h2>
+            <button type="button" className="secondary-button" onClick={() => setDialogOpen(false)}>
+              Close
+            </button>
+          </header>
+          <div className="account-dialog-content">
+            <div className="account-field">
+              <label htmlFor={dialogTimeId}>Dialog time</label>
+              <TimeCombobox
+                id={dialogTimeId}
+                popupLabel="Dialog time options"
+                value={dialogTime}
+                onChange={setDialogTime}
+                timeFormat={clockFormat}
+                size="compact"
+                testID="kit-time-dialog-input"
+              />
+            </div>
+          </div>
+        </dialog>
+      )}
+
+      <p role="status" className="muted" data-testid="kit-date-time-summary">
+        {date || 'none'} | {startTime || 'none'} | {endTime || 'none'} | {popoverTime || 'none'} | {dialogTime || 'none'}
+      </p>
     </div>
   );
 }

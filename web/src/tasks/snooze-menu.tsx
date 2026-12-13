@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { addDays, addMonths, type TimeFormat, type WeekStart } from '../calendar/dates';
 import { MiniMonth } from '../components/ui/mini-month';
-import { parseClockTime, startSuggestions } from '../calendar/quick-time';
+import { parseClockTime, startSuggestions } from '../lib/clock-time';
 import {
   formatWeekdayDate,
   getDateTimePreferences,

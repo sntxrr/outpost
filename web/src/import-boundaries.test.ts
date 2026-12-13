@@ -341,6 +341,7 @@ describe('static runtime import boundaries', () => {
     const uiRelative = uiFiles.map((file) => relative(srcRoot, file).replaceAll('\\', '/'));
     expect(uiRelative).toContain('components/ui/mini-month.tsx');
     expect(uiRelative).toContain('components/ui/date-picker.tsx');
+    expect(uiRelative).toContain('components/ui/time-combobox.tsx');
 
     const violations: string[] = [];
     for (const file of uiFiles) {
