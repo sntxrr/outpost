@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
+	"github.com/tumbleweedlabs/outpost/internal/aihelper"
 	"github.com/tumbleweedlabs/outpost/internal/app"
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
@@ -68,6 +70,7 @@ type TestInstance struct {
 	Crypto      *crypto.Service
 	Auth        *auth.Service
 	Mail        *mail.Service
+	Embeddings  *embeddings.Service
 	Sync        *wsync.Service
 	Jobs        *jobs.Manager
 	SSE         *sse.Hub
@@ -76,26 +79,31 @@ type TestInstance struct {
 }
 
 type configOptions struct {
-	env              map[string]string
-	tomlPath         string
-	tomlBytes        []byte
-	dataDir          string
-	freshDB          bool
-	startTime        time.Time
-	oidcClient       *http.Client
-	s3Client         *http.Client
-	providerNetwork  outbound.Network
-	mailImageTimeout time.Duration
-	authenticator    authctx.Authenticator
-	migrationsFS     fs.FS
-	staticFS         fs.FS
-	registerJobs     func(*jobs.Manager) error
-	jobLeaseDuration time.Duration
-	jobBaseBackoff   time.Duration
-	sseBufferSize    int
-	sseMaxReplay     int
-	shareRateLimit   shares.RateLimitConfig
-	deferStart       bool
+	env                          map[string]string
+	tomlPath                     string
+	tomlBytes                    []byte
+	dataDir                      string
+	freshDB                      bool
+	startTime                    time.Time
+	oidcClient                   *http.Client
+	s3Client                     *http.Client
+	providerNetwork              outbound.Network
+	mailImageTimeout             time.Duration
+	authenticator                authctx.Authenticator
+	migrationsFS                 fs.FS
+	staticFS                     fs.FS
+	registerJobs                 func(*jobs.Manager) error
+	jobLeaseDuration             time.Duration
+	jobBaseBackoff               time.Duration
+	sseBufferSize                int
+	sseMaxReplay                 int
+	shareRateLimit               shares.RateLimitConfig
+	deferStart                   bool
+	customizeAIHelper            func(*aihelper.Config)
+	embeddingsProviders          []embeddings.Provider
+	embeddingsBatchSize          int
+	embeddingsInteractiveTimeout time.Duration
+	onEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
 }
 
 // Option customizes a TestInstance.
@@ -205,6 +213,31 @@ func WithDeferStart() Option {
 	return func(o *configOptions) { o.deferStart = true }
 }
 
+// WithCustomizeAIHelper customizes the built-in AI helper supervisor config.
+func WithCustomizeAIHelper(fn func(*aihelper.Config)) Option {
+	return func(o *configOptions) { o.customizeAIHelper = fn }
+}
+
+// WithEmbeddingsProviders registers item-kind embeddings providers before Start.
+func WithEmbeddingsProviders(providers ...embeddings.Provider) Option {
+	return func(o *configOptions) { o.embeddingsProviders = append(o.embeddingsProviders, providers...) }
+}
+
+// WithEmbeddingsBatchSize overrides the embeddings worker/backfill slice size.
+func WithEmbeddingsBatchSize(n int) Option {
+	return func(o *configOptions) { o.embeddingsBatchSize = n }
+}
+
+// WithEmbeddingsInteractiveTimeout overrides the interactive EmbedQuery timeout.
+func WithEmbeddingsInteractiveTimeout(d time.Duration) Option {
+	return func(o *configOptions) { o.embeddingsInteractiveTimeout = d }
+}
+
+// WithOnEmbeddingsBackfillBatch registers a callback invoked after each backfill checkpoint.
+func WithOnEmbeddingsBackfillBatch(fn func(embeddings.BackfillCheckpoint)) Option {
+	return func(o *configOptions) { o.onEmbeddingsBackfillBatch = fn }
+}
+
 // NewTestInstance spins up a fully wired, parallel-safe Outpost Instance backed
 // WithFreshDatabase makes the Instance create and migrate its own database,
 // as a first start does, instead of starting on the ready-made one.
@@ -266,25 +299,30 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 	argon2 := app.TestArgon2Params()
 
 	inst, err := app.New(app.Options{
-		Env:                    cfg.env,
-		TOMLPath:               cfg.tomlPath,
-		TOMLBytes:              cfg.tomlBytes,
-		Clock:                  fc,
-		LogSink:                logs,
-		OIDCHTTPClient:         cfg.oidcClient,
-		S3HTTPClient:           cfg.s3Client,
-		ProviderNetwork:        cfg.providerNetwork,
-		MailRemoteImageTimeout: cfg.mailImageTimeout,
-		Argon2Params:           &argon2,
-		Authenticator:          cfg.authenticator,
-		MigrationsFS:           cfg.migrationsFS,
-		StaticFS:               cfg.staticFS,
-		RegisterJobs:           cfg.registerJobs,
-		JobLeaseDuration:       cfg.jobLeaseDuration,
-		JobBaseBackoff:         cfg.jobBaseBackoff,
-		SSEBufferSize:          cfg.sseBufferSize,
-		SSEMaxReplay:           cfg.sseMaxReplay,
-		ShareRateLimit:         cfg.shareRateLimit,
+		Env:                          cfg.env,
+		TOMLPath:                     cfg.tomlPath,
+		TOMLBytes:                    cfg.tomlBytes,
+		Clock:                        fc,
+		LogSink:                      logs,
+		OIDCHTTPClient:               cfg.oidcClient,
+		S3HTTPClient:                 cfg.s3Client,
+		ProviderNetwork:              cfg.providerNetwork,
+		MailRemoteImageTimeout:       cfg.mailImageTimeout,
+		Argon2Params:                 &argon2,
+		Authenticator:                cfg.authenticator,
+		MigrationsFS:                 cfg.migrationsFS,
+		StaticFS:                     cfg.staticFS,
+		RegisterJobs:                 cfg.registerJobs,
+		JobLeaseDuration:             cfg.jobLeaseDuration,
+		JobBaseBackoff:               cfg.jobBaseBackoff,
+		SSEBufferSize:                cfg.sseBufferSize,
+		SSEMaxReplay:                 cfg.sseMaxReplay,
+		ShareRateLimit:               cfg.shareRateLimit,
+		CustomizeAIHelper:            cfg.customizeAIHelper,
+		EmbeddingsProviders:          cfg.embeddingsProviders,
+		EmbeddingsBatchSize:          cfg.embeddingsBatchSize,
+		EmbeddingsInteractiveTimeout: cfg.embeddingsInteractiveTimeout,
+		OnEmbeddingsBackfillBatch:    cfg.onEmbeddingsBackfillBatch,
 	})
 	if err != nil {
 		t.Fatalf("testutil.NewTestInstance: app.New error = %v", err)
@@ -322,6 +360,7 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 		Crypto:      inst.Crypto(),
 		Auth:        inst.Auth(),
 		Mail:        inst.Mail(),
+		Embeddings:  inst.Embeddings(),
 		Sync:        inst.Sync(),
 		Jobs:        inst.Jobs(),
 		SSE:         inst.SSE(),

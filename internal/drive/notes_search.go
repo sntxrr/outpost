@@ -15,13 +15,16 @@ import (
 )
 
 type NoteSearchOptions struct {
-	Query    string
-	Tags     []string
-	Folder   string
-	FolderID string
-	Sort     string
-	Cursor   string
-	Limit    int
+	Query              string
+	Tags               []string
+	Folder             string
+	FolderID           string
+	Sort               string
+	Cursor             string
+	Limit              int
+	QueryVector        []float32
+	QueryVectorIndexID int64
+	QueryVectorModel   string
 }
 
 type NoteSearchHit struct {
