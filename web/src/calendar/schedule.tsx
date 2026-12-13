@@ -17,7 +17,7 @@ import {
 import { calendarEventContextActions, calendarSlotContextActions, getCalendarEventActionRules } from './event-actions';
 import { getCalendarEvent } from './event-mutation';
 import type { GridCreateTime, GridTimeChange } from './event-timing';
-import { wallTime } from './quick-time';
+import { formatNextDayMidnight, wallTime } from './quick-time';
 import { timeSlotAtPointer, useMonthTaskDrag, useTimeGridDrag } from './time-grid-drag';
 import { viewerWall } from './time-zones';
 
@@ -312,6 +312,29 @@ export function TimeGrid({ userID, birthdayAddToTasksExtra, days, events, today,
     scroller.current.scrollTop = scroll.current ?? grid.current.offsetHeight * openingHour(now) / 24;
     // Only the first layout picks the opening hour; later ones keep the user's place.
   }, []);
+  // Keep an active timed draft visible inside the time grid when its start/end moves
+  // (e.g. moving QuickCreate Start near midnight) so its anchored popover stays in view.
+  useLayoutEffect(() => {
+    if (!draft || draft.allDay || !days.includes(draft.day) || !scroller.current || !grid.current) return;
+    const container = scroller.current;
+    const headerHeight = header.current?.offsetHeight ?? 0;
+    const gridTop = grid.current.offsetTop;
+    const gridHeight = grid.current.offsetHeight;
+    if (!gridHeight) return;
+    const draftTop = gridTop + (draft.start / 1440) * gridHeight;
+    const draftBottom = gridTop + (Math.max(draft.start + 15, draft.end) / 1440) * gridHeight;
+    const pad = 16;
+    const visibleTop = container.scrollTop + headerHeight + pad;
+    const visibleBottom = container.scrollTop + container.clientHeight - pad;
+    if (draftTop < visibleTop) {
+      container.scrollTop = Math.max(0, draftTop - headerHeight - pad);
+      scroll.current = container.scrollTop;
+    } else if (draftBottom > visibleBottom) {
+      const target = Math.max(0, draftBottom - container.clientHeight + pad);
+      container.scrollTop = Math.min(target, Math.max(0, draftTop - headerHeight - pad));
+      scroll.current = container.scrollTop;
+    }
+  }, [draft?.day, draft?.start, draft?.end, draft?.allDay, days]);
 
   const strips = layoutDayStrips(events, days);
   const maxStripRow = strips.reduce((max, { row }) => Math.max(max, row), -1);
@@ -389,10 +412,12 @@ export function TimeGrid({ userID, birthdayAddToTasksExtra, days, events, today,
               {draft && !draft.allDay && draft.day === day && <div className="calendar-draft" style={{
                 ...calendarColor(draft.color ?? 'var(--accent)'),
                 insetBlockStart: `${draft.start / 14.4}%`,
-                blockSize: `${(draft.end - draft.start) / 14.4}%`,
+                blockSize: `${Math.max(15, draft.end - draft.start) / 14.4}%`,
               }}>
                 <span className="calendar-event-title">{draft.summary || 'New event'}</span>
-                <span className="calendar-event-time">{formatMinutes(draft.start, format)} – {formatMinutes(draft.end % 1440, format)}</span>
+                <span className="calendar-event-time">
+                  {formatMinutes(draft.start, format)} – {draft.end === 1440 ? formatNextDayMidnight(format) : formatMinutes(draft.end % 1440, format)}
+                </span>
               </div>}
               {preview?.kind === 'timed' && preview.day === day && <div
                 className={preview.isTask ? 'calendar-drag-preview calendar-task-drag-preview' : 'calendar-drag-preview'}

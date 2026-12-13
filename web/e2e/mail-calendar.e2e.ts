@@ -942,7 +942,7 @@ test('infers date/time, conferencing and fallback links, and labeled location on
   await expect(dialog.getByTestId('calendar-inferred-hint')).toBeVisible();
   await expect(dialog.getByLabel('All day')).toBeChecked();
   await expect(dialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2026-12-20');
-  await expect(dialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2026-12-21');
+  await expect(dialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2026-12-20');
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('https://events.example.com/2026-summit');
   await expect(dialog.getByLabel('Location')).toHaveValue('');
   await expect(dialog.getByLabel('Description')).toHaveValue('');
