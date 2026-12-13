@@ -372,8 +372,15 @@
   .task-tags {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 0.3rem;
     padding-inline-start: 1.5rem;
+  }
+
+  .task-tags .tag-pill {
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .task-subtasks {

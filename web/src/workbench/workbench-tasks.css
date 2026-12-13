@@ -230,41 +230,13 @@
     gap: 0.3125rem;
   }
 
-  .workbench-filter-tag-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
-    max-inline-size: 100%;
-    padding: 0.1875rem 0.5rem;
-    border-radius: 999px;
-    border: 1px solid var(--border-hairline);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
-    font-size: 0.75rem;
-    font-weight: 500;
-    line-height: 1.3;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-  }
-
-  .workbench-filter-tag-pill:hover:not(:disabled) {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .workbench-filter-tag-pill[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--selection-border);
-    color: var(--accent-text);
-  }
-
-  .workbench-filter-tag-pill:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
+  /* Base geometry, tokens, hover, active, disabled, reduced-motion, and forced-colors
+     come from shared .tag-pill in @layer components.shared. */
   .workbench-filter-tag-count {
     font-size: 0.6875rem;
-    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    opacity: 0.72;
+    flex: none;
   }
 
   .workbench-filter-tag-pill[aria-pressed="true"] .workbench-filter-tag-count {
@@ -538,7 +510,6 @@
 
   @media (prefers-reduced-motion: reduce) {
     .workbench-filter-scope-btn,
-    .workbench-filter-tag-pill,
     .workbench-task-section-toggle,
     .workbench-section-add {
       transition: none;
@@ -551,8 +522,7 @@
       box-shadow: none;
     }
 
-    .workbench-filter-scope-btn[aria-checked="true"],
-    .workbench-filter-tag-pill[aria-pressed="true"] {
+    .workbench-filter-scope-btn[aria-checked="true"] {
       border: 1px solid Highlight;
       box-shadow: none;
     }

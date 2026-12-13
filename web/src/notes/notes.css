@@ -620,6 +620,16 @@
     color: var(--text-secondary);
   }
 
+  .notes-preview-tag {
+    display: inline;
+    padding-block: 0.02rem;
+    padding-inline: 0.375rem;
+    font-size: 0.6875rem;
+    line-height: inherit;
+    box-decoration-break: clone;
+    pointer-events: none;
+  }
+
   .notes-list-groups[data-layout="comfortable"] .notes-list-meta {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -633,6 +643,10 @@
     white-space: normal;
     overflow-wrap: anywhere;
     overflow: hidden;
+  }
+
+  .notes-list-groups[data-layout="comfortable"] .notes-preview-tag {
+    white-space: normal;
   }
 
   .notes-list-folder {
@@ -1025,23 +1039,6 @@
     @apply flex flex-wrap items-center gap-1.5 px-1.5 pt-1.5 pb-1;
   }
 
-  .notes-tag-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
-    max-inline-size: 100%;
-    padding: 0.15rem 0.5rem;
-    border-radius: 999px;
-    border: 1px solid transparent;
-    background: var(--badge-bg);
-    color: var(--badge-text);
-    font-size: 0.75rem;
-    font-weight: 500;
-    line-height: 1.35;
-    cursor: pointer;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-  }
-
   .notes-tag-pill-label {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1055,28 +1052,9 @@
     flex: none;
   }
 
-  @media (hover: hover) {
-    .notes-tag-pill:hover:not(:disabled) {
-      background: var(--bg-hover);
-      color: var(--text-primary);
-    }
-  }
-
-  .notes-tag-pill[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--selection-border);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-
   .notes-tag-pill[aria-pressed="true"] .notes-tag-pill-count {
     color: var(--accent-text);
     opacity: 0.85;
-  }
-
-  .notes-tag-pill:disabled {
-    opacity: 0.5;
-    cursor: default;
   }
 
   .notes-tag-actions {
@@ -1104,9 +1082,12 @@
   }
 
   .notes-search-tag-chip {
-    background: var(--badge-bg);
-    border-color: transparent;
-    color: var(--badge-text);
+    min-block-size: 1.75rem;
+    padding-inline-end: 0.375rem;
+  }
+
+  .notes-search-tag-chip svg {
+    flex: none;
   }
 
   @media (pointer: coarse) {
@@ -1118,18 +1099,6 @@
     .notes-tag-toggle,
     .notes-search-clear-tags {
       min-block-size: 2rem;
-    }
-  }
-
-  @media (forced-colors: active) {
-    .notes-tag-pill {
-      border-color: ButtonBorder;
-    }
-
-    .notes-tag-pill[aria-pressed="true"] {
-      background: Highlight;
-      border-color: Highlight;
-      color: HighlightText;
     }
   }
 
@@ -1591,6 +1560,25 @@
     color: var(--accent-text);
     text-decoration: underline;
     text-underline-offset: 2px;
+  }
+
+  .notes-editor-host .cm-styled-tag {
+    display: inline;
+    padding-block: 0.0625rem;
+    padding-inline: 0.45rem;
+    font-size: 0.84em;
+    line-height: inherit;
+    box-decoration-break: clone;
+    cursor: text;
+    white-space: normal;
+  }
+
+  @media (hover: hover) {
+    .notes-editor-host .cm-styled-tag[data-filterable="true"]:hover {
+      background: var(--accent-soft);
+      border-color: var(--selection-border);
+      color: var(--accent-text);
+    }
   }
 
   .notes-editor-host .cm-note-wikilink-missing {

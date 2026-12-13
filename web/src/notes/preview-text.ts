@@ -1,5 +1,6 @@
 import { GFM, parser } from '@lezer/markdown';
 import { frontmatterRange } from './frontmatter';
+import { normalizeCanonicalTag, type InlineTagToken } from './inline-tags';
 import { obsidianSyntax } from './obsidian-syntax';
 
 const previewParser = parser.configure([GFM, obsidianSyntax]);
@@ -40,9 +41,125 @@ function normalizeTitle(value: string): string {
   return value.replace(/\s+/gu, ' ').trim().toLowerCase();
 }
 
-function truncatePreview(preview: string): string {
-  if (preview.length <= maxPreviewLength) return preview;
-  return preview.slice(0, maxPreviewLength).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() + '…';
+function pushTextToken(tokens: InlineTagToken[], text: string) {
+  if (!text) return;
+  const previous = tokens[tokens.length - 1];
+  if (previous?.kind === 'text') {
+    previous.text += text;
+  } else {
+    tokens.push({ kind: 'text', text });
+  }
+}
+
+function appendTokens(target: InlineTagToken[], source: readonly InlineTagToken[]) {
+  for (const token of source) {
+    if (token.kind === 'text') {
+      pushTextToken(target, token.text);
+    } else {
+      target.push(token);
+    }
+  }
+}
+
+function tokensLength(tokens: readonly InlineTagToken[]): number {
+  let total = 0;
+  for (const token of tokens) {
+    total += token.kind === 'tag' ? token.raw.length : token.text.length;
+  }
+  return total;
+}
+
+export function previewTokensToText(tokens: readonly InlineTagToken[]): string {
+  let out = '';
+  for (const token of tokens) {
+    out += token.kind === 'tag' ? token.raw : token.text;
+  }
+  return out;
+}
+
+function normalizeInlineTokens(rawTokens: readonly InlineTagToken[]): InlineTagToken[] {
+  const collapsed: InlineTagToken[] = [];
+  for (const token of rawTokens) {
+    if (token.kind === 'text') {
+      pushTextToken(collapsed, token.text);
+    } else {
+      collapsed.push(token);
+    }
+  }
+
+  const normalized: InlineTagToken[] = [];
+  for (const token of collapsed) {
+    if (token.kind === 'text') {
+      const text = token.text.replace(/\s+/gu, ' ');
+      if (text) pushTextToken(normalized, text);
+    } else {
+      normalized.push(token);
+    }
+  }
+
+  while (normalized.length > 0) {
+    const first = normalized[0]!;
+    if (first.kind !== 'text') break;
+    const trimmed = first.text.trimStart();
+    if (trimmed) {
+      normalized[0] = { kind: 'text', text: trimmed };
+      break;
+    }
+    normalized.shift();
+  }
+
+  while (normalized.length > 0) {
+    const last = normalized[normalized.length - 1]!;
+    if (last.kind !== 'text') break;
+    const trimmed = last.text.trimEnd();
+    if (trimmed) {
+      normalized[normalized.length - 1] = { kind: 'text', text: trimmed };
+      break;
+    }
+    normalized.pop();
+  }
+
+  return normalized;
+}
+
+function truncatePreviewTokens(tokens: readonly InlineTagToken[]): InlineTagToken[] {
+  if (tokensLength(tokens) <= maxPreviewLength) return [...tokens];
+
+  const out: InlineTagToken[] = [];
+  let remaining = maxPreviewLength;
+
+  for (const token of tokens) {
+    if (remaining <= 0) break;
+    const text = token.kind === 'tag' ? token.raw : token.text;
+    if (text.length <= remaining) {
+      if (token.kind === 'text') {
+        pushTextToken(out, token.text);
+      } else {
+        out.push(token);
+      }
+      remaining -= text.length;
+      continue;
+    }
+
+    // A tag truncated mid-token becomes plain text so previews never render a partial tag pill.
+    const clipped = text.slice(0, remaining).replace(/[\uD800-\uDBFF]$/u, '');
+    pushTextToken(out, clipped);
+    remaining = 0;
+  }
+
+  while (out.length > 0) {
+    const last = out[out.length - 1]!;
+    if (last.kind !== 'text') break;
+    const trimmed = last.text.trimEnd();
+    if (trimmed) {
+      out[out.length - 1] = { kind: 'text', text: trimmed };
+      break;
+    }
+    out.pop();
+  }
+
+  pushTextToken(out, '…');
+  return out;
 }
 
 function stripFrontmatter(markdown: string): string | null {
@@ -61,9 +178,14 @@ function wikilinkDisplayText(raw: string): string {
   return (bar < 0 ? inner : inner.slice(bar + 1).trim() || inner.slice(0, bar)).trim();
 }
 
-function extractInlineRange(body: string, node: SyntaxNode, from: number, to: number): string {
+function extractInlineRangeTokens(
+  body: string,
+  node: SyntaxNode,
+  from: number,
+  to: number,
+): InlineTagToken[] {
   let position = from;
-  let result = '';
+  const tokens: InlineTagToken[] = [];
 
   node.cursor().iterate((part) => {
     if (part.from === node.from && part.to === node.to && part.name === node.name) return;
@@ -72,7 +194,7 @@ function extractInlineRange(body: string, node: SyntaxNode, from: number, to: nu
     if (part.from < position) return;
 
     if (part.name === 'Link' || part.name === 'Image') {
-      result += body.slice(position, part.from);
+      pushTextToken(tokens, body.slice(position, part.from));
       let labelFrom = part.from;
       let labelTo = Math.min(part.to, to);
       const first = part.node.firstChild;
@@ -84,47 +206,69 @@ function extractInlineRange(body: string, node: SyntaxNode, from: number, to: nu
         }
       }
       if (labelTo > labelFrom) {
-        result += extractInlineRange(body, part.node, labelFrom, labelTo);
+        appendTokens(tokens, extractInlineRangeTokens(body, part.node, labelFrom, labelTo));
       }
       position = Math.min(part.to, to);
       return false;
     }
 
     if (skippedInlineNodes.has(part.name)) {
-      result += body.slice(position, part.from);
+      pushTextToken(tokens, body.slice(position, part.from));
       position = Math.min(part.to, to);
       return false;
     }
 
     if (part.name === 'Escape') {
-      result += body.slice(position, part.from) + body.slice(part.from + 1, Math.min(part.to, to));
+      pushTextToken(tokens, body.slice(position, part.from) + body.slice(part.from + 1, Math.min(part.to, to)));
       position = Math.min(part.to, to);
       return false;
     }
 
     if (part.name === 'HardBreak') {
-      result += body.slice(position, part.from) + ' ';
+      pushTextToken(tokens, body.slice(position, part.from) + ' ');
       position = Math.min(part.to, to);
       return false;
     }
 
     if (part.name === 'ObsidianWikilink') {
-      result += body.slice(position, part.from) + wikilinkDisplayText(body.slice(part.from, part.to));
+      pushTextToken(tokens, body.slice(position, part.from) + wikilinkDisplayText(body.slice(part.from, part.to)));
+      position = Math.min(part.to, to);
+      return false;
+    }
+
+    if (part.name === 'ObsidianTag') {
+      pushTextToken(tokens, body.slice(position, part.from));
+      const raw = body.slice(part.from, Math.min(part.to, to));
+      const tag = normalizeCanonicalTag(raw);
+      if (tag) {
+        tokens.push({ kind: 'tag', raw, tag });
+      } else {
+        pushTextToken(tokens, raw);
+      }
       position = Math.min(part.to, to);
       return false;
     }
   });
 
-  result += body.slice(position, to);
-  return result;
+  pushTextToken(tokens, body.slice(position, to));
+  return tokens;
 }
 
-function extractInlineText(body: string, node: SyntaxNode, fromOffset = node.from): string {
-  return extractInlineRange(body, node, fromOffset, node.to).replace(/\s+/gu, ' ').trim();
+function extractInlineTokens(body: string, node: SyntaxNode, fromOffset = node.from): InlineTagToken[] {
+  return normalizeInlineTokens(extractInlineRangeTokens(body, node, fromOffset, node.to));
 }
 
-function extractListText(body: string, listNode: SyntaxNode): string {
-  const items: string[] = [];
+function joinTokenGroups(groups: readonly InlineTagToken[][], separator: string): InlineTagToken[] {
+  const out: InlineTagToken[] = [];
+  for (let i = 0; i < groups.length; i++) {
+    if (i > 0) pushTextToken(out, separator);
+    appendTokens(out, groups[i]!);
+  }
+  return out;
+}
+
+function extractListTokens(body: string, listNode: SyntaxNode): InlineTagToken[] {
+  const items: InlineTagToken[][] = [];
   let length = 0;
 
   function visitList(node: SyntaxNode) {
@@ -137,10 +281,10 @@ function extractListText(body: string, listNode: SyntaxNode): string {
         if (child.name === 'BulletList' || child.name === 'OrderedList') {
           visitList(child);
         } else {
-          const text = extractBlockText(body, child);
-          if (text) {
-            items.push(text);
-            length += text.length + 3;
+          const tokens = extractBlockTokens(body, child);
+          if (tokens.length > 0) {
+            items.push(tokens);
+            length += tokensLength(tokens) + 3;
           }
         }
       }
@@ -148,10 +292,10 @@ function extractListText(body: string, listNode: SyntaxNode): string {
   }
 
   visitList(listNode);
-  return items.join(' · ');
+  return joinTokenGroups(items, ' · ');
 }
 
-function extractBlockquoteText(body: string, quoteNode: SyntaxNode): string {
+function extractBlockquoteTokens(body: string, quoteNode: SyntaxNode): InlineTagToken[] {
   let checkedCallout = false;
   for (let child = quoteNode.firstChild; child; child = child.nextSibling) {
     if (child.name === 'QuoteMark') continue;
@@ -159,30 +303,30 @@ function extractBlockquoteText(body: string, quoteNode: SyntaxNode): string {
       checkedCallout = true;
       const callout = /^\[![^\]]+\][+-]?[ \t]*/u.exec(body.slice(child.from, child.to));
       if (callout) {
-        const text = extractInlineText(body, child, child.from + callout[0].length);
-        if (text) return text;
+        const tokens = extractInlineTokens(body, child, child.from + callout[0].length);
+        if (tokens.length > 0) return tokens;
         continue;
       }
     }
     checkedCallout = true;
-    const text = extractBlockText(body, child);
-    if (text) return text;
+    const tokens = extractBlockTokens(body, child);
+    if (tokens.length > 0) return tokens;
   }
-  return '';
+  return [];
 }
 
-function extractTableText(body: string, tableNode: SyntaxNode): string {
+function extractTableTokens(body: string, tableNode: SyntaxNode): InlineTagToken[] {
   for (let row = tableNode.firstChild; row; row = row.nextSibling) {
     if (row.name !== 'TableHeader' && row.name !== 'TableRow') continue;
-    const cells: string[] = [];
+    const cells: InlineTagToken[][] = [];
     for (let cell = row.firstChild; cell; cell = cell.nextSibling) {
       if (cell.name !== 'TableCell') continue;
-      const text = extractInlineText(body, cell);
-      if (text) cells.push(text);
+      const tokens = extractInlineTokens(body, cell);
+      if (tokens.length > 0) cells.push(tokens);
     }
-    if (cells.length > 0) return cells.join(' · ');
+    if (cells.length > 0) return joinTokenGroups(cells, ' · ');
   }
-  return '';
+  return [];
 }
 
 function extractFencedCodeText(body: string, codeNode: SyntaxNode): string {
@@ -194,47 +338,51 @@ function extractFencedCodeText(body: string, codeNode: SyntaxNode): string {
   return '';
 }
 
-function extractBlockText(body: string, node: SyntaxNode): string {
+function extractBlockTokens(body: string, node: SyntaxNode): InlineTagToken[] {
   if (node.name === 'Paragraph' || node.name === 'Task' || headingNodes.has(node.name)) {
-    return extractInlineText(body, node);
+    return extractInlineTokens(body, node);
   }
   if (node.name === 'BulletList' || node.name === 'OrderedList') {
-    return extractListText(body, node);
+    return extractListTokens(body, node);
   }
   if (node.name === 'Blockquote') {
-    return extractBlockquoteText(body, node);
+    return extractBlockquoteTokens(body, node);
   }
   if (node.name === 'Table') {
-    return extractTableText(body, node);
+    return extractTableTokens(body, node);
   }
   if (node.name === 'FencedCode') {
-    return extractFencedCodeText(body, node);
+    const text = extractFencedCodeText(body, node);
+    return text ? [{ kind: 'text', text }] : [];
   }
   if (node.name === 'CodeBlock') {
-    return body.slice(node.from, node.to).replace(/\s+/gu, ' ').trim();
+    const text = body.slice(node.from, node.to).replace(/\s+/gu, ' ').trim();
+    return text ? [{ kind: 'text', text }] : [];
   }
   if (node.name === 'ObsidianCommentBlock') {
-    return extractInlineText(body, node);
+    return extractInlineTokens(body, node);
   }
   if (node.name === 'HTMLBlock') {
-    return body
+    const text = body
       .slice(node.from, node.to)
       .replace(/<!--[\s\S]*?-->/gu, ' ')
       .replace(/<[^>]+>/gu, ' ')
       .replace(/\s+/gu, ' ')
       .trim();
+    return text ? [{ kind: 'text', text }] : [];
   }
-  return '';
+  return [];
 }
 
 /**
- * Extracts a clean plain-text preview snippet from the first readable content
- * block after optional YAML frontmatter and the note's leading title heading.
- * Returns an empty string when no readable body content exists.
+ * Extracts structured preview tokens (literal text + canonical inline `#tag` tokens)
+ * from the first readable content block after optional YAML frontmatter and the
+ * note's leading title heading. Uses the shared Obsidian Markdown parser so code
+ * spans/blocks, frontmatter, URL `#anchor`s, escapes, and wikilinks never turn into pills.
  */
-export function notePreviewText(markdown: string, title?: string): string {
+export function notePreviewTokens(markdown: string, title?: string): InlineTagToken[] {
   const body = stripFrontmatter(markdown);
-  if (body === null || !body.trim()) return '';
+  if (body === null || !body.trim()) return [];
 
   const tree = previewParser.parse(body);
   let checkedLeadingTitle = false;
@@ -246,20 +394,30 @@ export function notePreviewText(markdown: string, title?: string): string {
 
     if (!checkedLeadingTitle && (child.name === 'ATXHeading1' || child.name === 'SetextHeading1')) {
       checkedLeadingTitle = true;
-      const heading = extractInlineText(body, child);
+      const headingTokens = extractInlineTokens(body, child);
+      const heading = previewTokensToText(headingTokens);
       if (!heading) continue;
       if (title === undefined || normalizeTitle(heading) === normalizeTitle(title)) {
         continue;
       }
-      return truncatePreview(heading);
+      return truncatePreviewTokens(headingTokens);
     }
 
-    const text = extractBlockText(body, child);
-    if (text) {
+    const tokens = extractBlockTokens(body, child);
+    if (tokens.length > 0) {
       checkedLeadingTitle = true;
-      return truncatePreview(text);
+      return truncatePreviewTokens(tokens);
     }
   }
 
-  return '';
+  return [];
+}
+
+/**
+ * Extracts a clean plain-text preview snippet from the first readable content
+ * block after optional YAML frontmatter and the note's leading title heading.
+ * Returns an empty string when no readable body content exists.
+ */
+export function notePreviewText(markdown: string, title?: string): string {
+  return previewTokensToText(notePreviewTokens(markdown, title));
 }

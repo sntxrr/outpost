@@ -24,9 +24,10 @@ const MarkdownEditor = lazy(() => import('./markdown-editor').then((m) => ({ def
 export interface NotesScratchpadPaneProps {
   userID: string;
   back?: { label: string; onBack: () => void };
+  onFilterTag?: (tag: string) => void;
 }
 
-export function NotesScratchpadPane({ userID, back }: NotesScratchpadPaneProps) {
+export function NotesScratchpadPane({ userID, back, onFilterTag }: NotesScratchpadPaneProps) {
   const { canWrite, readOnly } = useDriveUploads();
   const { data: prefs } = useQuery(preferencesQuery(userID));
   const editorWidth = prefs?.notes_editor_width ?? 'standard';
@@ -291,6 +292,7 @@ export function NotesScratchpadPane({ userID, back }: NotesScratchpadPaneProps) 
             ariaLabel="Scratchpad"
             className="notes-scratchpad-editor-host"
             testID="notes-scratchpad-editor"
+            onFilterTag={onFilterTag}
             onChange={handleEditorChange}
             onBlur={handleEditorBlur}
           />

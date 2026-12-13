@@ -1,5 +1,6 @@
 import type { EditorState } from '@codemirror/state';
 import type { MarkdownConfig } from '@lezer/markdown';
+import { matchInlineTagAt } from './inline-tags';
 
 const highlightDelimiter = { resolve: 'ObsidianHighlight', mark: 'ObsidianHighlightMark' };
 
@@ -25,6 +26,7 @@ export const obsidianSyntax: MarkdownConfig = {
     { name: 'ObsidianCommentBlock', block: true },
     'ObsidianWikilink',
     'ObsidianEmbed',
+    'ObsidianTag',
   ],
   parseBlock: [{
     name: 'ObsidianCommentBlock',
@@ -94,6 +96,15 @@ export const obsidianSyntax: MarkdownConfig = {
         const link = /^\[\[[^\][\r\n]+\]\]/.exec(cx.slice(pos, cx.end));
         if (!link) return -1;
         return cx.addElement(cx.elt('ObsidianWikilink', pos, pos + link[0].length));
+      },
+    },
+    {
+      name: 'ObsidianTag',
+      parse(cx, next, pos) {
+        if (next !== 35) return -1;
+        const match = matchInlineTagAt(cx.text, pos - cx.offset);
+        if (!match) return -1;
+        return cx.addElement(cx.elt('ObsidianTag', cx.offset + match.from, cx.offset + match.to));
       },
     },
   ],

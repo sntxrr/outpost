@@ -1779,3 +1779,72 @@ test('Workbench Escape closes immediately from toggle and floating Scratchpad, b
   await expect(drawer).toHaveCount(0);
   await expect(toggle).toBeFocused();
 });
+
+test('renders inline #tag pills in Workbench Scratchpad, unifies Workbench filter tag pills, and keeps Task descriptions literal', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+  const task = (await post(context, origin, '/tasks', {
+    title: 'Tagged workbench task',
+    tags: ['work/q2'],
+  })) as { ref: string };
+
+  await page.goto('/contacts');
+  await expect(page.getByRole('heading', { level: 1, name: 'Contacts' })).toBeVisible();
+
+  await page.getByTestId('workbench-toggle').click();
+  const drawer = page.getByTestId('workbench-drawer');
+  await expect(drawer).toBeVisible();
+
+  // 1. Workbench Tasks filter tag pills use the shared .tag-pill style across default and pressed states.
+  await page.getByTestId('workbench-tasks-filter-trigger').click();
+  const filterPill = page.getByTestId('workbench-filter-tag-work/q2');
+  await expect(filterPill).toBeVisible();
+  await expect(filterPill).toHaveClass(/\btag-pill\b/);
+  await filterPill.click();
+  await expect(filterPill).toHaveAttribute('aria-pressed', 'true');
+  await filterPill.click();
+  await expect(filterPill).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press('Escape');
+
+  // 2. Workbench Scratchpad decorates valid inline #tags as pills and unfolds on cursor entry.
+  await page.getByTestId('workbench-tab-scratchpad').click();
+  const scratchEditor = page.getByTestId('workbench-scratchpad-editor').locator('.cm-content');
+  await expect(scratchEditor).toBeVisible();
+  await scratchEditor.click();
+  await page.keyboard.type('Jot #work/q2 alongside `#code` and #123');
+  await page.keyboard.press('Enter');
+  const scratchPill = scratchEditor.locator('.cm-styled-tag.tag-pill[data-tag="work/q2"]');
+  await expect(scratchPill).toHaveText('#work/q2');
+  await expect(scratchEditor.locator('.cm-styled-tag[data-tag="code"]')).toHaveCount(0);
+  await expect(scratchEditor.locator('.cm-styled-tag[data-tag="123"]')).toHaveCount(0);
+  await scratchPill.click();
+  await expect(scratchPill).toHaveCount(0);
+  await scratchEditor.press('ControlOrMeta+End');
+  await expect(scratchPill).toHaveText('#work/q2');
+
+  // 3. Task dialog descriptions (surface="task") keep #tags as plain literal text with zero pills.
+  await page.getByTestId('workbench-tab-tasks').click();
+  await page.getByTestId(`workbench-task-open-${task.ref}`).click();
+  const taskDialog = page.getByTestId('task-dialog');
+  await expect(taskDialog).toBeVisible();
+  const taskDesc = taskDialog.getByTestId('task-dialog-description').getByRole('textbox', { name: 'Description' });
+  await taskDesc.click();
+  await page.keyboard.type('Literal #work/q2 text');
+  await page.keyboard.press('Enter');
+  await expect(taskDesc).toContainText('Literal #work/q2 text');
+  await expect(taskDialog.getByTestId('task-dialog-description').locator('.cm-styled-tag')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(taskDialog).toHaveCount(0);
+
+  // 4. Cmd/Ctrl+Click on a styled #tag pill in Workbench Scratchpad filters Notes by that Tag.
+  await page.getByTestId('workbench-tab-scratchpad').click();
+  const modKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+  await expect(scratchPill).toHaveText('#work/q2');
+  await scratchPill.click({ modifiers: [modKey] });
+  await expect(page).toHaveURL(/\/notes\?.*tags=.*work%2Fq2/);
+  await expect(page.getByRole('button', { name: 'Remove tag #work/q2' })).toBeVisible();
+});

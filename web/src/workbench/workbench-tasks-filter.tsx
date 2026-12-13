@@ -697,7 +697,8 @@ export function WorkbenchTasksFilterPopover({
                 <button
                   key={tag.path}
                   type="button"
-                  className="workbench-filter-tag-pill"
+                  className="tag-pill workbench-filter-tag-pill"
+                  data-interactive=""
                   aria-pressed={selected}
                   disabled={!selected && atTagLimit}
                   data-testid={`workbench-filter-tag-${tag.path}`}
