@@ -36,11 +36,19 @@ import { DriveOrganizeDialog, runDriveAction, type DriveAction } from './organiz
 import { DriveSearchFilterMenu, DriveSearchResults, isDriveSearchActive, useDriveSearchResults, type DriveSearchParams, type DriveSearchSort } from './search';
 import { DriveShareDialog, ShareLinkList, TrashRevokeWarningDialog, type TrashImpact } from './shares';
 import { DriveTagActionDialog } from './tag-picker';
+import { DriveTagBrowser } from './tag-browser';
 import { isNoteFolderMarkdown } from './tags';
 import { canTransferTo, type DropTargetProps } from './transfer';
 import { droppedUploads, pickedUploads } from './upload-folders';
 import { useDriveUploads } from './uploads';
-import { decideRevealStep, inheritedLayout, useDrivePreferences } from './view-state';
+import {
+  decideRevealStep,
+  drivePaneHeading,
+  driveSidebarTagToggleSearch,
+  driveTagFilterSearch,
+  inheritedLayout,
+  useDrivePreferences,
+} from './view-state';
 import { DriveThumbnail } from './thumbnails';
 import { ItemName } from './item-name';
 import { DetailsButton, DetailsInspector, DriveSortChoices, DriveSortMenu, DriveViewChoices, DriveViewMenu } from './views';
@@ -70,8 +78,13 @@ function FolderLink({ folder, view, className, children, dropTarget, dropScope, 
    */
   current?: 'page' | 'location';
 }) {
+  const targetSearch = view
+    ? { view }
+    : folder
+      ? { folder }
+      : { folder: undefined, view: undefined, q: undefined, tags: undefined, type: undefined, scope: undefined, hidden: undefined };
   return (
-    <Link to="/drive" search={view ? { view } : { folder }} className={className} aria-current={current} aria-label={label}
+    <Link to="/drive" search={targetSearch} className={className} aria-current={current} aria-label={label}
       draggable={false} {...dropTarget?.(folder, ancestors, dropScope)}
       activeOptions={{ exact: true, includeSearch: true, explicitUndefined: true }}>
       {children}
@@ -172,6 +185,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     ? searchResults.hits.filter((hit) => !hit.in_trash)
     : showListing ? query.data?.pages.flatMap((page) => page.items ?? []) ?? [] : [];
   const label = inTrash ? 'Trash' : view ? viewLabels[view] : crumbs.at(-1)?.name ?? (folder ? 'Folder' : 'All files');
+  const paneHeading = drivePaneHeading({ searchActive, search, label });
   const trail = new Set(crumbs.map((crumb) => crumb.id));
   const title = useRef<HTMLHeadingElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
@@ -816,6 +830,15 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       document.removeEventListener('keydown', save, { capture: true });
     };
   }, [placeKey]);
+  const previousSearchKey = useRef<string | undefined>(searchActive ? searchResults.selectionKey : undefined);
+  useEffect(() => {
+    const nextKey = searchActive ? searchResults.selectionKey : undefined;
+    if (nextKey === previousSearchKey.current) return;
+    previousSearchKey.current = nextKey;
+    if (nextKey !== undefined) {
+      scrollParent(title.current).scrollTop = 0;
+    }
+  }, [searchActive, searchResults.selectionKey]);
   useEffect(() => {
     if (location !== previousLocation.current && (inTrash || inShared || !query.isPending)) {
       const left = previousLocation.current;
@@ -849,6 +872,20 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
 
   function updateSearchSort(nextSort: DriveSearchSort) {
     updateSearch({ ...search, sort: nextSort === 'relevance' ? undefined : nextSort });
+  }
+
+  function toggleSidebarTag(tag: string) {
+    const next = driveSidebarTagToggleSearch(
+      { folder, view, ...search },
+      tag,
+    );
+    void router.navigate({ to: '/drive', search: next, replace: searchActive });
+  }
+
+  function filterByTag(tag: string) {
+    const next = driveTagFilterSearch(tag);
+    if (!next.tags) return;
+    void router.navigate({ to: '/drive', search: next });
   }
 
   const withinBulkLimit = selectedItems.length > 0 && selectedItems.length <= 100;
@@ -1141,6 +1178,11 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
         folderActions={sidebarFolderActions}
         compact={phone}
       />
+      <DriveTagBrowser
+        userID={userID}
+        selected={search.tags ?? []}
+        onToggle={toggleSidebarTag}
+      />
     </div>
   );
   const settingsFooter = <SidebarSettingsLink to="/settings/storage" label="Drive settings" testID="drive-settings-link" />;
@@ -1204,7 +1246,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
         </Tip>
       ) : <IconButton icon={Library} label="Drive views" aria-haspopup="dialog" onClick={() => setViewsOpen(true)} />}
       <h2 id="drive-folder-title" ref={title} tabIndex={-1}>
-        <bdi>{searchActive ? 'Search results' : label}</bdi>
+        <bdi>{paneHeading}</bdi>
       </h2>
       {!inShared && searchFilterMenu}
       {!inTrash && !inShared && !searchActive && <Menu side="bottom" label="Folder options"
@@ -1249,7 +1291,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     <div className="drive-toolbar" data-mode={searchActive ? 'search' : undefined} role="group" aria-label="Drive controls">
       {phone && (
         <h2 id="drive-folder-title" ref={title} tabIndex={-1} className="sr-only">
-          <bdi>{searchActive ? 'Search results' : label}</bdi>
+          <bdi>{paneHeading}</bdi>
         </h2>
       )}
       {selectionControls}
@@ -1345,12 +1387,19 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
         busy={busy} close={() => setTrashWarning(undefined)}
         confirm={() => void commitMoveToTrash(pendingTrashWarning.items)} />}
       {inTrash && !canDelete ? <DriveTrash userID={userID} title={title} readOnly /> : editingMarkdown ? (
-        <NoteEditorPane key={editingMarkdown} userID={userID} itemID={editingMarkdown} surface="drive" backFolder={folder} />
+        <NoteEditorPane
+          key={editingMarkdown}
+          userID={userID}
+          itemID={editingMarkdown}
+          surface="drive"
+          backFolder={folder}
+          onFilterTag={filterByTag}
+        />
       ) : <section className="work-surface drive-browser" aria-labelledby="drive-folder-title"
         {...(storageDestination && !searchActive ? dropTarget(folder, [...trail], 'surface') : undefined)}>
         {!phone && (!view && !searchActive ? <DriveTitle crumbs={crumbs} dropTarget={dropTarget} titleRef={title} /> : (
           <h2 id="drive-folder-title" ref={title} tabIndex={-1}>
-            <bdi>{searchActive ? 'Search results' : label}</bdi>
+            <bdi>{paneHeading}</bdi>
           </h2>
         ))}
         {previewFileID && !previewItem && (previewQuery.isPending || isIndexing(previewQuery.error)
@@ -1366,6 +1415,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
             <DriveSearchResults results={searchResults} selection={selectableSearch ? selection : undefined}
               contextActions={itemActions} renderName={(item, name) => renderItemName(item, name, <FileIcon item={item} size={16} />)} onSortChange={updateSearchSort}
               compact={phone} releaseAfterMenu={phone ? releaseAfterMenu : undefined}
+              onTagClick={filterByTag}
               scope={folder && !inTrash && search.scope !== 'trash' ? {
                 folderLabel: crumbs.at(-1)?.name ?? 'This folder',
                 inFolder: search.scope === 'folder',
@@ -1400,6 +1450,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
                 dropTarget={dropTarget} ancestors={[...trail]} renderName={(item) => renderItemName(item, <ItemName name={item.name} kind={item.kind} />, entryIcon(item))}
                 setSort={changeSort} editingID={editingID}
                 compact={phone} releaseAfterMenu={phone ? releaseAfterMenu : undefined}
+                onTagClick={filterByTag}
                 draft={draftFolder ? (
                   <div className="drive-item-edit"><FileIcon item={{ kind: 'folder', name: '' }} size={layout === 'grid' ? 36 : 18} />
                     <DriveNameEditor kind="folder" label="New folder name" initialValue={editing?.initialName}

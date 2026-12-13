@@ -7,9 +7,75 @@ import type { components } from '../api/schema';
 import { savePreferences } from '../settings/save-preferences';
 import { configuredShortcuts } from '../shortcuts/registry';
 import type { Breadcrumb } from './listing';
+import {
+  isDriveSearchActive,
+  isDriveTagOnlyFilter,
+  normalizeDriveSearchTag,
+  toggleDriveSearchTag,
+  type DriveRouteParams,
+  type DriveSearchParams,
+} from './search-query';
 
 export type Layout = components['schemas']['Preferences']['drive_layout'];
 export type FolderLayout = components['schemas']['Preferences']['drive_root_layout'];
+
+/**
+ * Builds whole-Drive route search params to filter by a single tag (from row/card
+ * pills or Cmd/Ctrl+Click on an inline `#tag` pill in Drive Markdown).
+ */
+export function driveTagFilterSearch(tag: string): DriveRouteParams {
+  const norm = normalizeDriveSearchTag(tag);
+  return norm ? { tags: [norm] } : {};
+}
+
+/**
+ * Builds next `/drive` route search params when toggling a tag pill in Drive's
+ * App Drawer or phone views sheet. Entering or updating a tag filter clears
+ * folder/view scope so results span all of Drive; toggling off the last active
+ * tag preserves any remaining search filters or returns cleanly to Drive.
+ */
+export function driveSidebarTagToggleSearch(
+  current: DriveRouteParams,
+  tag: string,
+): DriveRouteParams {
+  const nextTags = toggleDriveSearchTag(current.tags, tag);
+  const nextSearch: DriveSearchParams = {
+    ...(current.q?.trim() ? { q: current.q } : {}),
+    ...(nextTags ? { tags: nextTags } : {}),
+    ...(current.type ? { type: current.type } : {}),
+    ...(current.scope === 'trash' ? { scope: 'trash' } : {}),
+    ...(current.hidden ? { hidden: true } : {}),
+    ...(current.sort ? { sort: current.sort } : {}),
+  };
+  if (nextTags && nextTags.length > 0) {
+    return nextSearch;
+  }
+  if (isDriveSearchActive(nextSearch)) {
+    return {
+      ...(current.folder ? { folder: current.folder } : {}),
+      ...(current.view ? { view: current.view } : {}),
+      ...nextSearch,
+    };
+  }
+  return {
+    ...(current.folder ? { folder: current.folder } : {}),
+    ...(current.view ? { view: current.view } : {}),
+  };
+}
+
+/** Returns the Drive pane heading for the active folder, view, tag filter, or search. */
+export function drivePaneHeading({
+  searchActive,
+  search,
+  label,
+}: {
+  searchActive: boolean;
+  search: DriveSearchParams;
+  label: string;
+}): string {
+  if (!searchActive) return label;
+  return isDriveTagOnlyFilter(search) ? 'Tagged' : 'Search results';
+}
 
 /** Safety cap for auto-paging when revealing a `select` target in Drive. */
 export const MAX_REVEAL_PAGES = 200;

@@ -212,11 +212,12 @@ test.describe('Drive embedded Markdown editor', () => {
     await expect(pill).toHaveText('#design/system');
     expect(await readFile(docPath, 'utf8')).toBe(source);
 
-    // Cmd/Ctrl+Click on a styled #tag pill in Drive Markdown navigates to Notes filtered by that Tag.
+    // Cmd/Ctrl+Click on a styled #tag pill in Drive Markdown navigates to Drive filtered by that Tag.
     const modKey = process.platform === 'darwin' ? 'Meta' : 'Control';
     await pill.click({ modifiers: [modKey] });
-    await expect(page).toHaveURL(/\/notes\?.*tags=.*design%2Fsystem/);
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*design%2Fsystem/);
     await expect(page.getByRole('button', { name: 'Remove tag #design/system' })).toBeVisible();
+    await expect(page.getByRole('table', { name: 'Drive search results' }).getByRole('link', { name: 'TaggedGuide.md', exact: true })).toBeVisible();
   });
 
   test('Escape blurs Drive Markdown editor to non-text pane so Backspace and Delete never trash the file and ? opens shortcuts', async ({

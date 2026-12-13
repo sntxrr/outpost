@@ -56,6 +56,7 @@ export function createDriveSearchAdapter(
             return {
               folder: valid.folder,
               view: valid.view,
+              tags: valid.tags,
               type: valid.type,
               scope: valid.scope,
               hidden: valid.preview ? undefined : valid.hidden,
