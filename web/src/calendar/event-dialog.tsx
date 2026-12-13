@@ -21,7 +21,18 @@ import { calendarColor } from './schedule';
 import { TimeZoneField } from './time-zone-field';
 import { convertWall, viewerWall, zoneLabel } from './time-zones';
 import { changeEventTiming, getCalendarEvent, patchCalendarEvent, type RecurrenceScope } from './event-mutation';
-import { shiftEndForStartChange, validEventDuration, type GridCreateTime, type GridTimeChange } from './event-timing';
+import {
+  allDayEndToExclusive,
+  allDayEndToInclusive,
+  shiftEndForStartChange,
+  toggleEventAllDay,
+  validEventDuration,
+  validateEventDraftTiming,
+  type EventTimingValidationError,
+  type GridCreateTime,
+  type GridTimeChange,
+  type RememberedTimedClock,
+} from './event-timing';
 import {
   splitWallDateTime,
   updateTimedEndDate,
@@ -404,8 +415,11 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const [pendingResponse, setPendingResponse] = useState<Answer>();
   const [proposingCounter, setProposingCounter] = useState(false);
   const [counterStatus, setCounterStatus] = useState('');
-  const [startTimeValid, setStartTimeValid] = useState(true);
-  const [endTimeValid, setEndTimeValid] = useState(true);
+  const startTimeValidRef = useRef(true);
+  const endTimeValidRef = useRef(true);
+  const rememberedTimedRef = useRef<RememberedTimedClock | undefined>(undefined);
+  const quickValidateRef = useRef<(() => boolean) | null>(null);
+  const [timingError, setTimingError] = useState<EventTimingValidationError | undefined>();
   const returnFocusAfterCounterRef = useRef(false);
   const [sendStep, setSendStep] = useState<{
     from: SavingMode;
@@ -566,10 +580,15 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
 
   useEffect(() => {
     if (draft.allDay || (mode !== 'quick' && mode !== 'create' && mode !== 'edit')) {
-      setStartTimeValid(true);
-      setEndTimeValid(true);
+      startTimeValidRef.current = true;
+      endTimeValidRef.current = true;
     }
-  }, [draft.allDay, mode]);
+    if (mode !== 'quick' && mode !== 'create' && mode !== 'edit') {
+      setTimingError(undefined);
+    } else if (timingError && !validateEventDraftTiming(draft)) {
+      setTimingError(undefined);
+    }
+  }, [draft.allDay, draft.start, draft.end, mode, timingError]);
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]) {
     if (key === 'calendar_id') userPickedCalendar.current = true;
@@ -606,24 +625,20 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   }
 
   function toggleAllDay(allDay: boolean) {
-    setDraft((current) => {
-      const startDay = current.start.slice(0, 10);
-      const endDay = current.end.slice(0, 10);
-      let end = '';
-      if (endDay && allDay) {
-        end = current.end.endsWith('T00:00:00') && endDay > startDay ? endDay : addDays(endDay, 1);
-      } else if (endDay) {
-        end = addDays(endDay, -1) + 'T10:00:00';
-      }
-      return {
-        ...current, allDay, end,
-        start: allDay || !startDay ? startDay : startDay + 'T09:00:00',
-      };
-    });
+    const next = toggleEventAllDay(draft, allDay, rememberedTimedRef.current);
+    rememberedTimedRef.current = next.remembered;
+    setDraft((current) => ({
+      ...current,
+      allDay: next.allDay,
+      start: next.start,
+      end: next.end,
+    }));
   }
 
   function prepareEdit(source?: EventEditSource, alarmSource = source) {
     const next = initialDraft(date, defaultCalendar, timezone, source, alarmSource, snapshot?.linked_email ?? event?.linked_email);
+    rememberedTimedRef.current = undefined;
+    setTimingError(undefined);
     setOriginal(next);
     setDraft(next);
     setMode('edit');
@@ -657,6 +672,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     const draft = initialDraft(date, event.calendar_id, timezone, event);
     // A read-only source can only be copied, so start in a writable Calendar.
     if (readOnly) draft.calendar_id = defaultCalendar;
+    rememberedTimedRef.current = undefined;
+    setTimingError(undefined);
     setDraft(draft);
     setMode(next);
   }
@@ -746,6 +763,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       }
       // A click away keeps a valid edit, as it keeps a titled new event.
       if (quick?.draft.summary.trim()) {
+        if (quickValidateRef.current && !quickValidateRef.current()) return;
         saveQuick();
         return;
       }
@@ -895,14 +913,30 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     if (mode === 'details' || mode === 'quickEdit' || mode === 'respondScope') return;
     if (mode === 'delete' && askFollowingTasks) return;
     if (mode === 'quick' || mode === 'create' || mode === 'edit') {
-      if (!draft.allDay && !startTimeValid) {
+      if (!draft.allDay && !startTimeValidRef.current) {
         dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-start-time"]')?.focus();
         return;
       }
-      if (!draft.allDay && !endTimeValid) {
+      if (!draft.allDay && !endTimeValidRef.current) {
         dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-end-time"]')?.focus();
         return;
       }
+      const timingUntouched = mode === 'edit' && Boolean(
+        original && draft.allDay === original.allDay && draft.start === original.start && draft.end === original.end,
+      );
+      const timingIssue = timingUntouched ? undefined : validateEventDraftTiming(draft);
+      if (timingIssue) {
+        setTimingError(timingIssue);
+        if (timingIssue.field === 'start') {
+          dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-event-start-date"]')?.focus();
+        } else if (sameTimedDay) {
+          dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-end-time"]')?.focus();
+        } else {
+          dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-event-end-date"]')?.focus();
+        }
+        return;
+      }
+      setTimingError(undefined);
       if (draft.recurrence?.until && draft.start && draft.recurrence.until < draft.start.slice(0, 10)) {
         dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-recurrence-until"]')?.focus();
         return;
@@ -1009,6 +1043,9 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const endDateId = `${id}-end-date`;
   const endDateLabelId = `${id}-end-date-label`;
   const endTimeId = `${id}-end-time`;
+  const timingErrorId = `${id}-timing-error`;
+  const startDescribedBy = timingError?.field === 'start' ? timingErrorId : undefined;
+  const endDescribedBy = timingError?.field === 'end' ? timingErrorId : undefined;
   const join = actionRules?.meetingLink;
   const urlHref = safeHttpURL(shown?.url);
   const showUrl = Boolean(shown?.url) && (!join || urlHref !== join.href);
@@ -1030,14 +1067,19 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   if ((startAction === 'delete' || startAction === 'duplicate') && mode === 'details' && !details.isError && !staleSelection) return null;
 
   const quickForm = mode === 'quickEdit' && quick ? (
-    <QuickEventForm label={title} titleRef={titleInput} draft={quick.draft} calendars={writable} format={format}
+    <QuickEventForm label={title} titleRef={titleInput} untouchedTiming={quick.before} validateRef={quickValidateRef} draft={quick.draft} calendars={writable} format={format}
       pending={pending} error={error} onChange={(next) => setQuick((current) => current && { ...current, draft: next })}
       onSubmit={saveQuick} onCancel={() => {
         useCalendarEventDraft.getState().clear(userID);
         cancelledAction.current = 'edit';
         setMode('details');
       }}
-      onMore={() => { setDraft(quickDraft()); setMode('edit'); }} />
+      onMore={() => {
+        rememberedTimedRef.current = undefined;
+        setTimingError(undefined);
+        setDraft(quickDraft());
+        setMode('edit');
+      }} />
   ) : undefined;
   const readActions = (
     <div className="calendar-event-popover-actions">
@@ -1384,6 +1426,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                         popoverLabel="Choose start date"
                         value={draft.start}
                         disabled={pending || timingLocked}
+                        invalid={timingError?.field === 'start'}
+                        describedBy={startDescribedBy}
                         size="compact"
                         testID="calendar-event-start-date"
                         onChange={(nextDate) => {
@@ -1399,14 +1443,15 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                           labelledBy={endDateLabelId}
                           popoverLabel="Choose end date"
                           placeholder="Optional"
-                          value={draft.end}
+                          value={allDayEndToInclusive(draft.end)}
                           allowClear
                           clearLabel="Clear end date"
                           disabled={pending}
-                          describedBy={id + '-exclusive'}
+                          invalid={timingError?.field === 'end'}
+                          describedBy={endDescribedBy}
                           size="compact"
                           testID="calendar-event-end-date"
-                          onChange={(nextDate) => update('end', nextDate)}
+                          onChange={(nextDate) => update('end', allDayEndToExclusive(nextDate))}
                         />
                       </div>
                     )}
@@ -1422,6 +1467,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                           popoverLabel="Choose start date"
                           value={startParts.date}
                           disabled={pending || timingLocked}
+                          invalid={timingError?.field === 'start'}
+                          describedBy={startDescribedBy}
                           size="compact"
                           testID="calendar-event-start-date"
                           onChange={(nextDate) => {
@@ -1439,9 +1486,11 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                           stepMinutes={30}
                           required
                           disabled={pending || timingLocked}
+                          invalid={timingError?.field === 'start'}
+                          describedBy={startDescribedBy}
                           size="compact"
                           testID="calendar-event-start-time"
-                          onValidityChange={(valid) => setStartTimeValid(valid)}
+                          onValidityChange={(valid) => { startTimeValidRef.current = valid; }}
                           onChange={(nextTime) => {
                             if (nextTime) updateStart(updateTimedStartTime(nextTime, draft.start, date));
                           }}
@@ -1461,6 +1510,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                             allowClear
                             clearLabel="Clear end date"
                             disabled={pending}
+                            invalid={timingError?.field === 'end'}
+                            describedBy={endDescribedBy}
                             size="compact"
                             testID="calendar-event-end-date"
                             onChange={(nextDate) => update('end', updateTimedEndDate(nextDate, draft.end, draft.start))}
@@ -1481,9 +1532,11 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                             allowClear
                             clearLabel="Clear end time"
                             disabled={pending}
+                            invalid={timingError?.field === 'end'}
+                            describedBy={endDescribedBy}
                             size="compact"
                             testID="calendar-event-end-time"
-                            onValidityChange={(valid) => setEndTimeValid(valid)}
+                            onValidityChange={(valid) => { endTimeValidRef.current = valid; }}
                             onChange={(nextTime) => update('end', updateTimedEndTime(nextTime, draft.end, draft.start, date))}
                           />
                         </div>
@@ -1491,9 +1544,13 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                     )}
                   </div>
                 )}
-                {(full || createTime?.end) && draft.allDay && <small id={id + '-exclusive'}>The end date is the first day after the event.</small>}
+                {timingError && (
+                  <p id={timingErrorId} className="calendar-event-error" role="alert" data-testid="calendar-event-timing-error">
+                    {timingError.message}
+                  </p>
+                )}
                 {full && !draft.allDay && <TimeZoneField label="Event time zone" value={draft.timezone} zones={zoneOptions}
-                  disabled={timingLocked} onChange={(zone) => update('timezone', zone)} />}
+                  popoverList showOptionsOnOpen disabled={timingLocked} onChange={(zone) => update('timezone', zone)} />}
                 <label>Location<input value={draft.location} onChange={(change) => update('location', change.currentTarget.value)} /></label>
                 {full && <>
                   {(!scoped || scope !== 'occurrence') && <RecurrenceEditor original={wholeSeries ? snapshot?.recurrence : undefined}

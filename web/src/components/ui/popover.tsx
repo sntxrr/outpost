@@ -27,7 +27,7 @@
  * Sheet for anything larger than a short form.
  */
 import { Popover as BasePopover } from '@base-ui/react/popover';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactElement, type ReactNode, type RefObject } from 'react';
 import './popover.css';
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
@@ -44,6 +44,10 @@ interface PopoverProps {
   onOpenChange?: (open: boolean, reason?: string, event?: Event) => void;
   side?: 'top' | 'bottom' | 'left' | 'right';
   align?: 'start' | 'center' | 'end';
+  /** Keeps the popover inside the viewport even when its anchor scrolls near or past an edge. */
+  sticky?: boolean;
+  /** Overrides Base UI's collision avoidance strategy (e.g. `{ side: 'flip', align: 'shift' }`). */
+  collisionAvoidance?: ComponentProps<typeof BasePopover.Positioner>['collisionAvoidance'];
   /** Where focus goes when it opens. Defaults to the first focusable element. */
   initialFocus?: RefObject<HTMLElement | null>;
   /** Where focus returns when it closes. Defaults to the trigger, or what had focus before. */
@@ -66,6 +70,7 @@ function virtualAnchor(anchor: Anchor | null | undefined) {
 
 export function Popover({
   label, title, trigger, anchor, open, onOpenChange, side = 'bottom', align = 'start',
+  sticky, collisionAvoidance,
   initialFocus, finalFocus, testID, className, popupProps, children,
 }: PopoverProps) {
   const [uncontrolled, setUncontrolled] = useState(false);
@@ -164,6 +169,7 @@ export function Popover({
       {trigger && <BasePopover.Trigger ref={(node: HTMLElement | null) => { triggerRef.current = node; }} render={trigger} />}
       <BasePopover.Portal ref={setPortalEl} container={currentDialogContainer ?? undefined}>
         <BasePopover.Positioner className="popover-positioner" side={side} align={align} sideOffset={6}
+          sticky={sticky} collisionAvoidance={collisionAvoidance}
           positionMethod={inTopLayer ? 'fixed' : undefined} anchor={positioned} collisionPadding={8}>
           <BasePopover.Popup className={'popover' + (className ? ' ' + className : '')} aria-label={title ? undefined : label}
             data-testid={testID} {...popupProps} initialFocus={initialFocus}

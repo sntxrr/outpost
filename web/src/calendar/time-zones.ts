@@ -37,6 +37,44 @@ export function zoneOption(zone: string): ZoneOption {
   return option;
 }
 
+const commonZones = [
+  'UTC',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Europe/London',
+  'Europe/Paris',
+  'Europe/Berlin',
+  'Asia/Tokyo',
+  'Asia/Singapore',
+  'Australia/Sydney',
+] as const;
+
+/**
+ * Initial suggestions shown when a time zone field opens without a typed query:
+ * the current zone first, then common zones, then remaining zones up to `limit`.
+ */
+export function defaultZoneOptions(zones: readonly string[], current?: string, limit = 50): string[] {
+  const available = new Set(zones);
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (zone: string | undefined) => {
+    if (!zone || seen.has(zone) || result.length >= limit) return;
+    seen.add(zone);
+    result.push(zone);
+  };
+  add(current);
+  for (const zone of commonZones) {
+    if (available.has(zone)) add(zone);
+  }
+  for (const zone of zones) {
+    if (result.length >= limit) break;
+    add(zone);
+  }
+  return result;
+}
+
 /**
  * Zones matching typed text, best first: a city or name that starts with the
  * text comes before one that only contains it.
