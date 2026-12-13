@@ -35,6 +35,7 @@ type NoteSearchOptions struct {
 	QueryVector        []float32
 	QueryVectorIndexID int64
 	QueryVectorModel   string
+	SkipSemantic       bool
 }
 
 type NoteSearchHit struct {
@@ -400,7 +401,7 @@ func (s *Service) trySearchNotesHybrid(
 	rankDay int64,
 ) (NoteSearchResults, bool, error) {
 	var empty NoteSearchResults
-	if !s.embeddingsTableEnabled || sortBy != "relevance" || !parsed.hasUserFilter || parsed.propertyName != "" || len(parsed.positiveTerms) == 0 {
+	if (opts.SkipSemantic && opts.Cursor == "") || !s.embeddingsTableEnabled || sortBy != "relevance" || !parsed.hasUserFilter || parsed.propertyName != "" || len(parsed.positiveTerms) == 0 {
 		return empty, false, nil
 	}
 	embSvc := s.embeddings.Load()
@@ -465,7 +466,7 @@ func (s *Service) trySearchNotesHybrid(
 		} else {
 			queryVec = opts.QueryVector
 		}
-	} else {
+	} else if !opts.SkipSemantic {
 		if qe, ok := embSvc.EmbedQuery(ctx, freeText); ok {
 			if qe.IndexID == activeIdx.ID && qe.Model == activeIdx.Model && len(qe.Vector) == activeIdx.Dimensions {
 				queryVec = qe.Vector

@@ -375,6 +375,21 @@ func TestMailHybridSearchVagueQueryBestChunkAndPassThrough(t *testing.T) {
 		t.Fatalf("pass-through unexpectedly called EmbedQuery: calls=%d", hf.embedSrv.callCount())
 	}
 
+	// 2b. SkipSemantic skips EmbedQuery and vector lookup completely (0 HTTP calls).
+	skipRes, err := hf.svc.Search(t.Context(), hf.ws, SearchParams{
+		Query:        "the tool Steve recommended",
+		SkipSemantic: true,
+	})
+	if err != nil {
+		t.Fatalf("Search SkipSemantic: %v", err)
+	}
+	if skipRes.TotalCount != 0 || len(skipRes.Items) != 0 {
+		t.Fatalf("SkipSemantic vague search = %+v, want 0 FTS-only hits", skipRes)
+	}
+	if hf.embedSrv.callCount() != 0 {
+		t.Fatalf("SkipSemantic unexpectedly called EmbedQuery: calls=%d", hf.embedSrv.callCount())
+	}
+
 	// 3. Mismatched QueryVectorModel or QueryVectorIndexID never queries the active index.
 	for _, tc := range []struct {
 		name    string

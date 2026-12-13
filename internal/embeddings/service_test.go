@@ -1375,3 +1375,101 @@ func TestServiceReEnableRefreshesEditedItemsAndRequeuesBackfillFailures(t *testi
 		t.Fatalf("note_2 ref after dirty retry = (%+v, %v, %v), want updated hash", ref2, ok2, err)
 	}
 }
+
+func TestResetKindEmbeddingsDuringInFlightBackfillSliceIsNotLost(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newTestFixtures(t)
+	f.seedWorkspace(t, "ws_1")
+	f.seedNote(t, "ws_1", "note_race", "Note Race")
+	f.seedDriveFile(t, "ws_1", "drive_race", "drive_race.txt")
+
+	inDriveSlice := make(chan struct{})
+	releaseDriveSlice := make(chan struct{})
+	var drivePausedOnce sync.Once
+
+	fs := newFakeEmbedServer(t, 4)
+	fs.mu.Lock()
+	fs.onRequest = func(inputs []string) {
+		for _, text := range inputs {
+			if strings.Contains(text, "DRIVE-FINAL-SLICE-MARKER") {
+				drivePausedOnce.Do(func() {
+					close(inDriveSlice)
+					select {
+					case <-releaseDriveSlice:
+					case <-ctx.Done():
+					}
+				})
+			}
+		}
+	}
+	fs.mu.Unlock()
+
+	noteProv := newFakeProvider(embeddings.ItemKindNote)
+	noteProv.setItem("ws_1", "note_race", "NOTE-FIRST-SLICE-MARKER", true)
+	driveProv := newFakeProvider(embeddings.ItemKindDrive)
+	driveProv.setItem("ws_1", "drive_race", "DRIVE-FINAL-SLICE-MARKER", true)
+
+	mgr, updates := newTestJobsManager(t, f, 0)
+	svc, err := embeddings.NewService(embeddings.ServiceOptions{
+		DB:         f.dbStore,
+		Jobs:       mgr,
+		Config:     config.AIEmbeddingsSettings{URL: fs.srv.URL, Model: "concurrent-reset-model"},
+		Clock:      f.clk,
+		BatchSize:  1,
+		DeferDelay: 10 * time.Millisecond,
+		Providers:  []embeddings.Provider{noteProv, driveProv},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.RegisterJobs(mgr); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncRuntimeState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// Wait until slice 1 (note_race) has completed and slice 2 (drive_race — the
+	// final provider) is paused mid-flight inside the embedding request.
+	select {
+	case <-inDriveSlice:
+	case <-ctx.Done():
+		t.Fatalf("context cancelled waiting for drive backfill slice: %v", ctx.Err())
+	}
+
+	// Reset note vectors concurrently while slice 2 is in flight with stale
+	// CompletedKinds=["note"], then release slice 2.
+	cleared, err := svc.Store().ResetKindEmbeddings(ctx, embeddings.ItemKindNote, nil, nil)
+	if err != nil {
+		close(releaseDriveSlice)
+		t.Fatalf("ResetKindEmbeddings(note): %v", err)
+	}
+	if cleared != 1 {
+		close(releaseDriveSlice)
+		t.Fatalf("cleared note refs = %d, want 1", cleared)
+	}
+	close(releaseDriveSlice)
+
+	// Slice 2 must detect the concurrent rewind, defer instead of saving Done=true,
+	// and re-embed note_race before the backfill job finishes as succeeded.
+	waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+	active, ok, err := svc.ActiveIndex(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ActiveIndex = (%+v, %v, %v), want active index", active, ok, err)
+	}
+	if _, ok, err := f.store.GetItemRef(ctx, active.ID, "ws_1", embeddings.ItemKindNote, "note_race"); err != nil || !ok {
+		t.Fatalf("note_race was left unembedded after concurrent reset during final backfill slice: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := f.store.GetItemRef(ctx, active.ID, "ws_1", embeddings.ItemKindDrive, "drive_race"); err != nil || !ok {
+		t.Fatalf("drive_race ref missing after backfill: ok=%v err=%v", ok, err)
+	}
+}

@@ -51,6 +51,9 @@ func (s *Service) resolveHybridQueryVector(
 	freeText string,
 	params SearchParams,
 ) (embeddings.Index, []float32, bool) {
+	if params.SkipSemantic {
+		return embeddings.Index{}, nil, false
+	}
 	if len(params.QueryVector) > 0 {
 		if params.QueryVectorIndexID != 0 && params.QueryVectorIndexID != activeIdx.ID {
 			return embeddings.Index{}, nil, false

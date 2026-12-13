@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 )
@@ -19,6 +20,8 @@ type BackfillCheckpoint struct {
 	CurrentKind    ItemKind       `json:"current_kind,omitempty"`
 	Cursor         BackfillCursor `json:"cursor,omitempty"`
 	CompletedKinds []ItemKind     `json:"completed_kinds,omitempty"`
+	RewindSeq      int64          `json:"rewind_seq,omitempty"`
+	RewoundKinds   []ItemKind     `json:"rewound_kinds,omitempty"`
 	Processed      int64          `json:"processed"`
 	Embedded       int64          `json:"embedded"`
 	Skipped        int64          `json:"skipped"`
@@ -131,9 +134,11 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 		}
 
 		if moreProviders {
-			if err := s.saveBackfillCheckpoint(ctx, rc, cp); err != nil {
+			savedCP, _, err := s.saveBackfillCheckpoint(ctx, rc, cp, false)
+			if err != nil {
 				return err
 			}
+			cp = savedCP
 			if s.onBackfillBatch != nil {
 				s.onBackfillBatch(cp)
 			}
@@ -171,8 +176,15 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 	cp.CurrentKind = ""
 	cp.Cursor = BackfillCursor{}
 	cp.Done = true
-	if err := s.saveBackfillCheckpoint(ctx, rc, cp); err != nil {
+	savedCP, rewound, err := s.saveBackfillCheckpoint(ctx, rc, cp, true)
+	if err != nil {
 		return err
+	}
+	cp = savedCP
+	if rewound {
+		// A concurrent search.reindex reset at least one kind while this slice
+		// was in flight; stay active and defer so the next slice scans it.
+		return jobs.Defer(s.deferDelay, func() bool { return false })
 	}
 	// If any items encountered per-item errors during backfill, they were
 	// re-queued into embedding_dirty_items; wake the dirty worker to retry them.
@@ -182,23 +194,83 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 	return nil
 }
 
-func (s *Service) saveBackfillCheckpoint(ctx context.Context, rc jobs.RunContext, cp BackfillCheckpoint) error {
-	if rc.UpdateProgress == nil {
-		return nil
+// saveBackfillCheckpoint persists cp atomically inside a single SQLite write
+// transaction, merging any concurrent ResetKindEmbeddings rewind so a running
+// slice can never overwrite a rewind or complete with Done=true while a reset
+// kind still needs re-embedding. When complete is true and no concurrent rewind
+// occurred, the job is completed atomically in the same transaction via
+// rc.CompleteTx so a concurrent EnqueueBackfill never collides with a finishing
+// running job.
+func (s *Service) saveBackfillCheckpoint(ctx context.Context, rc jobs.RunContext, cp BackfillCheckpoint, complete bool) (BackfillCheckpoint, bool, error) {
+	if rc.UpdateProgressTx == nil || rc.Job.ID == "" {
+		if rc.UpdateProgress == nil {
+			return cp, false, nil
+		}
+		cp.RewoundKinds = nil
+		raw, err := json.Marshal(cp)
+		if err != nil {
+			return cp, false, err
+		}
+		return cp, false, rc.UpdateProgress(ctx, raw)
 	}
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		return err
-	}
-	return rc.UpdateProgress(ctx, raw)
+
+	var rewound bool
+	merged := cp
+	err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var rawPersisted string
+		err := q.DB().QueryRowContext(ctx,
+			`SELECT COALESCE(progress_json, '') FROM jobs WHERE id = ?`,
+			rc.Job.ID,
+		).Scan(&rawPersisted)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		merged = cp
+		rewound = false
+		if rawPersisted != "" {
+			var persisted BackfillCheckpoint
+			if uerr := json.Unmarshal([]byte(rawPersisted), &persisted); uerr == nil && persisted.RewindSeq > merged.RewindSeq {
+				for _, rk := range persisted.RewoundKinds {
+					if idx := slices.Index(merged.CompletedKinds, rk); idx >= 0 {
+						merged.CompletedKinds = slices.Delete(merged.CompletedKinds, idx, idx+1)
+					}
+					if merged.CurrentKind == rk {
+						merged.CurrentKind = ""
+						merged.Cursor = BackfillCursor{}
+					}
+				}
+				merged.RewindSeq = persisted.RewindSeq
+				merged.Done = false
+				rewound = true
+			}
+		}
+		merged.RewoundKinds = nil
+
+		raw, merr := json.Marshal(merged)
+		if merr != nil {
+			return merr
+		}
+		if complete && !rewound && rc.CompleteTx != nil {
+			return rc.CompleteTx(ctx, q, raw)
+		}
+		return rc.UpdateProgressTx(ctx, q, raw)
+	})
+	return merged, rewound, err
 }
 
 func (s *Service) loadBackfillCheckpoint(ctx context.Context, rc jobs.RunContext, targetIndexID int64) (BackfillCheckpoint, error) {
 	// 1. Prefer progress already persisted on this running/deferred job.
 	if len(rc.Job.Progress) > 0 {
 		var cp BackfillCheckpoint
-		if err := json.Unmarshal(rc.Job.Progress, &cp); err == nil && cp.IndexID == targetIndexID && !cp.Done {
-			return cp, nil
+		if err := json.Unmarshal(rc.Job.Progress, &cp); err == nil && !cp.Done {
+			if cp.IndexID == 0 {
+				cp.IndexID = targetIndexID
+			}
+			if cp.IndexID == targetIndexID {
+				cp.RewoundKinds = nil
+				return cp, nil
+			}
 		}
 	}
 
@@ -223,8 +295,14 @@ func (s *Service) loadBackfillCheckpoint(ctx context.Context, rc jobs.RunContext
 	}
 
 	var prev BackfillCheckpoint
-	if err := json.Unmarshal([]byte(raw), &prev); err == nil && prev.IndexID == targetIndexID && !prev.Done {
-		return prev, nil
+	if err := json.Unmarshal([]byte(raw), &prev); err == nil && !prev.Done {
+		if prev.IndexID == 0 {
+			prev.IndexID = targetIndexID
+		}
+		if prev.IndexID == targetIndexID {
+			prev.RewoundKinds = nil
+			return prev, nil
+		}
 	}
 	return BackfillCheckpoint{IndexID: targetIndexID}, nil
 }

@@ -197,14 +197,20 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 
 		// Embed positive free-text queries (3+ chars) at most once per unified
 		// search request and pass the vector into Mail, Drive, and Notes search.
-		// Failures and timeouts fall back silently to FTS5.
+		// Failures, timeouts, and sub-threshold queries set skipSemantic so
+		// downstream pillars fall back to FTS5 without retrying the endpoint.
 		var queryEmbed embeddings.QueryEmbedding
+		var skipSemantic bool
 		if deps.Embeddings != nil && (mailSvc != nil || (svc != nil && (wantDrive || wantNotes))) {
 			if embSvc := deps.Embeddings(); embSvc != nil {
 				if freeText := embeddings.ExtractPositiveFreeText(query); embeddings.HasMinSemanticQueryChars(freeText) {
 					if emb, ok := embSvc.EmbedQuery(ctx, freeText); ok {
 						queryEmbed = emb
+					} else {
+						skipSemantic = true
 					}
+				} else {
+					skipSemantic = true
 				}
 			}
 		}
@@ -217,6 +223,7 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 					QueryVector:        queryEmbed.Vector,
 					QueryVectorIndexID: queryEmbed.IndexID,
 					QueryVectorModel:   queryEmbed.Model,
+					SkipSemantic:       skipSemantic,
 				})
 			})
 		}
@@ -233,6 +240,7 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 					QueryVector:        queryEmbed.Vector,
 					QueryVectorIndexID: queryEmbed.IndexID,
 					QueryVectorModel:   queryEmbed.Model,
+					SkipSemantic:       skipSemantic,
 				})
 			})
 		}
@@ -244,6 +252,7 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 					QueryVector:        queryEmbed.Vector,
 					QueryVectorIndexID: queryEmbed.IndexID,
 					QueryVectorModel:   queryEmbed.Model,
+					SkipSemantic:       skipSemantic,
 				})
 			})
 		}

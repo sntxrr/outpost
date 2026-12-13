@@ -2,9 +2,11 @@ package embeddings_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -974,5 +976,140 @@ func TestSweepOrphansAndVectorValidation(t *testing.T) {
 	}
 	if got := f.countRows(t, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'embedding_vec_999'"); got != 0 {
 		t.Fatalf("stray embedding_vec_999 still exists after sweep")
+	}
+}
+
+func TestResetKindEmbeddingsExcludesWorkspacesRewindsCheckpointAndCancels(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newTestFixtures(t)
+
+	f.seedWorkspace(t, "ws_1")
+	f.seedWorkspace(t, "ws_2")
+	f.seedNote(t, "ws_1", "itm_n1", "Note One")
+	f.seedNote(t, "ws_2", "itm_n2", "Note Two")
+	f.seedDriveFile(t, "ws_1", "itm_d1", "doc.txt")
+	f.seedMailAccount(t, "ws_1", "mac_1")
+	f.seedMailFolder(t, "ws_1", "mac_1", "mfl_1", "INBOX")
+	f.seedMailMessage(t, "ws_1", "mac_1", "mfl_1", "msg_m1", 1)
+
+	idx, _, err := f.store.EnsureBuildingIndex(ctx, embeddings.IndexSpec{
+		Model: "reset-kind-model", Dimensions: 4, SimilarityFloor: 0.30,
+	})
+	if err != nil {
+		t.Fatalf("EnsureBuildingIndex: %v", err)
+	}
+	if _, err := f.store.PromoteIndex(ctx, idx.ID); err != nil {
+		t.Fatalf("PromoteIndex: %v", err)
+	}
+
+	vec := []float32{1, 0, 0, 0}
+	for _, tc := range []struct {
+		ws   string
+		kind embeddings.ItemKind
+		id   string
+		hash string
+	}{
+		{"ws_1", embeddings.ItemKindNote, "itm_n1", "hash_n1"},
+		{"ws_2", embeddings.ItemKindNote, "itm_n2", "hash_n2"},
+		{"ws_1", embeddings.ItemKindDrive, "itm_d1", "hash_d1"},
+		{"ws_1", embeddings.ItemKindMail, "msg_m1", "hash_m1"},
+	} {
+		if err := f.store.UpsertItemChunks(ctx, idx.ID, tc.ws, tc.kind, tc.id, tc.hash, []embeddings.ChunkInput{
+			{ChunkIndex: 0, ChunkHash: "ch_" + tc.id, ExcerptText: "text " + tc.id, Vector: vec},
+		}); err != nil {
+			t.Fatalf("UpsertItemChunks(%s): %v", tc.id, err)
+		}
+		if _, err := f.store.MarkDirty(ctx, tc.ws, tc.kind, tc.id); err != nil {
+			t.Fatalf("MarkDirty(%s): %v", tc.id, err)
+		}
+	}
+
+	// Seed an incomplete embeddings.backfill job checkpoint with note + drive completed.
+	rawCP, err := json.Marshal(embeddings.BackfillCheckpoint{
+		IndexID:        idx.ID,
+		CurrentKind:    embeddings.ItemKindMail,
+		Cursor:         embeddings.BackfillCursor{WorkspaceID: "ws_1", ItemID: "msg_m1"},
+		CompletedKinds: []embeddings.ItemKind{embeddings.ItemKindNote, embeddings.ItemKindDrive},
+		Processed:      3,
+	})
+	if err != nil {
+		t.Fatalf("marshal checkpoint: %v", err)
+	}
+	now := "2026-12-12T00:00:00Z"
+	if _, err := f.dbStore.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, pool, kind, dedupe_key, payload_json, progress_json, status, attempts, max_attempts, run_at, created_at, updated_at)
+		VALUES ('job_bf_rewind', 'maintenance', ?, ?, '{}', ?, 'queued', 0, 3, ?, ?, ?)
+	`, embeddings.JobKindBackfill, embeddings.JobKindBackfill, string(rawCP), now, now, now); err != nil {
+		t.Fatalf("seed backfill job: %v", err)
+	}
+
+	// Cooperative cancellation before any deletion leaves everything untouched.
+	cleared, err := f.store.ResetKindEmbeddings(ctx, embeddings.ItemKindNote, nil, func() bool { return true })
+	if !errors.Is(err, db.ErrSearchReindexCancelled) || cleared != 0 {
+		t.Fatalf("cancelled ResetKindEmbeddings = (%d, %v), want (0, ErrSearchReindexCancelled)", cleared, err)
+	}
+
+	// Reset notes excluding ws_2: clears ws_1 note ref/chunk/vec0/dirty while
+	// preserving ws_2 note, ws_1 drive, and ws_1 mail, and rewinds only "note"
+	// out of the backfill checkpoint.
+	cleared, err = f.store.ResetKindEmbeddings(ctx, embeddings.ItemKindNote, []string{"ws_2"}, nil)
+	if err != nil {
+		t.Fatalf("ResetKindEmbeddings(note, exclude ws_2): %v", err)
+	}
+	if cleared != 1 {
+		t.Fatalf("cleared = %d, want 1", cleared)
+	}
+
+	if _, ok, err := f.store.GetItemRef(ctx, idx.ID, "ws_1", embeddings.ItemKindNote, "itm_n1"); err != nil || ok {
+		t.Fatalf("ws_1 note ref should be cleared: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := f.store.GetItemRef(ctx, idx.ID, "ws_2", embeddings.ItemKindNote, "itm_n2"); err != nil || !ok {
+		t.Fatalf("excluded ws_2 note ref should survive: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := f.store.GetItemRef(ctx, idx.ID, "ws_1", embeddings.ItemKindDrive, "itm_d1"); err != nil || !ok {
+		t.Fatalf("ws_1 drive ref should survive: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := f.store.GetItemRef(ctx, idx.ID, "ws_1", embeddings.ItemKindMail, "msg_m1"); err != nil || !ok {
+		t.Fatalf("ws_1 mail ref should survive: ok=%v err=%v", ok, err)
+	}
+	if got := f.countRows(t, fmt.Sprintf("SELECT COUNT(*) FROM %s", idx.VecTableName)); got != 3 {
+		t.Fatalf("vec0 rows after note reset = %d, want 3", got)
+	}
+	if got := f.countRows(t, "SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = 'ws_1' AND item_kind = 'note'"); got != 0 {
+		t.Fatalf("ws_1 note dirty rows = %d, want 0", got)
+	}
+	if got := f.countRows(t, "SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = 'ws_2' AND item_kind = 'note'"); got != 1 {
+		t.Fatalf("ws_2 note dirty rows = %d, want 1", got)
+	}
+
+	var updatedRaw string
+	if err := f.dbStore.Reader().QueryRowContext(ctx, `SELECT progress_json FROM jobs WHERE id = 'job_bf_rewind'`).Scan(&updatedRaw); err != nil {
+		t.Fatalf("read rewound backfill progress: %v", err)
+	}
+	var updatedCP embeddings.BackfillCheckpoint
+	if err := json.Unmarshal([]byte(updatedRaw), &updatedCP); err != nil {
+		t.Fatalf("unmarshal rewound progress: %v", err)
+	}
+	if slices.Contains(updatedCP.CompletedKinds, embeddings.ItemKindNote) {
+		t.Fatalf("rewound checkpoint still marks note completed: %+v", updatedCP)
+	}
+	if !slices.Contains(updatedCP.CompletedKinds, embeddings.ItemKindDrive) || updatedCP.CurrentKind != embeddings.ItemKindMail {
+		t.Fatalf("rewound checkpoint unexpectedly altered other kinds: %+v", updatedCP)
+	}
+
+	// Resetting mail also clears CurrentKind/Cursor when mail is the active kind.
+	if _, err := f.store.ResetKindEmbeddings(ctx, embeddings.ItemKindMail, nil, nil); err != nil {
+		t.Fatalf("ResetKindEmbeddings(mail): %v", err)
+	}
+	if err := f.dbStore.Reader().QueryRowContext(ctx, `SELECT progress_json FROM jobs WHERE id = 'job_bf_rewind'`).Scan(&updatedRaw); err != nil {
+		t.Fatalf("read rewound backfill progress after mail reset: %v", err)
+	}
+	var afterMailCP embeddings.BackfillCheckpoint
+	if err := json.Unmarshal([]byte(updatedRaw), &afterMailCP); err != nil {
+		t.Fatalf("unmarshal progress after mail reset: %v", err)
+	}
+	if afterMailCP.CurrentKind != "" || afterMailCP.Cursor != (embeddings.BackfillCursor{}) {
+		t.Fatalf("expected mail CurrentKind/Cursor to be cleared, got %+v", afterMailCP)
 	}
 }

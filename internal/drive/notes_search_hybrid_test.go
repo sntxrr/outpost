@@ -613,6 +613,23 @@ func TestNoteHybridSearchOffPathQueryVectorAndFallback(t *testing.T) {
 		t.Fatalf("supplied QueryVector results = %+v, want [%s, %s, %s]", suppliedRes, exactNote.ID, secondFallbackNote.ID, semOnlyNote.ID)
 	}
 
+	// SkipSemantic bypasses EmbedQuery and vector lookup completely (0 HTTP calls)
+	// and falls back cleanly to exact FTS5 results.
+	embedHandler.resetCounts()
+	skipRes, err := f.TI.Instance.Drive().SearchNotes(ctx, f.Alice.WorkspaceID, drive.NoteSearchOptions{
+		Query:        "the tool Steve recommended",
+		SkipSemantic: true,
+	})
+	if err != nil {
+		t.Fatalf("SkipSemantic SearchNotes: %v", err)
+	}
+	if embedHandler.callCount() != 0 {
+		t.Fatalf("SkipSemantic triggered %d /v1/embeddings calls, want 0", embedHandler.callCount())
+	}
+	if skipRes.TotalCount != 2 || len(skipRes.Items) != 2 {
+		t.Fatalf("SkipSemantic results = %+v, want 2 FTS5-only hits", skipRes)
+	}
+
 	// Mismatched QueryVectorModel or QueryVectorIndexID falls back silently to FTS5.
 	for name, badOpts := range map[string]drive.NoteSearchOptions{
 		"wrong model": {

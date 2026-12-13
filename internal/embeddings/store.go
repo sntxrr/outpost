@@ -8,10 +8,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1607,6 +1609,210 @@ func (s *Store) PurgeWorkspace(ctx context.Context, workspaceID string) error {
 	return s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		return PurgeWorkspaceTx(ctx, q.DB(), workspaceID)
 	})
+}
+
+const resetKindBatchSize = 200
+
+// ResetKindEmbeddings deletes embedding_item_refs (cascading via triggers to
+// unreferenced embedding_chunks and embedding_vec_<id> rows) and pending
+// embedding_dirty_items for kind in bounded write transactions, honoring
+// cooperative cancellation via shouldStop and ctx.Err(). It also rewinds any
+// incomplete embeddings.backfill job checkpoints so the next backfill scans
+// kind from the beginning. Workspaces listed in excludeWorkspaces are left
+// untouched (for example when a Workspace's storage is temporarily unavailable
+// during search reindex). Returns the number of embedding_item_refs rows cleared.
+func (s *Store) ResetKindEmbeddings(ctx context.Context, kind ItemKind, excludeWorkspaces []string, shouldStop func() bool) (int64, error) {
+	if !kind.Valid() {
+		return 0, fmt.Errorf("%w: %q", ErrInvalidItemKind, kind)
+	}
+	excluded := deduplicateNonEmptyStrings(excludeWorkspaces)
+	var excludeClause string
+	var excludedJSON string
+	if len(excluded) > 0 {
+		raw, err := json.Marshal(excluded)
+		if err != nil {
+			return 0, fmt.Errorf("embeddings: marshal excluded workspaces: %w", err)
+		}
+		excludedJSON = string(raw)
+		excludeClause = " AND workspace_id NOT IN (SELECT value FROM json_each(?))"
+	}
+
+	var cleared int64
+	for {
+		if shouldStop != nil && shouldStop() {
+			if cleared > 0 && ctx.Err() == nil {
+				_ = s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+					return rewindBackfillCheckpointTx(ctx, q.DB(), kind)
+				})
+			}
+			return cleared, db.ErrSearchReindexCancelled
+		}
+		if err := ctx.Err(); err != nil {
+			return cleared, err
+		}
+
+		var batchDeleted int64
+		if err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			if shouldStop != nil && shouldStop() {
+				return db.ErrSearchReindexCancelled
+			}
+			dbtx := q.DB()
+			args := []any{string(kind)}
+			if excludedJSON != "" {
+				args = append(args, excludedJSON)
+			}
+			args = append(args, resetKindBatchSize)
+
+			res, err := dbtx.ExecContext(ctx, fmt.Sprintf(`
+				DELETE FROM embedding_item_refs
+				WHERE rowid IN (
+					SELECT rowid FROM embedding_item_refs
+					WHERE item_kind = ?%s
+					ORDER BY rowid
+					LIMIT ?
+				)
+			`, excludeClause), args...)
+			if err != nil {
+				return fmt.Errorf("embeddings: reset %s item refs: %w", kind, err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("embeddings: count reset %s item refs: %w", kind, err)
+			}
+			batchDeleted = n
+			return nil
+		}); err != nil {
+			if errors.Is(err, db.ErrSearchReindexCancelled) && cleared > 0 && ctx.Err() == nil {
+				_ = s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+					return rewindBackfillCheckpointTx(ctx, q.DB(), kind)
+				})
+			}
+			return cleared, err
+		}
+		cleared += batchDeleted
+		if batchDeleted < resetKindBatchSize {
+			break
+		}
+	}
+
+	if shouldStop != nil && shouldStop() {
+		if cleared > 0 && ctx.Err() == nil {
+			_ = s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				return rewindBackfillCheckpointTx(ctx, q.DB(), kind)
+			})
+		}
+		return cleared, db.ErrSearchReindexCancelled
+	}
+	if err := ctx.Err(); err != nil {
+		return cleared, err
+	}
+
+	if err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if shouldStop != nil && shouldStop() {
+			return db.ErrSearchReindexCancelled
+		}
+		dbtx := q.DB()
+		args := []any{string(kind)}
+		if excludedJSON != "" {
+			args = append(args, excludedJSON)
+		}
+		if _, err := dbtx.ExecContext(ctx, fmt.Sprintf(`
+			DELETE FROM embedding_dirty_items
+			WHERE item_kind = ?%s
+		`, excludeClause), args...); err != nil {
+			return fmt.Errorf("embeddings: reset %s dirty items: %w", kind, err)
+		}
+		return rewindBackfillCheckpointTx(ctx, dbtx, kind)
+	}); err != nil {
+		if errors.Is(err, db.ErrSearchReindexCancelled) && cleared > 0 && ctx.Err() == nil {
+			_ = s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				return rewindBackfillCheckpointTx(ctx, q.DB(), kind)
+			})
+		}
+		return cleared, err
+	}
+	return cleared, nil
+}
+
+func rewindBackfillCheckpointTx(ctx context.Context, dbtx sqlcgen.DBTX, kind ItemKind) error {
+	rows, err := dbtx.QueryContext(ctx, `
+		SELECT id, status, COALESCE(progress_json, '')
+		FROM jobs
+		WHERE kind = ?
+		  AND (
+		      status IN ('queued', 'running')
+		      OR (progress_json IS NOT NULL AND progress_json <> '')
+		  )
+	`, JobKindBackfill)
+	if err != nil {
+		return fmt.Errorf("embeddings: query backfill checkpoints to rewind: %w", err)
+	}
+	type pendingUpdate struct {
+		id  string
+		raw string
+	}
+	var updates []pendingUpdate
+	for rows.Next() {
+		var jobID, status, raw string
+		if err := rows.Scan(&jobID, &status, &raw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("embeddings: scan backfill checkpoint: %w", err)
+		}
+		var cp BackfillCheckpoint
+		if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+				continue
+			}
+			if cp.Done {
+				continue
+			}
+		} else if status != "queued" && status != "running" {
+			continue
+		}
+
+		changed := false
+		if idx := slices.Index(cp.CompletedKinds, kind); idx >= 0 {
+			cp.CompletedKinds = slices.Delete(cp.CompletedKinds, idx, idx+1)
+			changed = true
+		}
+		if cp.CurrentKind == kind {
+			cp.CurrentKind = ""
+			cp.Cursor = BackfillCursor{}
+			changed = true
+		}
+		// For active (queued/running) backfill jobs, always bump RewindSeq and
+		// record kind in RewoundKinds so an in-flight slice's saveBackfillCheckpoint
+		// detects the concurrent reset and defers instead of overwriting or completing.
+		if status == "queued" || status == "running" {
+			cp.RewindSeq++
+			if !slices.Contains(cp.RewoundKinds, kind) {
+				cp.RewoundKinds = append(cp.RewoundKinds, kind)
+			}
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		encoded, err := json.Marshal(cp)
+		if err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("embeddings: marshal rewound backfill checkpoint: %w", err)
+		}
+		updates = append(updates, pendingUpdate{id: jobID, raw: string(encoded)})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("embeddings: iterate backfill checkpoints: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("embeddings: close backfill checkpoints: %w", err)
+	}
+	for _, u := range updates {
+		if _, err := dbtx.ExecContext(ctx, `UPDATE jobs SET progress_json = ? WHERE id = ?`, u.raw, u.id); err != nil {
+			return fmt.Errorf("embeddings: update rewound backfill checkpoint: %w", err)
+		}
+	}
+	return nil
 }
 
 // SweepOrphans deletes Note item references no longer in eligible_notes,

@@ -1,18 +1,27 @@
 package app_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
+	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
+	"github.com/tumbleweedlabs/outpost/internal/testutil"
+	"github.com/tumbleweedlabs/outpost/internal/testutil/apiclient"
 )
 
 const unifiedSearchPath = "/api/v1/search"
@@ -365,5 +374,409 @@ func TestUnifiedSearchHTTP(t *testing.T) {
 		assertAccountStatus(t, resp, raw, http.StatusUnauthorized, "unauthenticated")
 		resp, raw = doJSONReq(t, f.ti, http.MethodGet, "/api/v1/admin/search?q=compass", nil, f.adminCookie, nil)
 		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+	})
+}
+
+func waitAppItemEmbedded(t *testing.T, ti *testutil.TestInstance, indexID int64, wsID string, kind embeddings.ItemKind, itemID string) {
+	t.Helper()
+	eventuallyDrive(t, fmt.Sprintf("%s item %s embedded", kind, itemID), func() bool {
+		if _, ok, err := ti.Embeddings.Store().GetItemRef(t.Context(), indexID, wsID, kind, itemID); err != nil || !ok {
+			return false
+		}
+		var dirty int
+		err := ti.DB.Reader().QueryRowContext(t.Context(),
+			`SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = ? AND item_kind = ? AND item_id = ?`,
+			wsID, string(kind), itemID).Scan(&dirty)
+		return err == nil && dirty == 0
+	})
+}
+
+func seedUnifiedSearchMailAccountAndMessages(
+	t *testing.T,
+	ti *testutil.TestInstance,
+	workspaceID, emailAddr string,
+	msgs []struct {
+		subject string
+		body    string
+	},
+) []string {
+	t.Helper()
+	now := ti.Clock.Now().UTC()
+	nowStr := db.FormatTime(now)
+	acctID := id.MustNew(id.PrefixMailAccount)
+	folderID := id.MustNew(id.PrefixMailFolder)
+	msgIDs := make([]string, len(msgs))
+	for i := range msgs {
+		msgIDs[i] = id.MustNew(id.PrefixMessage)
+	}
+	if err := ti.DB.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		if _, err := q.DB().ExecContext(ctx, `
+INSERT INTO mail_accounts (
+    id, workspace_id, name, email, color, provider, protocol, auth_kind,
+    imap_host, imap_port, imap_security, imap_username,
+    smtp_host, smtp_port, smtp_security, smtp_username,
+    state, created_at, updated_at
+) VALUES (?, ?, 'Unified Mail', ?, '#2563eb', 'generic', 'imap', 'password',
+          'imap.example.test', 993, 'tls', ?,
+          'smtp.example.test', 465, 'tls', ?,
+          'ready', ?, ?)`,
+			acctID, workspaceID, emailAddr, emailAddr, emailAddr, nowStr, nowStr,
+		); err != nil {
+			return err
+		}
+		if _, err := q.UpsertMailFolder(ctx, sqlcgen.UpsertMailFolderParams{
+			ID:            folderID,
+			WorkspaceID:   workspaceID,
+			MailAccountID: acctID,
+			ImapName:      "INBOX",
+			DisplayName:   "Inbox",
+			Delimiter:     "/",
+			Role:          "inbox",
+			Uidvalidity:   1,
+			LastSyncedUid: int64(len(msgs)),
+			UnreadCount:   int64(len(msgs)),
+			TotalCount:    int64(len(msgs)),
+			LastSyncedAt:  nowStr,
+			CreatedAt:     nowStr,
+			UpdatedAt:     nowStr,
+		}); err != nil {
+			return err
+		}
+		for i, m := range msgs {
+			if _, err := q.UpsertMailMessage(ctx, sqlcgen.UpsertMailMessageParams{
+				ID:                msgIDs[i],
+				WorkspaceID:       workspaceID,
+				MailAccountID:     acctID,
+				FolderID:          folderID,
+				Uidvalidity:       1,
+				Uid:               int64(i + 1),
+				MessageIDHeader:   fmt.Sprintf("<%s@example.test>", msgIDs[i]),
+				ReferencesJson:    "[]",
+				Subject:           m.subject,
+				FromName:          "Steve",
+				FromAddress:       "steve@example.test",
+				FromJson:          `[{"name":"Steve","address":"steve@example.test"}]`,
+				ToJson:            fmt.Sprintf(`[{"address":%q}]`, emailAddr),
+				CcJson:            "[]",
+				BccJson:           "[]",
+				ReplyToJson:       "[]",
+				SentAt:            now.Format(time.RFC3339),
+				ReceivedAt:        nowStr,
+				SizeBytes:         int64(len(m.body)),
+				FlagsJson:         "[]",
+				IsRead:            0,
+				BodyStructureJson: "{}",
+				AttachmentsJson:   "[]",
+				Snippet:           m.body,
+				TextBody:          m.body,
+				RawBlobSha256:     "",
+				BodyFetched:       1,
+				CreatedAt:         nowStr,
+				UpdatedAt:         nowStr,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed unified search mail messages: %v", err)
+	}
+	if ti.Embeddings != nil {
+		if err := ti.Embeddings.WakeDirtyWorker(t.Context()); err != nil {
+			t.Fatalf("WakeDirtyWorker after seeding mail: %v", err)
+		}
+	}
+	return msgIDs
+}
+
+// TestUnifiedSearchHybridSingleEmbedFallbackAndIsolation verifies end-to-end
+// GET /api/v1/search hybrid behavior across Notes, Drive, and Email:
+//   - a 3+ char positive free-text query embeds exactly once across all three Apps,
+//   - semantic + FTS hits blend across Notes, Drive, and Email (exact first, below-floor excluded),
+//   - <=2 char and operator-only queries skip embedding (0 calls),
+//   - HTTP 500 and interactive timeout fail at most once (zero cross-pillar retries) and fall back to FTS5,
+//   - strict two-Workspace vector isolation holds for session cookies and OAuth Bearer tokens.
+func TestUnifiedSearchHybridSingleEmbedFallbackAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	embedHandler := newMailHybridEmbedHandler(
+		conceptVectorRule{contains: "tool steve recommended", vector: []float32{1, 0, 0, 0}},
+		conceptVectorRule{contains: "ripgrep", vector: []float32{1, 0, 0, 0}},
+		conceptVectorRule{contains: "sem-below-floor", vector: []float32{0.15, 0.98869, 0, 0}}, // cos=0.15 < 0.30
+	)
+	embedSrv := httptest.NewServer(embedHandler)
+	t.Cleanup(embedSrv.Close)
+
+	backfillOpt, waitBackfill := waitStartupBackfillOption(t)
+	f := newIsolationFixture(t,
+		backfillOpt,
+		testutil.WithEmbeddingsInteractiveTimeout(30*time.Second),
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_AI_EMBEDDINGS_URL":   embedSrv.URL,
+			"OUTPOST_AI_EMBEDDINGS_MODEL": "unified-hybrid-model",
+		}),
+	)
+	waitBackfill()
+
+	active, ok, err := f.ti.Embeddings.ActiveIndex(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("ActiveIndex = (%+v, %v, %v), want active index", active, ok, err)
+	}
+
+	// Seed Alice across Notes, Drive, and Email: exact + semantic-only + below-floor.
+	aliceFiles := driveCreateFolder(t, f, "", "UnifiedDocs", nil)
+	exactNote := createNoteHTTP(t, f, map[string]any{
+		"name":    "ExactUnifiedNote.md",
+		"content": "---\ntitle: Tool Steve Recommended\ntags: [cli]\n---\nExact notes on the tool Steve recommended and ri short token.\n",
+	}, nil)
+	semNote := createNoteHTTP(t, f, map[string]any{
+		"name":    "SemanticUnifiedNote.md",
+		"content": "---\ntitle: Fast Terminal Lookup\n---\nRipgrep delivers instant terminal lookup across huge repositories.\n",
+	}, nil)
+	belowFloorNote := createNoteHTTP(t, f, map[string]any{
+		"name":    "WeakUnifiedNote.md",
+		"content": "SEM-BELOW-FLOOR unrelated note.\n",
+	}, nil)
+
+	exactFile := successfulUpload(t, f, aliceFiles.ID, "exact-steve-tool.txt",
+		[]byte("Exact document about the tool Steve recommended and ri short token."), nil)
+	semFile := successfulUpload(t, f, aliceFiles.ID, "fast-grep-guide.txt",
+		[]byte("Ripgrep scans large source trees rapidly."), nil)
+	belowFloorFile := successfulUpload(t, f, aliceFiles.ID, "weak-unified.txt",
+		[]byte("SEM-BELOW-FLOOR unrelated drive file."), nil)
+
+	aliceMailIDs := seedUnifiedSearchMailAccountAndMessages(t, f.ti, f.alice.WorkspaceID, "alice@example.test", []struct {
+		subject string
+		body    string
+	}{
+		{subject: "Tool Steve recommended", body: "Exact email about the tool Steve recommended and ri short token."},
+		{subject: "Fast code lookup", body: "Ripgrep finds patterns in milliseconds."},
+		{subject: "Weak email", body: "SEM-BELOW-FLOOR unrelated mail body."},
+	})
+	exactMailID, semMailID, belowFloorMailID := aliceMailIDs[0], aliceMailIDs[1], aliceMailIDs[2]
+
+	// Seed Bob with semantically identical (same concept vector) Note, Drive file, and Mail.
+	bobFixture := isolationFixture{ti: f.ti, aliceCookie: f.bobCookie}
+	bobNote := createNoteHTTP(t, bobFixture, map[string]any{
+		"name":    "BobRipgrepNote.md",
+		"content": "Ripgrep private notes belonging strictly to Bob.\n",
+	}, nil)
+	bobFolder := driveCreateFolder(t, bobFixture, "", "BobUnifiedDocs", nil)
+	bobFile := successfulUpload(t, bobFixture, bobFolder.ID, "bob-ripgrep.txt",
+		[]byte("Ripgrep private file belonging strictly to Bob."), nil)
+	bobMailIDs := seedUnifiedSearchMailAccountAndMessages(t, f.ti, f.bob.WorkspaceID, "bob@example.test", []struct {
+		subject string
+		body    string
+	}{
+		{subject: "Bob private grep", body: "Ripgrep private email belonging strictly to Bob."},
+	})
+	bobMailID := bobMailIDs[0]
+
+	for _, item := range []struct {
+		ws   string
+		kind embeddings.ItemKind
+		id   string
+	}{
+		{f.alice.WorkspaceID, embeddings.ItemKindNote, exactNote.ID},
+		{f.alice.WorkspaceID, embeddings.ItemKindNote, semNote.ID},
+		{f.alice.WorkspaceID, embeddings.ItemKindNote, belowFloorNote.ID},
+		{f.alice.WorkspaceID, embeddings.ItemKindDrive, exactFile.ID},
+		{f.alice.WorkspaceID, embeddings.ItemKindDrive, semFile.ID},
+		{f.alice.WorkspaceID, embeddings.ItemKindDrive, belowFloorFile.ID},
+		{f.alice.WorkspaceID, embeddings.ItemKindMail, exactMailID},
+		{f.alice.WorkspaceID, embeddings.ItemKindMail, semMailID},
+		{f.alice.WorkspaceID, embeddings.ItemKindMail, belowFloorMailID},
+		{f.bob.WorkspaceID, embeddings.ItemKindNote, bobNote.ID},
+		{f.bob.WorkspaceID, embeddings.ItemKindDrive, bobFile.ID},
+		{f.bob.WorkspaceID, embeddings.ItemKindMail, bobMailID},
+	} {
+		waitAppItemEmbedded(t, f.ti, active.ID, item.ws, item.kind, item.id)
+	}
+
+	const query = "the tool Steve recommended"
+
+	// 1. Single query embed + blended exact + semantic hits across Notes, Drive, and Email.
+	beforeCalls := embedHandler.callCount()
+	resp, raw := doJSONReq(t, f.ti, http.MethodGet, unifiedSearchPath+"?"+url.Values{"q": {query}}.Encode(), nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	if got := embedHandler.callCount() - beforeCalls; got != 1 {
+		t.Fatalf("GET /api/v1/search made %d embed calls, want exactly 1 across Notes, Drive, and Email", got)
+	}
+	got := decodeIsolation[unifiedSearchResponse](t, raw)
+
+	if len(got.Notes) != 2 || got.Notes[0].ID != exactNote.ID || got.Notes[1].ID != semNote.ID {
+		t.Fatalf("unified Notes hits = %+v, want [%s, %s]", got.Notes, exactNote.ID, semNote.ID)
+	}
+	if len(got.Notes[0].TitleHighlight.Spans) == 0 {
+		t.Fatalf("exact Note hit missing highlight spans: %+v", got.Notes[0])
+	}
+	if got.Notes[1].Snippet == nil || !strings.Contains(got.Notes[1].Snippet.Text, "Ripgrep") || len(got.Notes[1].Snippet.Spans) != 0 {
+		t.Fatalf("semantic-only Note hit snippet = %+v, want Ripgrep excerpt with empty spans", got.Notes[1].Snippet)
+	}
+
+	if len(got.Drive) != 2 || got.Drive[0].ID != exactFile.ID || got.Drive[1].ID != semFile.ID {
+		t.Fatalf("unified Drive hits = %+v, want [%s, %s]", got.Drive, exactFile.ID, semFile.ID)
+	}
+	if got.Drive[1].BodySnippet == nil || !strings.Contains(got.Drive[1].BodySnippet.Text, "Ripgrep") || len(got.Drive[1].BodySnippet.Spans) != 0 {
+		t.Fatalf("semantic-only Drive hit body_snippet = %+v, want Ripgrep excerpt with empty spans", got.Drive[1].BodySnippet)
+	}
+
+	if len(got.Mail) != 2 || got.Mail[0].ID != exactMailID || got.Mail[1].ID != semMailID {
+		t.Fatalf("unified Mail hits = %+v, want [%s, %s]", got.Mail, exactMailID, semMailID)
+	}
+	if got.Mail[1].Excerpt == nil || !strings.Contains(got.Mail[1].Excerpt.Text, "Ripgrep") || len(got.Mail[1].Excerpt.Spans) != 0 {
+		t.Fatalf("semantic-only Mail hit excerpt = %+v, want Ripgrep excerpt with empty spans", got.Mail[1].Excerpt)
+	}
+	if !strings.Contains(string(raw), `"spans":[]`) {
+		t.Fatalf("expected non-null empty spans array in JSON response: %s", string(raw))
+	}
+
+	// 2. 3-character threshold & operator-only queries skip embedding completely (0 calls).
+	beforeCalls = embedHandler.callCount()
+	shortRes := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"ri"}})
+	if len(shortRes.Notes) == 0 || len(shortRes.Drive) == 0 || len(shortRes.Mail) == 0 {
+		t.Fatalf("2-char FTS search expected hits across all three Apps, got %+v", shortRes)
+	}
+	for _, skipQuery := range []string{"a b", "tag:cli", "from:steve"} {
+		_ = searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {skipQuery}})
+	}
+	if got := embedHandler.callCount() - beforeCalls; got != 0 {
+		t.Fatalf("sub-threshold and operator-only queries made %d embed calls, want 0", got)
+	}
+
+	// 3. HTTP 500 failure dedupe: embeds at most ONCE (zero retries across Notes, Drive, Email)
+	// and falls back silently to exact FTS5 results across all three Apps.
+	embedHandler.setError(http.StatusInternalServerError, "upstream-500-body")
+	beforeCalls = embedHandler.callCount()
+	errFallback := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {query}})
+	if got := embedHandler.callCount() - beforeCalls; got != 1 {
+		t.Fatalf("HTTP 500 unified search made %d embed calls, want exactly 1 (zero cross-pillar retries)", got)
+	}
+	if len(errFallback.Notes) != 1 || errFallback.Notes[0].ID != exactNote.ID ||
+		len(errFallback.Drive) != 1 || errFallback.Drive[0].ID != exactFile.ID ||
+		len(errFallback.Mail) != 1 || errFallback.Mail[0].ID != exactMailID {
+		t.Fatalf("HTTP 500 FTS fallback = (notes=%+v, drive=%+v, mail=%+v), want only exact hits", errFallback.Notes, errFallback.Drive, errFallback.Mail)
+	}
+	embedHandler.setError(http.StatusOK, "")
+
+	// 4. Strict two-Workspace vector isolation across Notes, Drive, and Email
+	// for session cookies and OAuth Bearer tokens (ignoring any workspace_id query parameter).
+	aliceScoped := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {query}, "workspace_id": {f.bob.WorkspaceID}})
+	for _, n := range aliceScoped.Notes {
+		if n.ID == bobNote.ID {
+			t.Fatalf("Alice unified search leaked Bob's Note %s", bobNote.ID)
+		}
+	}
+	for _, d := range aliceScoped.Drive {
+		if d.ID == bobFile.ID {
+			t.Fatalf("Alice unified search leaked Bob's Drive file %s", bobFile.ID)
+		}
+	}
+	for _, m := range aliceScoped.Mail {
+		if m.ID == bobMailID {
+			t.Fatalf("Alice unified search leaked Bob's Mail %s", bobMailID)
+		}
+	}
+
+	status, tokens := apiclient.OAuthPost(t, f.ti, "token", apiclient.OAuthCode(t, f.ti, f.bobCookie, "workspace:read"))
+	if status != http.StatusOK || tokens.Access == "" {
+		t.Fatalf("OAuth token exchange status = %d", status)
+	}
+	for _, caller := range []struct {
+		name    string
+		cookie  *http.Cookie
+		headers map[string]string
+	}{
+		{"Bob session", f.bobCookie, nil},
+		{"Bob OAuth Bearer", nil, apiclient.BearerHeader(tokens.Access)},
+	} {
+		bobGot := searchWorkspace(t, f, caller.cookie, caller.headers, url.Values{"q": {query}, "workspace_id": {f.alice.WorkspaceID}})
+		if len(bobGot.Notes) != 1 || bobGot.Notes[0].ID != bobNote.ID {
+			t.Fatalf("%s Notes = %+v, want only %s", caller.name, bobGot.Notes, bobNote.ID)
+		}
+		if len(bobGot.Drive) != 1 || bobGot.Drive[0].ID != bobFile.ID {
+			t.Fatalf("%s Drive = %+v, want only %s", caller.name, bobGot.Drive, bobFile.ID)
+		}
+		if len(bobGot.Mail) != 1 || bobGot.Mail[0].ID != bobMailID {
+			t.Fatalf("%s Mail = %+v, want only %s", caller.name, bobGot.Mail, bobMailID)
+		}
+	}
+
+	// 5. Interactive timeout failure dedupe runs in its own isolated instance with
+	// a short interactive timeout so no success-path assertion depends on a tight
+	// wall-clock deadline (initial indexing uses BatchTimeout, not InteractiveTimeout).
+	t.Run("timeout_failure_dedupe", func(t *testing.T) {
+		t.Parallel()
+		timeoutHandler := newMailHybridEmbedHandler(
+			conceptVectorRule{contains: "tool steve recommended", vector: []float32{1, 0, 0, 0}},
+			conceptVectorRule{contains: "ripgrep", vector: []float32{1, 0, 0, 0}},
+		)
+		timeoutSrv := httptest.NewServer(timeoutHandler)
+		t.Cleanup(timeoutSrv.Close)
+
+		bfOpt, waitBF := waitStartupBackfillOption(t)
+		tf := newSingleUserFixture(t,
+			bfOpt,
+			testutil.WithEmbeddingsInteractiveTimeout(80*time.Millisecond),
+			testutil.WithEnv(map[string]string{
+				"OUTPOST_AI_EMBEDDINGS_URL":   timeoutSrv.URL,
+				"OUTPOST_AI_EMBEDDINGS_MODEL": "unified-timeout-model",
+			}),
+		)
+		waitBF()
+		tActive, ok, err := tf.ti.Embeddings.ActiveIndex(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("timeout fixture ActiveIndex = (%+v, %v, %v)", tActive, ok, err)
+		}
+
+		tNote := createNoteHTTP(t, tf, map[string]any{
+			"name":    "TimeoutExactNote.md",
+			"content": "Exact note about the tool Steve recommended.\n",
+		}, nil)
+		tSemNote := createNoteHTTP(t, tf, map[string]any{
+			"name":    "TimeoutSemNote.md",
+			"content": "Ripgrep semantic-only note.\n",
+		}, nil)
+		tFile := successfulUpload(t, tf, "", "timeout-exact.txt",
+			[]byte("Exact file about the tool Steve recommended."), nil)
+		tSemFile := successfulUpload(t, tf, "", "timeout-sem.txt",
+			[]byte("Ripgrep semantic-only file."), nil)
+		tMails := seedUnifiedSearchMailAccountAndMessages(t, tf.ti, tf.alice.WorkspaceID, "alice@example.test", []struct {
+			subject string
+			body    string
+		}{
+			{subject: "Tool Steve recommended", body: "Exact email about the tool Steve recommended."},
+			{subject: "Fast lookup", body: "Ripgrep semantic-only email."},
+		})
+		for _, item := range []struct {
+			kind embeddings.ItemKind
+			id   string
+		}{
+			{embeddings.ItemKindNote, tNote.ID},
+			{embeddings.ItemKindNote, tSemNote.ID},
+			{embeddings.ItemKindDrive, tFile.ID},
+			{embeddings.ItemKindDrive, tSemFile.ID},
+			{embeddings.ItemKindMail, tMails[0]},
+			{embeddings.ItemKindMail, tMails[1]},
+		} {
+			waitAppItemEmbedded(t, tf.ti, tActive.ID, tf.alice.WorkspaceID, item.kind, item.id)
+		}
+
+		blockCh := make(chan struct{})
+		timeoutHandler.setBlock(blockCh)
+		before := timeoutHandler.callCount()
+		timeoutFallback := searchWorkspace(t, tf, tf.aliceCookie, nil, url.Values{"q": {query}})
+		close(blockCh)
+		timeoutHandler.setBlock(nil)
+
+		if got := timeoutHandler.callCount() - before; got != 1 {
+			t.Fatalf("timeout unified search made %d embed calls, want exactly 1 (zero cross-pillar retries)", got)
+		}
+		if len(timeoutFallback.Notes) != 1 || timeoutFallback.Notes[0].ID != tNote.ID ||
+			len(timeoutFallback.Drive) != 1 || timeoutFallback.Drive[0].ID != tFile.ID ||
+			len(timeoutFallback.Mail) != 1 || timeoutFallback.Mail[0].ID != tMails[0] {
+			t.Fatalf("timeout FTS fallback = (notes=%+v, drive=%+v, mail=%+v), want only exact hits",
+				timeoutFallback.Notes, timeoutFallback.Drive, timeoutFallback.Mail)
+		}
 	})
 }

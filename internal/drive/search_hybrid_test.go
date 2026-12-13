@@ -250,6 +250,7 @@ func TestDriveHybridSearchSemanticExactPriorityNonsenseAndZeroOverheadPaths(t *t
 		{Query: "annual money outlook", Sort: "name"},
 		{Query: "annual money outlook", Sort: "size"},
 		{Query: "annual money outlook", InTrash: true},
+		{Query: "annual money outlook", SkipSemantic: true},
 	}
 	for _, opts := range zeroOverheadCases {
 		if _, err := driveSvc.Search(ctx, f.Alice.WorkspaceID, opts); err != nil {

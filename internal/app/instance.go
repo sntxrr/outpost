@@ -35,6 +35,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
+	"github.com/tumbleweedlabs/outpost/internal/search"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
@@ -449,6 +450,9 @@ func (i *Instance) Start(ctx context.Context) error {
 	}
 	if err := embeddingsSvc.RegisterJobs(jobsMgr); err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: register embeddings jobs: %w", err))
+	}
+	if err := search.RegisterReindexJob(jobsMgr, store, driveSvc, embeddingsSvc); err != nil {
+		return i.closeOnStartErr(fmt.Errorf("app: register search reindex job: %w", err))
 	}
 	if err := embeddingsSvc.SyncRuntimeState(ctx); err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: sync embeddings runtime state: %w", err))
