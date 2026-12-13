@@ -346,6 +346,10 @@ func (s *Service) Mode() config.AIEmbeddingsMode { return s.mode }
 // Enabled reports whether semantic search embeddings are configured.
 func (s *Service) Enabled() bool { return s.enabled }
 
+// IsOperational reports whether embeddings are enabled and ready to schedule
+// work (excluding built-in instances whose AI helper failed to start).
+func (s *Service) IsOperational() bool { return s.enabled && !s.isHelperStartFailed() }
+
 // Model returns the effective configured embedding model name, or empty when disabled.
 func (s *Service) Model() string { return s.model }
 
@@ -784,8 +788,15 @@ func (s *Service) WakeDirtyWorker(ctx context.Context) error {
 // PoolMaintenance. No-op when embeddings are disabled or the built-in helper
 // failed to start.
 func (s *Service) EnqueueBackfill(ctx context.Context) error {
+	_, err := s.EnqueueBackfillIfActive(ctx)
+	return err
+}
+
+// EnqueueBackfillIfActive enqueues (or deduplicates) the resumable backfill job
+// on PoolMaintenance and reports whether a job is actually queued/active.
+func (s *Service) EnqueueBackfillIfActive(ctx context.Context) (bool, error) {
 	if !s.enabled || s.jobs == nil || s.isHelperStartFailed() {
-		return nil
+		return false, nil
 	}
 	_, err := s.jobs.Enqueue(ctx, jobs.EnqueueInput{
 		Pool:        jobs.PoolMaintenance,
@@ -793,7 +804,10 @@ func (s *Service) EnqueueBackfill(ctx context.Context) error {
 		DedupeKey:   JobKindBackfill,
 		MaxAttempts: jobs.DefaultMaxAttempts,
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // currentClient returns the live keep-alive embeddings Client for the active

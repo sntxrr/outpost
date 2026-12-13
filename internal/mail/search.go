@@ -40,6 +40,7 @@ type SearchParams struct {
 	QueryVector        []float32
 	QueryVectorIndexID int64
 	QueryVectorModel   string
+	SkipSemantic       bool
 }
 
 // MailSearchHit is one message that matched a mail search.
@@ -113,7 +114,7 @@ func (s *Service) searchWithHybridFTSCap(ctx context.Context, workspaceID string
 		return result, nil
 	}
 
-	if after == nil && hybridEligible {
+	if after == nil && hybridEligible && !params.SkipSemantic {
 		if hybridRes, used, err := s.tryHybridSearch(ctx, workspaceID, raw, tz, query, freeText, params, ref, limit, ftsCap); err != nil {
 			return result, err
 		} else if used {

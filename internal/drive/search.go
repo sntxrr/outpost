@@ -75,6 +75,7 @@ type SearchOptions struct {
 	QueryVector        []float32
 	QueryVectorIndexID int64
 	QueryVectorModel   string
+	SkipSemantic       bool
 }
 
 type searchCursor struct {
@@ -161,7 +162,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 			}
 			after = &decoded
 		}
-	} else if embSvc != nil {
+	} else if embSvc != nil && !opts.SkipSemantic {
 		idx, ok, err := embSvc.ActiveIndex(ctx)
 		if err != nil {
 			s.logDriveSearchEmbeddingsWarning(ctx, "drive search active index lookup failed; falling back to FTS5", err, "embeddings active index lookup failed")
@@ -312,6 +313,8 @@ func (s *Service) searchDriveHybrid(
 			return results, false, nil
 		}
 		queryVec = opts.QueryVector
+	} else if opts.SkipSemantic {
+		return results, false, nil
 	} else {
 		qe, ok := embSvc.EmbedQuery(ctx, freeText)
 		if !ok {

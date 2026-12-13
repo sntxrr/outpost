@@ -16,8 +16,9 @@ import (
 // ReindexStats reports rebuilt item counts and any Workspaces skipped because
 // their storage was temporarily unavailable or still running its startup scan.
 type ReindexStats struct {
-	Items             int64
-	SkippedWorkspaces int64
+	Items               int64
+	SkippedWorkspaces   int64
+	SkippedWorkspaceIDs []string
 }
 
 func checkDriveReindexStop(ctx context.Context, shouldStop func() bool) error {
@@ -109,6 +110,7 @@ func (s *Service) ReindexDriveSearch(ctx context.Context, shouldStop func() bool
 		}
 		if !ok {
 			stats.SkippedWorkspaces++
+			stats.SkippedWorkspaceIDs = append(stats.SkippedWorkspaceIDs, workspaceID)
 			continue
 		}
 		n, err := s.reindexWorkspaceDriveSearch(ctx, workspaceID, shouldStop)
@@ -534,6 +536,7 @@ func (s *Service) ReindexNotesSearch(ctx context.Context, shouldStop func() bool
 		}
 		if !ok {
 			stats.SkippedWorkspaces++
+			stats.SkippedWorkspaceIDs = append(stats.SkippedWorkspaceIDs, workspaceID)
 			continue
 		}
 		n, err := s.reindexWorkspaceNotesSearch(ctx, workspaceID, shouldStop)
