@@ -213,7 +213,7 @@ export function QuickAddChipsStrip({
         return (
           <span
             key={`${chip.kind}:${chip.start}:${chip.label}`}
-            className="task-chip tasks-quick-add-chip"
+            className={chip.kind === 'tag' ? 'tag-pill task-chip tasks-quick-add-chip' : 'task-chip tasks-quick-add-chip'}
             data-kind={chip.kind}
           >
             {chip.kind === 'due' && <Calendar size={11} aria-hidden="true" />}

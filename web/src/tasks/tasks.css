@@ -70,11 +70,8 @@
 
   .task-tag,
   .task-tag-more {
-    font-size: 0.6875rem;
-    padding: 0.05rem 0.4rem;
-    border-radius: 999px;
-    background: var(--badge-bg);
-    color: var(--badge-text);
+    /* Base geometry, colors, radius, and surface borders come from shared .tag-pill[data-size="compact"]. */
+    font-variant-numeric: tabular-nums;
   }
 
   .task-dialog-none {
@@ -251,16 +248,24 @@
     gap: 0.35rem;
   }
 
-  .task-chip {
+  .task-chip:not(.tag-pill) {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
-    font-size: 0.75rem;
-    padding: 0.12rem 0.3rem 0.12rem 0.5rem;
+    max-inline-size: 100%;
+    padding-block: 0.125rem;
+    padding-inline: 0.5rem 0.3rem;
     border-radius: 999px;
+    border: 1px solid transparent;
     background: var(--badge-bg);
     color: var(--badge-text);
-    max-inline-size: 100%;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.35;
+  }
+
+  .task-chip {
+    padding-inline-end: 0.3rem;
   }
 
   .task-chip > span {

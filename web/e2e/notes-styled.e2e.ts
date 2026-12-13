@@ -1165,3 +1165,117 @@ test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad,
   await page.keyboard.press('Escape');
   await expect(shortcutGuide).toHaveCount(0);
 });
+
+test('renders inline #tag pills in Notes Styled mode, Notes Scratchpad, and list previews with click-to-edit, Cmd/Ctrl+Click filter, Raw literal text, and lossless bytes', async ({
+  page,
+  context,
+  origin,
+  dataDir,
+}) => {
+  const isMac = process.platform === 'darwin';
+  const modKey = isMac ? 'Meta' : 'Control';
+
+  const notesDir = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+  const taggedPath = join(notesDir, 'TaggedNote.md');
+  const otherPath = join(notesDir, 'OtherNote.md');
+  const originalSource = [
+    '---',
+    'title: TaggedNote',
+    'tags:',
+    '  - frontmatter-only',
+    '---',
+    '',
+    'Track #work/q2 and #urgent alongside `#code-tag`, #123, [[#heading]], and https://example.com/?#anchor.',
+    '',
+    'Second line.',
+    '',
+  ].join('\r\n');
+
+  await writeFile(taggedPath, originalSource);
+  await writeFile(otherPath, '# OtherNote\n\nUnrelated body with #personal only.\n');
+  await post(context, origin, '/auth/login', { identifier: account.email, password: account.password });
+  await rescanAndWaitForNote(context, origin, 'TaggedNote');
+  await rescanAndWaitForNote(context, origin, 'OtherNote');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/notes');
+
+  // 1. Notes list preview tokenizes real inline #tags into compact non-interactive pills while skipping code, #123, wikilinks, and URL anchors.
+  const taggedRow = page.getByTestId('notes-list').locator('.notes-list-row').filter({ hasText: 'TaggedNote' });
+  await expect(taggedRow).toBeVisible();
+  const previewWorkPill = taggedRow.locator('.notes-preview .tag-pill.notes-preview-tag[data-tag="work/q2"]');
+  const previewUrgentPill = taggedRow.locator('.notes-preview .tag-pill.notes-preview-tag[data-tag="urgent"]');
+  await expect(previewWorkPill).toHaveText('#work/q2');
+  await expect(previewUrgentPill).toHaveText('#urgent');
+  await expect(taggedRow.locator('.notes-preview .notes-preview-tag[data-tag="code-tag"]')).toHaveCount(0);
+  await expect(taggedRow.locator('.notes-preview .notes-preview-tag[data-tag="123"]')).toHaveCount(0);
+  await expect(taggedRow.locator('.notes-preview .notes-preview-tag[data-tag="heading"]')).toHaveCount(0);
+  await expect(taggedRow.locator('.notes-preview .notes-preview-tag[data-tag="anchor"]')).toHaveCount(0);
+
+  // 2. Open TaggedNote in Styled mode: pills render when selection is outside.
+  await taggedRow.getByRole('link', { name: /TaggedNote/ }).click();
+  const editorHost = page.getByTestId('markdown-editor');
+  const editor = page.getByRole('textbox', { name: 'Note editor' });
+  await expect(editorHost).toHaveAttribute('data-mode', 'styled');
+  await expect(editor).toContainText('Track #work/q2');
+
+  const workPill = editor.locator('.cm-styled-tag.tag-pill[data-tag="work/q2"]');
+  const urgentPill = editor.locator('.cm-styled-tag.tag-pill[data-tag="urgent"]');
+  await expect(workPill).toHaveText('#work/q2');
+  await expect(urgentPill).toHaveText('#urgent');
+  await expect(editor.locator('.cm-styled-tag[data-tag="code-tag"]')).toHaveCount(0);
+  await expect(editor.locator('.cm-styled-tag[data-tag="123"]')).toHaveCount(0);
+  await expect(editor.locator('.cm-styled-tag[data-tag="heading"]')).toHaveCount(0);
+  await expect(editor.locator('.cm-styled-tag[data-tag="anchor"]')).toHaveCount(0);
+  await expect(editor.locator('.cm-styled-tag[data-tag="frontmatter-only"]')).toHaveCount(0);
+
+  // 3. Normal click unfolds the clicked #tag pill to editable text while sibling pills stay folded.
+  await workPill.click();
+  await expect(editor).toBeFocused();
+  await expect(workPill).toHaveCount(0);
+  await expect(urgentPill).toHaveText('#urgent');
+
+  // Moving cursor away folds #work/q2 back into a styled pill.
+  await editor.press('ControlOrMeta+End');
+  await expect(workPill).toHaveText('#work/q2');
+
+  // 4. Cmd/Ctrl+Click on a styled #tag pill filters Notes by that Tag (matching the Notes App Drawer).
+  await workPill.click({ modifiers: [modKey] });
+  const searchResults = page.getByRole('region', { name: 'Notes search results' });
+  const removeTagChip = searchResults.getByRole('button', { name: 'Remove tag #work/q2' });
+  await expect(removeTagChip).toBeVisible();
+  await expect(removeTagChip).toHaveClass(/\btag-pill\b/);
+  await expect(searchResults).toContainText('1 result');
+  await expect(searchResults).toContainText('TaggedNote');
+  await expect(searchResults).not.toContainText('OtherNote');
+
+  // Cmd/Ctrl+Click again toggles the tag filter off.
+  await workPill.click({ modifiers: [modKey] });
+  await expect(removeTagChip).toHaveCount(0);
+  await expect(page.getByTestId('notes-list')).toContainText('OtherNote');
+
+  // 5. Raw mode renders plain literal text with zero .cm-styled-tag decorations; switching back restores pills and keeps bytes lossless.
+  await page.getByRole('button', { name: 'Raw', exact: true }).click();
+  await expect(editorHost).toHaveAttribute('data-mode', 'raw');
+  await expect(editor.locator('.cm-styled-tag')).toHaveCount(0);
+  await expect(editor).toContainText('#work/q2');
+
+  await page.getByRole('button', { name: 'Styled', exact: true }).click();
+  await expect(editorHost).toHaveAttribute('data-mode', 'styled');
+  await expect(workPill).toHaveText('#work/q2');
+  expect(await readFile(taggedPath, 'utf8')).toBe(originalSource);
+
+  // 6. Notes Scratchpad also decorates inline #tags and unfolds on cursor entry.
+  await page.goto('/notes?view=scratchpad');
+  const scratchEditor = page.getByTestId('notes-scratchpad-editor').locator('.cm-content');
+  await expect(scratchEditor).toBeVisible();
+  await scratchEditor.click();
+  await page.keyboard.type('Scratch item #work/q2 and `#code` #123');
+  await page.keyboard.press('Enter');
+  const scratchPill = scratchEditor.locator('.cm-styled-tag.tag-pill[data-tag="work/q2"]');
+  await expect(scratchPill).toHaveText('#work/q2');
+  await expect(scratchEditor.locator('.cm-styled-tag[data-tag="code"]')).toHaveCount(0);
+  await expect(scratchEditor.locator('.cm-styled-tag[data-tag="123"]')).toHaveCount(0);
+  await scratchPill.click();
+  await expect(scratchPill).toHaveCount(0);
+});
