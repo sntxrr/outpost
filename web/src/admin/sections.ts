@@ -1,4 +1,4 @@
-import { Archive, CalendarSync, Gauge, HardDrive, ListChecks, Logs, Mail, ScrollText, Settings2, ShieldCheck, UsersRound, type LucideIcon } from 'lucide-react';
+import { Archive, CalendarSync, Gauge, HardDrive, ListChecks, Logs, Mail, ScrollText, Settings2, ShieldCheck, Sparkles, UsersRound, type LucideIcon } from 'lucide-react';
 
 /*
  * The Admin sections, in the order the section list shows them. `wide` pages
@@ -17,7 +17,8 @@ export type AdminPath =
   | '/admin/sign-in'
   | '/admin/connected-accounts'
   | '/admin/storage'
-  | '/admin/email';
+  | '/admin/email'
+  | '/admin/ai';
 
 export interface AdminSection {
   id: string;
@@ -52,6 +53,7 @@ export const adminGroups: { label: string; sections: AdminSection[] }[] = [
       { id: 'connected-accounts', label: 'Connected accounts', icon: CalendarSync, to: '/admin/connected-accounts' },
       { id: 'storage', label: 'Storage', icon: HardDrive, to: '/admin/storage' },
       { id: 'email', label: 'Email delivery', icon: Mail, to: '/admin/email' },
+      { id: 'ai', label: 'AI', icon: Sparkles, to: '/admin/ai' },
     ],
   },
 ];

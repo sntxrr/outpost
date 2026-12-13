@@ -118,6 +118,7 @@ const LazyAdminLogs = lazyPage(() => import('../admin/logs'), 'AdminLogs');
 const LazyAdminAudit = lazyPage(() => import('../admin/audit'), 'AdminAudit');
 const LazyAdminBackups = lazyPage(() => import('../admin/backups'), 'AdminBackups');
 const LazyAdminSMTP = lazyPage(() => import('../admin/smtp'), 'AdminSMTP');
+const LazyAdminAI = lazyPage(() => import('../admin/ai'), 'AdminAI');
 
 const LazyLogin = lazyPage(() => import('../account/auth'), 'Login');
 const LazySetup = lazyPage(() => import('../account/auth'), 'Setup');
@@ -806,6 +807,15 @@ const adminEmail = createRoute({
   }, LazyAdminSMTP),
 });
 
+const adminAI = createRoute({
+  getParentRoute: () => admin,
+  path: '/ai',
+  pendingComponent: SettingsPending,
+  component: withPreload(function AdminAIRoute() {
+    return <LoadingSettings><LazyAdminAI userID={adminAI.useRouteContext().user.id} /></LoadingSettings>;
+  }, LazyAdminAI),
+});
+
 const validateAuthSearch = (search: Record<string, unknown>) => ({ next: validateNext(search.next) });
 
 const login = createRoute({
@@ -937,7 +947,7 @@ const routeTree = root.addChildren([
     home, mail, mailCompose, drive, calendar, calendarSubscribe, contacts, tasks.addChildren([tasksIndex, taskDetail]), notes.addChildren([notesIndex, noteDetail]),
     settings.addChildren([appearance, profileSettings, storageSettings, mailSettings, mailAccountSettings, dateTimeSettings, calendarSettings, tasksSettings, notesSettings, notificationSettings, syncDAVRedirect, syncDAV, syncConnection, security, securityActivity, shortcutSettings]),
     uiKit.addChildren([uiKitSection]),
-    admin.addChildren([adminIndex, adminUsers, adminUser, ...adminRedirectRoutes, adminSystem, adminJobs, adminLogs, adminAudit, adminBackups, adminGeneral, adminSignIn, adminConnectedAccounts, adminStorage, adminEmail]),
+    admin.addChildren([adminIndex, adminUsers, adminUser, ...adminRedirectRoutes, adminSystem, adminJobs, adminLogs, adminAudit, adminBackups, adminGeneral, adminSignIn, adminConnectedAccounts, adminStorage, adminEmail, adminAI]),
   ]),
   composeWindow, login, setup, forgotPassword, registration, invite, ...resetRoutes, publicShareIndex, publicShare, publicShareCatchAll,
 ]);
