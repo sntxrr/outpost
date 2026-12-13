@@ -172,3 +172,256 @@ SET archived_text = 0,
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND id = sqlc.arg(id)
   AND archived_text = 1;
+
+-- name: ListMailAccountsForSearchArchiveBackfill :many
+-- Lists every active IMAP Mail Account across all Workspaces that has
+-- search_all_mail enabled and is currently running or budget-paused (excluding
+-- accounts that are purging, completed, paused for reauth, or owned by an
+-- inactive User). Ordered deterministically by id for fair rotation.
+SELECT
+    a.id,
+    a.workspace_id,
+    a.provider,
+    a.imap_host,
+    a.imap_port,
+    a.imap_security,
+    a.imap_username,
+    a.credential_cipher,
+    a.state,
+    a.search_all_mail_generation,
+    u.id AS user_id,
+    u.status AS user_status,
+    CAST(COALESCE(s.status, 'running') AS TEXT) AS archive_status,
+    CAST(COALESCE(s.indexed_count, 0) AS INTEGER) AS indexed_count,
+    CAST(COALESCE(s.total_count, 0) AS INTEGER) AS total_count,
+    CAST(COALESCE(s.cursor_received_at, '') AS TEXT) AS cursor_received_at,
+    CAST(COALESCE(s.cursor_message_id, '') AS TEXT) AS cursor_message_id,
+    CAST(COALESCE(s.daily_bytes_used, 0) AS INTEGER) AS daily_bytes_used,
+    CAST(COALESCE(s.daily_budget_day, '') AS TEXT) AS daily_budget_day,
+    CAST(CASE WHEN s.mail_account_id IS NULL THEN 0 ELSE 1 END AS INTEGER) AS has_state
+FROM mail_accounts a
+JOIN workspaces w ON w.id = a.workspace_id
+JOIN users u ON u.id = w.user_id
+LEFT JOIN mail_search_archive_state s ON s.mail_account_id = a.id
+WHERE a.protocol = 'imap'
+  AND a.search_all_mail = 1
+  AND u.status = 'active'
+  AND a.credential_cipher <> ''
+  AND a.state <> 'reauthorization_required'
+  AND COALESCE(s.status, 'running') IN ('running', 'paused')
+ORDER BY a.id ASC;
+
+-- name: CountPendingMailSearchArchiveBackfillAccounts :one
+SELECT COUNT(*)
+FROM mail_accounts a
+JOIN workspaces w ON w.id = a.workspace_id
+JOIN users u ON u.id = w.user_id
+LEFT JOIN mail_search_archive_state s ON s.mail_account_id = a.id
+WHERE a.protocol = 'imap'
+  AND a.search_all_mail = 1
+  AND u.status = 'active'
+  AND a.credential_cipher <> ''
+  AND a.state <> 'reauthorization_required'
+  AND COALESCE(s.status, 'running') IN ('running', 'paused');
+
+-- name: InsertMailSearchArchiveStateGuarded :execrows
+-- Initializes a missing mail_search_archive_state row for an opted-in account
+-- guarded by search_all_mail = 1 and matching generation.
+INSERT OR IGNORE INTO mail_search_archive_state (
+    mail_account_id, workspace_id, status, indexed_count, total_count,
+    cursor_received_at, cursor_message_id, daily_bytes_used, daily_budget_day,
+    purge_generation, pending_rebackfill, updated_at
+)
+SELECT
+    a.id, a.workspace_id, sqlc.arg(status), 0, 0,
+    '', '', 0, '',
+    0, 0, sqlc.arg(updated_at)
+FROM mail_accounts a
+WHERE a.workspace_id = sqlc.arg(workspace_id)
+  AND a.id = sqlc.arg(mail_account_id)
+  AND a.search_all_mail = 1
+  AND a.search_all_mail_generation = sqlc.arg(expected_generation);
+
+-- name: CountMailMessagesForSearchArchiveBackfillAll :one
+-- Counts all messages needing archived text for one account, skipping Trash
+-- and Spam folders by default.
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.mail_account_id = sqlc.arg(mail_account_id)
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  );
+
+-- name: CountMailMessagesForSearchArchiveBackfillAfterCursor :one
+-- Counts messages needing archived text for one account strictly after the
+-- saved (received_at, id) cursor, skipping Trash and Spam folders by default.
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.mail_account_id = sqlc.arg(mail_account_id)
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+  AND (
+      m.received_at < sqlc.arg(cursor_received_at)
+      OR (m.received_at = sqlc.arg(cursor_received_at) AND m.id < sqlc.arg(cursor_message_id))
+  );
+
+-- name: ListMailMessagesForSearchArchiveBackfillFirstBatch :many
+-- Lists the first batch of messages needing archived text for one account in
+-- deterministic newest-first (received_at DESC, id DESC) order, covering
+-- unfetched messages (including cache-full skipped in-window messages) and
+-- evicted HTML-only messages with blank text_body, skipping Trash and Spam.
+SELECT
+    m.id,
+    m.folder_id,
+    f.imap_name AS folder_imap_name,
+    m.uidvalidity,
+    m.uid,
+    m.received_at,
+    m.message_id_header,
+    m.size_bytes,
+    m.body_structure_json,
+    m.body_fetched,
+    m.has_html
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.mail_account_id = sqlc.arg(mail_account_id)
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+ORDER BY m.received_at DESC, m.id DESC
+LIMIT sqlc.arg(batch_limit);
+
+-- name: ListMailMessagesForSearchArchiveBackfillNextBatch :many
+-- Lists the next batch of messages needing archived text strictly after the
+-- saved (received_at, id) cursor without an OR-empty fallback so SQLite can
+-- seek directly via the (workspace_id, received_at DESC, id DESC) index.
+SELECT
+    m.id,
+    m.folder_id,
+    f.imap_name AS folder_imap_name,
+    m.uidvalidity,
+    m.uid,
+    m.received_at,
+    m.message_id_header,
+    m.size_bytes,
+    m.body_structure_json,
+    m.body_fetched,
+    m.has_html
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.mail_account_id = sqlc.arg(mail_account_id)
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+  AND (m.received_at, m.id) < (sqlc.arg(cursor_received_at), sqlc.arg(cursor_message_id))
+ORDER BY m.received_at DESC, m.id DESC
+LIMIT sqlc.arg(batch_limit);
+
+-- name: FindIndexedMailTextByMessageIDAndSize :one
+-- Finds an already-indexed copy of the same message within the same Mail
+-- Account (such as Gmail All Mail + Inbox/labels) so archive backfill can copy
+-- text_body and snippet locally without hitting IMAP.
+SELECT text_body, snippet
+FROM mail_messages
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND mail_account_id = sqlc.arg(mail_account_id)
+  AND id <> sqlc.arg(exclude_id)
+  AND message_id_header <> ''
+  AND message_id_header = sqlc.arg(message_id_header)
+  AND size_bytes = sqlc.arg(size_bytes)
+  AND body_fetched = 1
+  AND trim(text_body, ' ' || char(9) || char(10) || char(13)) <> ''
+ORDER BY archived_text ASC, id ASC
+LIMIT 1;
+
+-- name: CountNewEligibleMailSinceSync :one
+-- Counts newly synced headers-only eligible messages inserted after
+-- since_created_at (or all when since_created_at is empty) so sync can wake
+-- a completed backfill without re-triggering on previously skipped rows.
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.mail_account_id = sqlc.arg(mail_account_id)
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND m.body_fetched = 0
+  AND m.size_bytes <= sqlc.arg(max_size_bytes)
+  AND m.created_at > sqlc.arg(since_created_at);
+
+-- name: CountNewEligibleMailAboveCursorSinceSync :one
+-- Counts newly synced headers-only eligible messages inserted after
+-- since_created_at whose (received_at, id) landed above the active cursor
+-- (for example cache-full new arrivals or newly discovered folders mid-run).
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.mail_account_id = sqlc.arg(mail_account_id)
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND m.body_fetched = 0
+  AND m.size_bytes <= sqlc.arg(max_size_bytes)
+  AND m.created_at > sqlc.arg(since_created_at)
+  AND (m.received_at, m.id) >= (sqlc.arg(cursor_received_at), sqlc.arg(cursor_message_id));

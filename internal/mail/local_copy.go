@@ -605,6 +605,9 @@ func (s *Service) prefetchWindowBodies(ctx context.Context, run *accountSyncRun)
 	if acct.Protocol != protocolIMAP {
 		return res, nil
 	}
+	if acct.SearchAllMail != 0 {
+		defer s.wakeSearchArchiveAfterSync(ctx, acct.WorkspaceID, acct.ID, acct.LastSyncedAt)
+	}
 	cutoff := localCopyCutoff(acct.LocalCopyWindow, s.clock.Now().UTC())
 	// Free what a narrower window no longer keeps before filling the rest.
 	if err := s.trimOutsideWindow(ctx, acct.WorkspaceID, acct.ID, cutoff); err != nil {

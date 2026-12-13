@@ -129,6 +129,7 @@ func (s *Service) cancelSearchArchiveBackfill(accountID string) {
 
 	s.mu.Lock()
 	hook := s.onCancelSearchArchiveBackfill
+	delete(s.archiveSkipped, accountID)
 	s.mu.Unlock()
 	if hook != nil {
 		hook(accountID)
@@ -266,8 +267,8 @@ func (s *Service) enqueueSearchArchivePurgeAtTx(ctx context.Context, q *sqlcgen.
 	return err
 }
 
-// enqueueSearchArchiveBackfillTx is the clean seam for #819's resumable IMAP
-// full-history text archive backfill job. Callers invoke it inside WriteTx when
+// enqueueSearchArchiveBackfillTx enqueues the single Instance-wide resumable
+// IMAP full-history text archive backfill job inside WriteTx when
 // search_all_mail turns on (without an active purge) or when a purge finishes
 // with pending_rebackfill = 1.
 func (s *Service) enqueueSearchArchiveBackfillTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string) error {
@@ -277,7 +278,7 @@ func (s *Service) enqueueSearchArchiveBackfillTx(ctx context.Context, q *sqlcgen
 	if hook != nil {
 		return hook(ctx, q, workspaceID, accountID)
 	}
-	return nil
+	return s.enqueueSearchArchiveBackfillDefaultTx(ctx, q)
 }
 
 // cancelSearchArchiveBackfillTx cancels any active archive backfill job for

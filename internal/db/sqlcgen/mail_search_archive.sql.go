@@ -72,6 +72,170 @@ func (q *Queries) ClearMailMessageArchivedText(ctx context.Context, arg ClearMai
 	return result.RowsAffected()
 }
 
+const countMailMessagesForSearchArchiveBackfillAfterCursor = `-- name: CountMailMessagesForSearchArchiveBackfillAfterCursor :one
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.mail_account_id = ?2
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+  AND (
+      m.received_at < ?3
+      OR (m.received_at = ?3 AND m.id < ?4)
+  )
+`
+
+type CountMailMessagesForSearchArchiveBackfillAfterCursorParams struct {
+	WorkspaceID      string `json:"workspace_id"`
+	MailAccountID    string `json:"mail_account_id"`
+	CursorReceivedAt string `json:"cursor_received_at"`
+	CursorMessageID  string `json:"cursor_message_id"`
+}
+
+// Counts messages needing archived text for one account strictly after the
+// saved (received_at, id) cursor, skipping Trash and Spam folders by default.
+func (q *Queries) CountMailMessagesForSearchArchiveBackfillAfterCursor(ctx context.Context, arg CountMailMessagesForSearchArchiveBackfillAfterCursorParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countMailMessagesForSearchArchiveBackfillAfterCursor,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.CursorReceivedAt,
+		arg.CursorMessageID,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countMailMessagesForSearchArchiveBackfillAll = `-- name: CountMailMessagesForSearchArchiveBackfillAll :one
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.mail_account_id = ?2
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+`
+
+type CountMailMessagesForSearchArchiveBackfillAllParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	MailAccountID string `json:"mail_account_id"`
+}
+
+// Counts all messages needing archived text for one account, skipping Trash
+// and Spam folders by default.
+func (q *Queries) CountMailMessagesForSearchArchiveBackfillAll(ctx context.Context, arg CountMailMessagesForSearchArchiveBackfillAllParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countMailMessagesForSearchArchiveBackfillAll, arg.WorkspaceID, arg.MailAccountID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countNewEligibleMailAboveCursorSinceSync = `-- name: CountNewEligibleMailAboveCursorSinceSync :one
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.mail_account_id = ?2
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND m.body_fetched = 0
+  AND m.size_bytes <= ?3
+  AND m.created_at > ?4
+  AND (m.received_at, m.id) >= (?5, ?6)
+`
+
+type CountNewEligibleMailAboveCursorSinceSyncParams struct {
+	WorkspaceID      string `json:"workspace_id"`
+	MailAccountID    string `json:"mail_account_id"`
+	MaxSizeBytes     int64  `json:"max_size_bytes"`
+	SinceCreatedAt   string `json:"since_created_at"`
+	CursorReceivedAt string `json:"cursor_received_at"`
+	CursorMessageID  string `json:"cursor_message_id"`
+}
+
+// Counts newly synced headers-only eligible messages inserted after
+// since_created_at whose (received_at, id) landed above the active cursor
+// (for example cache-full new arrivals or newly discovered folders mid-run).
+func (q *Queries) CountNewEligibleMailAboveCursorSinceSync(ctx context.Context, arg CountNewEligibleMailAboveCursorSinceSyncParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countNewEligibleMailAboveCursorSinceSync,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.MaxSizeBytes,
+		arg.SinceCreatedAt,
+		arg.CursorReceivedAt,
+		arg.CursorMessageID,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countNewEligibleMailSinceSync = `-- name: CountNewEligibleMailSinceSync :one
+SELECT COUNT(*)
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.mail_account_id = ?2
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND m.body_fetched = 0
+  AND m.size_bytes <= ?3
+  AND m.created_at > ?4
+`
+
+type CountNewEligibleMailSinceSyncParams struct {
+	WorkspaceID    string `json:"workspace_id"`
+	MailAccountID  string `json:"mail_account_id"`
+	MaxSizeBytes   int64  `json:"max_size_bytes"`
+	SinceCreatedAt string `json:"since_created_at"`
+}
+
+// Counts newly synced headers-only eligible messages inserted after
+// since_created_at (or all when since_created_at is empty) so sync can wake
+// a completed backfill without re-triggering on previously skipped rows.
+func (q *Queries) CountNewEligibleMailSinceSync(ctx context.Context, arg CountNewEligibleMailSinceSyncParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countNewEligibleMailSinceSync,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.MaxSizeBytes,
+		arg.SinceCreatedAt,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOtherMailAccountsWithSearchAllMail = `-- name: CountOtherMailAccountsWithSearchAllMail :one
 SELECT COUNT(*)
 FROM mail_accounts
@@ -86,6 +250,71 @@ func (q *Queries) CountOtherMailAccountsWithSearchAllMail(ctx context.Context, e
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const countPendingMailSearchArchiveBackfillAccounts = `-- name: CountPendingMailSearchArchiveBackfillAccounts :one
+SELECT COUNT(*)
+FROM mail_accounts a
+JOIN workspaces w ON w.id = a.workspace_id
+JOIN users u ON u.id = w.user_id
+LEFT JOIN mail_search_archive_state s ON s.mail_account_id = a.id
+WHERE a.protocol = 'imap'
+  AND a.search_all_mail = 1
+  AND u.status = 'active'
+  AND a.credential_cipher <> ''
+  AND a.state <> 'reauthorization_required'
+  AND COALESCE(s.status, 'running') IN ('running', 'paused')
+`
+
+func (q *Queries) CountPendingMailSearchArchiveBackfillAccounts(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countPendingMailSearchArchiveBackfillAccounts)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const findIndexedMailTextByMessageIDAndSize = `-- name: FindIndexedMailTextByMessageIDAndSize :one
+SELECT text_body, snippet
+FROM mail_messages
+WHERE workspace_id = ?1
+  AND mail_account_id = ?2
+  AND id <> ?3
+  AND message_id_header <> ''
+  AND message_id_header = ?4
+  AND size_bytes = ?5
+  AND body_fetched = 1
+  AND trim(text_body, ' ' || char(9) || char(10) || char(13)) <> ''
+ORDER BY archived_text ASC, id ASC
+LIMIT 1
+`
+
+type FindIndexedMailTextByMessageIDAndSizeParams struct {
+	WorkspaceID     string `json:"workspace_id"`
+	MailAccountID   string `json:"mail_account_id"`
+	ExcludeID       string `json:"exclude_id"`
+	MessageIDHeader string `json:"message_id_header"`
+	SizeBytes       int64  `json:"size_bytes"`
+}
+
+type FindIndexedMailTextByMessageIDAndSizeRow struct {
+	TextBody string `json:"text_body"`
+	Snippet  string `json:"snippet"`
+}
+
+// Finds an already-indexed copy of the same message within the same Mail
+// Account (such as Gmail All Mail + Inbox/labels) so archive backfill can copy
+// text_body and snippet locally without hitting IMAP.
+func (q *Queries) FindIndexedMailTextByMessageIDAndSize(ctx context.Context, arg FindIndexedMailTextByMessageIDAndSizeParams) (FindIndexedMailTextByMessageIDAndSizeRow, error) {
+	row := q.db.QueryRowContext(ctx, findIndexedMailTextByMessageIDAndSize,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.ExcludeID,
+		arg.MessageIDHeader,
+		arg.SizeBytes,
+	)
+	var i FindIndexedMailTextByMessageIDAndSizeRow
+	err := row.Scan(&i.TextBody, &i.Snippet)
+	return i, err
 }
 
 const getMailSearchArchiveState = `-- name: GetMailSearchArchiveState :one
@@ -125,6 +354,47 @@ func (q *Queries) GetMailSearchArchiveState(ctx context.Context, arg GetMailSear
 	return i, err
 }
 
+const insertMailSearchArchiveStateGuarded = `-- name: InsertMailSearchArchiveStateGuarded :execrows
+INSERT OR IGNORE INTO mail_search_archive_state (
+    mail_account_id, workspace_id, status, indexed_count, total_count,
+    cursor_received_at, cursor_message_id, daily_bytes_used, daily_budget_day,
+    purge_generation, pending_rebackfill, updated_at
+)
+SELECT
+    a.id, a.workspace_id, ?1, 0, 0,
+    '', '', 0, '',
+    0, 0, ?2
+FROM mail_accounts a
+WHERE a.workspace_id = ?3
+  AND a.id = ?4
+  AND a.search_all_mail = 1
+  AND a.search_all_mail_generation = ?5
+`
+
+type InsertMailSearchArchiveStateGuardedParams struct {
+	Status             string `json:"status"`
+	UpdatedAt          string `json:"updated_at"`
+	WorkspaceID        string `json:"workspace_id"`
+	MailAccountID      string `json:"mail_account_id"`
+	ExpectedGeneration int64  `json:"expected_generation"`
+}
+
+// Initializes a missing mail_search_archive_state row for an opted-in account
+// guarded by search_all_mail = 1 and matching generation.
+func (q *Queries) InsertMailSearchArchiveStateGuarded(ctx context.Context, arg InsertMailSearchArchiveStateGuardedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertMailSearchArchiveStateGuarded,
+		arg.Status,
+		arg.UpdatedAt,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.ExpectedGeneration,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const listArchivedMailMessageIDsForPurge = `-- name: ListArchivedMailMessageIDsForPurge :many
 SELECT id
 FROM mail_messages
@@ -154,6 +424,312 @@ func (q *Queries) ListArchivedMailMessageIDsForPurge(ctx context.Context, arg Li
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMailAccountsForSearchArchiveBackfill = `-- name: ListMailAccountsForSearchArchiveBackfill :many
+SELECT
+    a.id,
+    a.workspace_id,
+    a.provider,
+    a.imap_host,
+    a.imap_port,
+    a.imap_security,
+    a.imap_username,
+    a.credential_cipher,
+    a.state,
+    a.search_all_mail_generation,
+    u.id AS user_id,
+    u.status AS user_status,
+    CAST(COALESCE(s.status, 'running') AS TEXT) AS archive_status,
+    CAST(COALESCE(s.indexed_count, 0) AS INTEGER) AS indexed_count,
+    CAST(COALESCE(s.total_count, 0) AS INTEGER) AS total_count,
+    CAST(COALESCE(s.cursor_received_at, '') AS TEXT) AS cursor_received_at,
+    CAST(COALESCE(s.cursor_message_id, '') AS TEXT) AS cursor_message_id,
+    CAST(COALESCE(s.daily_bytes_used, 0) AS INTEGER) AS daily_bytes_used,
+    CAST(COALESCE(s.daily_budget_day, '') AS TEXT) AS daily_budget_day,
+    CAST(CASE WHEN s.mail_account_id IS NULL THEN 0 ELSE 1 END AS INTEGER) AS has_state
+FROM mail_accounts a
+JOIN workspaces w ON w.id = a.workspace_id
+JOIN users u ON u.id = w.user_id
+LEFT JOIN mail_search_archive_state s ON s.mail_account_id = a.id
+WHERE a.protocol = 'imap'
+  AND a.search_all_mail = 1
+  AND u.status = 'active'
+  AND a.credential_cipher <> ''
+  AND a.state <> 'reauthorization_required'
+  AND COALESCE(s.status, 'running') IN ('running', 'paused')
+ORDER BY a.id ASC
+`
+
+type ListMailAccountsForSearchArchiveBackfillRow struct {
+	ID                      string `json:"id"`
+	WorkspaceID             string `json:"workspace_id"`
+	Provider                string `json:"provider"`
+	ImapHost                string `json:"imap_host"`
+	ImapPort                int64  `json:"imap_port"`
+	ImapSecurity            string `json:"imap_security"`
+	ImapUsername            string `json:"imap_username"`
+	CredentialCipher        string `json:"credential_cipher"`
+	State                   string `json:"state"`
+	SearchAllMailGeneration int64  `json:"search_all_mail_generation"`
+	UserID                  string `json:"user_id"`
+	UserStatus              string `json:"user_status"`
+	ArchiveStatus           string `json:"archive_status"`
+	IndexedCount            int64  `json:"indexed_count"`
+	TotalCount              int64  `json:"total_count"`
+	CursorReceivedAt        string `json:"cursor_received_at"`
+	CursorMessageID         string `json:"cursor_message_id"`
+	DailyBytesUsed          int64  `json:"daily_bytes_used"`
+	DailyBudgetDay          string `json:"daily_budget_day"`
+	HasState                int64  `json:"has_state"`
+}
+
+// Lists every active IMAP Mail Account across all Workspaces that has
+// search_all_mail enabled and is currently running or budget-paused (excluding
+// accounts that are purging, completed, paused for reauth, or owned by an
+// inactive User). Ordered deterministically by id for fair rotation.
+func (q *Queries) ListMailAccountsForSearchArchiveBackfill(ctx context.Context) ([]ListMailAccountsForSearchArchiveBackfillRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMailAccountsForSearchArchiveBackfill)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailAccountsForSearchArchiveBackfillRow{}
+	for rows.Next() {
+		var i ListMailAccountsForSearchArchiveBackfillRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Provider,
+			&i.ImapHost,
+			&i.ImapPort,
+			&i.ImapSecurity,
+			&i.ImapUsername,
+			&i.CredentialCipher,
+			&i.State,
+			&i.SearchAllMailGeneration,
+			&i.UserID,
+			&i.UserStatus,
+			&i.ArchiveStatus,
+			&i.IndexedCount,
+			&i.TotalCount,
+			&i.CursorReceivedAt,
+			&i.CursorMessageID,
+			&i.DailyBytesUsed,
+			&i.DailyBudgetDay,
+			&i.HasState,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMailMessagesForSearchArchiveBackfillFirstBatch = `-- name: ListMailMessagesForSearchArchiveBackfillFirstBatch :many
+SELECT
+    m.id,
+    m.folder_id,
+    f.imap_name AS folder_imap_name,
+    m.uidvalidity,
+    m.uid,
+    m.received_at,
+    m.message_id_header,
+    m.size_bytes,
+    m.body_structure_json,
+    m.body_fetched,
+    m.has_html
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.mail_account_id = ?2
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+ORDER BY m.received_at DESC, m.id DESC
+LIMIT ?3
+`
+
+type ListMailMessagesForSearchArchiveBackfillFirstBatchParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	MailAccountID string `json:"mail_account_id"`
+	BatchLimit    int64  `json:"batch_limit"`
+}
+
+type ListMailMessagesForSearchArchiveBackfillFirstBatchRow struct {
+	ID                string `json:"id"`
+	FolderID          string `json:"folder_id"`
+	FolderImapName    string `json:"folder_imap_name"`
+	Uidvalidity       int64  `json:"uidvalidity"`
+	Uid               int64  `json:"uid"`
+	ReceivedAt        string `json:"received_at"`
+	MessageIDHeader   string `json:"message_id_header"`
+	SizeBytes         int64  `json:"size_bytes"`
+	BodyStructureJson string `json:"body_structure_json"`
+	BodyFetched       int64  `json:"body_fetched"`
+	HasHtml           int64  `json:"has_html"`
+}
+
+// Lists the first batch of messages needing archived text for one account in
+// deterministic newest-first (received_at DESC, id DESC) order, covering
+// unfetched messages (including cache-full skipped in-window messages) and
+// evicted HTML-only messages with blank text_body, skipping Trash and Spam.
+func (q *Queries) ListMailMessagesForSearchArchiveBackfillFirstBatch(ctx context.Context, arg ListMailMessagesForSearchArchiveBackfillFirstBatchParams) ([]ListMailMessagesForSearchArchiveBackfillFirstBatchRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMailMessagesForSearchArchiveBackfillFirstBatch, arg.WorkspaceID, arg.MailAccountID, arg.BatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailMessagesForSearchArchiveBackfillFirstBatchRow{}
+	for rows.Next() {
+		var i ListMailMessagesForSearchArchiveBackfillFirstBatchRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.FolderID,
+			&i.FolderImapName,
+			&i.Uidvalidity,
+			&i.Uid,
+			&i.ReceivedAt,
+			&i.MessageIDHeader,
+			&i.SizeBytes,
+			&i.BodyStructureJson,
+			&i.BodyFetched,
+			&i.HasHtml,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMailMessagesForSearchArchiveBackfillNextBatch = `-- name: ListMailMessagesForSearchArchiveBackfillNextBatch :many
+SELECT
+    m.id,
+    m.folder_id,
+    f.imap_name AS folder_imap_name,
+    m.uidvalidity,
+    m.uid,
+    m.received_at,
+    m.message_id_header,
+    m.size_bytes,
+    m.body_structure_json,
+    m.body_fetched,
+    m.has_html
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.mail_account_id = ?2
+  AND m.uidvalidity = f.uidvalidity
+  AND f.selectable = 1
+  AND f.role NOT IN ('trash', 'spam')
+  AND (
+      m.body_fetched = 0
+      OR (
+          m.body_fetched = 1
+          AND m.has_html = 1
+          AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) = ''
+          AND NOT EXISTS (
+              SELECT 1 FROM mail_blobs b
+              WHERE b.workspace_id = m.workspace_id
+                AND b.sha256 = m.raw_blob_sha256
+          )
+      )
+  )
+  AND (m.received_at, m.id) < (?3, ?4)
+ORDER BY m.received_at DESC, m.id DESC
+LIMIT ?5
+`
+
+type ListMailMessagesForSearchArchiveBackfillNextBatchParams struct {
+	WorkspaceID      string `json:"workspace_id"`
+	MailAccountID    string `json:"mail_account_id"`
+	CursorReceivedAt string `json:"cursor_received_at"`
+	CursorMessageID  string `json:"cursor_message_id"`
+	BatchLimit       int64  `json:"batch_limit"`
+}
+
+type ListMailMessagesForSearchArchiveBackfillNextBatchRow struct {
+	ID                string `json:"id"`
+	FolderID          string `json:"folder_id"`
+	FolderImapName    string `json:"folder_imap_name"`
+	Uidvalidity       int64  `json:"uidvalidity"`
+	Uid               int64  `json:"uid"`
+	ReceivedAt        string `json:"received_at"`
+	MessageIDHeader   string `json:"message_id_header"`
+	SizeBytes         int64  `json:"size_bytes"`
+	BodyStructureJson string `json:"body_structure_json"`
+	BodyFetched       int64  `json:"body_fetched"`
+	HasHtml           int64  `json:"has_html"`
+}
+
+// Lists the next batch of messages needing archived text strictly after the
+// saved (received_at, id) cursor without an OR-empty fallback so SQLite can
+// seek directly via the (workspace_id, received_at DESC, id DESC) index.
+func (q *Queries) ListMailMessagesForSearchArchiveBackfillNextBatch(ctx context.Context, arg ListMailMessagesForSearchArchiveBackfillNextBatchParams) ([]ListMailMessagesForSearchArchiveBackfillNextBatchRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMailMessagesForSearchArchiveBackfillNextBatch,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.CursorReceivedAt,
+		arg.CursorMessageID,
+		arg.BatchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailMessagesForSearchArchiveBackfillNextBatchRow{}
+	for rows.Next() {
+		var i ListMailMessagesForSearchArchiveBackfillNextBatchRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.FolderID,
+			&i.FolderImapName,
+			&i.Uidvalidity,
+			&i.Uid,
+			&i.ReceivedAt,
+			&i.MessageIDHeader,
+			&i.SizeBytes,
+			&i.BodyStructureJson,
+			&i.BodyFetched,
+			&i.HasHtml,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

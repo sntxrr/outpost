@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
+
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
@@ -147,14 +149,30 @@ type Service struct {
 	htmlBackfillMaxBatchesPerSlice int
 	onHTMLBackfillSlice            func(htmlTextBackfillProgress)
 
-	// Tuning and hooks for maintenance.mail_search_archive_purge and #819 backfill seam (guarded by mu).
-	searchArchivePurgeBatchSize          int
-	searchArchivePurgeSliceBudget        time.Duration
-	searchArchivePurgeDeferDelay         time.Duration
-	searchArchivePurgeMaxBatchesPerSlice int
-	onSearchArchivePurgeSlice            func(searchArchivePurgeProgress)
-	onEnqueueSearchArchiveBackfill       func(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string) error
-	onCancelSearchArchiveBackfill        func(accountID string)
+	// Tuning and hooks for maintenance.mail_search_archive_purge and backfill (guarded by mu).
+	searchArchivePurgeBatchSize             int
+	searchArchivePurgeSliceBudget           time.Duration
+	searchArchivePurgeDeferDelay            time.Duration
+	searchArchivePurgeMaxBatchesPerSlice    int
+	onSearchArchivePurgeSlice               func(searchArchivePurgeProgress)
+	onEnqueueSearchArchiveBackfill          func(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string) error
+	onCancelSearchArchiveBackfill           func(accountID string)
+	searchArchiveBackfillBatchSize          int
+	searchArchiveBackfillBatchMaxBytes      int64
+	searchArchiveBackfillBatchTimeout       time.Duration
+	searchArchiveBackfillSliceBudget        time.Duration
+	searchArchiveBackfillDeferDelay         time.Duration
+	searchArchiveBackfillMaxBatchesPerSlice int
+	searchArchiveDailyBudgetBytes           int64
+	searchArchiveGmailDailyBudgetBytes      int64
+	searchArchiveSelectReadWrite            bool
+	onSearchArchiveBackfillSlice            func(searchArchiveBackfillAdminProgress)
+	beforeSearchArchiveBackfillStore        func(ctx context.Context, accountID string)
+	onSearchArchiveBackfillIMAPFetch        func(accountID string, uid imap.UID, section []int)
+	// archiveSkipped remembers per-account message keys (id:uidvalidity:uid)
+	// permanently skipped as empty-text or server-refused so post-completion
+	// wakes for newly arrived mail never re-fetch them over IMAP (bounded).
+	archiveSkipped map[string]map[string]struct{}
 }
 
 // NewService constructs a Mail service bound to an Instance's collaborators.
@@ -282,6 +300,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if err := s.registerSearchArchivePurgeJobs(mgr); err != nil {
 		return err
 	}
+	if err := s.registerSearchArchiveBackfillJobs(mgr); err != nil {
+		return err
+	}
 	if err := s.registerSnoozeJobs(mgr); err != nil {
 		return err
 	}
@@ -301,6 +322,9 @@ func (s *Service) Start(ctx context.Context) error {
 		return err
 	}
 	if err := s.enqueuePendingSearchArchivePurges(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueuePendingSearchArchiveBackfill(ctx); err != nil {
 		return err
 	}
 	s.idle.start()
