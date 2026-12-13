@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ImageOff } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
@@ -158,6 +158,75 @@ function RemoteImagesNotice({ userID, doc, loading, onLoad }: RemoteImagesNotice
   );
 }
 
+export interface FocusableElementLike {
+  focus: (options?: FocusOptions) => void;
+}
+
+export interface HTMLFrameLike {
+  blur: () => void;
+  closest: (selector: string) => FocusableElementLike | null;
+}
+
+export interface FocusReclaimDocumentLike {
+  readonly activeElement: unknown;
+  readonly visibilityState: DocumentVisibilityState;
+  querySelector: (selector: string) => FocusableElementLike | null;
+  addEventListener: (type: 'visibilitychange', listener: () => void) => void;
+  removeEventListener: (type: 'visibilitychange', listener: () => void) => void;
+}
+
+export interface FocusReclaimWindowLike {
+  addEventListener: (type: 'focus', listener: () => void) => void;
+  removeEventListener: (type: 'focus', listener: () => void) => void;
+}
+
+const READING_PANE_FOCUS_SELECTOR = '.mail-reading-pane[tabindex], .mail-split-reader[tabindex]';
+const SELECTED_ROW_FOCUS_SELECTOR = '.mail-row-item[data-selected="true"] .mail-message-row';
+
+/**
+ * When focus is still trapped inside a sandboxed HTML email iframe after the
+ * User returns from a link opened in another tab/window, blurs the iframe and
+ * moves focus (without scrolling) to a non-text container in the reading pane
+ * (or the selected message row) so single-key shortcuts work immediately.
+ */
+export function reclaimHTMLFrameFocus(
+  frame: HTMLFrameLike | null,
+  doc: Pick<FocusReclaimDocumentLike, 'activeElement' | 'querySelector'> = document,
+): boolean {
+  if (!frame || doc.activeElement !== frame) return false;
+  frame.blur();
+  const target =
+    frame.closest(READING_PANE_FOCUS_SELECTOR) ??
+    doc.querySelector(SELECTED_ROW_FOCUS_SELECTOR);
+  target?.focus({ preventScroll: true });
+  return true;
+}
+
+/**
+ * Listens to `document` `visibilitychange` (returning to `visible`) and
+ * `window` `focus` to reclaim trapped iframe focus on return to Outpost.
+ * Leaves plain clicks inside the iframe untouched while the tab stays visible,
+ * so selecting and copying text inside the email body keeps working.
+ */
+export function attachHTMLFrameFocusReclaim(
+  getFrame: () => HTMLFrameLike | null,
+  doc: FocusReclaimDocumentLike = document,
+  win: FocusReclaimWindowLike = window,
+): () => void {
+  const reclaim = () => {
+    reclaimHTMLFrameFocus(getFrame(), doc);
+  };
+  const onVisibilityChange = () => {
+    if (doc.visibilityState === 'visible') reclaim();
+  };
+  doc.addEventListener('visibilitychange', onVisibilityChange);
+  win.addEventListener('focus', reclaim);
+  return () => {
+    doc.removeEventListener('visibilitychange', onVisibilityChange);
+    win.removeEventListener('focus', reclaim);
+  };
+}
+
 interface MailHTMLBodyProps {
   userID: string;
   messageID: string;
@@ -176,8 +245,11 @@ export function MailHTMLBody({ userID, messageID, subject, textBody }: MailHTMLB
   // Loading images is a choice for one message at a time: opening another
   // message starts with its images blocked again.
   const [loadRemoteFor, setLoadRemoteFor] = useState<string | null>(null);
+  const frameRef = useRef<HTMLIFrameElement>(null);
   const loadRemote = loadRemoteFor === messageID;
   const query = useMailMessageHTML(userID, messageID, true, loadRemote);
+
+  useEffect(() => attachHTMLFrameFocusReclaim(() => frameRef.current), []);
 
   if (query.isPending) {
     return (
@@ -227,6 +299,7 @@ export function MailHTMLBody({ userID, messageID, subject, textBody }: MailHTMLB
           so a new policy (images loaded, or the Admin's proxy switch) needs a
           new frame rather than a changed attribute. */}
       <iframe
+        ref={frameRef}
         key={messageID + '\n' + doc.content_security_policy}
         className="mail-html-frame"
         title={subject ? `Message: ${subject}` : 'Message content'}

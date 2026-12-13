@@ -110,6 +110,7 @@ export function MailReadingPane({
   return (
     <section
       className="mail-reading-pane"
+      tabIndex={-1}
       aria-label="Reading pane"
       data-testid="mail-reading-pane"
       onPointerDown={reading.armRead}
