@@ -24,8 +24,10 @@
  * for anything larger than a short form.
  */
 import { Popover as BasePopover } from '@base-ui/react/popover';
-import { useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
 import './popover.css';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 type Anchor = DOMRect | Element | (() => DOMRect | Element | null | undefined);
 
@@ -97,12 +99,12 @@ export function Popover({
 
   // When rendered inside a native modal <dialog> or Base UI .dialog, portal inside that
   // dialog so the popover stays outside modal inert subtrees and dialog outside-press traps.
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const dialog = resolveAnchorElement()?.closest('dialog:modal, .dialog');
     setDialogContainer(dialog instanceof HTMLElement ? dialog : null);
   }, [isOpen, anchor]);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!portalEl || typeof portalEl.showPopover !== 'function') {
       setInTopLayer(false);
       return;
@@ -135,7 +137,7 @@ export function Popover({
       portalEl.removeAttribute('popover');
       setInTopLayer(false);
     };
-  }, [anchor, portalEl]);
+  }, [anchor, portalEl, dialogContainer]);
 
   const positioned = useMemo(() => virtualAnchor(anchor), [anchor]);
   const close = () => setOpen(false, { reason: 'close-press' });

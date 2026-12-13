@@ -9,10 +9,115 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react';
-import { customWakeAt, formatWakeAt, snoozePresets, wallClockValue, type SnoozePreset } from './snooze-times';
+import {
+  customWakeDateTime,
+  formatWakeAt,
+  snoozePresets,
+  wallClockParts,
+  type SnoozePreset,
+} from './snooze-times';
+import { DatePicker } from '../../components/ui/date-picker';
 import { IconButton } from '../../components/ui/icon-button';
+import { TimeCombobox } from '../../components/ui/time-combobox';
 import { useDateTimePreferences } from '../../lib/date-time';
 import './snooze.css';
+
+interface SnoozeCustomFormProps {
+  idPrefix: string;
+  titleID: string;
+  zone: string;
+  today: string;
+  date: string;
+  time: string;
+  error: string;
+  onDateChange: (nextDate: string) => void;
+  onTimeChange: (nextTime: string) => void;
+  onTimeValidityChange: (valid: boolean) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+}
+
+function SnoozeCustomForm({
+  idPrefix,
+  titleID,
+  zone,
+  today,
+  date,
+  time,
+  error,
+  onDateChange,
+  onTimeChange,
+  onTimeValidityChange,
+  onSubmit,
+  onCancel,
+}: SnoozeCustomFormProps) {
+  const dateTimePrefs = useDateTimePreferences();
+  const describedBy = error ? `${idPrefix}-zone ${idPrefix}-error` : `${idPrefix}-zone`;
+
+  return (
+    <form
+      method="dialog"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+    >
+      <h2 id={titleID}>Snooze until</h2>
+      <div className="mail-snooze-fields">
+        <div className="mail-snooze-field">
+          <label id={`${idPrefix}-date-label`} htmlFor={`${idPrefix}-date`}>Date</label>
+          <DatePicker
+            id={`${idPrefix}-date`}
+            label="Date"
+            labelledBy={`${idPrefix}-date-label`}
+            value={date}
+            today={today}
+            min={today}
+            dateFormat={dateTimePrefs.dateFormat}
+            weekStart={dateTimePrefs.weekStart}
+            size="compact"
+            invalid={Boolean(error)}
+            describedBy={describedBy}
+            testID="mail-snooze-custom-date"
+            onChange={onDateChange}
+          />
+        </div>
+        <div className="mail-snooze-field">
+          <label htmlFor={`${idPrefix}-time`}>Time</label>
+          <TimeCombobox
+            id={`${idPrefix}-time`}
+            popupLabel="Snooze time options"
+            value={time}
+            timeFormat={dateTimePrefs.timeFormat}
+            stepMinutes={30}
+            required
+            size="compact"
+            invalid={Boolean(error)}
+            describedBy={describedBy}
+            testID="mail-snooze-custom-time"
+            onValidityChange={(valid) => onTimeValidityChange(valid)}
+            onChange={onTimeChange}
+          />
+        </div>
+      </div>
+      <p id={`${idPrefix}-zone`} className="mail-snooze-zone">
+        Times are in {zone.replaceAll('_', ' ')}.
+      </p>
+      <p id={`${idPrefix}-error`} className="mail-snooze-error" role="alert">
+        {error}
+      </p>
+      <div className="mail-snooze-dialog-actions">
+        <button type="button" className="secondary-button" onClick={onCancel}>
+          Cancel
+        </button>
+        <button type="submit" className="primary-button">
+          Snooze
+        </button>
+      </div>
+    </form>
+  );
+}
 
 export interface SnoozeMenuHandle {
   /** Opens the menu with its first choice focused, as the B shortcut does. */
@@ -52,8 +157,14 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
   const [expanded, setExpanded] = useState(false);
   // Worked out when the menu opens, so the times shown are current.
   const [presets, setPresets] = useState<SnoozePreset[]>(() => snoozePresets(new Date(), zone));
-  const [custom, setCustom] = useState('');
+  const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
+  const [customDate, setCustomDate] = useState('');
+  const [customTime, setCustomTime] = useState('');
   const [customError, setCustomError] = useState('');
+  const [customSession, setCustomSession] = useState(0);
+  const customDateRef = useRef('');
+  const customTimeRef = useRef('');
+  const customTimeValidRef = useRef(true);
   const enterOnOpen = useRef(false);
 
   const items = () => Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
@@ -82,14 +193,23 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
 
   const openCustom = () => {
     close();
-    const start = presets.find((p) => p.id === 'tomorrow')?.wakeAt ?? new Date(Date.now() + 60 * 60 * 1000);
-    setCustom(wallClockValue(snoozedUntil ? new Date(snoozedUntil) : start, zone));
+    const now = new Date();
+    const start = presets.find((p) => p.id === 'tomorrow')?.wakeAt ?? new Date(now.getTime() + 60 * 60 * 1000);
+    const initial = wallClockParts(snoozedUntil ? new Date(snoozedUntil) : start, zone);
+    setCustomToday(wallClockParts(now, zone).date);
+    customDateRef.current = initial.date;
+    customTimeRef.current = initial.time;
+    customTimeValidRef.current = true;
+    setCustomDate(initial.date);
+    setCustomTime(initial.time);
     setCustomError('');
+    setCustomSession((n) => n + 1);
     dialogRef.current?.showModal();
   };
 
   const submitCustom = () => {
-    const wakeAt = customWakeAt(custom, zone);
+    if (!customTimeValidRef.current) return;
+    const wakeAt = customWakeDateTime(customDateRef.current, customTimeRef.current, zone);
     if (!wakeAt) {
       setCustomError('Pick a date and time.');
       return;
@@ -205,45 +325,41 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
           ) : null}
         </div>
       </div>
-      <dialog ref={dialogRef} className="mail-snooze-dialog" aria-labelledby={`${menuID}-custom`} onClose={() => triggerRef.current?.focus()}>
-        <form
-          method="dialog"
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitCustom();
+      <dialog
+        ref={dialogRef}
+        className="mail-snooze-dialog"
+        aria-labelledby={`${menuID}-custom`}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') event.stopPropagation();
+        }}
+        onClose={() => triggerRef.current?.focus()}
+      >
+        <SnoozeCustomForm
+          key={customSession}
+          idPrefix={menuID}
+          titleID={`${menuID}-custom`}
+          zone={zone}
+          today={customToday}
+          date={customDate}
+          time={customTime}
+          error={customError}
+          onDateChange={(nextDate) => {
+            customDateRef.current = nextDate;
+            setCustomDate(nextDate);
+            setCustomError('');
           }}
-        >
-          <h2 id={`${menuID}-custom`}>Snooze until</h2>
-          <label>
-            <span>Date and time</span>
-            <input
-              type="datetime-local"
-              value={custom}
-              min={wallClockValue(new Date(), zone)}
-              onChange={(event) => {
-                setCustom(event.target.value);
-                setCustomError('');
-              }}
-              aria-invalid={customError ? true : undefined}
-              aria-describedby={`${menuID}-zone ${menuID}-error`}
-              required
-            />
-          </label>
-          <p id={`${menuID}-zone`} className="mail-snooze-zone">
-            Times are in {zone.replaceAll('_', ' ')}.
-          </p>
-          <p id={`${menuID}-error`} className="mail-snooze-error" role="alert">
-            {customError}
-          </p>
-          <div className="mail-snooze-dialog-actions">
-            <button type="button" className="secondary-button" onClick={() => dialogRef.current?.close()}>
-              Cancel
-            </button>
-            <button type="submit" className="primary-button">
-              Snooze
-            </button>
-          </div>
-        </form>
+          onTimeChange={(nextTime) => {
+            customTimeRef.current = nextTime;
+            setCustomTime(nextTime);
+            setCustomError('');
+          }}
+          onTimeValidityChange={(valid) => {
+            customTimeValidRef.current = valid;
+            if (!valid) setCustomError('');
+          }}
+          onSubmit={submitCustom}
+          onCancel={() => dialogRef.current?.close()}
+        />
       </dialog>
     </>
   );
@@ -273,11 +389,18 @@ export function SnoozePickerDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [presets] = useState<SnoozePreset[]>(() => snoozePresets(new Date(), zone));
   const [showCustom, setShowCustom] = useState(false);
-  const [custom, setCustom] = useState(() => {
-    const start = snoozePresets(new Date(), zone).find((p) => p.id === 'tomorrow')?.wakeAt ?? new Date(Date.now() + 60 * 60 * 1000);
-    return wallClockValue(snoozedUntil ? new Date(snoozedUntil) : start, zone);
-  });
+  const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
+  const initialCustom = (() => {
+    const now = new Date();
+    const start = presets.find((p) => p.id === 'tomorrow')?.wakeAt ?? new Date(now.getTime() + 60 * 60 * 1000);
+    return wallClockParts(snoozedUntil ? new Date(snoozedUntil) : start, zone);
+  })();
+  const [customDate, setCustomDate] = useState(initialCustom.date);
+  const [customTime, setCustomTime] = useState(initialCustom.time);
   const [customError, setCustomError] = useState('');
+  const customDateRef = useRef(initialCustom.date);
+  const customTimeRef = useRef(initialCustom.time);
+  const customTimeValidRef = useRef(true);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -290,7 +413,8 @@ export function SnoozePickerDialog({
   };
 
   const submitCustom = () => {
-    const wakeAt = customWakeAt(custom, zone);
+    if (!customTimeValidRef.current) return;
+    const wakeAt = customWakeDateTime(customDateRef.current, customTimeRef.current, zone);
     if (!wakeAt) {
       setCustomError('Pick a date and time.');
       return;
@@ -308,6 +432,9 @@ export function SnoozePickerDialog({
       className="mail-snooze-dialog"
       aria-labelledby={titleID}
       data-testid="mail-snooze-dialog"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') event.stopPropagation();
+      }}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -315,44 +442,31 @@ export function SnoozePickerDialog({
       onClose={onClose}
     >
       {showCustom ? (
-        <form
-          method="dialog"
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitCustom();
+        <SnoozeCustomForm
+          idPrefix={titleID}
+          titleID={titleID}
+          zone={zone}
+          today={customToday}
+          date={customDate}
+          time={customTime}
+          error={customError}
+          onDateChange={(nextDate) => {
+            customDateRef.current = nextDate;
+            setCustomDate(nextDate);
+            setCustomError('');
           }}
-        >
-          <h2 id={titleID}>Snooze until</h2>
-          <label>
-            <span>Date and time</span>
-            <input
-              type="datetime-local"
-              value={custom}
-              min={wallClockValue(new Date(), zone)}
-              onChange={(event) => {
-                setCustom(event.target.value);
-                setCustomError('');
-              }}
-              aria-invalid={customError ? true : undefined}
-              aria-describedby={`${titleID}-zone ${titleID}-error`}
-              required
-            />
-          </label>
-          <p id={`${titleID}-zone`} className="mail-snooze-zone">
-            Times are in {zone.replaceAll('_', ' ')}.
-          </p>
-          <p id={`${titleID}-error`} className="mail-snooze-error" role="alert">
-            {customError}
-          </p>
-          <div className="mail-snooze-dialog-actions">
-            <button type="button" className="secondary-button" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="primary-button">
-              Snooze
-            </button>
-          </div>
-        </form>
+          onTimeChange={(nextTime) => {
+            customTimeRef.current = nextTime;
+            setCustomTime(nextTime);
+            setCustomError('');
+          }}
+          onTimeValidityChange={(valid) => {
+            customTimeValidRef.current = valid;
+            if (!valid) setCustomError('');
+          }}
+          onSubmit={submitCustom}
+          onCancel={onClose}
+        />
       ) : (
         <div className="grid gap-1">
           <h2 id={titleID} className="mail-snooze-current">
@@ -374,6 +488,15 @@ export function SnoozePickerDialog({
             type="button"
             className="mail-snooze-item"
             onClick={() => {
+              const now = new Date();
+              const start = presets.find((p) => p.id === 'tomorrow')?.wakeAt ?? new Date(now.getTime() + 60 * 60 * 1000);
+              const next = wallClockParts(snoozedUntil ? new Date(snoozedUntil) : start, zone);
+              setCustomToday(wallClockParts(now, zone).date);
+              customDateRef.current = next.date;
+              customTimeRef.current = next.time;
+              customTimeValidRef.current = true;
+              setCustomDate(next.date);
+              setCustomTime(next.time);
               setCustomError('');
               setShowCustom(true);
             }}

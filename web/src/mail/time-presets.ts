@@ -8,6 +8,7 @@
 // daylight-saving change repeats an hour the earlier one is used, and a time
 // the change skips moves forward by the length of the gap.
 
+import { isValidCivilDate } from '../lib/civil-date';
 import {
   formatTime,
   formatWeekdayDate,
@@ -95,8 +96,16 @@ function offsetAt(instant: number, zone: string): number {
  * hours either side, so zones up to 14 hours from UTC see both sides of a
  * clock change.
  */
-export function zonedInstant(year: number, month: number, day: number, hour: number, minute: number, zone: string): Date {
-  const wall = Date.UTC(year, month - 1, day, hour, minute);
+export function zonedInstant(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  zone: string,
+  second = 0,
+): Date {
+  const wall = Date.UTC(year, month - 1, day, hour, minute, second);
   const before = offsetAt(wall - 36 * HOUR, zone);
   const after = offsetAt(wall + 36 * HOUR, zone);
   const fits = [before, after]
@@ -149,20 +158,44 @@ export function timePresets(now: Date, zone: string): TimePreset[] {
   ];
 }
 
-const wallValuePattern = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
+const wallValuePattern = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
 
-/** The instant a datetime-local value ("2026-12-24T08:15") names in zone, or null. */
+/** The instant a wall-clock value ("2026-12-24T08:15" or "2026-12-24T08:15:30") names in zone, or null. */
 export function customZonedTime(value: string, zone: string): Date | null {
   const m = wallValuePattern.exec(value.trim());
   if (!m) return null;
-  const [year, month, day, hour, minute] = m.slice(1).map(Number) as [number, number, number, number, number];
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
-  return zonedInstant(year, month, day, hour, minute, zone);
+  const datePart = `${m[1]}-${m[2]}-${m[3]}`;
+  if (!isValidCivilDate(datePart)) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = m[6] ? Number(m[6]) : 0;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  return zonedInstant(year, month, day, hour, minute, zone, second);
 }
 
-/** An instant as a datetime-local value on zone's wall clock. */
+/** Combines civil date ("YYYY-MM-DD") and canonical clock time ("HH:MM" or "HH:MM:SS") in zone, or null. */
+export function customZonedDateTime(date: string, time: string, zone: string): Date | null {
+  const trimmedDate = date.trim();
+  const trimmedTime = time.trim();
+  if (!trimmedDate || !trimmedTime) return null;
+  return customZonedTime(`${trimmedDate}T${trimmedTime}`, zone);
+}
+
+/** An instant as a wall-clock value ("YYYY-MM-DDTHH:MM") on zone's wall clock. */
 export function wallClockValue(instant: Date, zone: string): string {
   return toStrictWallClock(instant, zone).slice(0, 16);
+}
+
+/** Splits an instant into civil date ("YYYY-MM-DD") and wall-clock time ("HH:MM") in zone. */
+export function wallClockParts(instant: Date, zone: string): { date: string; time: string } {
+  const wall = wallClockValue(instant, zone);
+  return {
+    date: wall.slice(0, 10),
+    time: wall.slice(11, 16),
+  };
 }
 
 /** The zone mail scheduling and snooze times use: the User's preference, else the browser's. */

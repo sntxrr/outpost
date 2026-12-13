@@ -89,16 +89,25 @@
   .mail-schedule-dialog {
     margin: auto;
     padding: 1rem;
-    inline-size: min(22rem, calc(100vw - 2rem));
+    inline-size: min(24rem, calc(100vw - 2rem));
     border: 1px solid var(--border-hairline);
     border-radius: 0.75rem;
     background: var(--bg-elevated);
     color: var(--text-primary);
     box-shadow: var(--shadow-overlay);
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="flat"] .mail-schedule-dialog {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
   }
 
   .mail-schedule-dialog::backdrop {
     background: rgb(0 0 0 / 0.4);
+    overflow: hidden;
+    overscroll-behavior: contain;
   }
 
   .mail-schedule-dialog form {
@@ -109,16 +118,24 @@
     @apply text-base font-semibold;
   }
 
-  .mail-schedule-dialog label {
-    @apply grid gap-1 text-sm;
+  .mail-schedule-fields {
+    @apply grid gap-2.5;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   }
 
-  .mail-schedule-dialog input {
-    @apply rounded px-2 py-1.5 text-sm;
-    border: 1px solid var(--border-hairline);
-    background: var(--bg-canvas);
-    color: var(--text-primary);
-    color-scheme: light dark;
+  @media (max-width: 24rem) {
+    .mail-schedule-fields {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .mail-schedule-field {
+    @apply grid min-w-0 content-start gap-1;
+  }
+
+  .mail-schedule-field > label {
+    @apply text-xs font-medium;
+    color: var(--text-secondary);
   }
 
   .mail-schedule-zone {
