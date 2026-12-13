@@ -11,6 +11,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/clock"
@@ -108,6 +109,9 @@ type Service struct {
 	// commandSlots holds each Mail Account's one command connection slot
 	// (connslot.go).
 	commandSlots sync.Map
+	// onCommandSlotWait is a test hook invoked after a caller queues on an
+	// account's command slot and before it blocks waiting for handoff.
+	onCommandSlotWait atomic.Pointer[func(accountID string, priority commandSlotPriority)]
 	// syncDirty marks accounts whose server reported a change while a sync
 	// was queued or running (connslot.go).
 	syncDirty sync.Map
