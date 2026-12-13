@@ -40,8 +40,17 @@ export interface ToastAction {
   undo?: boolean;
 }
 
+export interface ToastTitleParts {
+  prefix: string;
+  /** Segment that truncates with CSS ellipsis while prefix, suffix, and actions stay on one line. */
+  truncate: string;
+  suffix: string;
+}
+
 export interface ToastOptions {
   message: string;
+  /** Optional single-line structured title that truncates only its middle segment. */
+  titleParts?: ToastTitleParts;
   /** A second, quieter line. */
   detail?: string;
   action?: ToastAction;
@@ -57,6 +66,7 @@ export interface ToastOptions {
 
 interface ToastData {
   tone: 'neutral' | 'error';
+  titleParts?: ToastTitleParts;
   undo?: () => void;
   /** Order of creation, so the Undo key picks the newest. */
   sequence: number;
@@ -65,7 +75,7 @@ interface ToastData {
 const manager = Toast.createToastManager<ToastData>();
 let sequence = 0;
 
-export function showToast({ message, detail, action, duration, tone = 'neutral', priority, id, onClose }: ToastOptions): string {
+export function showToast({ message, titleParts, detail, action, duration, tone = 'neutral', priority, id, onClose }: ToastOptions): string {
   const toastID = id ?? 'toast-' + (sequence + 1);
   let acted = false;
   const run = action ? () => {
@@ -81,7 +91,7 @@ export function showToast({ message, detail, action, duration, tone = 'neutral',
     timeout: duration ?? (action ? 8000 : 5000),
     priority: priority ?? (tone === 'error' ? 'high' : 'low'),
     actionProps: action && run ? { children: action.label, onClick: run } : undefined,
-    data: { tone, undo, sequence: ++sequence },
+    data: { tone, titleParts, undo, sequence: ++sequence },
     onClose: onClose && (() => onClose({ acted })),
   });
 }
@@ -110,22 +120,44 @@ function ToastList({ shortcuts }: { shortcuts: readonly ShortcutDefinition[] }) 
   const definitions = useMemo(() => shortcuts.filter(({ id }) => id === 'shell.undo'), [shortcuts]);
   useShortcuts(() => latestUndo?.(), !latestUndo, definitions, undefined, { priority: true });
   useCtrlZ(latestUndo);
-  return toasts.map((toast) => (
-    <Toast.Root key={toast.id} toast={toast} className="toast" data-tone={toast.data?.tone} data-testid="toast">
-      <Toast.Content className="toast-content">
-        {toast.data?.tone === 'error' && <CircleAlert className="toast-icon" size={17} aria-hidden="true" />}
-        <div className="toast-text">
-          <Toast.Title className="toast-title" />
-          {toast.description && <Toast.Description className="toast-detail" />}
-        </div>
-        {toast.actionProps && <Toast.Action className="toast-action" />}
-        {/* A plain button: Base UI's Close hides itself from assistive tech. */}
-        <button type="button" className="icon-button toast-close" aria-label="Dismiss notice" onClick={() => manager.close(toast.id)}>
-          <X size={15} aria-hidden="true" />
-        </button>
-      </Toast.Content>
-    </Toast.Root>
-  ));
+  return toasts.map((toast) => {
+    const titleParts = toast.data?.titleParts;
+    return (
+      <Toast.Root
+        key={toast.id}
+        toast={toast}
+        className="toast"
+        data-tone={toast.data?.tone}
+        data-structured-title={titleParts ? 'true' : undefined}
+        data-testid="toast"
+      >
+        <Toast.Content className="toast-content">
+          {toast.data?.tone === 'error' && <CircleAlert className="toast-icon" size={17} aria-hidden="true" />}
+          <div className="toast-text">
+            <Toast.Title
+              className="toast-title"
+              data-truncated={titleParts ? 'true' : undefined}
+              aria-label={titleParts && typeof toast.title === 'string' ? toast.title : undefined}
+            >
+              {titleParts ? (
+                <>
+                  <span className="toast-title-affix">{titleParts.prefix}</span>
+                  <span className="toast-title-truncate">{titleParts.truncate}</span>
+                  <span className="toast-title-affix">{titleParts.suffix}</span>
+                </>
+              ) : undefined}
+            </Toast.Title>
+            {toast.description && <Toast.Description className="toast-detail" />}
+          </div>
+          {toast.actionProps && <Toast.Action className="toast-action" />}
+          {/* A plain button: Base UI's Close hides itself from assistive tech. */}
+          <button type="button" className="icon-button toast-close" aria-label="Dismiss notice" onClick={() => manager.close(toast.id)}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </Toast.Content>
+      </Toast.Root>
+    );
+  });
 }
 
 /**

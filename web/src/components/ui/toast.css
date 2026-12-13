@@ -71,6 +71,8 @@
 
   .toast {
     pointer-events: auto;
+    inline-size: 100%;
+    min-inline-size: 0;
     border: 1px solid var(--border-hairline);
     border-radius: 0.625rem;
     background: var(--bg-elevated);
@@ -86,10 +88,31 @@
     .toast { transition: none; }
   }
 
-  .toast-content { @apply flex min-h-11 items-center gap-2 py-1.5 ps-3 pe-1.5; }
+  .toast-content { @apply flex min-h-11 items-center gap-2 py-1.5 ps-3 pe-1.5; min-inline-size: 0; }
   .toast-icon { flex: none; color: var(--status-err); }
-  .toast-text { @apply grid min-w-0 flex-1 gap-0.5; }
+  .toast-text {
+    @apply grid min-w-0 flex-1 gap-0.5;
+    grid-template-columns: minmax(0, 1fr);
+  }
   .toast-title { @apply text-sm font-medium; overflow-wrap: anywhere; }
+  .toast-title[data-truncated] {
+    display: flex;
+    align-items: baseline;
+    min-width: 0;
+    overflow-wrap: normal;
+    white-space: nowrap;
+  }
+  .toast-title-affix {
+    flex: none;
+    white-space: pre;
+  }
+  .toast-title-truncate {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .toast-detail { @apply text-xs; color: var(--text-secondary); overflow-wrap: anywhere; }
   .toast-action {
     @apply min-h-8 shrink-0 rounded-md px-2.5 text-sm font-semibold;
