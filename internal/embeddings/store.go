@@ -773,6 +773,18 @@ func (s *Store) LinkExistingContent(ctx context.Context, indexID int64, workspac
 				linked = true
 				return nil
 			}
+		} else if kind == ItemKindDrive {
+			eligible, err := isDriveEligibleTx(ctx, dbtx, workspaceID, itemID)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				if err := PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID}); err != nil {
+					return err
+				}
+				linked = true
+				return nil
+			}
 		}
 
 		var exists int
@@ -848,6 +860,18 @@ func (s *Store) UpsertItemChunks(ctx context.Context, indexID int64, workspaceID
 			}
 			if !eligible {
 				// Note became ineligible (trashed or left Notes) while an
+				// embedding call was in flight; ensure it remains purged
+				// instead of writing stale vectors back.
+				return PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID})
+			}
+		} else if kind == ItemKindDrive {
+			eligible, err := isDriveEligibleTx(ctx, dbtx, workspaceID, itemID)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				// Drive item became ineligible (trashed, deleted, moved into
+				// Notes, or cleared to empty/metadata-only body) while an
 				// embedding call was in flight; ensure it remains purged
 				// instead of writing stale vectors back.
 				return PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID})
@@ -1624,6 +1648,48 @@ func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 			result.DeletedItemRefs = n
 		}
 
+		// 0b. Delete Drive embedding_item_refs whose canonical Drive file is no
+		// longer eligible (deleted, trashed, external_tool, moved into active
+		// Notes, or reduced to an empty/metadata-only drive_fts body), while
+		// preserving rows for files inside the transient missing-item grace
+		// window (missing_since <> 0) just like Notes.
+		driveRefRes, err := dbtx.ExecContext(ctx, `
+			DELETE FROM embedding_item_refs
+			WHERE item_kind = 'drive'
+			  AND NOT EXISTS (
+				SELECT 1 FROM drive_items d
+				WHERE d.workspace_id = embedding_item_refs.workspace_id
+				  AND d.id = embedding_item_refs.item_id
+				  AND d.kind = 'file'
+				  AND d.classification IN ('visible', 'hidden')
+				  AND (d.rel_path < '.trash/' OR d.rel_path >= '.trash0')
+				  AND (
+					d.missing_since <> 0
+					OR (
+						NOT EXISTS (
+							SELECT 1 FROM eligible_notes e
+							WHERE e.workspace_id = d.workspace_id
+							  AND e.item_id = d.id
+						)
+						AND NOT EXISTS (
+							SELECT 1
+							FROM drive_fts_entries fe
+							JOIN drive_fts f ON f.rowid = fe.fts_rowid
+							WHERE fe.workspace_id = d.workspace_id
+							  AND fe.item_id = d.id
+							  AND (f.body_text IS NULL OR trim(f.body_text, ' ' || char(9) || char(10) || char(13)) = '')
+						)
+					)
+				  )
+			  )
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: sweep ineligible drive item refs: %w", err)
+		}
+		if n, err := driveRefRes.RowsAffected(); err == nil {
+			result.DeletedItemRefs += n
+		}
+
 		// 1. Delete unreferenced embedding_chunks rows (triggers clean up vec0 rows).
 		res, err := dbtx.ExecContext(ctx, `
 			DELETE FROM embedding_chunks
@@ -1801,6 +1867,27 @@ func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 				SELECT 1 FROM drive_items d
 				WHERE d.workspace_id = embedding_dirty_items.workspace_id
 				  AND d.id = embedding_dirty_items.item_id
+				  AND d.kind = 'file'
+				  AND d.classification IN ('visible', 'hidden')
+				  AND (d.rel_path < '.trash/' OR d.rel_path >= '.trash0')
+				  AND (
+					d.missing_since <> 0
+					OR (
+						NOT EXISTS (
+							SELECT 1 FROM eligible_notes e
+							WHERE e.workspace_id = d.workspace_id
+							  AND e.item_id = d.id
+						)
+						AND NOT EXISTS (
+							SELECT 1
+							FROM drive_fts_entries fe
+							JOIN drive_fts f ON f.rowid = fe.fts_rowid
+							WHERE fe.workspace_id = d.workspace_id
+							  AND fe.item_id = d.id
+							  AND (f.body_text IS NULL OR trim(f.body_text, ' ' || char(9) || char(10) || char(13)) = '')
+						)
+					)
+				  )
 			))
 			OR (item_kind = 'mail' AND NOT EXISTS (
 				SELECT 1 FROM mail_messages m
@@ -1830,6 +1917,41 @@ func isNoteEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, itemI
 	}
 	if err != nil {
 		return false, fmt.Errorf("embeddings: verify note eligibility: %w", err)
+	}
+	return true, nil
+}
+
+func isDriveEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, itemID string) (bool, error) {
+	var found int
+	err := dbtx.QueryRowContext(ctx, `
+		SELECT 1
+		FROM drive_items AS d
+		WHERE d.workspace_id = ?
+		  AND d.id = ?
+		  AND d.kind = 'file'
+		  AND d.classification IN ('visible', 'hidden')
+		  AND d.missing_since = 0
+		  AND (d.rel_path < '.trash/' OR d.rel_path >= '.trash0')
+		  AND NOT EXISTS (
+			SELECT 1 FROM eligible_notes AS e
+			WHERE e.workspace_id = d.workspace_id
+			  AND e.item_id = d.id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM drive_fts_entries AS fe
+			JOIN drive_fts AS f ON f.rowid = fe.fts_rowid
+			WHERE fe.workspace_id = d.workspace_id
+			  AND fe.item_id = d.id
+			  AND (f.body_text IS NULL OR trim(f.body_text, ' ' || char(9) || char(10) || char(13)) = '')
+		  )
+		LIMIT 1
+	`, workspaceID, itemID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("embeddings: verify drive eligibility: %w", err)
 	}
 	return true, nil
 }

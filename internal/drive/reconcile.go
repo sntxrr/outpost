@@ -239,14 +239,15 @@ func (s *Service) reconcileItems(
 					changes = append(changes, change)
 				}
 			}
-			if err := s.syncDriveFTSBatchTx(ctx, q, workspaceID, batch); err != nil {
+			driveDirty, err := s.syncDriveFTSBatchTx(ctx, q, workspaceID, batch)
+			if err != nil {
 				return err
 			}
 			dirty, err := s.syncReconciledNoteEmbeddingsTx(ctx, q.DB(), workspaceID, batch)
 			if err != nil {
 				return err
 			}
-			embeddingsDirty = dirty
+			embeddingsDirty = dirty || driveDirty
 			return nil
 		})
 		if err != nil {
