@@ -19,12 +19,13 @@ import {
 } from 'react';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
+import { useSharedTags } from '../api/tags';
 import { Dialog } from '../components/ui/dialog';
 import { searchContactsRequest } from '../contacts/search';
 import { useTasksTimezone } from './api/counts';
 import { toTaskWaitingOnInputs, useDismissDeletedBlocker } from './api/links';
 import { patchTaskRequest } from './api/mutations';
-import { useSharedTags, useTask } from './api/queries';
+import { useTask } from './api/queries';
 import type { Task, TaskWaitingOn, TaskWaitingOnInput, TaskWaitingOnKind } from './api/types';
 import { normalizeTag } from './quick-add-parser';
 import './tasks.css';

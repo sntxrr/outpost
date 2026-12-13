@@ -90,25 +90,48 @@ test.describe('Tasks shared # tags, quick-add parsing & filtering', () => {
     await expect(shipCard.getByTestId('task-tags-T-02').locator('.task-tag-more')).toHaveText('+1');
     await quickAdd.press('Escape');
 
-    // 3. Sidebar nested Tags tree: single-click #work filters Board to nested #work/q2; Cmd/Ctrl-click #home OR-filters.
-    const sidebarTags = page.getByTestId('tasks-sidebar-tags');
-    await expect(sidebarTags.getByTestId('tasks-side-tag-work')).toBeVisible();
-    await expect(sidebarTags.getByTestId('tasks-side-tag-work/q2')).toBeVisible();
-    await expect(sidebarTags.getByTestId('tasks-side-tag-home')).toBeVisible();
+    // 3. Collapsible shared Tags pill cloud: plain-click toggles pills on/off with OR filtering (no Cmd/Ctrl required).
+    const tagBrowser = page.getByTestId('tasks-tag-browser');
+    await expect(tagBrowser).toBeVisible();
+    await expect(tagBrowser).not.toHaveAttribute('open', '');
+    await tagBrowser.locator('summary').click();
+    await expect(tagBrowser).toHaveAttribute('open', '');
+    await expect(tagBrowser.locator('.tasks-tag-tree')).toHaveCount(0);
 
-    await sidebarTags.getByTestId('tasks-side-tag-work').click();
+    const sidebarTags = tagBrowser.getByTestId('tasks-tag-pills');
+    const workPill = sidebarTags.getByTestId('tasks-side-tag-work');
+    const workQ2Pill = sidebarTags.getByTestId('tasks-side-tag-work/q2');
+    const homePill = sidebarTags.getByTestId('tasks-side-tag-home');
+    await expect(workPill).toBeVisible();
+    await expect(workQ2Pill).toBeVisible();
+    await expect(homePill).toBeVisible();
+
+    await workPill.click();
+    await expect(workPill).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('tasks-tag-chip-work')).toBeVisible();
     await expect(inboxCol.getByTestId('task-card-T-02')).toBeVisible();
     await expect(inboxCol.getByTestId('task-card-T-01')).toHaveCount(0);
 
-    // Cmd/Ctrl-click #home to show tasks matching #work OR #home.
-    await sidebarTags.getByTestId('tasks-side-tag-home').click({ modifiers: [modKey] });
+    // Plain-click #home adds it with OR semantics so tasks matching #work OR #home both appear.
+    await homePill.click();
+    await expect(workPill).toHaveAttribute('aria-pressed', 'true');
+    await expect(homePill).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('tasks-tag-chip-work')).toBeVisible();
     await expect(page.getByTestId('tasks-tag-chip-home')).toBeVisible();
     await expect(inboxCol.getByTestId('task-card-T-01')).toBeVisible();
     await expect(inboxCol.getByTestId('task-card-T-02')).toBeVisible();
 
-    // Remove toolbar chips to clear filter.
+    // Plain-click #work again toggles it off while keeping #home active.
+    await workPill.click();
+    await expect(workPill).toHaveAttribute('aria-pressed', 'false');
+    await expect(homePill).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tasks-tag-chip-work')).toHaveCount(0);
+    await expect(inboxCol.getByTestId('task-card-T-01')).toBeVisible();
+    await expect(inboxCol.getByTestId('task-card-T-02')).toHaveCount(0);
+
+    // Re-add #work, then remove both toolbar chips to clear filter.
+    await workPill.click();
+    await expect(page.getByTestId('tasks-tag-chip-work')).toBeVisible();
     await page.getByTestId('tasks-tag-chip-remove-work').click();
     await expect(page.getByTestId('tasks-tag-chip-work')).toHaveCount(0);
     await expect(inboxCol.getByTestId('task-card-T-01')).toBeVisible();
@@ -166,7 +189,9 @@ test.describe('Tasks shared # tags, quick-add parsing & filtering', () => {
     await tagDialog.getByTestId('tasks-tag-dialog-input').fill('sprint');
     await tagDialog.getByTestId('tasks-tag-dialog-apply').click();
     await expect(tagDialog).toHaveCount(0);
-    await expect(sidebarTags.getByTestId('tasks-side-tag-sprint')).toContainText('2');
+    await expect(sidebarTags.getByTestId('tasks-side-tag-sprint')).toHaveAccessibleName('#sprint 2');
+    // Count-sorted pill cloud places #sprint (count 2) first ahead of count-1 tags.
+    await expect(sidebarTags.locator('.tag-browser-pill').first()).toHaveAccessibleName('#sprint 2');
 
     // 6. Cross-Pillar Unified Search: `tag:work` spans both Notes and Tasks (Story 79).
     await page.keyboard.press('ControlOrMeta+k');
@@ -176,5 +201,69 @@ test.describe('Tasks shared # tags, quick-add parsing & filtering', () => {
     await headerSearch.fill('tag:work');
     await expect(searchDropdown.getByRole('group', { name: 'Notes', exact: true })).toContainText('Launch Plan');
     await expect(searchDropdown.getByRole('group', { name: 'Tasks', exact: true })).toContainText('Ship sync');
+  });
+});
+
+test.describe('Tasks sidebar TagBrowser sorting, Show more/less, and active URL tags', () => {
+  test.use({ preSeedAdmin: true });
+
+  test('sorts pills by count descending, collapses after 10 with Show more/less, and keeps below-top-10 URL tags visible', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+
+    // Seed 14 distinct tags: popular(3), work(2), alpha(2), zeta01..zeta10(1), rare/deep(1).
+    await post(context, origin, '/tasks', { title: 'Task A', tags: ['popular', 'work', 'alpha'] });
+    await post(context, origin, '/tasks', { title: 'Task B', tags: ['popular', 'work', 'alpha'] });
+    await post(context, origin, '/tasks', {
+      title: 'Task C',
+      tags: [
+        'popular',
+        'zeta01',
+        'zeta02',
+        'zeta03',
+        'zeta04',
+        'zeta05',
+        'zeta06',
+        'zeta07',
+        'zeta08',
+        'zeta09',
+        'zeta10',
+        'rare/deep',
+      ],
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/tasks');
+    await expect(page.getByTestId('tasks-board')).toBeVisible();
+
+    const tagBrowser = page.getByTestId('tasks-tag-browser');
+    await tagBrowser.locator('summary').click();
+
+    const pillGroup = tagBrowser.getByTestId('tasks-tag-pills');
+    const pills = pillGroup.locator('.tag-browser-pill');
+    // Top 10 shown first: popular(3), alpha(2), work(2), then 7 count-1 tags alphabetically.
+    await expect(pills).toHaveCount(10);
+    await expect(pills.nth(0)).toHaveAccessibleName('#popular 3');
+    await expect(pills.nth(1)).toHaveAccessibleName('#alpha 2');
+    await expect(pills.nth(2)).toHaveAccessibleName('#work 2');
+
+    // Show more reveals all 15 tags (14 explicit + ancestor "rare"), Show less returns to 10.
+    await tagBrowser.getByRole('button', { name: 'Show more', exact: true }).click();
+    await expect(pills).toHaveCount(15);
+    await expect(pillGroup.getByRole('button', { name: '#rare/deep 1', exact: true })).toBeVisible();
+    await expect(tagBrowser.getByRole('button', { name: 'Show more', exact: true })).toHaveCount(0);
+    await tagBrowser.getByRole('button', { name: 'Show less', exact: true }).click();
+    await expect(pills).toHaveCount(10);
+
+    // Direct URL with a below-top-10 tag keeps it visible and pressed even while collapsed to top 10.
+    await page.goto('/tasks?view=board&tags=rare%2Fdeep');
+    await expect(page.getByTestId('tasks-tag-chip-rare/deep')).toBeVisible();
+    await tagBrowser.locator('summary').click();
+    const rarePill = pillGroup.getByRole('button', { name: '#rare/deep 1', exact: true });
+    await expect(rarePill).toBeVisible();
+    await expect(rarePill).toHaveAttribute('aria-pressed', 'true');
   });
 });

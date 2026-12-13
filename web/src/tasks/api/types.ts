@@ -28,7 +28,6 @@ export type EmptyTrashResult = components['schemas']['EmptyTrashResult'];
 export type BulkTasksInput = components['schemas']['BulkTasksInputBody'];
 export type BulkTasksResult = components['schemas']['BulkTasksResult'];
 export type TaskColumn = components['schemas']['ColumnResource'];
-export type SharedTag = components['schemas']['SharedTag'];
 export type TaskTagCount = components['schemas']['TaskTagCount'];
 export type TaskCounts = components['schemas']['CountsResource'];
 

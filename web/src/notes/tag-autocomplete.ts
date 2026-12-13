@@ -1,8 +1,8 @@
 import { pickedCompletion, type Completion, type CompletionSource } from '@codemirror/autocomplete';
 import { isolateHistory } from '@codemirror/commands';
 import { Facet } from '@codemirror/state';
-import type { SharedTag } from '../tasks/api/types';
-import { normalizeTag } from '../tasks/quick-add-parser';
+import type { SharedTag } from '../api/tags';
+import { normalizeCanonicalTag } from '../lib/tags';
 import { canCompleteInMarkdown } from './attachment-actions';
 import { PRECEDING_FORBIDDEN_RE, TAG_CHAR_RE } from './inline-tags';
 
@@ -88,7 +88,7 @@ export const completeNoteTag: CompletionSource = async (context) => {
     apply: insertTagCompletion(`#${item.path}`),
   }));
 
-  const normalized = normalizeTag(prefix);
+  const normalized = normalizeCanonicalTag(prefix);
   if (normalized && !items.some((item) => item.path === normalized)) {
     options.push({
       label: `Create #${normalized}`,

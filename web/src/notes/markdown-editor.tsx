@@ -87,7 +87,7 @@ import { searchHighlight, searchTerms } from './search-highlight';
 import { formattingKeys, type OpenTemplatePicker } from './styled-actions';
 import { styledMarkdown, styledTagOptions } from './styled-markdown';
 import { flushActiveTableEditor, styledTableEditor, tableWikilinkHandler, type TableWikilinkHandler } from './table-editor';
-import { fetchSharedTags } from '../tasks/api/queries';
+import { fetchSharedTags } from '../api/tags';
 import { noteTagAutocompleteScope } from './tag-autocomplete';
 import { useAttachments } from './use-attachments';
 import { wikilinkScope } from './wikilink-editor';

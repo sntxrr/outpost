@@ -342,6 +342,7 @@ describe('static runtime import boundaries', () => {
     expect(uiRelative).toContain('components/ui/mini-month.tsx');
     expect(uiRelative).toContain('components/ui/date-picker.tsx');
     expect(uiRelative).toContain('components/ui/time-combobox.tsx');
+    expect(uiRelative).toContain('components/ui/tag-browser.tsx');
 
     const violations: string[] = [];
     for (const file of uiFiles) {
@@ -377,5 +378,19 @@ describe('static runtime import boundaries', () => {
     }
 
     expect(violations, 'components/ui modules may only import shared UI/selection, lib/, api/, shortcuts/, routing/, shell/, and styles.css').toEqual([]);
+  });
+
+  it('keeps shared tag helpers free of App imports and Tasks route parser zero-import', () => {
+    const appFolderPattern = /^(?:calendar|contacts|drive|mail|notes|settings|tasks|workbench)\//;
+    for (const entry of ['api/tags.ts', 'lib/tags.ts']) {
+      const { local } = collectGraph(entry);
+      expect(
+        local.filter((f) => appFolderPattern.test(f)),
+        `${entry} imports App module`,
+      ).toEqual([]);
+    }
+    const tasksSearchParams = collectGraph('tasks/search-params.ts');
+    expect(tasksSearchParams.local).toEqual(['tasks/search-params.ts']);
+    expect(tasksSearchParams.external).toEqual([]);
   });
 });

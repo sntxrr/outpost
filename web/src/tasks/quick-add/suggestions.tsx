@@ -1,11 +1,11 @@
 import { useQuery } from '@tanstack/react-query';
 import { ContactRound, Hash, Plus } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { useSharedTags, type SharedTag } from '../../api/tags';
 import { searchContactsRequest } from '../../contacts/search';
 import { useRecentItems } from '../../shell/recent-items';
 import { searchWorkspaceLinks } from '../api/links';
-import { useSharedTags } from '../api/queries';
-import type { SharedTag, TaskLinkKind } from '../api/types';
+import type { TaskLinkKind } from '../api/types';
 import {
   linkKey,
   mapRecentItemsToLinkCandidates,
