@@ -15,6 +15,7 @@ import { MailPlainTextDefault } from './mail-plain-text';
 import { MailPOP3Retention } from './mail-pop3-retention';
 import { MailReconnect } from './mail-reconnect';
 import { MailRemoveAccount } from './mail-remove';
+import { MailSearchAll } from './mail-search-all';
 import { mailAccountsKey, useMailAccounts } from '../mail/accounts-query';
 import {
   type MailAccount, type ProviderPreset, MailAccountStatus, accountColorPresets, defaultProviderPresets, formatFingerprint,
@@ -96,7 +97,12 @@ function MailAccountPage({ userID, account, presets, onRemoved }: {
       <section className="settings-group mail-account-more" aria-label="More settings">
         <MailIdentities userID={userID} account={account} />
         {!pop3 && <MailFolderRoles userID={userID} account={account} />}
-        {!pop3 && <MailLocalCopy userID={userID} account={account} />}
+        {!pop3 && (
+          <>
+            <MailLocalCopy userID={userID} account={account} />
+            <MailSearchAll userID={userID} account={account} />
+          </>
+        )}
         {pop3 && <MailPOP3Retention userID={userID} account={account} />}
         <details className="mail-advanced-disclosure mail-server-settings" data-testid="mail-server-settings">
           <summary>Server settings</summary>
