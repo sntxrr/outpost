@@ -27,7 +27,7 @@ func runDoctor(cli cliContext, args []string) error {
 	flags.Usage = func() {
 		fmt.Fprintln(cli.stderr, "Usage:", doctorUsage)
 		fmt.Fprintln(cli.stderr, "Checks this install's data directory, keys, database, Storage Backends, media")
-		fmt.Fprintln(cli.stderr, "tools, public URL and backups, and prints one line per check with a fix.")
+		fmt.Fprintln(cli.stderr, "tools, embeddings, public URL and backups, and prints one line per check with a fix.")
 		fmt.Fprintln(cli.stderr, "It changes nothing and is safe to run while Outpost is serving.")
 		fmt.Fprintln(cli.stderr, "Exits 1 when any check fails.")
 		fmt.Fprintln(cli.stderr)
