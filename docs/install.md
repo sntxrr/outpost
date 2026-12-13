@@ -63,7 +63,8 @@ What the stack does:
   files. `docker compose down` keeps the volume. `docker compose down
   --volumes` deletes it, and with it the Instance.
 - The image runs as user and group `10001:10001` and includes FFmpeg, libvips
-  and Poppler, so every Drive preview works.
+  and Poppler (so every Drive preview works), plus `llama-server` (without model
+  weights) for optional built-in semantic search.
 
 ### Master Key placement (Docker Compose)
 
@@ -208,6 +209,101 @@ sudo apt install ffmpeg libvips-tools poppler-utils util-linux
 
 `outpost doctor` reports which of these it found. A missing tool is a warning,
 not a failure.
+
+### Local AI helper (`llama-server`) on bare metal
+
+Semantic search is optional and off by default. Outpost starts `llama-server`
+only when built-in embeddings are configured; if you prefer, you can skip this
+section and point `OUTPOST_AI_EMBEDDINGS_URL` at an existing OpenAI-compatible
+endpoint (such as Ollama or LM Studio).
+
+Outpost supervises `llama-server` strictly on `127.0.0.1` with a per-start
+random API key, capped CPU threads, lowered scheduling priority (`nice`), and
+Linux `prlimit` memory limits.
+
+1. Install the runtime libraries (`libgomp1`, `libstdc++6`, OpenSSL 3) and
+   `prlimit` (`util-linux`) on Debian 13+ or Ubuntu 24.04+:
+
+   ```sh
+   sudo apt install libgomp1 libssl3t64 libstdc++6 util-linux
+   ```
+
+   On Debian 12 or Ubuntu 22.04, use `libssl3` in place of `libssl3t64`.
+
+2. Download the pinned `ggml-org/llama.cpp` (`b13171`, MIT License) CPU archive
+   for your server architecture, verify its SHA-256 checksum, and install
+   `llama-server` alongside its shared libraries:
+
+   ```sh
+   LLAMA_VER=b13171
+   # For x86-64 (amd64):
+   LLAMA_ARCH=x64
+   LLAMA_SHA256=9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b
+   # For arm64 instead, use:
+   # LLAMA_ARCH=arm64
+   # LLAMA_SHA256=3e4742f96a224d3e28f5eddb9e35dbe69927e63f9abde50fd42231038c4e237d
+
+   curl -fsSL -o "llama-${LLAMA_VER}.tar.gz" \
+     "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VER}/llama-${LLAMA_VER}-bin-ubuntu-${LLAMA_ARCH}.tar.gz"
+   printf '%s  %s\n' "$LLAMA_SHA256" "llama-${LLAMA_VER}.tar.gz" | sha256sum -c -
+
+   tar -xzf "llama-${LLAMA_VER}.tar.gz"
+   sudo install -d -m 0755 /usr/local/lib/llama
+   sudo cp -a \
+     "llama-${LLAMA_VER}/llama-server" \
+     "llama-${LLAMA_VER}/libllama-server-impl.so" \
+     "llama-${LLAMA_VER}"/libllama-common.so* \
+     "llama-${LLAMA_VER}"/libllama.so* \
+     "llama-${LLAMA_VER}"/libmtmd.so* \
+     "llama-${LLAMA_VER}"/libggml*.so* \
+     /usr/local/lib/llama/
+   sudo chmod 0755 /usr/local/lib/llama/llama-server
+   sudo ln -sf /usr/local/lib/llama/llama-server /usr/local/bin/llama-server
+   printf '/usr/local/lib/llama\n' | sudo tee /etc/ld.so.conf.d/llama.conf >/dev/null
+   sudo ldconfig
+   llama-server --version
+   ```
+
+3. Download the EmbeddingGemma GGUF model (~318 MiB), verify its SHA-256
+   checksum, and place it in the Instance's models directory (model weights are
+   never bundled with Outpost or the Docker image):
+
+   ```sh
+   MODEL_FILE=embeddinggemma-300M-Q8_0.gguf
+   MODEL_SHA256=b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63
+
+   curl -fsSL -o "$MODEL_FILE" \
+     "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/${MODEL_FILE}"
+   printf '%s  %s\n' "$MODEL_SHA256" "$MODEL_FILE" | sha256sum -c -
+
+   sudo install -d -m 0750 -o outpost -g outpost /var/lib/outpost/models
+   sudo install -m 0640 -o outpost -g outpost "$MODEL_FILE" "/var/lib/outpost/models/${MODEL_FILE}"
+   ```
+
+4. Enable built-in embeddings in `/etc/outpost/outpost.env`, restart Outpost,
+   and confirm readiness with `outpost doctor`:
+
+   ```sh
+   # In /etc/outpost/outpost.env (relative paths resolve inside /var/lib/outpost/models/):
+   OUTPOST_AI_EMBEDDINGS_MODEL_FILE=embeddinggemma-300M-Q8_0.gguf
+   ```
+
+   ```sh
+   sudo systemctl restart outpost.service
+   outpost-run doctor
+   ```
+
+   (In Docker Compose, copy or mount the verified `.gguf` file under
+   `/var/lib/outpost/models/` and set `OUTPOST_AI_EMBEDDINGS_MODEL_FILE` in the
+   `outpost` service environment.)
+
+**Gemma license terms:** `embeddinggemma-300M-Q8_0.gguf` is a Google Gemma
+model governed by the [Gemma Terms of Use](https://ai.google.dev/gemma/terms)
+and the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy),
+which are separate from Outpost's Apache-2.0 license and `llama.cpp`'s MIT
+license. Review and accept those terms before downloading or running
+EmbeddingGemma weights, and follow their notice and use-restriction requirements
+if you redistribute or deploy the model.
 
 ## Reverse proxy and TLS
 

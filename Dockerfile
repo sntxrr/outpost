@@ -23,12 +23,58 @@ RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOFLAGS=-tags=webui \
     -ldflags "-X github.com/tumbleweedlabs/outpost/internal/version.ServerVersion=${OUTPOST_VERSION:-0.0.0-dev}" \
     -o /outpost ./cmd/outpost
 
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS llama-fetch
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG LLAMA_CPP_VERSION=b13171
+RUN set -eu; \
+    test "$TARGETOS" = "linux" || { echo "unsupported TARGETOS: $TARGETOS" >&2; exit 1; }; \
+    case "$TARGETARCH" in \
+        amd64) \
+            pkg_arch="x64"; \
+            sha256="9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b"; \
+            ;; \
+        arm64) \
+            pkg_arch="arm64"; \
+            sha256="3e4742f96a224d3e28f5eddb9e35dbe69927e63f9abde50fd42231038c4e237d"; \
+            ;; \
+        *) \
+            echo "unsupported TARGETARCH: $TARGETARCH" >&2; \
+            exit 1; \
+            ;; \
+    esac; \
+    url="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_VERSION}/llama-${LLAMA_CPP_VERSION}-bin-ubuntu-${pkg_arch}.tar.gz"; \
+    curl -fsSL --retry 3 --retry-delay 2 -o /tmp/llama.tar.gz "$url"; \
+    printf '%s  /tmp/llama.tar.gz\n' "$sha256" | sha256sum -c -; \
+    mkdir -p /tmp/llama-extract /out/usr/local/lib/llama /out/usr/share/doc/outpost/llama.cpp; \
+    tar -xzf /tmp/llama.tar.gz -C /tmp/llama-extract; \
+    src="/tmp/llama-extract/llama-${LLAMA_CPP_VERSION}"; \
+    cp -a \
+        "$src/llama-server" \
+        "$src/libllama-server-impl.so" \
+        "$src"/libllama-common.so* \
+        "$src"/libllama.so* \
+        "$src"/libmtmd.so* \
+        "$src"/libggml*.so* \
+        /out/usr/local/lib/llama/; \
+    chmod 0755 /out/usr/local/lib/llama/llama-server; \
+    install -m 0644 "$src/LICENSE" /out/usr/share/doc/outpost/llama.cpp/LICENSE; \
+    printf 'component: llama.cpp (llama-server)\nversion: %s\nlicense: MIT\nsource: https://github.com/ggml-org/llama.cpp/tree/%s\nrelease: https://github.com/ggml-org/llama.cpp/releases/tag/%s\ntarball: %s\nsha256: %s\n' \
+        "$LLAMA_CPP_VERSION" "$LLAMA_CPP_VERSION" "$LLAMA_CPP_VERSION" "$url" "$sha256" \
+        > /out/usr/share/doc/outpost/llama.cpp/source.txt; \
+    chmod 0644 /out/usr/share/doc/outpost/llama.cpp/source.txt; \
+    rm -rf /tmp/llama.tar.gz /tmp/llama-extract
+
 FROM debian:trixie-slim
 LABEL org.opencontainers.image.source="https://github.com/tumbleweedlabs/outpost" \
       org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg libheif-plugin-libde265 libvips-tools poppler-utils \
+        ca-certificates ffmpeg libgomp1 libheif-plugin-libde265 libssl3t64 libstdc++6 libvips-tools poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 outpost \
     && useradd --uid 10001 --gid 10001 --create-home outpost \
@@ -36,9 +82,18 @@ RUN apt-get update \
 
 COPY LICENSE NOTICE /usr/share/doc/outpost/
 COPY notices/ /usr/share/doc/outpost/notices/
+COPY --from=llama-fetch /out/usr/local/lib/llama/ /usr/local/lib/llama/
+COPY --from=llama-fetch /out/usr/share/doc/outpost/llama.cpp/ /usr/share/doc/outpost/llama.cpp/
 # The Debian base supplies prlimit through its Essential util-linux package.
-# Record the exact Debian source versions for the CLI tools and their dependencies.
-RUN test -x /usr/bin/prlimit \
+# Register llama-server's shared libraries and record the exact Debian source
+# versions for the CLI tools and their dependencies.
+RUN ln -s /usr/local/lib/llama/llama-server /usr/local/bin/llama-server \
+    && printf '/usr/local/lib/llama\n' > /etc/ld.so.conf.d/llama.conf \
+    && ldconfig \
+    && test -x /usr/local/bin/llama-server \
+    && test -s /usr/share/doc/outpost/llama.cpp/LICENSE \
+    && test -s /usr/share/doc/outpost/llama.cpp/source.txt \
+    && test -x /usr/bin/prlimit \
     && dpkg-query -W -f='${source:Package}\t${source:Version}\n' > /tmp/outpost-sources \
     && sort -u /tmp/outpost-sources > /tmp/outpost-sources-sorted \
     && awk '{ gsub(/:/, "%3A", $2); gsub(/[+]/, "%2B", $2); \
