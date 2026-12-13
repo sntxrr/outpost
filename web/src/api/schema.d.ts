@@ -1809,6 +1809,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/drive/items/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add or remove explicit Drive tags across multiple items
+         * @description Atomically adds and/or removes explicit Drive tags across 1 to 100 Drive files and folders, enforcing the 50-explicit-tag cap per item. Note Folder Markdown items are skipped in mixed selections and rejected with 422 when selected alone.
+         */
+        post: operations["bulkUpdateDriveItemTags"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/drive/items/transfer": {
         parameters: {
             query?: never;
@@ -1957,6 +1977,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/drive/items/{id}/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace explicit Drive tags on an item
+         * @description Replaces all explicit Drive tags stored in outpost.db for a Drive file or folder without modifying file bytes. Rejects Markdown files inside active Note Folders with 422.
+         */
+        put: operations["setDriveItemTags"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/drive/items/{id}/thumbnail": {
         parameters: {
             query?: never;
@@ -2040,6 +2080,23 @@ export interface paths {
          * @description Searches Drive filenames, paths, extensions, media types, and available file contents inside the authenticated Workspace using SQLite FTS5 with prefix and accent-insensitive matching, phrases, exclusions, typed filters, sorting, cursor pagination, and safe plain-text highlight spans. Excludes Trash and dotfiles by default and omits external tool directories entirely.
          */
         get: operations["searchDriveItems"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drive/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List nested Drive tags and active item counts */
+        get: operations["listDriveTags"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5033,8 +5090,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List merged Workspace-wide tags across Notes and Tasks
-         * @description Case-insensitively merges Notes and Task tags for the authenticated Workspace, summing counts and taking newest last_used_at. Empty prefix returns the most recently used tags; non-empty prefix ranks prefix matches then nested-segment prefix matches with ties broken by count, capped at 8 rows.
+         * List merged Workspace-wide tags across Notes, Tasks, and Drive
+         * @description Case-insensitively merges Notes, Task, and Drive tags for the authenticated Workspace, summing counts and taking newest last_used_at. Empty prefix returns the most recently used tags; non-empty prefix ranks prefix matches then nested-segment prefix matches with ties broken by count, capped at 8 rows.
          */
         get: operations["listSharedTags"];
         put?: never;
@@ -6089,6 +6146,17 @@ export interface components {
              */
             count: number;
         };
+        BulkTagResult: {
+            /** @description Eligible Drive items with refreshed tags in request order. */
+            items: components["schemas"]["Item"][];
+            /** @description Selected Note Folder Markdown item IDs skipped because they are owned by Notes. */
+            skipped_item_ids?: string[] | null;
+            /**
+             * Format: int64
+             * @description Number of items whose explicit tags changed.
+             */
+            updated_count: number;
+        };
         BulkTasksInputBody: {
             /**
              * @description Bulk action to apply (move, priority, due_date, tag, archive, delete).
@@ -6128,6 +6196,16 @@ export interface components {
              * @description Number of target Tasks modified.
              */
             updated_count: number;
+        };
+        BulkUpdateDriveItemTagsInputBody: {
+            /** @description Explicit Drive tags to add to each selected item (up to 50 distinct tags per item). */
+            add?: string[] | null;
+            /** @description 1 to 100 Drive item IDs to update atomically. */
+            item_ids: string[] | null;
+            /** @description Explicit Drive tags to remove from each selected item. */
+            remove?: string[] | null;
+            /** @description Allow indexed items shown only when hidden files are included. */
+            show_hidden?: boolean;
         };
         CalendarEmptyTrashOutputBody: {
             /** Format: int64 */
@@ -7276,6 +7354,23 @@ export interface components {
             preview_tools?: components["schemas"]["PreviewToolCapabilities"];
             read_only: boolean;
         };
+        DriveTag: {
+            /**
+             * Format: int64
+             * @description Distinct active Drive items with this tag or one of its descendants.
+             */
+            count: number;
+            /** @description Normalized tag path without a leading hash. */
+            path: string;
+        };
+        DriveTagList: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["DriveTag"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+        };
         DriveTrashImpactInputBody: {
             /** @description Drive item IDs in the current Workspace. */
             item_ids: string[] | null;
@@ -7305,7 +7400,11 @@ export interface components {
             updated_at?: string;
         };
         DriveUploadResult: {
+            /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
+            content_tags?: string[] | null;
             etag: string;
+            /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
+            explicit_tags?: string[] | null;
             /** @description Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only. */
             has_subfolders?: boolean;
             /** @description Item is shown only when hidden files are included. */
@@ -7332,6 +7431,8 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             starred: boolean;
+            /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
+            tags?: string[] | null;
         };
         DuplicateCalendarEventRequest: {
             calendar_id: string;
@@ -7632,6 +7733,10 @@ export interface components {
             s3?: components["schemas"]["WorkspaceS3View"];
         };
         Item: {
+            /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
+            content_tags?: string[] | null;
+            /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
+            explicit_tags?: string[] | null;
             /** @description Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only. */
             has_subfolders?: boolean;
             /** @description Item is shown only when hidden files are included. */
@@ -7658,6 +7763,8 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             starred: boolean;
+            /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
+            tags?: string[] | null;
         };
         ItemLinkResolution: {
             /** @description Resolved Mail Account ID. */
@@ -7710,6 +7817,14 @@ export interface components {
             title: string;
             /** @description iCalendar UID of the event. */
             uid?: string;
+        };
+        ItemTags: {
+            /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
+            content_tags: string[];
+            /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
+            explicit_tags: string[];
+            /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
+            tags: string[];
         };
         JobResponseBody: {
             /**
@@ -9096,6 +9211,10 @@ export interface components {
             username?: string;
         };
         NoteAttachment: {
+            /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
+            content_tags?: string[] | null;
+            /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
+            explicit_tags?: string[] | null;
             /** @description Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only. */
             has_subfolders?: boolean;
             /** @description Item is shown only when hidden files are included. */
@@ -9122,6 +9241,8 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             starred: boolean;
+            /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
+            tags?: string[] | null;
             /** @description Shortest unambiguous wikilink target for an item ID, if it can be represented in wiki syntax. */
             wiki_target?: string;
         };
@@ -10148,6 +10269,10 @@ export interface components {
             name: string;
         };
         RenameResult: {
+            /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
+            content_tags?: string[] | null;
+            /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
+            explicit_tags?: string[] | null;
             /** @description Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only. */
             has_subfolders?: boolean;
             /** @description Item is shown only when hidden files are included. */
@@ -10175,6 +10300,8 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             starred: boolean;
+            /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
+            tags?: string[] | null;
         };
         RenewInviteInputBody: {
             /** @description Whether to email the renewed invite link when outbound SMTP is configured. Defaults to true when SMTP is configured. */
@@ -10644,6 +10771,10 @@ export interface components {
              */
             layout: "default" | "list" | "grid";
         };
+        SetDriveItemTagsInputBody: {
+            /** @description Whole-list replacement of explicit Drive tags (case-folded, leading # stripped, up to 50 distinct tags). Pass an empty array to clear explicit tags. */
+            tags: string[] | null;
+        };
         SetDriveStarsInputBody: {
             item_ids: string[] | null;
             show_hidden?: boolean;
@@ -10764,12 +10895,17 @@ export interface components {
         SharedTag: {
             /**
              * Format: int64
-             * @description Summed count of eligible Notes and active Tasks carrying this tag or a descendant.
+             * @description Summed count of eligible Notes, active Tasks, and active Drive items carrying this tag or a descendant.
              */
             count: number;
             /**
+             * Format: int64
+             * @description Count of active Drive items carrying this tag or a descendant.
+             */
+            drive_count: number;
+            /**
              * Format: date-time
-             * @description Newest timestamp when a Note or Task carrying this tag was updated.
+             * @description Newest timestamp when a Note, Task, or Drive item carrying this tag was updated.
              */
             last_used_at?: string;
             /**
@@ -22525,6 +22661,86 @@ export interface operations {
             };
         };
     };
+    bulkUpdateDriveItemTags: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkUpdateDriveItemTagsInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    "X-Outpost-Latest-Seq"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkTagResult"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     transferDriveItems: {
         parameters: {
             query?: never;
@@ -23788,6 +24004,92 @@ export interface operations {
             };
         };
     };
+    setDriveItemTags: {
+        parameters: {
+            query?: {
+                /** @description Allow an indexed item shown only when hidden files are included. */
+                show_hidden?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Type-prefixed Drive item ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetDriveItemTagsInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    "X-Outpost-Latest-Seq"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ItemTags"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getDriveItemThumbnail: {
         parameters: {
             query?: {
@@ -24152,6 +24454,60 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDriveTags: {
+        parameters: {
+            query?: {
+                /** @description Tag ordering: name (alphabetical path) or count (most-used descending, tie-broken alphabetically by path). */
+                sort?: "name" | "count";
+                /** @description Opaque pagination cursor. */
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriveTagList"];
                 };
             };
             /** @description Unprocessable Entity */

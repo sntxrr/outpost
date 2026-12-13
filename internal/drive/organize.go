@@ -97,7 +97,15 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 			if _, err := liveItem(parent, row); err != nil {
 				return err
 			}
-			unchanged = itemView(row)
+			item, err := itemWithStar(ctx, m.queries, row)
+			if err != nil {
+				return err
+			}
+			batch := []Item{item}
+			if err := s.attachDriveItemTagsTx(ctx, m.queries, workspaceID, batch); err != nil {
+				return err
+			}
+			unchanged = batch[0]
 			return nil
 		}
 		if updateLinks {

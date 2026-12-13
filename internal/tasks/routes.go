@@ -617,10 +617,10 @@ func RegisterRoutes(deps RouteDeps) {
 		"listSharedTags",
 		http.MethodGet,
 		"/api/v1/tags",
-		"List merged Workspace-wide tags across Notes and Tasks",
+		"List merged Workspace-wide tags across Notes, Tasks, and Drive",
 		"Tags",
 	)
-	sharedTagsOp.Description = "Case-insensitively merges Notes and Task tags for the authenticated Workspace, summing counts and taking newest last_used_at. Empty prefix returns the most recently used tags; non-empty prefix ranks prefix matches then nested-segment prefix matches with ties broken by count, capped at 8 rows."
+	sharedTagsOp.Description = "Case-insensitively merges Notes, Task, and Drive tags for the authenticated Workspace, summing counts and taking newest last_used_at. Empty prefix returns the most recently used tags; non-empty prefix ranks prefix matches then nested-segment prefix matches with ties broken by count, capped at 8 rows."
 	sharedTagsOp.Errors = []int{400, 401, 403, 422, 500, 503}
 	huma.Register(deps.AuthedAPI, sharedTagsOp, func(ctx context.Context, in *listSharedTagsInput) (*sharedTagsOutput, error) {
 		svc, principal, err := requireTasksService(ctx, deps)

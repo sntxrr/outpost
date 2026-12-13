@@ -13,7 +13,7 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 	t.Parallel()
 	f := newIsolationFixture(t)
 
-	// Alice has both a Note and a Task with private tags + a shared tag name.
+	// Alice has a Note, a Task, and a Drive file with private tags + a shared tag name.
 	aliceNote := createNoteHTTP(t, f, map[string]any{
 		"name":    "Alice Secret.md",
 		"content": "# Alice\n\n#alicesecret/note #common\n",
@@ -22,9 +22,12 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 		"title": "Alice private tagged task",
 		"tags":  []string{"alicesecret/task", "common"},
 	})
+	aliceDrive := successfulUpload(t, f, "", "alice-secret.txt", []byte("alice drive"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, aliceDrive.ID, []string{"alicesecret/drive", "common"}, false)
 
-	// Bob has his own Note and Task with private tags + same "common" tag name.
-	bobNote := createNoteHTTP(t, isolationFixture{ti: f.ti, aliceCookie: f.bobCookie}, map[string]any{
+	// Bob has his own Note, Task, and Drive file with private tags + same "common" tag name.
+	bobFixture := isolationFixture{ti: f.ti, aliceCookie: f.bobCookie}
+	bobNote := createNoteHTTP(t, bobFixture, map[string]any{
 		"name":    "Bob Secret.md",
 		"content": "# Bob\n\n#bobsecret/note #common\n",
 	}, nil)
@@ -32,9 +35,12 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 		"title": "Bob private tagged task",
 		"tags":  []string{"bobsecret/task", "common"},
 	})
+	bobDrive := successfulUpload(t, bobFixture, "", "bob-secret.txt", []byte("bob drive"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.bobCookie, bobDrive.ID, []string{"bobsecret/drive", "common"}, false)
 
-	// Admin has her own Note and Task with private tags + same "common" tag name.
-	adminNote := createNoteHTTP(t, isolationFixture{ti: f.ti, aliceCookie: f.adminCookie}, map[string]any{
+	// Admin has her own Note, Task, and Drive file with private tags + same "common" tag name.
+	adminFixture := isolationFixture{ti: f.ti, aliceCookie: f.adminCookie}
+	adminNote := createNoteHTTP(t, adminFixture, map[string]any{
 		"name":    "Admin Secret.md",
 		"content": "# Admin\n\n#adminsecret/note #common\n",
 	}, nil)
@@ -42,35 +48,46 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 		"title": "Admin private tagged task",
 		"tags":  []string{"adminsecret/task", "common"},
 	})
+	adminDrive := successfulUpload(t, adminFixture, "", "admin-secret.txt", []byte("admin drive"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.adminCookie, adminDrive.ID, []string{"adminsecret/drive", "common"}, false)
 
 	status, tokens := oauthPost(t, f.ti, "token", oauthCode(t, f.ti, f.bobCookie, "workspace:read"))
 	if status != http.StatusOK || tokens.Access == "" {
 		t.Fatalf("OAuth token exchange status %d", status)
 	}
 
-	// Capture an Alice sort=count Note tags cursor so we can verify cross-workspace rejection.
+	// Capture Alice's sort=count cursors for Notes and Drive tags so we can verify cross-workspace rejection.
 	resp, body := doJSONReq(t, f.ti, http.MethodGet, notesBasePath+"/tags?sort=count&limit=1", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	aliceNoteTagsPage := decodeIsolation[drive.NoteTagList](t, body)
 	if aliceNoteTagsPage.NextCursor == nil {
 		t.Fatalf("expected Alice sort=count next_cursor, got %+v", aliceNoteTagsPage)
 	}
+	aliceDriveTagsPage := listDriveTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"sort": {"count"}, "limit": {"1"}})
+	if aliceDriveTagsPage.NextCursor == nil {
+		t.Fatalf("expected Alice drive sort=count next_cursor, got %+v", aliceDriveTagsPage)
+	}
+	aliceDriveNamePage := listDriveTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"sort": {"name"}, "limit": {"1"}})
+	if aliceDriveNamePage.NextCursor == nil {
+		t.Fatalf("expected Alice drive sort=name next_cursor, got %+v", aliceDriveNamePage)
+	}
 
 	callers := []struct {
-		name           string
-		cookie         *http.Cookie
-		headers        map[string]string
-		wantTaskID     string
-		wantNoteID     string
-		wantOwnTag     string
-		wantOwnNoteTag string
-		wantCommonCnt  int64
-		forbiddenTags  []string
+		name            string
+		cookie          *http.Cookie
+		headers         map[string]string
+		wantTaskID      string
+		wantNoteID      string
+		wantOwnTag      string
+		wantOwnNoteTag  string
+		wantOwnDriveTag string
+		wantCommonCnt   int64
+		forbiddenTags   []string
 	}{
-		{"Alice session", f.aliceCookie, nil, aliceTask.ID, aliceNote.ID, "alicesecret/task", "alicesecret/note", 2, []string{"bobsecret", "bobsecret/note", "bobsecret/task", "adminsecret", "adminsecret/note", "adminsecret/task"}},
-		{"Bob session", f.bobCookie, nil, bobTask.ID, bobNote.ID, "bobsecret/task", "bobsecret/note", 2, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "adminsecret", "adminsecret/note", "adminsecret/task"}},
-		{"Bob Bearer", nil, bearer(tokens.Access), bobTask.ID, bobNote.ID, "bobsecret/task", "bobsecret/note", 2, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "adminsecret", "adminsecret/note", "adminsecret/task"}},
-		{"Admin session", f.adminCookie, nil, adminTask.ID, adminNote.ID, "adminsecret/task", "adminsecret/note", 2, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "bobsecret", "bobsecret/note", "bobsecret/task"}},
+		{"Alice session", f.aliceCookie, nil, aliceTask.ID, aliceNote.ID, "alicesecret/task", "alicesecret/note", "alicesecret/drive", 3, []string{"bobsecret", "bobsecret/note", "bobsecret/task", "bobsecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
+		{"Bob session", f.bobCookie, nil, bobTask.ID, bobNote.ID, "bobsecret/task", "bobsecret/note", "bobsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
+		{"Bob Bearer", nil, bearer(tokens.Access), bobTask.ID, bobNote.ID, "bobsecret/task", "bobsecret/note", "bobsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "adminsecret", "adminsecret/note", "adminsecret/task", "adminsecret/drive"}},
+		{"Admin session", f.adminCookie, nil, adminTask.ID, adminNote.ID, "adminsecret/task", "adminsecret/note", "adminsecret/drive", 3, []string{"alicesecret", "alicesecret/note", "alicesecret/task", "alicesecret/drive", "bobsecret", "bobsecret/note", "bobsecret/task", "bobsecret/drive"}},
 	}
 
 	for _, caller := range callers {
@@ -88,8 +105,8 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 				}
 				if item.Path == "common" {
 					foundCommon = true
-					if item.Count != caller.wantCommonCnt {
-						t.Fatalf("common tag count for %s = %d, want %d", caller.name, item.Count, caller.wantCommonCnt)
+					if item.Count != caller.wantCommonCnt || item.DriveCount != 1 {
+						t.Fatalf("common tag counts for %s = (count=%d, drive=%d), want (count=%d, drive=1)", caller.name, item.Count, item.DriveCount, caller.wantCommonCnt)
 					}
 				}
 			}
@@ -178,6 +195,33 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 			if len(noteList.Items) != 1 || noteList.Items[0].ID != caller.wantNoteID {
 				t.Fatalf("GET /api/v1/notes?%s for %s = %+v, want only %s", multiTagQuery, caller.name, noteList, caller.wantNoteID)
 			}
+			// 3d. GET /api/v1/drive/tags (sort=count and sort=name) only exposes caller's own Drive tags and rejects foreign cursors.
+			for _, sortMode := range []string{"count", "name"} {
+				driveTags := listDriveTagsHTTP(t, f, caller.cookie, caller.headers, url.Values{"sort": {sortMode}})
+				seenOwnDriveTag := false
+				for _, dt := range driveTags.Items {
+					if dt.Path == caller.wantOwnDriveTag {
+						seenOwnDriveTag = true
+					}
+					if dt.Path == "common" && dt.Count != 1 {
+						t.Fatalf("GET /api/v1/drive/tags?sort=%s common count for %s = %d, want 1", sortMode, caller.name, dt.Count)
+					}
+					for _, bad := range caller.forbiddenTags {
+						if dt.Path == bad {
+							t.Fatalf("GET /api/v1/drive/tags?sort=%s leaked foreign tag %q to %s", sortMode, bad, caller.name)
+						}
+					}
+				}
+				if !seenOwnDriveTag {
+					t.Fatalf("GET /api/v1/drive/tags?sort=%s missing own tag %q for %s: %+v", sortMode, caller.wantOwnDriveTag, caller.name, driveTags.Items)
+				}
+			}
+			if caller.wantNoteID != aliceNote.ID {
+				resp, body = doJSONReq(t, f.ti, http.MethodGet, driveTagsPath+"?sort=count&cursor="+url.QueryEscape(*aliceDriveTagsPage.NextCursor), nil, caller.cookie, caller.headers)
+				assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+				resp, body = doJSONReq(t, f.ti, http.MethodGet, driveTagsPath+"?sort=name&cursor="+url.QueryEscape(*aliceDriveNamePage.NextCursor), nil, caller.cookie, caller.headers)
+				assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+			}
 		})
 	}
 
@@ -194,5 +238,19 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 	}
 	if got := getTaskHTTP(t, f, f.bobCookie, bobTask.ID); len(got.Tags) != 2 {
 		t.Fatalf("failed mixed bulk tag mutated Bob's task tags: %v", got.Tags)
+	}
+
+	// 5. Bulk Drive tag mutation with mixed/foreign Drive item IDs returns 404 without mutating either item.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveBulkTagsPath, map[string]any{
+		"item_ids": []string{bobDrive.ID, aliceDrive.ID},
+		"add":      []string{"injected-drive"},
+	}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+
+	if got := getDriveItem(t, f.ti, f.aliceCookie, aliceDrive.ID); len(got.Tags) != 2 {
+		t.Fatalf("foreign bulk Drive tag mutated Alice's item tags: %v", got.Tags)
+	}
+	if got := getDriveItem(t, f.ti, f.bobCookie, bobDrive.ID); len(got.Tags) != 2 {
+		t.Fatalf("failed mixed bulk Drive tag mutated Bob's item tags: %v", got.Tags)
 	}
 }

@@ -429,3 +429,89 @@ func TestTasksTagsCRUDFilterBulkAndCrossPillarSearch(t *testing.T) {
 		t.Fatalf("in:archive tag:work = %+v, want %s", archTagRes.Items, tWorkQ2.ID)
 	}
 }
+
+func TestSharedTagsMergesDriveCountsAndLastUsedAt(t *testing.T) {
+	t.Parallel()
+	// Start the fake clock 24h ahead of host wall-clock so newly created Notes
+	// files on disk have strictly older mtimes than Task and Drive tag writes.
+	start := time.Now().UTC().Truncate(time.Second).Add(24 * time.Hour)
+	f := newSingleUserFixture(t, testutil.WithStartTime(start))
+
+	// Note with #Project/Outpost and #Shared.
+	createNoteHTTP(t, f, map[string]any{
+		"name":    "Shared Brief.md",
+		"content": "# Shared Brief\n\n#Project/Outpost #Shared\n",
+	}, nil)
+
+	// Task at +1m with #project/outpost and #shared.
+	f.ti.Clock.Set(start.Add(1 * time.Minute))
+	createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title": "Task milestone",
+		"tags":  []string{"project/outpost", "shared"},
+	})
+
+	// Drive file + Drive folder at +2m with #Project/Outpost, #Shared, and #DriveLatest.
+	f.ti.Clock.Set(start.Add(2 * time.Minute))
+	driveFile := successfulUpload(t, f, "", "deck.pdf", []byte("%PDF-1.4\n"), nil).Item
+	driveFolder := driveCreateFolder(t, f, "", "Client Assets", nil)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, driveFile.ID, []string{"#Project/Outpost", "SHARED", "drive-latest"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, driveFolder.ID, []string{"shared"}, false)
+
+	// Trashed Drive file at +3m must NOT contribute to active counts or last_used_at.
+	f.ti.Clock.Set(start.Add(3 * time.Minute))
+	trashedDrive := successfulUpload(t, f, "", "old.txt", []byte("old"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, trashedDrive.ID, []string{"trashed-drive-only", "shared"}, false)
+	trashDriveSelection(t, f, trashedDrive.ID)
+
+	// 1. Empty-prefix MRU puts the newest Drive tags at +2m first and excludes trashed Drive tags.
+	mru := listSharedTagsHTTP(t, f, f.aliceCookie, nil, nil)
+	for _, item := range mru.Items {
+		if item.Path == "trashed-drive-only" {
+			t.Fatalf("trashed Drive tag leaked into GET /api/v1/tags: %+v", item)
+		}
+	}
+	wantDriveTS := start.Add(2 * time.Minute)
+	if len(mru.Items) == 0 || mru.Items[0].LastUsedAt == nil || !mru.Items[0].LastUsedAt.Equal(wantDriveTS) {
+		t.Fatalf("top MRU shared tag = %+v, want last_used_at=%v", mru.Items, wantDriveTS)
+	}
+
+	// 2. Case-insensitive merge across Notes + Tasks + Drive:
+	// "shared" = 1 Note + 1 Task + 2 Drive (file + folder) = 4, newest timestamp = +2m (from Drive).
+	sharedRes := listSharedTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"prefix": {"#SHARED"}})
+	if len(sharedRes.Items) != 1 {
+		t.Fatalf("prefix=#SHARED = %+v, want 1 item", sharedRes.Items)
+	}
+	gotShared := sharedRes.Items[0]
+	if gotShared.Path != "shared" || gotShared.NoteCount != 1 || gotShared.TaskCount != 1 || gotShared.DriveCount != 2 || gotShared.Count != 4 {
+		t.Fatalf("merged shared tag = %+v, want note=1 task=1 drive=2 count=4", gotShared)
+	}
+	if gotShared.LastUsedAt == nil || !gotShared.LastUsedAt.Equal(wantDriveTS) {
+		t.Fatalf("merged shared last_used_at = %v, want %v", gotShared.LastUsedAt, wantDriveTS)
+	}
+
+	// 3. Nested-segment match "out" finds "project/outpost" with 1 Note + 1 Task + 1 Drive = 3.
+	outRes := listSharedTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"prefix": {"out"}})
+	if len(outRes.Items) != 1 || outRes.Items[0].Path != "project/outpost" ||
+		outRes.Items[0].NoteCount != 1 || outRes.Items[0].TaskCount != 1 || outRes.Items[0].DriveCount != 1 || outRes.Items[0].Count != 3 {
+		t.Fatalf("prefix=out = %+v, want project/outpost (1+1+1=3)", outRes.Items)
+	}
+
+	// 4. Restoring the trashed Drive file brings its tag back into GET /api/v1/tags.
+	restoreDriveItem(t, f, trashedDrive.ID)
+	restoredRes := listSharedTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"prefix": {"trashed-drive-only"}})
+	if len(restoredRes.Items) != 1 || restoredRes.Items[0].DriveCount != 1 || restoredRes.Items[0].Count != 1 {
+		t.Fatalf("restored Drive tag missing from GET /api/v1/tags: %+v", restoredRes.Items)
+	}
+
+	// 5. GET /api/v1/notes/tags and GET /api/v1/tasks/tags remain strictly scoped (no Drive-only tags).
+	for _, nt := range listNoteTagsHTTP(t, f, f.aliceCookie).Items {
+		if nt.Path == "drive-latest" {
+			t.Fatalf("Drive-only tag leaked into GET /api/v1/notes/tags: %+v", nt)
+		}
+	}
+	for _, tt := range listTaskTagsHTTP(t, f, f.aliceCookie, nil).Items {
+		if tt.Path == "drive-latest" {
+			t.Fatalf("Drive-only tag leaked into GET /api/v1/tasks/tags: %+v", tt)
+		}
+	}
+}

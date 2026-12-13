@@ -12,6 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/text/unicode/norm"
+
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -386,6 +389,18 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 	var changes []wsync.Change
 	var embeddingsDirty bool
 	for _, op := range m.applied {
+		var sourceExplicitTags map[string][]string
+		var copyNowStr string
+		if op.move == nil && len(op.entries) > 0 && op.entries[0].sourceRelPath != "" {
+			var err error
+			sourceExplicitTags, err = s.loadSourceExplicitTagsForCopyTx(ctx, q, m.workspaceID, op.entries[0].sourceRelPath)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if len(sourceExplicitTags) > 0 {
+				copyNowStr = db.FormatTime(s.clock.Now())
+			}
+		}
 		target := op.entries[0].relPath
 		if !op.entries[0].preserveIdentity && op.trashTransition != trashMoving {
 			removed, err := s.removeStaleSubtree(ctx, q, m.workspaceID, target)
@@ -422,6 +437,11 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 			if err != nil {
 				return nil, nil, false, err
 			}
+			if srcTags := sourceExplicitTags[norm.NFC.String(found.sourceRelPath)]; len(srcTags) > 0 {
+				if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, m.workspaceID, row.ID, DriveTagSourceExplicit, srcTags, copyNowStr); err != nil {
+					return nil, nil, false, err
+				}
+			}
 			if found.noteMetadata != nil {
 				_, dirty, err := s.writeNoteMetadataTx(ctx, q, m.workspaceID, row.ID, noteMetadataContentVersion(found), *found.noteMetadata)
 				if err != nil {
@@ -436,6 +456,9 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 				items = append(items, itemView(row))
 			}
 		}
+	}
+	if err := s.attachDriveItemTagsTx(ctx, q, m.workspaceID, items); err != nil {
+		return nil, nil, false, err
 	}
 	return items, changes, embeddingsDirty, nil
 }
