@@ -34,7 +34,44 @@
   .section-layout-content { @apply grid min-w-0 content-start gap-4 p-4; }
   .section-layout-back { display: none; }
 
+  /* Viewport-bound sections (such as Admin Logs) lock the workspace frame to
+     100dvh so an inner scroll viewport owns vertical scrolling alone. */
+  .workspace:has(.section-layout[data-fit-viewport="true"]) {
+    block-size: 100dvh;
+  }
+  .workspace:has(.section-layout[data-fit-viewport="true"]) .workspace-main {
+    min-block-size: 0;
+  }
+  .workspace:has(.section-layout[data-fit-viewport="true"]) .workspace-main > .shell-notice {
+    flex-shrink: 0;
+  }
+  .section-layout[data-fit-viewport="true"] {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .section-layout[data-fit-viewport="true"] > .section-layout-nav {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+  }
+  .section-layout[data-fit-viewport="true"] > .section-layout-nav > .section-layout-nav-list {
+    position: static;
+    max-block-size: 100%;
+    min-block-size: 0;
+  }
+  .section-layout[data-fit-viewport="true"] > .section-layout-content {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+  }
+  .section-layout[data-fit-viewport="true"] > .section-layout-content > .section-layout-back {
+    align-self: flex-start;
+    flex-shrink: 0;
+  }
+
   @media (width < 768px) {
+    .workspace:has(.section-layout[data-fit-viewport="true"]) {
+      grid-template-rows: auto minmax(0, 1fr) auto;
+    }
     .section-layout { grid-template-columns: minmax(0, 1fr); }
     .section-layout[data-view="list"] .section-layout-content,
     .section-layout[data-view="section"] .section-layout-nav { display: none; }
