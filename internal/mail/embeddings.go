@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -17,7 +16,7 @@ import (
 const (
 	// maxMailEmbeddingBodyBytes matches mail_fts's 256 KiB plain-text body cap
 	// so unusually large plain-text dumps do not explode embedding chunk counts.
-	maxMailEmbeddingBodyBytes = 256 * 1024
+	maxMailEmbeddingBodyBytes = embeddings.MaxMailEmbeddingBodyBytes
 
 	// wakeEmbeddingsTimeout bounds the best-effort post-commit WakeDirtyWorker
 	// call so a cancelled request context does not drop a wake signal.
@@ -28,9 +27,12 @@ const (
 // SQL triggers in 00110_mail_embedding_triggers.sql so backfill listing,
 // startup unembedded checks, and trigger firing agree on eligibility.
 const mailEmbeddingsEligibleTextSQL = `(
-	trim(m.subject, ' ' || char(9) || char(10) || char(13)) <> ''
-	OR (m.text_body <> '' AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) <> '')
-	OR trim(m.snippet, ' ' || char(9) || char(10) || char(13)) <> ''
+	m.body_fetched = 1
+	AND (
+		trim(m.subject, ' ' || char(9) || char(10) || char(13)) <> ''
+		OR (m.text_body <> '' AND trim(m.text_body, ' ' || char(9) || char(10) || char(13)) <> '')
+		OR trim(m.snippet, ' ' || char(9) || char(10) || char(13)) <> ''
+	)
 )`
 
 // SetEmbeddings attaches the optional runtime embeddings service so body-store
@@ -82,31 +84,33 @@ func (p *mailEmbeddingsProvider) Kind() embeddings.ItemKind {
 
 // FetchText returns the canonical embedding text for one cached Mail message:
 // subject plus stored text_body (falling back to snippet when text_body is
-// empty). Draft messages and messages in Drafts folders return eligible=false.
+// empty). Headers-only messages (body_fetched = 0), draft messages, and
+// messages in Drafts folders return eligible=false.
 func (p *mailEmbeddingsProvider) FetchText(ctx context.Context, workspaceID, itemID string) (string, bool, error) {
 	if p == nil || p.store == nil || workspaceID == "" || itemID == "" {
 		return "", false, nil
 	}
 	var (
-		subject    string
-		textBody   string
-		snippet    string
-		isDraft    int64
-		folderRole string
+		subject     string
+		textBody    string
+		snippet     string
+		bodyFetched int64
+		isDraft     int64
+		folderRole  string
 	)
 	err := p.store.Reader().QueryRowContext(ctx, `
-		SELECT m.subject, m.text_body, m.snippet, m.is_draft, f.role
+		SELECT m.subject, m.text_body, m.snippet, m.body_fetched, m.is_draft, f.role
 		FROM mail_messages m
 		JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 		WHERE m.workspace_id = ? AND m.id = ?
-	`, workspaceID, itemID).Scan(&subject, &textBody, &snippet, &isDraft, &folderRole)
+	`, workspaceID, itemID).Scan(&subject, &textBody, &snippet, &bodyFetched, &isDraft, &folderRole)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("mail: fetch embedding text: %w", err)
 	}
-	if isDraft != 0 || folderRole == RoleDrafts {
+	if bodyFetched == 0 || isDraft != 0 || folderRole == RoleDrafts {
 		return "", false, nil
 	}
 	text, ok := formatMailEmbeddingText(subject, textBody, snippet)
@@ -223,24 +227,7 @@ func (p *mailEmbeddingsProvider) HasUnembeddedItems(ctx context.Context, indexID
 }
 
 func formatMailEmbeddingText(subject, textBody, snippet string) (string, bool) {
-	cleanSubject := strings.TrimSpace(embeddings.SanitizeUTF8(subject))
-	body := strings.TrimSpace(embeddings.SanitizeUTF8(textBody))
-	if body == "" {
-		body = strings.TrimSpace(embeddings.SanitizeUTF8(snippet))
-	}
-	if len(body) > maxMailEmbeddingBodyBytes {
-		body = strings.TrimSpace(truncateUTF8Bytes(body, maxMailEmbeddingBodyBytes))
-	}
-	switch {
-	case cleanSubject != "" && body != "":
-		return cleanSubject + "\n\n" + body, true
-	case cleanSubject != "":
-		return cleanSubject, true
-	case body != "":
-		return body, true
-	default:
-		return "", false
-	}
+	return embeddings.FormatMailEmbeddingText(subject, textBody, snippet)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

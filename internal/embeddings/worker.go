@@ -205,14 +205,15 @@ func (s *Service) processItemBatch(
 		}
 		if p.purgedOrSkip {
 			if isDirty {
-				removed, err := s.store.CompleteDirtyItem(ctx, it.WorkspaceID, it.Kind, it.ItemID, it.DirtySeq)
+				state, err := s.store.CompleteDirtyItem(ctx, it.WorkspaceID, it.Kind, it.ItemID, it.DirtySeq)
 				if err != nil {
 					return outcome, err
 				}
-				if removed {
-					outcome.skipped++
-				} else {
+				switch state {
+				case DirtyCompleteRequeued:
 					outcome.requeued++
+				default:
+					outcome.skipped++
 				}
 			} else {
 				outcome.skipped++
@@ -347,14 +348,18 @@ func (s *Service) processItemBatch(
 			continue
 		}
 		if isDirty {
-			removed, err := s.store.CompleteDirtyItem(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.item.DirtySeq)
+			state, err := s.store.CompleteDirtyItem(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.item.DirtySeq)
 			if err != nil {
 				return outcome, err
 			}
-			if removed {
+			switch state {
+			case DirtyCompleteDeleted:
 				outcome.embedded++
-			} else {
+			case DirtyCompleteRequeued:
 				outcome.requeued++
+			case DirtyCompleteMissing:
+				// Concurrently purged while embedding was in flight; not requeued.
+				outcome.skipped++
 			}
 		} else {
 			outcome.embedded++

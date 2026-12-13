@@ -1,19 +1,22 @@
 -- +goose Up
 -- Gated SQLite triggers on mail_messages and mail_folders that enqueue dirty
--- items into embedding_dirty_items whenever a non-draft message with indexable
--- text is inserted or its text_body, snippet, or subject changes, while
--- writing zero dirty rows when embeddings are disabled
--- (embedding_runtime_state.enabled != 1). Transitions into Drafts purge
--- existing embedding_item_refs and pending dirty rows immediately (even when
--- embeddings are disabled); transitions out of Drafts enqueue dirty items when
--- enabled. Covers IMAP sync, local-copy prefetch, on-demand open, POP3
--- download, local sent copies, flag/folder transitions, and future text-archive
+-- items into embedding_dirty_items whenever a non-draft message with a fetched
+-- body (body_fetched = 1) and indexable text is inserted or its body_fetched,
+-- text_body, snippet, or subject changes, while writing zero dirty rows when
+-- embeddings are disabled (embedding_runtime_state.enabled != 1) or when a
+-- message is headers-only (body_fetched = 0, including opt-out purge resets
+-- transitioning body_fetched 1 -> 0). Transitions into Drafts purge existing
+-- embedding_item_refs and pending dirty rows immediately (even when embeddings
+-- are disabled); transitions out of Drafts enqueue dirty items when enabled
+-- and body_fetched = 1. Covers IMAP sync, local-copy prefetch, on-demand open,
+-- POP3 download, local sent copies, flag/folder transitions, and text-archive
 -- writes automatically.
 
 -- +goose StatementBegin
 CREATE TRIGGER mark_mail_embedding_dirty_insert
 AFTER INSERT ON mail_messages
 WHEN (SELECT enabled FROM embedding_runtime_state WHERE id = 1) = 1
+  AND NEW.body_fetched = 1
   AND NEW.is_draft = 0
   AND (
       trim(NEW.subject, ' ' || char(9) || char(10) || char(13)) <> ''
@@ -43,11 +46,13 @@ END;
 
 -- +goose StatementBegin
 CREATE TRIGGER mark_mail_embedding_dirty_update
-AFTER UPDATE OF text_body, snippet, subject ON mail_messages
+AFTER UPDATE OF body_fetched, text_body, snippet, subject ON mail_messages
 WHEN (SELECT enabled FROM embedding_runtime_state WHERE id = 1) = 1
+  AND NEW.body_fetched = 1
   AND NEW.is_draft = 0
   AND (
-      OLD.text_body IS NOT NEW.text_body
+      OLD.body_fetched IS NOT NEW.body_fetched
+      OR OLD.text_body IS NOT NEW.text_body
       OR OLD.snippet IS NOT NEW.snippet
       OR OLD.subject IS NOT NEW.subject
   )
@@ -55,9 +60,14 @@ WHEN (SELECT enabled FROM embedding_runtime_state WHERE id = 1) = 1
       trim(NEW.subject, ' ' || char(9) || char(10) || char(13)) <> ''
       OR (NEW.text_body <> '' AND trim(NEW.text_body, ' ' || char(9) || char(10) || char(13)) <> '')
       OR trim(NEW.snippet, ' ' || char(9) || char(10) || char(13)) <> ''
-      OR trim(OLD.subject, ' ' || char(9) || char(10) || char(13)) <> ''
-      OR (OLD.text_body <> '' AND trim(OLD.text_body, ' ' || char(9) || char(10) || char(13)) <> '')
-      OR trim(OLD.snippet, ' ' || char(9) || char(10) || char(13)) <> ''
+      OR (
+          OLD.body_fetched = 1
+          AND (
+              trim(OLD.subject, ' ' || char(9) || char(10) || char(13)) <> ''
+              OR (OLD.text_body <> '' AND trim(OLD.text_body, ' ' || char(9) || char(10) || char(13)) <> '')
+              OR trim(OLD.snippet, ' ' || char(9) || char(10) || char(13)) <> ''
+          )
+      )
   )
   AND EXISTS (
       SELECT 1 FROM mail_folders f
@@ -118,6 +128,7 @@ CREATE TRIGGER mark_mail_embedding_dirty_undraft
 AFTER UPDATE OF is_draft, folder_id ON mail_messages
 WHEN (SELECT enabled FROM embedding_runtime_state WHERE id = 1) = 1
   AND (OLD.is_draft <> NEW.is_draft OR OLD.folder_id <> NEW.folder_id)
+  AND NEW.body_fetched = 1
   AND NEW.is_draft = 0
   AND (
       OLD.is_draft = 1
@@ -200,6 +211,7 @@ BEGIN
     FROM mail_messages m
     WHERE m.workspace_id = NEW.workspace_id
       AND m.folder_id = NEW.id
+      AND m.body_fetched = 1
       AND m.is_draft = 0
       AND (
           trim(m.subject, ' ' || char(9) || char(10) || char(13)) <> ''

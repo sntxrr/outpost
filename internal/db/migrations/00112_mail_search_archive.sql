@@ -10,14 +10,18 @@ ALTER TABLE mail_accounts
 ALTER TABLE mail_accounts
     ADD COLUMN search_all_mail_generation INTEGER NOT NULL DEFAULT 0 CHECK (search_all_mail_generation >= 0);
 
+-- 0 = none (regular cached, naturally aged-out, or headers-only message),
+-- 1 = archived unfetched message (body_fetched was 0 before archive backfill),
+-- 2 = archive-fetched text_body for an evicted HTML-only message (body_fetched was 1).
 ALTER TABLE mail_messages
-    ADD COLUMN archived_text INTEGER NOT NULL DEFAULT 0 CHECK (archived_text IN (0, 1));
+    ADD COLUMN archived_text INTEGER NOT NULL DEFAULT 0 CHECK (archived_text IN (0, 1, 2));
 
--- Partial index so batched opt-out purges scan only archived_text = 1 rows for
--- the target account in deterministic keyset order and shrink to zero once done.
+-- Partial index so batched opt-out purges and window-widening prefetch scan
+-- only archived_text <> 0 rows for the target account in deterministic keyset
+-- order and shrink to zero once done.
 CREATE INDEX idx_mail_messages_account_archived_text
     ON mail_messages (workspace_id, mail_account_id, id)
-    WHERE archived_text = 1;
+    WHERE archived_text <> 0;
 
 -- Separate backfill progress, saved cursor, daily IMAP download byte budget,
 -- and purge/re-backfill coordination state per Mail Account. Keeping this out

@@ -12,16 +12,16 @@ import (
 const clearArchivedMailMessageText = `-- name: ClearArchivedMailMessageText :execrows
 UPDATE mail_messages
 SET text_body = '',
-    snippet = '',
-    body_fetched = 0,
-    raw_blob_sha256 = '',
+    snippet = CASE WHEN archived_text = 1 THEN '' ELSE snippet END,
+    body_fetched = CASE WHEN archived_text = 1 THEN 0 ELSE body_fetched END,
+    raw_blob_sha256 = CASE WHEN archived_text = 1 THEN '' ELSE raw_blob_sha256 END,
     archived_text = 0,
     version = version + 1,
     updated_at = ?1
 WHERE workspace_id = ?2
   AND mail_account_id = ?3
   AND id = ?4
-  AND archived_text = 1
+  AND archived_text <> 0
 `
 
 type ClearArchivedMailMessageTextParams struct {
@@ -31,9 +31,10 @@ type ClearArchivedMailMessageTextParams struct {
 	ID            string `json:"id"`
 }
 
-// Resets ONLY archived_text = 1 rows back to headers-only, preserving all
-// headers, flags, folders, dates, and threading intact, and never touching
-// naturally aged-out or User-opened mail (archived_text = 0).
+// Resets archived_text = 1 rows back to headers-only and clears ONLY the
+// archive-fetched text_body for evicted HTML-only rows (archived_text = 2),
+// preserving all headers, flags, folders, dates, and threading intact, and
+// never touching naturally aged-out or User-opened mail (archived_text = 0).
 func (q *Queries) ClearArchivedMailMessageText(ctx context.Context, arg ClearArchivedMailMessageTextParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, clearArchivedMailMessageText,
 		arg.UpdatedAt,
@@ -53,7 +54,7 @@ SET archived_text = 0,
     updated_at = ?1
 WHERE workspace_id = ?2
   AND id = ?3
-  AND archived_text = 1
+  AND archived_text <> 0
 `
 
 type ClearMailMessageArchivedTextParams struct {
@@ -62,7 +63,7 @@ type ClearMailMessageArchivedTextParams struct {
 	ID          string `json:"id"`
 }
 
-// Upgrades an archived_text = 1 message to a regular cached message when its
+// Upgrades an archived_text <> 0 message to a regular cached message when its
 // full raw blob is already stored on disk and opened on demand.
 func (q *Queries) ClearMailMessageArchivedText(ctx context.Context, arg ClearMailMessageArchivedTextParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, clearMailMessageArchivedText, arg.UpdatedAt, arg.WorkspaceID, arg.ID)
@@ -400,7 +401,7 @@ SELECT id
 FROM mail_messages
 WHERE workspace_id = ?1
   AND mail_account_id = ?2
-  AND archived_text = 1
+  AND archived_text <> 0
 ORDER BY id ASC
 LIMIT ?3
 `
@@ -833,7 +834,7 @@ SET text_body = ?1,
     body_fetched = 1,
     archived_text = CASE
         WHEN mail_messages.body_fetched = 0 THEN 1
-        ELSE 0
+        ELSE 2
     END,
     version = version + 1,
     updated_at = ?4
@@ -880,11 +881,12 @@ type StoreArchivedMailMessageTextParams struct {
 // real cached message body.
 //
 // For previously unfetched rows (body_fetched = 0), sets archived_text = 1 so
-// opt-out purge resets them back to headers-only. For naturally aged-out
-// HTML-only rows (body_fetched = 1, has_html = 1, blank text_body, evicted
-// blob), fills in text_body while preserving existing snippet/raw_blob_sha256
-// and keeping archived_text = 0 so opt-out purge never damages naturally
-// aged-out mail.
+// opt-out purge resets them back to headers-only. For evicted HTML-only rows
+// (body_fetched = 1, has_html = 1, blank text_body, evicted blob), fills in
+// text_body while preserving existing snippet/raw_blob_sha256 and sets
+// archived_text = 2 so opt-out purge clears ONLY the archive-fetched text_body
+// and embeddings while keeping original snippet, raw_blob_sha256, and
+// body_fetched = 1 intact.
 func (q *Queries) StoreArchivedMailMessageText(ctx context.Context, arg StoreArchivedMailMessageTextParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, storeArchivedMailMessageText,
 		arg.TextBody,
