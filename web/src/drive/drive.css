@@ -68,6 +68,10 @@
     border-block-start: 1px solid var(--border-hairline);
     padding-block-start: 0.625rem;
   }
+  .drive-tag-browser {
+    border-block-start: 1px solid var(--border-hairline);
+    padding-block-start: 0.5rem;
+  }
   .drive-tree-section-head { @apply flex min-w-0 items-center rounded-md; }
   .drive-tree-section-toggle {
     @apply flex min-h-7 w-full min-w-0 items-center gap-1 rounded-md px-1.5 text-start text-xs font-semibold;
@@ -272,6 +276,268 @@
   .drive-details dl { @apply grid gap-3; }
   .drive-details dt, .drive-details p { color: var(--text-secondary); }
   .drive-details dd { overflow-wrap: anywhere; }
+
+  /* Compact tag pills on Drive List rows and Grid cards */
+  .drive-row-name-cell {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-inline-size: 0;
+  }
+  .drive-row-name-cell .drive-item-name {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    white-space: nowrap;
+  }
+  .drive-row-name-cell .drive-name {
+    display: inline-flex;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    white-space: pre;
+  }
+  .drive-row-name-cell .drive-name-head {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .drive-row-name-cell .drive-name-tail {
+    flex: none;
+  }
+  .drive-row-tags {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 18rem;
+  }
+  .drive-content[data-inspector] .drive-row-tags {
+    max-inline-size: 11rem;
+  }
+  .drive-card-tags {
+    justify-content: center;
+    inline-size: 100%;
+    padding-inline: 0.125rem;
+  }
+  .drive-compact-tags {
+    margin-block-start: 0.25rem;
+    display: flex;
+    inline-size: 100%;
+  }
+
+  /* Details inspector Tags section & Tag action dialog */
+  .drive-details-tags {
+    display: grid;
+    min-inline-size: 0;
+    gap: 0.5rem;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  .drive-details-tags h4 {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .drive-tag-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    min-inline-size: 0;
+  }
+  .drive-tag-chip {
+    max-inline-size: 100%;
+    gap: 0.25rem;
+  }
+  .drive-tag-chip-label {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .drive-tag-chip-remove {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    inline-size: 1rem;
+    block-size: 1rem;
+    border-radius: 999px;
+    color: var(--text-muted);
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  @media (hover: hover) {
+    .drive-tag-chip-remove:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+  }
+  .drive-tag-chip-remove:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+    color: var(--text-primary);
+  }
+  .drive-tag-chip-readonly {
+    border-style: dashed;
+    color: var(--text-secondary);
+  }
+  .drive-tag-chip-readonly:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+  .drive-tag-chip[data-removing] {
+    opacity: 0.52;
+    text-decoration: line-through;
+  }
+  .drive-tag-chip-partial {
+    font-size: 0.65rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex: none;
+  }
+  .drive-tag-source-icon {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    color: var(--text-muted);
+  }
+  .drive-tag-input-wrap {
+    position: relative;
+    min-inline-size: 0;
+  }
+  .drive-tag-input {
+    inline-size: 100%;
+    min-block-size: 2rem;
+    padding: 0.3rem 0.5rem;
+    border-radius: 0.375rem;
+    font-size: 0.8125rem;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+  }
+  :where(:root[data-surface="flat"]) .drive-tag-input {
+    background: var(--bg-canvas);
+  }
+  .drive-tag-input:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -1px;
+  }
+  .drive-tag-suggest-list {
+    position: absolute;
+    inset-block-start: calc(100% + 0.25rem);
+    inset-inline: 0;
+    z-index: 40;
+    list-style: none;
+    margin: 0;
+    padding: 0.25rem;
+    border-radius: 0.5rem;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-overlay);
+    max-block-size: 14rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .drive-tag-suggest-list-inline {
+    position: static;
+    margin-block-start: 0.35rem;
+    box-shadow: none;
+    border-color: var(--border-hairline);
+  }
+  .drive-tag-suggest-option {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-block-size: 1.875rem;
+    padding: 0.3rem 0.5rem;
+    border-radius: 0.35rem;
+    font-size: 0.8125rem;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+  .drive-tag-suggest-option > svg {
+    flex: none;
+    color: var(--text-muted);
+  }
+  .drive-tag-suggest-option[data-active],
+  .drive-tag-suggest-option:hover {
+    background: var(--bg-hover);
+  }
+  .drive-tag-suggest-option[data-create],
+  .drive-tag-suggest-option[data-create] > svg {
+    color: var(--accent-text);
+  }
+  .drive-tag-suggest-label {
+    flex: 1;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .drive-tag-suggest-count {
+    flex: none;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .drive-tag-dialog-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    padding: 0 1.25rem 1.25rem;
+  }
+  .drive-tag-dialog-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .drive-tag-dialog-label {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .drive-tag-dialog-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    padding-block-start: 0.25rem;
+  }
+  .drive-tag-dialog-actions > * {
+    min-block-size: 2.5rem;
+  }
+  .drive-tags-note,
+  .drive-tags-hint {
+    margin: 0;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+  }
+  .drive-tags-error {
+    margin: 0;
+    font-size: 0.75rem;
+  }
+  @media (pointer: coarse) {
+    .drive-tag-input {
+      min-block-size: var(--control-size);
+    }
+    .drive-tag-suggest-option {
+      min-block-size: var(--control-size);
+    }
+    .drive-tag-chip-remove {
+      inline-size: 1.5rem;
+      block-size: 1.5rem;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .drive-tag-chip-remove {
+      transition: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .drive-tag-suggest-option[data-active] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+    .drive-tag-chip-readonly {
+      border-style: dashed;
+      border-color: ButtonBorder;
+    }
+  }
   .drive-picker-path { @apply text-sm font-semibold; overflow-wrap: anywhere; }
   .drive-picker-tools { @apply flex flex-wrap gap-2; }
   .drive-picker-new { @apply grid gap-2; }
@@ -405,6 +671,44 @@
   }
   .drive-search-results { @apply grid w-full min-w-0 justify-items-start gap-3 text-sm; color: var(--text-secondary); }
   .drive-search-results > .list-end { justify-self: stretch; }
+  .drive-active-tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+  .drive-active-tag-chip {
+    min-block-size: 1.75rem;
+    padding-inline-end: 0.375rem;
+  }
+  .drive-active-tag-chip svg {
+    flex: none;
+  }
+  .drive-clear-tags {
+    @apply rounded-md px-1.5 py-0.5 text-xs font-medium;
+    min-block-size: 1.75rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  @media (hover: hover) {
+    .drive-clear-tags:hover:not(:disabled) {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+  }
+  .drive-active-tag-chip:focus-visible,
+  .drive-clear-tags:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+  @media (pointer: coarse) {
+    .drive-active-tag-chip,
+    .drive-clear-tags {
+      min-block-size: 2rem;
+    }
+  }
   .drive-search-toolbar { @apply flex w-full flex-wrap items-center justify-between gap-2; }
   .drive-search-summary { @apply text-sm; color: var(--text-secondary); }
   .drive-search-controls { @apply ms-auto flex flex-wrap items-center gap-2; }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -72,6 +73,12 @@ func (h *driveTopicEmbedHandler) callCount() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.calls
+}
+
+func (h *driveTopicEmbedHandler) recordedInputs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.inputs)
 }
 
 func (h *driveTopicEmbedHandler) setStatus(code int) {
@@ -229,5 +236,130 @@ func TestDriveHybridSearchHTTPAndUnifiedPassThrough(t *testing.T) {
 	unifiedFallback := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"earnings"}})
 	if len(unifiedFallback.Drive) != 1 || unifiedFallback.Drive[0].ID != exactFile.ID {
 		t.Fatalf("GET /api/v1/search fallback Drive hits = %+v, want exactFile %s", unifiedFallback.Drive, exactFile.ID)
+	}
+}
+
+func TestDriveHybridSearchTagFilteringSkipAndTagsHydration(t *testing.T) {
+	t.Parallel()
+
+	embedHandler := newDriveTopicEmbedHandler()
+	embedSrv := httptest.NewServer(embedHandler)
+	t.Cleanup(embedSrv.Close)
+
+	backfillOpt, waitBackfill := waitStartupBackfillOption(t)
+	f := newSingleUserFixture(t,
+		backfillOpt,
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_AI_EMBEDDINGS_URL":   embedSrv.URL,
+			"OUTPOST_AI_EMBEDDINGS_MODEL": "app-drive-hybrid-tags-model",
+		}),
+	)
+	waitBackfill()
+
+	active, ok, err := f.ti.Embeddings.ActiveIndex(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("ActiveIndex = (%+v, %v, %v), want active index", active, ok, err)
+	}
+
+	files := driveCreateFolder(t, f, "", "Files", nil)
+	semAlpha := successfulUpload(t, f, files.ID, "alpha-fiscal.txt",
+		[]byte("Revenue projections and fiscal closing sheet."), nil).Item
+	exactBeta := successfulUpload(t, f, files.ID, "beta-earnings.txt",
+		[]byte("Earnings highlights for quarterly review."), nil).Item
+	semArchived := successfulUpload(t, f, files.ID, "archived-fiscal.txt",
+		[]byte("Historical fiscal revenue archive."), nil).Item
+	semUntagged := successfulUpload(t, f, files.ID, "untagged-fiscal.txt",
+		[]byte("Untagged revenue and fiscal outlook."), nil).Item
+	ftsOnlyOrchard := successfulUpload(t, f, files.ID, "orchard-earnings.txt",
+		[]byte("Orchard apple harvest earnings report."), nil).Item
+
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, semAlpha.ID, []string{"project/alpha", "urgent"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, exactBeta.ID, []string{"project/beta"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, semArchived.ID, []string{"project/alpha", "archived"}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, ftsOnlyOrchard.ID, []string{"farm"}, false)
+
+	for _, itemID := range []string{semAlpha.ID, exactBeta.ID, semArchived.ID, semUntagged.ID, ftsOnlyOrchard.ID} {
+		waitAppDriveEmbedded(t, f.ti, active.ID, f.alice.WorkspaceID, itemID)
+	}
+
+	// 1. Pure tag queries skip semantic embedding calls completely (0 embed calls)
+	//    and hydrate tags[] via the FTS-only path.
+	embedHandler.reset()
+	pureShorthand := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#project/alpha -#archived"}})
+	if got := embedHandler.callCount(); got != 0 {
+		t.Fatalf("pure #tag query made %d embed calls, want 0", got)
+	}
+	if pureShorthand.TotalCount != 1 || len(pureShorthand.Items) != 1 || pureShorthand.Items[0].ID != semAlpha.ID {
+		t.Fatalf("pure #tag query = %+v, want only semAlpha %s", pureShorthand, semAlpha.ID)
+	}
+	if !slices.Equal(pureShorthand.Items[0].Tags, []string{"project/alpha", "urgent"}) {
+		t.Fatalf("FTS-only hit tags = %v, want [project/alpha urgent]", pureShorthand.Items[0].Tags)
+	}
+
+	pureRepeatable := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"tag": {"project/alpha", "project/beta"}, "q": {"-#archived"}})
+	if got := embedHandler.callCount(); got != 0 {
+		t.Fatalf("pure repeatable tag query made %d embed calls, want 0", got)
+	}
+	if pureRepeatable.TotalCount != 2 || len(pureRepeatable.Items) != 2 {
+		t.Fatalf("pure repeatable tag query = %+v, want 2 hits", pureRepeatable)
+	}
+
+	// 2. Mixed #tag <words> query embeds ONLY free text (stripping #project/alpha and -#archived)
+	//    and filters hybrid RRF semantic candidates by tag predicates, hydrating tags[] on
+	//    hybrid semantic-only hits.
+	embedHandler.reset()
+	mixedSem := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#project/alpha -#archived annual money outlook"}})
+	if got := embedHandler.callCount(); got != 1 {
+		t.Fatalf("mixed #tag semantic query made %d embed calls, want 1", got)
+	}
+	if inputs := embedHandler.recordedInputs(); len(inputs) != 1 || inputs[0] != "annual money outlook" {
+		t.Fatalf("mixed #tag embed input = %q, want [\"annual money outlook\"] (tag tokens must be stripped)", inputs)
+	}
+	if mixedSem.TotalCount != 1 || len(mixedSem.Items) != 1 || mixedSem.Items[0].ID != semAlpha.ID {
+		t.Fatalf("mixed #tag semantic hits = %+v, want only semAlpha %s (untagged & archived excluded)", mixedSem, semAlpha.ID)
+	}
+	if !slices.Equal(mixedSem.Items[0].Tags, []string{"project/alpha", "urgent"}) {
+		t.Fatalf("hybrid semantic-only hit tags = %v, want [project/alpha urgent]", mixedSem.Items[0].Tags)
+	}
+
+	// 3. Mixed query returning BOTH a hybrid FTS hit (exactBeta) and a hybrid semantic-only hit (semAlpha)
+	//    hydrates structured tags[] on both paths and validates repeatable tag param in hybrid cursor.
+	embedHandler.reset()
+	mixedBoth := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{
+		"tag":   {"project"},
+		"q":     {"-#archived earnings"},
+		"limit": {"1"},
+	})
+	if mixedBoth.TotalCount != 2 || len(mixedBoth.Items) != 1 || mixedBoth.Items[0].ID != exactBeta.ID || !mixedBoth.HasMore || mixedBoth.NextCursor == nil {
+		t.Fatalf("mixed hybrid page1 = %+v, want exactBeta first with has_more=true", mixedBoth)
+	}
+	if !slices.Equal(mixedBoth.Items[0].Tags, []string{"project/beta"}) {
+		t.Fatalf("hybrid FTS hit tags = %v, want [project/beta]", mixedBoth.Items[0].Tags)
+	}
+	mixedBothP2 := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{
+		"tag":    {"project"},
+		"q":      {"-#archived earnings"},
+		"limit":  {"1"},
+		"cursor": {*mixedBoth.NextCursor},
+	})
+	if mixedBothP2.TotalCount != 2 || len(mixedBothP2.Items) != 1 || mixedBothP2.Items[0].ID != semAlpha.ID || mixedBothP2.HasMore {
+		t.Fatalf("mixed hybrid page2 = %+v, want semAlpha second", mixedBothP2)
+	}
+	if !slices.Equal(mixedBothP2.Items[0].Tags, []string{"project/alpha", "urgent"}) {
+		t.Fatalf("hybrid semantic page2 hit tags = %v, want [project/alpha urgent]", mixedBothP2.Items[0].Tags)
+	}
+	// Changing repeatable tag param invalidates the hybrid cursor (422).
+	badHybridResp, badHybridBody := doJSONReq(t, f.ti, http.MethodGet,
+		driveSearchPath+"?"+url.Values{"tag": {"project/beta"}, "q": {"-#archived earnings"}, "cursor": {*mixedBoth.NextCursor}}.Encode(),
+		nil, f.aliceCookie, nil)
+	assertAccountStatus(t, badHybridResp, badHybridBody, http.StatusUnprocessableEntity, "")
+
+	// 4. Hybrid fallback to FTS-only (when every vector candidate fails the tag filter) still hydrates tags[].
+	fallbackFTS := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#farm earnings"}})
+	if fallbackFTS.TotalCount != 1 || len(fallbackFTS.Items) != 1 || fallbackFTS.Items[0].ID != ftsOnlyOrchard.ID {
+		t.Fatalf("hybrid fallback FTS hits = %+v, want ftsOnlyOrchard %s", fallbackFTS, ftsOnlyOrchard.ID)
+	}
+	if !slices.Equal(fallbackFTS.Items[0].Tags, []string{"farm"}) {
+		t.Fatalf("hybrid fallback FTS hit tags = %v, want [farm]", fallbackFTS.Items[0].Tags)
 	}
 }

@@ -91,6 +91,12 @@ func (h *notesHybridHTTPEmbedHandler) callCount() int {
 	return h.calls
 }
 
+func (h *notesHybridHTTPEmbedHandler) recordedInputs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.inputs)
+}
+
 func (h *notesHybridHTTPEmbedHandler) setError(status int, body string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -217,6 +223,15 @@ func TestNotesHybridSearchHTTPVagueExactFiltersPaginationAndFallback(t *testing.
 	if len(got.Items[0].TitleHighlight.Spans) == 0 {
 		t.Fatalf("exact match missing title highlight spans: %+v", got.Items[0].TitleHighlight)
 	}
+	if !slices.Equal(got.Items[0].Tags, []string{"cli", "dev"}) {
+		t.Fatalf("exact hybrid Note hit tags = %v, want [cli dev]", got.Items[0].Tags)
+	}
+	if !slices.Equal(got.Items[1].Tags, []string{"cli"}) {
+		t.Fatalf("semantic-only hybrid Note hit tags = %v, want [cli]", got.Items[1].Tags)
+	}
+	if !slices.Equal(got.Items[2].Tags, []string{"archive"}) {
+		t.Fatalf("secondary semantic-only Note hit tags = %v, want [archive]", got.Items[2].Tags)
+	}
 	if got.Items[1].Snippet == nil || !strings.Contains(got.Items[1].Snippet.Text, "Ripgrep") {
 		t.Fatalf("semantic-only hit missing chunk excerpt: %+v", got.Items[1].Snippet)
 	}
@@ -250,16 +265,20 @@ func TestNotesHybridSearchHTTPVagueExactFiltersPaginationAndFallback(t *testing.
 		t.Fatalf("nonsense unified search notes = %+v, want 0", nonsenseUnified.Notes)
 	}
 
-	// 4. Active filters (tag:, folder:, repeatable tag, -exclude) apply to semantic hits.
+	// 4. Active filters (tag:, #tag, -#tag, folder:, repeatable tag, -exclude) apply to semantic hits,
+	//    and mixed #tag <words> queries embed ONLY the free-text portion (never #tag).
 	for label, q := range map[string]struct {
 		params url.Values
 		want   []string
 	}{
 		"tag:cli":            {url.Values{"q": {vagueQuery + " tag:cli"}}, []string{exactNote.ID, semNote.ID}},
+		"#cli":               {url.Values{"q": {"#cli " + vagueQuery}}, []string{exactNote.ID, semNote.ID}},
+		"-#archive":          {url.Values{"q": {"-#archive " + vagueQuery}}, []string{exactNote.ID, semNote.ID}},
 		"folder:Engineering": {url.Values{"q": {vagueQuery + " folder:Engineering"}}, []string{exactNote.ID, semNote.ID}},
 		"-exclude":           {url.Values{"q": {vagueQuery + " -deprecated"}}, []string{exactNote.ID, semNote.ID}},
 		"repeatable tag":     {url.Values{"q": {vagueQuery}, "tag": {"archive"}}, []string{semSecondary.ID}},
 	} {
+		embedHandler.reset()
 		res := searchNotesHTTP(t, f.ti, f.aliceCookie, nil, q.params)
 		gotIDs := make([]string, len(res.Items))
 		for i, it := range res.Items {
@@ -267,6 +286,11 @@ func TestNotesHybridSearchHTTPVagueExactFiltersPaginationAndFallback(t *testing.
 		}
 		if res.TotalCount != len(q.want) || !slices.Equal(gotIDs, q.want) {
 			t.Fatalf("filter %s: TotalCount=%d got=%v, want %v", label, res.TotalCount, gotIDs, q.want)
+		}
+		if label == "#cli" || label == "-#archive" {
+			if inputs := embedHandler.recordedInputs(); !slices.Equal(inputs, []string{vagueQuery}) {
+				t.Fatalf("filter %s embedded inputs = %v, want [%q]", label, inputs, vagueQuery)
+			}
 		}
 	}
 
@@ -308,10 +332,12 @@ func TestNotesHybridSearchHTTPVagueExactFiltersPaginationAndFallback(t *testing.
 		assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
 	}
 
-	// 6. Zero-overhead off-path queries make ZERO /v1/embeddings calls via HTTP.
+	// 6. Zero-overhead off-path queries (including pure #tag / -#tag shorthand) make ZERO /v1/embeddings calls via HTTP.
 	embedHandler.reset()
 	for _, params := range []url.Values{
 		{"q": {"tag:cli"}, "limit": {"1"}},
+		{"q": {"#cli"}, "limit": {"1"}},
+		{"q": {"#cli -#archive"}, "limit": {"1"}},
 		{"q": {"status = done"}, "limit": {"1"}},
 		{"q": {"to"}},
 		{"q": {vagueQuery}, "sort": {"newest"}},

@@ -2305,7 +2305,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await tagBrowser.locator('summary').click();
 
     const pillGroup = tagBrowser.getByTestId('notes-tag-pills');
-    const pills = pillGroup.locator('.notes-tag-pill');
+    const pills = pillGroup.locator('.tag-browser-pill');
     // Shows top 10 most-used tags first (count DESC, path ASC) as flat wrapped pills, not a nested tree.
     await expect(pills).toHaveCount(10);
     await expect(tagBrowser.locator('.notes-tag-tree')).toHaveCount(0);

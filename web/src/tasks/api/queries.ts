@@ -13,7 +13,6 @@ import { useDateTimePreferences } from '../../lib/date-time';
 import type { TasksView } from '../search-params';
 import {
   invalidateTaskSurfaces,
-  sharedTagsKey,
   taskDetailKey,
   taskListKey,
   taskPagedListKey,
@@ -21,7 +20,6 @@ import {
 } from './cache';
 import { msUntilNextMidnight, todayDateString, useTasksTimezone } from './counts';
 import type {
-  SharedTag,
   Task,
   TaskReminderItem,
   TaskSearchResults,
@@ -112,45 +110,6 @@ export async function fetchTaskReminders(params: {
     after = page.has_more && page.next_cursor ? page.next_cursor : undefined;
   } while (after);
   return items;
-}
-
-export async function fetchSharedTags(
-  prefix = '',
-  limit = 8,
-  signal?: AbortSignal,
-): Promise<SharedTag[]> {
-  const data = requireData(
-    await apiClient.GET('/api/v1/tags', {
-      signal,
-      params: {
-        query: {
-          ...(prefix ? { prefix } : {}),
-          limit,
-        },
-      },
-    }),
-  );
-  return data.items ?? [];
-}
-
-export function sharedTagsQuery(userID: string, prefix = '', limit = 8) {
-  return queryOptions({
-    queryKey: sharedTagsKey(userID, prefix, limit),
-    staleTime: 10_000,
-    queryFn: ({ signal }) => fetchSharedTags(prefix, limit, signal),
-  });
-}
-
-export function useSharedTags(
-  userID: string,
-  prefix = '',
-  options?: { enabled?: boolean; limit?: number },
-) {
-  const limit = options?.limit ?? 8;
-  return useQuery({
-    ...sharedTagsQuery(userID, prefix, limit),
-    enabled: options?.enabled ?? true,
-  });
 }
 
 export function taskTagsQuery(userID: string) {

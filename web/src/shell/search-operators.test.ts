@@ -5,6 +5,7 @@ import {
   buildFilterPills,
   extractOperatorTokens,
   formatOperatorChipLabel,
+  getActiveTagQuery,
   getOperatorSuggestions,
   hasBarePositiveIntegerToken,
   hasUnclosedQuote,
@@ -17,6 +18,7 @@ import {
   stripPillarExclusiveOperators,
   toggleOperatorToken,
   type SearchMailAccount,
+  type SearchTagSuggestion,
 } from './search-operators';
 
 const ALL_PILLARS: SearchPillar[] = ['mail', 'calendar', 'contacts', 'tasks', 'drive', 'notes'];
@@ -121,15 +123,33 @@ describe('search-operators', () => {
       expect(parsed.autoScope).toBe('drive');
     });
 
-    it('parses shared tag: operator across Notes and Tasks', () => {
-      const parsed = parseQueryOperators('tag:#field/wood -tag:archive roadmap', ALL_PILLARS);
-      expect(parsed.operators).toHaveLength(2);
-      expect(parsed.operators[0]).toMatchObject({ key: 'tag', canonicalValue: 'field/wood', negated: false, pillars: ['notes', 'tasks'] });
-      expect(parsed.operators[1]).toMatchObject({ key: 'tag', canonicalValue: 'archive', negated: true, pillars: ['notes', 'tasks'] });
-      expect(parsed.allowedPillars).toEqual(['notes', 'tasks']);
+    it('parses shared tag: and #tag / -#tag shorthand across Notes, Tasks, and Drive', () => {
+      const parsed = parseQueryOperators('tag:#field/wood -tag:archive #Project-Alpha -#Old/Draft roadmap', ALL_PILLARS);
+      expect(parsed.operators).toHaveLength(4);
+      expect(parsed.operators[0]).toMatchObject({ key: 'tag', canonicalValue: 'field/wood', negated: false, pillars: ['notes', 'tasks', 'drive'] });
+      expect(parsed.operators[1]).toMatchObject({ key: 'tag', canonicalValue: 'archive', negated: true, pillars: ['notes', 'tasks', 'drive'] });
+      expect(parsed.operators[2]).toMatchObject({ key: 'tag', canonicalValue: 'project-alpha', negated: false, pillars: ['notes', 'tasks', 'drive'] });
+      expect(parsed.operators[3]).toMatchObject({ key: 'tag', canonicalValue: 'old/draft', negated: true, pillars: ['notes', 'tasks', 'drive'] });
+      expect(parsed.allowedPillars).toEqual(['notes', 'tasks', 'drive']);
       expect(parsed.autoScope).toBeUndefined();
-      // When only Notes is enabled, tag: auto-scopes to notes.
-      expect(parseQueryOperators('tag:alpha', ['mail', 'drive', 'notes']).autoScope).toBe('notes');
+      // When only one tag-capable pillar is enabled, tag:/#tag auto-scopes to it.
+      expect(parseQueryOperators('tag:alpha', ['mail', 'notes']).autoScope).toBe('notes');
+      expect(parseQueryOperators('#alpha', ['mail', 'drive']).autoScope).toBe('drive');
+      expect(parseQueryOperators('#alpha', ['mail', 'tasks']).autoScope).toBe('tasks');
+      // Combining #tag with a Drive-only operator auto-scopes to Drive.
+      expect(parseQueryOperators('#alpha type:pdf', ALL_PILLARS).autoScope).toBe('drive');
+      // Unicode case folding matches backend NormalizeTag.
+      expect(parseQueryOperators('#Straße', ALL_PILLARS).operators[0]).toMatchObject({
+        key: 'tag',
+        canonicalValue: 'strasse',
+      });
+    });
+
+    it('keeps numeric #828, invalid #foo!, double-hash ##heading, and quoted "#tag" as plain text', () => {
+      const parsed = parseQueryOperators('#828 -#828 #foo! ##heading --#tag "#project" -"#archive" tag:828 tag:foo! tag:##bad', ALL_PILLARS);
+      expect(parsed.operators).toEqual([]);
+      expect(parsed.allowedPillars).toBeUndefined();
+      expect(parsed.autoScope).toBeUndefined();
     });
 
     it('parses Tasks operators and auto-scopes to tasks', () => {
@@ -478,6 +498,7 @@ describe('search-operators', () => {
       const driveStarters = getOperatorSuggestions('', { searchablePillars: ALL_PILLARS, scope: 'drive' });
       expect(driveStarters.mode).toBe('starter');
       expect(driveStarters.suggestions.some((s) => s.insertText === 'type:pdf ')).toBe(true);
+      expect(driveStarters.suggestions.some((s) => s.insertText === 'tag:')).toBe(true);
       expect(driveStarters.suggestions.some((s) => s.insertText === 'is:starred ')).toBe(true);
 
       const notesStarters = getOperatorSuggestions('', { searchablePillars: ALL_PILLARS, scope: 'notes' });
@@ -569,10 +590,12 @@ describe('search-operators', () => {
         'in:hidden',
       ]);
 
-      const notesOps = parseQueryOperators('tag:field/wood -tag:archive folder:Journal', ALL_PILLARS).operators;
+      const notesOps = parseQueryOperators('tag:field/wood -tag:archive #Project-ID -#Old folder:Journal', ALL_PILLARS).operators;
       expect(notesOps.map((op) => formatOperatorChipLabel(op, 'notes'))).toEqual([
-        'tag:field/wood',
-        '-tag:archive',
+        '#field/wood',
+        '-#archive',
+        '#project-id',
+        '-#old',
         'folder:journal',
       ]);
 
@@ -598,7 +621,7 @@ describe('search-operators', () => {
         'in:trash',
         'before:2026-12-10',
         'after:today',
-        'tag:ops',
+        '#ops',
       ]);
     });
 
@@ -635,6 +658,170 @@ describe('search-operators', () => {
       expect(buildFilterPills(merged, ALL_PILLARS, { mailAccounts: SAMPLE_ACCOUNTS, scope: 'mail' }).map((p) => p.label)).toEqual([
         'has:attachments',
         'in:"work mail"',
+      ]);
+    });
+
+    it('extracts, deduplicates, and canonicalizes #tag, -#tag, tag:, and -tag: while ignoring numeric/invalid/quoted tokens', () => {
+      expect(matchTrailingOperatorToken('#project', ALL_PILLARS)).toEqual({
+        token: '#project',
+        rest: '',
+      });
+      expect(matchTrailingOperatorToken('roadmap -#archive', ALL_PILLARS)).toEqual({
+        token: '-#archive',
+        rest: 'roadmap ',
+      });
+      expect(matchTrailingOperatorToken('tag:Project/Alpha', ALL_PILLARS)).toEqual({
+        token: '#project/alpha',
+        rest: '',
+      });
+      expect(matchTrailingOperatorToken('-tag:Archive', ALL_PILLARS)).toEqual({
+        token: '-#archive',
+        rest: '',
+      });
+      expect(matchTrailingOperatorToken('#828', ALL_PILLARS)).toBeNull();
+      expect(matchTrailingOperatorToken('#foo!', ALL_PILLARS)).toBeNull();
+      expect(matchTrailingOperatorToken('"#project"', ALL_PILLARS)).toBeNull();
+
+      expect(extractOperatorTokens('#Project tag:project -#Archive #828 "#quoted" #bad! roadmap', ALL_PILLARS)).toEqual({
+        tokens: ['#project', '#project', '-#archive'],
+        rest: '#828 "#quoted" #bad! roadmap',
+      });
+
+      const merged = mergeFilterTokens(['#project'], ['tag:PROJECT', '-tag:archive', '-#archive'], ALL_PILLARS);
+      expect(merged).toEqual(['#project', '-#archive']);
+      expect(buildFilterPills(merged, ALL_PILLARS).map((p) => ({ label: p.label, token: p.token, key: p.operator.key }))).toEqual([
+        { label: '#project', token: '#project', key: 'tag' },
+        { label: '-#archive', token: '-#archive', key: 'tag' },
+      ]);
+    });
+  });
+
+  describe('live #tag / tag: autocomplete helpers', () => {
+    const SAMPLE_TAGS: SearchTagSuggestion[] = [
+      { path: 'project', count: 3, note_count: 1, task_count: 1, drive_count: 1 },
+      { path: 'project/alpha', count: 2, note_count: 1, task_count: 0, drive_count: 1 },
+      { path: 'urgent', count: 1, note_count: 0, task_count: 1, drive_count: 0 },
+    ];
+
+    it('detects active #, -#, tag:, and -tag: tokens while ignoring quoted, invalid, and non-tag scopes', () => {
+      expect(getActiveTagQuery('#', { searchablePillars: ALL_PILLARS })).toEqual({
+        prefix: '',
+        negated: false,
+        trigger: 'hash',
+        replaceStart: 0,
+        replaceEnd: 1,
+      });
+      expect(getActiveTagQuery('roadmap -#pro', { searchablePillars: ALL_PILLARS })).toEqual({
+        prefix: 'pro',
+        negated: true,
+        trigger: 'hash',
+        replaceStart: 8,
+        replaceEnd: 13,
+      });
+      expect(getActiveTagQuery('tag:', { searchablePillars: ALL_PILLARS, scope: 'drive' })).toEqual({
+        prefix: '',
+        negated: false,
+        trigger: 'operator',
+        replaceStart: 0,
+        replaceEnd: 4,
+      });
+      expect(getActiveTagQuery('-tag:#work/', { searchablePillars: ALL_PILLARS, scope: 'notes' })).toEqual({
+        prefix: 'work/',
+        negated: true,
+        trigger: 'operator',
+        replaceStart: 0,
+        replaceEnd: 11,
+      });
+
+      expect(getActiveTagQuery('# ', { searchablePillars: ALL_PILLARS })).toBeNull();
+      expect(getActiveTagQuery('"#pro"', { searchablePillars: ALL_PILLARS })).toBeNull();
+      expect(getActiveTagQuery('#foo!', { searchablePillars: ALL_PILLARS })).toBeNull();
+      expect(getActiveTagQuery('##heading', { searchablePillars: ALL_PILLARS })).toBeNull();
+      expect(getActiveTagQuery('#pro', { searchablePillars: ALL_PILLARS, scope: 'mail' })).toBeNull();
+      expect(getActiveTagQuery('tag:pro', { searchablePillars: ALL_PILLARS, scope: 'calendar' })).toBeNull();
+      expect(getActiveTagQuery('#pro', { searchablePillars: ['mail', 'contacts'] })).toBeNull();
+    });
+
+    it('suggests matching tags for #, -#, tag:, and -tag: and yields on exact leaf matches', () => {
+      const bare = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(bare.mode).toBe('value');
+      expect(bare.suggestions.map((s) => ({ label: s.label, insertText: s.insertText, complete: s.complete }))).toEqual([
+        { label: '#project', insertText: '#project ', complete: true },
+        { label: '#project/alpha', insertText: '#project/alpha ', complete: true },
+        { label: '#urgent', insertText: '#urgent ', complete: true },
+      ]);
+
+      const partialNeg = getOperatorSuggestions('-tag:alp', {
+        searchablePillars: ALL_PILLARS,
+        scope: 'drive',
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(partialNeg.mode).toBe('value');
+      expect(partialNeg.suggestions.map((s) => s.insertText)).toEqual(['-#project/alpha ']);
+
+      // Exact match with no longer children yields mode: 'none' so Enter submits immediately.
+      expect(getOperatorSuggestions('#urgent', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+      })).toEqual({ mode: 'none', suggestions: [] });
+
+      // Exact match that also has nested children keeps children in key mode (below hits).
+      const exactWithChild = getOperatorSuggestions('#project', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(exactWithChild.mode).toBe('key');
+      expect(exactWithChild.suggestions.map((s) => s.label)).toEqual(['#project/alpha']);
+
+      // Numeric #828 with no matching tags produces zero suggestions.
+      expect(getOperatorSuggestions('#828', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+      })).toEqual({ mode: 'none', suggestions: [] });
+
+      // Already-committed tags of the same polarity are excluded from suggestions.
+      const excluded = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+        excludeTagKeys: new Set(['tag:project']),
+      });
+      expect(excluded.suggestions.map((s) => s.label)).toEqual(['#project/alpha', '#urgent']);
+    });
+
+    it('filters # autocomplete to tags present in the active app scope and displays that app count', () => {
+      const driveScoped = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        scope: 'drive',
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(driveScoped.mode).toBe('value');
+      expect(driveScoped.suggestions.map((s) => ({ label: s.label, description: s.description }))).toEqual([
+        { label: '#project', description: 'Tag · 1 item' },
+        { label: '#project/alpha', description: 'Tag · 1 item' },
+      ]);
+
+      const tasksScoped = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        scope: 'tasks',
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(tasksScoped.mode).toBe('value');
+      expect(tasksScoped.suggestions.map((s) => ({ label: s.label, description: s.description }))).toEqual([
+        { label: '#project', description: 'Tag · 1 item' },
+        { label: '#urgent', description: 'Tag · 1 item' },
+      ]);
+
+      const unscoped = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(unscoped.suggestions.map((s) => ({ label: s.label, description: s.description }))).toEqual([
+        { label: '#project', description: 'Tag · 3 items' },
+        { label: '#project/alpha', description: 'Tag · 2 items' },
+        { label: '#urgent', description: 'Tag · 1 item' },
       ]);
     });
   });

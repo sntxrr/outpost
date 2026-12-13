@@ -1,0 +1,117 @@
+@reference "../../styles.css";
+
+@layer components.ui {
+  .tag-browser > summary {
+    @apply flex cursor-pointer items-center rounded-md pe-1.5 text-sm;
+    min-block-size: 1.6875rem;
+    padding-block: 0.1875rem;
+    list-style: none;
+    color: var(--text-secondary);
+  }
+
+  .tag-browser > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .tag-browser-chevron {
+    @apply grid size-6 shrink-0 place-items-center;
+    color: var(--text-muted);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .tag-browser-chevron svg {
+      transition: transform 150ms ease;
+    }
+  }
+
+  .tag-browser[open] .tag-browser-chevron svg {
+    transform: rotate(90deg);
+  }
+
+  @media (hover: hover) {
+    .tag-browser > summary:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+  }
+
+  .tag-browser-status {
+    @apply px-2 py-1 text-xs;
+    color: var(--text-muted);
+  }
+
+  .tag-browser-retry {
+    @apply mx-1.5 my-1;
+  }
+
+  .tag-browser-pills {
+    @apply flex flex-wrap items-center gap-1.5 px-1.5 pt-1.5 pb-1;
+  }
+
+  .tag-browser-pill-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tag-browser-pill-count {
+    font-size: 0.6875rem;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.72;
+    flex: none;
+  }
+
+  .tag-browser-pill[aria-pressed="true"] .tag-browser-pill-count {
+    color: var(--accent-text);
+    opacity: 0.85;
+  }
+
+  .tag-browser-actions {
+    @apply flex flex-wrap items-center gap-2 px-1.5 pt-1;
+  }
+
+  .tag-browser-toggle {
+    @apply rounded-md px-1.5 py-0.5 text-xs font-medium;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    .tag-browser-toggle:hover:not(:disabled) {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+  }
+
+  .tag-browser-toggle:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  @media (pointer: coarse) {
+    .tag-browser > summary {
+      min-block-size: var(--control-size);
+    }
+
+    .tag-browser-chevron {
+      inline-size: var(--control-size);
+      block-size: var(--control-size);
+    }
+
+    .tag-browser-pill {
+      min-block-size: 2rem;
+      padding-inline: 0.625rem;
+    }
+
+    .tag-browser-toggle {
+      min-block-size: 2rem;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .tag-browser-pill[aria-pressed="true"] .tag-browser-pill-count {
+      color: HighlightText;
+      opacity: 1;
+    }
+  }
+}

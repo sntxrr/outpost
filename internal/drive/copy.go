@@ -177,7 +177,7 @@ func (c *stagedCopy) copyEntry(ctx context.Context, source *os.Root, old string,
 		}
 		defer target.Close()
 		index := len(c.entries)
-		c.entries = append(c.entries, foundItem{relPath: rel, class: class})
+		c.entries = append(c.entries, foundItem{relPath: rel, sourceRelPath: sourcePath, class: class})
 		if err := c.copyChildren(ctx, src, target, sourcePath, rel, class); err != nil {
 			return err
 		}
@@ -194,7 +194,7 @@ func (c *stagedCopy) copyEntry(ctx context.Context, source *os.Root, old string,
 	if err != nil {
 		return err
 	}
-	c.entries = append(c.entries, foundItem{relPath: rel, class: class, info: info, localID: localIdentityIn(dest, name, info)})
+	c.entries = append(c.entries, foundItem{relPath: rel, sourceRelPath: sourcePath, class: class, info: info, localID: localIdentityIn(dest, name, info)})
 	return nil
 }
 

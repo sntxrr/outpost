@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { decideRevealStep } from './view-state';
+import {
+  decideRevealStep,
+  drivePaneHeading,
+  driveSidebarTagToggleSearch,
+  driveTagFilterSearch,
+} from './view-state';
 
 describe('decideRevealStep', () => {
   const base = {
@@ -47,5 +52,49 @@ describe('decideRevealStep', () => {
     expect(decideRevealStep({ ...base, cursors: ['cur_1', 'cur_1'] })).toEqual({ kind: 'give-up' });
     expect(decideRevealStep({ ...base, cursors: [undefined] })).toEqual({ kind: 'give-up' });
     expect(decideRevealStep({ ...base, cursors: ['c1', 'c2', 'c3'], maxPages: 3 })).toEqual({ kind: 'give-up' });
+  });
+});
+
+describe('Drive tag navigation helpers', () => {
+  it('builds single-tag filter navigation params from pills and Markdown clicks', () => {
+    expect(driveTagFilterSearch('#Design/System')).toEqual({ tags: ['design/system'] });
+    expect(driveTagFilterSearch('828')).toEqual({});
+  });
+
+  it('toggles sidebar tags into whole-Drive /drive?tags=... and clears cleanly', () => {
+    // Entering from a folder or view clears folder/view so filtering spans all of Drive.
+    expect(driveSidebarTagToggleSearch({ folder: 'fld_reports' }, 'finance')).toEqual({
+      tags: ['finance'],
+    });
+    expect(driveSidebarTagToggleSearch({ view: 'shared' }, '#Tax')).toEqual({
+      tags: ['tax'],
+    });
+    expect(driveSidebarTagToggleSearch({ view: 'trash' }, 'finance')).toEqual({
+      tags: ['finance'],
+    });
+
+    // Toggling a second tag builds an OR list and preserves active search query/sort/type.
+    expect(
+      driveSidebarTagToggleSearch({ tags: ['finance'], q: 'budget', sort: 'newest', scope: 'folder' }, 'tax'),
+    ).toEqual({
+      q: 'budget',
+      tags: ['finance', 'tax'],
+      sort: 'newest',
+    });
+
+    // Toggling off the last tag returns cleanly to Drive or keeps remaining text search.
+    expect(driveSidebarTagToggleSearch({ tags: ['finance'] }, 'finance')).toEqual({});
+    expect(driveSidebarTagToggleSearch({ tags: ['finance'], q: 'budget' }, 'finance')).toEqual({
+      q: 'budget',
+    });
+  });
+
+  it('derives pane headings for folder, tag-only view, and combined search results', () => {
+    expect(drivePaneHeading({ searchActive: false, search: {}, label: 'Reports' })).toBe('Reports');
+    expect(drivePaneHeading({ searchActive: true, search: { tags: ['finance'] }, label: 'All files' })).toBe('Tagged');
+    expect(
+      drivePaneHeading({ searchActive: true, search: { tags: ['finance'], q: 'budget' }, label: 'All files' }),
+    ).toBe('Search results');
+    expect(drivePaneHeading({ searchActive: true, search: { q: 'budget' }, label: 'All files' })).toBe('Search results');
   });
 });

@@ -176,7 +176,16 @@ describe('search-entries', () => {
       expect(allPillars.filter((p) => shouldQueryPillar(trashShared, p, allPillars))).toEqual(['mail', 'tasks', 'drive']);
 
       const tagShared = parseSearchQuery('tag:alpha', allPillars);
-      expect(allPillars.filter((p) => shouldQueryPillar(tagShared, p, allPillars))).toEqual(['tasks', 'notes']);
+      expect(allPillars.filter((p) => shouldQueryPillar(tagShared, p, allPillars))).toEqual(['tasks', 'drive', 'notes']);
+
+      const hashTagShared = parseSearchQuery('#project -#archive', allPillars);
+      expect(allPillars.filter((p) => shouldQueryPillar(hashTagShared, p, allPillars))).toEqual(['tasks', 'drive', 'notes']);
+
+      const numericHash = parseSearchQuery('#828', allPillars);
+      expect(allPillars.filter((p) => shouldQueryPillar(numericHash, p, allPillars))).toEqual(allPillars);
+
+      const quotedHash = parseSearchQuery('"#project"', allPillars);
+      expect(allPillars.filter((p) => shouldQueryPillar(quotedHash, p, allPillars))).toEqual(allPillars);
 
       const tasksOnly = parseSearchQuery('priority:high', allPillars);
       expect(allPillars.filter((p) => shouldQueryPillar(tasksOnly, p, allPillars))).toEqual(['tasks']);
@@ -246,8 +255,13 @@ describe('search-entries', () => {
 
     it('does not promote an active pillar excluded by a shared operator', () => {
       const tagQuery = parseSearchQuery('tag:alpha', allPillars);
-      expect(resolveSeeAllPillar(tagQuery, 'drive', allPillars)).toBeUndefined();
+      expect(resolveSeeAllPillar(tagQuery, 'mail', allPillars)).toBeUndefined();
+      expect(resolveSeeAllPillar(tagQuery, 'drive', allPillars)).toBe('drive');
       expect(resolveSeeAllPillar(tagQuery, 'notes', allPillars)).toBe('notes');
+
+      const hashQuery = parseSearchQuery('#project', allPillars);
+      expect(resolveSeeAllPillar(hashQuery, 'calendar', allPillars)).toBeUndefined();
+      expect(resolveSeeAllPillar(hashQuery, 'drive', allPillars)).toBe('drive');
     });
 
     it('suppresses non-Tasks See all promotion for unscoped T-<digits> queries while keeping explicit scopes', () => {

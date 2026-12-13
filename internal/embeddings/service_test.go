@@ -418,8 +418,20 @@ func TestExtractPositiveFreeTextAndThreshold(t *testing.T) {
 		{name: "negated_only", raw: `-draft -archive`, wantText: "", wantEmbed: false},
 		{name: "standalone_note_property", raw: `status = done`, wantText: "", wantEmbed: false},
 		{name: "standalone_note_property_quoted_val", raw: `priority = "high"`, wantText: "", wantEmbed: false},
+		{name: "standalone_note_property_hash_val", raw: `status = #done`, wantText: "", wantEmbed: false},
 		{name: "quoted_phrase_with_equals", raw: `"status = done"`, wantText: "status = done", wantEmbed: true},
 		{name: "short_positive_with_operator", raw: `tag:work ab`, wantText: "ab", wantEmbed: false},
+		{name: "bare_hashtag_only", raw: `#urgent`, wantText: "", wantEmbed: false},
+		{name: "nested_hashtag_only", raw: `#Work/Q2/Budget`, wantText: "", wantEmbed: false},
+		{name: "negated_hashtag_only", raw: `-#archive`, wantText: "", wantEmbed: false},
+		{name: "combined_tag_filters_only", raw: `#urgent -#archive tag:work -tag:old`, wantText: "", wantEmbed: false},
+		{name: "mixed_hashtag_and_free_text", raw: `#project-id renewal terms`, wantText: "renewal terms", wantEmbed: true},
+		{name: "mixed_hashtag_and_short_text", raw: `#project-id go`, wantText: "go", wantEmbed: false},
+		{name: "numeric_hashtag_kept", raw: `#828`, wantText: "#828", wantEmbed: true},
+		{name: "invalid_hashtag_kept", raw: `#foo!`, wantText: "#foo!", wantEmbed: true},
+		{name: "double_hash_heading_kept", raw: `##heading`, wantText: "##heading", wantEmbed: true},
+		{name: "quoted_hashtag_kept", raw: `"#tag"`, wantText: "#tag", wantEmbed: true},
+		{name: "quoted_hashtag_with_free_text", raw: `"#project-id" renewal`, wantText: "#project-id renewal", wantEmbed: true},
 	}
 
 	for _, tc := range cases {

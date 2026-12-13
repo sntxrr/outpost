@@ -39,14 +39,17 @@ func TestTasksSearchCrossWorkspaceZeroLeakage(t *testing.T) {
 		"title":       "Quartz alicesecret ledger",
 		"description": "Private alice detail",
 		"column_id":   aliceCols[0].ID,
+		"tags":        []string{"shared", "aliceonly"},
 	})
 	bobTask := createTaskHTTP(t, f, f.bobCookie, map[string]any{
 		"title":       "Quartz bobsecret ledger",
 		"description": "Private bob detail",
+		"tags":        []string{"shared", "bobonly"},
 	})
 	adminTask := createTaskHTTP(t, f, f.adminCookie, map[string]any{
 		"title":       "Quartz adminsecret ledger",
 		"description": "Private admin detail",
+		"tags":        []string{"shared", "adminonly"},
 	})
 
 	status, tokens := oauthPost(t, f.ti, "token", oauthCode(t, f.ti, f.bobCookie, "workspace:read"))
@@ -54,20 +57,21 @@ func TestTasksSearchCrossWorkspaceZeroLeakage(t *testing.T) {
 		t.Fatalf("OAuth token exchange status %d", status)
 	}
 
-	// Each caller sees only their own T-01 and their own "quartz" hits.
+	// Each caller sees only their own T-01, their own "quartz" hits, and their own #shared tags[].
 	for _, caller := range []struct {
 		name    string
 		cookie  *http.Cookie
 		headers map[string]string
 		wantID  string
+		wantTag string
 	}{
-		{"Alice session", f.aliceCookie, nil, aliceTask.ID},
-		{"Bob session", f.bobCookie, nil, bobTask.ID},
-		{"Bob Bearer", nil, bearer(tokens.Access), bobTask.ID},
-		{"Admin session", f.adminCookie, nil, adminTask.ID},
+		{"Alice session", f.aliceCookie, nil, aliceTask.ID, "aliceonly"},
+		{"Bob session", f.bobCookie, nil, bobTask.ID, "bobonly"},
+		{"Bob Bearer", nil, bearer(tokens.Access), bobTask.ID, "bobonly"},
+		{"Admin session", f.adminCookie, nil, adminTask.ID, "adminonly"},
 	} {
 		t.Run(caller.name, func(t *testing.T) {
-			for _, q := range []string{"quartz", "T-01", "1"} {
+			for _, q := range []string{"quartz", "T-01", "1", "#shared"} {
 				params := url.Values{"q": {q}, "workspace_id": {f.alice.WorkspaceID}}
 				resp, body := doJSONReq(t, f.ti, http.MethodGet, tasksSearchPath+"?"+params.Encode(), nil, caller.cookie, caller.headers)
 				assertAccountStatus(t, resp, body, http.StatusOK, "")
@@ -75,6 +79,20 @@ func TestTasksSearchCrossWorkspaceZeroLeakage(t *testing.T) {
 				if res.TotalCount != 1 || len(res.Items) != 1 || res.Items[0].ID != caller.wantID {
 					t.Fatalf("tasks search %q = %+v, want only %s", q, res, caller.wantID)
 				}
+				if len(res.Items[0].Tags) != 2 || (res.Items[0].Tags[0] != caller.wantTag && res.Items[0].Tags[1] != caller.wantTag) {
+					t.Fatalf("tasks search %q tags = %v, want to include %q", q, res.Items[0].Tags, caller.wantTag)
+				}
+			}
+
+			// Repeatable ?tag= OR search isolates strictly to the caller's Workspace.
+			resp, body := doJSONReq(t, f.ti, http.MethodGet, tasksSearchPath+"?"+url.Values{
+				"tag":          {"shared", "aliceonly", "bobonly", "adminonly"},
+				"workspace_id": {f.alice.WorkspaceID},
+			}.Encode(), nil, caller.cookie, caller.headers)
+			assertAccountStatus(t, resp, body, http.StatusOK, "")
+			tagRes := decodeIsolation[tasks.TaskSearchResults](t, body)
+			if tagRes.TotalCount != 1 || len(tagRes.Items) != 1 || tagRes.Items[0].ID != caller.wantID {
+				t.Fatalf("tasks search ?tag= for %s = %+v, want only %s", caller.name, tagRes, caller.wantID)
 			}
 
 			// Unified search respects Workspace boundaries for Tasks too.

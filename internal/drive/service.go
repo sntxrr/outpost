@@ -76,6 +76,8 @@ type Service struct {
 	noteSearchEnabled      bool
 	notePropertiesEnabled  bool
 	noteLinksEnabled       bool
+	driveTagsEnabled       bool
+	driveFTSTagsEnabled    bool
 	embeddingsTableEnabled bool
 	embeddings             atomic.Pointer[embeddings.Service]
 
@@ -218,6 +220,8 @@ func OpenWithOptions(ctx context.Context, opts Options) (*Service, error) {
 	s.noteSearchEnabled = detectNoteSearch(ctx, opts.Store)
 	s.notePropertiesEnabled = detectNoteProperties(ctx, opts.Store)
 	s.noteLinksEnabled = detectNoteLinks(ctx, opts.Store)
+	s.driveTagsEnabled = detectDriveTags(ctx, opts.Store)
+	s.driveFTSTagsEnabled = detectDriveFTSTags(ctx, opts.Store)
 	s.embeddingsTableEnabled = detectEmbeddingsTables(ctx, opts.Store)
 	if err := s.loadWorkspaceStorage(ctx, cfg); err != nil {
 		if users != nil {
@@ -577,6 +581,7 @@ func (s *Service) markIndexing(workspaceID string) bool {
 func (s *Service) finishIndexing(workspaceID string) {
 	if _, loaded := s.indexing.LoadAndDelete(workspaceID); loaded && s.jobs != nil {
 		_ = s.jobs.RunNowByKind(context.Background(), workspaceID, driveBodyExtractionJob)
+		_ = s.jobs.RunNowByKind(context.Background(), workspaceID, DriveSearchRebuildJobKind)
 	}
 }
 

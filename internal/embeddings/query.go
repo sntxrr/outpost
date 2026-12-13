@@ -5,6 +5,7 @@ import (
 	"unicode"
 
 	"github.com/tumbleweedlabs/outpost/internal/fts"
+	"github.com/tumbleweedlabs/outpost/internal/notemeta"
 )
 
 // MinSemanticQueryRunes is the minimum number of positive non-whitespace
@@ -21,11 +22,12 @@ type QueryEmbedding struct {
 }
 
 // ExtractPositiveFreeText strips standalone Note property equality filters
-// (such as `status = done`), negated terms (`-exclude`), and known Notes,
-// Drive, and Mail filter operators (`tag:`, `folder:`, `is:`, `from:`, `to:`,
-// `with:`, `has:`, `account:`, `in:`, `before:`, `after:`, `type:`, `ext:`,
-// `include:`), returning the remaining positive free-text terms joined by a
-// single space.
+// (such as `status = done`), negated terms (`-exclude`), valid unquoted bare
+// `#tag` shorthand tokens (while keeping numeric `#828`, invalid `#foo!`, and
+// quoted `"#tag"` intact), and known Notes, Drive, and Mail filter operators
+// (`tag:`, `folder:`, `is:`, `from:`, `to:`, `with:`, `has:`, `account:`,
+// `in:`, `before:`, `after:`, `type:`, `ext:`, `include:`), returning the
+// remaining positive free-text terms joined by a single space.
 func ExtractPositiveFreeText(raw string) string {
 	trimmed := strings.TrimSpace(SanitizeUTF8(raw))
 	if trimmed == "" {
@@ -47,6 +49,9 @@ func ExtractPositiveFreeText(raw string) string {
 			continue
 		}
 		if !lex.Quoted {
+			if _, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !shorthandNeg {
+				continue
+			}
 			if key, _, _, ok := fts.SplitOperator(lex.Text); ok && isSearchFilterOperator(key) {
 				continue
 			}

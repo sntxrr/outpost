@@ -58,6 +58,8 @@ export interface SearchEntry {
   disabled?: boolean;
   /** True when this hit matched an exact `T-` ref (or bare number in Tasks scope) and should pin to the very top. */
   pinned?: boolean;
+  /** Normalized tags without leading `#` attached to this search hit (Notes, Tasks, Drive). */
+  tags?: readonly string[];
   run: () => void;
 }
 

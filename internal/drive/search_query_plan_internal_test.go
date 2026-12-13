@@ -13,7 +13,7 @@ import (
 
 var invertedDriveFTSPlanRE = regexp.MustCompile(`VIRTUAL TABLE INDEX \d+:=`)
 
-func assertDriveFTSQueryPlan(t *testing.T, store *db.Store, name, ftsTable, query string, args ...any) {
+func assertDriveFTSQueryPlan(t *testing.T, store *db.Store, name, ftsTable, query string, args ...any) string {
 	t.Helper()
 	rows, err := store.Reader().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 	if err != nil {
@@ -44,6 +44,7 @@ func assertDriveFTSQueryPlan(t *testing.T, store *db.Store, name, ftsTable, quer
 	if len(details) == 0 || !strings.HasPrefix(details[0], "SCAN "+ftsTable+" VIRTUAL TABLE INDEX") {
 		t.Errorf("%s plan did not drive from %s as outer loop:\n%s", name, ftsTable, plan)
 	}
+	return plan
 }
 
 func TestNotesSearchFTSQueryPlans(t *testing.T) {
@@ -155,11 +156,12 @@ func TestDriveSearchFTSQueryPlans(t *testing.T) {
 	}
 
 	cases := []struct {
-		name         string
-		opts         SearchOptions
-		exactFolders []string
-		sortBy       string
-		after        *searchCursor
+		name           string
+		opts           SearchOptions
+		exactFolders   []string
+		sortBy         string
+		after          *searchCursor
+		expectTagPaths bool
 	}{
 		{
 			name:   "normal_text",
@@ -179,9 +181,29 @@ func TestDriveSearchFTSQueryPlans(t *testing.T) {
 			sortBy: "newest",
 		},
 		{
+			name:           "tag_only_or_and_exclude",
+			opts:           SearchOptions{Tags: []string{"work", "personal"}, Query: "#urgent -#archived"},
+			sortBy:         "name",
+			after:          cursor,
+			expectTagPaths: true,
+		},
+		{
+			name:           "text_with_tag_shorthand_and_repeatable_tags",
+			opts:           SearchOptions{Tags: []string{"finance", "legal"}, Query: "quarterly #urgent -tag:draft"},
+			sortBy:         "relevance",
+			after:          cursor,
+			expectTagPaths: true,
+		},
+		{
 			name:   "trash_text",
 			opts:   SearchOptions{Query: "quarterly report", InTrash: true},
 			sortBy: "relevance",
+		},
+		{
+			name:           "trash_tag_only",
+			opts:           SearchOptions{Query: "in:trash #urgent -#archived"},
+			sortBy:         "name",
+			expectTagPaths: true,
 		},
 		{
 			name:   "trash_text_with_filters_and_cursor",
@@ -197,14 +219,30 @@ func TestDriveSearchFTSQueryPlans(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		parsed := parseSearchQuery(tc.opts)
+		parsed, err := parseSearchQuery(tc.opts)
+		if err != nil {
+			t.Fatalf("%s parseSearchQuery: %v", tc.name, err)
+		}
 		parsed.includeExactFolders = append(parsed.includeExactFolders, tc.exactFolders...)
 		matchExpr := buildDriveFTSMatch(wsToken, parsed)
 
-		fromWhere, baseArgs := buildDriveSearchFromWhere(wsID, matchExpr, parsed, nowUnix)
-		assertDriveFTSQueryPlan(t, store, tc.name+"_count", "drive_fts", "SELECT COUNT(*) "+fromWhere, baseArgs...)
+		fromWhere, baseArgs := buildDriveSearchFromWhere(wsID, matchExpr, parsed, nowUnix, true)
+		countPlan := assertDriveFTSQueryPlan(t, store, tc.name+"_count", "drive_fts", "SELECT COUNT(*) "+fromWhere, baseArgs...)
 
-		pageQuery, pageArgs := buildDriveSearchPageQuery(fromWhere, baseArgs, parsed, tc.sortBy, tc.after, 20)
-		assertDriveFTSQueryPlan(t, store, tc.name+"_page", "drive_fts", pageQuery, pageArgs...)
+		pageQuery, pageArgs := buildDriveSearchPageQuery(fromWhere, baseArgs, parsed, tc.sortBy, tc.after, 20, true)
+		pagePlan := assertDriveFTSQueryPlan(t, store, tc.name+"_page", "drive_fts", pageQuery, pageArgs...)
+
+		if tc.expectTagPaths {
+			for label, plan := range map[string]string{"count": countPlan, "page": pagePlan} {
+				if !strings.Contains(plan, "SEARCH tp USING PRIMARY KEY") &&
+					!strings.Contains(plan, "SEARCH tp EXISTS USING PRIMARY KEY") &&
+					!strings.Contains(plan, "SEARCH tp EXISTS USING COVERING INDEX drive_item_tag_paths_by_tag") {
+					t.Errorf("%s_%s plan did not use primary key or covering index lookup on drive_item_tag_paths:\n%s", tc.name, label, plan)
+				}
+				if strings.Contains(plan, "SCAN tp") || strings.Contains(plan, "SCAN drive_item_tag_paths") {
+					t.Errorf("%s_%s plan performed a full scan of drive_item_tag_paths:\n%s", tc.name, label, plan)
+				}
+			}
+		}
 	}
 }

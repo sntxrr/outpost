@@ -1,6 +1,7 @@
 import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSelectionController } from '../components/selection';
+import { toggleTagSelection } from '../lib/tags';
 import { isTaskEffectivelyDone } from './api/format';
 import type { Task, TaskColumn } from './api/types';
 import { focusTaskElement } from './keys';
@@ -110,18 +111,10 @@ export function useTasksSelection({
   );
 
   const handleToggleSidebarTag = useCallback(
-    (tagPath: string, multi: boolean) => {
-      const current = search.tags ?? [];
-      let next: string[];
-      if (multi) {
-        next = current.includes(tagPath)
-          ? current.filter((t) => t !== tagPath)
-          : [...current, tagPath];
-      } else {
-        next = current.length === 1 && current[0] === tagPath ? [] : [tagPath];
-      }
+    (tagPath: string) => {
+      const next = toggleTagSelection(search.tags, tagPath);
       const nextView = view === 'board' || view === 'list' ? view : 'board';
-      go({ view: nextView, tags: next.length > 0 ? next : undefined });
+      go({ view: nextView, tags: next });
     },
     [go, search.tags, view],
   );

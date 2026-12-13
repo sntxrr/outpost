@@ -2473,3 +2473,491 @@ test.describe('SPA shell CSP and Web Push Service Worker', () => {
     expect(cspViolations).toEqual([]);
   });
 });
+
+test.describe('Drive tag editing UI', () => {
+  test.use({ driveSeed: admin });
+
+  async function listDriveFolder(
+    context: Parameters<typeof post>[0],
+    origin: string,
+    parentID?: string,
+  ): Promise<components['schemas']['Item'][]> {
+    const res = await context.request.get(origin + '/api/v1/drive/items', {
+      params: parentID ? { parent_id: parentID } : undefined,
+    });
+    expect(res.ok()).toBe(true);
+    const body = (await res.json()) as components['schemas']['Listing'];
+    return body.items ?? [];
+  }
+
+  async function findReportsFolder(
+    context: Parameters<typeof post>[0],
+    origin: string,
+  ): Promise<{ files: components['schemas']['Item']; reports: components['schemas']['Item'] }> {
+    const rootItems = await listDriveFolder(context, origin);
+    const files = rootItems.find((item) => item.name === 'Files' && item.kind === 'folder');
+    expect(files).toBeTruthy();
+    const filesChildren = await listDriveFolder(context, origin, files!.id);
+    const reports = filesChildren.find((item) => item.name === 'Reports' && item.kind === 'folder');
+    expect(reports).toBeTruthy();
+    return { files: files!, reports: reports! };
+  }
+
+  test('tags files and folders via Details inspector, context menus, and bulk toolbar with global autocomplete and compact badges', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    // Seed a Note with a tag so GET /api/v1/tags serves a cross-App suggestion to Drive.
+    await post(context, origin, '/notes', {
+      name: 'CrossAppTagSeed.md',
+      content: '# Seed\n\nTracking #project/shared across workspace.\n',
+    });
+
+    const { files, reports } = await findReportsFolder(context, origin);
+    const reportItems = await listDriveFolder(context, origin, reports.id);
+    const budget = reportItems.find((item) => item.name === 'Budget [draft].txt');
+    const summary = reportItems.find((item) => item.name === 'Summary.txt');
+    expect(budget).toBeTruthy();
+    expect(summary).toBeTruthy();
+
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    const table = page.getByRole('table', { name: 'Reports list' });
+    const budgetRow = table.getByRole('row').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) });
+    const summaryRow = table.getByRole('row').filter({ has: page.getByRole('link', { name: 'Summary.txt', exact: true }) });
+    await expect(budgetRow).toBeVisible();
+
+    // 1. Tag a file via Details inspector using cross-App global autocomplete.
+    await budgetRow.getByRole('cell').nth(1).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    const details = page.getByRole('complementary', { name: 'Details' });
+    const tagInput = details.getByTestId('drive-details-tag-input');
+    await expect(tagInput).toBeVisible();
+
+    await tagInput.click();
+    await tagInput.fill('project/');
+    const suggestions = details.getByTestId('drive-details-tag-suggestions');
+    await expect(suggestions.getByRole('option', { name: /project\/shared/ })).toBeVisible();
+    await suggestions.getByRole('option', { name: /project\/shared/ }).click();
+
+    await expect(details.getByTestId('drive-details-tag-project/shared')).toBeVisible();
+    const budgetTags = budgetRow.getByTestId(`drive-item-tags-${budget!.id}`);
+    await expect(budgetTags).toContainText('#project/shared');
+
+    // Add 3 more explicit tags to trigger desktop List +N overflow (max 3 visible + "+1").
+    for (const nextTag of ['finance', 'urgent', 'review']) {
+      await tagInput.fill(nextTag);
+      await tagInput.press('Enter');
+      await expect(details.getByTestId(`drive-details-tag-${nextTag}`)).toBeVisible();
+    }
+    await expect(budgetRow.getByTestId(`drive-item-tags-${budget!.id}-overflow`)).toHaveText('+1');
+
+    // Remove #review via Details inspector and verify overflow clears.
+    await details.getByTestId('drive-details-tag-remove-review').click();
+    await expect(details.getByTestId('drive-details-tag-review')).toHaveCount(0);
+    await expect(budgetRow.getByTestId(`drive-item-tags-${budget!.id}-overflow`)).toHaveCount(0);
+
+    // 2. Switch to Grid view and verify compact Grid card badges (max 2 visible + "+1").
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: 'Grid', exact: true }).first().click();
+    const grid = page.getByRole('list', { name: 'Reports grid' });
+    const budgetCard = grid.getByRole('listitem').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) });
+    await expect(budgetCard.getByTestId(`drive-item-tags-${budget!.id}`)).toBeVisible();
+    await expect(budgetCard.getByTestId(`drive-item-tags-${budget!.id}-overflow`)).toHaveText('+1');
+
+    // Switch back to List view.
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: 'List', exact: true }).first().click();
+    await expect(table).toBeVisible();
+
+    // 3. Tag via right-click context menu (and verify Tab moves focus without queueing a tag).
+    await summaryRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Tag…', exact: true }).click();
+    const dialog = page.getByTestId('drive-tag-action-dialog');
+    await expect(dialog).toBeVisible();
+    const dialogInput = dialog.getByTestId('drive-tag-dialog-input');
+    await expect(dialogInput).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(dialog.getByTestId('drive-tag-dialog-adding')).toHaveCount(0);
+    await expect(dialogInput).not.toBeFocused();
+    await dialogInput.click();
+    await dialogInput.fill('fin');
+    await dialog.getByTestId('drive-tag-dialog-suggestions').getByRole('option', { name: /finance/ }).click();
+    await dialogInput.fill('legal');
+    await dialogInput.press('Enter');
+    await dialog.getByTestId('drive-tag-dialog-apply').click();
+    await expect(dialog).toHaveCount(0);
+    await expect(summaryRow.getByTestId(`drive-item-tags-${summary!.id}`)).toContainText('#finance');
+    await expect(summaryRow.getByTestId(`drive-item-tags-${summary!.id}`)).toContainText('#legal');
+
+    // 4. Bulk Tag… via selection toolbar: add #quarterly and remove #finance in one step.
+    await budgetRow.getByRole('cell').nth(1).click();
+    await summaryRow.getByRole('cell').nth(1).click({ modifiers: ['ControlOrMeta'] });
+    const selectionBar = page.getByRole('group', { name: 'Selection actions' });
+    await selectionBar.getByTestId('drive-selection-tag').click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId('drive-tag-dialog-existing-finance')).toBeVisible();
+    await expect(dialog.getByTestId('drive-tag-dialog-existing-legal')).toContainText('1/2');
+    await dialog.getByTestId('drive-tag-dialog-remove-finance').click();
+    await dialogInput.fill('quarterly');
+    await dialogInput.press('Enter');
+    await dialog.getByTestId('drive-tag-dialog-apply').click();
+    await expect(dialog).toHaveCount(0);
+
+    await expect(budgetRow.getByTestId(`drive-item-tags-${budget!.id}`)).toContainText('#quarterly');
+    await expect(budgetRow.getByTestId(`drive-item-tags-${budget!.id}`)).not.toContainText('#finance');
+    await expect(summaryRow.getByTestId(`drive-item-tags-${summary!.id}`)).toContainText('#quarterly');
+    await expect(summaryRow.getByTestId(`drive-item-tags-${summary!.id}`)).not.toContainText('#finance');
+
+    // 5. Tag a folder via sidebar folder context menu and verify in Details inspector.
+    const folderTree = page.getByTestId('drive-folder-tree');
+    const filesTreeLink = folderTree.getByRole('link', { name: 'Files', exact: true });
+    await expect(filesTreeLink).toBeVisible();
+    await filesTreeLink.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Tag…', exact: true }).click();
+    await expect(dialog).toBeVisible();
+    await dialogInput.fill('client-a');
+    await dialogInput.press('Enter');
+    await dialog.getByTestId('drive-tag-dialog-apply').click();
+    await expect(dialog).toHaveCount(0);
+
+    await page.goto('/drive');
+    const rootTable = page.getByRole('table', { name: 'All files list' });
+    const filesRow = rootTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'Files', exact: true }) });
+    await expect(filesRow.getByTestId(`drive-item-tags-${files.id}`)).toContainText('#client-a');
+    await filesRow.getByRole('cell').nth(1).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await expect(details.getByTestId('drive-details-tag-client-a')).toBeVisible();
+
+    // 6. Verify compact phone viewport (< 768px) renders compact tags + overflow cleanly without horizontal overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    const phoneTable = page.getByRole('table', { name: 'Reports list' });
+    const phoneBudgetRow = phoneTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) });
+    await expect(phoneBudgetRow.getByTestId(`drive-item-tags-${budget!.id}`)).toBeVisible();
+    await expect(phoneBudgetRow.getByTestId(`drive-item-tags-${budget!.id}-overflow`)).toHaveText('+1');
+    const overflowsHorizontally = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(overflowsHorizontally).toBe(false);
+  });
+
+  test('distinguishes standalone Markdown content vs explicit tags without modifying bytes and disables Drive tagging on Note Folder Markdown', async ({ page, context, origin, dataDir }) => {
+    const workspaceRoot = join(dataDir, 'storage', 'users', 'drive-smoke');
+    const standalonePath = join(workspaceRoot, 'Files', 'Reports', 'Standalone.md');
+    const originalBytes = '# Standalone Spec\n\nThis doc references #from-doc inline.\n';
+    await writeFile(standalonePath, originalBytes);
+
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/notes', {
+      name: 'OwnedNote.md',
+      content: '# Owned Note\n\nManaged in Notes.\n',
+    });
+    const noteAttachmentPath = join(workspaceRoot, 'Notes', 'Receipt.txt');
+    await writeFile(noteAttachmentPath, 'receipt text');
+
+    await post(context, origin, '/drive/rescan');
+    const { reports } = await findReportsFolder(context, origin);
+    let standaloneItem: components['schemas']['Item'] | undefined;
+    await expect.poll(async () => {
+      const items = await listDriveFolder(context, origin, reports.id);
+      standaloneItem = items.find((item) => item.name === 'Standalone.md');
+      return Boolean(standaloneItem?.tags?.includes('from-doc'));
+    }).toBe(true);
+
+    const rootItems = await listDriveFolder(context, origin);
+    const notesFolder = rootItems.find((item) => item.name === 'Notes' && item.kind === 'folder');
+    expect(notesFolder).toBeTruthy();
+    await expect.poll(async () => {
+      const items = await listDriveFolder(context, origin, notesFolder!.id);
+      return items.some((item) => item.name === 'Receipt.txt') && items.some((item) => item.name === 'OwnedNote.md');
+    }).toBe(true);
+
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    const table = page.getByRole('table', { name: 'Reports list' });
+    const standaloneRow = table.getByRole('row').filter({ has: page.getByRole('link', { name: 'Standalone.md', exact: true }) });
+    await expect(standaloneRow).toBeVisible();
+    await standaloneRow.getByRole('cell').nth(1).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+
+    const details = page.getByRole('complementary', { name: 'Details' });
+    const contentPill = details.getByTestId('drive-details-content-tag-from-doc');
+    await expect(contentPill).toBeVisible();
+    await expect(contentPill).toHaveAttribute('data-source', 'content');
+    await expect(contentPill).toHaveAttribute('title', 'From document text — edit Markdown to remove');
+    await expect(details.getByTestId('drive-details-tag-remove-from-doc')).toHaveCount(0);
+
+    // Add and remove an explicit DB tag on Standalone.md and confirm file bytes stay untouched.
+    const tagInput = details.getByTestId('drive-details-tag-input');
+    await tagInput.click();
+    await tagInput.fill('db-only');
+    await tagInput.press('Enter');
+    await expect(details.getByTestId('drive-details-tag-db-only')).toBeVisible();
+    expect(await readFile(standalonePath, 'utf8')).toBe(originalBytes);
+
+    await details.getByTestId('drive-details-tag-remove-db-only').click();
+    await expect(details.getByTestId('drive-details-tag-db-only')).toHaveCount(0);
+    await expect(contentPill).toBeVisible();
+    expect(await readFile(standalonePath, 'utf8')).toBe(originalBytes);
+
+    // Verify Note Folder Markdown disables Drive tag editing while non-Markdown files inside Notes allow it.
+    await page.goto('/drive?folder=' + encodeURIComponent(notesFolder!.id));
+    const notesTable = page.getByRole('table', { name: 'Notes list' });
+    const ownedNoteRow = notesTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'OwnedNote.md', exact: true }) });
+    await ownedNoteRow.getByRole('cell').nth(1).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await expect(details.getByTestId('drive-details-tags-notes-owned')).toBeVisible();
+    await expect(details.getByTestId('drive-details-tag-input')).toHaveCount(0);
+
+    await ownedNoteRow.click({ button: 'right' });
+    await expect(page.getByRole('menuitem', { name: 'Tag…', exact: true })).toBeDisabled();
+    await page.keyboard.press('Escape');
+
+    const receiptRow = notesTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'Receipt.txt', exact: true }) });
+    await receiptRow.getByRole('cell').nth(1).click();
+    await expect(details.getByTestId('drive-details-tag-input')).toBeVisible();
+    await details.getByTestId('drive-details-tag-input').fill('receipt');
+    await details.getByTestId('drive-details-tag-input').press('Enter');
+    await expect(details.getByTestId('drive-details-tag-receipt')).toBeVisible();
+  });
+
+  test('refreshes Drive tags live via SSE without resetting cursor or content in an open Drive Markdown editor', async ({ page, context, origin, dataDir }) => {
+    const workspaceRoot = join(dataDir, 'storage', 'users', 'drive-smoke');
+    const docPath = join(workspaceRoot, 'Files', 'Reports', 'LiveDoc.md');
+    await writeFile(docPath, '# Live Doc\n\nAlpha line stays put.\nSecond line here.\n');
+
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const { reports } = await findReportsFolder(context, origin);
+
+    let liveDoc: components['schemas']['Item'] | undefined;
+    await expect.poll(async () => {
+      const items = await listDriveFolder(context, origin, reports.id);
+      liveDoc = items.find((item) => item.name === 'LiveDoc.md');
+      return Boolean(liveDoc);
+    }).toBe(true);
+
+    // 1. Live SSE refresh on Drive list row and Details inspector.
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    const table = page.getByRole('table', { name: 'Reports list' });
+    const docRow = table.getByRole('row').filter({ has: page.getByRole('link', { name: 'LiveDoc.md', exact: true }) });
+    await expect(docRow).toBeVisible();
+    await docRow.getByRole('cell').nth(1).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    const details = page.getByRole('complementary', { name: 'Details' });
+    await expect(details).toBeVisible();
+
+    const firstPut = await context.request.put(`${origin}/api/v1/drive/items/${liveDoc!.id}/tags`, {
+      data: { tags: ['sse-live'] },
+      headers: { Origin: origin },
+    });
+    expect(firstPut.ok()).toBe(true);
+
+    await expect(docRow.getByTestId(`drive-item-tags-${liveDoc!.id}`)).toContainText('#sse-live');
+    await expect(details.getByTestId('drive-details-tag-sse-live')).toBeVisible();
+
+    // 2. Open LiveDoc.md in Drive's embedded Markdown editor and confirm a tag-only
+    // SSE item.changed event does not reload content or reset cursor position.
+    await docRow.getByRole('link', { name: 'LiveDoc.md', exact: true }).click();
+    const editorContent = page.locator('.notes-editor-surface .cm-content');
+    await expect(editorContent).toBeVisible();
+    await expect(editorContent).toContainText('Alpha line stays put.');
+
+    // Place cursor at the end of "Alpha line stays put." and type an unsaved edit.
+    const lineLocator = editorContent.locator('.cm-line', { hasText: 'Alpha line stays put.' });
+    await lineLocator.click();
+    await page.keyboard.press('End');
+    await page.keyboard.type(' EDITED');
+    await expect(editorContent).toContainText('Alpha line stays put. EDITED');
+
+    // Trigger a tag-only SSE item.changed event while the editor is open and wait
+    // strictly for the GET /api/v1/notes/{id} refresh that runs AFTER the PUT.
+    let tagPutDispatched = false;
+    const noteRefreshDone = page.waitForResponse(
+      (res) => tagPutDispatched && res.url().includes(`/api/v1/notes/${liveDoc!.id}`) && res.request().method() === 'GET' && res.status() === 200,
+    );
+    tagPutDispatched = true;
+    const secondPut = await context.request.put(`${origin}/api/v1/drive/items/${liveDoc!.id}/tags`, {
+      data: { tags: ['sse-live', 'sse-second'] },
+      headers: { Origin: origin },
+    });
+    expect(secondPut.ok()).toBe(true);
+    await noteRefreshDone;
+
+    // Type one more character: if cursor position stayed intact, it lands right after "EDITED".
+    await page.keyboard.type('!');
+    await expect(editorContent).toContainText('Alpha line stays put. EDITED!');
+
+    // Verify the tag-only SSE update really refreshed the Drive tag state once we go back.
+    await page.getByRole('link', { name: 'Back to folder', exact: true }).click();
+    await expect(docRow.getByTestId(`drive-item-tags-${liveDoc!.id}`)).toContainText('#sse-second');
+  });
+
+  test('browses Drive tags from App Drawer and phone sheet, renders /drive?tags= filtered view with parent paths and active bar, and clicks List/Grid/search pills', async ({ page, context, origin, dataDir }) => {
+    const workspaceRoot = join(dataDir, 'storage', 'users', 'drive-smoke');
+    const designDir = join(workspaceRoot, 'Files', 'Design');
+    await mkdir(designDir, { recursive: true });
+    await writeFile(join(workspaceRoot, 'Files', 'Reports', 'AlphaPlan.txt'), 'alpha plan');
+    await writeFile(join(workspaceRoot, 'Files', 'Reports', 'GammaMemo.txt'), 'gamma memo');
+    await writeFile(join(designDir, 'BetaMock.txt'), 'beta mock');
+
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+    const { files, reports } = await findReportsFolder(context, origin);
+
+    let alphaPlan: components['schemas']['Item'] | undefined;
+    let gammaMemo: components['schemas']['Item'] | undefined;
+    let designFolder: components['schemas']['Item'] | undefined;
+    let betaMock: components['schemas']['Item'] | undefined;
+    await expect.poll(async () => {
+      const reportItems = await listDriveFolder(context, origin, reports.id);
+      alphaPlan = reportItems.find((item) => item.name === 'AlphaPlan.txt');
+      gammaMemo = reportItems.find((item) => item.name === 'GammaMemo.txt');
+      const fileItems = await listDriveFolder(context, origin, files.id);
+      designFolder = fileItems.find((item) => item.name === 'Design' && item.kind === 'folder');
+      if (designFolder) {
+        const designItems = await listDriveFolder(context, origin, designFolder.id);
+        betaMock = designItems.find((item) => item.name === 'BetaMock.txt');
+      }
+      return Boolean(alphaPlan && gammaMemo && designFolder && betaMock);
+    }).toBe(true);
+
+    const putTags = async (itemID: string, tags: string[]) => {
+      const res = await context.request.put(`${origin}/api/v1/drive/items/${itemID}/tags`, {
+        data: { tags },
+        headers: { Origin: origin },
+      });
+      expect(res.ok()).toBe(true);
+    };
+
+    // Seed 12 tags total so count-sorting + top 10 + Show more / Show less are exercised:
+    // popular(3), alpha(2), beta(2), plus 9 count-1 tags (z-rare sorts after top 10).
+    await putTags(alphaPlan!.id, ['popular', 'alpha', 'extra-01', 'extra-02', 'extra-03']);
+    await putTags(gammaMemo!.id, ['popular', 'alpha', 'extra-04', 'extra-05', 'extra-06', 'z-rare']);
+    await putTags(betaMock!.id, ['popular', 'beta', 'extra-07', 'extra-08']);
+    await putTags(designFolder!.id, ['beta']);
+
+    // 1. Desktop App Drawer: collapsible Tags pill cloud, count-sorted top 10 + Show more / Show less.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/drive');
+
+    const tagBrowser = page.getByTestId('drive-tag-browser');
+    await expect(tagBrowser).toBeVisible();
+    await expect(tagBrowser).not.toHaveAttribute('open', '');
+    await tagBrowser.locator('summary').click();
+    await expect(tagBrowser).toHaveAttribute('open', '');
+
+    const pillGroup = tagBrowser.getByTestId('drive-tag-pills');
+    const pills = pillGroup.locator('.tag-browser-pill');
+    await expect(pills).toHaveCount(10);
+    await expect(pills.nth(0)).toHaveAccessibleName('#popular 3');
+    await expect(pills.nth(1)).toHaveAccessibleName('#alpha 2');
+    await expect(pills.nth(2)).toHaveAccessibleName('#beta 2');
+
+    await tagBrowser.getByRole('button', { name: 'Show more', exact: true }).click();
+    await expect(pills).toHaveCount(12);
+    await expect(pillGroup.getByTestId('drive-side-tag-z-rare')).toBeVisible();
+
+    // Select #z-rare (below rank 10), then collapse back to top 10 and confirm active URL tag stays visible.
+    await pillGroup.getByTestId('drive-side-tag-z-rare').click();
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*z-rare/);
+    await tagBrowser.getByRole('button', { name: 'Show less', exact: true }).click();
+    await expect(pillGroup.getByTestId('drive-side-tag-z-rare')).toBeVisible();
+    await expect(pillGroup.getByTestId('drive-side-tag-z-rare')).toHaveAttribute('aria-pressed', 'true');
+    // Untoggle #z-rare to return cleanly to Drive.
+    await pillGroup.getByTestId('drive-side-tag-z-rare').click();
+    await expect(page).toHaveURL(/\/drive$/);
+
+    // 2. Plain-click OR toggle for #alpha and #beta -> whole-Drive /drive?tags=... filtered view.
+    await pillGroup.getByTestId('drive-side-tag-alpha').click();
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*alpha/);
+    await expect(page.getByRole('heading', { name: 'Tagged', exact: true })).toBeVisible();
+
+    const activeBar = page.getByTestId('drive-active-tags');
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toBeVisible();
+    const resultsTable = page.getByRole('table', { name: 'Drive search results' });
+    await expect(resultsTable.getByRole('link', { name: 'AlphaPlan.txt', exact: true })).toBeVisible();
+    await expect(resultsTable.getByRole('link', { name: 'GammaMemo.txt', exact: true })).toBeVisible();
+    await expect(resultsTable.getByRole('link', { name: 'BetaMock.txt', exact: true })).toHaveCount(0);
+
+    // Parent folder path and compact .tag-pill badges appear on search result rows.
+    const alphaHitRow = resultsTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'AlphaPlan.txt', exact: true }) });
+    await expect(alphaHitRow).toContainText('All files › Files › Reports');
+    await expect(alphaHitRow.getByTestId(`drive-item-tags-${alphaPlan!.id}`)).toContainText('#alpha');
+
+    // Plain-click #beta (no Cmd/Ctrl) adds OR tag to the filter and surfaces items from other folders + tagged folder.
+    await pillGroup.getByTestId('drive-side-tag-beta').click();
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toBeVisible();
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #beta', exact: true })).toBeVisible();
+    await expect(resultsTable.getByRole('link', { name: 'AlphaPlan.txt', exact: true })).toBeVisible();
+    await expect(resultsTable.getByRole('link', { name: 'BetaMock.txt', exact: true })).toBeVisible();
+    await expect(resultsTable.getByRole('link', { name: 'Design', exact: true })).toBeVisible();
+
+    const betaHitRow = resultsTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'BetaMock.txt', exact: true }) });
+    await expect(betaHitRow).toContainText('All files › Files › Design');
+
+    // Sorting works in /drive?tags=... view.
+    await page.getByLabel('Sort results').selectOption('name');
+    await expect(page).toHaveURL(/sort=name/);
+    await expect(resultsTable.getByRole('link', { name: 'AlphaPlan.txt', exact: true })).toBeVisible();
+
+    // Clicking a compact .tag-pill on a search result row switches directly to /drive?tags=<tag>.
+    await betaHitRow.getByTestId(`drive-item-tags-${betaMock!.id}`).getByRole('button', { name: '#beta', exact: true }).click();
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*beta/);
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toHaveCount(0);
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #beta', exact: true })).toBeVisible();
+
+    // Remove individual tag via × button and test Clear tags.
+    await pillGroup.getByTestId('drive-side-tag-alpha').click();
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toBeVisible();
+    await activeBar.getByRole('button', { name: 'Remove tag #beta', exact: true }).click();
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #beta', exact: true })).toHaveCount(0);
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toBeVisible();
+
+    await activeBar.getByRole('button', { name: 'Clear tags', exact: true }).click();
+    await expect(page).toHaveURL(/\/drive$/);
+
+    // 3. Backward-compatible singular ?tag= URL param loads the filtered view.
+    await page.goto('/drive?tag=beta');
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #beta', exact: true })).toBeVisible();
+    await expect(resultsTable.getByRole('link', { name: 'BetaMock.txt', exact: true })).toBeVisible();
+
+    // 4. Clickable .tag-pill on Drive List row and Grid card navigates to /drive?tags=<tag>.
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    const reportsTable = page.getByRole('table', { name: 'Reports list' });
+    const alphaListRow = reportsTable.getByRole('row').filter({ has: page.getByRole('link', { name: 'AlphaPlan.txt', exact: true }) });
+    await alphaListRow.getByTestId(`drive-item-tags-${alphaPlan!.id}`).getByRole('button', { name: '#alpha', exact: true }).click();
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*alpha/);
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toBeVisible();
+
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: 'Grid', exact: true }).first().click();
+    const reportsGrid = page.getByRole('list', { name: 'Reports grid' });
+    const alphaCard = reportsGrid.getByRole('listitem').filter({ has: page.getByRole('link', { name: 'AlphaPlan.txt', exact: true }) });
+    await alphaCard.getByTestId(`drive-item-tags-${alphaPlan!.id}`).getByRole('button', { name: '#alpha', exact: true }).click();
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*alpha/);
+    await expect(activeBar.getByRole('button', { name: 'Remove tag #alpha', exact: true })).toBeVisible();
+
+    // Switch back to List view before phone check.
+    await page.goto('/drive?folder=' + encodeURIComponent(reports.id));
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: 'List', exact: true }).first().click();
+
+    // 5. Phone viewport (< 768px): collapsible Tags pill cloud inside Drive views sheet + filtered view without overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/drive');
+    await page.getByRole('button', { name: 'Drive views', exact: true }).click();
+    const viewsSheet = page.getByTestId('drive-views');
+    await expect(viewsSheet).toBeVisible();
+    const phoneTagBrowser = viewsSheet.getByTestId('drive-tag-browser');
+    await phoneTagBrowser.locator('summary').click();
+    await phoneTagBrowser.getByTestId('drive-side-tag-beta').click();
+    await expect(page).toHaveURL(/\/drive\?.*tags=.*beta/);
+    await viewsSheet.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(viewsSheet).toHaveCount(0);
+
+    await expect(page.getByTestId('drive-active-tags').getByRole('button', { name: 'Remove tag #beta', exact: true })).toBeVisible();
+    const phoneResults = page.getByRole('table', { name: 'Drive search results' });
+    await expect(phoneResults.getByRole('link', { name: 'BetaMock.txt', exact: true })).toBeVisible();
+    await expect(phoneResults).toContainText('All files › Files › Design');
+    const overflowsHorizontally = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(overflowsHorizontally).toBe(false);
+  });
+});

@@ -239,6 +239,69 @@ func TestParseTaskSearch_Operators(t *testing.T) {
 			t.Fatalf("tag-only query should not leak literal text terms, got %+v", q)
 		}
 	})
+
+	t.Run("bare #tag and -#tag shorthand mirror tag: and -tag: with plain-text fallbacks", func(t *testing.T) {
+		q := parseTaskSearch("#Project/Outpost #Urgent #urgent -#Archive", today, loc, true)
+		if len(q.includeTags) != 2 || q.includeTags[0] != "project/outpost" || q.includeTags[1] != "urgent" {
+			t.Fatalf("includeTags = %v, want [project/outpost urgent]", q.includeTags)
+		}
+		if len(q.excludeTags) != 1 || q.excludeTags[0] != "archive" {
+			t.Fatalf("excludeTags = %v, want [archive]", q.excludeTags)
+		}
+		if q.hasText() || q.empty() {
+			t.Fatalf("pure shorthand query should have no text and not be empty, got %+v", q)
+		}
+
+		// Mixed shorthand + free text preserves text terms and tag predicates together.
+		mixed := parseTaskSearch("#work -#archive boiler repair", today, loc, true)
+		if len(mixed.includeTags) != 1 || mixed.includeTags[0] != "work" || len(mixed.excludeTags) != 1 || mixed.excludeTags[0] != "archive" {
+			t.Fatalf("mixed tags = (+%v -%v), want (+[work] -[archive])", mixed.includeTags, mixed.excludeTags)
+		}
+		if len(mixed.positive) != 2 {
+			t.Fatalf("mixed positive terms = %+v, want 2 terms", mixed.positive)
+		}
+
+		// Numeric #828, negated -#828, invalid #foo!, double-hash ##heading, quoted "#tag",
+		// and double-negated --#urgent stay plain text and never pin task numbers.
+		for _, tc := range []struct {
+			raw          string
+			wantPositive int
+			wantExcluded int
+		}{
+			{"#828", 1, 0},
+			{"-#828", 0, 1},
+			{"#foo!", 1, 0},
+			{"##heading", 1, 0},
+			{`"#tag"`, 1, 0},
+			{"--#urgent", 0, 1},
+		} {
+			got := parseTaskSearch(tc.raw, today, loc, true)
+			if len(got.includeTags) != 0 || len(got.excludeTags) != 0 {
+				t.Fatalf("parseTaskSearch(%q) parsed tags +%v -%v, want none", tc.raw, got.includeTags, got.excludeTags)
+			}
+			if got.pinnedNumber != 0 {
+				t.Fatalf("parseTaskSearch(%q) pinnedNumber = %d, want 0", tc.raw, got.pinnedNumber)
+			}
+			if len(got.positive) != tc.wantPositive || len(got.excluded) != tc.wantExcluded {
+				t.Fatalf("parseTaskSearch(%q) terms = (+%d -%d), want (+%d -%d)",
+					tc.raw, len(got.positive), len(got.excluded), tc.wantPositive, tc.wantExcluded)
+			}
+		}
+
+		// anyTags (OR) combines with includeTags (AND) and excludeTags (NOT) in SQL conditions.
+		combo := parseTaskSearch("#urgent -#archive", today, loc, true)
+		combo.anyTags = []string{"personal", "work"}
+		conds := combo.conditions("ws01")
+		var joined strings.Builder
+		for _, c := range conds {
+			joined.WriteString(c.sql)
+			joined.WriteByte('\n')
+		}
+		sqlText := joined.String()
+		if !strings.Contains(sqlText, "tp.path IN (?, ?)") || !strings.Contains(sqlText, "EXISTS (SELECT 1 FROM task_tag_paths tp WHERE tp.workspace_id = t.workspace_id AND tp.task_id = t.id AND tp.path = ?)") || !strings.Contains(sqlText, "NOT EXISTS (SELECT 1 FROM task_tag_paths tp WHERE tp.workspace_id = t.workspace_id AND tp.task_id = t.id AND tp.path = ?)") {
+			t.Fatalf("unexpected combined tag SQL conditions:\n%s", sqlText)
+		}
+	})
 }
 
 func TestTaskDescriptionPlainText(t *testing.T) {

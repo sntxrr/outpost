@@ -8,6 +8,7 @@ import { HighlightedTextView, splitHighlightedSegments } from '../components/ui/
 import { IconButton } from '../components/ui/icon-button';
 import { ListEnd } from '../components/ui/list-end';
 import { Menu, MenuTrigger } from '../components/ui/menu';
+import { TagPillList } from '../components/ui/tag-pill-list';
 import {
   hasCanonicalOperator,
   parseQueryOperators,
@@ -194,6 +195,7 @@ export function DriveSearchFilterMenu({
 export function useDriveSearchResults(userID: string, params: DriveSearchParams, folder: string | undefined, inTrash: boolean, enabled: boolean) {
   const sort: DriveSearchSort = params.sort ?? 'relevance';
   const rawQ = params.q?.trim() || undefined;
+  const activeTags = useMemo(() => params.tags ?? [], [params.tags]);
   const [settledQ, setSettledQ] = useState(rawQ);
   useEffect(() => {
     if (!enabled || !rawQ || !settledQ) {
@@ -207,6 +209,7 @@ export function useDriveSearchResults(userID: string, params: DriveSearchParams,
 
   const queryParams: Omit<DriveSearchQuery, 'cursor'> = {
     q: settledQ,
+    tag: activeTags.length > 0 ? activeTags : undefined,
     type: params.type || undefined,
     folder_id: params.scope === 'folder' ? folder : undefined,
     in_trash: inTrash || params.scope === 'trash' ? true : undefined,
@@ -240,7 +243,7 @@ export function useDriveSearchResults(userID: string, params: DriveSearchParams,
   };
 }
 
-export function DriveSearchResults({ results, selection, contextActions, renderName, onSortChange, scope, compact = false, releaseAfterMenu }: {
+export function DriveSearchResults({ results, selection, contextActions, renderName, onSortChange, scope, compact = false, releaseAfterMenu, onTagClick }: {
   results: ReturnType<typeof useDriveSearchResults>;
   /** Phone rows: the name over the folder it is in, and a ⋯ button. */
   compact?: boolean;
@@ -252,11 +255,14 @@ export function DriveSearchResults({ results, selection, contextActions, renderN
   onSortChange: (sort: DriveSearchSort) => void;
   /** Where to search, when there is a current folder to narrow to. All of Drive is the default. */
   scope?: { folderLabel: string; inFolder: boolean; set: (inFolder: boolean) => void };
+  /** Optional handler invoked when a user clicks a compact tag pill on a search hit. */
+  onTagClick?: (tag: string) => void;
 }) {
   const { query, params, inTrash, sort, hits, totalCount } = results;
   const navigate = useNavigate();
   const { canDelete } = useDriveUploads();
   const rawQ = params.q ?? '';
+  const activeTags = useMemo(() => params.tags ?? [], [params.tags]);
 
   const updateDriveSearch = (updater: (current: DriveSearchParams) => DriveSearchParams) => {
     void navigate({
@@ -265,6 +271,7 @@ export function DriveSearchResults({ results, selection, contextActions, renderN
         const valid = validateDriveSearch(previous as Record<string, unknown>);
         const current: DriveSearchParams = {
           q: valid.q,
+          tags: valid.tags,
           type: valid.type,
           scope: valid.scope,
           hidden: valid.preview ? undefined : valid.hidden,
@@ -369,6 +376,15 @@ export function DriveSearchResults({ results, selection, contextActions, renderN
       </Link> : renderName(hit, name)}
       {hit.in_trash && <span className="drive-badge">Trash</span>}
       {hit.hidden && <span className="drive-badge">Hidden</span>}
+      {!compact && hit.tags && hit.tags.length > 0 && (
+        <TagPillList
+          tags={hit.tags}
+          maxVisible={3}
+          onTagClick={onTagClick}
+          className="drive-row-tags"
+          testID={`drive-item-tags-${hit.id}`}
+        />
+      )}
     </div>
   );
   const selecting = Boolean(selection?.touchMode);
@@ -391,6 +407,15 @@ export function DriveSearchResults({ results, selection, contextActions, renderN
                 <th scope="row" className="drive-compact-cell">
                   {nameCell(hit, hitName(hit))}
                   <span className="drive-row-meta drive-search-path">{pathLink(hit)}</span>
+                  {hit.tags && hit.tags.length > 0 && (
+                    <TagPillList
+                      tags={hit.tags}
+                      maxVisible={2}
+                      onTagClick={onTagClick}
+                      className="drive-compact-tags"
+                      testID={`drive-item-tags-${hit.id}`}
+                    />
+                  )}
                 </th>
                 <td className="drive-compact-end">
                   {interaction && (
@@ -447,6 +472,49 @@ export function DriveSearchResults({ results, selection, contextActions, renderN
 
   return (
     <div className="drive-search-results">
+      {activeTags.length > 0 && (
+        <div
+          className="drive-active-tags"
+          role="group"
+          aria-label="Active tag filters"
+          data-testid="drive-active-tags"
+        >
+          {activeTags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              className="tag-pill drive-active-tag-chip"
+              data-interactive=""
+              data-active="true"
+              aria-label={`Remove tag #${tag}`}
+              data-testid={`drive-active-tag-${tag}`}
+              onClick={() => {
+                const nextTags = activeTags.filter((item) => item !== tag);
+                updateDriveSearch((current) => ({
+                  ...current,
+                  tags: nextTags.length > 0 ? nextTags : undefined,
+                }));
+              }}
+            >
+              <bdi>#{tag}</bdi>
+              <X aria-hidden="true" size={13} />
+            </button>
+          ))}
+          <button
+            type="button"
+            className="drive-clear-tags"
+            data-testid="drive-clear-tags"
+            onClick={() =>
+              updateDriveSearch((current) => ({
+                ...current,
+                tags: undefined,
+              }))
+            }
+          >
+            Clear tags
+          </button>
+        </div>
+      )}
       <div className="drive-search-toolbar">
         <p className="drive-search-summary" role="status">{summary}</p>
         {scope && (

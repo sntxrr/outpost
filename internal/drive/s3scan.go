@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/config"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -460,6 +461,17 @@ func (s *Service) recordReadThroughUpdated(ctx context.Context, workspaceID stri
 		if s3RowETag(cur) != meta.ETag {
 			if err := s.syncDriveFTSTx(ctx, q, workspaceID, cur.ID, cur.Name, cur.RelPath, cur.Kind, cur.Classification, false, false); err != nil {
 				return err
+			}
+			if s.driveTagsEnabled && cur.Kind == "file" && IsMarkdownName(cur.Name) && (meta.Size == 0 || meta.Size > maxIndexedNoteBytes) {
+				standalone, checkErr := isStandaloneDriveMarkdownRowTx(ctx, q, cur)
+				if checkErr != nil {
+					return checkErr
+				}
+				if standalone {
+					if _, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, cur.ID, DriveTagSourceContent, nil, db.FormatTime(s.clock.Now())); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		change, err = s.appendChange(ctx, q, workspaceID, cur.ID, cur.ParentID, wsync.OpUpsert)

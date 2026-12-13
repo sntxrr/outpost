@@ -22,6 +22,7 @@ const indexBatchSize = 128
 
 type foundItem struct {
 	relPath          string
+	sourceRelPath    string // Set on Copy entries so explicit tags clone cleanly.
 	info             fs.FileInfo
 	localID          string
 	isDir            bool
@@ -33,7 +34,8 @@ type foundItem struct {
 	class            string
 	contentHash      string
 	noteMetadata     *noteProjection
-	preserveIdentity bool // A conditional write to an existing indexed file.
+	driveContentTags *[]string // Non-nil when standalone Markdown content tags were parsed for this write.
+	preserveIdentity bool      // A conditional write to an existing indexed file.
 }
 
 type discovery struct {

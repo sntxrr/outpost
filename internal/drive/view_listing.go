@@ -71,6 +71,9 @@ func (s *Service) ListView(ctx context.Context, workspaceID string, options List
 		for _, row := range page.Items {
 			listing.Items = append(listing.Items, row.item)
 		}
+		if err := s.attachDriveItemTagsTx(ctx, q, workspaceID, listing.Items); err != nil {
+			return err
+		}
 		listing.NextCursor, listing.HasMore = page.NextCursor, page.HasMore
 		listing.LatestSeq, err = wsync.LatestSeqTx(ctx, q, workspaceID)
 		return err

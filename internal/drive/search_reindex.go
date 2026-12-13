@@ -11,6 +11,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 // ReindexStats reports rebuilt item counts and any Workspaces skipped because
@@ -252,6 +253,19 @@ func (s *Service) reindexWorkspaceDriveSearch(ctx context.Context, workspaceID s
 							if err == nil && rowID != 0 {
 								refreshTasks = append(refreshTasks, driveBodyRefreshTask{itemID: live.ID, rowID: rowID})
 							}
+						} else if s.driveTagsEnabled && live.Kind == "file" && IsMarkdownName(live.Name) && (live.SizeBytes == 0 || live.SizeBytes > maxIndexedNoteBytes) {
+							// driveBodyEligibility skips empty and >2 MiB Markdown files (matching
+							// maxIndexedNoteBytes), so clear any stale content-sourced tags here
+							// because those rows never reach refreshExistingDriveBodiesInline.
+							standalone, checkErr := isStandaloneDriveMarkdownRowTx(ctx, q, live)
+							if checkErr != nil {
+								return checkErr
+							}
+							if standalone {
+								if _, tagErr := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, live.ID, DriveTagSourceContent, nil, db.FormatTime(s.clock.Now())); tagErr != nil {
+									return tagErr
+								}
+							}
 						}
 					}
 				}
@@ -400,7 +414,7 @@ func (s *Service) extractDriveBodyBatchInline(ctx context.Context, workspaceID s
 			stopErr = err
 			break
 		}
-		body, err := s.extractDriveBody(ctx, workspaceID, item.task)
+		body, contentTags, err := s.extractDriveBody(ctx, workspaceID, item.task)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			continue // Superseded by a concurrent write.
@@ -418,7 +432,7 @@ func (s *Service) extractDriveBodyBatchInline(ctx context.Context, workspaceID s
 			}
 			continue
 		default:
-			results = append(results, extractedDriveBody{task: item.task, body: body})
+			results = append(results, extractedDriveBody{task: item.task, body: body, contentTags: contentTags})
 		}
 		if stopErr != nil {
 			break
@@ -450,8 +464,9 @@ func (s *Service) refreshExistingDriveBodiesInline(ctx context.Context, workspac
 		return nil
 	}
 	type refreshedBody struct {
-		task driveBodyRefreshTask
-		body sql.NullString
+		task        driveBodyRefreshTask
+		body        sql.NullString
+		contentTags *[]string
 	}
 	updates := make([]refreshedBody, 0, len(tasks))
 	for _, task := range tasks {
@@ -470,7 +485,7 @@ func (s *Service) refreshExistingDriveBodiesInline(ctx context.Context, workspac
 			continue
 		}
 		workCtx, cancel := context.WithTimeout(ctx, searchExtractionLimit)
-		body, err := s.readDriveSearchBody(workCtx, workspaceID, row, format)
+		body, contentTags, err := s.readDriveSearchBody(workCtx, workspaceID, row, format)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -485,27 +500,75 @@ func (s *Service) refreshExistingDriveBodiesInline(ctx context.Context, workspac
 			body = emptyDriveBody
 		}
 		updates = append(updates, refreshedBody{
-			task: task,
-			body: sql.NullString{String: body, Valid: true},
+			task:        task,
+			body:        sql.NullString{String: body, Valid: true},
+			contentTags: contentTags,
 		})
 	}
 	if len(updates) == 0 {
 		return nil
 	}
-	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	var tagChanges []wsync.Change
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		tagChanges = nil
+		var tagNowStr string
+		getTagNow := func() string {
+			if tagNowStr == "" {
+				tagNowStr = db.FormatTime(s.clock.Now())
+			}
+			return tagNowStr
+		}
 		for _, u := range updates {
-			if _, err := q.DB().ExecContext(ctx, `UPDATE drive_fts SET body_text = ?
+			res, err := q.DB().ExecContext(ctx, `UPDATE drive_fts SET body_text = ?
 				WHERE rowid = ? AND EXISTS (
 					SELECT 1 FROM drive_fts_entries AS e JOIN drive_items AS i
 						ON i.workspace_id = e.workspace_id AND i.id = e.item_id
 					WHERE e.workspace_id = ? AND e.item_id = ? AND e.fts_rowid = ?
 					AND (i.rel_path < '.trash/' OR i.rel_path >= '.trash0')
-				)`, u.body, u.task.rowID, workspaceID, u.task.itemID, u.task.rowID); err != nil {
+				)`, u.body, u.task.rowID, workspaceID, u.task.itemID, u.task.rowID)
+			if err != nil {
 				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 || !s.driveTagsEnabled || u.contentTags == nil {
+				continue
+			}
+			live, liveErr := q.GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
+				WorkspaceID: workspaceID,
+				ID:          u.task.itemID,
+			})
+			if liveErr != nil && !errors.Is(liveErr, sql.ErrNoRows) {
+				return liveErr
+			}
+			if liveErr == nil {
+				standalone, checkErr := isStandaloneDriveMarkdownRowTx(ctx, q, live)
+				if checkErr != nil {
+					return checkErr
+				}
+				if standalone {
+					changed, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, live.ID, DriveTagSourceContent, *u.contentTags, getTagNow())
+					if err != nil {
+						return err
+					}
+					if changed {
+						change, chErr := s.appendChange(ctx, q, workspaceID, live.ID, live.ParentID, wsync.OpUpsert)
+						if chErr != nil {
+							return chErr
+						}
+						tagChanges = append(tagChanges, change)
+					}
+				}
 			}
 		}
 		return nil
 	})
+	if err == nil && len(tagChanges) > 0 {
+		s.notifyChanges(tagChanges)
+	}
+	return err
 }
 
 type eligibleNoteRow struct {

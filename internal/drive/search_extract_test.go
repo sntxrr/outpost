@@ -171,7 +171,7 @@ func TestDriveSearchExtractionDefersWhileIndexing(t *testing.T) {
 		}
 
 		service.markIndexing(workspace.WorkspaceID)
-		_, err = service.readDriveSearchBody(ctx, workspace.WorkspaceID, row, bodyText)
+		_, _, err = service.readDriveSearchBody(ctx, workspace.WorkspaceID, row, bodyText)
 		if !errors.Is(err, ErrIndexing) {
 			t.Fatalf("readDriveSearchBody error = %v, want ErrIndexing", err)
 		}
