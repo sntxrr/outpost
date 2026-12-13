@@ -1,5 +1,5 @@
 import type { BrowserContext, Locator, Page } from '@playwright/test';
-import { addRecipient, connectSendingAccount, expect, post, test, type FakeMailServer } from './instance';
+import { addRecipient, connectSendingAccount, expect, pickDate, pickTime, post, setPreferences, test, type FakeMailServer } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -73,8 +73,19 @@ test('attaches a Drive file to a message on the server and sends it', async ({ p
   expect(raw).not.toContain('/api/v1/');
 });
 
+function futureCivilDate(monthsAhead: number, day: number): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + monthsAhead, day)).toISOString().slice(0, 10);
+}
+
 test('inserts a password-protected, expiring Share Link into the message', async ({ page, context, origin, fakeMail }) => {
   await connectSendingAccount(context, origin, fakeMail);
+  await setPreferences(context, origin, {
+    calendar_timezone: 'UTC',
+    calendar_time_format: '24h',
+    date_format: 'ymd',
+    calendar_week_start: 'monday',
+  });
   await uploadToDrive(context, origin, 'maps.pdf', Buffer.from('%PDF-1.4\nmaps\n'));
   const sheet = await startMessage(page, 'Maps');
 
@@ -82,7 +93,33 @@ test('inserts a password-protected, expiring Share Link into the message', async
   const dialog = page.getByTestId('compose-drive-dialog');
   await pickItem(dialog, 'maps.pdf', 'Continue');
   const form = dialog.getByTestId('compose-share-link-form');
-  await form.getByLabel('Expiration').selectOption('7d');
+  await form.getByLabel('Expiration').selectOption('custom');
+  await expect(form.locator('input[type="datetime-local"]')).toHaveCount(0);
+
+  // Submitting an empty custom expiry blocks creation and highlights the controls.
+  const datePicker = form.getByLabel('Expiration date', { exact: true });
+  const timeInput = form.getByLabel('Expiration time', { exact: true });
+  await form.getByRole('button', { name: 'Insert Share Link' }).click();
+  await expect(form.getByRole('alert')).toHaveText('Choose an expiration date and time.');
+  await expect(datePicker).toHaveAttribute('aria-invalid', 'true');
+  await expect(datePicker).toBeFocused();
+
+  // Escape closes the DatePicker popover without dismissing the modal dialog.
+  await datePicker.click();
+  const pickerId = await datePicker.getAttribute('data-date-picker-id');
+  const popover = page.locator(`[data-date-picker-popover="true"][data-date-picker-id=${JSON.stringify(pickerId)}]`);
+  await expect(popover).toBeVisible();
+  await expect(popover.locator('thead th').first()).toHaveAttribute('aria-label', 'Monday');
+  await page.keyboard.press('Escape');
+  await expect(popover).toBeHidden();
+  await expect(dialog).toBeVisible();
+
+  const futureDate = futureCivilDate(2, 15);
+  await pickDate(datePicker, futureDate);
+  await pickTime(timeInput, '15:30');
+  await expect(datePicker).toContainText(futureDate);
+  await expect(timeInput).toHaveValue('15:30');
+
   const password = form.getByLabel('Password (optional)');
   await password.fill('trail-mix-42');
   // The send shortcut typed in the dialog stays there: it must not send
@@ -96,7 +133,7 @@ test('inserts a password-protected, expiring Share Link into the message', async
   const link = links[0]!;
   expect(link.permission).toBe('read');
   expect(link.password_protected).toBe(true);
-  expect(link.expires_at).toBeTruthy();
+  expect(link.expires_at).toBe(`${futureDate}T15:30:00Z`);
   const anchor = sheet.getByTestId('compose-body').getByRole('link', { name: 'maps.pdf' });
   await expect(anchor).toBeVisible();
   const href = await anchor.getAttribute('href');

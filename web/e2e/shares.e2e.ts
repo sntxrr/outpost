@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Page } from '@playwright/test';
-import { admin, blockExternalRequests, expect, openAdminUser, post, previewPDF, regularUser, test, trackCSPViolations } from './instance';
+import { admin, blockExternalRequests, expect, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
 
 test.describe('Read-only Share Links', () => {
@@ -574,6 +574,114 @@ test.describe('Read-only Share Links', () => {
     }
   });
 
+  test('creates and edits Share Links with custom expiration DatePicker and TimeCombobox honoring user preferences', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await setPreferences(context, origin, {
+      calendar_timezone: 'UTC',
+      calendar_time_format: '24h',
+      date_format: 'dmy',
+      calendar_week_start: 'monday',
+    });
+
+    const now = new Date();
+    const futureDate1 = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 10)).toISOString().slice(0, 10);
+    const futureDate2 = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 18)).toISOString().slice(0, 10);
+
+    await page.goto('/drive');
+    const list = page.getByRole('table', { name: 'All files list' });
+    await list.getByRole('row').filter({ has: page.getByRole('link', { name: 'Notes', exact: true }) }).getByRole('cell').nth(1).click();
+    await page.getByRole('button', { name: 'Share', exact: true }).click();
+    const shareDialog = page.getByTestId('drive-share-dialog');
+    await expect(shareDialog).toBeVisible();
+
+    await shareDialog.getByLabel('Link name (optional)').fill('Timed review');
+    await shareDialog.getByLabel('Expiration', { exact: true }).selectOption('custom');
+    await expect(shareDialog.locator('input[type="datetime-local"]')).toHaveCount(0);
+
+    const createDate = shareDialog.getByTestId('share-expiry-date');
+    const createTime = shareDialog.getByTestId('share-expiry-time');
+
+    // Empty submission shows validation error and focuses the date control.
+    await shareDialog.getByRole('button', { name: 'Create Share Link', exact: true }).click();
+    await expect(shareDialog.getByRole('alert')).toHaveText('Choose an expiration date and time.');
+    await expect(createDate).toHaveAttribute('aria-invalid', 'true');
+    await expect(createDate).toBeFocused();
+
+    // Opening DatePicker honors weekStart (Monday) and Escape closes only the popover.
+    await createDate.click();
+    const createDateId = await createDate.getAttribute('data-date-picker-id');
+    const createDatePopover = page.locator(`[data-date-picker-popover="true"][data-date-picker-id=${JSON.stringify(createDateId)}]`);
+    await expect(createDatePopover).toBeVisible();
+    await expect(createDatePopover.locator('thead th').first()).toHaveAttribute('aria-label', 'Monday');
+    await page.keyboard.press('Escape');
+    await expect(createDatePopover).toBeHidden();
+    await expect(shareDialog).toBeVisible();
+
+    await pickDate(createDate, futureDate1);
+    await pickTime(createTime, '14:30');
+    await expect(createDate).toContainText(/^10 [A-Z][a-z]{2} \d{4}$/);
+    await expect(createTime).toHaveValue('14:30');
+
+    // Invalid typed time blocks submission instead of silently sending the stale 14:30 value.
+    let invalidCreatePosts = 0;
+    const countSharePosts = (req: import('@playwright/test').Request) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/shares') {
+        invalidCreatePosts += 1;
+      }
+    };
+    page.on('request', countSharePosts);
+    try {
+      await createTime.fill('not-a-time');
+      await createTime.press('Enter');
+      await expect(createTime).toHaveAttribute('aria-invalid', 'true');
+      await expect(shareDialog.getByTestId('share-expiry-time-error')).toBeVisible();
+      await shareDialog.getByRole('button', { name: 'Create Share Link', exact: true }).click();
+      await expect(createTime).toBeFocused();
+      const blockedCheck = await context.request.get(origin + '/api/v1/shares?lifecycle=current');
+      await expect(blockedCheck).toBeOK();
+      expect(((await blockedCheck.json()) as { items: components['schemas']['ShareLink'][] }).items).toHaveLength(0);
+      expect(invalidCreatePosts).toBe(0);
+    } finally {
+      page.off('request', countSharePosts);
+    }
+
+    // Escape reverts the invalid time draft and keeps DriveShareDialog open.
+    await createTime.press('Escape');
+    await expect(createTime).toHaveValue('14:30');
+    await expect(shareDialog).toBeVisible();
+
+    await shareDialog.getByRole('button', { name: 'Create Share Link', exact: true }).click();
+    const row = shareDialog.getByTestId('share-link-row').filter({ hasText: 'Timed review' });
+    await expect(row).toBeVisible();
+
+    const afterCreate = await context.request.get(origin + '/api/v1/shares?lifecycle=current');
+    await expect(afterCreate).toBeOK();
+    const createdLinks = (await afterCreate.json() as { items: components['schemas']['ShareLink'][] }).items;
+    expect(createdLinks[0]?.expires_at).toBe(`${futureDate1}T14:30:00Z`);
+
+    // Edit form pre-populates the existing custom expiry and updates via pickDate + off-interval pickTime.
+    await row.getByRole('button', { name: 'Edit Timed review', exact: true }).click();
+    const editForm = shareDialog.getByRole('form', { name: 'Edit Timed review', exact: true });
+    await editForm.getByLabel('Expiration', { exact: true }).selectOption('custom');
+    await expect(editForm.locator('input[type="datetime-local"]')).toHaveCount(0);
+
+    const editDate = editForm.getByTestId('share-edit-expiry-date');
+    const editTime = editForm.getByTestId('share-edit-expiry-time');
+    await expect(editDate).toHaveAttribute('data-value', futureDate1);
+    await expect(editTime).toHaveAttribute('data-value', '14:30');
+    await expect(editTime).toHaveValue('14:30');
+
+    await pickDate(editDate, futureDate2);
+    await pickTime(editTime, '16:15');
+    await editForm.getByRole('button', { name: 'Save changes', exact: true }).click();
+    await expect(editForm).toHaveCount(0);
+
+    const afterEdit = await context.request.get(origin + '/api/v1/shares?lifecycle=current');
+    await expect(afterEdit).toBeOK();
+    const editedLinks = (await afterEdit.json() as { items: components['schemas']['ShareLink'][] }).items;
+    expect(editedLinks[0]?.expires_at).toBe(`${futureDate2}T16:15:00Z`);
+  });
+
   test('/s/:token requests no Workspace, Pillar chunks, or drive.css', async ({ context, browser, origin, dataDir }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const root = join(dataDir, 'storage', 'users', 'drive-smoke');
@@ -611,7 +719,7 @@ test.describe('Read-only Share Links', () => {
         'Public share page must not fetch Workspace, Pillar, Settings, Admin, or heavy vendor chunks',
       ).toEqual([]);
       expect(
-        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|views)-[^/]+\.css$/.test(path)),
+        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|thumbnails|views)-[^/]+\.css$/.test(path)),
         'Public share page must not fetch drive.css or other Pillar/Settings/Admin stylesheets',
       ).toEqual([]);
       expect(cspViolations).toEqual([]);

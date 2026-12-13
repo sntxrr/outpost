@@ -450,14 +450,14 @@ export function TimeCombobox({
     onOpenChange?.(allowed);
   };
 
-  // When rendered inside a native modal <dialog>, portal inside that <dialog> so the
-  // popup stays outside the browser's modal inert subtree and receives pointer events.
+  // When rendered inside a native modal <dialog> or Base UI .dialog, portal inside that
+  // dialog so the popup stays outside modal inert subtrees and dialog outside-press traps.
   useIsomorphicLayoutEffect(() => {
     if (portalContainer) {
       setModalDialogEl(null);
       return;
     }
-    const dialog = controlRef.current?.closest('dialog:modal');
+    const dialog = controlRef.current?.closest('dialog:modal, .dialog');
     setModalDialogEl(dialog instanceof HTMLElement ? dialog : null);
   }, [isOpen, portalContainer]);
 
