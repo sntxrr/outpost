@@ -4,6 +4,7 @@ import type { SelectionController } from '../components/selection';
 import { ContextMenu } from '../components/ui/context-menu';
 import { IconButton, Tip } from '../components/ui/icon-button';
 import { Menu, MenuTrigger } from '../components/ui/menu';
+import { TagPillList } from '../components/ui/tag-pill-list';
 import { fileKind, fileKindLabel } from './file-kind';
 import type { DriveOrder, DriveSort, Item } from './listing';
 import { nameEditorFocus } from './name-editor';
@@ -36,6 +37,8 @@ type EntryProps = {
   compact?: boolean;
   /** Lets go of a row its ⋯ menu selected, once the menu closes (see DriveRowMenu). */
   releaseAfterMenu?: (id: string) => void;
+  /** Optional handler invoked when a user clicks a compact tag pill on a row or card. */
+  onTagClick?: (tag: string) => void;
 };
 
 /**
@@ -71,7 +74,7 @@ export function DriveRowMenu({ item, selectedIds, setSingle, actions, release }:
 
 export function DriveEntries({
   items, label, layout, sort, order, selection, contextActions, toggleStar, starsPending,
-  startDrag, endDrag, dropTarget, ancestors, readOnly = false, renderName, setSort, editingID, draft, compact = false, releaseAfterMenu,
+  startDrag, endDrag, dropTarget, ancestors, readOnly = false, renderName, setSort, editingID, draft, compact = false, releaseAfterMenu, onTagClick,
 }: EntryProps) {
   function rejectDrop(event: DragEvent) {
     // A drop over an unwritable folder must not fall through to the containing folder.
@@ -119,6 +122,15 @@ export function DriveEntries({
                 <DriveRowMenu item={item} selectedIds={selection.selectedIds} setSingle={selection.setSingle} actions={contextActions} release={releaseAfterMenu} />
               </div>
               {renderName(item)}
+              {item.id !== editingID && item.tags && item.tags.length > 0 && (
+                <TagPillList
+                  tags={item.tags}
+                  maxVisible={2}
+                  onTagClick={onTagClick}
+                  className="drive-card-tags"
+                  testID={`drive-item-tags-${item.id}`}
+                />
+              )}
             </li>
           ))}
         </ul>
@@ -165,6 +177,15 @@ export function DriveEntries({
                       {sizeLabel(item)}{sizeLabel(item) && item.modified_at && ' · '}
                       {listTime(item.modified_at)}
                     </span>
+                    {item.id !== editingID && item.tags && item.tags.length > 0 && (
+                      <TagPillList
+                        tags={item.tags}
+                        maxVisible={2}
+                        onTagClick={onTagClick}
+                        className="drive-compact-tags"
+                        testID={`drive-item-tags-${item.id}`}
+                      />
+                    )}
                   </td>
                   <td className="drive-compact-end">
                     <DriveRowMenu item={item} selectedIds={selection.selectedIds} setSingle={selection.setSingle} actions={contextActions} release={releaseAfterMenu} />
@@ -200,7 +221,20 @@ export function DriveEntries({
             )}
             {items.map((item) => (
               <tr key={item.id} {...entryProps(item)}>
-                <td>{renderName(item)}</td>
+                <td>
+                  <div className="drive-row-name-cell">
+                    {renderName(item)}
+                    {item.id !== editingID && item.tags && item.tags.length > 0 && (
+                      <TagPillList
+                        tags={item.tags}
+                        maxVisible={3}
+                        onTagClick={onTagClick}
+                        className="drive-row-tags"
+                        testID={`drive-item-tags-${item.id}`}
+                      />
+                    )}
+                  </div>
+                </td>
                 <td className="drive-kind-cell">{fileKindLabel(fileKind(item))}</td>
                 <td>{sizeLabel(item)}</td>
                 <td>{listTime(item.modified_at)}</td>

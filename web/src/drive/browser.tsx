@@ -1,7 +1,7 @@
 import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useRouter } from '@tanstack/react-router';
-import { ChevronLeft, Clock, Download, Ellipsis, HardDrive, FolderInput, Library, Link2, Star, Trash2, X } from 'lucide-react';
+import { ChevronLeft, Clock, Download, Ellipsis, HardDrive, FolderInput, Library, Link2, Star, Tag, Trash2, X } from 'lucide-react';
 import { Fragment, useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type Ref } from 'react';
 import { apiClient } from '../api/client';
 import { APIError, checkResponse, requireData } from '../api/result';
@@ -35,6 +35,8 @@ import { isIndexing, useListing, type Breadcrumb, type DriveOrder, type DriveSor
 import { DriveOrganizeDialog, runDriveAction, type DriveAction } from './organize';
 import { DriveSearchFilterMenu, DriveSearchResults, isDriveSearchActive, useDriveSearchResults, type DriveSearchParams, type DriveSearchSort } from './search';
 import { DriveShareDialog, ShareLinkList, TrashRevokeWarningDialog, type TrashImpact } from './shares';
+import { DriveTagActionDialog } from './tag-picker';
+import { isNoteFolderMarkdown } from './tags';
 import { canTransferTo, type DropTargetProps } from './transfer';
 import { droppedUploads, pickedUploads } from './upload-folders';
 import { useDriveUploads } from './uploads';
@@ -195,6 +197,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
   const [dialog, setDialog] = useState<{ location?: string; action: Exclude<DriveAction, { kind: 'trash' }> }>();
   const [movePicker, setMovePicker] = useState<{ location?: string; items: Item[] }>();
   const [shareDialog, setShareDialog] = useState<{ location?: string; item: Item }>();
+  const [tagDialog, setTagDialog] = useState<{ location?: string; items: Item[] }>();
   const [trashWarning, setTrashWarning] = useState<{ location?: string; items: Item[]; impact?: TrashImpact }>();
   const [notice, setNotice] = useState('');
   const download = useDriveDownload(setNotice);
@@ -209,6 +212,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
   const editingID = editing && editing.location === selectionLocation && !searchActive ? editing.id : undefined;
   const draftFolder = editing && editing.location === selectionLocation && !searchActive && !editing.id;
   const shareDialogItem = shareDialog && shareDialog.location === selectionLocation ? shareDialog.item : undefined;
+  const tagDialogItems = tagDialog && tagDialog.location === selectionLocation ? tagDialog.items : undefined;
   const pendingTrashWarning = trashWarning && trashWarning.location === selectionLocation ? trashWarning : undefined;
   const [detailsOpen, setDetailsOpen] = useState(false);
   // Phone only: the Drive views sheet.
@@ -738,6 +742,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     setDialog(undefined);
     setMovePicker(undefined);
     setShareDialog(undefined);
+    setTagDialog(undefined);
     setTrashWarning(undefined);
     setPreviewID(undefined);
   }, [selectionLocation, previewFileID]);
@@ -847,6 +852,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
   }
 
   const withinBulkLimit = selectedItems.length > 0 && selectedItems.length <= 100;
+  const canTagSelection = withinBulkLimit && selectedItems.some((item) => !isNoteFolderMarkdown(item, noteFolders));
   const canShare = !!singleItem && !singleItem.hidden;
   const canDownload = canOrganize && withinBulkLimit;
   const canMutateSelection = canDownload && !selectedItems.some((item) => item.kind === 'folder' && item.path === 'Notes');
@@ -983,6 +989,11 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     setNotice('');
     setShareDialog({ location: selectionLocation, item });
   }
+  function openTagDialog(targetItems: Item[]) {
+    if (targetItems.length === 0 || targetItems.length > 100) return;
+    setNotice('');
+    setTagDialog({ location: selectionLocation, items: targetItems });
+  }
   function shareSelection() {
     if (!singleItem) return;
     shareItem(singleItem);
@@ -1005,6 +1016,12 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       label: ({ target }) => (target.starred ? 'Unstar' : 'Star'),
       disabled: () => stars.isPending,
       onSelect: ({ target }) => stars.mutate({ items: [target], starred: !target.starred, showHidden: prefs.showHidden }),
+    },
+    {
+      id: 'tag',
+      label: 'Tag…',
+      disabled: () => busy,
+      onSelect: ({ target }) => openTagDialog([target]),
     },
     {
       id: 'rename',
@@ -1055,6 +1072,8 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       onClick={() => stars.mutate({ items: selectedItems, starred: !selectedItems.every((item) => item.starred) })}>
       {selectedItems.every((item) => item.starred) ? 'Unstar' : 'Star'}
     </MenuItem>}
+    {selectedItems.length > 0 && <MenuItem className="menu-item" disabled={busy || !canTagSelection}
+      data-testid="drive-menu-tag" onClick={() => openTagDialog(selectedItems)}>Tag…</MenuItem>}
     {canDelete && <MenuItem className="menu-item" disabled={busy || !singleItem || !canMutateSelection}
       onClick={() => singleItem && startRename(singleItem)}>Rename</MenuItem>}
     {canDelete && <MenuItem className="menu-item" disabled={busy || !canMutateSelection}
@@ -1147,6 +1166,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
         className="drive-selection-count"
       />
       <IconButton icon={Download} label={downloadLabel} disabled={!canDownload || download.checking} onClick={downloadSelection} />
+      <IconButton icon={Tag} label="Tag…" disabled={busy || !canTagSelection} data-testid="drive-selection-tag" onClick={() => openTagDialog(selectedItems)} />
       {canShare && <IconButton icon={Link2} label="Share" disabled={busy} onClick={shareSelection} />}
       {canDelete && !searchActive && <IconButton icon={FolderInput} label="Move" aria-label="Move to…" shortcut={moveShortcut} disabled={busy || !canMutateSelection}
         onClick={() => open({ kind: 'move', items: selectedItems })} />}
@@ -1302,6 +1322,25 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
         submit={(destination) => submit({ kind: 'move', items: movePickerItems }, destination)}
         refresh={() => queryClient.invalidateQueries({ queryKey: ['drive', userID] })} />}
       {shareDialogItem && <DriveShareDialog userID={userID} item={shareDialogItem} close={() => setShareDialog(undefined)} />}
+      {tagDialogItems && (
+        <DriveTagActionDialog
+          userID={userID}
+          targets={tagDialogItems}
+          noteFolders={noteFolders}
+          showHidden={searchActive ? Boolean(search.hidden) : prefs.showHidden}
+          onComplete={(result) => {
+            const skipped = result.skipped_item_ids?.length ?? 0;
+            if (skipped > 0) {
+              setNotice(
+                skipped === 1
+                  ? 'Tags updated. 1 Markdown file in Notes was skipped.'
+                  : `Tags updated. ${skipped} Markdown files in Notes were skipped.`,
+              );
+            }
+          }}
+          onClose={() => setTagDialog(undefined)}
+        />
+      )}
       {pendingTrashWarning && <TrashRevokeWarningDialog items={pendingTrashWarning.items} impact={pendingTrashWarning.impact}
         busy={busy} close={() => setTrashWarning(undefined)}
         confirm={() => void commitMoveToTrash(pendingTrashWarning.items)} />}
@@ -1379,7 +1418,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
               />
             )}
           </div>
-          {detailsOpen && <DetailsInspector id={detailsID} userID={userID} item={singleItem} close={closeDetails}
+          {detailsOpen && <DetailsInspector id={detailsID} userID={userID} item={singleItem} noteFolders={noteFolders} close={closeDetails}
             onShare={(item) => setShareDialog({ location: selectionLocation, item })} footer={
               <>
                 {singleItem && singleItem.kind === 'file' && !singleItem.hidden && (
