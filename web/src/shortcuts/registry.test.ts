@@ -885,8 +885,9 @@ describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
     expect(mailMatcher.press('#', 0)).toEqual({ action: 'mail.trash' });
     expect(mailMatcher.press('delete', 10)).toEqual({ action: 'mail.trash' });
     expect(mailMatcher.press('backspace', 20)).toEqual({ action: 'mail.trash' });
-    expect(createShortcutMatcher(shortcuts, 'Drive').press('backspace', 30)).toBeNull();
-    expect(createShortcutMatcher(shortcuts, 'Notes').press('delete', 40)).toBeNull();
+    expect(createShortcutMatcher(shortcuts, 'Contacts').press('backspace', 30)).toBeNull();
+    expect(createShortcutMatcher(shortcuts, 'Contacts').press('delete', 40)).toBeNull();
+    expect(createShortcutMatcher(shortcuts, null).press('delete', 45)).toBeNull();
 
     // Primary-only conflict checking: rebinding another action to a fallback key does not conflict
     // and claims only that fallback key, leaving remaining fallbacks active.
@@ -1075,5 +1076,130 @@ describe('Pillar switcher shortcut (nav.switchPillar)', () => {
     expect(coordinator.dispatch('p', 30, 'select')).toBe(true);
     expect(fired).toEqual(['nav.switchPillar']);
     unregister();
+  });
+});
+
+describe('Drive and Notes Trash shortcuts (drive.trash, notes.trash)', () => {
+  it('registers drive.trash and notes.trash with platform-safe defaults (meta+backspace, never mod+backspace)', () => {
+    expect(validateBindings({})).toEqual({});
+
+    const driveTrash = shortcuts.find((entry) => entry.id === 'drive.trash');
+    const notesTrash = shortcuts.find((entry) => entry.id === 'notes.trash');
+    expect(driveTrash).toMatchObject({
+      id: 'drive.trash',
+      label: 'Move to Trash',
+      scope: 'Drive',
+      binding: 'delete',
+      fallbackBindings: ['backspace'],
+    });
+    expect(notesTrash).toMatchObject({
+      id: 'notes.trash',
+      label: 'Move to Trash',
+      scope: 'Notes',
+      binding: 'delete',
+      fallbackBindings: ['backspace', 'meta+backspace'],
+    });
+    // Explicitly meta+backspace (never mod+backspace) so Ctrl+Backspace stays word-delete on Windows/Linux.
+    expect(notesTrash?.fallbackBindings).not.toContain('mod+backspace');
+
+    const driveMatcher = createShortcutMatcher(shortcuts, 'Drive');
+    expect(driveMatcher.press('delete', 0)).toEqual({ action: 'drive.trash' });
+    expect(driveMatcher.press('backspace', 10)).toEqual({ action: 'drive.trash' });
+    expect(driveMatcher.press('meta+backspace', 20)).toBeNull();
+    expect(driveMatcher.press('ctrl+backspace', 30)).toBeNull();
+
+    const notesMatcher = createShortcutMatcher(shortcuts, 'Notes');
+    expect(notesMatcher.press('delete', 40)).toEqual({ action: 'notes.trash' });
+    expect(notesMatcher.press('backspace', 50)).toEqual({ action: 'notes.trash' });
+    expect(notesMatcher.press(keyboardStrokes(keyPress('Backspace', 'Backspace', { meta: true })), 60)).toEqual({ action: 'notes.trash' });
+    expect(notesMatcher.press(keyboardStrokes(keyPress('Backspace', 'Backspace', { ctrl: true })), 70)).toBeNull();
+  });
+
+  it('clears all default fallbacks on custom override while letting another same-pillar action claim one fallback', () => {
+    const customDrive = configuredShortcuts({ 'drive.trash': 'shift+delete' });
+    expect(customDrive.find((entry) => entry.id === 'drive.trash')?.fallbackBindings).toBeUndefined();
+    const customDriveMatcher = createShortcutMatcher(customDrive, 'Drive');
+    expect(customDriveMatcher.press('shift+delete', 0)).toEqual({ action: 'drive.trash' });
+    expect(customDriveMatcher.press('delete', 10)).toBeNull();
+    expect(customDriveMatcher.press('backspace', 20)).toBeNull();
+
+    const customNotes = configuredShortcuts({ 'notes.trash': '#' });
+    expect(customNotes.find((entry) => entry.id === 'notes.trash')?.fallbackBindings).toBeUndefined();
+    const customNotesMatcher = createShortcutMatcher(customNotes, 'Notes');
+    expect(customNotesMatcher.press('#', 30)).toEqual({ action: 'notes.trash' });
+    expect(customNotesMatcher.press('delete', 40)).toBeNull();
+    expect(customNotesMatcher.press('backspace', 50)).toBeNull();
+    expect(customNotesMatcher.press('meta+backspace', 60)).toBeNull();
+
+    // Primary-only conflict checks allow rebinding another same-pillar action to a fallback key.
+    expect(validateBindings({ 'drive.details': 'backspace' })).toEqual({});
+    const driveClaimed = createShortcutMatcher(configuredShortcuts({ 'drive.details': 'backspace' }), 'Drive');
+    expect(driveClaimed.press('backspace', 70)).toEqual({ action: 'drive.details' });
+    expect(driveClaimed.press('delete', 80)).toEqual({ action: 'drive.trash' });
+
+    expect(validateBindings({ 'notes.new': 'backspace' })).toEqual({});
+    const notesClaimed = createShortcutMatcher(configuredShortcuts({ 'notes.new': 'backspace' }), 'Notes');
+    expect(notesClaimed.press('backspace', 90)).toEqual({ action: 'notes.new' });
+    expect(notesClaimed.press('delete', 100)).toEqual({ action: 'notes.trash' });
+    expect(notesClaimed.press('meta+backspace', 110)).toEqual({ action: 'notes.trash' });
+  });
+
+  it('includes drive.trash and notes.trash in the ? card, blocks them via destructiveShortcutActions, and blocks meta+backspace in text fields', () => {
+    expect(destructiveShortcutActions.has('drive.trash')).toBe(true);
+    expect(destructiveShortcutActions.has('notes.trash')).toBe(true);
+
+    const driveGroups = contextualShortcutGroups(shortcuts, 'Drive');
+    expect(driveGroups[0]!.entries.filter((e) => e.id === 'drive.trash')).toHaveLength(1);
+    expect(driveGroups[0]!.entries.find((e) => e.id === 'drive.trash')?.binding).toBe('delete');
+    const notesGroups = contextualShortcutGroups(shortcuts, 'Notes');
+    expect(notesGroups[0]!.entries.filter((e) => e.id === 'notes.trash')).toHaveLength(1);
+    expect(notesGroups[0]!.entries.find((e) => e.id === 'notes.trash')?.binding).toBe('delete');
+
+    const coordinator = createShortcutCoordinator();
+    const fired: ShortcutActionId[] = [];
+    const guard = { blockedActions: destructiveShortcutActions };
+
+    const unregDrive = coordinator.register({
+      order: 1,
+      definitions: shortcuts,
+      activePillar: 'Drive',
+      onAction: (action) => fired.push(action),
+    });
+    expect(coordinator.dispatch('delete', 0, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('backspace', 10, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('delete', 20, 'none')).toBe(true);
+    expect(coordinator.dispatch('backspace', 30, 'none')).toBe(true);
+    expect(fired).toEqual(['drive.trash', 'drive.trash']);
+    unregDrive();
+
+    fired.length = 0;
+    const unregNotes = coordinator.register({
+      order: 2,
+      definitions: shortcuts,
+      activePillar: 'Notes',
+      onAction: (action) => fired.push(action),
+    });
+    // Even with the Meta modifier, notes.trash stays blocked inside text-entry targets.
+    expect(coordinator.dispatch('meta+backspace', 40, 'text')).toBe(false);
+    expect(coordinator.dispatch('delete', 50, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('backspace', 60, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('meta+backspace', 70, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('delete', 80, 'none')).toBe(true);
+    expect(coordinator.dispatch('backspace', 90, 'none')).toBe(true);
+    expect(coordinator.dispatch('meta+backspace', 100, 'none')).toBe(true);
+    expect(fired).toEqual(['notes.trash', 'notes.trash', 'notes.trash']);
+    unregNotes();
+
+    // Custom override for notes.trash stays blocked by destructiveShortcutActions while ? is open.
+    fired.length = 0;
+    const unregCustomNotes = coordinator.register({
+      order: 3,
+      definitions: configuredShortcuts({ 'notes.trash': '#' }),
+      activePillar: 'Notes',
+      onAction: (action) => fired.push(action),
+    });
+    expect(coordinator.dispatch('#', 110, 'none', undefined, guard)).toBe(false);
+    expect(fired).toEqual([]);
+    unregCustomNotes();
   });
 });

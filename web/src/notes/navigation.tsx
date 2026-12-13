@@ -447,12 +447,10 @@ export interface NoteListProps {
   pinPending: boolean;
   startDrag: (event: DragEvent, note: ListedNote) => void;
   endDrag: () => void;
-  /** The ⋯ and right-click actions for a single row. Delete on a focused row runs its `remove`. */
+  /** The ⋯ and right-click actions for a single row. */
   actions: (note: ListedNote) => NoteMenuActions;
   /** Right-click actions when 2+ notes are selected. */
   batchActions: (selected: readonly ListedNote[]) => NoteMenuActions;
-  /** Deletes a multi-note selection (e.g. Delete key while 2+ notes are selected). */
-  batchRemove?: (selected: readonly ListedNote[]) => void;
   /** A row to move keyboard focus to once it shows, such as the next note after a delete. */
   focusID?: string;
   onFocused: () => void;
@@ -460,7 +458,7 @@ export interface NoteListProps {
 
 export function NoteRows({
   notes, pinned, others, isPending, isError, error, hasData, list, pageCount, refetch,
-  selection, view, comfortable, canDrag, linkIn, pin, pinPending, startDrag, endDrag, actions, batchActions, batchRemove,
+  selection, view, comfortable, canDrag, linkIn, pin, pinPending, startDrag, endDrag, actions, batchActions,
   focusID, onFocused,
 }: NoteListProps) {
   const groups = useRef<HTMLDivElement>(null);
@@ -594,21 +592,6 @@ export function NoteRows({
                 selection.select(rowID, 'toggle');
                 return;
               }
-
-              // Delete removes the selected notes (or the focused row's note); on a Mac keyboard, ⌘⌫ does.
-              if (event.key !== 'Delete' && !(event.key === 'Backspace' && event.metaKey)) return;
-              // A held key would go on to delete the row that gets focus next.
-              if (event.altKey || event.ctrlKey || event.shiftKey || event.repeat) return;
-              if (rowID && selection.count >= 2 && selection.isSelected(rowID) && batchRemove) {
-                event.preventDefault();
-                batchRemove(selection.selectedItems);
-                return;
-              }
-              const note = notes.find((item) => item.id === rowID);
-              const remove = note && actions(note).remove;
-              if (!remove) return;
-              event.preventDefault();
-              remove();
             }}>
             {view.kind === 'pinned' ? (
               <ul className="notes-list">{notes.map(row)}</ul>

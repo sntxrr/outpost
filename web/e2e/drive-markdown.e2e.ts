@@ -241,4 +241,52 @@ test.describe('Drive embedded Markdown editor', () => {
     await expect(page).toHaveURL(/\/notes\?.*tags=.*design%2Fsystem/);
     await expect(page.getByRole('button', { name: 'Remove tag #design/system' })).toBeVisible();
   });
+
+  test('Escape blurs Drive Markdown editor to non-text pane so Backspace and Delete never trash the file and ? opens shortcuts', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    await seedLongDriveMarkdown(dataDir, context, origin);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/drive');
+    await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
+    await page.getByRole('table', { name: 'Files list', exact: true }).getByRole('link', { name: 'LongGuide.md', exact: true }).click();
+
+    const editorPane = page.getByTestId('note-editor-pane');
+    const content = editorPane.getByTestId('markdown-editor').locator('.cm-content');
+    const shortcutGuide = page.getByTestId('shortcut-guide');
+    await expect(content).toBeVisible();
+
+    const trashRequests: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && /\/api\/v1\/drive\/trash(\/impact)?$/.test(new URL(req.url()).pathname)) {
+        trashRequests.push(req.url());
+      }
+    });
+
+    await content.click();
+    await expect(content).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(editorPane).toBeFocused();
+    await expect(content).not.toBeFocused();
+
+    // Backspace and Delete after Escape blur must never trash the open Drive Markdown file,
+    // and global ? opens the shortcut guide immediately from the blurred editor pane.
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('?');
+    await expect(shortcutGuide).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(shortcutGuide).toHaveCount(0);
+    expect(trashRequests).toEqual([]);
+    await expect(page.getByTestId('toast')).toHaveCount(0);
+    await expect(editorPane).toBeVisible();
+
+    // Returning to the folder confirms the file is still present and untrashed.
+    await editorPane.getByRole('link', { name: 'Back to folder', exact: true }).click();
+    await expect(page.getByRole('table', { name: 'Files list', exact: true }).getByRole('link', { name: 'LongGuide.md', exact: true })).toBeVisible();
+  });
 });

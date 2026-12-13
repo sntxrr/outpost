@@ -82,11 +82,17 @@ test.describe('keyboard shortcuts', () => {
     }
 
     const driveDetails = keysButton(page, 'Drive', 'Toggle Details');
+    const driveTrash = keysButton(page, 'Drive', 'Move to Trash');
+    const notesTrash = keysButton(page, 'Notes', 'Move to Trash');
     const calendarNewEvent = keysButton(page, 'Calendar', 'New event');
     const calendarToday = keysButton(page, 'Calendar', 'Today');
     const shellSidebar = keysButton(page, 'Layout', 'Toggle App Drawer');
     const shellWorkbench = keysButton(page, 'Layout', 'Toggle Workbench');
     await expect(driveDetails).toHaveAccessibleName(/, now I$/);
+    await expect(driveTrash).toHaveAccessibleName(/, now Delete$/);
+    await expect(notesTrash).toHaveAccessibleName(/, now Delete$/);
+    await expect(settings.getByTestId('shortcut-drive.trash')).toBeVisible();
+    await expect(settings.getByTestId('shortcut-notes.trash')).toBeVisible();
     await expect(calendarNewEvent).toHaveAccessibleName(/, now N$/);
     await expect(shellSidebar).toHaveAccessibleName(/, now Ctrl \[$/);
     await expect(shellWorkbench).toHaveAccessibleName(/, now Ctrl \]$/);
@@ -625,14 +631,18 @@ test.describe('contextual ? shortcuts card', () => {
       await expect(fileCell).toBeVisible();
       await reports.getByRole('row').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) }).getByRole('cell').nth(1).click();
 
-      // Open the ? card and press Delete: the selected file must not be trashed.
+      // Open the ? card and press Delete/Backspace: Move to Trash appears once with Delete, and the selected file is not trashed.
       await page.keyboard.press('?');
       const card = page.getByTestId('shortcut-guide');
       await expect(card).toBeVisible();
       await expect(card.getByRole('heading', { level: 3 })).toHaveText(['Drive', 'Global', 'Navigation']);
       await expect(card.getByText('New event', { exact: true })).toHaveCount(0);
+      const driveTrashRows = card.locator('.shortcut-card-row', { hasText: 'Move to Trash' });
+      await expect(driveTrashRows).toHaveCount(1);
+      await expect(driveTrashRows.locator('kbd')).toHaveText(['Delete']);
 
       await page.keyboard.press('Delete');
+      await page.keyboard.press('Backspace');
       await expect(card).toBeVisible();
       await expect(fileCell).toBeVisible();
       await expect(page.getByTestId('toast')).toHaveCount(0);
@@ -703,6 +713,102 @@ test.describe('contextual ? shortcuts card', () => {
       await expect(renameField).toBeFocused();
       await page.keyboard.press('Escape');
       await expect(renameField).toHaveCount(0);
+    });
+
+    test('customizing drive.trash and notes.trash replaces default fallbacks and stays blocked by the ? card', async ({ page, context, origin }) => {
+      await runOn(page, 'Linux x86_64');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+
+      await page.goto('/settings/shortcuts');
+      const settings = page.getByTestId('shortcut-settings');
+      await expect(settings).toBeVisible();
+
+      const driveTrashBtn = keysButton(page, 'Drive', 'Move to Trash');
+      const notesTrashBtn = keysButton(page, 'Notes', 'Move to Trash');
+      await expect(driveTrashBtn).toHaveAccessibleName(/, now Delete$/);
+      await expect(notesTrashBtn).toHaveAccessibleName(/, now Delete$/);
+
+      // Rebind both drive.trash and notes.trash to `#`.
+      await driveTrashBtn.click();
+      await page.keyboard.press('#');
+      await page.keyboard.press('Enter');
+      await expect(driveTrashBtn).toHaveAccessibleName(/, now #$/);
+
+      await notesTrashBtn.click();
+      await page.keyboard.press('#');
+      await page.keyboard.press('Enter');
+      await expect(notesTrashBtn).toHaveAccessibleName(/, now #$/);
+
+      // In Drive, default Delete and Backspace no longer trash; custom `#` trashes only when ? is closed.
+      await page.goto('/drive');
+      await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
+      await page.getByRole('table', { name: 'Files list' }).getByRole('link', { name: 'Reports', exact: true }).click();
+      const reports = page.getByRole('table', { name: 'Reports list' });
+      const budgetLink = reports.getByRole('link', { name: 'Budget [draft].txt', exact: true });
+      await expect(budgetLink).toBeVisible();
+      await reports.getByRole('row').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) }).getByRole('cell').nth(1).click();
+      await budgetLink.focus();
+
+      await page.keyboard.press('Delete');
+      await page.keyboard.press('Backspace');
+      await expect(budgetLink).toBeVisible();
+      await expect(page.getByTestId('toast')).toHaveCount(0);
+
+      await page.keyboard.press('?');
+      const card = page.getByTestId('shortcut-guide');
+      await expect(card).toBeVisible();
+      await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' }).locator('kbd')).toHaveText(['#']);
+      await page.keyboard.press('#');
+      await expect(card).toBeVisible();
+      await expect(budgetLink).toBeVisible();
+      await expect(page.getByTestId('toast')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await expect(card).toHaveCount(0);
+
+      await budgetLink.focus();
+      await page.keyboard.press('#');
+      const driveToast = page.getByTestId('toast').filter({ hasText: 'Budget [draft].txt moved to Trash' });
+      await expect(driveToast).toBeVisible();
+      await expect(budgetLink).toHaveCount(0);
+      await driveToast.getByRole('button', { name: 'Undo' }).click();
+      await expect(budgetLink).toBeVisible();
+
+      // In Notes, default Delete/Backspace/Meta+Backspace no longer trash; custom `#` trashes and is blocked by ?.
+      await page.goto('/notes');
+      const newNoteButton = page.getByRole('button', { name: 'New note', exact: true }).first();
+      await expect(newNoteButton).toBeEnabled();
+      await page.keyboard.press('n');
+      const titleInput = page.getByTestId('note-title-input');
+      await expect(titleInput).toBeVisible();
+      await titleInput.fill('Custom Trash Note');
+      await titleInput.press('Enter');
+      const list = page.getByRole('navigation', { name: 'Notes list' });
+      const noteLink = list.getByRole('link', { name: /^Custom Trash Note/ });
+      await expect(noteLink).toBeVisible();
+      await noteLink.focus();
+
+      await page.keyboard.press('Delete');
+      await page.keyboard.press('Backspace');
+      await page.keyboard.press('Meta+Backspace');
+      await expect(noteLink).toBeVisible();
+      await expect(page.getByTestId('toast')).toHaveCount(0);
+
+      await page.keyboard.press('?');
+      await expect(card).toBeVisible();
+      await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' })).toHaveCount(1);
+      await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' }).locator('kbd')).toHaveText(['#']);
+      await page.keyboard.press('#');
+      await expect(card).toBeVisible();
+      await expect(noteLink).toBeVisible();
+      await expect(page.getByTestId('toast')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await expect(card).toHaveCount(0);
+
+      await noteLink.focus();
+      await page.keyboard.press('#');
+      await expect(page.getByTestId('toast').filter({ hasText: 'Moved “Custom Trash Note” to Trash' })).toBeVisible();
+      await expect(noteLink).toHaveCount(0);
     });
   });
 
