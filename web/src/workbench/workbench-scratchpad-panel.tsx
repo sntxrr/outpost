@@ -110,7 +110,7 @@ export function WorkbenchScratchpadPanel({ userID }: WorkbenchScratchpadPanelPro
   }
 
   return (
-    <div className="workbench-scratchpad-panel" data-testid="workbench-scratchpad">
+    <div className="workbench-scratchpad-panel" data-testid="workbench-scratchpad" tabIndex={-1}>
       <div className="workbench-scratchpad-toolbar">
         <span
           className="workbench-scratchpad-status"

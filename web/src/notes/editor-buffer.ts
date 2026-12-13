@@ -1,4 +1,4 @@
-import { Annotation, Compartment, EditorSelection, EditorState, StateField, Text, Transaction, type Extension } from '@codemirror/state';
+import { Annotation, Compartment, EditorSelection, EditorState, Prec, StateField, Text, Transaction, type Extension } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
@@ -15,6 +15,7 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { yamlFrontmatter } from '@codemirror/lang-yaml';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { tags as t } from '@lezer/highlight';
+import { EDITOR_OVERLAY_SELECTOR } from '../lib/overlay-selectors';
 import { selectionTouches } from './idle-source';
 import { listIndentKeymap, markdownReturnKeymap } from './list-editing';
 import { obsidianSyntax } from './obsidian-syntax';
@@ -49,6 +50,77 @@ export const editorDefaultKeymap: readonly KeyBinding[] = defaultKeymap
     const { mac: _dropped, ...rest } = binding;
     return rest;
   });
+
+export type EditorEscapeBehavior = 'pane' | 'workbench' | 'dialog';
+
+export const EDITOR_ESCAPE_TARGET_SELECTOR =
+  '[data-testid="note-editor-pane"], [data-testid="notes-scratchpad-pane"], [data-testid="workbench-scratchpad"]';
+
+/**
+ * General CodeMirror `Escape` guard: returns true only when `Escape` has no
+ * modifiers, is not part of IME composition, was not already consumed by any
+ * inner editor feature (autocomplete, selection formatting toolbar, external-link
+ * editor, table-cell editors, slash/emoji/link popups, search panel, or selection
+ * collapse), and no overlay matching `INNER_OVERLAY_SELECTOR` is open.
+ */
+export function shouldBlurEditorOnEscape(
+  event: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing' | 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey'>,
+  doc: Pick<Document, 'querySelector'> | null = typeof document !== 'undefined' ? document : null,
+): boolean {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return false;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+  if (doc?.querySelector(EDITOR_OVERLAY_SELECTOR)) return false;
+  return true;
+}
+
+/**
+ * Moves focus out of CodeMirror to the enclosing non-text editor pane wrapper
+ * (`note-editor-pane`, `notes-scratchpad-pane`, or `workbench-scratchpad`) so
+ * single-key shortcuts work immediately without landing inside list containers
+ * where `Delete` / `Backspace` trash items.
+ */
+export function blurEditorToPane(view: EditorView): HTMLElement | null {
+  const pane = view.dom.closest<HTMLElement>(EDITOR_ESCAPE_TARGET_SELECTOR);
+  if (pane) {
+    pane.focus({ preventScroll: true });
+    if (!view.hasFocus) return pane;
+  }
+  view.contentDOM.blur();
+  return pane;
+}
+
+export function createEditorEscapeExtension(behavior: EditorEscapeBehavior): Extension {
+  return Prec.lowest(
+    EditorView.domEventHandlers({
+      keydown(event, view) {
+        if (behavior === 'dialog') return false;
+        const doc = view.dom.ownerDocument;
+        if (!shouldBlurEditorOnEscape(event, doc)) return false;
+
+        if (behavior === 'workbench') {
+          const drawer = view.dom.closest<HTMLElement>('[data-workbench]');
+          const isFloating = Boolean(drawer && drawer.dataset.docked !== 'true');
+          blurEditorToPane(view);
+          if (isFloating) {
+            // Let the same Escape event bubble to the floating Workbench drawer
+            // so one Escape closes it and restores focus to workbench-toggle.
+            return false;
+          }
+          // Docked Workbench keeps focus on the non-text Scratchpad panel and
+          // swallows Escape so it neither closes Workbench nor leaks to the app behind it.
+          event.preventDefault();
+          event.stopPropagation();
+          return true;
+        }
+
+        blurEditorToPane(view);
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
+      },
+    }),
+  );
+}
 
 /**
  * Detect whether a UTF-8 Markdown document uses pure CRLF line endings.
@@ -354,6 +426,7 @@ export function createMarkdownEditorState({
       ...searchKeymap,
       indentWithTab,
     ]),
+    createEditorEscapeExtension('pane'),
     modeCompartment.of(mode === 'styled' ? createStyledExtension(openTemplate) : createRawExtension()),
   ];
 

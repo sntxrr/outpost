@@ -484,7 +484,7 @@ export function NoteEditorPane({
   }
 
   return (
-    <section className="work-surface notes-editor-surface" aria-label={doc.title} data-testid="note-editor-pane">
+    <section className="work-surface notes-editor-surface" aria-label={doc.title} data-testid="note-editor-pane" tabIndex={-1}>
       <PillarBar className="notes-editor-header">
         <div className="notes-editor-meta">
           {back && (

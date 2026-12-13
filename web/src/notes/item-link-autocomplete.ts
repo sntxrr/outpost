@@ -1,7 +1,9 @@
 import {
   autocompletion,
   closeCompletion,
+  completionKeymap,
   completionStatus,
+  currentCompletions,
   pickedCompletion,
   startCompletion,
   type Completion,
@@ -13,11 +15,12 @@ import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import {
   EditorSelection,
   Facet,
+  Prec,
   type EditorState,
   type Extension,
   type StateCommand,
 } from '@codemirror/state';
-import type { EditorView } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
 import { readRecentItems, type RecentItem } from '../shell/recent-items';
 import type { WorkspaceSearchResults } from '../tasks/api/types';
 import {
@@ -935,59 +938,122 @@ export function openItemLinkPicker(view: EditorView): boolean {
 }
 
 /**
+ * True when a CodeMirror autocomplete menu is visibly open (not merely in
+ * CodeMirror's silent `activateOnTypingDelay` pending window right after typing
+ * ordinary prose).
+ */
+export function hasVisibleCompletion(view: EditorView): boolean {
+  if (completionStatus(view.state) === 'active') return true;
+  if (currentCompletions(view.state).length > 0) return true;
+  return Boolean(view.dom?.querySelector?.('.cm-tooltip-autocomplete'));
+}
+
+/**
+ * Replacement for `@codemirror/autocomplete`'s default `completionKeymap`:
+ * keeps every binding identical except `Escape`, which only consumes the event
+ * (and stops propagation to enclosing dialogs/drawers) when a completion popup
+ * is visibly open. When autocomplete is merely `pending` with no visible menu,
+ * `Escape` silently cancels the pending query and returns `false` so parent
+ * handlers (editor blur, floating Workbench close, or Task `<dialog>` cancel)
+ * receive the first keypress.
+ */
+export const guardedCompletionKeymap: Extension = [
+  Prec.high(
+    EditorView.domEventHandlers({
+      keydown(event, view) {
+        if (
+          event.key === 'Escape'
+          && !event.altKey
+          && !event.ctrlKey
+          && !event.metaKey
+          && !event.shiftKey
+          && !event.isComposing
+          && hasVisibleCompletion(view)
+        ) {
+          event.stopPropagation();
+        }
+        return false;
+      },
+    }),
+  ),
+  Prec.highest(
+    keymap.of(
+      completionKeymap.map((binding) =>
+        binding.key === 'Escape'
+          ? {
+              ...binding,
+              run(view) {
+                if (!hasVisibleCompletion(view)) {
+                  closeCompletion(view);
+                  return false;
+                }
+                return closeCompletion(view);
+              },
+            }
+          : binding,
+      ),
+    ),
+  ),
+];
+
+/**
  * Shared CodeMirror `autocompletion` extension for Notes, Drive Markdown, and
  * Scratchpad that renders Lucide Pillar icons, kind badges, and subtitles for
  * `@` Item Link options while leaving `/`, `[[`, `![[`, and `#` completions
  * visually unchanged.
  */
 export function notesAutocompletion(sources: readonly CompletionSource[]): Extension {
-  return autocompletion({
-    override: sources,
-    interactionDelay: 0,
-    optionClass(completion) {
-      const meta = (completion as ItemLinkCompletion).itemLinkMeta;
-      if (!meta) return '';
-      return meta.isHint ? 'cm-item-link-option cm-item-link-hint' : 'cm-item-link-option';
-    },
-    addToOptions: [
-      {
-        position: 15,
-        render(completion, _state, view) {
-          const meta = (completion as ItemLinkCompletion).itemLinkMeta;
-          if (!meta || !meta.kind || meta.isHint) return null;
-          const doc = view.dom.ownerDocument;
-          const wrap = doc.createElement('span');
-          wrap.className = 'cm-item-link-option-icon';
-          wrap.dataset.itemKind = meta.kind;
-          wrap.append(createItemKindIcon(doc, meta.kind, 'cm-item-link-option-svg'));
-          return wrap;
-        },
+  return [
+    autocompletion({
+      override: sources,
+      defaultKeymap: false,
+      interactionDelay: 0,
+      optionClass(completion) {
+        const meta = (completion as ItemLinkCompletion).itemLinkMeta;
+        if (!meta) return '';
+        return meta.isHint ? 'cm-item-link-option cm-item-link-hint' : 'cm-item-link-option';
       },
-      {
-        position: 65,
-        render(completion, _state, view) {
-          const meta = (completion as ItemLinkCompletion).itemLinkMeta;
-          if (!meta || !meta.badge || meta.isHint) return null;
-          const doc = view.dom.ownerDocument;
-          const badge = doc.createElement('span');
-          badge.className = 'cm-item-link-option-badge';
-          badge.dataset.itemKind = meta.kind ?? '';
-          badge.textContent = meta.badge;
-          return badge;
+      addToOptions: [
+        {
+          position: 15,
+          render(completion, _state, view) {
+            const meta = (completion as ItemLinkCompletion).itemLinkMeta;
+            if (!meta || !meta.kind || meta.isHint) return null;
+            const doc = view.dom.ownerDocument;
+            const wrap = doc.createElement('span');
+            wrap.className = 'cm-item-link-option-icon';
+            wrap.dataset.itemKind = meta.kind;
+            wrap.append(createItemKindIcon(doc, meta.kind, 'cm-item-link-option-svg'));
+            return wrap;
+          },
         },
-      },
-      {
-        position: 85,
-        render(completion, _state, view) {
-          const meta = (completion as ItemLinkCompletion).itemLinkMeta;
-          if (!meta || !meta.subtitle || meta.isHint) return null;
-          const doc = view.dom.ownerDocument;
-          const sub = doc.createElement('span');
-          sub.className = 'cm-item-link-option-sub';
-          sub.textContent = meta.subtitle;
-          return sub;
+        {
+          position: 65,
+          render(completion, _state, view) {
+            const meta = (completion as ItemLinkCompletion).itemLinkMeta;
+            if (!meta || !meta.badge || meta.isHint) return null;
+            const doc = view.dom.ownerDocument;
+            const badge = doc.createElement('span');
+            badge.className = 'cm-item-link-option-badge';
+            badge.dataset.itemKind = meta.kind ?? '';
+            badge.textContent = meta.badge;
+            return badge;
+          },
         },
-      },
-    ],
-  });
+        {
+          position: 85,
+          render(completion, _state, view) {
+            const meta = (completion as ItemLinkCompletion).itemLinkMeta;
+            if (!meta || !meta.subtitle || meta.isHint) return null;
+            const doc = view.dom.ownerDocument;
+            const sub = doc.createElement('span');
+            sub.className = 'cm-item-link-option-sub';
+            sub.textContent = meta.subtitle;
+            return sub;
+          },
+        },
+      ],
+    }),
+    guardedCompletionKeymap,
+  ];
 }

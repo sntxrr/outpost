@@ -749,6 +749,10 @@
     @apply flex min-h-0 flex-col overflow-hidden;
   }
 
+  .notes-editor-surface:focus {
+    outline: none;
+  }
+
   /* In Notes the editor is the page itself, not a card inside it; so is the
      empty state shown before a note opens. */
   .notes-workspace :is(.notes-editor-surface, .notes-empty-surface) {

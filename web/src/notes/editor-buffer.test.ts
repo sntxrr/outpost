@@ -11,6 +11,7 @@ import {
   createStyledExtension,
   detectLineSeparator,
   serializeEditorDoc,
+  shouldBlurEditorOnEscape,
 } from './editor-buffer';
 import { isMarkdownFile, isPathInNoteFolders, toMarkdownFilename } from './api';
 import { concealedLineMarkers, lineQuoteDepth } from './line-markers';
@@ -787,5 +788,40 @@ describe('Styled-mode blockquotes, Backspace unwrapping, and empty-line Return e
     expect(input?.checked).toBe(true);
     expect(input?.dataset.taskPosition).toBe('5');
     expect(input?.attrs['aria-label']).toBe('Updated label');
+  });
+
+  it('guards CodeMirror Escape blur with defaultPrevented, modifiers, IME, and INNER_OVERLAY_SELECTOR', () => {
+    const emptyDoc = { querySelector: () => null };
+    let queriedSelector = '';
+    const overlayDoc = {
+      querySelector: (selector: string) => {
+        queriedSelector = selector;
+        return {} as Element;
+      },
+    };
+    const baseEvent = {
+      key: 'Escape',
+      defaultPrevented: false,
+      isComposing: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+    };
+
+    expect(shouldBlurEditorOnEscape(baseEvent, emptyDoc)).toBe(true);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, key: 'Enter' }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, defaultPrevented: true }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, isComposing: true }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, shiftKey: true }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, ctrlKey: true }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, altKey: true }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape({ ...baseEvent, metaKey: true }, emptyDoc)).toBe(false);
+    expect(shouldBlurEditorOnEscape(baseEvent, overlayDoc)).toBe(false);
+    expect(queriedSelector).toContain('[data-workbench] dialog[open]');
+    expect(queriedSelector).toContain('[data-workbench] [popover]:popover-open');
+    expect(queriedSelector).toContain('.menu-popup');
+    expect(queriedSelector).toContain('[role="menu"]');
+    expect(queriedSelector).toContain('.popover');
   });
 });
