@@ -3,15 +3,25 @@ package drive
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
+	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+)
+
+const (
+	// hybridNoteVecCandidateK caps the number of matching Note chunks fetched
+	// from vec0 before deduplicating per Note and filtering against SQLite.
+	hybridNoteVecCandidateK = 200
 )
 
 type NoteSearchOptions struct {
@@ -121,12 +131,16 @@ func (s *Service) SearchNotes(ctx context.Context, workspaceID string, opts Note
 	if err != nil {
 		return results, err
 	}
+	// Freeze the recency calculation for subsequent pages of this search.
+	rankDay := s.clock.Now().Unix() / 86400
+	if res, handled, err := s.trySearchNotesHybrid(ctx, workspaceID, opts, parsed, sortBy, limit, rankDay); handled || err != nil {
+		return res, err
+	}
+
 	fpParts := make([]string, 0, 7+len(parsed.anyTags))
 	fpParts = append(fpParts, "notes", workspaceID, opts.Query, opts.Folder, opts.FolderID, sortBy, strconv.Itoa(len(parsed.anyTags)))
 	fpParts = append(fpParts, parsed.anyTags...)
 	fingerprint := searchFingerprint(fpParts...)
-	// Freeze the recency calculation for subsequent pages of this search.
-	rankDay := s.clock.Now().Unix() / 86400
 	var after *searchCursor
 	if opts.Cursor != "" {
 		key, err := pagination.DecodeCursor(opts.Cursor)
@@ -206,6 +220,11 @@ WHERE notes_fts MATCH ? AND note.workspace_id = ?`)
 			query.WriteString(" AND 0")
 		}
 	}
+	args = appendNoteFilterPredicates(&query, args, parsed)
+	return query.String(), args
+}
+
+func appendNoteFilterPredicates(query *strings.Builder, args []any, parsed parsedNoteSearch) []any {
 	for _, folder := range parsed.includeExactFolders {
 		prefix := folder + "/"
 		query.WriteString(" AND substr(note.rel_path, 1, ?) = ?")
@@ -213,11 +232,11 @@ WHERE notes_fts MATCH ? AND note.workspace_id = ?`)
 	}
 	for _, folder := range parsed.includeFolders {
 		query.WriteString(" AND ")
-		args = appendNoteFolderPredicate(&query, args, folder)
+		args = appendNoteFolderPredicate(query, args, folder)
 	}
 	for _, folder := range parsed.excludeFolders {
 		query.WriteString(" AND NOT ")
-		args = appendNoteFolderPredicate(&query, args, folder)
+		args = appendNoteFolderPredicate(query, args, folder)
 	}
 	if len(parsed.anyTags) > 0 {
 		query.WriteString(` AND EXISTS (SELECT 1 FROM note_tag_paths AS tag
@@ -241,7 +260,7 @@ WHERE notes_fts MATCH ? AND note.workspace_id = ?`)
 		query.WriteString(" AND NOT " + tagPredicate)
 		args = append(args, tag)
 	}
-	return query.String(), args
+	return args
 }
 
 func appendNoteFolderPredicate(query *strings.Builder, args []any, folder string) []any {
@@ -336,19 +355,477 @@ func queryNoteSearchRows(ctx context.Context, tx *sql.Tx, fromWhere string, base
 			return nil, fmt.Errorf("Notes search: scan row: %w", err)
 		}
 		pos.id = hit.ID
-		if pos.modified != 0 {
-			modified := time.Unix(0, pos.modified).UTC()
-			hit.ModifiedAt = &modified
-		}
-		hit.TitleHighlight = fts.Highlights(title, hit.Title)
-		hit.PathHighlight = fts.Highlights(path, hit.Path)
-		for _, snippet := range []string{body, headings, aliases, tags, properties} {
-			if excerpt := fts.Snippet(snippet); excerpt != nil {
-				hit.Snippet = excerpt
-				break
-			}
-		}
+		populateNoteHitHighlights(hit, pos.modified, title, path, body, headings, aliases, tags, properties)
 		hits = append(hits, row)
 	}
 	return hits, rows.Err()
+}
+
+func populateNoteHitHighlights(hit *NoteSearchHit, modifiedNs int64, title, path, body, headings, aliases, tags, properties string) {
+	if modifiedNs != 0 {
+		modified := time.Unix(0, modifiedNs).UTC()
+		hit.ModifiedAt = &modified
+	}
+	hit.TitleHighlight = fts.Highlights(title, hit.Title)
+	hit.PathHighlight = fts.Highlights(path, hit.Path)
+	for _, snippet := range []string{body, headings, aliases, tags, properties} {
+		if excerpt := fts.Snippet(snippet); excerpt != nil {
+			hit.Snippet = excerpt
+			break
+		}
+	}
+}
+
+func noteSearchHybridFingerprint(workspaceID string, opts NoteSearchOptions, parsed parsedNoteSearch, sortBy string, indexID int64) string {
+	extras := make([]string, 0, 6+len(parsed.anyTags))
+	extras = append(extras,
+		"notes",
+		sortBy,
+		strconv.FormatInt(indexID, 10),
+		opts.Folder,
+		opts.FolderID,
+		strconv.Itoa(len(parsed.anyTags)),
+	)
+	extras = append(extras, parsed.anyTags...)
+	return embeddings.HybridFingerprint(workspaceID, "", opts.Query, extras...)
+}
+
+func (s *Service) trySearchNotesHybrid(
+	ctx context.Context,
+	workspaceID string,
+	opts NoteSearchOptions,
+	parsed parsedNoteSearch,
+	sortBy string,
+	limit int,
+	rankDay int64,
+) (NoteSearchResults, bool, error) {
+	var empty NoteSearchResults
+	if !s.embeddingsTableEnabled || sortBy != "relevance" || !parsed.hasUserFilter || parsed.propertyName != "" || len(parsed.positiveTerms) == 0 {
+		return empty, false, nil
+	}
+	embSvc := s.embeddings.Load()
+	if embSvc == nil || !embSvc.Enabled() {
+		return empty, false, nil
+	}
+	freeText := embeddings.ExtractPositiveFreeText(opts.Query)
+	if !embeddings.HasMinSemanticQueryChars(freeText) {
+		return empty, false, nil
+	}
+	// Non-hybrid cursors (for example an FTS5 fallback cursor from page 1 or a
+	// malformed cursor) stay on the FTS5 path so malformed tokens return 422
+	// without making any embedding network call.
+	if opts.Cursor != "" && !embeddings.IsHybridCursor(opts.Cursor) {
+		return empty, false, nil
+	}
+
+	activeIdx, hasActive, err := embSvc.ActiveIndex(ctx)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.WarnContext(ctx, "notes embeddings active index lookup failed; falling back to FTS5",
+				"error_summary", logging.SummarizeError(err.Error(), "notes embeddings active index lookup failed"),
+			)
+		}
+		return empty, false, nil
+	}
+	if !hasActive {
+		return empty, false, nil
+	}
+
+	hybridFP := noteSearchHybridFingerprint(workspaceID, opts, parsed, sortBy, activeIdx.ID)
+	var hybridAfter *embeddings.HybridCursor
+	if opts.Cursor != "" {
+		decoded, err := embeddings.DecodeHybridCursor(opts.Cursor, hybridFP)
+		if err != nil {
+			return empty, true, err
+		}
+		if decoded.RefTime.IsZero() {
+			return empty, true, embeddings.ErrInvalidHybridCursor
+		}
+		dayFromCursor := decoded.RefTime.Unix() / 86400
+		if dayFromCursor > rankDay {
+			return empty, true, embeddings.ErrInvalidHybridCursor
+		}
+		rankDay = dayFromCursor
+		hybridAfter = &decoded
+	}
+
+	var queryVec []float32
+	if len(opts.QueryVector) > 0 {
+		if (opts.QueryVectorIndexID != 0 && opts.QueryVectorIndexID != activeIdx.ID) ||
+			(opts.QueryVectorModel != "" && opts.QueryVectorModel != activeIdx.Model) ||
+			len(opts.QueryVector) != activeIdx.Dimensions {
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "notes search pre-embedded query vector mismatch; falling back to FTS5",
+					"query_index_id", opts.QueryVectorIndexID,
+					"active_index_id", activeIdx.ID,
+					"query_dimensions", len(opts.QueryVector),
+					"active_dimensions", activeIdx.Dimensions,
+				)
+			}
+		} else {
+			queryVec = opts.QueryVector
+		}
+	} else {
+		if qe, ok := embSvc.EmbedQuery(ctx, freeText); ok {
+			if qe.IndexID == activeIdx.ID && qe.Model == activeIdx.Model && len(qe.Vector) == activeIdx.Dimensions {
+				queryVec = qe.Vector
+			} else if hybridAfter == nil && qe.IndexID > 0 && qe.Model == activeIdx.Model && len(qe.Vector) > 0 {
+				if newIdx, idxErr := embSvc.Store().GetIndex(ctx, qe.IndexID); idxErr == nil &&
+					newIdx.Status == embeddings.IndexStatusActive &&
+					newIdx.Model == qe.Model &&
+					len(qe.Vector) == newIdx.Dimensions {
+					activeIdx = newIdx
+					hybridFP = noteSearchHybridFingerprint(workspaceID, opts, parsed, sortBy, activeIdx.ID)
+					queryVec = qe.Vector
+				}
+			}
+		}
+	}
+
+	var dedupedVecHits []embeddings.VectorItemHit
+	if len(queryVec) > 0 {
+		rawVecHits, vecErr := embSvc.Store().SearchVectors(ctx, embeddings.VectorSearchOptions{
+			IndexID:     activeIdx.ID,
+			WorkspaceID: workspaceID,
+			ItemKind:    embeddings.ItemKindNote,
+			QueryVector: queryVec,
+			K:           hybridNoteVecCandidateK,
+		})
+		if vecErr != nil {
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "notes vector search failed; falling back to FTS5",
+					"error_summary", logging.SummarizeError(vecErr.Error(), "notes vector search failed"),
+				)
+			}
+			queryVec = nil
+		} else if len(rawVecHits) > 0 {
+			chunkHits := make([]embeddings.VectorChunkHit, len(rawVecHits))
+			for i, vh := range rawVecHits {
+				chunkHits[i] = embeddings.VectorChunkHit{
+					ItemID:      vh.ItemID,
+					ChunkIndex:  vh.ChunkIndex,
+					Similarity:  vh.Similarity,
+					ExcerptText: vh.ExcerptText,
+				}
+			}
+			dedupedVecHits = embeddings.FilterAndDedupeVectorHits(chunkHits, activeIdx.SimilarityFloor)
+		}
+	}
+
+	if len(queryVec) == 0 && hybridAfter == nil {
+		// Silent fallback to the exact FTS5 path on query-embed or vector-search failure.
+		return empty, false, nil
+	}
+	if len(queryVec) == 0 && hybridAfter != nil && !hybridAfter.SemanticOnly && hybridAfter.FTSRank > 0 {
+		// Page 2+ fallback after an embed/vector failure: normalize the cursor
+		// to its FTS-only RRF score so dual-matched items from earlier pages do
+		// not drop below the cursor score and re-appear as duplicates.
+		rrfOpts := embeddings.DefaultRRFOptions()
+		adjusted := *hybridAfter
+		adjusted.Score = rrfOpts.FTSWeight / (rrfOpts.K + float64(hybridAfter.FTSRank))
+		adjusted.VecRank = 0
+		hybridAfter = &adjusted
+	}
+
+	res, err := s.searchNotesHybridTx(ctx, workspaceID, opts, parsed, limit, rankDay, hybridFP, hybridAfter, dedupedVecHits)
+	return res, true, err
+}
+
+func (s *Service) searchNotesHybridTx(
+	ctx context.Context,
+	workspaceID string,
+	opts NoteSearchOptions,
+	parsed parsedNoteSearch,
+	limit int,
+	rankDay int64,
+	hybridFP string,
+	hybridAfter *embeddings.HybridCursor,
+	dedupedVecHits []embeddings.VectorItemHit,
+) (NoteSearchResults, error) {
+	results := NoteSearchResults{Page: pagination.Page[NoteSearchHit]{Items: []NoteSearchHit{}}}
+
+	err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if opts.FolderID != "" {
+			folder, err := findSearchScopeFolder(ctx, sqlcgen.New(tx), workspaceID, opts.FolderID, false)
+			if err != nil {
+				return err
+			}
+			parsed.includeExactFolders = append(parsed.includeExactFolders, folder.RelPath)
+		}
+
+		fromWhere, baseArgs := buildNoteSearchFromWhere(workspaceID, parsed, s.notePropertiesEnabled)
+
+		ftsIDs, err := queryNoteFTSCandidateIDs(ctx, tx, fromWhere, baseArgs, rankDay)
+		if err != nil {
+			return err
+		}
+		exactFTSCount := len(ftsIDs)
+
+		ftsHits := make([]embeddings.FTSHit, len(ftsIDs))
+		for i, id := range ftsIDs {
+			ftsHits[i] = embeddings.FTSHit{ItemID: id, Rank: i + 1}
+		}
+
+		var filteredVecHits []embeddings.VectorItemHit
+		if len(dedupedVecHits) > 0 {
+			candidateIDs := make([]string, len(dedupedVecHits))
+			for i, h := range dedupedVecHits {
+				candidateIDs[i] = h.ItemID
+			}
+			allowed, err := filterNoteVectorCandidates(ctx, tx, workspaceID, parsed, s.notePropertiesEnabled, candidateIDs)
+			if err != nil {
+				return err
+			}
+			filteredVecHits = make([]embeddings.VectorItemHit, 0, len(allowed))
+			for _, h := range dedupedVecHits {
+				if _, ok := allowed[h.ItemID]; ok {
+					filteredVecHits = append(filteredVecHits, h)
+				}
+			}
+		}
+
+		fused := embeddings.FuseRRF(ftsHits, filteredVecHits, embeddings.DefaultRRFOptions())
+		results.TotalCount = embeddings.HybridTotalCount(exactFTSCount, fused)
+
+		refTime := time.Unix(rankDay*86400, 0).UTC()
+		page, err := embeddings.PaginateFusedHits(fused, hybridFP, hybridAfter, limit, refTime)
+		if err != nil {
+			return err
+		}
+
+		var ftsPageIDs []string
+		var semPageIDs []string
+		semExcerptByID := make(map[string]string)
+		for _, h := range page.Items {
+			if h.SemanticOnly {
+				semPageIDs = append(semPageIDs, h.ItemID)
+				semExcerptByID[h.ItemID] = h.ExcerptText
+			} else {
+				ftsPageIDs = append(ftsPageIDs, h.ItemID)
+			}
+		}
+
+		hitByID := make(map[string]NoteSearchHit, len(page.Items))
+		if len(ftsPageIDs) > 0 {
+			ftsHitMap, err := hydrateNoteFTSHits(ctx, tx, fromWhere, baseArgs, s.notePropertiesEnabled, ftsPageIDs)
+			if err != nil {
+				return err
+			}
+			for id, hit := range ftsHitMap {
+				hitByID[id] = hit
+			}
+		}
+		if len(semPageIDs) > 0 {
+			semHitMap, err := hydrateNoteSemanticHits(ctx, tx, workspaceID, semPageIDs, semExcerptByID)
+			if err != nil {
+				return err
+			}
+			for id, hit := range semHitMap {
+				hitByID[id] = hit
+			}
+		}
+
+		for _, h := range page.Items {
+			if hit, ok := hitByID[h.ItemID]; ok {
+				results.Items = append(results.Items, hit)
+			}
+		}
+		results.HasMore, results.NextCursor = page.HasMore, page.NextCursor
+		return nil
+	})
+	return results, err
+}
+
+func queryNoteFTSCandidateIDs(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any, rankDay int64) ([]string, error) {
+	query := `SELECT note.item_id ` + fromWhere + `
+	ORDER BY bm25(notes_fts, 0, 0, 12, 6, 5, 4, 6, 2, 1) *
+		(1.0 + 0.1 / (1.0 + max(0.0, ? - note.modified_ns / 86400000000000.0) / 30.0)) ASC,
+		lower(note.name) ASC,
+		note.item_id ASC`
+	args := make([]any, 0, len(baseArgs)+1)
+	args = append(args, baseArgs...)
+	args = append(args, rankDay)
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("Notes hybrid search: query FTS candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var itemID string
+		if err := rows.Scan(&itemID); err != nil {
+			return nil, fmt.Errorf("Notes hybrid search: scan FTS candidate id: %w", err)
+		}
+		ids = append(ids, itemID)
+	}
+	return ids, rows.Err()
+}
+
+func filterNoteVectorCandidates(
+	ctx context.Context,
+	tx *sql.Tx,
+	workspaceID string,
+	parsed parsedNoteSearch,
+	propertiesEnabled bool,
+	candidateIDs []string,
+) (map[string]struct{}, error) {
+	rawIDs, err := json.Marshal(candidateIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		query string
+		args  []any
+	)
+	if len(parsed.excludedTerms) > 0 {
+		filterParsed := parsed
+		filterParsed.positiveTerms = nil
+		filterParsed.propertyName = ""
+		filterFromWhere, filterArgs := buildNoteSearchFromWhere(workspaceID, filterParsed, propertiesEnabled)
+		query = "SELECT note.item_id " + filterFromWhere + " AND note.item_id IN (SELECT value FROM json_each(?))"
+		args = append(slices.Clone(filterArgs), string(rawIDs))
+	} else {
+		var b strings.Builder
+		b.WriteString(`SELECT note.item_id
+FROM json_each(?) AS cand
+JOIN indexed_note_metadata AS note
+  ON note.workspace_id = ? AND note.item_id = cand.value
+JOIN notes_fts_entries AS entry
+  ON entry.workspace_id = note.workspace_id AND entry.item_id = note.item_id
+JOIN notes_fts
+  ON notes_fts.rowid = entry.fts_rowid
+ AND notes_fts.item_id = entry.item_id
+ AND notes_fts.ws_token = ?
+WHERE 1 = 1`)
+		args = []any{string(rawIDs), workspaceID, fts.WorkspaceToken(workspaceID)}
+		args = appendNoteFilterPredicates(&b, args, parsed)
+		query = b.String()
+	}
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("Notes hybrid search: filter vector candidates: %w", err)
+	}
+	defer rows.Close()
+
+	allowed := make(map[string]struct{}, len(candidateIDs))
+	for rows.Next() {
+		var itemID string
+		if err := rows.Scan(&itemID); err != nil {
+			return nil, fmt.Errorf("Notes hybrid search: scan filtered vector id: %w", err)
+		}
+		allowed[itemID] = struct{}{}
+	}
+	return allowed, rows.Err()
+}
+
+func hydrateNoteFTSHits(
+	ctx context.Context,
+	tx *sql.Tx,
+	fromWhere string,
+	baseArgs []any,
+	propertiesEnabled bool,
+	itemIDs []string,
+) (map[string]NoteSearchHit, error) {
+	rawIDs, err := json.Marshal(itemIDs)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.WriteString(`SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns,
+	highlight(notes_fts, 2, ?, ?) AS hl_title,
+	highlight(notes_fts, 7, ?, ?) AS hl_path,
+	snippet(notes_fts, 8, ?, ?, '…', 24) AS hl_body,
+	snippet(notes_fts, 4, ?, ?, '…', 24) AS hl_headings,
+	snippet(notes_fts, 6, ?, ?, '…', 24) AS hl_aliases,
+	snippet(notes_fts, 5, ?, ?, '…', 24) AS hl_tags,`)
+	args := make([]any, 0, 14+len(baseArgs)+1)
+	for range 6 {
+		args = append(args, fts.HighlightStart, fts.HighlightEnd)
+	}
+	if propertiesEnabled {
+		b.WriteString(" snippet(notes_fts, 9, ?, ?, '…', 24) AS hl_properties ")
+		args = append(args, fts.HighlightStart, fts.HighlightEnd)
+	} else {
+		b.WriteString(" '' AS hl_properties ")
+	}
+	b.WriteString(fromWhere)
+	b.WriteString(" AND note.item_id IN (SELECT value FROM json_each(?))")
+	args = append(args, baseArgs...)
+	args = append(args, string(rawIDs))
+
+	rows, err := tx.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("Notes hybrid search: hydrate FTS hits: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]NoteSearchHit, len(itemIDs))
+	for rows.Next() {
+		var (
+			hit                                                    NoteSearchHit
+			modifiedNs                                             int64
+			title, path, body, headings, aliases, tags, properties string
+		)
+		if err := rows.Scan(
+			&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &modifiedNs,
+			&title, &path, &body, &headings, &aliases, &tags, &properties,
+		); err != nil {
+			return nil, fmt.Errorf("Notes hybrid search: scan hydrated FTS hit: %w", err)
+		}
+		populateNoteHitHighlights(&hit, modifiedNs, title, path, body, headings, aliases, tags, properties)
+		out[hit.ID] = hit
+	}
+	return out, rows.Err()
+}
+
+func hydrateNoteSemanticHits(
+	ctx context.Context,
+	tx *sql.Tx,
+	workspaceID string,
+	itemIDs []string,
+	excerptByID map[string]string,
+) (map[string]NoteSearchHit, error) {
+	rawIDs, err := json.Marshal(itemIDs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns
+		FROM json_each(?) AS req
+		JOIN indexed_note_metadata AS note
+		  ON note.workspace_id = ? AND note.item_id = req.value
+	`, string(rawIDs), workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("Notes hybrid search: hydrate semantic hits: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]NoteSearchHit, len(itemIDs))
+	for rows.Next() {
+		var (
+			hit        NoteSearchHit
+			modifiedNs int64
+		)
+		if err := rows.Scan(&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &modifiedNs); err != nil {
+			return nil, fmt.Errorf("Notes hybrid search: scan hydrated semantic hit: %w", err)
+		}
+		if modifiedNs != 0 {
+			modified := time.Unix(0, modifiedNs).UTC()
+			hit.ModifiedAt = &modified
+		}
+		hit.TitleHighlight = HighlightedText{Text: hit.Title, Spans: make([]HighlightSpan, 0)}
+		hit.PathHighlight = HighlightedText{Text: hit.Path, Spans: make([]HighlightSpan, 0)}
+		if excerpt := embeddings.Excerpt(excerptByID[hit.ID], 0); excerpt != "" {
+			hit.Snippet = &HighlightedText{
+				Text:  excerpt,
+				Spans: make([]HighlightSpan, 0),
+			}
+		}
+		out[hit.ID] = hit
+	}
+	return out, rows.Err()
 }
