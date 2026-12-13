@@ -199,6 +199,25 @@ func (s *Service) holdStoredBody(ctx context.Context, workspaceID, messageID str
 		release()
 		return row, nil, nil
 	}
+	if row.ArchivedText != 0 {
+		// Any on-demand body read (opening a message, rendering HTML/parts,
+		// downloading attachments, or viewing invitations) upgrades a message
+		// whose raw blob is already cached on disk out of archived_text so
+		// turning search_all_mail off keeps it intact.
+		nowStr := db.FormatTime(s.clock.Now().UTC())
+		if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			_, err := q.ClearMailMessageArchivedText(ctx, sqlcgen.ClearMailMessageArchivedTextParams{
+				UpdatedAt:   nowStr,
+				WorkspaceID: workspaceID,
+				ID:          messageID,
+			})
+			return err
+		}); err != nil {
+			release()
+			return sqlcgen.MailMessage{}, nil, err
+		}
+		row.ArchivedText = 0
+	}
 	return row, release, nil
 }
 

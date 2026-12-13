@@ -58,6 +58,8 @@ SET name = sqlc.arg(name),
     local_copy_window = sqlc.arg(local_copy_window),
     include_in_all_inboxes = sqlc.arg(include_in_all_inboxes),
     plain_text_default = sqlc.arg(plain_text_default),
+    search_all_mail = sqlc.arg(search_all_mail),
+    search_all_mail_generation = sqlc.arg(search_all_mail_generation),
     version = version + 1,
     updated_at = sqlc.arg(updated_at)
 WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id)

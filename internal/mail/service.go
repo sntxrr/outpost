@@ -18,6 +18,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
@@ -122,6 +123,9 @@ type Service struct {
 	cache blobCache
 	// ops tracks cancel funcs for in-flight background operations per account/Workspace.
 	ops activeOpTracker
+	// archiveBackfillOps tracks cancel funcs for in-flight per-account search
+	// archive backfill slices so turning search_all_mail off cancels them at once.
+	archiveBackfillOps searchArchiveOpTracker
 	// idle holds each active account's IDLE connection on INBOX (idle.go).
 	idle *idleCoordinator
 	// beforeApplyDeltaTx is a test hook invoked inside applyFolderDelta just
@@ -142,6 +146,15 @@ type Service struct {
 	htmlBackfillDeferDelay         time.Duration
 	htmlBackfillMaxBatchesPerSlice int
 	onHTMLBackfillSlice            func(htmlTextBackfillProgress)
+
+	// Tuning and hooks for maintenance.mail_search_archive_purge and #819 backfill seam (guarded by mu).
+	searchArchivePurgeBatchSize          int
+	searchArchivePurgeSliceBudget        time.Duration
+	searchArchivePurgeDeferDelay         time.Duration
+	searchArchivePurgeMaxBatchesPerSlice int
+	onSearchArchivePurgeSlice            func(searchArchivePurgeProgress)
+	onEnqueueSearchArchiveBackfill       func(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string) error
+	onCancelSearchArchiveBackfill        func(accountID string)
 }
 
 // NewService constructs a Mail service bound to an Instance's collaborators.
@@ -266,6 +279,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if err := s.registerHTMLTextBackfillJobs(mgr); err != nil {
 		return err
 	}
+	if err := s.registerSearchArchivePurgeJobs(mgr); err != nil {
+		return err
+	}
 	if err := s.registerSnoozeJobs(mgr); err != nil {
 		return err
 	}
@@ -282,6 +298,9 @@ func (s *Service) Start(ctx context.Context) error {
 		return err
 	}
 	if err := s.enqueueHTMLTextBackfill(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueuePendingSearchArchivePurges(ctx); err != nil {
 		return err
 	}
 	s.idle.start()

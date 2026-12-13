@@ -8003,6 +8003,10 @@ export interface components {
             provider: "gmail" | "microsoft365" | "fastmail" | "icloud" | "generic" | "pop3";
             /** @description True when the provider automatically saves sent mail so Outpost skips appending to Sent. */
             saves_sent_mail: boolean;
+            /** @description True when Outpost indexes plain text for older IMAP messages so full-text and semantic search find them without keeping raw copies on disk. */
+            search_all_mail: boolean;
+            /** @description Read-only full-history mail search archive progress, for IMAP accounts only. */
+            readonly search_archive?: components["schemas"]["MailAccountSearchArchive"];
             smtp_host?: string;
             /**
              * Format: int64
@@ -8023,6 +8027,23 @@ export interface components {
             /** @description Subject common name of the pinned custom TLS certificate, if set. */
             tls_pinned_cert_subject?: string;
             updated_at: string;
+        };
+        MailAccountSearchArchive: {
+            /**
+             * Format: int64
+             * @description Number of older messages indexed for search in the current run.
+             */
+            indexed_count: number;
+            /**
+             * @description Current full-history mail search archive state.
+             * @enum {string}
+             */
+            status: "idle" | "running" | "paused" | "completed" | "purging";
+            /**
+             * Format: int64
+             * @description Estimated total older messages to index for search in the current run.
+             */
+            total_count: number;
         };
         MailAddress: {
             address: string;
@@ -12098,6 +12119,8 @@ export interface components {
             plain_text_default?: boolean;
             /** @description Updated provider auto-saves-sent-mail setting. */
             saves_sent_mail?: boolean;
+            /** @description Whether Outpost indexes plain text for older IMAP messages so full-text and semantic search find them without storing raw copies on disk. Rejected for POP3 accounts. */
+            search_all_mail?: boolean;
             /** @description Replacement PEM certificate to pin, or empty string to clear the pin. */
             tls_pinned_cert_pem?: string;
         };
