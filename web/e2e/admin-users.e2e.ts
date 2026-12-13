@@ -1,8 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { admin, blockExternalRequests, expect, openAdminUser, post, regularUser, test } from './instance';
+import { admin, blockExternalRequests, expect, expireStepUp, openAdminUser, post, regularUser, test } from './instance';
 import { FakeS3Fixture } from './s3-fixture';
 
 test.use({ preSeedAdmin: true });
@@ -12,16 +11,6 @@ const second = { email: 'second@example.test', password: 'outpost second user pa
 function invitePath(url: string) {
   const parsed = new URL(url);
   return parsed.pathname + parsed.hash;
-}
-
-function expireStepUp(dataDir: string) {
-  const database = new DatabaseSync(join(dataDir, 'outpost.db'));
-  try {
-    database.exec('PRAGMA busy_timeout = 5000');
-    database.prepare('UPDATE sessions SET step_up_at = ?').run(new Date(Date.now() - 16 * 60_000).toISOString());
-  } finally {
-    database.close();
-  }
 }
 
 function decodeQuotedPrintable(raw: string) {
