@@ -72,9 +72,15 @@ func (f *testFixtures) seedNote(t *testing.T, wsID, itemID, title string) {
 	name := itemID + ".md"
 	err := f.dbStore.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
 		if _, err := q.DB().ExecContext(ctx, `
+			INSERT OR IGNORE INTO drive_items (id, workspace_id, rel_path, name, kind, size_bytes, modified_ns, classification)
+			VALUES (?, ?, 'Notes', 'Notes', 'folder', 0, 1000, 'visible')
+		`, "drv_notes_root_"+wsID, wsID); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `
 			INSERT INTO drive_items (id, workspace_id, rel_path, name, kind, size_bytes, modified_ns, classification)
 			VALUES (?, ?, ?, ?, 'file', 256, 1000, 'visible')
-		`, itemID, wsID, "notes/"+name, name); err != nil {
+		`, itemID, wsID, "Notes/"+name, name); err != nil {
 			return err
 		}
 		_, err := q.DB().ExecContext(ctx, `

@@ -438,6 +438,12 @@ func (i *Instance) Start(ctx context.Context) error {
 	if err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: init embeddings service: %w", err))
 	}
+	driveSvc.SetEmbeddings(embeddingsSvc)
+	// Allow test fixtures that inject a custom Note provider via
+	// opts.EmbeddingsProviders to override the default Drive Notes provider.
+	if err := embeddingsSvc.RegisterProvider(driveSvc.NoteEmbeddingsProvider()); err != nil && !errors.Is(err, embeddings.ErrDuplicateProvider) {
+		return i.closeOnStartErr(fmt.Errorf("app: register notes embeddings provider: %w", err))
+	}
 	if err := embeddingsSvc.RegisterJobs(jobsMgr); err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: register embeddings jobs: %w", err))
 	}

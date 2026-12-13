@@ -170,22 +170,22 @@ func (s *Service) GetNoteMetadata(ctx context.Context, workspaceID, itemID strin
 
 // writeNoteMetadataTx is the write seam for projections of parsed Notes.
 // A read can publish only while the observed content version is still current.
-func (s *Service) writeNoteMetadataTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, version string, projection noteProjection) (bool, error) {
+func (s *Service) writeNoteMetadataTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, version string, projection noteProjection) (bool, bool, error) {
 	return s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, itemID, version, projection, false)
 }
 
-func (s *Service) writeNoteMetadataTxWithForce(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, version string, projection noteProjection, forceSearch bool) (bool, error) {
+func (s *Service) writeNoteMetadataTxWithForce(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID, version string, projection noteProjection, forceSearch bool) (bool, bool, error) {
 	headings, err := json.Marshal(projection.Headings)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	tags, err := json.Marshal(projection.Tags)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	aliases, err := json.Marshal(projection.Aliases)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var result sql.Result
 	if s.notePreviewEnabled {
@@ -210,30 +210,36 @@ func (s *Service) writeNoteMetadataTxWithForce(ctx context.Context, q *sqlcgen.Q
 			projection.Title, string(headings), string(tags), string(aliases), workspaceID, itemID, version)
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	var searchWritten, linksWritten bool
+	var searchWritten, linksWritten, embeddingDirty bool
 	if s.noteSearchEnabled {
 		searchWritten, err = writeNoteSearchTx(ctx, q, workspaceID, itemID, version, projection, n > 0 || forceSearch, s.notePropertiesEnabled)
 		if err != nil {
-			return false, err
+			return false, false, err
+		}
+		if searchWritten {
+			embeddingDirty, err = s.markNoteEmbeddingDirtyTx(ctx, q.DB(), workspaceID, itemID)
+			if err != nil {
+				return false, false, err
+			}
 		}
 	}
 	if s.noteLinksEnabled {
 		linksWritten, err = writeNoteReferencesTx(ctx, q, workspaceID, itemID, version, projection.references)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	if n == 0 {
-		return searchWritten || linksWritten, nil
+		return searchWritten || linksWritten, embeddingDirty, nil
 	}
 	if err := q.DeleteNoteTagPaths(ctx, sqlcgen.DeleteNoteTagPathsParams{WorkspaceID: workspaceID, ItemID: itemID}); err != nil {
-		return false, err
+		return false, false, err
 	}
 	// Generate each ancestor once per note, even when several tags share it.
 	_, err = q.DB().ExecContext(ctx, `
@@ -247,7 +253,7 @@ func (s *Service) writeNoteMetadataTxWithForce(ctx context.Context, q *sqlcgen.Q
 		INSERT INTO note_tag_paths (workspace_id, item_id, path)
 		SELECT DISTINCT ?, ?, rtrim(prefix, '/') FROM prefixes WHERE prefix <> ''`,
 		string(tags), workspaceID, itemID)
-	return err == nil, err
+	return err == nil, err == nil && embeddingDirty, err
 }
 
 func readLocalNoteMetadata(root *os.Root, row sqlcgen.DriveItem, options noteProjectionOptions) (noteProjection, error) {
@@ -405,7 +411,7 @@ func (s *Service) commitNoteMetadataBatch(ctx context.Context, workspaceID strin
 		}
 	}
 	var changes []wsync.Change
-	var current bool
+	var current, embeddingsDirty bool
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var err error
 		current, err = noteMetadataStorageCurrent(ctx, q, workspaceID, target)
@@ -413,9 +419,12 @@ func (s *Service) commitNoteMetadataBatch(ctx context.Context, workspaceID strin
 			return err
 		}
 		for _, update := range updates {
-			changed, err := s.writeNoteMetadataTx(ctx, q, workspaceID, update.id, update.version, update.meta)
+			changed, dirty, err := s.writeNoteMetadataTx(ctx, q, workspaceID, update.id, update.version, update.meta)
 			if err != nil {
 				return err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 			if changed {
 				change, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
@@ -432,6 +441,9 @@ func (s *Service) commitNoteMetadataBatch(ctx context.Context, workspaceID strin
 		return false, fmt.Errorf("index Note metadata: %w", err)
 	}
 	s.notifyChanges(changes)
+	if embeddingsDirty {
+		s.wakeEmbeddingsDirtyWorker(ctx)
+	}
 	return current, nil
 }
 
