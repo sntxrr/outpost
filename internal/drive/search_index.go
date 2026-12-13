@@ -257,11 +257,14 @@ func (s *Service) deleteDriveFTSTx(ctx context.Context, q *sqlcgen.Queries, work
 	return nil
 }
 
-// DeleteWorkspaceSearchIndexTx removes every Drive FTS5 row owned by
-// workspaceID inside the caller's SQLite write transaction (used on Workspace
-// deletion and Storage Backend rebinding because SQLite foreign-key cascades do
-// not fire on FTS5 virtual tables).
+// DeleteWorkspaceSearchIndexTx removes every Drive FTS5 row and Note/Drive
+// embedding artifact owned by workspaceID inside the caller's SQLite write
+// transaction (used on Workspace deletion and Storage Backend rebinding
+// because SQLite foreign-key cascades do not fire on FTS5 virtual tables).
 func (s *Service) DeleteWorkspaceSearchIndexTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) error {
+	if err := s.purgeWorkspaceDriveAndNoteEmbeddingsTx(ctx, q.DB(), workspaceID); err != nil {
+		return err
+	}
 	if !s.searchEnabled {
 		return nil
 	}

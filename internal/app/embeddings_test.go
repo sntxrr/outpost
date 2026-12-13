@@ -123,7 +123,6 @@ func waitStartupBackfillOption(t *testing.T) (testutil.Option, func()) {
 	}
 	return opt, wait
 }
-
 func promoteTestActiveIndex(t *testing.T, svc *embeddings.Service, model string, dim int) embeddings.Index {
 	t.Helper()
 	idx, _, err := svc.Store().EnsureBuildingIndex(t.Context(), embeddings.IndexSpec{
@@ -220,8 +219,8 @@ func TestEmbeddingsOptionBOutboundApprovalAndLoopbackIsolationHTTP(t *testing.T)
 	if len(after.Notes) != 1 || after.Notes[0].ID != note.ID {
 		t.Fatalf("expected note hit after approval, got %+v", after.Notes)
 	}
-	if embedHandler.callCount() != 1 {
-		t.Fatalf("embed call count after approval = %d, want 1", embedHandler.callCount())
+	if got := embedHandler.exactInputCount("quarterly budget"); got != 1 {
+		t.Fatalf("query embed call count after approval = %d, want 1", got)
 	}
 
 	// 3. Non-AI outbound (Mail) still rejects single-label Docker hosts and loopback.
@@ -232,10 +231,51 @@ func TestEmbeddingsOptionBOutboundApprovalAndLoopbackIsolationHTTP(t *testing.T)
 	}
 
 	// 4. Revoking http://ollama:<port> takes effect immediately without restarting
-	// (transport pool swapped so idle keep-alive connections cannot be reused).
+	// (transport pool swapped so idle keep-alive connections cannot be reused)
+	// and blocks both interactive search queries and background dirty-worker traffic.
+	// First flush any pre-revocation embeddings jobs queued while ollama was
+	// blocked in step 1 so no pre-revocation work is in flight when we revoke.
+	if err := f.ti.Jobs.RunNowByKind(t.Context(), "", embeddings.JobKindBackfill); err != nil {
+		t.Fatalf("RunNowByKind(backfill): %v", err)
+	}
+	if err := f.ti.Jobs.RunNowByKind(t.Context(), "", embeddings.JobKindDrainDirty); err != nil {
+		t.Fatalf("RunNowByKind(drain_dirty): %v", err)
+	}
+	eventuallyDrive(t, "pre-revocation embeddings jobs settled", func() bool {
+		dirty, err := f.ti.Embeddings.Store().ListDirtyItems(t.Context(), 1)
+		if err != nil || len(dirty) != 0 {
+			return false
+		}
+		var activeJobs int
+		err = f.ti.DB.Reader().QueryRowContext(t.Context(), `
+			SELECT COUNT(*)
+			FROM jobs
+			WHERE kind IN (?, ?)
+			  AND status IN ('queued', 'running')
+		`, embeddings.JobKindBackfill, embeddings.JobKindDrainDirty).Scan(&activeJobs)
+		return err == nil && activeJobs == 0
+	})
+
 	putAdminSyncPrivateOrigins(t, f, []string{})
 	callsAfterApproval := embedHandler.callCount()
 	dialsAfterApproval := ollamaDials.Load()
+
+	createNoteHTTP(t, f, map[string]any{
+		"name":    "AfterRevoke.md",
+		"content": "REVOKED-ORIGIN-NOTE-CANARY must never reach revoked ollama host.",
+	}, nil)
+	eventuallyDrive(t, "post-revocation dirty worker attempted and blocked", func() bool {
+		var attempts int
+		err := f.ti.DB.Reader().QueryRowContext(t.Context(), `
+			SELECT COALESCE(MAX(attempts), 0)
+			FROM jobs
+			WHERE kind = ?
+			  AND status IN ('queued', 'failed')
+			  AND last_error IS NOT NULL
+			  AND last_error <> ''
+		`, embeddings.JobKindDrainDirty).Scan(&attempts)
+		return err == nil && attempts > 0
+	})
 
 	revoked := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"quarterly budget"}})
 	if len(revoked.Notes) != 1 || revoked.Notes[0].ID != note.ID {
@@ -328,7 +368,7 @@ func TestEmbeddingsUnifiedSearchPassThroughAndStartupWarningHTTP(t *testing.T) {
 		t.Fatalf("unexpected unified search hits: notes=%+v drive=%+v", got.Notes, got.Drive)
 	}
 	if gotCalls := embedHandler.exactInputCount("quarterly roadmap"); gotCalls != 1 {
-		t.Fatalf("unified search embed call count = %d, want 1", gotCalls)
+		t.Fatalf("unified search query embed call count = %d, want 1", gotCalls)
 	}
 
 	// 3. Queries under 3 positive free-text chars, operator-only, property equality,

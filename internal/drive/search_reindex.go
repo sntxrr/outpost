@@ -608,7 +608,7 @@ WHERE workspace_id = ?
 			return err
 		}
 		wsMatch := "ws_token : " + fts.WorkspaceToken(workspaceID)
-		_, err := q.DB().ExecContext(ctx, `
+		if _, err := q.DB().ExecContext(ctx, `
 DELETE FROM notes_fts WHERE rowid IN (
     SELECT notes_fts.rowid FROM notes_fts
     WHERE notes_fts MATCH ?
@@ -616,8 +616,10 @@ DELETE FROM notes_fts WHERE rowid IN (
           SELECT 1 FROM notes_fts_entries AS e
           WHERE e.workspace_id = ? AND e.fts_rowid = notes_fts.rowid
       )
-)`, wsMatch, workspaceID)
-		return err
+)`, wsMatch, workspaceID); err != nil {
+			return err
+		}
+		return s.purgeIneligibleNoteEmbeddingsTx(ctx, q.DB(), workspaceID)
 	}); err != nil {
 		return indexed, fmt.Errorf("notes search reindex: sweep workspace orphans: %w", err)
 	}
@@ -668,15 +670,23 @@ func (s *Service) reindexLocalNotesBatch(ctx context.Context, workspaceID string
 	if len(updates) == 0 {
 		return 0, nil
 	}
+	var embeddingsDirty bool
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		for _, update := range updates {
-			if _, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true); err != nil {
+			_, dirty, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true)
+			if err != nil {
 				return err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 		}
 		return nil
 	}); err != nil {
 		return 0, fmt.Errorf("notes search reindex: commit local batch: %w", err)
+	}
+	if embeddingsDirty {
+		s.wakeEmbeddingsDirtyWorker(ctx)
 	}
 	return int64(len(updates)), nil
 }
@@ -718,20 +728,28 @@ func (s *Service) reindexS3NotesBatch(ctx context.Context, workspaceID string, t
 		return 0, err
 	}
 	var committed int64
+	var embeddingsDirty bool
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		ok, err := noteMetadataStorageCurrent(ctx, q, workspaceID, &target)
 		if err != nil || !ok {
 			return err
 		}
 		for _, update := range updates {
-			if _, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true); err != nil {
+			_, dirty, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true)
+			if err != nil {
 				return err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 			committed++
 		}
 		return nil
 	}); err != nil {
 		return 0, fmt.Errorf("notes search reindex: commit S3 batch: %w", err)
+	}
+	if embeddingsDirty {
+		s.wakeEmbeddingsDirtyWorker(ctx)
 	}
 	return committed, nil
 }

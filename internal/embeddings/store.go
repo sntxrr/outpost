@@ -185,6 +185,7 @@ type DrainResult struct {
 
 // OrphanSweepResult summarizes cleanup performed by SweepOrphans.
 type OrphanSweepResult struct {
+	DeletedItemRefs   int64
 	DeletedChunks     int64
 	DeletedVectors    int64
 	DroppedTables     int64
@@ -270,13 +271,21 @@ func validateSimilarityFloor(floor float64) error {
 }
 
 // GetRuntimeState reads the singleton embedding_runtime_state row. When no row
-// exists yet, it returns a disabled zero RuntimeState.
+// exists yet (or on pre-embeddings migration upgrade fixtures), it returns a
+// disabled zero RuntimeState.
 func (s *Store) GetRuntimeState(ctx context.Context) (RuntimeState, error) {
+	exists, err := tableExistsTx(ctx, s.db.Reader(), "embedding_runtime_state")
+	if err != nil {
+		return RuntimeState{}, err
+	}
+	if !exists {
+		return RuntimeState{}, nil
+	}
 	var (
 		enabled int
 		state   RuntimeState
 	)
-	err := s.db.Reader().QueryRowContext(ctx, `
+	err = s.db.Reader().QueryRowContext(ctx, `
 		SELECT enabled, active_model, active_dimensions, updated_at
 		FROM embedding_runtime_state
 		WHERE id = 1
@@ -327,6 +336,15 @@ func (s *Store) SetEnabled(ctx context.Context, enabled bool) error {
 		enabledInt = 1
 	}
 	return s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if !enabled {
+			exists, err := tableExistsTx(ctx, q.DB(), "embedding_runtime_state")
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return nil
+			}
+		}
 		_, err := q.DB().ExecContext(ctx, `
 			INSERT INTO embedding_runtime_state (id, enabled, active_model, active_dimensions, updated_at)
 			VALUES (1, ?, '', 0, ?)
@@ -743,6 +761,19 @@ func (s *Store) LinkExistingContent(ctx context.Context, indexID int64, workspac
 		if idx.Status == IndexStatusRetiring {
 			return fmt.Errorf("%w: cannot write to retiring index %d", ErrInvalidIndexState, indexID)
 		}
+		if kind == ItemKindNote {
+			eligible, err := isNoteEligibleTx(ctx, dbtx, workspaceID, itemID)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				if err := PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID}); err != nil {
+					return err
+				}
+				linked = true
+				return nil
+			}
+		}
 
 		var exists int
 		err = dbtx.QueryRowContext(ctx, `
@@ -809,6 +840,18 @@ func (s *Store) UpsertItemChunks(ctx context.Context, indexID int64, workspaceID
 		}
 		if err := validateVecTableName(idx.VecTableName); err != nil {
 			return err
+		}
+		if kind == ItemKindNote {
+			eligible, err := isNoteEligibleTx(ctx, dbtx, workspaceID, itemID)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				// Note became ineligible (trashed or left Notes) while an
+				// embedding call was in flight; ensure it remains purged
+				// instead of writing stale vectors back.
+				return PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID})
+			}
 		}
 
 		encoded := make([][]byte, len(chunks))
@@ -1542,13 +1585,44 @@ func (s *Store) PurgeWorkspace(ctx context.Context, workspaceID string) error {
 	})
 }
 
-// SweepOrphans deletes any unreferenced embedding_chunks rows, removes any
-// stray vec0 rows that have no matching embedding_chunks row, and drops any
-// stray embedding_vec_<id> virtual tables whose index row no longer exists.
+// SweepOrphans deletes Note item references no longer in eligible_notes,
+// removes any unreferenced embedding_chunks rows, removes any stray vec0 rows
+// that have no matching embedding_chunks row, drops any stray
+// embedding_vec_<id> virtual tables whose index row no longer exists, and
+// deletes orphaned dirty rows.
 func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 	var result OrphanSweepResult
 	err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		dbtx := q.DB()
+
+		// 0. Delete Note embedding_item_refs whose Note is no longer in
+		// eligible_notes (for example moved to Trash, moved out of an active
+		// Note Folder, or after a Note Folder ceased to be active), while
+		// preserving rows for Notes currently inside the transient
+		// missing-item grace window (missing_since <> 0) just like notes_fts.
+		// The AFTER DELETE trigger on embedding_item_refs cleans up newly
+		// unreferenced embedding_chunks and their vec0 rows.
+		refRes, err := dbtx.ExecContext(ctx, `
+			DELETE FROM embedding_item_refs
+			WHERE item_kind = 'note'
+			  AND NOT EXISTS (
+				SELECT 1 FROM eligible_notes e
+				WHERE e.workspace_id = embedding_item_refs.workspace_id
+				  AND e.item_id = embedding_item_refs.item_id
+			  )
+			  AND NOT EXISTS (
+				SELECT 1 FROM drive_items d
+				WHERE d.workspace_id = embedding_item_refs.workspace_id
+				  AND d.id = embedding_item_refs.item_id
+				  AND d.missing_since <> 0
+			  )
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: sweep ineligible note item refs: %w", err)
+		}
+		if n, err := refRes.RowsAffected(); err == nil {
+			result.DeletedItemRefs = n
+		}
 
 		// 1. Delete unreferenced embedding_chunks rows (triggers clean up vec0 rows).
 		res, err := dbtx.ExecContext(ctx, `
@@ -1708,13 +1782,20 @@ func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 			}
 		}
 
-		// 5. Delete dirty rows whose canonical Note, Drive, or Mail row no longer exists.
+		// 5. Delete dirty rows whose canonical Note is no longer in
+		// eligible_notes (outside the transient missing-item grace window) or
+		// whose Drive/Mail row no longer exists.
 		dirtyRes, err := dbtx.ExecContext(ctx, `
 			DELETE FROM embedding_dirty_items
 			WHERE (item_kind = 'note' AND NOT EXISTS (
-				SELECT 1 FROM note_metadata m
-				WHERE m.workspace_id = embedding_dirty_items.workspace_id
-				  AND m.item_id = embedding_dirty_items.item_id
+				SELECT 1 FROM eligible_notes e
+				WHERE e.workspace_id = embedding_dirty_items.workspace_id
+				  AND e.item_id = embedding_dirty_items.item_id
+			) AND NOT EXISTS (
+				SELECT 1 FROM drive_items d
+				WHERE d.workspace_id = embedding_dirty_items.workspace_id
+				  AND d.id = embedding_dirty_items.item_id
+				  AND d.missing_since <> 0
 			))
 			OR (item_kind = 'drive' AND NOT EXISTS (
 				SELECT 1 FROM drive_items d
@@ -1736,6 +1817,21 @@ func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 		return nil
 	})
 	return result, err
+}
+
+func isNoteEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, itemID string) (bool, error) {
+	var found int
+	err := dbtx.QueryRowContext(ctx,
+		`SELECT 1 FROM eligible_notes WHERE workspace_id = ? AND item_id = ? LIMIT 1`,
+		workspaceID, itemID,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("embeddings: verify note eligibility: %w", err)
+	}
+	return true, nil
 }
 
 func tableExistsTx(ctx context.Context, dbtx sqlcgen.DBTX, name string) (bool, error) {

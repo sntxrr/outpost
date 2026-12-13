@@ -68,7 +68,7 @@ func (s *Service) CreateFolderTx(ctx context.Context, q *sqlcgen.Queries, worksp
 		item, err := itemWithStar(ctx, q, row)
 		return item, true, err
 	}
-	items, changes, err := s.indexMutation(ctx, q, m)
+	items, changes, _, err := s.indexMutation(ctx, q, m)
 	creation.changes = changes
 	return firstItem(items), false, err
 }
