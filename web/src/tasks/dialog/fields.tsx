@@ -3,7 +3,7 @@ import { Calendar, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { addDays, type TimeFormat, type WeekStart } from '../../calendar/dates';
 import { MiniMonth } from '../../components/ui/mini-month';
-import { parseClockTime, startSuggestions } from '../../calendar/quick-time';
+import { parseClockTime, startSuggestions } from '../../lib/clock-time';
 import { formatDueDate, formatTaskTime, minutesToHHMM } from '../api/format';
 import { nextMondayISO } from './helpers';
 import '../tasks.css';
