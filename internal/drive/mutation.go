@@ -505,6 +505,7 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 			}
 		}
 	}
+	var driveEmbeddingsDirty bool
 	for i, row := range rows {
 		if row.ID == "" {
 			continue
@@ -566,9 +567,11 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 				}
 			}
 		} else {
-			if err := s.syncDriveFTSTx(ctx, q, workspaceID, row.ID, row.Name, row.RelPath, row.Kind, row.Classification, false, preserveBody); err != nil {
+			dirty, err := s.syncDriveFTSWithDirtyTx(ctx, q, workspaceID, row.ID, row.Name, row.RelPath, row.Kind, row.Classification, false, preserveBody)
+			if err != nil {
 				return old, nil, false, err
 			}
+			driveEmbeddingsDirty = driveEmbeddingsDirty || dirty
 		}
 		rows[i] = row
 		op, eventParent := wsync.OpUpsert, row.ParentID
@@ -621,7 +624,7 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 		if err != nil {
 			return old, nil, false, err
 		}
-		embeddingsDirty = dirty
+		embeddingsDirty = dirty || driveEmbeddingsDirty
 	}
 	return rows[0], changes, embeddingsDirty, nil
 }
