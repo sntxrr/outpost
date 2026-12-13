@@ -81,28 +81,39 @@ export function Popover({
   const triggerRef = useRef<HTMLElement | null>(null);
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null);
   const [inTopLayer, setInTopLayer] = useState(false);
+  const [dialogContainer, setDialogContainer] = useState<HTMLElement | null>(null);
+
+  const resolveAnchorElement = () =>
+    triggerRef.current ??
+    (anchor instanceof Element
+      ? anchor
+      : typeof anchor === 'function'
+        ? (() => {
+            const target = anchor();
+            return target instanceof Element ? target : null;
+          })()
+        : null) ??
+    opener.current;
+
+  // When rendered inside a native modal <dialog> or Base UI .dialog, portal inside that
+  // dialog so the popover stays outside modal inert subtrees and dialog outside-press traps.
+  useLayoutEffect(() => {
+    const dialog = resolveAnchorElement()?.closest('dialog:modal, .dialog');
+    setDialogContainer(dialog instanceof HTMLElement ? dialog : null);
+  }, [isOpen, anchor]);
 
   useLayoutEffect(() => {
     if (!portalEl || typeof portalEl.showPopover !== 'function') {
       setInTopLayer(false);
       return;
     }
-    const resolvedAnchor =
-      triggerRef.current ??
-      (anchor instanceof Element
-        ? anchor
-        : typeof anchor === 'function'
-          ? (() => {
-              const target = anchor();
-              return target instanceof Element ? target : null;
-            })()
-          : null) ??
-      opener.current;
+    const resolvedAnchor = resolveAnchorElement();
     // Promote ONLY when this Popover's own trigger/anchor sits inside an open
     // top-layer surface (such as the docked Compose <dialog popover="manual">),
-    // so ordinary Popovers elsewhere in the app stay in the normal stacking
-    // context and never cover their own nested Menus or Tooltips.
-    if (!resolvedAnchor?.closest(':popover-open, dialog:modal')) {
+    // a native modal <dialog>, or a .dialog overlay (z-index: 30), so ordinary
+    // Popovers elsewhere in the app stay in the normal stacking context and never
+    // cover their own nested Menus or Tooltips.
+    if (!resolvedAnchor?.closest(':popover-open, dialog:modal, .dialog')) {
       setInTopLayer(false);
       return;
     }
@@ -131,7 +142,7 @@ export function Popover({
   return (
     <BasePopover.Root open={isOpen} onOpenChange={setOpen}>
       {trigger && <BasePopover.Trigger ref={(node: HTMLElement | null) => { triggerRef.current = node; }} render={trigger} />}
-      <BasePopover.Portal ref={setPortalEl}>
+      <BasePopover.Portal ref={setPortalEl} container={dialogContainer ?? undefined}>
         <BasePopover.Positioner className="popover-positioner" side={side} align={align} sideOffset={6}
           positionMethod={inTopLayer ? 'fixed' : undefined} anchor={positioned} collisionPadding={8}>
           <BasePopover.Popup className={'popover' + (className ? ' ' + className : '')} aria-label={title ? undefined : label}

@@ -14,9 +14,12 @@ import {
 } from '../lib/date-time';
 import type { DriveOrder, DriveSort, Item } from './listing';
 import { ShareLinkManager } from './shares';
+import { formatSize } from './format-size';
 import { fileKind, fileKindLabel } from './file-kind';
 import { DriveThumbnail } from './thumbnails';
 import type { FolderLayout, Layout } from './view-state';
+
+export { formatSize };
 
 const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
@@ -58,16 +61,6 @@ export function itemCountLabel(item: Item) {
 /** A row's size: bytes for a file, an item count for a folder. */
 export function sizeLabel(item: Item) {
   return item.kind === 'file' ? formatSize(item.size_bytes) : itemCountLabel(item);
-}
-
-export function formatSize(bytes: number) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let unit = 0;
-  while (bytes >= 1000 && unit < units.length - 1) {
-    bytes /= 1000;
-    unit += 1;
-  }
-  return sizeFormat.format(bytes) + ' ' + units[unit];
 }
 
 type DriveViewProps = {
