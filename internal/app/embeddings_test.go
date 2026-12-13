@@ -89,13 +89,40 @@ func (h *appFakeEmbedHandler) exactInputCount(want string) int {
 	defer h.mu.Unlock()
 	n := 0
 	for _, batch := range h.inputs {
-		if len(batch) == 1 && batch[0] == want {
-			n++
+		for _, in := range batch {
+			if in == want {
+				n++
+			}
 		}
 	}
 	return n
 }
 
+func waitStartupBackfillOption(t *testing.T) (testutil.Option, func()) {
+	t.Helper()
+	done := make(chan struct{}, 1)
+	opt := testutil.WithJobRegistrar(func(m *jobs.Manager) error {
+		m.SetOnAdminJobUpdated(func(j jobs.Job) {
+			if j.Kind == embeddings.JobKindBackfill && j.Status == jobs.StatusSucceeded {
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+			}
+		})
+		return nil
+	})
+	wait := func() {
+		t.Helper()
+		ctx := t.Context()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatalf("context cancelled waiting for startup embeddings.backfill to succeed: %v", ctx.Err())
+		}
+	}
+	return opt, wait
+}
 func promoteTestActiveIndex(t *testing.T, svc *embeddings.Service, model string, dim int) embeddings.Index {
 	t.Helper()
 	idx, _, err := svc.Store().EnsureBuildingIndex(t.Context(), embeddings.IndexSpec{
@@ -269,13 +296,15 @@ func TestEmbeddingsOptionBOutboundApprovalAndLoopbackIsolationHTTP(t *testing.T)
 		t.Fatalf("SplitHostPort(loop): %v", err)
 	}
 
+	loopBackfillOpt, waitLoopBackfill := waitStartupBackfillOption(t)
 	fLoop := newIsolationFixture(t,
 		testutil.WithEnv(map[string]string{
 			"OUTPOST_AI_EMBEDDINGS_URL":   loopSrv.URL,
 			"OUTPOST_AI_EMBEDDINGS_MODEL": "loop-embed",
 		}),
+		loopBackfillOpt,
 	)
-	promoteTestActiveIndex(t, fLoop.ti.Embeddings, "loop-embed", 4)
+	waitLoopBackfill()
 	createNoteHTTP(t, fLoop, map[string]any{
 		"name":    "Loopback Roadmap.md",
 		"content": "Local loopback semantic roadmap.",
@@ -299,6 +328,7 @@ func TestEmbeddingsUnifiedSearchPassThroughAndStartupWarningHTTP(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(tlsSrv.Certificate())
 
+	backfillOpt, waitBackfill := waitStartupBackfillOption(t)
 	f := newIsolationFixture(t,
 		testutil.WithEnv(map[string]string{
 			"OUTPOST_AI_EMBEDDINGS_URL":   "https://example.com",
@@ -316,7 +346,9 @@ func TestEmbeddingsUnifiedSearchPassThroughAndStartupWarningHTTP(t *testing.T) {
 				return (&net.Dialer{}).DialContext(ctx, network, tlsSrv.Listener.Addr().String())
 			},
 		}),
+		backfillOpt,
 	)
+	waitBackfill()
 
 	// 1. Startup log must emit the structured remote public API privacy warning.
 	startupLogs := f.ti.Logs.String()
@@ -324,7 +356,6 @@ func TestEmbeddingsUnifiedSearchPassThroughAndStartupWarningHTTP(t *testing.T) {
 		t.Fatalf("expected structured remote_ai_privacy_warning on startup, got logs:\n%s", startupLogs)
 	}
 
-	promoteTestActiveIndex(t, f.ti.Embeddings, "remote-embed", 4)
 	note := createNoteHTTP(t, f, map[string]any{
 		"name":    "Roadmap.md",
 		"content": "Quarterly roadmap milestone.",
@@ -336,17 +367,23 @@ func TestEmbeddingsUnifiedSearchPassThroughAndStartupWarningHTTP(t *testing.T) {
 	if len(got.Notes) != 1 || got.Notes[0].ID != note.ID || len(got.Drive) != 1 || got.Drive[0].ID != file.ID {
 		t.Fatalf("unexpected unified search hits: notes=%+v drive=%+v", got.Notes, got.Drive)
 	}
-	if calls := embedHandler.exactInputCount("quarterly roadmap"); calls != 1 {
-		t.Fatalf("unified search query embed call count = %d, want 1", calls)
+	if gotCalls := embedHandler.exactInputCount("quarterly roadmap"); gotCalls != 1 {
+		t.Fatalf("unified search query embed call count = %d, want 1", gotCalls)
 	}
 
 	// 3. Queries under 3 positive free-text chars, operator-only, property equality,
 	// and non-embedding pillar prefixes must NOT call /v1/embeddings.
-	for _, q := range []string{"ab", "tag:work", "is:unread", "status = done", "tasks:quarterly"} {
+	skippedQueries := []string{"ab", "tag:work", "is:unread", "status = done", "tasks:quarterly"}
+	for _, q := range skippedQueries {
 		_ = searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {q}})
-		if calls := embedHandler.exactInputCount(q); calls != 0 {
-			t.Fatalf("skipped query %q triggered %d embed calls, want 0", q, calls)
+	}
+	for _, q := range skippedQueries {
+		if gotCalls := embedHandler.exactInputCount(q); gotCalls != 0 {
+			t.Fatalf("skipped query %q triggered embed call: count=%d, want 0", q, gotCalls)
 		}
+	}
+	if gotCalls := embedHandler.exactInputCount("quarterly roadmap"); gotCalls != 1 {
+		t.Fatalf("quarterly roadmap embed call count changed after skipped queries: count=%d, want 1", gotCalls)
 	}
 
 	// 4. Endpoint error falls back silently to FTS5 without failing HTTP 200 or
