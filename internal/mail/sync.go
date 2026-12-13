@@ -974,6 +974,7 @@ func (s *Service) commitMessageBatch(
 	var changed bool
 	var skipped bool
 	var storedCount int64
+	var isDraftsFolder bool
 	var arrivals []stagedArrival
 	var ruleEligible []stagedRuleArrival
 	var ruleRes arrivalRuleResult
@@ -981,6 +982,7 @@ func (s *Service) commitMessageBatch(
 		skipped = false
 		changed = false
 		storedCount = 0
+		isDraftsFolder = false
 		arrivals = arrivals[:0]
 		ruleEligible = ruleEligible[:0]
 		ruleRes = arrivalRuleResult{}
@@ -1017,6 +1019,7 @@ func (s *Service) commitMessageBatch(
 			return err
 		}
 		isDrafts := folder.Role == RoleDrafts
+		isDraftsFolder = isDrafts
 		// rulesEligible is explicitly decoupled from notifyArrivals and
 		// IncludeInAllInboxes: automatic Mail Rules run only on genuine
 		// incremental sync arrivals into RoleInbox (never initial sync,
@@ -1434,6 +1437,9 @@ func (s *Service) commitMessageBatch(
 		}
 		if s.syncSvc != nil && batchChange.Seq != 0 {
 			s.syncSvc.NotifyChange(batchChange)
+		}
+		if storedCount > 0 && !isDraftsFolder {
+			s.wakeEmbeddingsDirtyWorker(ctx)
 		}
 	}
 	releaseStaged(batch)

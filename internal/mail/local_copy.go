@@ -67,9 +67,9 @@ func insideLocalCopyWindow(receivedAt, cutoff time.Time) bool {
 }
 
 // onMessageBodyStoredTx runs inside the transaction that stores a message's
-// body, whether it was prefetched by sync or downloaded when opened. Search
-// needs nothing here: the mail_fts triggers index the stored text body in
-// this same transaction (ADR-0010).
+// body, whether it was prefetched by sync or downloaded when opened. Both
+// mail_fts and the gated embedding_dirty_items triggers run in this same
+// transaction (ADR-0010).
 func (s *Service) onMessageBodyStoredTx(_ context.Context, _ *sqlcgen.Queries, _, _ string, _ ParsedMIME) error {
 	return nil
 }
@@ -519,6 +519,9 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 	releases = nil
 	if changed && s.syncSvc != nil {
 		s.syncSvc.NotifyChange(change)
+	}
+	if changed {
+		s.wakeEmbeddingsDirtyWorker(ctx)
 	}
 	return func() {
 		for _, r := range held {
