@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { admin, expect, post, test } from './instance';
+import { admin, expect, pickDate, post, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -428,12 +428,8 @@ test('Multi-selection (click, Cmd/Ctrl-click, Shift-click) and bulk bar Move, Pr
   await expect(card1.getByLabel('high priority')).toBeVisible();
   await expect(card2.getByLabel('high priority')).toHaveCount(0);
 
-  // Bulk Due date -> custom date 2027-01-15 on T-03 and T-01.
-  await bulkBar.getByTestId('tasks-bulk-due').click();
-  const duePopover = page.getByTestId('tasks-bulk-due-popover');
-  await expect(duePopover).toBeVisible();
-  await duePopover.getByTestId('tasks-bulk-due-input').fill('2027-01-15');
-  await duePopover.getByTestId('tasks-bulk-due-apply').click();
+  // Bulk Due date -> custom date 2027-01-15 via shared DatePicker on T-03 and T-01.
+  await pickDate(bulkBar.getByTestId('tasks-bulk-due'), '2027-01-15');
   await expect.poll(async () => {
     const [r1, r2, r3] = await Promise.all([
       context.request.get(`${origin}/api/v1/tasks/T-01`).then((r) => r.json() as Promise<{ due_date?: string }>),

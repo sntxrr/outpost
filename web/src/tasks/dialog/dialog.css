@@ -388,7 +388,7 @@
   }
 
   .task-field select,
-  .task-field input {
+  .task-field input:not(.time-combobox-input) {
     padding: 0.35rem 0.45rem;
     border-radius: 0.35rem;
     font-size: 0.8125rem;
@@ -398,7 +398,7 @@
   }
 
   .task-field select:disabled,
-  .task-field input:disabled {
+  .task-field input:not(.time-combobox-input):disabled {
     opacity: 0.6;
     cursor: not-allowed;
   }
@@ -515,87 +515,7 @@
     margin-block-start: 0.25rem;
   }
 
-  /* ------------------------------------------------------------ Date pickers & Snooze dialog */
-  .task-date-control,
-  .task-time-input-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 0.25rem;
-  }
-
-  .task-date-trigger {
-    flex: 1;
-    min-inline-size: 0;
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.35rem 0.5rem;
-    border-radius: 0.35rem;
-    font-size: 0.8125rem;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-hairline);
-    color: var(--text-primary);
-    text-align: start;
-  }
-
-  .task-date-trigger[data-empty] {
-    color: var(--text-muted);
-  }
-
-  .task-date-trigger:hover:not(:disabled) {
-    border-color: var(--border-strong);
-  }
-
-  .task-date-trigger:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: -1px;
-  }
-
-  .task-time-input-wrap input {
-    flex: 1;
-    min-inline-size: 0;
-  }
-
-  .task-time-input-wrap input[aria-invalid="true"] {
-    border-color: var(--status-err);
-  }
-
-  .task-inline-clear {
-    flex: none;
-    display: grid;
-    place-items: center;
-    inline-size: 1.5rem;
-    block-size: 1.5rem;
-    border-radius: 0.3rem;
-    color: var(--text-muted);
-  }
-
-  .task-inline-clear:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .task-date-popover {
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-    padding: 0.65rem;
-    inline-size: 16rem;
-  }
-
-  .task-date-presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem;
-  }
-
-  .task-date-preset-btn {
-    padding: 0.2rem 0.45rem;
-    font-size: 0.75rem;
-    min-block-size: 1.6rem;
-  }
-
+  /* ------------------------------------------------------------ Schedule notes & Snooze dialog */
   .task-dialog-schedule-note,
   .task-dialog-upcoming-note {
     display: flex;

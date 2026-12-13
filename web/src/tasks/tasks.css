@@ -122,44 +122,11 @@
     white-space: nowrap;
   }
 
-  .tasks-due-popover {
-    padding: 0.375rem;
-    min-inline-size: 14rem;
-  }
-
   .tasks-due-popover-body {
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
-  }
-
-  .tasks-due-presets {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .tasks-due-custom {
-    display: flex;
-    align-items: center;
-    gap: 0.375rem;
-    padding: 0.375rem 0.25rem;
-    border-block-start: 1px solid var(--border-hairline);
-    border-block-end: 1px solid var(--border-hairline);
-  }
-
-  .tasks-due-custom input[type="date"] {
-    flex: 1;
+    gap: 0.5rem;
     min-inline-size: 0;
-    padding: 0.25rem 0.4rem;
-    border-radius: 0.35rem;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    font-size: 0.8125rem;
-  }
-
-  .tasks-due-clear {
-    color: var(--text-secondary);
   }
 
   .tasks-menu-header {

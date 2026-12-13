@@ -1,24 +1,20 @@
 import { Archive, ArrowRightLeft, Calendar, Flag, Tag, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useId, useRef, useSyncExternalStore } from 'react';
+import { DatePickerPanel } from '../components/ui/date-picker';
 import { Menu, MenuItem, MenuTrigger } from '../components/ui/menu';
 import { Popover } from '../components/ui/popover';
+import { getDateTimePreferences, subscribeDateTimePreferences } from '../lib/date-time';
 import { PillarSelectionBar } from '../shell/pillar-frame';
 import type { Task, TaskActionExtensions, TaskColumn } from './api/types';
 import { TASK_PRIORITY_OPTIONS } from './context-menu';
 import './tasks.css';
 
-function addDaysISO(isoDate: string, days: number): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  if (!y || !m || !d) return isoDate;
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
-}
-
-function nextMondayISO(isoDate: string): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  if (!y || !m || !d) return isoDate;
-  const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-  const daysUntilMonday = dayOfWeek === 0 ? 1 : 8 - dayOfWeek;
-  return addDaysISO(isoDate, daysUntilMonday);
+/** Returns the common due date if every selected task shares the same due date, else `''`. */
+export function resolveBulkSharedDueDate(selectedTasks: readonly Task[]): string {
+  if (selectedTasks.length === 0) return '';
+  const first = selectedTasks[0]?.due_date;
+  if (!first) return '';
+  return selectedTasks.every((task) => task.due_date === first) ? first : '';
 }
 
 export function TasksBulkBar({
@@ -42,7 +38,14 @@ export function TasksBulkBar({
   onClear: () => void;
   actionExtensions?: TaskActionExtensions;
 }) {
-  const [dueInput, setDueInput] = useState(today);
+  const dateTimePrefs = useSyncExternalStore(
+    subscribeDateTimePreferences,
+    getDateTimePreferences,
+    getDateTimePreferences,
+  );
+  const duePickerID = useId();
+  const activeDayRef = useRef<HTMLButtonElement>(null);
+  const sharedDueDate = resolveBulkSharedDueDate(selectedTasks);
   const count = selectedTasks.length;
   const overLimit = count > 100;
   const disabled = busy || overLimit || count === 0;
@@ -121,13 +124,19 @@ export function TasksBulkBar({
         <Popover
           label="Set due date for selected tasks"
           testID="tasks-bulk-due-popover"
-          className="tasks-due-popover"
+          className="date-picker-popover"
+          initialFocus={activeDayRef}
+          popupProps={{
+            'data-date-picker-popover': 'true',
+            'data-date-picker-id': duePickerID,
+          }}
           trigger={
             <button
               type="button"
               className="secondary-button tasks-bulk-btn"
               disabled={disabled}
               data-testid="tasks-bulk-due"
+              data-date-picker-id={duePickerID}
             >
               <Calendar size={14} aria-hidden="true" />
               <span>Due date</span>
@@ -136,66 +145,21 @@ export function TasksBulkBar({
         >
           {(close) => (
             <div className="tasks-due-popover-body">
-              <div className="tasks-due-presets">
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    onSetDueDate(today);
-                    close();
-                  }}
-                >
-                  Today
-                </button>
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    onSetDueDate(addDaysISO(today, 1));
-                    close();
-                  }}
-                >
-                  Tomorrow
-                </button>
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    onSetDueDate(nextMondayISO(today));
-                    close();
-                  }}
-                >
-                  Next week
-                </button>
-              </div>
-              <form
-                className="tasks-due-custom"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (!dueInput) return;
-                  onSetDueDate(dueInput);
+              <DatePickerPanel
+                value={sharedDueDate}
+                today={today}
+                weekStart={dateTimePrefs.weekStart}
+                dateFormat={dateTimePrefs.dateFormat}
+                presets
+                tabbableRef={activeDayRef}
+                onSelect={(date) => {
+                  onSetDueDate(date);
                   close();
                 }}
-              >
-                <input
-                  type="date"
-                  aria-label="Choose due date"
-                  data-testid="tasks-bulk-due-input"
-                  value={dueInput}
-                  onChange={(event) => setDueInput(event.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="primary-button"
-                  data-testid="tasks-bulk-due-apply"
-                  disabled={!dueInput}
-                >
-                  Apply
-                </button>
-              </form>
+              />
               <button
                 type="button"
-                className="menu-item tasks-due-clear"
+                className="menu-item date-picker-popover-clear"
                 data-testid="tasks-bulk-due-clear"
                 onClick={() => {
                   onSetDueDate('');
