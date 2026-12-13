@@ -104,6 +104,9 @@ test('triages with the keyboard, shared selection and the bulk bar', async ({ pa
   await page.keyboard.press('#');
   await expect(row('Beech notes')).toHaveCount(0);
   await expect(openRow).toContainText('Cedar invoice');
+  await expect(
+    page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: "Moved 'Beech notes' to Trash" }),
+  ).toBeVisible();
 
   // Shift+Click selects the range from the open/anchored row without changing the reading pane.
   const bulkBar = page.getByTestId('mail-bulk-bar');
@@ -129,6 +132,9 @@ test('triages with the keyboard, shared selection and the bulk bar', async ({ pa
   await expect(bulkBar).toContainText('3 selected');
   await bulkBar.getByRole('button', { name: 'Trash', exact: true }).click();
   await expect(rows).toHaveCount(0);
+  await expect(
+    page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Moved 3 messages to Trash' }),
+  ).toBeVisible();
 
   // The trashed messages wait in Trash, where Delete forever is offered.
   const accountNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Mail Accounts' });
@@ -748,7 +754,7 @@ test('moving to Spam or Trash marks read and clears flags locally and on the ser
   await actions.getByRole('button', { name: 'Trash', exact: true }).click();
   await expect(row('Legit update')).toHaveCount(0);
   await expect(accountNav.getByRole('button', { name: /^Trash\b/ })).toHaveAccessibleName(/^Trash$/);
-  const trashToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Moved 1 message to Trash' });
+  const trashToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: "Moved 'Legit update' to Trash" });
   await expect(trashToast).toBeVisible();
   await trashToast.hover();
 
@@ -1204,6 +1210,9 @@ test('groups Inbox by collapsible Pinned and date headers, keeps collapsed rows 
   await expect(bulkBar).toContainText('2 selected');
   await bulkBar.getByRole('button', { name: 'Trash', exact: true }).click();
   await expect(rows).toHaveCount(0);
+  await expect(
+    page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Moved 2 messages to Trash' }),
+  ).toBeVisible();
 
   // Collapsing the only remaining section (Today is still collapsed) keeps its toggle and MailListEnd reachable
   // instead of showing the empty-folder fallback.

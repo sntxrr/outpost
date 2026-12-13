@@ -164,3 +164,254 @@ test('auto-loads Calendar Trash events on scroll without a Load more button and 
   await expect(rows).toHaveCount(55);
   await expect(listEnd).toHaveText('No more trashed events');
 });
+
+test('exits Calendar Trash on desktop via Back to Calendar, App Drawer toggle, view switcher re-select, Escape with guards, and shortcuts', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+
+  await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Team Standup',
+    start: '2027-03-16T10:00:00',
+    end: '2027-03-16T11:00:00',
+    timezone: 'UTC',
+  });
+  const trashed = await post<{ id: string; etag: string }>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Cancelled Lunch',
+    start: '2027-03-17T12:00:00',
+    end: '2027-03-17T13:00:00',
+    timezone: 'UTC',
+  });
+  const delRes = await context.request.delete(`${origin}/api/v1/calendar/events/${trashed.id}`, {
+    headers: { Origin: origin, 'If-Match': trashed.etag },
+  });
+  expect(delRes.ok()).toBe(true);
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.goto('/calendar?view=week&date=2027-03-15');
+
+  const trashNav = page.getByTestId('calendar-trash-nav');
+  const viewSwitcher = page.getByRole('group', { name: 'Calendar view' });
+  const weekBtn = viewSwitcher.getByRole('button', { name: 'Week', exact: true });
+  const standupBtn = page.getByRole('button', { name: 'Team Standup', exact: true });
+
+  await expect(standupBtn).toBeVisible();
+  await expect(trashNav).toHaveAttribute('aria-pressed', 'false');
+  await expect(weekBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // App Drawer Trash entry acts as a true toggle with aria-pressed.
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await expect(page.getByTestId(`calendar-trash-row-${trashed.id}`)).toContainText('Cancelled Lunch');
+  await expect(trashNav).toHaveAttribute('aria-pressed', 'true');
+  await expect(viewSwitcher.locator('button[aria-pressed="true"]')).toHaveCount(0);
+  await expect(weekBtn).toHaveAttribute('aria-pressed', 'false');
+
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+  await expect(trashNav).toHaveAttribute('aria-pressed', 'false');
+  await expect(weekBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // Re-selecting the previously active desktop view exits Trash.
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await weekBtn.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+  await expect(weekBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // Escape respects confirmation dialog, ? shortcut card, and text input guards before exiting Trash.
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  const backBtn = page.getByTestId('calendar-trash-back');
+  await expect(backBtn).toBeVisible();
+  await expect(backBtn).toHaveText('Back to Calendar');
+
+  await page.getByTestId('calendar-empty-trash').click();
+  const emptyConfirm = page.getByTestId('calendar-empty-trash-confirm');
+  await expect(emptyConfirm).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(emptyConfirm).toHaveCount(0);
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await expect(page.getByTestId(`calendar-trash-row-${trashed.id}`)).toBeVisible();
+
+  await page.keyboard.press('?');
+  const shortcutGuide = page.getByTestId('shortcut-guide');
+  await expect(shortcutGuide).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(shortcutGuide).toHaveCount(0);
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+
+  const headerSearch = page.getByTestId('header-search');
+  const headerSearchInput = page.getByTestId('header-search-input');
+  await headerSearchInput.click();
+  await expect(headerSearchInput).toBeFocused();
+  await expect(page.getByTestId('header-search-dropdown')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('header-search-dropdown')).toHaveCount(0);
+  await expect(headerSearch).not.toHaveAttribute('data-open', 'true');
+  await expect(headerSearchInput).not.toBeFocused();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+
+  await backBtn.focus();
+  await expect(backBtn).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+
+  // Back to Calendar works in non-empty state.
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await backBtn.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+
+  // Preserved keyboard shortcuts (w, t) continue to exit Trash.
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await page.keyboard.press('w');
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await page.keyboard.press('t');
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+
+  // Back to Calendar works in empty state.
+  const purgeRes = await context.request.delete(`${origin}/api/v1/calendar/trash/${trashed.id}`, {
+    headers: { Origin: origin },
+  });
+  expect(purgeRes.ok()).toBe(true);
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  await expect(standupBtn).toBeVisible();
+  await trashNav.click();
+  await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
+  await expect(backBtn).toBeVisible();
+  await backBtn.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+
+  // Back to Calendar stays visible across loading and error states.
+  let holdTrashRequest = true;
+  let sawTrashRequest!: () => void;
+  const trashRequested = new Promise<void>((resolve) => { sawTrashRequest = resolve; });
+  let releaseTrashRequest!: () => void;
+  const trashReleased = new Promise<void>((resolve) => { releaseTrashRequest = resolve; });
+  await page.route((url) => url.pathname === '/api/v1/calendar/trash', async (route) => {
+    if (holdTrashRequest) {
+      holdTrashRequest = false;
+      sawTrashRequest();
+      await trashReleased;
+    }
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      body: '{"title":"Internal Server Error","status":500}',
+    });
+  });
+
+  await page.goto('/calendar?view=week&date=2027-03-15&trash=1');
+  await trashRequested;
+  await expect(page.getByText('Loading Trash…')).toBeVisible();
+  await expect(backBtn).toBeVisible();
+
+  releaseTrashRequest();
+  await expect(page.getByText('Could not load Trash.')).toBeVisible();
+  await expect(backBtn).toBeVisible();
+  await backBtn.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(standupBtn).toBeVisible();
+});
+
+test('exits Calendar Trash on phone via Back to Calendar, view menu re-select, and Calendars sheet Trash toggle', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+
+  await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Morning Run',
+    start: '2027-03-16T08:00:00',
+    end: '2027-03-16T09:00:00',
+    timezone: 'UTC',
+  });
+  const trashed = await post<{ id: string; etag: string }>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Old Errand',
+    start: '2027-03-17T15:00:00',
+    end: '2027-03-17T16:00:00',
+    timezone: 'UTC',
+  });
+  const delRes = await context.request.delete(`${origin}/api/v1/calendar/events/${trashed.id}`, {
+    headers: { Origin: origin, 'If-Match': trashed.etag },
+  });
+  expect(delRes.ok()).toBe(true);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/calendar?view=agenda&date=2027-03-15');
+
+  const morningRun = page.getByRole('button', { name: /Morning Run/ });
+  await expect(morningRun).toBeVisible();
+
+  const openCalendarsSheet = async () => {
+    await page.locator('.calendar-month-button').click();
+    await expect(page.getByTestId('calendar-sheet')).toBeVisible();
+  };
+
+  // Enter Trash via the phone Calendars sheet.
+  await openCalendarsSheet();
+  const sheetTrashNav = page.getByTestId('calendar-sheet').getByTestId('calendar-trash-nav');
+  await expect(sheetTrashNav).toHaveAttribute('aria-pressed', 'false');
+  await sheetTrashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  await expect(page.getByTestId(`calendar-trash-row-${trashed.id}`)).toContainText('Old Errand');
+
+  // Escape closes the Calendars sheet without leaving Trash; clicking Trash again toggles back to Calendar.
+  await openCalendarsSheet();
+  await expect(sheetTrashNav).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('calendar-sheet')).toHaveCount(0);
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+
+  await openCalendarsSheet();
+  await sheetTrashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(morningRun).toBeVisible();
+
+  // Re-selecting the previously active view (Agenda) from the phone view menu exits Trash.
+  await openCalendarsSheet();
+  await sheetTrashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+
+  await page.getByRole('button', { name: 'View: Agenda', exact: true }).click();
+  const agendaOption = page.getByRole('menuitemradio', { name: 'Agenda', exact: true });
+  await expect(agendaOption).toBeVisible();
+  await expect(agendaOption).not.toBeChecked();
+  await agendaOption.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(morningRun).toBeVisible();
+
+  // Back to Calendar works on phone in non-empty and empty states.
+  await openCalendarsSheet();
+  await sheetTrashNav.click();
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  const backBtn = page.getByTestId('calendar-trash-back');
+  await expect(backBtn).toBeVisible();
+  await backBtn.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(morningRun).toBeVisible();
+
+  const purgeRes = await context.request.delete(`${origin}/api/v1/calendar/trash/${trashed.id}`, {
+    headers: { Origin: origin },
+  });
+  expect(purgeRes.ok()).toBe(true);
+  await openCalendarsSheet();
+  await sheetTrashNav.click();
+  await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
+  await expect(backBtn).toBeVisible();
+  await backBtn.click();
+  await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
+  await expect(morningRun).toBeVisible();
+});

@@ -2,8 +2,9 @@ import type { QueryClient } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
+import type { ToastTitleParts } from '../components/ui/toast';
 import { mailFoldersKey } from './api';
-import type { UndoPoint } from './mail-list-rows';
+import { rowNoun, type ListRow, type UndoPoint } from './mail-list-rows';
 import type { MailMessageAction } from './triage-api';
 
 /** A message an action moved, and where it was before. */
@@ -159,4 +160,41 @@ export function movedNotice(action: MailMessageAction | 'snooze', count: number,
     case 'snooze': return `Snoozed ${what}${destination ? ` until ${destination}` : ''}`;
     default: return `Moved ${what}`;
   }
+}
+
+export interface MailMoveToast {
+  message: string;
+  titleParts?: ToastTitleParts;
+}
+
+/**
+ * Formats the notice after a mail move. Single Trash moves name the first
+ * actually-moved row (`moved[0]` matched back to its row) inside a structured
+ * single-line truncating title; subjectless and bulk moves use count wording.
+ */
+export function formatMailMoveToast(
+  action: MailMessageAction | 'snooze',
+  rows: readonly Pick<ListRow, 'id' | 'messageID' | 'subject'>[],
+  moved: readonly Pick<MovedMessage, 'message_id'>[],
+  destination?: string,
+): MailMoveToast {
+  const noun = rowNoun(rows);
+  const count = noun === 'conversation' ? rows.length : moved.length;
+  const fallbackNoun = noun === 'conversation' ? noun : 'message';
+  if (action === 'trash' && count === 1 && moved.length > 0) {
+    const firstMovedID = moved[0]!.message_id;
+    const matchedRow =
+      rows.find((row) => row.id === firstMovedID || row.messageID === firstMovedID)
+      ?? (noun === 'conversation' && rows.length === 1 ? rows[0] : undefined);
+    const subject = matchedRow?.subject.replace(/[\r\n]+/g, ' ').trim() ?? '';
+    if (subject) {
+      const prefix = "Moved '";
+      const suffix = "' to Trash";
+      return {
+        message: `${prefix}${subject}${suffix}`,
+        titleParts: { prefix, truncate: subject, suffix },
+      };
+    }
+  }
+  return { message: movedNotice(action, count, fallbackNoun, destination) };
 }
