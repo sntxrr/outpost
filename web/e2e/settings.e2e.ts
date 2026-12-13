@@ -1061,6 +1061,7 @@ test.describe('Settings at desktop size', () => {
     await setSurface('inset');
     await page.goto('/contacts');
     await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'inset');
     const inset = await readContactsSurfaceMetrics();
     expect(inset.surface).toBe('inset');
     expect(inset.wsMarginTop).toBeGreaterThanOrEqual(10);
@@ -1073,6 +1074,7 @@ test.describe('Settings at desktop size', () => {
     await setSurface('hybrid');
     await page.reload();
     await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'hybrid');
     const hybrid = await readContactsSurfaceMetrics();
     expect(hybrid.surface).toBe('hybrid');
     expect(hybrid.wsMarginTop).toBeGreaterThanOrEqual(10);
@@ -1087,6 +1089,7 @@ test.describe('Settings at desktop size', () => {
     await setSurface('flat');
     await page.reload();
     await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'flat');
     const flat = await readContactsSurfaceMetrics();
     expect(flat.surface).toBe('flat');
     expect(flat.wsMarginTop).toBe(0);
