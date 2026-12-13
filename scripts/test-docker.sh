@@ -206,16 +206,22 @@ echo "Checking the non-root runtime, media tools, and source attributions"
     test "$(dpkg-query -W -f="\${db:Status-Status}" libheif-plugin-libde265)" = installed
     pdftoppm -v
     pdftotext -v
+    llama-server --version
     test -s /usr/share/doc/outpost/LICENSE
     test -s /usr/share/doc/outpost/NOTICE
     grep -q "^- github.com/go-chi/chi/v5 " /usr/share/doc/outpost/NOTICE
     grep -q "^- react " /usr/share/doc/outpost/NOTICE
     grep -q "/package/ffmpeg/[^/]*%3A" /usr/share/doc/outpost/debian-sources.txt
-    for package in ffmpeg libvips-tools poppler-utils libheif-plugin-libde265 libde265-0 util-linux; do
+    for package in ffmpeg libvips-tools poppler-utils libheif-plugin-libde265 libde265-0 libgomp1 libssl3t64 libstdc++6 util-linux; do
         source=$(dpkg-query -W -f="\${source:Package}" "$package")
         grep -q "/package/$source/" /usr/share/doc/outpost/debian-sources.txt
         test -s "/usr/share/doc/$package/copyright"
     done
+    test -s /usr/share/doc/outpost/llama.cpp/LICENSE
+    test -s /usr/share/doc/outpost/llama.cpp/source.txt
+    grep -q "^version: b13171$" /usr/share/doc/outpost/llama.cpp/source.txt
+    grep -q "^source: https://github.com/ggml-org/llama.cpp/tree/b13171$" /usr/share/doc/outpost/llama.cpp/source.txt
+    grep -q "^sha256: [0-9a-f]\{64\}$" /usr/share/doc/outpost/llama.cpp/source.txt
     test -s /usr/share/doc/outpost/notices/dependencies.csv
     grep -q "^go,github.com/go-chi/chi/v5," /usr/share/doc/outpost/notices/dependencies.csv
     grep -q "^web,react," /usr/share/doc/outpost/notices/dependencies.csv
