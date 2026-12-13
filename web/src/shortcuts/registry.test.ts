@@ -559,7 +559,7 @@ describe('Pillar navigation shortcuts', () => {
     });
 
     // Background Mail shortcuts and Pillar-level `c` never fire while focus is inside Workbench.
-    for (const key of ['j', 'k', 'e', '#', 'c']) {
+    for (const key of ['j', 'k', 'e', '#', 'delete', 'backspace', 'c']) {
       expect(coordinator.dispatch(key, 0, 'workbench')).toBe(false);
     }
     // Shell toggle & nav shortcuts still work from Workbench.
@@ -568,7 +568,7 @@ describe('Pillar navigation shortcuts', () => {
     expect(fired).toEqual(['shell.toggleWorkbench', 'nav.drive']);
     unregMail();
 
-    // Background Tasks shortcuts (including Delete) never fire while focus is inside Workbench.
+    // Background Tasks shortcuts (including Delete and Backspace) never fire while focus is inside Workbench.
     const tasksFired: ShortcutActionId[] = [];
     const unregTasks = coordinator.register({
       order: 2,
@@ -576,7 +576,7 @@ describe('Pillar navigation shortcuts', () => {
       activePillar: 'Tasks',
       onAction: (action) => tasksFired.push(action),
     });
-    for (const key of ['j', 'k', 'e', '#', 'delete', 'x']) {
+    for (const key of ['j', 'k', 'e', '#', 'delete', 'backspace', 'x']) {
       expect(coordinator.dispatch(key, 30, 'workbench')).toBe(false);
     }
     expect(tasksFired).toEqual([]);
@@ -708,12 +708,14 @@ describe('contextual ? shortcut card', () => {
       onActionDispatched: (action: ShortcutActionId) => completed.push(action),
     };
 
-    // Destructive actions (# trash, e archive) are blocked and never notify completion.
+    // Destructive actions (#/Delete/Backspace trash, e archive) are blocked and never notify completion.
     expect(coordinator.dispatch('#', 0, false, () => { prevented++; }, guard)).toBe(false);
+    expect(coordinator.dispatch('delete', 5, false, () => { prevented++; }, guard)).toBe(false);
+    expect(coordinator.dispatch('backspace', 8, false, () => { prevented++; }, guard)).toBe(false);
     expect(coordinator.dispatch('e', 10, false, () => { prevented++; }, guard)).toBe(false);
     expect(fired).toEqual([]);
     expect(completed).toEqual([]);
-    expect(prevented).toBe(2);
+    expect(prevented).toBe(4);
 
     // Safe shortcuts fire immediately and report completion so the card can close.
     expect(coordinator.dispatch('alt+shift+d', 20, false, () => { prevented++; }, guard)).toBe(true);
@@ -846,8 +848,14 @@ describe('Universal Create shortcuts (Ctrl+Alt+N / ⌘⌥N and unified c)', () =
 });
 
 describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
-  it('registers all customizable Tasks shortcuts with zero default conflicts and Delete fallback for trash', () => {
+  it('registers all customizable Tasks shortcuts with zero default conflicts and Delete/Backspace fallbacks for trash', () => {
     expect(validateBindings({})).toEqual({});
+    const tasksTrash = shortcuts.find((entry) => entry.id === 'tasks.trash');
+    expect(tasksTrash?.binding).toBe('#');
+    expect(tasksTrash?.fallbackBindings).toEqual(['delete', 'backspace']);
+    expect(tasksTrash?.description).toMatch(/Delete/i);
+    expect(tasksTrash?.description).toMatch(/Backspace/i);
+
     const matcher = createShortcutMatcher(shortcuts, 'Tasks');
     expect(matcher.press('n', 0)).toEqual({ action: 'tasks.new' });
     expect(matcher.press('j', 10)).toEqual({ action: 'tasks.next' });
@@ -856,6 +864,7 @@ describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
     expect(matcher.press('e', 40)).toEqual({ action: 'tasks.archive' });
     expect(matcher.press('#', 50)).toEqual({ action: 'tasks.trash' });
     expect(matcher.press('delete', 60)).toEqual({ action: 'tasks.trash' });
+    expect(matcher.press('backspace', 65)).toEqual({ action: 'tasks.trash' });
     expect(matcher.press('b', 70)).toEqual({ action: 'tasks.snooze' });
     expect(matcher.press('w', 80)).toEqual({ action: 'tasks.waitingOn' });
 
@@ -865,18 +874,113 @@ describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
     expect(createShortcutMatcher(shortcuts, 'Email').press('b', 110)).toEqual({ action: 'mail.snooze' });
   });
 
+  it('supports multi-fallback bindings for mail.trash and tasks.trash while keeping primary-only conflicts, ? card display, and full override clearing', () => {
+    const navTasks = shortcuts.find((entry) => entry.id === 'nav.tasks');
+    const mailTrash = shortcuts.find((entry) => entry.id === 'mail.trash');
+    expect(navTasks?.fallbackBindings).toEqual(['alt+shift+o']);
+    expect(mailTrash?.binding).toBe('#');
+    expect(mailTrash?.fallbackBindings).toEqual(['delete', 'backspace']);
+
+    const mailMatcher = createShortcutMatcher(shortcuts, 'Email');
+    expect(mailMatcher.press('#', 0)).toEqual({ action: 'mail.trash' });
+    expect(mailMatcher.press('delete', 10)).toEqual({ action: 'mail.trash' });
+    expect(mailMatcher.press('backspace', 20)).toEqual({ action: 'mail.trash' });
+    expect(createShortcutMatcher(shortcuts, 'Drive').press('backspace', 30)).toBeNull();
+    expect(createShortcutMatcher(shortcuts, 'Notes').press('delete', 40)).toBeNull();
+
+    // Primary-only conflict checking: rebinding another action to a fallback key does not conflict
+    // and claims only that fallback key, leaving remaining fallbacks active.
+    expect(validateBindings({ 'mail.archive': 'delete' })).toEqual({});
+    expect(validateBindings({ 'mail.archive': 'backspace' })).toEqual({});
+    const claimedDelete = configuredShortcuts({ 'mail.archive': 'delete' });
+    const claimedDeleteMatcher = createShortcutMatcher(claimedDelete, 'Email');
+    expect(claimedDeleteMatcher.press('delete', 50)).toEqual({ action: 'mail.archive' });
+    expect(claimedDeleteMatcher.press('backspace', 60)).toEqual({ action: 'mail.trash' });
+    expect(claimedDeleteMatcher.press('#', 70)).toEqual({ action: 'mail.trash' });
+
+    // A primary chord starting with a fallback key claims that prefix so the single-key fallback never hijacks the chord.
+    const claimedPrefix = configuredShortcuts({ 'mail.archive': 'delete a' });
+    const claimedPrefixMatcher = createShortcutMatcher(claimedPrefix, 'Email');
+    expect(claimedPrefixMatcher.press('delete', 80)).toEqual({ pending: true });
+    expect(claimedPrefixMatcher.press('a', 90)).toEqual({ action: 'mail.archive' });
+    expect(claimedPrefixMatcher.press('backspace', 100)).toEqual({ action: 'mail.trash' });
+
+    // Customizing mail.trash clears ALL default fallbacks (both Delete and Backspace).
+    const customMailTrash = configuredShortcuts({ 'mail.trash': 'shift+delete' });
+    const customMailDef = customMailTrash.find((entry) => entry.id === 'mail.trash');
+    expect(customMailDef?.binding).toBe('shift+delete');
+    expect(customMailDef?.fallbackBindings).toBeUndefined();
+    const customMailMatcher = createShortcutMatcher(customMailTrash, 'Email');
+    expect(customMailMatcher.press('shift+delete', 110)).toEqual({ action: 'mail.trash' });
+    expect(customMailMatcher.press('#', 120)).toBeNull();
+    expect(customMailMatcher.press('delete', 130)).toBeNull();
+    expect(customMailMatcher.press('backspace', 140)).toBeNull();
+
+    // Saving the same primary binding keeps default fallbacks intact.
+    const samePrimary = configuredShortcuts({ 'mail.trash': '#' });
+    expect(samePrimary.find((entry) => entry.id === 'mail.trash')?.fallbackBindings).toEqual(['delete', 'backspace']);
+
+    // Contextual ? card continues showing the primary binding `#`.
+    const mailGroups = contextualShortcutGroups(shortcuts, 'Email');
+    expect(mailGroups[0]!.entries.find((e) => e.id === 'mail.trash')?.binding).toBe('#');
+
+    // Text-entry and <select> targets block mail.trash and tasks.trash Delete/Backspace fallbacks.
+    const coordinator = createShortcutCoordinator();
+    const fired: ShortcutActionId[] = [];
+    const unregMail = coordinator.register({
+      order: 1,
+      definitions: shortcuts,
+      activePillar: 'Email',
+      onAction: (action) => fired.push(action),
+    });
+    expect(coordinator.dispatch('delete', 150, 'text')).toBe(false);
+    expect(coordinator.dispatch('backspace', 160, 'text')).toBe(false);
+    expect(coordinator.dispatch('delete', 170, 'select')).toBe(false);
+    expect(coordinator.dispatch('backspace', 180, 'select')).toBe(false);
+    expect(coordinator.dispatch('delete', 190, 'none')).toBe(true);
+    expect(coordinator.dispatch('backspace', 200, 'none')).toBe(true);
+    expect(fired).toEqual(['mail.trash', 'mail.trash']);
+    unregMail();
+
+    // Shared-scope multi-fallback chord prefixes pass through `<select>` dropdowns.
+    const sharedChordDefs: ShortcutDefinition<'nav.tasks'>[] = [
+      {
+        id: 'nav.tasks',
+        label: 'Go to Tasks',
+        scope: 'Navigation',
+        description: 'Open Tasks',
+        binding: 'alt+shift+t',
+        fallbackBindings: ['g t', 'y t'],
+      },
+    ];
+    const sharedCoordinator = createShortcutCoordinator<'nav.tasks'>();
+    const sharedFired: 'nav.tasks'[] = [];
+    const unregShared = sharedCoordinator.register({
+      order: 1,
+      definitions: sharedChordDefs,
+      activePillar: 'Tasks',
+      onAction: (action) => sharedFired.push(action),
+    });
+    expect(sharedCoordinator.dispatch('y', 210, 'select')).toBe(true);
+    expect(sharedCoordinator.dispatch('t', 220, 'select')).toBe(true);
+    expect(sharedFired).toEqual(['nav.tasks']);
+    unregShared();
+  });
+
   it('supports customizing Tasks shortcuts with same-pillar conflict detection and destructive guard', () => {
     // Conflict within Tasks is caught; conflict with another Pillar is allowed.
     expect(validateBindings({ 'tasks.complete': 'e' })['tasks.complete']).toMatch(/conflicts with “Archive”/i);
     expect(validateBindings({ 'tasks.complete': 'r' })).toEqual({});
 
-    const customized = configuredShortcuts({ 'tasks.complete': 'd', 'tasks.trash': 'backspace' });
+    const customized = configuredShortcuts({ 'tasks.complete': 'd', 'tasks.trash': 'shift+delete' });
     const matcher = createShortcutMatcher(customized, 'Tasks');
     expect(matcher.press('d', 0)).toEqual({ action: 'tasks.complete' });
     expect(matcher.press('x', 10)).toBeNull();
-    expect(matcher.press('backspace', 20)).toEqual({ action: 'tasks.trash' });
-    // Customizing tasks.trash clears the default Delete passive fallback.
+    expect(matcher.press('shift+delete', 20)).toEqual({ action: 'tasks.trash' });
+    // Customizing tasks.trash clears all default passive fallbacks (Delete and Backspace).
+    expect(matcher.press('#', 25)).toBeNull();
     expect(matcher.press('delete', 30)).toBeNull();
+    expect(matcher.press('backspace', 35)).toBeNull();
 
     // Contextual ? card lists Tasks shortcuts when inside Tasks.
     const groups = contextualShortcutGroups(shortcuts, 'Tasks');
@@ -894,11 +998,26 @@ describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
       ]),
     );
 
-    // Destructive actions (archive, trash) are guarded while the ? shortcut card is open.
+    // Destructive actions (archive, trash including Delete and Backspace fallbacks) are guarded while ? is open.
     expect(destructiveShortcutActions.has('tasks.archive')).toBe(true);
     expect(destructiveShortcutActions.has('tasks.trash')).toBe(true);
     expect(destructiveShortcutActions.has('tasks.complete')).toBe(false);
     expect(destructiveShortcutActions.has('tasks.snooze')).toBe(false);
+
+    const coordinator = createShortcutCoordinator();
+    const fired: ShortcutActionId[] = [];
+    const unregTasks = coordinator.register({
+      order: 1,
+      definitions: shortcuts,
+      activePillar: 'Tasks',
+      onAction: (action) => fired.push(action),
+    });
+    const guard = { blockedActions: destructiveShortcutActions };
+    expect(coordinator.dispatch('#', 40, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('delete', 50, 'none', undefined, guard)).toBe(false);
+    expect(coordinator.dispatch('backspace', 60, 'none', undefined, guard)).toBe(false);
+    expect(fired).toEqual([]);
+    unregTasks();
   });
 });
 

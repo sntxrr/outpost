@@ -91,7 +91,7 @@ The Tasks App is a Kanban Board of compact Cards, also viewable as a List. Two l
 - **The right-click menu** on a card or row holds Open, Check off, Move to ▸, Waiting on…, Snooze ▸, Priority ▸, Add tag…, Make subtask of…, Copy link, Copy `T-12`, Archive and Delete. The dialog's menu holds the same items, minus Open.
 - **Shortcuts,** customizable like the others:
   - `j`/`k` or ↑/↓ walk every card in Board order, carrying on into the next Column at the end of one. ←/→ jump to the same spot in the next Column. `Enter` opens a card, and `Esc` closes it.
-  - `x` checks off, `e` archives, `#` or `Delete` trashes, `b` snoozes (matching Mail), `w` opens "Waiting on…".
+  - `x` checks off, `e` archives, `#`, `Delete`, or `Backspace` trashes (`#` and `Delete` inside the Task dialog), `b` snoozes (matching Mail), `w` opens "Waiting on…".
   - `Shift+←/→` moves a card between Columns, and `Shift+↑/↓` moves it within a Column.
   - `c` or `n` adds to Inbox.
 - **Undo** follows every check-off, move, archive and delete.

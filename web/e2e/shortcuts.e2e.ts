@@ -474,12 +474,17 @@ test.describe('contextual ? shortcuts card', () => {
     await expect(card.getByRole('heading', { level: 3 })).toHaveText(['Mail', 'Global', 'Navigation']);
     await expect(card.getByText('Archive', { exact: true })).toBeVisible();
     await expect(card.getByText('Move to Trash', { exact: true })).toBeVisible();
+    // ? card stays focused on the primary `#` binding without cluttering chips with fallback keys.
+    const mailTrashRow = card.locator('.shortcut-card-row', { hasText: 'Move to Trash' });
+    await expect(mailTrashRow.locator('kbd')).toHaveText(['#']);
     await expect(card.getByText('Day view', { exact: true })).toHaveCount(0);
     await expect(card.getByText('Toggle Details', { exact: true })).toHaveCount(0);
 
-    // Destructive single-key actions (e and #) do not fire while the card is open.
+    // Destructive single-key actions (e, #, Delete, and Backspace) do not fire while the card is open.
     await page.keyboard.press('e');
     await page.keyboard.press('#');
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
     await expect(card).toBeVisible();
     await expect(listPane.getByRole('button', { name: /Shortcut safety check/ })).toBeVisible();
     await expect(reading.getByRole('heading', { name: 'Shortcut safety check', exact: true })).toBeVisible();
@@ -498,6 +503,7 @@ test.describe('contextual ? shortcuts card', () => {
 
     // On Calendar, the card shows only Calendar + Global/Navigation; safe view switching fires and closes it.
     await expect(page.getByRole('button', { name: 'Today', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'New event', exact: true })).toBeEnabled();
     await page.keyboard.press('?');
     await expect(card).toBeVisible();
     await expect(card.getByRole('heading', { level: 3 })).toHaveText(['Calendar', 'Global', 'Navigation']);

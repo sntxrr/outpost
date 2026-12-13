@@ -157,7 +157,7 @@ export function createShortcutCoordinator<Id extends string = ShortcutActionId>(
     const nextSharedChordPrefixes: string[] = [];
     for (const definition of activeDefinitions.values()) {
       if (!isSharedShortcutScope(definition.scope)) continue;
-      for (const raw of [definition.binding, definition.fallbackBinding]) {
+      for (const raw of [definition.binding, ...(definition.fallbackBindings ?? [])]) {
         if (!raw) continue;
         const parsed = parseBinding(raw);
         if (parsed && parsed.length > 1) nextSharedChordPrefixes.push(parsed[0]!);

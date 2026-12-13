@@ -17,7 +17,7 @@ import { clearNoteDrafts } from '../notes/note-recovery';
 import { useSyncWebPushSubscription } from '../notifications/web-push';
 import { useWorkspaceEvents, WorkspaceEventsProvider } from '../realtime/use-workspace-events';
 import { validateNext } from '../routing/next';
-import { configuredShortcuts, type ShortcutActionId } from '../shortcuts/registry';
+import { configuredShortcuts, isSharedShortcutScope, type ShortcutActionId } from '../shortcuts/registry';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { ToastHost } from '../components/ui/toast';
 import { openCompose } from '../mail/compose/store';
@@ -131,7 +131,7 @@ function WorkspaceChrome({ user }: { user: User }) {
       case 'nav.admin': if (user.is_admin) void navigate({ to: '/admin' }); break;
     }
   }, [currentPillar, focusHeaderSearch, navigate, path, setSidebarOpen, sidebarOpen, toggleRail, toggleShortcutCard, user.is_admin]);
-  const shellShortcuts = useMemo(() => shortcuts.filter(({ scope }) => scope !== 'Drive' && scope !== 'Calendar'), [shortcuts]);
+  const shellShortcuts = useMemo(() => shortcuts.filter(({ scope }) => isSharedShortcutScope(scope)), [shortcuts]);
   // Calendar shares one matcher with the shell so chords like G D take
   // precedence over a single D when the prefix is active.
   useShortcuts(onAction, currentPillar?.path === '/calendar', shellShortcuts);
