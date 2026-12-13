@@ -297,6 +297,36 @@ func TestMailEmbeddingTriggersGatedAndSelective(t *testing.T) {
 		t.Fatalf("dirty count after draft inserts/updates = %d, want 0", got)
 	}
 
+	// Header-only (body_fetched = 0) message with non-empty subject must write
+	// ZERO dirty rows on insert, on subject/snippet updates, and on undrafting.
+	f.uid++
+	mHeaderOnly := id.MustNew(id.PrefixMessage)
+	f.exec(`INSERT INTO mail_messages (
+		id, workspace_id, mail_account_id, folder_id, uidvalidity, uid,
+		subject, text_body, snippet, is_draft, body_fetched,
+		received_at, created_at, updated_at, sort_at
+	) VALUES (?, ?, ?, ?, 1, ?, 'Vintage header-only subject', '', '', 0, 0, '2026-11-15T12:00:00.000000Z', '2026-11-15T12:00:00.000000Z', '2026-11-15T12:00:00.000000Z', '2026-11-15T12:00:00.000000Z')`,
+		mHeaderOnly, f.ws, acct, inbox, f.uid)
+	f.exec(`UPDATE mail_messages SET subject = 'Updated header-only subject', snippet = 'Header snippet' WHERE id = ?`, mHeaderOnly)
+	f.exec(`UPDATE mail_messages SET is_draft = 1 WHERE id = ?`, mHeaderOnly)
+	f.exec(`UPDATE mail_messages SET is_draft = 0 WHERE id = ?`, mHeaderOnly)
+	if got := countDirty(); got != 0 {
+		t.Fatalf("dirty count after header-only (body_fetched=0) insert/updates/undraft = %d, want 0", got)
+	}
+
+	// Transitioning body_fetched 0 -> 1 on a non-draft message with non-empty
+	// text dirties it, whereas transitioning body_fetched 1 -> 0 (such as
+	// opt-out purge) MUST NOT write a dirty row!
+	f.exec(`UPDATE mail_messages SET body_fetched = 1, text_body = 'Fetched body' WHERE id = ?`, mHeaderOnly)
+	if got := countDirty(); got != 1 {
+		t.Fatalf("dirty count after body_fetched 0->1 = %d, want 1", got)
+	}
+	f.exec(`DELETE FROM embedding_dirty_items WHERE item_id = ?`, mHeaderOnly)
+	f.exec(`UPDATE mail_messages SET body_fetched = 0, text_body = '', snippet = '' WHERE id = ?`, mHeaderOnly)
+	if got := countDirty(); got != 0 {
+		t.Fatalf("dirty count after body_fetched 1->0 (opt-out reset) = %d, want 0", got)
+	}
+
 	// Empty and whitespace-only messages must write ZERO dirty rows.
 	mEmpty := seedMailMessageRow(t, f, f.ws, acct, inbox, "", "", "", 0)
 	mWhitespace := seedMailMessageRow(t, f, f.ws, acct, inbox, "  \t ", "\r\n ", "   ", 0)
@@ -592,9 +622,9 @@ func TestMailEmbeddingsAllBodyStorePathsAndWorkerWake(t *testing.T) {
 	}
 
 	// Path 2: On-demand open via EnsureMessageBody.
-	onDemandBefore, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, wsID, embeddings.ItemKindMail, onDemandID)
-	if err != nil || !found {
-		t.Fatalf("on-demand headers-only ref = (%+v, %v, %v), want subject embedded", onDemandBefore, found, err)
+	// Header-only (body_fetched = 0) messages MUST NOT be embedded by subject alone.
+	if onDemandBefore, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, wsID, embeddings.ItemKindMail, onDemandID); err != nil || found {
+		t.Fatalf("on-demand headers-only ref = (%+v, %v, %v), want not embedded while body_fetched=0", onDemandBefore, found, err)
 	}
 	openedMsg, err := svc.EnsureMessageBody(ctx, wsID, onDemandID)
 	if err != nil {
@@ -609,18 +639,14 @@ func TestMailEmbeddingsAllBodyStorePathsAndWorkerWake(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("on-demand ref after open = (%+v, %v, %v)", onDemandAfter, found, err)
 	}
-	if onDemandAfter.ContentHash == onDemandBefore.ContentHash {
-		t.Fatalf("on-demand open did not refresh embedding content hash after body download")
-	}
 	wantOnDemandHash := embeddings.ContentHash("On-demand target\n\nOn-demand downloaded espresso calibration recipe.")
 	if onDemandAfter.ContentHash != wantOnDemandHash {
 		t.Fatalf("on-demand content_hash = %s, want %s", onDemandAfter.ContentHash, wantOnDemandHash)
 	}
 
 	// Path 3: Local-copy prefetch (widen window to 'all' and sync -> prefetchBodies runs SetMailMessageBody).
-	prefetchBefore, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, wsID, embeddings.ItemKindMail, prefetchID)
-	if err != nil || !found {
-		t.Fatalf("prefetch target headers-only ref = (%+v, %v, %v)", prefetchBefore, found, err)
+	if prefetchBefore, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, wsID, embeddings.ItemKindMail, prefetchID); err != nil || found {
+		t.Fatalf("prefetch target headers-only ref = (%+v, %v, %v), want not embedded while body_fetched=0", prefetchBefore, found, err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `UPDATE mail_accounts SET local_copy_window = ? WHERE id = ?`, LocalCopyWindowAll, acct.ID); err != nil {
 		t.Fatalf("widen window to all: %v", err)
@@ -631,9 +657,6 @@ func TestMailEmbeddingsAllBodyStorePathsAndWorkerWake(t *testing.T) {
 	prefetchAfter, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, wsID, embeddings.ItemKindMail, prefetchID)
 	if err != nil || !found {
 		t.Fatalf("prefetch target ref after prefetch = (%+v, %v, %v)", prefetchAfter, found, err)
-	}
-	if prefetchAfter.ContentHash == prefetchBefore.ContentHash {
-		t.Fatalf("local-copy prefetch did not refresh embedding content hash")
 	}
 	wantPrefetchHash := embeddings.ContentHash("Prefetch target\n\nPrefetched quarterly infrastructure notes from October.")
 	if prefetchAfter.ContentHash != wantPrefetchHash {
@@ -755,20 +778,23 @@ func TestMailEmbeddingsProviderTextFallbackSanitizationAndBackfill(t *testing.T)
 		t.Fatalf("Kind() = %q, want %q", prov.Kind(), embeddings.ItemKindMail)
 	}
 
-	// Only drafts, empty messages, non-ASCII whitespace-only, and invalid-UTF-8-only
-	// messages seeded initially -> HasUnembeddedItems must be false.
+	// Only drafts, headers-only (body_fetched=0), empty messages, non-ASCII
+	// whitespace-only, and invalid-UTF-8-only messages seeded initially ->
+	// HasUnembeddedItems must be false.
 	draftFolderID := seedMailMessageRow(t, f, ws1, acct1, drafts1, "Draft in folder", "Draft text", "Draft", 0)
 	draftFlagID := seedMailMessageRow(t, f, ws1, acct1, inbox1, "Draft flag", "Draft text", "Draft", 1)
+	headerOnlyID := seedMailMessageRow(t, f, ws1, acct1, inbox1, "Header-only subject must not backfill", "", "", 0)
+	f.exec(`UPDATE mail_messages SET body_fetched = 0 WHERE id = ?`, headerOnlyID)
 	emptyID := seedMailMessageRow(t, f, ws1, acct1, inbox1, "", "  \t\n ", "", 0)
 	nbspOnlyID := seedMailMessageRow(t, f, ws1, acct1, inbox1, "\u00a0", "\u00a0\u2003", "", 0)
 	invalidUTF8OnlyID := seedMailMessageRow(t, f, ws1, acct1, inbox1, "\xff\xfe", "\x80\x81", "", 0)
 
 	hasUnembedded, err := prov.HasUnembeddedItems(ctx, 0)
 	if err != nil {
-		t.Fatalf("HasUnembeddedItems(0) with only drafts/empty: %v", err)
+		t.Fatalf("HasUnembeddedItems(0) with only drafts/empty/header-only: %v", err)
 	}
 	if hasUnembedded {
-		t.Fatal("HasUnembeddedItems(0) = true with only drafts, empty, NBSP-only, and invalid-UTF-8-only messages, want false")
+		t.Fatal("HasUnembeddedItems(0) = true with only drafts, header-only, empty, NBSP-only, and invalid-UTF-8-only messages, want false")
 	}
 
 	// Seed eligible messages covering every text-extraction variant.
@@ -812,6 +838,7 @@ func TestMailEmbeddingsProviderTextFallbackSanitizationAndBackfill(t *testing.T)
 	}{
 		{"draft folder", ws1, draftFolderID},
 		{"is_draft=1", ws1, draftFlagID},
+		{"header-only body_fetched=0", ws1, headerOnlyID},
 		{"empty/whitespace", ws1, emptyID},
 		{"nbsp-only", ws1, nbspOnlyID},
 		{"invalid-utf8-only", ws1, invalidUTF8OnlyID},
@@ -849,7 +876,7 @@ func TestMailEmbeddingsProviderTextFallbackSanitizationAndBackfill(t *testing.T)
 		t.Fatalf("ListBackfillBatch collected %d items (%+v), want 7 candidate rows", len(listed), listed)
 	}
 	for _, it := range listed {
-		if it.ItemID == draftFolderID || it.ItemID == draftFlagID || it.ItemID == emptyID {
+		if it.ItemID == draftFolderID || it.ItemID == draftFlagID || it.ItemID == headerOnlyID || it.ItemID == emptyID {
 			t.Fatalf("ListBackfillBatch included excluded message %s", it.ItemID)
 		}
 	}
@@ -870,9 +897,9 @@ func TestMailEmbeddingsProviderTextFallbackSanitizationAndBackfill(t *testing.T)
 		t.Fatalf("ActiveIndex after backfill = (%+v, %v, %v)", activeIdx, ok, err)
 	}
 
-	// HasUnembeddedItems must now return false (even though drafts, empty, NBSP-only,
-	// and invalid-UTF-8-only rows have no refs).
-	for _, skippedID := range []string{draftFolderID, draftFlagID, emptyID, nbspOnlyID, invalidUTF8OnlyID} {
+	// HasUnembeddedItems must now return false (even though drafts, header-only,
+	// empty, NBSP-only, and invalid-UTF-8-only rows have no refs).
+	for _, skippedID := range []string{draftFolderID, draftFlagID, headerOnlyID, emptyID, nbspOnlyID, invalidUTF8OnlyID} {
 		if _, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, ws1, embeddings.ItemKindMail, skippedID); err != nil || found {
 			t.Fatalf("ineligible message %s should not have embedding ref: found=%v err=%v", skippedID, found, err)
 		}
@@ -1311,6 +1338,196 @@ func TestMailEmbeddingsDraftAndFolderRoleTransitions(t *testing.T) {
 	for _, idCheck := range []string{mFlag, mMove, mRole} {
 		if _, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, ws, embeddings.ItemKindMail, idCheck); err != nil || !found {
 			t.Fatalf("message %s not re-embedded after leaving Drafts: found=%v err=%v", idCheck, found, err)
+		}
+	}
+}
+
+// TestMailEmbeddingsInFlightWriteRacesWithOptOutPurgeAndDraftsMove proves
+// deterministically (without sleeps) that an in-flight Mail embedding call
+// racing with:
+//   - opt-out purge resetting an archived_text = 1 message to body_fetched = 0,
+//   - opt-out purge clearing archive-fetched text_body on an archived_text = 2
+//     evicted HTML-only message (where body_fetched stays 1 and snippet remains),
+//   - moving a cached message into a Drafts folder
+//
+// CANNOT write vectors, item refs, or excerpt_text back after the purge/move,
+// leaves zero dirty rows behind, and does not miscount concurrently purged
+// items as Requeued.
+func TestMailEmbeddingsInFlightWriteRacesWithOptOutPurgeAndDraftsMove(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Deterministic gate on the fake /v1/embeddings server: once the drain
+	// worker sends the real document batch (ignoring the 1-input startup probe),
+	// pause the HTTP response until the test finishes running opt-out purge and
+	// the Drafts move.
+	var (
+		gateMu        sync.Mutex
+		gateArmed     bool
+		embedEntered  = make(chan struct{}, 1)
+		releaseEmbed  = make(chan struct{})
+		releaseOnce   sync.Once
+		releaseServer = func() { releaseOnce.Do(func() { close(releaseEmbed) }) }
+	)
+	t.Cleanup(releaseServer)
+
+	gatedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+
+		gateMu.Lock()
+		armed := gateArmed
+		if armed {
+			gateArmed = false
+		}
+		gateMu.Unlock()
+		if armed {
+			select {
+			case embedEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseEmbed:
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		type datum struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		resp := struct {
+			Data []datum `json:"data"`
+		}{Data: make([]datum, len(req.Input))}
+		for i, text := range req.Input {
+			resp.Data[i] = datum{Index: i, Embedding: deterministicTestVector(text, 4)}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(gatedSrv.Close)
+
+	f := newThreadFixture(t)
+	ws := f.ws
+	acct := f.account(ws)
+	inbox := f.folder(ws, acct, "INBOX", RoleInbox)
+	drafts := f.folder(ws, acct, "Drafts", RoleDrafts)
+
+	mgr, embSvc, updates := newTestMailEmbeddingsRuntime(t, f.store, gatedSrv.URL, "race-guard-model", 16)
+	waitForJobSucceeded(t, updates, embeddings.JobKindBackfill)
+
+	activeIdx, ok, err := embSvc.ActiveIndex(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ActiveIndex = (%+v, %v, %v)", activeIdx, ok, err)
+	}
+
+	// Seed three messages while embeddings are enabled (so the gated insert
+	// trigger enqueues dirty rows for all three):
+	//  1. archived_text = 1 message (will be opt-out purged to body_fetched = 0)
+	//  2. archived_text = 2 evicted HTML-only message (will have ONLY text_body cleared while body_fetched stays 1)
+	//  3. normal cached message (will be moved into Drafts folder)
+	mArch1 := seedMailMessageRow(t, f, ws, acct, inbox, "Archived OptOut One", "Secret archive one text must not revive", "Secret archive one", 0)
+	f.exec(`UPDATE mail_messages SET archived_text = 1, raw_blob_sha256 = 'arch-1-sha' WHERE id = ?`, mArch1)
+
+	mArch2 := seedMailMessageRow(t, f, ws, acct, inbox, "Archived Evicted HTML", "Secret archive two html text must not revive", "Original HTML snippet", 0)
+	f.exec(`UPDATE mail_messages SET archived_text = 2, has_html = 1, raw_blob_sha256 = 'evicted-html-sha' WHERE id = ?`, mArch2)
+
+	mMoveDraft := seedMailMessageRow(t, f, ws, acct, inbox, "Move To Drafts Race", "Secret draft move body must not revive", "Draft move snippet", 0)
+
+	// Arm the server gate and wake the dirty-item drain worker.
+	gateMu.Lock()
+	gateArmed = true
+	gateMu.Unlock()
+	if err := embSvc.WakeDirtyWorker(ctx); err != nil {
+		t.Fatalf("WakeDirtyWorker: %v", err)
+	}
+
+	// Deterministically wait until the worker has fetched text for all three
+	// messages and is blocked inside the /v1/embeddings HTTP call.
+	select {
+	case <-embedEntered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for worker to enter /v1/embeddings: %v", ctx.Err())
+	}
+
+	// While /v1/embeddings is in flight:
+	// (a) Execute the opt-out purge SQL + PurgeItemsTx for mArch1 and mArch2.
+	nowStr := "2026-12-10T12:05:00.000000Z"
+	if err := f.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		for _, idPurge := range []string{mArch1, mArch2} {
+			n, err := q.ClearArchivedMailMessageText(ctx, sqlcgen.ClearArchivedMailMessageTextParams{
+				UpdatedAt:     nowStr,
+				WorkspaceID:   ws,
+				MailAccountID: acct,
+				ID:            idPurge,
+			})
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return fmt.Errorf("ClearArchivedMailMessageText(%s) affected %d rows, want 1", idPurge, n)
+			}
+		}
+		return embeddings.PurgeItemsTx(ctx, q.DB(), ws, embeddings.ItemKindMail, []string{mArch1, mArch2})
+	}); err != nil {
+		t.Fatalf("simulate concurrent opt-out purge: %v", err)
+	}
+	// (b) Move mMoveDraft into Drafts folder (fires cleanup trigger).
+	f.exec(`UPDATE mail_messages SET folder_id = ? WHERE id = ?`, drafts, mMoveDraft)
+
+	// Release the in-flight /v1/embeddings response and wait for drain completion.
+	releaseServer()
+	drainJob := waitForJobSucceeded(t, updates, embeddings.JobKindDrainDirty)
+	waitForDirtyMailDrained(t, f.store, updates, embSvc.Store())
+	_ = mgr
+
+	// None of the three messages may have embedding refs, chunks, excerpt_text,
+	// vec0 rows, or pending dirty rows!
+	for _, msgID := range []string{mArch1, mArch2, mMoveDraft} {
+		if _, found, err := embSvc.Store().GetItemRef(ctx, activeIdx.ID, ws, embeddings.ItemKindMail, msgID); err != nil || found {
+			t.Fatalf("raced message %s revived embedding ref after purge/draft move: found=%v err=%v", msgID, found, err)
+		}
+	}
+	var chunkCount, vecCount, dirtyCount int
+	if err := f.store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM embedding_chunks WHERE index_id = ? AND workspace_id = ?`, activeIdx.ID, ws,
+	).Scan(&chunkCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Reader().QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE workspace_id = ?`, activeIdx.VecTableName), ws,
+	).Scan(&vecCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = ? AND item_kind = 'mail'`, ws,
+	).Scan(&dirtyCount); err != nil {
+		t.Fatal(err)
+	}
+	if chunkCount != 0 || vecCount != 0 || dirtyCount != 0 {
+		t.Fatalf("stale embedding state survived race: chunks=%d vec0=%d dirty=%d, want all 0", chunkCount, vecCount, dirtyCount)
+	}
+
+	// Verify Fix 6 in the worker too: concurrently purged rows must NOT be
+	// counted as Requeued in DrainProgress!
+	var prog embeddings.DrainProgress
+	if len(drainJob.Progress) > 0 {
+		if err := json.Unmarshal(drainJob.Progress, &prog); err != nil {
+			t.Fatalf("unmarshal drain progress: %v", err)
+		}
+		if prog.Requeued != 0 {
+			t.Fatalf("DrainProgress.Requeued = %d after concurrent purge, want 0 (progress=%+v)", prog.Requeued, prog)
 		}
 	}
 }

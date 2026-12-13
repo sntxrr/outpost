@@ -693,7 +693,7 @@ func TestSearchArchiveBackfillFTSAndSemanticAndEvictedBodyPath(t *testing.T) {
 	}
 	fetchMu.Unlock()
 
-	// Verify archived_text = 1 rows and evicted HTML-only archived_text = 0 preservation.
+	// Verify archived_text = 1 rows and evicted HTML-only archived_text = 2 tracking.
 	for _, tc := range []struct {
 		name     string
 		id       string
@@ -703,7 +703,7 @@ func TestSearchArchiveBackfillFTSAndSemanticAndEvictedBodyPath(t *testing.T) {
 		{"multi-html", multiHTMLID, "Ripgrep", 1},
 		{"html-only", htmlOnlyID, "Paragraph beta quartz.", 1},
 		{"fallback", fallbackID, "obsidian token", 1},
-		{"evicted-html", evictedHTMLID, "sapphire text", 0},
+		{"evicted-html", evictedHTMLID, "sapphire text", 2},
 		{"cache-full", cacheFullID, "emerald text", 1},
 	} {
 		row, err := env.store.Queries().GetMailMessage(ctx, sqlcgen.GetMailMessageParams{WorkspaceID: env.wsID, ID: tc.id})

@@ -787,6 +787,26 @@ func (s *Store) LinkExistingContent(ctx context.Context, indexID int64, workspac
 				linked = true
 				return nil
 			}
+		} else if kind == ItemKindMail {
+			state, err := isMailEligibleTx(ctx, dbtx, workspaceID, itemID, contentHash)
+			if err != nil {
+				return err
+			}
+			switch state {
+			case mailIneligible:
+				if err := PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID}); err != nil {
+					return err
+				}
+				linked = true
+				return nil
+			case mailContentMismatch:
+				// Mail message text changed concurrently (for example, edited or
+				// an archived_text=2 evicted HTML-only message had its
+				// archive-fetched text_body cleared by opt-out purge); skip
+				// attaching stale chunks without reviving purged vectors.
+				linked = true
+				return nil
+			}
 		}
 
 		var exists int
@@ -877,6 +897,27 @@ func (s *Store) UpsertItemChunks(ctx context.Context, indexID int64, workspaceID
 				// embedding call was in flight; ensure it remains purged
 				// instead of writing stale vectors back.
 				return PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID})
+			}
+		} else if kind == ItemKindMail {
+			state, err := isMailEligibleTx(ctx, dbtx, workspaceID, itemID, contentHash)
+			if err != nil {
+				return err
+			}
+			switch state {
+			case mailIneligible:
+				// Mail message became ineligible (deleted, moved to Drafts,
+				// marked is_draft=1, reset to body_fetched=0 by opt-out purge,
+				// or cleared to empty text) while an embedding call was in
+				// flight; ensure it remains purged instead of writing stale
+				// vectors or excerpt_text back.
+				return PurgeItemsTx(ctx, dbtx, workspaceID, kind, []string{itemID})
+			case mailContentMismatch:
+				// Mail message text changed concurrently (for example, edited or
+				// an archived_text=2 evicted HTML-only message had its
+				// archive-fetched text_body cleared by opt-out purge); skip
+				// writing stale chunks and excerpt_text without reviving purged
+				// vectors.
+				return nil
 			}
 		}
 
@@ -1370,16 +1411,31 @@ func (s *Store) listDirtyItems(ctx context.Context, kind ItemKind, limit int) ([
 	return out, nil
 }
 
+// DirtyCompleteResult describes the outcome of Store.CompleteDirtyItem.
+type DirtyCompleteResult int
+
+const (
+	// DirtyCompleteDeleted means the dirty row matched expectedSeq and was removed.
+	DirtyCompleteDeleted DirtyCompleteResult = iota
+	// DirtyCompleteRequeued means the dirty row still exists with a newer dirty_seq
+	// because a concurrent edit arrived while expectedSeq was being processed.
+	DirtyCompleteRequeued
+	// DirtyCompleteMissing means the dirty row was already absent (for example,
+	// concurrently removed by a purge, Trash/Drafts move, or cascade delete).
+	DirtyCompleteMissing
+)
+
 // CompleteDirtyItem deletes a dirty item row only if its dirty_seq still equals
-// expectedSeq. Returns (true, nil) if removed, or (false, nil) if a concurrent
-// edit incremented dirty_seq (or the row was already removed).
-func (s *Store) CompleteDirtyItem(ctx context.Context, workspaceID string, kind ItemKind, itemID string, expectedSeq int64) (bool, error) {
+// expectedSeq, distinguishing whether the row was deleted, remains queued with
+// a bumped dirty_seq, or was already gone (e.g. concurrently purged).
+func (s *Store) CompleteDirtyItem(ctx context.Context, workspaceID string, kind ItemKind, itemID string, expectedSeq int64) (DirtyCompleteResult, error) {
 	if !kind.Valid() {
-		return false, fmt.Errorf("%w: %q", ErrInvalidItemKind, kind)
+		return DirtyCompleteMissing, fmt.Errorf("%w: %q", ErrInvalidItemKind, kind)
 	}
-	var removed bool
+	var outcome DirtyCompleteResult
 	err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		res, err := q.DB().ExecContext(ctx, `
+		dbtx := q.DB()
+		res, err := dbtx.ExecContext(ctx, `
 			DELETE FROM embedding_dirty_items
 			WHERE workspace_id = ?
 			  AND item_kind = ?
@@ -1393,10 +1449,29 @@ func (s *Store) CompleteDirtyItem(ctx context.Context, workspaceID string, kind 
 		if err != nil {
 			return fmt.Errorf("embeddings: complete dirty rows affected: %w", err)
 		}
-		removed = n > 0
+		if n > 0 {
+			outcome = DirtyCompleteDeleted
+			return nil
+		}
+		var exists int
+		err = dbtx.QueryRowContext(ctx, `
+			SELECT 1 FROM embedding_dirty_items
+			WHERE workspace_id = ?
+			  AND item_kind = ?
+			  AND item_id = ?
+			LIMIT 1
+		`, workspaceID, string(kind), itemID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			outcome = DirtyCompleteMissing
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("embeddings: check remaining dirty item (%s/%s): %w", kind, itemID, err)
+		}
+		outcome = DirtyCompleteRequeued
 		return nil
 	})
-	return removed, err
+	return outcome, err
 }
 
 // DeferDirtyItem moves a pending dirty item to the back of the updated_at FIFO
@@ -1456,15 +1531,19 @@ func (s *Store) DrainDirtyBatch(ctx context.Context, limit int, fn func(ctx cont
 			}
 			continue
 		}
-		removed, err := s.CompleteDirtyItem(ctx, item.WorkspaceID, item.ItemKind, item.ItemID, item.DirtySeq)
+		state, err := s.CompleteDirtyItem(ctx, item.WorkspaceID, item.ItemKind, item.ItemID, item.DirtySeq)
 		if err != nil {
 			errs = append(errs, err)
 			return res, errors.Join(errs...)
 		}
-		if removed {
+		switch state {
+		case DirtyCompleteDeleted:
 			res.Completed++
-		} else {
+		case DirtyCompleteRequeued:
 			res.Requeued++
+		case DirtyCompleteMissing:
+			// Concurrently purged/deleted; do not count as Requeued.
+			res.Completed++
 		}
 	}
 	return res, errors.Join(errs...)
@@ -1896,6 +1975,34 @@ func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 			result.DeletedItemRefs += n
 		}
 
+		// 0c. Delete Mail embedding_item_refs whose message no longer exists,
+		// has body_fetched = 0, is a draft (is_draft <> 0), or resides in a
+		// Drafts folder (f.role = 'drafts'). The AFTER DELETE trigger on
+		// embedding_item_refs (and step 1 below) removes newly unreferenced
+		// chunks and their vec0 rows.
+		mailRefRes, err := dbtx.ExecContext(ctx, `
+			DELETE FROM embedding_item_refs
+			WHERE item_kind = 'mail'
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM mail_messages m
+				JOIN mail_folders f
+				  ON f.id = m.folder_id
+				 AND f.workspace_id = m.workspace_id
+				WHERE m.workspace_id = embedding_item_refs.workspace_id
+				  AND m.id = embedding_item_refs.item_id
+				  AND m.body_fetched = 1
+				  AND m.is_draft = 0
+				  AND f.role <> 'drafts'
+			  )
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: sweep ineligible mail item refs: %w", err)
+		}
+		if n, err := mailRefRes.RowsAffected(); err == nil {
+			result.DeletedItemRefs += n
+		}
+
 		// 1. Delete unreferenced embedding_chunks rows (triggers clean up vec0 rows).
 		res, err := dbtx.ExecContext(ctx, `
 			DELETE FROM embedding_chunks
@@ -2096,9 +2203,16 @@ func (s *Store) SweepOrphans(ctx context.Context) (OrphanSweepResult, error) {
 				  )
 			))
 			OR (item_kind = 'mail' AND NOT EXISTS (
-				SELECT 1 FROM mail_messages m
+				SELECT 1
+				FROM mail_messages m
+				JOIN mail_folders f
+				  ON f.id = m.folder_id
+				 AND f.workspace_id = m.workspace_id
 				WHERE m.workspace_id = embedding_dirty_items.workspace_id
 				  AND m.id = embedding_dirty_items.item_id
+				  AND m.body_fetched = 1
+				  AND m.is_draft = 0
+				  AND f.role <> 'drafts'
 			))
 		`)
 		if err != nil {
@@ -2160,6 +2274,52 @@ func isDriveEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, item
 		return false, fmt.Errorf("embeddings: verify drive eligibility: %w", err)
 	}
 	return true, nil
+}
+
+type mailEligibility int
+
+const (
+	mailEligibleMatch mailEligibility = iota
+	mailIneligible
+	mailContentMismatch
+)
+
+func isMailEligibleTx(ctx context.Context, dbtx sqlcgen.DBTX, workspaceID, itemID, expectedContentHash string) (mailEligibility, error) {
+	var (
+		subject     string
+		textBody    string
+		snippet     string
+		bodyFetched int64
+		isDraft     int64
+		folderRole  string
+	)
+	err := dbtx.QueryRowContext(ctx, `
+		SELECT m.subject, m.text_body, m.snippet, m.body_fetched, m.is_draft, f.role
+		FROM mail_messages AS m
+		JOIN mail_folders AS f
+		  ON f.id = m.folder_id
+		 AND f.workspace_id = m.workspace_id
+		WHERE m.workspace_id = ?
+		  AND m.id = ?
+		LIMIT 1
+	`, workspaceID, itemID).Scan(&subject, &textBody, &snippet, &bodyFetched, &isDraft, &folderRole)
+	if errors.Is(err, sql.ErrNoRows) {
+		return mailIneligible, nil
+	}
+	if err != nil {
+		return mailIneligible, fmt.Errorf("embeddings: verify mail eligibility: %w", err)
+	}
+	if bodyFetched == 0 || isDraft != 0 || folderRole == "drafts" {
+		return mailIneligible, nil
+	}
+	currentHash, ok := MailContentHash(subject, textBody, snippet)
+	if !ok {
+		return mailIneligible, nil
+	}
+	if currentHash != expectedContentHash {
+		return mailContentMismatch, nil
+	}
+	return mailEligibleMatch, nil
 }
 
 func tableExistsTx(ctx context.Context, dbtx sqlcgen.DBTX, name string) (bool, error) {

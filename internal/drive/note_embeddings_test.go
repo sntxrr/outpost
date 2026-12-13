@@ -819,16 +819,22 @@ func seedMailEmbeddingForRebind(t testing.TB, ti *testutil.TestInstance, indexID
 		}
 		_, err := q.DB().ExecContext(ctx, `
 			INSERT INTO mail_messages (
-				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, received_at, created_at, updated_at
+				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid,
+				subject, text_body, body_fetched, received_at, created_at, updated_at
 			)
-			VALUES (?, ?, 'mac_rebind', 'mfl_rebind', 1, 1, ?, ?, ?)
+			VALUES (?, ?, 'mac_rebind', 'mfl_rebind', 1, 1, 'Preserved', 'Preserved mail excerpt', 1, ?, ?, ?)
 		`, msgID, wsID, now, now, now)
 		return err
 	})
 	if err != nil {
 		t.Fatalf("seed mail message: %v", err)
 	}
-	if err := ti.Embeddings.Store().UpsertItemChunks(ctx, indexID, wsID, embeddings.ItemKindMail, msgID, contentHash, []embeddings.ChunkInput{{
+	mailHash, ok := embeddings.MailContentHash("Preserved", "Preserved mail excerpt", "")
+	if !ok {
+		t.Fatal("MailContentHash returned false")
+	}
+	_ = contentHash
+	if err := ti.Embeddings.Store().UpsertItemChunks(ctx, indexID, wsID, embeddings.ItemKindMail, msgID, mailHash, []embeddings.ChunkInput{{
 		ChunkIndex:  0,
 		ChunkHash:   "mail_chunk_keep",
 		ExcerptText: "Preserved mail excerpt",

@@ -263,7 +263,7 @@ FROM (
     WHERE m.workspace_id = ?2
       AND m.mail_account_id = ?3
       AND m.body_fetched = 1
-      AND m.archived_text = 1
+      AND m.archived_text <> 0
       AND m.received_at >= ?4
       AND m.size_bytes <= ?5
       AND m.uidvalidity = f.uidvalidity
@@ -293,10 +293,10 @@ type ListMailMessagesNeedingBodyRow struct {
 }
 
 // The newest messages of an account, inside its local-copy window, whose
-// full raw body has not been downloaded yet (including archived_text = 1 rows
+// full raw body has not been downloaded yet (including archived_text <> 0 rows
 // covered after widening local_copy_window). Split into two disjoint indexed
 // branches (body_fetched = 0 via idx_mail_messages_account_body and
-// archived_text = 1 via partial idx_mail_messages_account_archived_text) so
+// archived_text <> 0 via partial idx_mail_messages_account_archived_text) so
 // SQLite avoids an unindexed OR scan. Evicted non-archived bodies keep
 // body_fetched = 1 and archived_text = 0 and download again only when opened.
 func (q *Queries) ListMailMessagesNeedingBody(ctx context.Context, arg ListMailMessagesNeedingBodyParams) ([]ListMailMessagesNeedingBodyRow, error) {

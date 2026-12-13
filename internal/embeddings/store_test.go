@@ -130,21 +130,30 @@ func (f *testFixtures) seedMailFolder(t *testing.T, wsID, accountID, folderID, i
 	}
 }
 
-func (f *testFixtures) seedMailMessage(t *testing.T, wsID, accountID, folderID, msgID string, uid int64) {
+func (f *testFixtures) seedMailMessage(t *testing.T, wsID, accountID, folderID, msgID string, uid int64) string {
+	t.Helper()
+	return f.seedMailMessageFull(t, wsID, accountID, folderID, msgID, uid, "Subject "+msgID, "Body "+msgID, "", 1, 0)
+}
+
+func (f *testFixtures) seedMailMessageFull(t *testing.T, wsID, accountID, folderID, msgID string, uid int64, subject, textBody, snippet string, bodyFetched, isDraft int64) string {
 	t.Helper()
 	now := db.FormatTime(f.clk.Now())
 	err := f.dbStore.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
 		_, err := q.DB().ExecContext(ctx, `
 			INSERT INTO mail_messages (
-				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, received_at, created_at, updated_at
+				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid,
+				subject, text_body, snippet, body_fetched, is_draft,
+				received_at, created_at, updated_at
 			)
-			VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
-		`, msgID, wsID, accountID, folderID, uid, now, now, now)
+			VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, msgID, wsID, accountID, folderID, uid, subject, textBody, snippet, bodyFetched, isDraft, now, now, now)
 		return err
 	})
 	if err != nil {
 		t.Fatalf("seedMailMessage(%s, %s): %v", wsID, msgID, err)
 	}
+	h, _ := embeddings.MailContentHash(subject, textBody, snippet)
+	return h
 }
 
 func (f *testFixtures) countRows(t *testing.T, query string, args ...any) int {
@@ -324,8 +333,8 @@ func TestContentAddressedGmailAllMailSharingAndCascadeDeletion(t *testing.T) {
 	f.seedMailAccount(t, "ws_mail", "mac_1")
 	f.seedMailFolder(t, "ws_mail", "mac_1", "mfl_inbox", "INBOX")
 	f.seedMailFolder(t, "ws_mail", "mac_1", "mfl_all", "[Gmail]/All Mail")
-	f.seedMailMessage(t, "ws_mail", "mac_1", "mfl_inbox", "msg_inbox", 101)
-	f.seedMailMessage(t, "ws_mail", "mac_1", "mfl_all", "msg_allmail", 202)
+	sharedHash := f.seedMailMessageFull(t, "ws_mail", "mac_1", "mfl_inbox", "msg_inbox", 101, "Shared Subject", "First paragraph\n\nSecond paragraph", "", 1, 0)
+	f.seedMailMessageFull(t, "ws_mail", "mac_1", "mfl_all", "msg_allmail", 202, "Shared Subject", "First paragraph\n\nSecond paragraph", "", 1, 0)
 
 	idx, _, err := f.store.EnsureBuildingIndex(ctx, embeddings.IndexSpec{
 		Model:           "test-embed",
@@ -336,7 +345,6 @@ func TestContentAddressedGmailAllMailSharingAndCascadeDeletion(t *testing.T) {
 		t.Fatalf("EnsureBuildingIndex: %v", err)
 	}
 
-	const sharedHash = "sha256_identical_body"
 	v0 := []float32{1, 0, 0, 0}
 	v1 := []float32{0, 1, 0, 0}
 
@@ -500,8 +508,8 @@ func TestCascadeDeletesAcrossAllCanonicalParents(t *testing.T) {
 	// 3. Mail folder delete cascades to messages -> refs -> chunks -> vec0.
 	f.seedMailAccount(t, "ws_1", "mac_a")
 	f.seedMailFolder(t, "ws_1", "mac_a", "mfl_del", "Archive")
-	f.seedMailMessage(t, "ws_1", "mac_a", "mfl_del", "msg_f1", 1)
-	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_1", embeddings.ItemKindMail, "msg_f1", "h_f1", []embeddings.ChunkInput{
+	hF1 := f.seedMailMessage(t, "ws_1", "mac_a", "mfl_del", "msg_f1", 1)
+	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_1", embeddings.ItemKindMail, "msg_f1", hF1, []embeddings.ChunkInput{
 		{ChunkIndex: 0, ExcerptText: "folder msg", Vector: vec},
 	}); err != nil {
 		t.Fatalf("upsert folder mail: %v", err)
@@ -515,8 +523,8 @@ func TestCascadeDeletesAcrossAllCanonicalParents(t *testing.T) {
 
 	// 4. Mail Account delete cascades to folders/messages -> refs -> chunks -> vec0.
 	f.seedMailFolder(t, "ws_1", "mac_a", "mfl_acc", "INBOX")
-	f.seedMailMessage(t, "ws_1", "mac_a", "mfl_acc", "msg_acc1", 2)
-	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_1", embeddings.ItemKindMail, "msg_acc1", "h_acc1", []embeddings.ChunkInput{
+	hAcc1 := f.seedMailMessage(t, "ws_1", "mac_a", "mfl_acc", "msg_acc1", 2)
+	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_1", embeddings.ItemKindMail, "msg_acc1", hAcc1, []embeddings.ChunkInput{
 		{ChunkIndex: 0, ExcerptText: "account msg", Vector: vec},
 	}); err != nil {
 		t.Fatalf("upsert account mail: %v", err)
@@ -803,8 +811,8 @@ func TestExplicitPurgeHelperWorksWhenDisabledAndPreservesSharedChunks(t *testing
 	f.seedMailAccount(t, "ws_p", "mac_p")
 	f.seedMailFolder(t, "ws_p", "mac_p", "mfl_p1", "INBOX")
 	f.seedMailFolder(t, "ws_p", "mac_p", "mfl_p2", "All Mail")
-	f.seedMailMessage(t, "ws_p", "mac_p", "mfl_p1", "msg_archived", 1)
-	f.seedMailMessage(t, "ws_p", "mac_p", "mfl_p2", "msg_kept_copy", 2)
+	mailSharedHash := f.seedMailMessageFull(t, "ws_p", "mac_p", "mfl_p1", "msg_archived", 1, "Shared", "Shared mail body", "", 1, 0)
+	f.seedMailMessageFull(t, "ws_p", "mac_p", "mfl_p2", "msg_kept_copy", 2, "Shared", "Shared mail body", "", 1, 0)
 
 	idx, _, err := f.store.EnsureBuildingIndex(ctx, embeddings.IndexSpec{
 		Model:           "test-embed",
@@ -826,12 +834,12 @@ func TestExplicitPurgeHelperWorksWhenDisabledAndPreservesSharedChunks(t *testing
 	}); err != nil {
 		t.Fatalf("upsert drive: %v", err)
 	}
-	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_p", embeddings.ItemKindMail, "msg_archived", "h_mail_shared", []embeddings.ChunkInput{
+	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_p", embeddings.ItemKindMail, "msg_archived", mailSharedHash, []embeddings.ChunkInput{
 		{ChunkIndex: 0, ExcerptText: "shared mail", Vector: vec},
 	}); err != nil {
 		t.Fatalf("upsert msg_archived: %v", err)
 	}
-	if _, err := f.store.LinkExistingContent(ctx, idx.ID, "ws_p", embeddings.ItemKindMail, "msg_kept_copy", "h_mail_shared"); err != nil {
+	if _, err := f.store.LinkExistingContent(ctx, idx.ID, "ws_p", embeddings.ItemKindMail, "msg_kept_copy", mailSharedHash); err != nil {
 		t.Fatalf("link msg_kept_copy: %v", err)
 	}
 	for _, d := range []struct {
@@ -991,7 +999,7 @@ func TestResetKindEmbeddingsExcludesWorkspacesRewindsCheckpointAndCancels(t *tes
 	f.seedDriveFile(t, "ws_1", "itm_d1", "doc.txt")
 	f.seedMailAccount(t, "ws_1", "mac_1")
 	f.seedMailFolder(t, "ws_1", "mac_1", "mfl_1", "INBOX")
-	f.seedMailMessage(t, "ws_1", "mac_1", "mfl_1", "msg_m1", 1)
+	hashM1 := f.seedMailMessage(t, "ws_1", "mac_1", "mfl_1", "msg_m1", 1)
 
 	idx, _, err := f.store.EnsureBuildingIndex(ctx, embeddings.IndexSpec{
 		Model: "reset-kind-model", Dimensions: 4, SimilarityFloor: 0.30,
@@ -1013,7 +1021,7 @@ func TestResetKindEmbeddingsExcludesWorkspacesRewindsCheckpointAndCancels(t *tes
 		{"ws_1", embeddings.ItemKindNote, "itm_n1", "hash_n1"},
 		{"ws_2", embeddings.ItemKindNote, "itm_n2", "hash_n2"},
 		{"ws_1", embeddings.ItemKindDrive, "itm_d1", "hash_d1"},
-		{"ws_1", embeddings.ItemKindMail, "msg_m1", "hash_m1"},
+		{"ws_1", embeddings.ItemKindMail, "msg_m1", hashM1},
 	} {
 		if err := f.store.UpsertItemChunks(ctx, idx.ID, tc.ws, tc.kind, tc.id, tc.hash, []embeddings.ChunkInput{
 			{ChunkIndex: 0, ChunkHash: "ch_" + tc.id, ExcerptText: "text " + tc.id, Vector: vec},
@@ -1111,5 +1119,224 @@ func TestResetKindEmbeddingsExcludesWorkspacesRewindsCheckpointAndCancels(t *tes
 	}
 	if afterMailCP.CurrentKind != "" || afterMailCP.Cursor != (embeddings.BackfillCursor{}) {
 		t.Fatalf("expected mail CurrentKind/Cursor to be cleared, got %+v", afterMailCP)
+	}
+}
+
+func TestCompleteDirtyItemDistinguishesDeletedRequeuedAndMissing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newTestFixtures(t)
+	f.seedWorkspace(t, "ws_cdi")
+
+	// 1. Direct CompleteDirtyItem coverage for all three states.
+	seqMatch, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_match")
+	if err != nil || seqMatch != 1 {
+		t.Fatalf("MarkDirty(msg_match) = (%d, %v), want (1, nil)", seqMatch, err)
+	}
+	res, err := f.store.CompleteDirtyItem(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_match", seqMatch)
+	if err != nil || res != embeddings.DirtyCompleteDeleted {
+		t.Fatalf("CompleteDirtyItem(matched) = (%v, %v), want (DirtyCompleteDeleted, nil)", res, err)
+	}
+
+	// Row already gone -> DirtyCompleteMissing (NOT DirtyCompleteRequeued).
+	resMissing, err := f.store.CompleteDirtyItem(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_match", seqMatch)
+	if err != nil || resMissing != embeddings.DirtyCompleteMissing {
+		t.Fatalf("CompleteDirtyItem(missing) = (%v, %v), want (DirtyCompleteMissing, nil)", resMissing, err)
+	}
+
+	// Row still exists with a higher dirty_seq -> DirtyCompleteRequeued.
+	seqOld, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_bumped")
+	if err != nil || seqOld != 1 {
+		t.Fatalf("MarkDirty(msg_bumped #1) = (%d, %v), want (1, nil)", seqOld, err)
+	}
+	seqNew, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_bumped")
+	if err != nil || seqNew != 2 {
+		t.Fatalf("MarkDirty(msg_bumped #2) = (%d, %v), want (2, nil)", seqNew, err)
+	}
+	resRequeued, err := f.store.CompleteDirtyItem(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_bumped", seqOld)
+	if err != nil || resRequeued != embeddings.DirtyCompleteRequeued {
+		t.Fatalf("CompleteDirtyItem(bumped) = (%v, %v), want (DirtyCompleteRequeued, nil)", resRequeued, err)
+	}
+	// Clean up msg_bumped at seqNew.
+	resFinal, err := f.store.CompleteDirtyItem(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_bumped", seqNew)
+	if err != nil || resFinal != embeddings.DirtyCompleteDeleted {
+		t.Fatalf("CompleteDirtyItem(seqNew) = (%v, %v), want (DirtyCompleteDeleted, nil)", resFinal, err)
+	}
+
+	// 2. DrainDirtyBatch across all three concurrent outcomes:
+	//    - msg_ok: completes normally (DirtyCompleteDeleted -> Completed++)
+	//    - msg_edit: concurrent MarkDirty bumps dirty_seq (DirtyCompleteRequeued -> Requeued++)
+	//    - msg_purged: concurrent PurgeItems deletes dirty row (DirtyCompleteMissing -> NOT Requeued!)
+	if _, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_ok"); err != nil {
+		t.Fatalf("MarkDirty(msg_ok): %v", err)
+	}
+	f.clk.Advance(time.Second)
+	if _, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_edit"); err != nil {
+		t.Fatalf("MarkDirty(msg_edit): %v", err)
+	}
+	f.clk.Advance(time.Second)
+	if _, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_purged"); err != nil {
+		t.Fatalf("MarkDirty(msg_purged): %v", err)
+	}
+
+	drainRes, err := f.store.DrainDirtyBatch(ctx, 10, func(ctx context.Context, item embeddings.DirtyItem) error {
+		switch item.ItemID {
+		case "msg_edit":
+			_, err := f.store.MarkDirty(ctx, "ws_cdi", embeddings.ItemKindMail, "msg_edit")
+			return err
+		case "msg_purged":
+			return f.store.PurgeItems(ctx, "ws_cdi", embeddings.ItemKindMail, []string{"msg_purged"})
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("DrainDirtyBatch: %v", err)
+	}
+	if drainRes.Attempted != 3 || drainRes.Completed != 2 || drainRes.Requeued != 1 || drainRes.Failed != 0 {
+		t.Fatalf("DrainResult = %+v, want {Attempted:3 Completed:2 Requeued:1 Failed:0}", drainRes)
+	}
+	remaining, err := f.store.ListDirtyItems(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListDirtyItems: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].ItemID != "msg_edit" || remaining[0].DirtySeq != 2 {
+		t.Fatalf("remaining dirty items = %+v, want [msg_edit seq=2]", remaining)
+	}
+}
+
+func TestMailWriteEligibilityContentHashAndOrphanSweep(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newTestFixtures(t)
+	f.seedWorkspace(t, "ws_mail_guard")
+	f.seedMailAccount(t, "ws_mail_guard", "mac_guard")
+	f.seedMailFolder(t, "ws_mail_guard", "mac_guard", "mfl_inbox", "INBOX")
+	now := db.FormatTime(f.clk.Now())
+	if _, err := f.dbStore.Writer().ExecContext(ctx, `
+		INSERT INTO mail_folders (id, workspace_id, mail_account_id, imap_name, display_name, role, created_at, updated_at)
+		VALUES ('mfl_drafts', 'ws_mail_guard', 'mac_guard', 'Drafts', 'Drafts', 'drafts', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed Drafts folder: %v", err)
+	}
+
+	idx, _, err := f.store.EnsureBuildingIndex(ctx, embeddings.IndexSpec{
+		Model:           "mail-guard-model",
+		Dimensions:      4,
+		SimilarityFloor: 0.30,
+	})
+	if err != nil {
+		t.Fatalf("EnsureBuildingIndex: %v", err)
+	}
+
+	// Eligible message that should accept chunks and survive SweepOrphans.
+	liveHash := f.seedMailMessageFull(t, "ws_mail_guard", "mac_guard", "mfl_inbox", "msg_live", 1, "Live Subject", "Live Body", "", 1, 0)
+	// Header-only (body_fetched=0), draft flag (is_draft=1), and Drafts folder messages.
+	unfetchedHash := f.seedMailMessageFull(t, "ws_mail_guard", "mac_guard", "mfl_inbox", "msg_unfetched", 2, "Header Only", "", "", 0, 0)
+	draftFlagHash := f.seedMailMessageFull(t, "ws_mail_guard", "mac_guard", "mfl_inbox", "msg_draft_flag", 3, "Draft Flag", "Draft body", "", 1, 1)
+	draftFolderHash := f.seedMailMessageFull(t, "ws_mail_guard", "mac_guard", "mfl_drafts", "msg_draft_folder", 4, "Draft Folder", "Draft body", "", 1, 0)
+	// Evicted HTML-only message after opt-out cleared text_body while keeping body_fetched=1 and snippet.
+	f.seedMailMessageFull(t, "ws_mail_guard", "mac_guard", "mfl_inbox", "msg_evicted_cleared", 5, "HTML Subject", "", "Original HTML snippet", 1, 0)
+	staleArchivedHash, _ := embeddings.MailContentHash("HTML Subject", "Archive fetched body that was purged", "Original HTML snippet")
+
+	vec := []float32{1, 0, 0, 0}
+	if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_mail_guard", embeddings.ItemKindMail, "msg_live", liveHash, []embeddings.ChunkInput{
+		{ChunkIndex: 0, ChunkHash: "ch_live", ExcerptText: "Live Subject Live Body", Vector: vec},
+	}); err != nil {
+		t.Fatalf("UpsertItemChunks(msg_live): %v", err)
+	}
+
+	// UpsertItemChunks & LinkExistingContent must refuse to persist vectors or
+	// excerpt_text for body_fetched=0, is_draft=1, Drafts folder, missing rows,
+	// or stale contentHash mismatches.
+	for _, tc := range []struct {
+		name string
+		id   string
+		hash string
+	}{
+		{"body_fetched=0", "msg_unfetched", unfetchedHash},
+		{"is_draft=1", "msg_draft_flag", draftFlagHash},
+		{"drafts_folder", "msg_draft_folder", draftFolderHash},
+		{"missing_message", "msg_nonexistent", liveHash},
+		{"content_hash_mismatch", "msg_evicted_cleared", staleArchivedHash},
+	} {
+		if err := f.store.UpsertItemChunks(ctx, idx.ID, "ws_mail_guard", embeddings.ItemKindMail, tc.id, tc.hash, []embeddings.ChunkInput{
+			{ChunkIndex: 0, ChunkHash: "ch_" + tc.id, ExcerptText: "LEAKED_EXCERPT_" + tc.id, Vector: vec},
+		}); err != nil {
+			t.Fatalf("UpsertItemChunks(%s): %v", tc.name, err)
+		}
+		if _, found, err := f.store.GetItemRef(ctx, idx.ID, "ws_mail_guard", embeddings.ItemKindMail, tc.id); err != nil || found {
+			t.Fatalf("UpsertItemChunks(%s) wrote item ref: found=%v err=%v", tc.name, found, err)
+		}
+		linked, err := f.store.LinkExistingContent(ctx, idx.ID, "ws_mail_guard", embeddings.ItemKindMail, tc.id, liveHash)
+		if err != nil || !linked {
+			t.Fatalf("LinkExistingContent(%s) = (%v, %v), want (true, nil) skip", tc.name, linked, err)
+		}
+		if _, found, err := f.store.GetItemRef(ctx, idx.ID, "ws_mail_guard", embeddings.ItemKindMail, tc.id); err != nil || found {
+			t.Fatalf("LinkExistingContent(%s) wrote item ref: found=%v err=%v", tc.name, found, err)
+		}
+	}
+	// Verify zero leaked excerpt_text chunks exist in embedding_chunks.
+	if got := f.countRows(t, `SELECT COUNT(*) FROM embedding_chunks WHERE workspace_id = 'ws_mail_guard' AND excerpt_text LIKE 'LEAKED_EXCERPT_%'`); got != 0 {
+		t.Fatalf("leaked excerpt chunks = %d, want 0", got)
+	}
+
+	// Plant orphaned Mail refs, chunks, vec0 rows, and dirty rows directly in SQL
+	// for body_fetched=0, is_draft=1, and Drafts folder rows, plus a valid live dirty row.
+	encoded, err := embeddings.EncodeFloat32Vector(vec, 4)
+	if err != nil {
+		t.Fatalf("EncodeFloat32Vector: %v", err)
+	}
+	for _, orphanID := range []string{"msg_unfetched", "msg_draft_flag", "msg_draft_folder"} {
+		orphanHash := "orphan_" + orphanID
+		res, err := f.dbStore.Writer().ExecContext(ctx, `
+			INSERT INTO embedding_chunks (index_id, workspace_id, content_hash, chunk_index, chunk_hash, excerpt_text, created_at)
+			VALUES (?, 'ws_mail_guard', ?, 0, ?, 'orphan excerpt', ?)
+		`, idx.ID, orphanHash, orphanHash, now)
+		if err != nil {
+			t.Fatalf("plant orphan chunk %s: %v", orphanID, err)
+		}
+		rowID, _ := res.LastInsertId()
+		if _, err := f.dbStore.Writer().ExecContext(ctx,
+			fmt.Sprintf("INSERT INTO %s (rowid, workspace_id, embedding) VALUES (?, 'ws_mail_guard', ?)", idx.VecTableName),
+			rowID, encoded,
+		); err != nil {
+			t.Fatalf("plant orphan vec %s: %v", orphanID, err)
+		}
+		if _, err := f.dbStore.Writer().ExecContext(ctx, `
+			INSERT INTO embedding_item_refs (index_id, workspace_id, item_kind, item_id, content_hash, mail_message_id, updated_at)
+			VALUES (?, 'ws_mail_guard', 'mail', ?, ?, ?, ?)
+		`, idx.ID, orphanID, orphanHash, orphanID, now); err != nil {
+			t.Fatalf("plant orphan ref %s: %v", orphanID, err)
+		}
+		if _, err := f.store.MarkDirty(ctx, "ws_mail_guard", embeddings.ItemKindMail, orphanID); err != nil {
+			t.Fatalf("MarkDirty(%s): %v", orphanID, err)
+		}
+	}
+	if _, err := f.store.MarkDirty(ctx, "ws_mail_guard", embeddings.ItemKindMail, "msg_live"); err != nil {
+		t.Fatalf("MarkDirty(msg_live): %v", err)
+	}
+	if _, err := f.store.MarkDirty(ctx, "ws_mail_guard", embeddings.ItemKindMail, "msg_deleted"); err != nil {
+		t.Fatalf("MarkDirty(msg_deleted): %v", err)
+	}
+
+	swept, err := f.store.SweepOrphans(ctx)
+	if err != nil {
+		t.Fatalf("SweepOrphans: %v", err)
+	}
+	if swept.DeletedItemRefs != 3 || swept.DeletedDirtyItems != 4 {
+		t.Fatalf("SweepOrphans = %+v, want DeletedItemRefs=3 DeletedDirtyItems=4", swept)
+	}
+	if got := f.countRows(t, `SELECT COUNT(*) FROM embedding_item_refs WHERE workspace_id = 'ws_mail_guard'`); got != 1 {
+		t.Fatalf("remaining item refs = %d, want 1 (msg_live)", got)
+	}
+	if got := f.countRows(t, `SELECT COUNT(*) FROM embedding_chunks WHERE workspace_id = 'ws_mail_guard'`); got != 1 {
+		t.Fatalf("remaining chunks = %d, want 1 (msg_live)", got)
+	}
+	if got := f.countRows(t, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE workspace_id = 'ws_mail_guard'`, idx.VecTableName)); got != 1 {
+		t.Fatalf("remaining vec0 rows = %d, want 1 (msg_live)", got)
+	}
+	if got := f.countRows(t, `SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = 'ws_mail_guard'`); got != 1 {
+		t.Fatalf("remaining dirty items = %d, want 1 (msg_live)", got)
 	}
 }

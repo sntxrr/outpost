@@ -91,11 +91,12 @@ WHERE search_all_mail = 1
 -- real cached message body.
 --
 -- For previously unfetched rows (body_fetched = 0), sets archived_text = 1 so
--- opt-out purge resets them back to headers-only. For naturally aged-out
--- HTML-only rows (body_fetched = 1, has_html = 1, blank text_body, evicted
--- blob), fills in text_body while preserving existing snippet/raw_blob_sha256
--- and keeping archived_text = 0 so opt-out purge never damages naturally
--- aged-out mail.
+-- opt-out purge resets them back to headers-only. For evicted HTML-only rows
+-- (body_fetched = 1, has_html = 1, blank text_body, evicted blob), fills in
+-- text_body while preserving existing snippet/raw_blob_sha256 and sets
+-- archived_text = 2 so opt-out purge clears ONLY the archive-fetched text_body
+-- and embeddings while keeping original snippet, raw_blob_sha256, and
+-- body_fetched = 1 intact.
 UPDATE mail_messages
 SET text_body = sqlc.arg(text_body),
     snippet = CASE
@@ -109,7 +110,7 @@ SET text_body = sqlc.arg(text_body),
     body_fetched = 1,
     archived_text = CASE
         WHEN mail_messages.body_fetched = 0 THEN 1
-        ELSE 0
+        ELSE 2
     END,
     version = version + 1,
     updated_at = sqlc.arg(updated_at)
@@ -142,36 +143,37 @@ SELECT id
 FROM mail_messages
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND mail_account_id = sqlc.arg(mail_account_id)
-  AND archived_text = 1
+  AND archived_text <> 0
 ORDER BY id ASC
 LIMIT sqlc.arg(batch_limit);
 
 -- name: ClearArchivedMailMessageText :execrows
--- Resets ONLY archived_text = 1 rows back to headers-only, preserving all
--- headers, flags, folders, dates, and threading intact, and never touching
--- naturally aged-out or User-opened mail (archived_text = 0).
+-- Resets archived_text = 1 rows back to headers-only and clears ONLY the
+-- archive-fetched text_body for evicted HTML-only rows (archived_text = 2),
+-- preserving all headers, flags, folders, dates, and threading intact, and
+-- never touching naturally aged-out or User-opened mail (archived_text = 0).
 UPDATE mail_messages
 SET text_body = '',
-    snippet = '',
-    body_fetched = 0,
-    raw_blob_sha256 = '',
+    snippet = CASE WHEN archived_text = 1 THEN '' ELSE snippet END,
+    body_fetched = CASE WHEN archived_text = 1 THEN 0 ELSE body_fetched END,
+    raw_blob_sha256 = CASE WHEN archived_text = 1 THEN '' ELSE raw_blob_sha256 END,
     archived_text = 0,
     version = version + 1,
     updated_at = sqlc.arg(updated_at)
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND mail_account_id = sqlc.arg(mail_account_id)
   AND id = sqlc.arg(id)
-  AND archived_text = 1;
+  AND archived_text <> 0;
 
 -- name: ClearMailMessageArchivedText :execrows
--- Upgrades an archived_text = 1 message to a regular cached message when its
+-- Upgrades an archived_text <> 0 message to a regular cached message when its
 -- full raw blob is already stored on disk and opened on demand.
 UPDATE mail_messages
 SET archived_text = 0,
     updated_at = sqlc.arg(updated_at)
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND id = sqlc.arg(id)
-  AND archived_text = 1;
+  AND archived_text <> 0;
 
 -- name: ListMailAccountsForSearchArchiveBackfill :many
 -- Lists every active IMAP Mail Account across all Workspaces that has

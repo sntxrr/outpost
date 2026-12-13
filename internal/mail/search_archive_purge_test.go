@@ -293,8 +293,10 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 
 			// 4b. Evicted HTML-only aged-out message (body_fetched = 1, has_html = 1,
 			// blank text_body, existing snippet, no blob on disk) backfilled via
-			// StoreArchivedMailMessageText MUST keep archived_text = 0, original
-			// snippet, and body_fetched = 1, and survive opt-out purge intact!
+			// StoreArchivedMailMessageText MUST be marked archived_text = 2 so
+			// opt-out purge clears ONLY its archive-fetched text_body and
+			// embeddings while preserving original snippet, raw_blob_sha256,
+			// body_fetched = 1, and headers intact!
 			msgEvictedHTML := id.MustNew(id.PrefixMessage)
 			env.seedMessage(t, env.f.ws, acctA, inboxA, msgEvictedHTML,
 				"Evicted HTML Subject", "", "Original HTML preview",
@@ -313,6 +315,14 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 			if err != nil || evictedN != 1 {
 				t.Fatalf("StoreArchivedMailMessageText(evicted HTML) = (%d, %v), want (1, nil)", evictedN, err)
 			}
+			beforeEvictedRow, err := env.f.store.Queries().GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
+				WorkspaceID: env.f.ws, ID: msgEvictedHTML,
+			})
+			if err != nil || beforeEvictedRow.ArchivedText != 2 {
+				t.Fatalf("before purge msgEvictedHTML = (%+v, %v), want archived_text = 2", beforeEvictedRow, err)
+			}
+			hashEvictedHTML := env.seedEmbeddingForMessage(t, idx.ID, env.f.ws, msgEvictedHTML,
+				"Evicted HTML Subject\n\nBackfilled HTML text jasperEvictedHTMLToken", true)
 
 			// 5. Previously archived message that the User opened (blob exists on disk -> EnsureMessageBody clears archived_text = 0 -> MUST stay intact!).
 			rawOpened := []byte("From: a@example.test\r\nSubject: User Opened Subject\r\n\r\nUser opened body emeraldOpenedToken\r\n")
@@ -368,7 +378,7 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 			if err := json.Unmarshal(completed.Progress, &prog); err != nil {
 				t.Fatalf("unmarshal progress: %v", err)
 			}
-			if !prog.Done || prog.AccountID != acctA || prog.Purged != 2 || prog.Batches != 2 {
+			if !prog.Done || prog.AccountID != acctA || prog.Purged != 3 || prog.Batches != 3 {
 				t.Fatalf("unexpected purge progress: %+v", prog)
 			}
 
@@ -403,20 +413,26 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 				}
 			}
 
-			// Verify FTS5 no longer matches purged unique body, still matches its subject,
-			// and still matches aged-out / cached / opened / other-account bodies.
+			// Verify FTS5 no longer matches purged unique body or cleared archived
+			// evicted HTML body, still matches their subjects, and still matches
+			// naturally aged-out / cached / opened / other-account bodies.
 			if res, err := env.svc.Search(ctx, env.f.ws, SearchParams{Query: "cobaltpurgeunique"}); err != nil || len(res.Items) != 0 {
 				t.Fatalf("Search(purged unique body) = (%d hits, %v), want 0", len(res.Items), err)
 			}
+			if res, err := env.svc.Search(ctx, env.f.ws, SearchParams{Query: "jasperEvictedHTMLToken"}); err != nil || len(res.Items) != 0 {
+				t.Fatalf("Search(purged evicted HTML body) = (%d hits, %v), want 0", len(res.Items), err)
+			}
 			if res, err := env.svc.Search(ctx, env.f.ws, SearchParams{Query: "Archived Unique Subject"}); err != nil || len(res.Items) != 1 || res.Items[0].ID != msgArchivedUnique {
 				t.Fatalf("Search(purged unique subject) = (%+v, %v), want [%s]", res.Items, err, msgArchivedUnique)
+			}
+			if res, err := env.svc.Search(ctx, env.f.ws, SearchParams{Query: "Evicted HTML Subject"}); err != nil || len(res.Items) != 1 || res.Items[0].ID != msgEvictedHTML {
+				t.Fatalf("Search(purged evicted HTML subject) = (%+v, %v), want [%s]", res.Items, err, msgEvictedHTML)
 			}
 			for _, want := range []struct {
 				q  string
 				id string
 			}{
 				{"saffronAgedOutToken", msgAgedOut},
-				{"jasperEvictedHTMLToken", msgEvictedHTML},
 				{"emeraldOpenedToken", msgUserOpened},
 				{"crimsonOtherAcctToken", msgOtherAcct},
 				{"amberSharedToken", msgCachedShared},
@@ -427,8 +443,10 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 				}
 			}
 
-			// Verify evicted HTML-only aged-out message kept archived_text = 0,
-			// original snippet, raw_blob_sha256, and body_fetched = 1 across purge.
+			// Verify archive-fetched evicted HTML-only message (archived_text = 2)
+			// cleared ONLY its archive-fetched text_body and embeddings while
+			// preserving its original snippet, raw_blob_sha256, body_fetched = 1,
+			// and headers intact!
 			evictedHTMLRow, err := env.f.store.Queries().GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
 				WorkspaceID: env.f.ws, ID: msgEvictedHTML,
 			})
@@ -438,8 +456,16 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 			if evictedHTMLRow.ArchivedText != 0 || evictedHTMLRow.BodyFetched != 1 ||
 				evictedHTMLRow.Snippet != "Original HTML preview" ||
 				evictedHTMLRow.RawBlobSha256 != "evicted-html-sha" ||
-				evictedHTMLRow.TextBody != "Backfilled HTML text jasperEvictedHTMLToken" {
-				t.Fatalf("evicted HTML-only aged-out message damaged by archive/purge: %+v", evictedHTMLRow)
+				evictedHTMLRow.TextBody != "" ||
+				evictedHTMLRow.Subject != "Evicted HTML Subject" ||
+				evictedHTMLRow.FromAddress != "correspondent@example.test" {
+				t.Fatalf("evicted HTML-only message after purge unexpected: %+v", evictedHTMLRow)
+			}
+			if _, found, err := env.emb.GetItemRef(ctx, idx.ID, env.f.ws, embeddings.ItemKindMail, msgEvictedHTML); err != nil || found {
+				t.Fatalf("msgEvictedHTML embedding ref survived purge: found=%v err=%v", found, err)
+			}
+			if hasEvictedChunks, err := env.emb.HasContentChunks(ctx, idx.ID, env.f.ws, hashEvictedHTML); err != nil || hasEvictedChunks {
+				t.Fatalf("msgEvictedHTML chunks survived purge: has=%v err=%v", hasEvictedChunks, err)
 			}
 
 			// Verify embedding cleanup:
@@ -449,8 +475,8 @@ func TestSearchArchiveSelectivePurgeAndSharedEmbeddings(t *testing.T) {
 			}
 			var dirtyCount int
 			if err := env.f.store.Reader().QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = ? AND item_kind = 'mail' AND item_id IN (?, ?)`,
-				env.f.ws, msgArchivedUnique, msgArchivedShared,
+				`SELECT COUNT(*) FROM embedding_dirty_items WHERE workspace_id = ? AND item_kind = 'mail' AND item_id IN (?, ?, ?)`,
+				env.f.ws, msgArchivedUnique, msgArchivedShared, msgEvictedHTML,
 			).Scan(&dirtyCount); err != nil {
 				t.Fatal(err)
 			}

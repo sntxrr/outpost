@@ -45,7 +45,8 @@ func TestBackupRestorePreservesVec0AndPassesDoctor(t *testing.T) {
 		if _, err := dbtx.ExecContext(ctx, `
 			INSERT INTO drive_items (id, workspace_id, rel_path, name, kind, size_bytes, modified_ns, classification)
 			VALUES
-				('itm_note_1', 'ws_vec', 'notes/alpha.md', 'alpha.md', 'file', 120, 1000, 'visible'),
+				('drv_notes_root', 'ws_vec', 'Notes', 'Notes', 'folder', 0, 1000, 'visible'),
+				('itm_note_1', 'ws_vec', 'Notes/alpha.md', 'alpha.md', 'file', 120, 1000, 'visible'),
 				('itm_drv_1', 'ws_vec', 'docs/report.pdf', 'report.pdf', 'file', 240, 1000, 'visible')
 		`); err != nil {
 			return err
@@ -76,11 +77,12 @@ func TestBackupRestorePreservesVec0AndPassesDoctor(t *testing.T) {
 		}
 		if _, err := dbtx.ExecContext(ctx, `
 			INSERT INTO mail_messages (
-				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, received_at, created_at, updated_at
+				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid,
+				subject, text_body, body_fetched, received_at, created_at, updated_at
 			)
 			VALUES
-				('msg_1', 'ws_vec', 'mac_vec', 'mfl_inbox', 1, 10, ?, ?, ?),
-				('msg_2', 'ws_vec', 'mac_vec', 'mfl_all', 1, 20, ?, ?, ?)
+				('msg_1', 'ws_vec', 'mac_vec', 'mfl_inbox', 1, 10, 'Flight', 'Flight itinerary', 1, ?, ?, ?),
+				('msg_2', 'ws_vec', 'mac_vec', 'mfl_all', 1, 20, 'Flight', 'Flight itinerary', 1, ?, ?, ?)
 		`, now, now, now, now, now, now); err != nil {
 			return err
 		}
@@ -125,13 +127,18 @@ func TestBackupRestorePreservesVec0AndPassesDoctor(t *testing.T) {
 		_ = srcStore.Close()
 		t.Fatalf("UpsertItemChunks(drive): %v", err)
 	}
-	if err := embSrc.UpsertItemChunks(ctx, idx.ID, "ws_vec", embeddings.ItemKindMail, "msg_1", "hash_mail_shared", []embeddings.ChunkInput{
+	mailHash, ok := embeddings.MailContentHash("Flight", "Flight itinerary", "")
+	if !ok {
+		_ = srcStore.Close()
+		t.Fatal("MailContentHash returned false")
+	}
+	if err := embSrc.UpsertItemChunks(ctx, idx.ID, "ws_vec", embeddings.ItemKindMail, "msg_1", mailHash, []embeddings.ChunkInput{
 		{ChunkIndex: 0, ExcerptText: "Flight itinerary", Vector: mailVec},
 	}); err != nil {
 		_ = srcStore.Close()
 		t.Fatalf("UpsertItemChunks(msg_1): %v", err)
 	}
-	if linked, err := embSrc.LinkExistingContent(ctx, idx.ID, "ws_vec", embeddings.ItemKindMail, "msg_2", "hash_mail_shared"); err != nil || !linked {
+	if linked, err := embSrc.LinkExistingContent(ctx, idx.ID, "ws_vec", embeddings.ItemKindMail, "msg_2", mailHash); err != nil || !linked {
 		_ = srcStore.Close()
 		t.Fatalf("LinkExistingContent(msg_2) = (%v, %v)", linked, err)
 	}

@@ -287,7 +287,18 @@ func (hf *hybridSearchFixture) seedNamedAccount(ws, name, email string) string {
 
 func (hf *hybridSearchFixture) indexMessageChunks(ws, msgID string, chunks ...embeddings.ChunkInput) {
 	hf.t.Helper()
-	contentHash := embeddings.ContentHash(fmt.Sprintf("%s:%d", msgID, len(chunks)))
+	var subject, textBody, snippet string
+	if err := hf.store.Reader().QueryRowContext(hf.t.Context(), `
+		SELECT subject, text_body, snippet
+		FROM mail_messages
+		WHERE workspace_id = ? AND id = ?
+	`, ws, msgID).Scan(&subject, &textBody, &snippet); err != nil {
+		hf.t.Fatalf("load mail message %s for indexing: %v", msgID, err)
+	}
+	contentHash, ok := embeddings.MailContentHash(subject, textBody, snippet)
+	if !ok {
+		hf.t.Fatalf("MailContentHash(%s) returned false", msgID)
+	}
 	for i := range chunks {
 		if chunks[i].ChunkHash == "" {
 			chunks[i].ChunkHash = embeddings.ContentHash(fmt.Sprintf("%s:%d:%s", msgID, chunks[i].ChunkIndex, chunks[i].ExcerptText))
@@ -295,6 +306,39 @@ func (hf *hybridSearchFixture) indexMessageChunks(ws, msgID string, chunks ...em
 	}
 	if err := hf.embSvc.Store().UpsertItemChunks(hf.t.Context(), hf.idx.ID, ws, embeddings.ItemKindMail, msgID, contentHash, chunks); err != nil {
 		hf.t.Fatalf("UpsertItemChunks(%s): %v", msgID, err)
+	}
+}
+
+func (hf *hybridSearchFixture) plantStaleMailVector(ws, msgID, excerpt string, vec []float32) {
+	hf.t.Helper()
+	encoded, err := embeddings.EncodeFloat32Vector(vec, hf.idx.Dimensions)
+	if err != nil {
+		hf.t.Fatalf("EncodeFloat32Vector: %v", err)
+	}
+	contentHash := embeddings.ContentHash("stale:" + msgID + ":" + excerpt)
+	now := "2026-11-28T09:00:00.000000Z"
+	res, err := hf.store.Writer().ExecContext(hf.t.Context(), `
+		INSERT INTO embedding_chunks (index_id, workspace_id, content_hash, chunk_index, chunk_hash, excerpt_text, created_at)
+		VALUES (?, ?, ?, 0, ?, ?, ?)
+	`, hf.idx.ID, ws, contentHash, contentHash, excerpt, now)
+	if err != nil {
+		hf.t.Fatalf("plant stale chunk: %v", err)
+	}
+	rowID, err := res.LastInsertId()
+	if err != nil {
+		hf.t.Fatalf("plant stale chunk rowid: %v", err)
+	}
+	if _, err := hf.store.Writer().ExecContext(hf.t.Context(),
+		fmt.Sprintf("INSERT INTO %s (rowid, workspace_id, embedding) VALUES (?, ?, ?)", hf.idx.VecTableName),
+		rowID, ws, encoded,
+	); err != nil {
+		hf.t.Fatalf("plant stale vec0 row: %v", err)
+	}
+	if _, err := hf.store.Writer().ExecContext(hf.t.Context(), `
+		INSERT INTO embedding_item_refs (index_id, workspace_id, item_kind, item_id, content_hash, mail_message_id, updated_at)
+		VALUES (?, ?, 'mail', ?, ?, ?, ?)
+	`, hf.idx.ID, ws, msgID, contentHash, msgID, now); err != nil {
+		hf.t.Fatalf("plant stale item ref: %v", err)
 	}
 }
 
@@ -614,7 +658,7 @@ func TestMailHybridSearchCanonicalFiltersTrashSpamDraftShadowAndOperators(t *tes
 		receivedAt:  time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC),
 	})
 	// Synced message in Drafts folder shadowed by a local mail_drafts row, with a stale vector.
-	mShadowedDraft := seedAndIndex(hybridSeedMsg{
+	mShadowedDraft := hf.seedMessage(hf.ws, hybridSeedMsg{
 		accountID:    workAcct,
 		folderID:     workDrafts,
 		subject:      "Shadowed remote draft",
@@ -624,6 +668,7 @@ func TestMailHybridSearchCanonicalFiltersTrashSpamDraftShadowAndOperators(t *tes
 		receivedAt:   time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC),
 		messageIDHdr: "<shadowed-draft@example.test>",
 	})
+	hf.plantStaleMailVector(hf.ws, mShadowedDraft, "Unfinished server rollout instructions.", qVec)
 	hf.exec(`INSERT INTO mail_drafts (
 		id, workspace_id, mail_account_id, remote_account_id, remote_folder_name,
 		remote_uid, remote_uidvalidity, remote_message_id, subject, to_json, cc_json, bcc_json,

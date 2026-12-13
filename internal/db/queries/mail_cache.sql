@@ -57,10 +57,10 @@ WHERE workspace_id = sqlc.arg(workspace_id) AND sha256 = sqlc.arg(sha256);
 
 -- name: ListMailMessagesNeedingBody :many
 -- The newest messages of an account, inside its local-copy window, whose
--- full raw body has not been downloaded yet (including archived_text = 1 rows
+-- full raw body has not been downloaded yet (including archived_text <> 0 rows
 -- covered after widening local_copy_window). Split into two disjoint indexed
 -- branches (body_fetched = 0 via idx_mail_messages_account_body and
--- archived_text = 1 via partial idx_mail_messages_account_archived_text) so
+-- archived_text <> 0 via partial idx_mail_messages_account_archived_text) so
 -- SQLite avoids an unindexed OR scan. Evicted non-archived bodies keep
 -- body_fetched = 1 and archived_text = 0 and download again only when opened.
 SELECT id, folder_id, folder_imap_name, uidvalidity, uid, received_at
@@ -87,7 +87,7 @@ FROM (
     WHERE m.workspace_id = sqlc.arg(workspace_id)
       AND m.mail_account_id = sqlc.arg(mail_account_id)
       AND m.body_fetched = 1
-      AND m.archived_text = 1
+      AND m.archived_text <> 0
       AND m.received_at >= sqlc.arg(received_since)
       AND m.size_bytes <= sqlc.arg(max_size_bytes)
       AND m.uidvalidity = f.uidvalidity
