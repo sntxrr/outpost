@@ -48,7 +48,7 @@ go,google.golang.org/protobuf,v1.36.12,BSD-3-Clause
 go,modernc.org/libc,v1.80.2,BSD-3-Clause
 go,modernc.org/mathutil,v1.7.1,BSD-3-Clause
 go,modernc.org/memory,v1.12.1,BSD-3-Clause
-go,modernc.org/sqlite,v1.63.0,BSD-3-Clause
+go,modernc.org/sqlite,v1.63.0,"BSD-3-Clause, MIT"
 web,@atlaskit/pragmatic-drag-and-drop,4.0.0,Apache-2.0
 web,@atlaskit/pragmatic-drag-and-drop-auto-scroll,3.2.1,Apache-2.0
 web,@atlaskit/pragmatic-drag-and-drop-hitbox,3.0.0,Apache-2.0

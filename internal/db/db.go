@@ -22,6 +22,10 @@ import (
 	"time"
 
 	"github.com/pressly/goose/v3"
+	// Register sqlite-vec globally via sqlite3_auto_extension so every Outpost
+	// connection (serve, backup, restore, doctor, search reindex, and tests)
+	// can read and maintain vec0 virtual tables without CGo.
+	_ "modernc.org/sqlite/vec"
 
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
