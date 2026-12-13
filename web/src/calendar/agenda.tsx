@@ -40,7 +40,7 @@ import {
   type CalendarEventDraftSession,
 } from './event-draft-store';
 import { changeEventTiming, getCalendarEvent, patchCalendarEvent } from './event-mutation';
-import type { GridCreateTime, GridTimeChange } from './event-timing';
+import { desktopNewEventRange, type GridCreateTime, type GridTimeChange } from './event-timing';
 import { CalendarColorChoice } from './color-choice';
 import { CalendarTrashView, shouldExitCalendarTrashOnEscape } from './calendar-trash-view';
 import { MiniMonth } from '../components/ui/mini-month';
@@ -980,7 +980,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       } else if (narrow) {
         if (!draft) newOnPhone();
       } else {
-        openEvent('new');
+        openEvent('new', { createTime: desktopNewEventRange(new Date(), clock.wallClock, date, days, today) });
       }
     },
     newCalendar: (seed?: CreateActionSeed) => {
@@ -1021,7 +1021,9 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     }
     if (pending || eventForm || calendarForm || openTaskRef || confirmReplaceDraftSeed) return;
     switch (action) {
-      case 'calendar.newEvent': if (canCreate) openEvent('new'); break;
+      case 'calendar.newEvent':
+        if (canCreate) openEvent('new', { createTime: desktopNewEventRange(new Date(), clock.wallClock, date, days, today) });
+        break;
       case 'calendar.today': goToDate(todayForView(today, view)); break;
       case 'calendar.previous': goToDate(stepDate(date, view, -1)); break;
       case 'calendar.next': goToDate(stepDate(date, view, 1)); break;
@@ -1031,7 +1033,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       case 'calendar.agenda': goToView('agenda'); break;
       case 'calendar.delete': deleteSelectedKey.current(); break;
     }
-  }, [shellAction, pending, eventForm, calendarForm, openTaskRef, confirmReplaceDraftSeed, canCreate, openEvent, goToDate, goToView, today, date, view, narrow]);
+  }, [shellAction, pending, eventForm, calendarForm, openTaskRef, confirmReplaceDraftSeed, canCreate, openEvent, clock.wallClock, date, days, today, goToDate, goToView, view, narrow]);
   useShortcuts(onShortcut, false, shortcuts);
 
   async function save(action: () => Promise<void>, scope: 'editor' | 'calendar' | 'preferences' | 'grid' | 'response' = 'editor') {

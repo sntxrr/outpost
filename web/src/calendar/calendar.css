@@ -391,7 +391,11 @@
   .calendar-draft > span { @apply max-w-full truncate; }
   .calendar-draft .calendar-event-time { color: var(--text-secondary); font-weight: 400; }
   /* One event, read or edited in place beside it. */
-  .calendar-event-popover { inline-size: min(24rem, calc(100vw - 1rem)); @apply gap-3; }
+  .calendar-event-popover {
+    inline-size: min(24rem, calc(100vw - 1rem));
+    max-inline-size: min(24rem, calc(100vw - 1rem));
+    @apply gap-3;
+  }
   .calendar-event-read { display: contents; }
   .calendar-event-popover-head { @apply flex items-start gap-2; }
   .calendar-event-popover-head > h2 { @apply min-w-0 flex-1 pt-1 text-base font-semibold; overflow-wrap: anywhere; }
@@ -416,6 +420,44 @@
     z-index: 3;
     background: var(--bg-elevated);
     box-shadow: var(--shadow-overlay);
+  }
+  .calendar-event-dialog .calendar-zone-popover[popover] {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    overflow: visible;
+  }
+  .calendar-event-dialog .calendar-zone-popover:not(:popover-open) {
+    display: none;
+  }
+  .calendar-event-dialog .calendar-zone-popover .calendar-zone-suggestions {
+    position: static;
+    max-block-size: var(--zone-popover-max-height, 14rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.5rem;
+    box-shadow: var(--shadow-overlay);
+    color: var(--text-primary);
+  }
+  :root[data-surface="flat"] .calendar-event-dialog .calendar-zone-popover .calendar-zone-suggestions {
+    border-radius: 0.25rem;
+  }
+  .calendar-event-dialog .calendar-zone-popover .calendar-zone-suggestions:empty {
+    display: none;
+  }
+  .calendar-event-dialog .calendar-zone-popover .calendar-attendee-suggestion small {
+    color: var(--text-secondary);
+  }
+  @media (forced-colors: active) {
+    .calendar-event-dialog .calendar-zone-popover .calendar-zone-suggestions {
+      border-color: CanvasText;
+    }
   }
   .calendar-quick-create { inline-size: min(22rem, calc(100vw - 1rem)); }
   .calendar-quick-create .calendar-quick-day { @apply text-sm; color: var(--text-secondary); margin-block: -0.25rem 0; }
@@ -619,10 +661,23 @@
   .calendar-event-weekdays { @apply flex flex-wrap gap-x-4 gap-y-2; }
   .calendar-event-weekdays > legend { @apply mb-1; }
   .calendar-event-times { @apply grid items-start gap-3 sm:grid-cols-2; }
+  .calendar-event-times:not(:has(> :nth-child(2))),
+  .calendar-event-datetime-row:not(:has(> :nth-child(2))) {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .calendar-event-datetime-stack { @apply grid min-w-0 gap-3; }
   .calendar-event-datetime-row {
     @apply grid min-w-0 items-start gap-2;
     grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+  .calendar-event-dialog [role="alert"],
+  .calendar-event-popover [role="alert"],
+  .calendar-quick-create [role="alert"],
+  .calendar-event-error {
+    color: var(--status-err);
+  }
+  .calendar-event-error {
+    @apply m-0 text-xs font-medium;
   }
   .calendar-event-actions { @apply flex flex-wrap justify-end gap-2; }
   .calendar-event-details { @apply grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm; }

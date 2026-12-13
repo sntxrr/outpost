@@ -314,7 +314,7 @@ test('opens, edits and duplicates Calendar event details with the keyboard', asy
   await pickDate(endDate, '2027-03-15');
   await pickTime(endTime, '10:00');
   await full.getByLabel('All day').check();
-  await expect(endDate).toHaveAttribute('data-value', '2027-03-16');
+  await expect(endDate).toHaveAttribute('data-value', '2027-03-15');
   await full.getByLabel('All day').uncheck();
   await expect(endDate).toHaveAttribute('data-value', '2027-03-15');
   await expect(endTime).toHaveAttribute('data-value', '10:00');
@@ -2102,15 +2102,15 @@ test('auto-shifts End when editing Start and supports right-click Move to and Ad
   await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(editDialog).toHaveCount(0);
 
-  // 2) Multi-day all-day event Start -> End auto-shift preserves 3-day span.
+  // 2) Multi-day all-day event Start -> End auto-shift preserves 3-day inclusive span.
   await page.getByRole('button', { name: 'Offsite retreat', exact: true }).click();
   await expect(popover).toBeVisible();
   await popover.getByRole('button', { name: 'Edit event', exact: true }).click();
   await expect(editDialog).toBeVisible();
   await expect(editDialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-16');
-  await expect(editDialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-19');
+  await expect(editDialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-18');
   await pickDate(editDialog.getByTestId('calendar-event-start-date'), '2027-03-20');
-  await expect(editDialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-23');
+  await expect(editDialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-22');
   await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(editDialog).toHaveCount(0);
 
@@ -2550,14 +2550,16 @@ test('Calendar pickers honor date_format, 24h, weekStart, non-zero seconds, and 
   await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(editDialog).toHaveCount(0);
 
-  // 2) New event dialog has empty End (no seconds) and RecurrenceEditor Last repeat date uses DatePicker (dmy + Monday weekStart).
+  // 2) New event dialog seeds next whole hour (no seconds), clearing End stays seconds-free, and RecurrenceEditor Last repeat date uses DatePicker (dmy + Monday weekStart).
   await page.getByRole('button', { name: 'New event', exact: true }).click();
   const quick = page.getByRole('dialog', { name: 'New event' });
   await quick.getByLabel('Event title').fill('Weekly check-in');
   await quick.getByRole('button', { name: 'More options' }).click();
   const full = page.getByRole('dialog', { name: 'Event options' });
   await expect(full.getByTestId('calendar-event-start-date')).toContainText('16 Mar 2027');
-  await expect(full.getByTestId('calendar-event-start-time')).toHaveValue('09:00');
+  await expect(full.getByTestId('calendar-event-start-time')).toHaveValue(/^\d{2}:00$/);
+  await expect(full.getByTestId('calendar-event-end-time')).toHaveValue(/^\d{2}:00$/);
+  await full.getByRole('button', { name: 'Clear end time', exact: true }).click();
   await expect(full.getByTestId('calendar-event-end-time')).toHaveValue('');
   await full.getByRole('combobox', { name: 'Repeat', exact: true }).selectOption('weekly');
   await full.getByRole('combobox', { name: 'Repeat ends', exact: true }).selectOption('date');
