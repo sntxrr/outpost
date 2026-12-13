@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -12,10 +13,18 @@ import (
 	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
+)
+
+const (
+	// driveHybridVectorK bounds the workspace-partitioned vec0 k-NN candidate
+	// fetch for Drive hybrid search.
+	driveHybridVectorK = 256
 )
 
 var ErrInvalidSearch = errors.New("drive: invalid search options")
@@ -100,13 +109,80 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 
 	parsed := parseSearchQuery(opts)
 	fingerprint := searchCursorFingerprint(workspaceID, opts, sortBy)
-	var after *searchCursor
+	freeText := embeddings.ExtractPositiveFreeText(opts.Query)
+	hybridEligible := sortBy == "relevance" &&
+		!parsed.inTrash &&
+		parsed.hasUserFilter &&
+		len(parsed.positiveTerms) > 0 &&
+		embeddings.HasMinSemanticQueryChars(freeText)
+
+	var (
+		after       *searchCursor
+		hybridAfter *embeddings.HybridCursor
+		hybridFP    string
+		activeIdx   embeddings.Index
+		embSvc      *embeddings.Service
+		wantHybrid  bool
+	)
+	if hybridEligible {
+		if svc := s.embeddings.Load(); svc != nil && svc.Enabled() {
+			embSvc = svc
+		}
+	}
+
 	if opts.Cursor != "" {
-		decoded, err := decodeSearchCursor(opts.Cursor, fingerprint, sortBy)
+		if embeddings.IsHybridCursor(opts.Cursor) {
+			if embSvc == nil {
+				return results, pagination.ErrInvalidCursor
+			}
+			idx, ok, err := embSvc.ActiveIndex(ctx)
+			if err != nil {
+				s.logDriveSearchEmbeddingsWarning(ctx, "drive search active index lookup failed; rejecting hybrid cursor", err, "embeddings active index lookup failed")
+				return results, pagination.ErrInvalidCursor
+			}
+			if !ok {
+				return results, pagination.ErrInvalidCursor
+			}
+			activeIdx = idx
+			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, sortBy, activeIdx.ID)
+			decoded, err := embeddings.DecodeHybridCursor(opts.Cursor, hybridFP)
+			if err != nil {
+				return results, err
+			}
+			if _, err := id.Parse(id.PrefixItem, decoded.ItemID); err != nil {
+				return results, pagination.ErrInvalidCursor
+			}
+			hybridAfter = &decoded
+			wantHybrid = true
+		} else {
+			decoded, err := decodeSearchCursor(opts.Cursor, fingerprint, sortBy)
+			if err != nil {
+				return results, err
+			}
+			after = &decoded
+		}
+	} else if embSvc != nil {
+		idx, ok, err := embSvc.ActiveIndex(ctx)
+		if err != nil {
+			s.logDriveSearchEmbeddingsWarning(ctx, "drive search active index lookup failed; falling back to FTS5", err, "embeddings active index lookup failed")
+		} else if ok {
+			activeIdx = idx
+			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, sortBy, activeIdx.ID)
+			wantHybrid = true
+		}
+	}
+
+	if wantHybrid {
+		hybridResults, usedHybrid, err := s.searchDriveHybrid(ctx, workspaceID, opts, parsed, sortBy, freeText, fingerprint, hybridFP, activeIdx, embSvc, hybridAfter, limit)
 		if err != nil {
 			return results, err
 		}
-		after = &decoded
+		if usedHybrid {
+			return hybridResults, nil
+		}
+		if hybridAfter != nil {
+			return results, pagination.ErrInvalidCursor
+		}
 	}
 
 	err = s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -166,6 +242,475 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 		return nil
 	})
 	return results, err
+}
+
+func (s *Service) logDriveSearchEmbeddingsWarning(ctx context.Context, msg string, err error, fallback string) {
+	if s.logger == nil || err == nil {
+		return
+	}
+	s.logger.WarnContext(ctx, msg,
+		"error_summary", logging.SummarizeError(err.Error(), fallback),
+	)
+}
+
+func driveHybridCursorFingerprint(workspaceID string, opts SearchOptions, sortBy string, indexID int64) string {
+	return embeddings.HybridFingerprint(
+		workspaceID,
+		"UTC",
+		opts.Query,
+		"drive",
+		opts.Type,
+		opts.Ext,
+		opts.Folder,
+		opts.FolderID,
+		boolString(opts.InTrash),
+		boolString(opts.IncludeHidden),
+		sortBy,
+		strconv.FormatInt(indexID, 10),
+	)
+}
+
+func (s *Service) searchDriveHybrid(
+	ctx context.Context,
+	workspaceID string,
+	opts SearchOptions,
+	parsed parsedSearchQuery,
+	sortBy string,
+	freeText string,
+	ftsFingerprint string,
+	hybridFP string,
+	activeIdx embeddings.Index,
+	embSvc *embeddings.Service,
+	hybridAfter *embeddings.HybridCursor,
+	limit int,
+) (SearchResults, bool, error) {
+	var results SearchResults
+
+	// Validate FolderID before making any outbound query-embedding call so a
+	// missing folder returns ErrNotFound without contacting the embedding service.
+	if opts.FolderID != "" {
+		if err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := findSearchScopeFolder(ctx, sqlcgen.New(tx), workspaceID, opts.FolderID, parsed.includeHidden)
+			return err
+		}); err != nil {
+			return results, false, err
+		}
+	}
+
+	// Obtain the query vector either from unified search pass-through or by
+	// embedding directly with the interactive timeout. Never mix vectors across
+	// models or index generations.
+	var queryVec []float32
+	if len(opts.QueryVector) > 0 {
+		if len(opts.QueryVector) != activeIdx.Dimensions {
+			return results, false, nil
+		}
+		if opts.QueryVectorIndexID != 0 && opts.QueryVectorIndexID != activeIdx.ID {
+			return results, false, nil
+		}
+		if opts.QueryVectorModel != "" && opts.QueryVectorModel != activeIdx.Model {
+			return results, false, nil
+		}
+		queryVec = opts.QueryVector
+	} else {
+		qe, ok := embSvc.EmbedQuery(ctx, freeText)
+		if !ok {
+			return results, false, nil
+		}
+		if qe.IndexID != activeIdx.ID {
+			if hybridAfter != nil {
+				return results, false, pagination.ErrInvalidCursor
+			}
+			reloaded, err := embSvc.Store().GetIndex(ctx, qe.IndexID)
+			if err != nil {
+				s.logDriveSearchEmbeddingsWarning(ctx, "drive search could not load embedded active index; falling back to FTS5", err, "embeddings index lookup failed")
+				return results, false, nil
+			}
+			activeIdx = reloaded
+			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, sortBy, activeIdx.ID)
+		}
+		queryVec = qe.Vector
+	}
+
+	rawVecHits, err := embSvc.Store().SearchVectors(ctx, embeddings.VectorSearchOptions{
+		IndexID:     activeIdx.ID,
+		WorkspaceID: workspaceID,
+		ItemKind:    embeddings.ItemKindDrive,
+		QueryVector: queryVec,
+		K:           driveHybridVectorK,
+	})
+	if err != nil {
+		s.logDriveSearchEmbeddingsWarning(ctx, "drive search vector query failed; falling back to FTS5", err, "embeddings vector search failed")
+		return results, false, nil
+	}
+
+	chunkHits := make([]embeddings.VectorChunkHit, len(rawVecHits))
+	for i, h := range rawVecHits {
+		chunkHits[i] = embeddings.VectorChunkHit{
+			ItemID:      h.ItemID,
+			ChunkIndex:  h.ChunkIndex,
+			Similarity:  h.Similarity,
+			ExcerptText: h.ExcerptText,
+		}
+	}
+	vecItemHits := embeddings.FilterAndDedupeVectorHits(chunkHits, activeIdx.SimilarityFloor)
+	if len(vecItemHits) == 0 && hybridAfter == nil {
+		// No Drive vectors cleared the similarity floor; keep exact FTS5 path.
+		return results, false, nil
+	}
+
+	err = s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		q := sqlcgen.New(tx)
+		latestSeq, err := wsync.LatestSeqTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
+		if opts.FolderID != "" {
+			folder, err := findSearchScopeFolder(ctx, q, workspaceID, opts.FolderID, parsed.includeHidden)
+			if err != nil {
+				return err
+			}
+			parsed.includeExactFolders = appendUnique(parsed.includeExactFolders, folder.RelPath)
+		}
+
+		wsToken := fts.WorkspaceToken(workspaceID)
+		matchExpr := buildDriveFTSMatch(wsToken, parsed)
+		nowUnix := s.clock.Now().Unix()
+
+		fromWhere, baseArgs := buildDriveSearchFromWhere(workspaceID, matchExpr, parsed, nowUnix)
+
+		canonicalByID, err := loadFilteredDriveSemanticCandidatesTx(ctx, tx, workspaceID, wsToken, parsed, vecItemHits, s.noteMetadataEnabled)
+		if err != nil {
+			return err
+		}
+
+		filteredVecHits := make([]embeddings.VectorItemHit, 0, len(canonicalByID))
+		for _, vh := range vecItemHits {
+			if _, ok := canonicalByID[vh.ItemID]; ok {
+				filteredVecHits = append(filteredVecHits, vh)
+			}
+		}
+
+		if len(filteredVecHits) == 0 && hybridAfter == nil {
+			// Every vector candidate was excluded by Drive SQL filters; serve
+			// the exact FTS5 page inside the same snapshot transaction.
+			var exactFTSCount int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) "+fromWhere, baseArgs...).Scan(&exactFTSCount); err != nil {
+				return fmt.Errorf("drive search: count matches: %w", err)
+			}
+			rows, err := queryDriveSearchRows(ctx, tx, fromWhere, baseArgs, parsed, sortBy, nil, limit)
+			if err != nil {
+				return err
+			}
+			page, err := pagination.BuildPage(rows, limit, func(row driveSearchRow) pagination.Cursor {
+				return encodeSearchCursor(ftsFingerprint, sortBy, row)
+			})
+			if err != nil {
+				return err
+			}
+			hits := make([]SearchHit, 0, len(page.Items))
+			for _, row := range page.Items {
+				hits = append(hits, row.hit)
+			}
+			results = SearchResults{
+				Page: pagination.Page[SearchHit]{
+					Items:      hits,
+					NextCursor: page.NextCursor,
+					HasMore:    page.HasMore,
+				},
+				TotalCount: exactFTSCount,
+				LatestSeq:  latestSeq,
+			}
+			return nil
+		}
+
+		// Rank all exact FTS5 matches using a lightweight ID-only scan (deferring
+		// highlight/snippet hydration until after pagination) so every exact match
+		// remains reachable across pages and late FTS+vector overlaps fuse cleanly.
+		ftsIDs, err := queryDriveSearchRankIDsTx(ctx, tx, fromWhere, baseArgs)
+		if err != nil {
+			return err
+		}
+		exactFTSCount := len(ftsIDs)
+		ftsHits := make([]embeddings.FTSHit, len(ftsIDs))
+		for i, itemID := range ftsIDs {
+			ftsHits[i] = embeddings.FTSHit{
+				ItemID: itemID,
+				Rank:   i + 1,
+			}
+		}
+
+		fused := embeddings.FuseRRF(ftsHits, filteredVecHits, embeddings.DefaultRRFOptions())
+		totalCount := embeddings.HybridTotalCount(exactFTSCount, fused)
+
+		page, err := embeddings.PaginateFusedHits(fused, hybridFP, hybridAfter, limit, time.Time{})
+		if err != nil {
+			return err
+		}
+
+		pageFTSIDs := make([]string, 0, len(page.Items))
+		for _, fh := range page.Items {
+			if !fh.SemanticOnly {
+				pageFTSIDs = append(pageFTSIDs, fh.ItemID)
+			}
+		}
+		ftsByID, err := loadDriveFTSPageHitsByIDTx(ctx, tx, fromWhere, baseArgs, pageFTSIDs)
+		if err != nil {
+			return err
+		}
+
+		hits := make([]SearchHit, 0, len(page.Items))
+		for _, fh := range page.Items {
+			if !fh.SemanticOnly {
+				if hit, ok := ftsByID[fh.ItemID]; ok {
+					hits = append(hits, hit)
+				}
+				continue
+			}
+			hit, ok := canonicalByID[fh.ItemID]
+			if !ok {
+				continue
+			}
+			if excerpt := strings.TrimSpace(fh.ExcerptText); excerpt != "" {
+				hit.BodySnippet = &HighlightedText{
+					Text:  excerpt,
+					Spans: make([]HighlightSpan, 0),
+				}
+			}
+			hits = append(hits, hit)
+		}
+
+		results = SearchResults{
+			Page: pagination.Page[SearchHit]{
+				Items:      hits,
+				NextCursor: page.NextCursor,
+				HasMore:    page.HasMore,
+			},
+			TotalCount: totalCount,
+			LatestSeq:  latestSeq,
+		}
+		return nil
+	})
+	if err != nil {
+		return results, false, err
+	}
+	return results, true, nil
+}
+
+func queryDriveSearchRankIDsTx(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any) ([]string, error) {
+	query := `SELECT di.id AS item_id,
+	bm25(drive_fts, 0.0, 0.0, 10.0, 4.0, 6.0, 3.0, 1.0) AS rank_score,
+	lower(CASE WHEN instr(di.rel_path, '/') > 0 THEN substr(di.rel_path, length(rtrim(di.rel_path, replace(di.rel_path, '/', ''))) + 1) ELSE di.rel_path END) AS sort_name
+` + fromWhere + ` ORDER BY rank_score ASC, sort_name ASC, item_id ASC`
+	rows, err := tx.QueryContext(ctx, query, baseArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("drive search: rank FTS matches: %w", err)
+	}
+	defer rows.Close()
+
+	ids := make([]string, 0)
+	for rows.Next() {
+		var (
+			itemID    string
+			rankScore float64
+			sortName  string
+		)
+		if err := rows.Scan(&itemID, &rankScore, &sortName); err != nil {
+			return nil, fmt.Errorf("drive search: scan ranked FTS id: %w", err)
+		}
+		ids = append(ids, itemID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("drive search: iterate ranked FTS ids: %w", err)
+	}
+	return ids, nil
+}
+
+func loadDriveFTSPageHitsByIDTx(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any, itemIDs []string) (map[string]SearchHit, error) {
+	out := make(map[string]SearchHit, len(itemIDs))
+	if len(itemIDs) == 0 {
+		return out, nil
+	}
+	rawIDs, err := json.Marshal(itemIDs)
+	if err != nil {
+		return nil, fmt.Errorf("drive search: marshal FTS page ids: %w", err)
+	}
+	query := `SELECT di.id AS item_id, di.parent_id, di.rel_path, di.kind, di.size_bytes,
+	di.modified_ns, (ds.item_id IS NOT NULL) AS starred,
+	highlight(drive_fts, 2, ?, ?) AS hl_name,
+	highlight(drive_fts, 3, ?, ?) AS hl_path,
+	COALESCE(snippet(drive_fts, 6, ?, ?, '…', 24), '') AS hl_body
+` + fromWhere + ` AND di.id IN (SELECT value FROM json_each(?))`
+
+	args := make([]any, 0, len(baseArgs)+7)
+	args = append(args, fts.HighlightStart, fts.HighlightEnd, fts.HighlightStart, fts.HighlightEnd, fts.HighlightStart, fts.HighlightEnd)
+	args = append(args, baseArgs...)
+	args = append(args, string(rawIDs))
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("drive search: hydrate FTS page hits: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			itemID, parentID, relPath, kind string
+			sizeBytes, modifiedNs           int64
+			starredInt                      int64
+			hlName, hlPath, hlBody          string
+		)
+		if err := rows.Scan(&itemID, &parentID, &relPath, &kind, &sizeBytes, &modifiedNs, &starredInt, &hlName, &hlPath, &hlBody); err != nil {
+			return nil, fmt.Errorf("drive search: scan hydrated FTS hit: %w", err)
+		}
+		name := path.Base(relPath)
+		ext := fileExtension(name, kind)
+		cat, mediaType, _ := mediaClassification(name, kind)
+		hit := SearchHit{
+			ID:            itemID,
+			ParentID:      parentID,
+			Name:          name,
+			Kind:          kind,
+			SizeBytes:     sizeBytes,
+			Path:          relPath,
+			Extension:     ext,
+			MediaCategory: cat,
+			MediaType:     mediaType,
+			Starred:       starredInt != 0,
+			Hidden:        pathClassification(relPath, kind) == hidden,
+			InTrash:       false,
+			NameHighlight: fts.Highlights(hlName, name),
+			PathHighlight: fts.Highlights(hlPath, relPath),
+			BodySnippet:   fts.Snippet(hlBody),
+		}
+		if kind == "file" && modifiedNs != 0 {
+			mod := time.Unix(0, modifiedNs).UTC()
+			hit.ModifiedAt = &mod
+		}
+		out[itemID] = hit
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("drive search: iterate hydrated FTS hits: %w", err)
+	}
+	return out, nil
+}
+
+func loadFilteredDriveSemanticCandidatesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	workspaceID string,
+	wsToken string,
+	parsed parsedSearchQuery,
+	candidates []embeddings.VectorItemHit,
+	noteMetadataEnabled bool,
+) (map[string]SearchHit, error) {
+	out := make(map[string]SearchHit)
+	if len(candidates) == 0 {
+		return out, nil
+	}
+
+	ids := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.ItemID != "" {
+			ids = append(ids, c.ItemID)
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rawIDs, err := json.Marshal(ids)
+	if err != nil {
+		return nil, fmt.Errorf("drive search: marshal semantic candidate ids: %w", err)
+	}
+
+	var b strings.Builder
+	args := make([]any, 0, 16)
+	b.WriteString(`SELECT di.id AS item_id, di.parent_id, di.rel_path, di.kind, di.size_bytes,
+	di.modified_ns, (ds.item_id IS NOT NULL) AS starred
+FROM json_each(?) AS cand
+JOIN drive_items AS di ON di.workspace_id = ? AND di.id = cand.value
+JOIN drive_fts_entries AS fe ON fe.workspace_id = di.workspace_id AND fe.item_id = di.id
+JOIN drive_fts ON drive_fts.rowid = fe.fts_rowid
+LEFT JOIN drive_stars AS ds ON ds.workspace_id = di.workspace_id AND ds.item_id = di.id
+WHERE di.workspace_id = ?
+AND di.kind = 'file'
+AND di.missing_since = 0
+AND (di.rel_path < '.trash/' OR di.rel_path >= '.trash0')
+AND di.classification <> 'external_tool'
+AND drive_fts.body_text IS NOT NULL
+AND trim(drive_fts.body_text, ' ' || char(9) || char(10) || char(13)) <> ''`)
+	args = append(args, string(rawIDs), workspaceID, workspaceID)
+
+	if noteMetadataEnabled {
+		b.WriteString(` AND NOT EXISTS (
+			SELECT 1 FROM eligible_notes AS en
+			WHERE en.workspace_id = di.workspace_id AND en.item_id = di.id
+		)`)
+	}
+	if parsed.onlyHidden {
+		b.WriteString(" AND di.classification = 'hidden'")
+	} else if parsed.includeHidden {
+		b.WriteString(" AND di.classification IN ('visible', 'hidden')")
+	} else {
+		b.WriteString(" AND di.classification = 'visible'")
+	}
+
+	args = appendDriveSearchFilterClauses(&b, args, parsed, "di.rel_path", "di.kind")
+
+	if len(parsed.excludedTerms) > 0 {
+		exclMatch := fts.Match(wsToken, driveFTSUserColumns, nil, parsed.excludedTerms)
+		b.WriteString(` AND EXISTS (
+			SELECT 1 FROM drive_fts
+			WHERE drive_fts.rowid = fe.fts_rowid
+			  AND drive_fts MATCH ?
+		)`)
+		args = append(args, exclMatch)
+	}
+
+	sqlRows, err := tx.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("drive search: filter semantic candidates: %w", err)
+	}
+	defer sqlRows.Close()
+
+	for sqlRows.Next() {
+		var (
+			itemID, parentID, relPath, kind string
+			sizeBytes, modifiedNs           int64
+			starredInt                      int64
+		)
+		if err := sqlRows.Scan(&itemID, &parentID, &relPath, &kind, &sizeBytes, &modifiedNs, &starredInt); err != nil {
+			return nil, fmt.Errorf("drive search: scan semantic candidate: %w", err)
+		}
+		name := path.Base(relPath)
+		ext := fileExtension(name, kind)
+		cat, mediaType, _ := mediaClassification(name, kind)
+		hit := SearchHit{
+			ID:            itemID,
+			ParentID:      parentID,
+			Name:          name,
+			Kind:          kind,
+			SizeBytes:     sizeBytes,
+			Path:          relPath,
+			Extension:     ext,
+			MediaCategory: cat,
+			MediaType:     mediaType,
+			Starred:       starredInt != 0,
+			Hidden:        pathClassification(relPath, kind) == hidden,
+			InTrash:       false,
+			NameHighlight: HighlightedText{Text: name, Spans: make([]HighlightSpan, 0)},
+			PathHighlight: HighlightedText{Text: relPath, Spans: make([]HighlightSpan, 0)},
+		}
+		if kind == "file" && modifiedNs != 0 {
+			mod := time.Unix(0, modifiedNs).UTC()
+			hit.ModifiedAt = &mod
+		}
+		out[itemID] = hit
+	}
+	if err := sqlRows.Err(); err != nil {
+		return nil, fmt.Errorf("drive search: iterate semantic candidates: %w", err)
+	}
+	return out, nil
 }
 
 func findSearchScopeFolder(ctx context.Context, q *sqlcgen.Queries, workspaceID, folderID string, includeHidden bool) (sqlcgen.DriveItem, error) {
@@ -228,13 +773,18 @@ AND di.classification <> 'external_tool'`)
 		}
 	}
 
-	if parsed.onlyStarred {
-		b.WriteString(" AND ds.item_id IS NOT NULL")
-	}
-
 	kindCol := "di.kind"
 	if parsed.inTrash {
 		kindCol = "dt.kind"
+	}
+
+	args = appendDriveSearchFilterClauses(&b, args, parsed, pathExpr, kindCol)
+	return b.String(), args
+}
+
+func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parsedSearchQuery, pathExpr, kindCol string) []any {
+	if parsed.onlyStarred {
+		b.WriteString(" AND ds.item_id IS NOT NULL")
 	}
 
 	if len(parsed.includeTypes) > 0 {
@@ -305,7 +855,7 @@ AND di.classification <> 'external_tool'`)
 		}
 	}
 
-	return b.String(), args
+	return args
 }
 
 type driveSearchRow struct {
