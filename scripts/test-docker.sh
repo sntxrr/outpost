@@ -152,10 +152,14 @@ wait_for_outpost
 
 echo "Checking the embedded SPA and fresh Instance"
 request "$OUTPOST_PUBLIC_URL/setup" -o "$scratch/setup.html"
-asset=$(sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p' "$scratch/setup.html")
-test -n "$asset"
-request "$OUTPOST_PUBLIC_URL$asset" -o "$scratch/app.js"
-test -s "$scratch/app.js"
+asset_count=0
+while IFS= read -r asset; do
+    [[ -n $asset ]] || continue
+    request "$OUTPOST_PUBLIC_URL$asset" -o "$scratch/app.js"
+    test -s "$scratch/app.js"
+    asset_count=$((asset_count + 1))
+done < <(grep -o 'src="/assets/[^"]*\.js"' "$scratch/setup.html" | sed 's/^src="//; s/"$//')
+test "$asset_count" -gt 0
 request "$OUTPOST_PUBLIC_URL/third-party-licenses.md" -o "$scratch/third-party-licenses.md"
 test -s "$scratch/third-party-licenses.md"
 grep -q "OFL-1.1" "$scratch/third-party-licenses.md"
