@@ -275,6 +275,29 @@ func (p *driveEmbeddingsProvider) HasUnembeddedItems(ctx context.Context, indexI
 	return false, nil
 }
 
+// CountEligibleItems returns the exact privacy-safe count of active extracted
+// Drive files across all Workspaces that match ListBackfillBatch eligibility.
+func (p *driveEmbeddingsProvider) CountEligibleItems(ctx context.Context) (int64, error) {
+	if !p.svc.searchEnabled {
+		return 0, nil
+	}
+	eligibleSQL := driveEmbeddingsEligibleSQL(p.svc.noteMetadataEnabled)
+	var count int64
+	err := p.svc.store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM drive_items AS i
+		JOIN drive_fts_entries AS e
+		  ON e.workspace_id = i.workspace_id AND e.item_id = i.id
+		JOIN drive_fts AS f
+		  ON f.rowid = e.fts_rowid
+		WHERE `+eligibleSQL,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("drive embeddings: count eligible drive files: %w", err)
+	}
+	return count, nil
+}
+
 // markDriveEmbeddingDirtyTx records a dirty Drive item inside the caller's
 // SQLite write transaction only when embeddings are enabled. Disabled installs
 // write zero dirty rows.

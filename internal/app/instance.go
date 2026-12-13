@@ -113,6 +113,8 @@ type Options struct {
 	EmbeddingsBatchSize          int
 	EmbeddingsInteractiveTimeout time.Duration
 	OnEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
+	ModelDownloadClient          *http.Client
+	ModelCatalogOverride         []embeddings.CatalogModel
 }
 
 type authHolder struct {
@@ -422,19 +424,41 @@ func (i *Instance) Start(ctx context.Context) error {
 	i.davHandler = davHandler
 	i.mu.Unlock()
 
+	embeddingsCfg, err := effectiveEmbeddingsConfig(ctx, cfg, cryptoSvc)
+	var embeddingsStartupErr, embeddingsStartupErrCode string
+	if err != nil {
+		// Never block Instance boot on a corrupt/unreadable DB embeddings API key:
+		// degrade gracefully to FTS5-only search so the Instance and Admin UI stay up.
+		i.logger.ErrorContext(ctx, "failed to decrypt stored ai.embeddings.api_key; starting with semantic search embeddings disabled (FTS5 keyword search remains available)",
+			"error", err,
+		)
+		embeddingsCfg = config.AIEmbeddingsSettings{}
+		embeddingsStartupErrCode = "api_key_decrypt_failed"
+		embeddingsStartupErr = "Saved API key could not be decrypted. Enter a new API key or clear it to re-enable semantic search."
+	}
+	embeddingsModelPath := ""
+	if embeddingsCfg.Mode() == config.AIEmbeddingsBuiltIn {
+		embeddingsModelPath = cfg.AIEmbeddingsModelPath()
+	}
 	embeddingsSvc, err := embeddings.NewService(embeddings.ServiceOptions{
-		DB:                 store,
-		Jobs:               jobsMgr,
-		Config:             cfg.AI.Embeddings,
-		ModelPath:          cfg.AIEmbeddingsModelPath(),
-		Clock:              i.clock,
-		Logger:             logging.WithSubsystem(i.logger, "embeddings"),
-		ProviderNetwork:    i.opts.ProviderNetwork,
-		InteractiveTimeout: i.opts.EmbeddingsInteractiveTimeout,
-		BatchSize:          i.opts.EmbeddingsBatchSize,
-		Providers:          i.opts.EmbeddingsProviders,
-		CustomizeHelper:    i.opts.CustomizeAIHelper,
-		OnBackfillBatch:    i.opts.OnEmbeddingsBackfillBatch,
+		DB:                   store,
+		Jobs:                 jobsMgr,
+		Config:               embeddingsCfg,
+		ModelPath:            embeddingsModelPath,
+		ModelsDir:            cfg.AIModelsDir(),
+		AdminStream:          adminStream,
+		Clock:                i.clock,
+		Logger:               logging.WithSubsystem(i.logger, "embeddings"),
+		ProviderNetwork:      i.opts.ProviderNetwork,
+		InteractiveTimeout:   i.opts.EmbeddingsInteractiveTimeout,
+		BatchSize:            i.opts.EmbeddingsBatchSize,
+		Providers:            i.opts.EmbeddingsProviders,
+		CustomizeHelper:      i.opts.CustomizeAIHelper,
+		OnBackfillBatch:      i.opts.OnEmbeddingsBackfillBatch,
+		ModelDownloadClient:  i.opts.ModelDownloadClient,
+		ModelCatalogOverride: i.opts.ModelCatalogOverride,
+		StartupError:         embeddingsStartupErr,
+		StartupErrorCode:     embeddingsStartupErrCode,
 	})
 	if err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: init embeddings service: %w", err))
@@ -538,7 +562,7 @@ func (i *Instance) ReloadConfig(ctx context.Context) error {
 	return nil
 }
 
-func (i *Instance) applyConfig(cfg *config.Config) {
+func (i *Instance) storeConfig(cfg *config.Config) {
 	if svc := i.Shares(); svc != nil {
 		svc.ApplyConfig(cfg, i.cfg.Store)
 		return
@@ -546,10 +570,63 @@ func (i *Instance) applyConfig(cfg *config.Config) {
 	i.cfg.Store(cfg)
 }
 
+func (i *Instance) applyConfig(cfg *config.Config) {
+	prev := i.Config()
+	i.storeConfig(cfg)
+	if prev != nil && cfg != nil &&
+		prev.AI.Embeddings == cfg.AI.Embeddings &&
+		prev.AIEmbeddingsModelPath() == cfg.AIEmbeddingsModelPath() {
+		return
+	}
+	if err := i.reconfigureEmbeddings(context.Background(), cfg, embeddings.ReconfigureOptions{}); err != nil {
+		i.logger.Error("live embeddings reconfigure failed during config reload", "error", err)
+	}
+}
+
+func (i *Instance) applyConfigWithEmbeddings(ctx context.Context, cfg *config.Config, opts embeddings.ReconfigureOptions) error {
+	i.storeConfig(cfg)
+	return i.reconfigureEmbeddings(context.WithoutCancel(ctx), cfg, opts)
+}
+
+func (i *Instance) reconfigureEmbeddings(ctx context.Context, cfg *config.Config, opts embeddings.ReconfigureOptions) error {
+	svc := i.Embeddings()
+	if svc == nil || cfg == nil {
+		return nil
+	}
+	embCfg, err := effectiveEmbeddingsConfig(ctx, cfg, i.Crypto())
+	if err != nil {
+		return err
+	}
+	if embCfg.Mode() == config.AIEmbeddingsBuiltIn && opts.ModelPath == "" {
+		opts.ModelPath = cfg.AIEmbeddingsModelPath()
+	}
+	return svc.Reconfigure(ctx, embCfg, opts)
+}
+
 func (i *Instance) resolveConfig(dbSettings map[string]string) (*config.Config, error) {
 	return config.Resolve(config.Input{
 		Env: i.opts.Env, TOMLPath: i.opts.TOMLPath, TOMLBytes: i.opts.TOMLBytes, DBSettings: dbSettings,
 	})
+}
+
+// effectiveEmbeddingsConfig returns a copy of cfg.AI.Embeddings with any
+// DB-sourced api_key decrypted under the Instance DEK, leaving env/TOML keys
+// untouched and never applying a DB-stored key when ai.embeddings.url is
+// overridden by env or outpost.toml.
+func effectiveEmbeddingsConfig(ctx context.Context, cfg *config.Config, cryptoSvc *crypto.Service) (config.AIEmbeddingsSettings, error) {
+	out := cfg.AI.Embeddings
+	var decrypt func(recordID, purpose, encodedEnvelope string) ([]byte, error)
+	if cryptoSvc != nil {
+		decrypt = func(recordID, purpose, encodedEnvelope string) ([]byte, error) {
+			return cryptoSvc.DecryptForInstance(ctx, recordID, purpose, encodedEnvelope)
+		}
+	}
+	apiKey, err := cfg.ResolveAIEmbeddingsAPIKey(decrypt)
+	if err != nil {
+		return config.AIEmbeddingsSettings{}, err
+	}
+	out.APIKey = apiKey
+	return out, nil
 }
 
 // IsReady reports whether the Instance database is open, migrated, and reachable.

@@ -875,6 +875,9 @@ func TestMailEmbeddingsProviderTextFallbackSanitizationAndBackfill(t *testing.T)
 	if len(listed) != 7 {
 		t.Fatalf("ListBackfillBatch collected %d items (%+v), want 7 candidate rows", len(listed), listed)
 	}
+	if eligibleCount, cerr := prov.CountEligibleItems(ctx); cerr != nil || eligibleCount != int64(len(listed)) {
+		t.Fatalf("CountEligibleItems() = (%d, %v), want (%d, nil)", eligibleCount, cerr, len(listed))
+	}
 	for _, it := range listed {
 		if it.ItemID == draftFolderID || it.ItemID == draftFlagID || it.ItemID == headerOnlyID || it.ItemID == emptyID {
 			t.Fatalf("ListBackfillBatch included excluded message %s", it.ItemID)

@@ -220,6 +220,44 @@ func DefaultThreads(numCPU int) int {
 	return numCPU / 2
 }
 
+// EffectiveThreads resolves a configured CPU thread cap against numCPU:
+// values <= 0 select DefaultThreads(numCPU) (max(1, numCPU/2)), and positive
+// values are clamped to [1, max(1, numCPU)].
+func EffectiveThreads(configured, numCPU int) int {
+	if numCPU < 1 {
+		numCPU = 1
+	}
+	if configured <= 0 {
+		return DefaultThreads(numCPU)
+	}
+	if configured > numCPU {
+		return numCPU
+	}
+	return configured
+}
+
+// normalizeContextSizes ensures CtxSize, BatchSize, and UBatchSize are positive
+// and consistent (BatchSize <= CtxSize, UBatchSize <= BatchSize) so both
+// 512-token and 2048-token models start cleanly without ubatch mismatch errors.
+func normalizeContextSizes(ctxSize, batchSize, ubatchSize int) (int, int, int) {
+	if ctxSize <= 0 {
+		ctxSize = DefaultCtxSize
+	}
+	if batchSize <= 0 {
+		batchSize = ctxSize
+	}
+	if batchSize > ctxSize {
+		batchSize = ctxSize
+	}
+	if ubatchSize <= 0 {
+		ubatchSize = batchSize
+	}
+	if ubatchSize > batchSize {
+		ubatchSize = batchSize
+	}
+	return ctxSize, batchSize, ubatchSize
+}
+
 // BuildCommandSpec constructs the wrapped command line and sanitized minimal
 // environment for launching llama-server.
 func BuildCommandSpec(p CommandParams) (CommandSpec, error) {
@@ -241,15 +279,7 @@ func BuildCommandSpec(p CommandParams) (CommandSpec, error) {
 	if p.ThreadsHTTP <= 0 {
 		p.ThreadsHTTP = DefaultThreadsHTTP
 	}
-	if p.CtxSize <= 0 {
-		p.CtxSize = DefaultCtxSize
-	}
-	if p.BatchSize <= 0 {
-		p.BatchSize = DefaultBatchSize
-	}
-	if p.UBatchSize <= 0 {
-		p.UBatchSize = DefaultUBatchSize
-	}
+	p.CtxSize, p.BatchSize, p.UBatchSize = normalizeContextSizes(p.CtxSize, p.BatchSize, p.UBatchSize)
 	if p.MemoryLimitBytes == 0 {
 		p.MemoryLimitBytes = DefaultMemoryLimitBytes
 	}
@@ -397,24 +427,14 @@ func New(cfg Config) (*Supervisor, error) {
 	if cfg.Getenv == nil {
 		cfg.Getenv = os.Getenv
 	}
-	if cfg.Threads <= 0 {
-		cfg.Threads = DefaultThreads(cfg.NumCPU())
-	}
+	cfg.Threads = EffectiveThreads(cfg.Threads, cfg.NumCPU())
 	if cfg.ThreadsHTTP <= 0 {
 		cfg.ThreadsHTTP = DefaultThreadsHTTP
 	}
 	if !cfg.DisableNice && cfg.Nice == 0 {
 		cfg.Nice = DefaultNice
 	}
-	if cfg.CtxSize <= 0 {
-		cfg.CtxSize = DefaultCtxSize
-	}
-	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = DefaultBatchSize
-	}
-	if cfg.UBatchSize <= 0 {
-		cfg.UBatchSize = DefaultUBatchSize
-	}
+	cfg.CtxSize, cfg.BatchSize, cfg.UBatchSize = normalizeContextSizes(cfg.CtxSize, cfg.BatchSize, cfg.UBatchSize)
 	if cfg.MemoryLimitBytes == 0 {
 		cfg.MemoryLimitBytes = DefaultMemoryLimitBytes
 	}
@@ -569,6 +589,12 @@ func (s *Supervisor) Endpoint() (Endpoint, bool) {
 	return s.endpoint, true
 }
 
+// Threads returns the resolved, clamped CPU thread count configured for
+// llama-server (--threads).
+func (s *Supervisor) Threads() int {
+	return s.cfg.Threads
+}
+
 // Status returns a snapshot of the supervisor's current state.
 func (s *Supervisor) Status() Status {
 	s.mu.Lock()
@@ -618,18 +644,9 @@ func (s *Supervisor) resolvePrerequisites() (binaryPath, prlimitPath, nicePath s
 		return "", "", "", err
 	}
 
-	if strings.TrimSpace(s.cfg.BinaryPath) != "" {
-		info, statErr := os.Stat(s.cfg.BinaryPath)
-		if statErr != nil || info.IsDir() {
-			return "", "", "", fmt.Errorf("%w: %s", ErrBinaryNotFound, s.cfg.BinaryPath)
-		}
-		binaryPath = s.cfg.BinaryPath
-	} else {
-		p, lookErr := s.cfg.LookPath(DefaultBinaryName)
-		if lookErr != nil {
-			return "", "", "", fmt.Errorf("%w: %w", ErrBinaryNotFound, lookErr)
-		}
-		binaryPath = p
+	binaryPath, err = resolveBinaryPath(s.cfg.BinaryPath, s.cfg.LookPath)
+	if err != nil {
+		return "", "", "", err
 	}
 
 	if s.cfg.GOOS == "linux" {

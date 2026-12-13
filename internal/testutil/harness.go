@@ -104,6 +104,8 @@ type configOptions struct {
 	embeddingsBatchSize          int
 	embeddingsInteractiveTimeout time.Duration
 	onEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
+	modelDownloadClient          *http.Client
+	modelCatalogOverride         []embeddings.CatalogModel
 }
 
 // Option customizes a TestInstance.
@@ -238,6 +240,20 @@ func WithOnEmbeddingsBackfillBatch(fn func(embeddings.BackfillCheckpoint)) Optio
 	return func(o *configOptions) { o.onEmbeddingsBackfillBatch = fn }
 }
 
+// WithModelDownloadClient overrides the HTTP client used by the curated AI
+// model download maintenance job (tests only).
+func WithModelDownloadClient(c *http.Client) Option {
+	return func(o *configOptions) { o.modelDownloadClient = c }
+}
+
+// WithModelCatalogOverride replaces the curated AI model catalog entries used
+// in tests (never exposed via config or HTTP APIs).
+func WithModelCatalogOverride(models []embeddings.CatalogModel) Option {
+	return func(o *configOptions) {
+		o.modelCatalogOverride = append([]embeddings.CatalogModel(nil), models...)
+	}
+}
+
 // NewTestInstance spins up a fully wired, parallel-safe Outpost Instance backed
 // WithFreshDatabase makes the Instance create and migrate its own database,
 // as a first start does, instead of starting on the ready-made one.
@@ -323,6 +339,8 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 		EmbeddingsBatchSize:          cfg.embeddingsBatchSize,
 		EmbeddingsInteractiveTimeout: cfg.embeddingsInteractiveTimeout,
 		OnEmbeddingsBackfillBatch:    cfg.onEmbeddingsBackfillBatch,
+		ModelDownloadClient:          cfg.modelDownloadClient,
+		ModelCatalogOverride:         cfg.modelCatalogOverride,
 	})
 	if err != nil {
 		t.Fatalf("testutil.NewTestInstance: app.New error = %v", err)

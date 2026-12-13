@@ -168,6 +168,36 @@ func TestAdminStreamPublishesEventsAndPingsAndShutsDownCleanly(t *testing.T) {
 		t.Fatalf("unexpected reading frame: %+v", f)
 	}
 
+	// 2b. Publish an ai.status event (with backfill and download fields) and verify wire format.
+	hub.Publish(adminstream.EventAIStatus, "", adminstream.AIStatusEvent{
+		Reason: "download",
+		Mode:   "built_in",
+		State:  "running",
+		Model:  "bge-small-en-v1.5-q8_0",
+		Download: &adminstream.AIDownloadStatus{
+			JobID:           "job_dl_1",
+			ModelID:         "bge-small-en-v1.5-q8",
+			Stage:           "downloading",
+			BytesDownloaded: 1024,
+			TotalBytes:      4096,
+		},
+		UpdatedAt: fc.Now().UTC(),
+	})
+	f, err = readNextFrame(t, br)
+	if err != nil {
+		t.Fatalf("read ai.status frame: %v", err)
+	}
+	if f.Event != adminstream.EventAIStatus {
+		t.Fatalf("ai.status event = %q, want %q", f.Event, adminstream.EventAIStatus)
+	}
+	var gotAI adminstream.AIStatusEvent
+	if err := json.Unmarshal([]byte(f.Data), &gotAI); err != nil {
+		t.Fatalf("unmarshal ai.status: %v", err)
+	}
+	if gotAI.Reason != "download" || gotAI.Download == nil || gotAI.Download.ModelID != "bge-small-en-v1.5-q8" || gotAI.Download.BytesDownloaded != 1024 || gotAI.Download.TotalBytes != 4096 {
+		t.Fatalf("unexpected ai.status payload: %+v", gotAI)
+	}
+
 	// 3. Advance fake clock to trigger keepalive ping.
 	fc.Advance(10 * time.Second)
 	f, err = readNextFrame(t, br)

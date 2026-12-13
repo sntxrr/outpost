@@ -578,3 +578,100 @@ func TestAIExternalClientDynamicPrivateOriginsAndKeepAlive(t *testing.T) {
 		t.Fatalf("Policy.Client unapproved ollama error = %v, want ErrDestination", err)
 	}
 }
+
+func TestClassifyAIDestinationBlock(t *testing.T) {
+	t.Parallel()
+
+	netHook := Network{
+		LookupIP: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			switch host {
+			case "ollama.lan.example.":
+				return []netip.Addr{netip.MustParseAddr("10.0.0.15")}, nil
+			case "tailscale.lan.example.":
+				return []netip.Addr{netip.MustParseAddr("100.64.1.2")}, nil
+			case "meta.example.":
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			case "mixed.example.":
+				return []netip.Addr{netip.MustParseAddr("10.0.0.15"), netip.MustParseAddr("169.254.169.254")}, nil
+			case "api.example.com.":
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			default:
+				return nil, errors.New("not found")
+			}
+		},
+	}
+
+	unapproved := Policy{Network: netHook}
+	approved := Policy{PrivateOrigins: []string{"http://ollama:11434", "http://ollama.lan.example:11434"}, Network: netHook}
+
+	cases := []struct {
+		name             string
+		raw              string
+		hasKey           bool
+		policy           Policy
+		wantPrivBlocked  bool
+		wantInsecureHTTP bool
+		wantOrigin       string
+	}{
+		{
+			name:            "unapproved single-label Docker host",
+			raw:             "http://ollama:11434/v1",
+			policy:          unapproved,
+			wantPrivBlocked: true,
+			wantOrigin:      "http://ollama:11434",
+		},
+		{
+			name:            "unapproved LAN DNS resolving to RFC1918",
+			raw:             "http://ollama.lan.example:11434",
+			hasKey:          true,
+			policy:          unapproved,
+			wantPrivBlocked: true,
+			wantOrigin:      "http://ollama.lan.example:11434",
+		},
+		{
+			name:            "unapproved Tailscale CGNAT DNS",
+			raw:             "https://tailscale.lan.example:8443",
+			policy:          unapproved,
+			wantPrivBlocked: true,
+			wantOrigin:      "https://tailscale.lan.example:8443",
+		},
+		{
+			name:   "already approved origin is not reported as needing approval",
+			raw:    "http://ollama:11434",
+			policy: approved,
+		},
+		{
+			name:   "cloud metadata IP cannot be approved",
+			raw:    "https://meta.example",
+			policy: unapproved,
+		},
+		{
+			name:   "mixed private and metadata IP cannot be approved",
+			raw:    "https://mixed.example",
+			policy: unapproved,
+		},
+		{
+			name:             "plain HTTP with API key to public host",
+			raw:              "http://api.example.com/v1",
+			hasKey:           true,
+			policy:           unapproved,
+			wantInsecureHTTP: true,
+		},
+		{
+			name:   "raw private IP literal cannot be approved",
+			raw:    "http://192.168.1.50:11434",
+			policy: unapproved,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			priv, insecure, origin := ClassifyAIDestinationBlock(t.Context(), tc.raw, tc.hasKey, tc.policy)
+			if priv != tc.wantPrivBlocked || insecure != tc.wantInsecureHTTP || origin != tc.wantOrigin {
+				t.Fatalf("ClassifyAIDestinationBlock(%q) = (priv=%v, insecure=%v, origin=%q), want (%v, %v, %q)",
+					tc.raw, priv, insecure, origin, tc.wantPrivBlocked, tc.wantInsecureHTTP, tc.wantOrigin)
+			}
+		})
+	}
+}

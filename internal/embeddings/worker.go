@@ -92,34 +92,77 @@ func summarizeJobError(err error, fallback string) error {
 	return errors.New(logging.SummarizeError(err.Error(), fallback))
 }
 
+func (s *Service) staleGenerationResult(rc jobs.RunContext) error {
+	if rc.CancelRequested != nil && rc.CancelRequested() {
+		return jobs.ErrJobCancelled
+	}
+	// Never mark an interrupted or superseded job as succeeded when no explicit
+	// cancel request arrived (for example during Service.Close or a race before
+	// RequestCancelActiveByKinds commits). Deferring returns it cleanly to
+	// queued so it remains resumable on restart or is immediately cancelled by
+	// Reconfigure's second cancel pass.
+	return jobs.Defer(s.deferDelay, func() bool { return true })
+}
+
 // ensureWriteTargetIndex returns the index generation that background indexing
-// (dirty-item drain or backfill) should write into for s.model.
+// (dirty-item drain or backfill) should write into for snap.model.
 //
 // Rules:
-//   - If an active index exists with model == s.model (and matching verified
+//   - If an active index exists with model == snap.model (and matching verified
 //     dimensions if already known), write directly into that active index.
-//   - Else if a building index exists with model == s.model, write into it.
+//   - Else if a building index exists with model == snap.model, write into it.
 //   - Else probe the live endpoint to discover vector dimensions and create a
 //     new building index via EnsureBuildingIndex.
 //
 // Model-switch safety: when an active index exists for an older model A and
-// s.model is B, this returns (or creates) a building index for B while leaving
-// active index A untouched. Only the backfill coordinator promotes a building
-// index to active once backfill completes.
-func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext, client *Client) (Index, error) {
+// snap.model is B, this returns (or creates) a building index for B while
+// leaving active index A untouched. Only the backfill coordinator promotes a
+// building index to active once backfill completes.
+func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext, snap runtimeSnapshot, client *Client) (Index, error) {
+	if !s.isGenerationCurrent(snap.generation) {
+		return Index{}, errStaleGeneration
+	}
 	if err := renewLease(ctx, rc); err != nil {
 		return Index{}, err
 	}
 
 	s.mu.RLock()
+	if s.closed || s.generation != snap.generation {
+		s.mu.RUnlock()
+		return Index{}, errStaleGeneration
+	}
 	verifiedDims := s.verifiedDims
+	needsDimProbe := s.needsDimProbe
 	s.mu.RUnlock()
+
+	if needsDimProbe && verifiedDims <= 0 {
+		probed, err := client.Probe(ctx)
+		if err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return Index{}, errStaleGeneration
+			}
+			return Index{}, err
+		}
+		if !s.isGenerationCurrent(snap.generation) {
+			return Index{}, errStaleGeneration
+		}
+		if err := renewLease(ctx, rc); err != nil {
+			return Index{}, err
+		}
+		verifiedDims = probed
+		s.mu.Lock()
+		if s.generation == snap.generation {
+			s.verifiedDims = probed
+			s.needsDimProbe = false
+		}
+		s.mu.Unlock()
+	}
 
 	active, hasActive, err := s.store.GetActiveIndex(ctx)
 	if err != nil {
 		return Index{}, err
 	}
-	if hasActive && active.Model == s.model && active.Quantization == QuantizationFloat32 {
+	if hasActive && snap.indexMatches(active) {
 		if verifiedDims == 0 || active.Dimensions == verifiedDims {
 			return active, nil
 		}
@@ -130,8 +173,11 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 		return Index{}, err
 	}
 	for _, idx := range indexes {
-		if idx.Status == IndexStatusBuilding && idx.Model == s.model && idx.Quantization == QuantizationFloat32 {
+		if idx.Status == IndexStatusBuilding && snap.indexMatches(idx) {
 			if verifiedDims == 0 || idx.Dimensions == verifiedDims {
+				if !s.isGenerationCurrent(snap.generation) {
+					return Index{}, errStaleGeneration
+				}
 				if err := s.store.EnsureVecTableAndTrigger(ctx, idx.ID); err != nil {
 					return Index{}, err
 				}
@@ -144,21 +190,34 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 	if dims <= 0 {
 		probed, err := client.Probe(ctx)
 		if err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return Index{}, errStaleGeneration
+			}
 			return Index{}, err
+		}
+		if !s.isGenerationCurrent(snap.generation) {
+			return Index{}, errStaleGeneration
 		}
 		if err := renewLease(ctx, rc); err != nil {
 			return Index{}, err
 		}
 		dims = probed
 		s.mu.Lock()
-		s.verifiedDims = dims
+		if s.generation == snap.generation {
+			s.verifiedDims = dims
+			s.needsDimProbe = false
+		}
 		s.mu.Unlock()
 	}
 
+	if !s.isGenerationCurrent(snap.generation) {
+		return Index{}, errStaleGeneration
+	}
+
 	idx, _, err := s.store.EnsureBuildingIndex(ctx, IndexSpec{
-		Model:           s.model,
+		Model:           snap.model,
 		Dimensions:      dims,
-		SimilarityFloor: DefaultIndexSimilarityFloor,
+		SimilarityFloor: snap.profile.SimilarityFloor,
 	})
 	if err != nil {
 		return Index{}, err
@@ -177,6 +236,7 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 func (s *Service) processItemBatch(
 	ctx context.Context,
 	rc jobs.RunContext,
+	snap runtimeSnapshot,
 	client *Client,
 	targetIndex Index,
 	items []workItem,
@@ -189,11 +249,17 @@ func (s *Service) processItemBatch(
 
 	prepared := make([]preparedItem, 0, len(items))
 	for _, it := range items {
+		if !s.isGenerationCurrent(snap.generation) {
+			return outcome, errStaleGeneration
+		}
 		if isCancelled(ctx, rc) {
 			return outcome, jobs.ErrJobCancelled
 		}
 		outcome.attempted++
-		p := s.prepareWorkItem(ctx, targetIndex, it)
+		p := s.prepareWorkItem(ctx, snap, targetIndex, it)
+		if errors.Is(p.failedErr, errStaleGeneration) || !s.isGenerationCurrent(snap.generation) {
+			return outcome, errStaleGeneration
+		}
 		if p.failedErr != nil {
 			outcome.failed++
 			if isDirty {
@@ -260,6 +326,9 @@ func (s *Service) processItemBatch(
 	}
 
 	for start := 0; start < len(slots); start += s.maxChunksPerRequest {
+		if !s.isGenerationCurrent(snap.generation) {
+			return outcome, errStaleGeneration
+		}
 		if isCancelled(ctx, rc) {
 			return outcome, jobs.ErrJobCancelled
 		}
@@ -276,6 +345,9 @@ func (s *Service) processItemBatch(
 
 		vecs, err := client.EmbedDocuments(ctx, texts)
 		if err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return outcome, errStaleGeneration
+			}
 			if isCancelled(ctx, rc) {
 				return outcome, jobs.ErrJobCancelled
 			}
@@ -284,6 +356,9 @@ func (s *Service) processItemBatch(
 				"chunk_count", len(texts),
 			)
 			return outcome, err
+		}
+		if !s.isGenerationCurrent(snap.generation) {
+			return outcome, errStaleGeneration
 		}
 		if err := renewLease(ctx, rc); err != nil {
 			return outcome, err
@@ -294,13 +369,18 @@ func (s *Service) processItemBatch(
 		for i, vec := range vecs {
 			if len(vec) != targetIndex.Dimensions {
 				s.mu.Lock()
-				s.verifiedDims = len(vec)
+				if s.generation == snap.generation {
+					s.verifiedDims = len(vec)
+				}
 				s.mu.Unlock()
+				if !s.isGenerationCurrent(snap.generation) {
+					return outcome, errStaleGeneration
+				}
 				if targetIndex.Status == IndexStatusActive && len(vec) > 0 {
 					_, _, _ = s.store.EnsureBuildingIndex(ctx, IndexSpec{
-						Model:           s.model,
+						Model:           snap.model,
 						Dimensions:      len(vec),
-						SimilarityFloor: DefaultIndexSimilarityFloor,
+						SimilarityFloor: snap.profile.SimilarityFloor,
 					})
 					_ = s.EnqueueBackfill(ctx)
 				}
@@ -313,14 +393,19 @@ func (s *Service) processItemBatch(
 			}
 		}
 		s.mu.Lock()
-		if s.verifiedDims == 0 {
+		if s.generation == snap.generation && s.verifiedDims == 0 {
 			s.verifiedDims = targetIndex.Dimensions
 		}
 		s.mu.Unlock()
 	}
 
-	// Persist each item's chunks and complete dirty rows (checking dirty_seq).
+	// Persist each item's chunks and complete dirty rows (checking generation
+	// and dirty_seq before every write).
+	profile := snap.profile
 	for i := range prepared {
+		if !s.isGenerationCurrent(snap.generation) {
+			return outcome, errStaleGeneration
+		}
 		if isCancelled(ctx, rc) {
 			return outcome, jobs.ErrJobCancelled
 		}
@@ -334,7 +419,10 @@ func (s *Service) processItemBatch(
 				Vector:      p.vectors[j],
 			}
 		}
-		if err := s.store.UpsertItemChunks(ctx, targetIndex.ID, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.contentHash, inputs); err != nil {
+		if err := s.store.upsertItemChunksWithProfile(ctx, &profile, targetIndex.ID, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.contentHash, inputs); err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return outcome, errStaleGeneration
+			}
 			outcome.failed++
 			s.logger.WarnContext(ctx, "failed to store item embeddings",
 				"item_kind", string(p.item.Kind),
@@ -369,8 +457,12 @@ func (s *Service) processItemBatch(
 	return outcome, nil
 }
 
-func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it workItem) preparedItem {
+func (s *Service) prepareWorkItem(ctx context.Context, snap runtimeSnapshot, targetIndex Index, it workItem) preparedItem {
 	p := preparedItem{item: it}
+	if !s.isGenerationCurrent(snap.generation) {
+		p.failedErr = errStaleGeneration
+		return p
+	}
 	prov, ok := s.providerFor(it.Kind)
 	if !ok {
 		p.failedErr = fmt.Errorf("%w: %s", ErrProviderNotRegistered, it.Kind)
@@ -379,11 +471,19 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 
 	text, eligible, err := prov.FetchText(ctx, it.WorkspaceID, it.ItemID)
 	if err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			p.failedErr = errStaleGeneration
+			return p
+		}
 		s.logger.WarnContext(ctx, "failed to fetch item text for embeddings",
 			"item_kind", string(it.Kind),
 			"error_summary", logging.SummarizeError(err.Error(), "fetch item text failed"),
 		)
 		p.failedErr = err
+		return p
+	}
+	if !s.isGenerationCurrent(snap.generation) {
+		p.failedErr = errStaleGeneration
 		return p
 	}
 	if !eligible {
@@ -395,8 +495,9 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 		return p
 	}
 
+	profile := snap.profile
 	normalized := normalizeDocumentText(text)
-	chunks := ChunkText(normalized, DefaultChunkOptions())
+	chunks := ChunkTextForProfile(profile, normalized)
 	if len(chunks) == 0 {
 		if err := s.store.PurgeItems(ctx, it.WorkspaceID, it.Kind, []string{it.ItemID}); err != nil {
 			p.failedErr = err
@@ -406,7 +507,7 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 		return p
 	}
 
-	contentHash := ContentHash(normalized)
+	contentHash := ContentHashForProfile(profile, normalized)
 	if ref, exists, err := s.store.GetItemRef(ctx, targetIndex.ID, it.WorkspaceID, it.Kind, it.ItemID); err != nil {
 		p.failedErr = err
 		return p
@@ -415,7 +516,11 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 		return p
 	}
 
-	if linked, err := s.store.LinkExistingContent(ctx, targetIndex.ID, it.WorkspaceID, it.Kind, it.ItemID, contentHash); err != nil {
+	if !s.isGenerationCurrent(snap.generation) {
+		p.failedErr = errStaleGeneration
+		return p
+	}
+	if linked, err := s.store.linkExistingContentWithProfile(ctx, &profile, targetIndex.ID, it.WorkspaceID, it.Kind, it.ItemID, contentHash); err != nil {
 		p.failedErr = err
 		return p
 	} else if linked {
@@ -446,32 +551,49 @@ func (s *Service) prepareWorkItem(ctx context.Context, targetIndex Index, it wor
 }
 
 func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) error {
-	if !s.enabled || s.isHelperStartFailed() {
-		return nil
-	}
 	if !s.tryAcquireWorker() {
 		return jobs.Defer(s.deferDelay, s.isWorkerBusy)
 	}
 	defer s.releaseWorker(JobKindBackfill)
 
-	if isCancelled(ctx, rc) {
+	snap := s.snapshot()
+	if !snap.enabled || snap.helperStartFailed || snap.closed {
+		return nil
+	}
+
+	workCtx, cancelWork := s.withGenerationCancel(ctx, snap)
+	defer cancelWork()
+
+	if !s.isGenerationCurrent(snap.generation) {
+		return s.staleGenerationResult(rc)
+	}
+	if isCancelled(workCtx, rc) {
 		return jobs.ErrJobCancelled
 	}
 
-	client, err := s.currentClient()
+	client, err := s.currentClientForSnapshot(snap)
 	if err != nil {
+		if errors.Is(err, errStaleGeneration) {
+			return s.staleGenerationResult(rc)
+		}
 		if errors.Is(err, ErrHelperNotReady) {
 			return jobs.Defer(s.deferDelay, s.isHelperNotReady)
 		}
 		return summarizeJobError(err, "embeddings client unavailable")
 	}
 
-	dirty, err := s.store.ListDirtyItems(ctx, s.batchSize)
+	dirty, err := s.store.ListDirtyItems(workCtx, s.batchSize)
 	if err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
 		return summarizeJobError(err, "list dirty embedding items failed")
 	}
 	if len(dirty) == 0 {
-		hasRemaining, err := s.completeDrainDirtyIfEmpty(ctx, rc, rc.Job.Progress)
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
+		hasRemaining, err := s.completeDrainDirtyIfEmpty(workCtx, rc, rc.Job.Progress)
 		if err != nil {
 			return summarizeJobError(err, "complete empty dirty embedding drain failed")
 		}
@@ -481,8 +603,11 @@ func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) e
 		return nil
 	}
 
-	targetIndex, err := s.ensureWriteTargetIndex(ctx, rc, client)
+	targetIndex, err := s.ensureWriteTargetIndex(workCtx, rc, snap, client)
 	if err != nil {
+		if errors.Is(err, errStaleGeneration) {
+			return s.staleGenerationResult(rc)
+		}
 		return summarizeJobError(err, "resolve embedding target index failed")
 	}
 
@@ -502,9 +627,15 @@ func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) e
 		}
 	}
 
-	outcome, err := s.processItemBatch(ctx, rc, client, targetIndex, work, true)
+	outcome, err := s.processItemBatch(workCtx, rc, snap, client, targetIndex, work, true)
 	if err != nil {
+		if errors.Is(err, errStaleGeneration) {
+			return s.staleGenerationResult(rc)
+		}
 		return summarizeJobError(err, "drain dirty embedding batch failed")
+	}
+	if !s.isGenerationCurrent(snap.generation) {
+		return s.staleGenerationResult(rc)
 	}
 
 	prog.Attempted += int64(outcome.attempted)
@@ -522,13 +653,19 @@ func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) e
 	// drain job inside the same SQLite write transaction so a concurrent edit +
 	// WakeDirtyWorker can never be swallowed by DedupeKey while the finished
 	// handler is waiting to mark the job succeeded.
-	hasRemaining, err := s.completeDrainDirtyIfEmpty(ctx, rc, progRaw)
+	hasRemaining, err := s.completeDrainDirtyIfEmpty(workCtx, rc, progRaw)
 	if err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			return s.staleGenerationResult(rc)
+		}
 		return summarizeJobError(err, "check remaining dirty embedding items failed")
 	}
 	if hasRemaining {
 		if rc.UpdateProgress != nil && len(progRaw) > 0 {
-			if uerr := rc.UpdateProgress(ctx, progRaw); uerr != nil {
+			if uerr := rc.UpdateProgress(workCtx, progRaw); uerr != nil {
+				if !s.isGenerationCurrent(snap.generation) {
+					return s.staleGenerationResult(rc)
+				}
 				return uerr
 			}
 		}

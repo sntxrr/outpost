@@ -196,7 +196,7 @@ Meaning-based search across Notes, Drive text/PDF files, and Email that blends `
 _Avoid_: AI search, neural search, vector-only search
 
 **Embedding Model**:
-The text-to-vector model that converts searchable chunks and queries into 32-bit float vectors (`float[768]` for the default EmbeddingGemma GGUF model), configured at boot time via `ai.embeddings.model_file` (built-in **AI Helper**) or `ai.embeddings.url` + `ai.embeddings.model` (external OpenAI-compatible `/v1/embeddings` API). Stored vector indexes are tagged by model name, dimensions, and quantization so changing models rebuilds cleanly without mixing incompatible vectors.
+The text-to-vector model that converts searchable chunks and queries into 32-bit float vectors (`float[768]` for the default EmbeddingGemma GGUF model), configured as live runtime operational settings in SQLite via the Admin UI (with `OUTPOST_AI_EMBEDDINGS_*` environment variables and `outpost.toml` taking precedence and locking managed fields) using `ai.embeddings.model_file` (built-in **AI Helper**, with optional CPU thread cap `ai.embeddings.threads`) or `ai.embeddings.url` + `ai.embeddings.model` (external OpenAI-compatible `/v1/embeddings` API, with optional Instance-DEK-encrypted `ai.embeddings.api_key`). Stored vector indexes are tagged by model name, dimensions, and quantization so changing models rebuilds cleanly without mixing incompatible vectors.
 _Avoid_: LLM, chat model, language model
 
 **AI Helper**:

@@ -226,6 +226,29 @@ func (p *mailEmbeddingsProvider) HasUnembeddedItems(ctx context.Context, indexID
 	return false, nil
 }
 
+// CountEligibleItems returns the privacy-safe SQL candidate count of non-draft
+// cached mail messages across all Workspaces matching ListBackfillBatch
+// (excluding drafts, Drafts folders, headers-only, and ASCII-empty rows; rare
+// non-ASCII-whitespace-only rows are filtered during FetchText).
+func (p *mailEmbeddingsProvider) CountEligibleItems(ctx context.Context) (int64, error) {
+	if p == nil || p.store == nil {
+		return 0, nil
+	}
+	var count int64
+	err := p.store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM mail_messages m
+		JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+		WHERE m.is_draft = 0
+		  AND f.role <> 'drafts'
+		  AND `+mailEmbeddingsEligibleTextSQL,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("mail: count eligible messages: %w", err)
+	}
+	return count, nil
+}
+
 func formatMailEmbeddingText(subject, textBody, snippet string) (string, bool) {
 	return embeddings.FormatMailEmbeddingText(subject, textBody, snippet)
 }

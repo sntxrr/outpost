@@ -21,17 +21,20 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
+	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 var (
-	ErrValidation      = errors.New("validation failed")
-	ErrNotFound        = errors.New("resource not found")
-	ErrIfMatchRequired = errors.New("If-Match header is required")
+	ErrValidation         = errors.New("validation failed")
+	ErrNotFound           = errors.New("resource not found")
+	ErrIfMatchRequired    = errors.New("If-Match header is required")
+	ErrServiceUnavailable = errors.New("service unavailable")
 )
 
 // DriveStorage is the narrow Drive seam operational settings uses to validate
@@ -51,33 +54,39 @@ type Mailer interface {
 
 // Options configures the Instance operational settings Service.
 type Options struct {
-	Store             *db.Store
-	Crypto            *crypto.Service
-	Drive             DriveStorage
-	Clock             clock.Clock
-	Config            func() *config.Config
-	ApplyConfig       func(*config.Config)
-	Logger            *slog.Logger
-	AuthorizeMutation httpx.AuthorizeMutationFunc
-	OnWorkspaceChange func(wsync.Change)
-	Mailer            Mailer
+	Store                   *db.Store
+	Crypto                  *crypto.Service
+	Drive                   DriveStorage
+	Clock                   clock.Clock
+	Config                  func() *config.Config
+	ApplyConfig             func(*config.Config)
+	ApplyAIEmbeddingsConfig func(context.Context, *config.Config, embeddings.ReconfigureOptions) error
+	Embeddings              func() *embeddings.Service
+	ProviderNetwork         outbound.Network
+	Logger                  *slog.Logger
+	AuthorizeMutation       httpx.AuthorizeMutationFunc
+	OnWorkspaceChange       func(wsync.Change)
+	Mailer                  Mailer
 }
 
 // Service coordinates Instance operational settings, User preferences, storage
 // usage accounting, and storage threshold warning notifications.
 type Service struct {
-	store             *db.Store
-	crypto            *crypto.Service
-	drive             DriveStorage
-	clock             clock.Clock
-	cfgFn             func() *config.Config
-	applyConfig       func(*config.Config)
-	logger            *slog.Logger
-	authorize         httpx.AuthorizeMutationFunc
-	onWorkspaceChange func(wsync.Change)
-	mailer            Mailer
-	jobs              atomic.Pointer[jobs.Manager]
-	settingsMu        sync.Mutex
+	store                   *db.Store
+	crypto                  *crypto.Service
+	drive                   DriveStorage
+	clock                   clock.Clock
+	cfgFn                   func() *config.Config
+	applyConfig             func(*config.Config)
+	applyAIEmbeddingsConfig func(context.Context, *config.Config, embeddings.ReconfigureOptions) error
+	embeddingsFn            func() *embeddings.Service
+	providerNetwork         outbound.Network
+	logger                  *slog.Logger
+	authorize               httpx.AuthorizeMutationFunc
+	onWorkspaceChange       func(wsync.Change)
+	mailer                  Mailer
+	jobs                    atomic.Pointer[jobs.Manager]
+	settingsMu              sync.Mutex
 }
 
 // NewService constructs a settings Service.
@@ -108,16 +117,19 @@ func NewService(opts Options) (*Service, error) {
 		cfgFn = func() *config.Config { return defCfg }
 	}
 	return &Service{
-		store:             opts.Store,
-		crypto:            opts.Crypto,
-		drive:             opts.Drive,
-		clock:             clk,
-		cfgFn:             cfgFn,
-		applyConfig:       opts.ApplyConfig,
-		logger:            logger,
-		authorize:         opts.AuthorizeMutation,
-		onWorkspaceChange: opts.OnWorkspaceChange,
-		mailer:            opts.Mailer,
+		store:                   opts.Store,
+		crypto:                  opts.Crypto,
+		drive:                   opts.Drive,
+		clock:                   clk,
+		cfgFn:                   cfgFn,
+		applyConfig:             opts.ApplyConfig,
+		applyAIEmbeddingsConfig: opts.ApplyAIEmbeddingsConfig,
+		embeddingsFn:            opts.Embeddings,
+		providerNetwork:         opts.ProviderNetwork,
+		logger:                  logger,
+		authorize:               opts.AuthorizeMutation,
+		onWorkspaceChange:       opts.OnWorkspaceChange,
+		mailer:                  opts.Mailer,
 	}, nil
 }
 

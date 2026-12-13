@@ -218,6 +218,23 @@ func (p *noteEmbeddingsProvider) HasUnembeddedItems(ctx context.Context, indexID
 	return true, nil
 }
 
+func (p *noteEmbeddingsProvider) CountEligibleItems(ctx context.Context) (int64, error) {
+	if !p.svc.noteMetadataEnabled || !p.svc.noteSearchEnabled {
+		return 0, nil
+	}
+	var count int64
+	err := p.svc.store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM indexed_note_metadata AS m
+		JOIN notes_fts_entries AS e
+		  ON e.workspace_id = m.workspace_id AND e.item_id = m.item_id
+	`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("drive embeddings: count eligible notes: %w", err)
+	}
+	return count, nil
+}
+
 // markNoteEmbeddingDirtyTx records a dirty Note inside the caller's SQLite
 // write transaction only when embeddings are enabled. Disabled installs write
 // zero dirty rows.

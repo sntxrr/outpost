@@ -488,8 +488,12 @@ func TestDriveEmbeddingsResumableBackfillAndCancellation(t *testing.T) {
 		t.Fatalf("disabled seed instance wrote %d dirty rows, want 0", got)
 	}
 
-	// Verify provider ListBackfillBatch & HasUnembeddedItems directly before restart.
+	// Verify provider ListBackfillBatch, HasUnembeddedItems, and CountEligibleItems directly before restart.
 	prov := seed.TI.Instance.Drive().DriveEmbeddingsProvider()
+	eligibleCount, err := prov.CountEligibleItems(ctx)
+	if err != nil || eligibleCount != 3 {
+		t.Fatalf("CountEligibleItems() = (%d, %v), want (3, nil)", eligibleCount, err)
+	}
 	hasUnembedded, err := prov.HasUnembeddedItems(ctx, 0)
 	if err != nil || !hasUnembedded {
 		t.Fatalf("HasUnembeddedItems(0) = (%v, %v), want (true, nil)", hasUnembedded, err)

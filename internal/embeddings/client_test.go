@@ -385,3 +385,103 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+func TestClientModelAwareQueryAndDocumentFormatting(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		model     string
+		profile   *embeddings.ModelProfile
+		wantQuery string
+		wantDoc   string
+	}{
+		{
+			name:      "embeddinggemma",
+			model:     "embeddinggemma-300M-Q8_0",
+			wantQuery: "task: search result | query: quarterly budget",
+			wantDoc:   "Q3 budget notes",
+		},
+		{
+			name:      "nomic external",
+			model:     "nomic-embed-text:latest",
+			wantQuery: "search_query: quarterly budget",
+			wantDoc:   "search_document: Q3 budget notes",
+		},
+		{
+			name:      "bge-small",
+			model:     "bge-small-en-v1.5-q8_0",
+			wantQuery: "Represent this sentence for searching relevant passages: quarterly budget",
+			wantDoc:   "Q3 budget notes",
+		},
+		{
+			name:      "all-minilm",
+			model:     "all-MiniLM-L6-v2-Q8_0",
+			wantQuery: "quarterly budget",
+			wantDoc:   "Q3 budget notes",
+		},
+		{
+			name:      "explicit profile override wins over custom alias",
+			model:     "my-custom-alias",
+			profile:   func() *embeddings.ModelProfile { p := embeddings.ResolveModelProfile("nomic-embed-text-v1.5.Q8_0.gguf"); return &p }(),
+			wantQuery: "search_query: quarterly budget",
+			wantDoc:   "search_document: Q3 budget notes",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var inputs [][]string
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct {
+					Input []string `json:"input"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				inputs = append(inputs, payload.Input)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"index": 0, "embedding": []float32{0.5, 0.5}}},
+				})
+			}))
+			t.Cleanup(srv.Close)
+
+			c, err := embeddings.NewClient(embeddings.ClientOptions{
+				BaseURL: srv.URL,
+				Model:   tc.model,
+				Profile: tc.profile,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			t.Cleanup(c.CloseIdleConnections)
+
+			if _, err := c.EmbedQuery(t.Context(), "quarterly budget"); err != nil {
+				t.Fatalf("EmbedQuery: %v", err)
+			}
+			if _, err := c.EmbedDocuments(t.Context(), []string{"Q3 budget notes"}); err != nil {
+				t.Fatalf("EmbedDocuments: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(inputs) != 2 {
+				t.Fatalf("captured %d calls, want 2", len(inputs))
+			}
+			if inputs[0][0] != tc.wantQuery {
+				t.Errorf("query input = %q, want %q", inputs[0][0], tc.wantQuery)
+			}
+			if inputs[1][0] != tc.wantDoc {
+				t.Errorf("document input = %q, want %q", inputs[1][0], tc.wantDoc)
+			}
+		})
+	}
+}

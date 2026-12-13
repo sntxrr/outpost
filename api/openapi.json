@@ -1,6 +1,372 @@
 {
   "components": {
     "schemas": {
+      "AIEmbeddingsFieldMeta": {
+        "additionalProperties": false,
+        "properties": {
+          "locked": {
+            "description": "True when overridden by an environment variable or outpost.toml and locked against live Admin edits.",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Precedence layer providing the effective value.",
+            "enum": [
+              "env",
+              "toml",
+              "db",
+              "default"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "locked"
+        ],
+        "type": "object"
+      },
+      "AIEmbeddingsPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "description": "Optional Bearer API key for an external endpoint. Encrypted under the Instance key when saved.",
+            "maxLength": 4096,
+            "type": "string",
+            "writeOnly": true
+          },
+          "clear_api_key": {
+            "description": "When true, removes any DB-stored external embeddings API key.",
+            "type": "boolean"
+          },
+          "clear_vectors": {
+            "description": "When turning semantic search off, also delete all stored embedding indexes and vectors to reclaim space.",
+            "type": "boolean"
+          },
+          "confirm_model_switch": {
+            "description": "Must be true when switching away from an existing active indexed embedding model.",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "Target semantic search mode. Omit to keep the current mode when updating fields such as threads or api_key.",
+            "enum": [
+              "disabled",
+              "built_in",
+              "external"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "Model name sent to /v1/embeddings (required for external endpoints; optional override in built-in mode).",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "model_file": {
+            "description": "GGUF model file path for the built-in AI helper (relative to \u003cdata.dir\u003e/models or absolute).",
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "threads": {
+            "description": "CPU thread cap for the built-in AI helper (0 = auto).",
+            "format": "int64",
+            "maximum": 256,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "Base URL of an external OpenAI-compatible embeddings endpoint.",
+            "maxLength": 2048,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AIEmbeddingsResource": {
+        "additionalProperties": false,
+        "properties": {
+          "catalog": {
+            "description": "Curated built-in GGUF embedding model catalog.",
+            "items": {
+              "$ref": "#/components/schemas/CatalogModel"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "installed_models": {
+            "description": "Local .gguf model files currently installed directly inside \u003cdata.dir\u003e/models.",
+            "items": {
+              "$ref": "#/components/schemas/InstalledModel"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "settings": {
+            "$ref": "#/components/schemas/AIEmbeddingsSettingsView",
+            "description": "Effective semantic search embeddings settings and per-field config lock metadata."
+          },
+          "status": {
+            "$ref": "#/components/schemas/StatusSnapshot",
+            "description": "Live embeddings runtime status, helper availability, index metadata, backfill progress, active model download status, and aggregate eligible item counts."
+          }
+        },
+        "required": [
+          "settings",
+          "status",
+          "catalog",
+          "installed_models"
+        ],
+        "type": "object"
+      },
+      "AIEmbeddingsSettingsView": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key_set": {
+            "description": "True when an external API key is configured. The plaintext key is never returned.",
+            "type": "boolean"
+          },
+          "effective_model": {
+            "description": "Effective embedding model name sent to /v1/embeddings (derived from model_file stem in built-in mode when model is unset).",
+            "type": "string"
+          },
+          "managed_fields": {
+            "description": "Field names overridden by OUTPOST_AI_EMBEDDINGS_* environment variables or outpost.toml.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "mode": {
+            "description": "Effective semantic search embeddings mode.",
+            "enum": [
+              "disabled",
+              "built_in",
+              "external"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "Configured embedding model name (empty in built-in mode when derived from model_file).",
+            "type": "string"
+          },
+          "model_file": {
+            "description": "Effective built-in GGUF model file path (relative to \u003cdata.dir\u003e/models or absolute).",
+            "type": "string"
+          },
+          "sources": {
+            "$ref": "#/components/schemas/AIEmbeddingsSources",
+            "description": "Per-field configuration source and lock status."
+          },
+          "threads": {
+            "description": "Configured CPU thread cap for the built-in AI helper (0 = auto).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "description": "Effective external OpenAI-compatible embeddings base URL.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "url",
+          "model_file",
+          "model",
+          "effective_model",
+          "threads",
+          "api_key_set",
+          "sources",
+          "managed_fields"
+        ],
+        "type": "object"
+      },
+      "AIEmbeddingsSources": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "$ref": "#/components/schemas/AIEmbeddingsFieldMeta"
+          },
+          "model": {
+            "$ref": "#/components/schemas/AIEmbeddingsFieldMeta"
+          },
+          "model_file": {
+            "$ref": "#/components/schemas/AIEmbeddingsFieldMeta"
+          },
+          "threads": {
+            "$ref": "#/components/schemas/AIEmbeddingsFieldMeta"
+          },
+          "url": {
+            "$ref": "#/components/schemas/AIEmbeddingsFieldMeta"
+          }
+        },
+        "required": [
+          "url",
+          "model_file",
+          "model",
+          "api_key",
+          "threads"
+        ],
+        "type": "object"
+      },
+      "AIEmbeddingsTestRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "description": "Optional Bearer API key for this probe (never persisted).",
+            "maxLength": 4096,
+            "type": "string",
+            "writeOnly": true
+          },
+          "clear_api_key": {
+            "description": "When true, probes without sending any saved API key.",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "Mode to test. Omit to infer from url/model_file or test the currently configured mode.",
+            "enum": [
+              "built_in",
+              "external"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "Model name sent to /v1/embeddings. Defaults to the saved model when omitted.",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "model_file": {
+            "description": "Built-in GGUF model file path to validate. Defaults to the saved model_file when omitted.",
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "url": {
+            "description": "External endpoint base URL to probe. Defaults to the saved URL when omitted.",
+            "maxLength": 2048,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AIEmbeddingsTestResult": {
+        "additionalProperties": false,
+        "properties": {
+          "dimensions": {
+            "description": "Vector dimensions returned by the probe.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "error": {
+            "description": "Plain-English failure summary when ok is false.",
+            "type": "string"
+          },
+          "error_code": {
+            "description": "Machine-readable error code when ok is false.",
+            "type": "string"
+          },
+          "host": {
+            "description": "Target hostname (used for privacy warnings and private-origin guidance).",
+            "type": "string"
+          },
+          "latency_ms": {
+            "description": "Round-trip probe latency in milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "mode": {
+            "description": "Mode that was tested.",
+            "enum": [
+              "built_in",
+              "external"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "Effective model name that was tested.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "True when the embeddings probe succeeded.",
+            "type": "boolean"
+          },
+          "private_origin": {
+            "description": "Normalized origin (scheme://host[:port]) to approve in Connected accounts -\u003e Servers on your own network when private_origin_blocked is true.",
+            "type": "string"
+          },
+          "private_origin_blocked": {
+            "description": "True when Option B outbound policy blocked an unapproved private LAN or Docker origin.",
+            "type": "boolean"
+          },
+          "remote_public_host": {
+            "description": "True when the target external URL sends Note, Drive, and Email text to a public remote host outside loopback and private networks.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "mode",
+          "latency_ms",
+          "remote_public_host",
+          "private_origin_blocked"
+        ],
+        "type": "object"
+      },
+      "AIModelDownloadRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "accept_license": {
+            "description": "Must be true for curated models that require explicit license acceptance (such as EmbeddingGemma).",
+            "type": "boolean"
+          },
+          "model_id": {
+            "description": "Curated catalog model identifier to download.",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id"
+        ],
+        "type": "object"
+      },
+      "AIModelDownloadResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "filename": {
+            "description": "Target GGUF filename inside \u003cdata.dir\u003e/models.",
+            "type": "string"
+          },
+          "job_id": {
+            "description": "Background job ID for maintenance.download_ai_model.",
+            "type": "string"
+          },
+          "model_id": {
+            "description": "Canonical curated catalog model identifier.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Background job status (queued or running).",
+            "type": "string"
+          },
+          "total_bytes": {
+            "description": "Expected model file size in bytes.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id",
+          "model_id",
+          "filename",
+          "status",
+          "total_bytes"
+        ],
+        "type": "object"
+      },
       "Address": {
         "additionalProperties": false,
         "properties": {
@@ -538,7 +904,7 @@
         "type": "object"
       },
       "AdminEventEnvelope": {
-        "description": "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, auth.expired).",
+        "description": "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, ai.status, auth.expired).",
         "oneOf": [
           {
             "$ref": "#/components/schemas/LogEntry"
@@ -1237,6 +1603,61 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "BackfillStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "completed_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "current_kind": {
+            "type": "string"
+          },
+          "embedded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "index_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "processed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "total_eligible": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "processed",
+          "embedded",
+          "skipped",
+          "failed"
+        ],
         "type": "object"
       },
       "BirthdayOccurrence": {
@@ -2316,6 +2737,89 @@
           "limits",
           "features",
           "drive"
+        ],
+        "type": "object"
+      },
+      "CatalogModel": {
+        "additionalProperties": false,
+        "properties": {
+          "commit_sha": {
+            "type": "string"
+          },
+          "context_tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dimensions": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "download_url": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "license_name": {
+            "type": "string"
+          },
+          "license_url": {
+            "type": "string"
+          },
+          "prohibited_use_url": {
+            "type": "string"
+          },
+          "quantization": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "requires_license_acceptance": {
+            "type": "boolean"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "similarity_floor": {
+            "format": "double",
+            "type": "number"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tier": {
+            "type": "string"
+          },
+          "tier_label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "display_name",
+          "quantization",
+          "tier",
+          "tier_label",
+          "filename",
+          "repo",
+          "commit_sha",
+          "download_url",
+          "size_bytes",
+          "sha256",
+          "dimensions",
+          "context_tokens",
+          "similarity_floor",
+          "license_name",
+          "license_url",
+          "requires_license_acceptance"
         ],
         "type": "object"
       },
@@ -4884,6 +5388,44 @@
         },
         "type": "object"
       },
+      "DownloadStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_downloaded": {
+            "description": "Bytes downloaded so far.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "error": {
+            "description": "Redacted error summary when stage is failed.",
+            "type": "string"
+          },
+          "job_id": {
+            "description": "Opaque background job ID for maintenance.download_ai_model.",
+            "type": "string"
+          },
+          "model_id": {
+            "description": "Curated catalog model identifier.",
+            "type": "string"
+          },
+          "stage": {
+            "description": "Download stage (queued, downloading, verifying, ready, failed, cancelled).",
+            "type": "string"
+          },
+          "total_bytes": {
+            "description": "Expected total file size in bytes.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model_id",
+          "stage",
+          "bytes_downloaded",
+          "total_bytes"
+        ],
+        "type": "object"
+      },
       "DraftAttachmentRef": {
         "additionalProperties": false,
         "properties": {
@@ -5342,6 +5884,34 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "EligibleItemCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "drive": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "mail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "notes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "notes",
+          "drive",
+          "mail",
+          "total"
+        ],
         "type": "object"
       },
       "EmailDelivery": {
@@ -5817,6 +6387,53 @@
         ],
         "type": "object"
       },
+      "HelperRuntimeInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "configured_threads": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "effective_threads": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "host_cores": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "llama_server_found": {
+            "type": "boolean"
+          },
+          "prlimit_found": {
+            "type": "boolean"
+          },
+          "prlimit_required": {
+            "type": "boolean"
+          },
+          "restarts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "llama_server_found",
+          "prlimit_required",
+          "prlimit_found",
+          "host_cores",
+          "configured_threads",
+          "effective_threads",
+          "state",
+          "restarts"
+        ],
+        "type": "object"
+      },
       "HighlightSpan": {
         "additionalProperties": false,
         "properties": {
@@ -5912,6 +6529,65 @@
         ],
         "type": "object"
       },
+      "IndexStats": {
+        "additionalProperties": false,
+        "properties": {
+          "activated_at": {
+            "type": "string"
+          },
+          "approx_vector_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "chunk_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "dimensions": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "item_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "quantization": {
+            "type": "string"
+          },
+          "similarity_floor": {
+            "format": "double",
+            "type": "number"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "model",
+          "dimensions",
+          "quantization",
+          "similarity_floor",
+          "status",
+          "chunk_count",
+          "item_count",
+          "approx_vector_bytes"
+        ],
+        "type": "object"
+      },
       "InsertNoteTemplateInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -5942,6 +6618,34 @@
         },
         "required": [
           "content"
+        ],
+        "type": "object"
+      },
+      "InstalledModel": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "description": "True when this file is currently configured as the active built-in embedding model.",
+            "type": "boolean"
+          },
+          "catalog_model_id": {
+            "description": "Curated catalog model ID if this filename matches a curated catalog entry.",
+            "type": "string"
+          },
+          "filename": {
+            "description": "GGUF filename inside \u003cdata.dir\u003e/models.",
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "File size on disk in bytes.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "filename",
+          "size_bytes",
+          "active"
         ],
         "type": "object"
       },
@@ -15464,6 +16168,74 @@
         ],
         "type": "object"
       },
+      "StatusSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "active_index": {
+            "$ref": "#/components/schemas/IndexStats"
+          },
+          "backfill": {
+            "$ref": "#/components/schemas/BackfillStatus"
+          },
+          "building_index": {
+            "$ref": "#/components/schemas/IndexStats"
+          },
+          "download": {
+            "$ref": "#/components/schemas/DownloadStatus"
+          },
+          "eligible_items": {
+            "$ref": "#/components/schemas/EligibleItemCounts"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "helper": {
+            "$ref": "#/components/schemas/HelperRuntimeInfo"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "operational": {
+            "type": "boolean"
+          },
+          "pending_dirty_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "total_chunk_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_vector_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "enabled",
+          "operational",
+          "state",
+          "helper",
+          "total_chunk_count",
+          "total_vector_bytes",
+          "pending_dirty_count",
+          "eligible_items"
+        ],
+        "type": "object"
+      },
       "StepUpRequestBody": {
         "additionalProperties": false,
         "properties": {
@@ -21224,6 +21996,439 @@
         ]
       }
     },
+    "/api/v1/admin/ai/embeddings": {
+      "get": {
+        "operationId": "getAdminAIEmbeddings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AIEmbeddingsResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Get AI embeddings settings, runtime status, and model catalog",
+        "tags": [
+          "Administration"
+        ]
+      },
+      "patch": {
+        "operationId": "patchAdminAIEmbeddings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AIEmbeddingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AIEmbeddingsResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Update AI embeddings settings",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/embeddings/test": {
+      "post": {
+        "operationId": "testAdminAIEmbeddings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AIEmbeddingsTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AIEmbeddingsTestResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Test AI embeddings connection or built-in readiness",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/models/download": {
+      "post": {
+        "description": "Enqueues a single-concurrency background maintenance job (maintenance.download_ai_model) to download and SHA-256-verify a commit-pinned curated GGUF model into \u003cdata.dir\u003e/models. Returns 202 Accepted with the active job_id (deduplicating repeated requests for the same model and returning 409 Conflict when a different model download is already active).",
+        "operationId": "downloadAdminAIModel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AIModelDownloadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AIModelDownloadResponse"
+                }
+              }
+            },
+            "description": "Accepted",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Download a curated AI embedding model",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/models/{filename}": {
+      "delete": {
+        "description": "Deletes an unused regular .gguf file directly inside \u003cdata.dir\u003e/models after validating basename-only safety and symlink containment. Rejects active configured models and actively downloading models with 409 Conflict.",
+        "operationId": "deleteAdminAIModel",
+        "parameters": [
+          {
+            "description": "GGUF model filename directly inside \u003cdata.dir\u003e/models.",
+            "in": "path",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "description": "GGUF model filename directly inside \u003cdata.dir\u003e/models.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Delete an unused local AI GGUF model file",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
     "/api/v1/admin/audit-log": {
       "get": {
         "description": "Returns a keyset-paginated, read-only list of security and administration audit entries newest first, with optional action, actor, and date-range filters.",
@@ -21917,7 +23122,7 @@
     },
     "/api/v1/admin/events": {
       "get": {
-        "description": "Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, and backup.updated events plus ': ping' keepalives every 25s.",
+        "description": "Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, backup.updated events, and ai.status events plus ': ping' keepalives every 25s.",
         "operationId": "streamAdminEvents",
         "responses": {
           "200": {

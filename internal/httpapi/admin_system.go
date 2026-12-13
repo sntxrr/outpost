@@ -189,9 +189,12 @@ func registerAdminStreamOpenAPISchemas(api huma.API) {
 	authExpiredRef := registerNamedSchema[adminstream.AdminAuthExpiredEvent](reg, "AdminAuthExpiredEvent")
 	problemRef := reg.Schema(reflect.TypeFor[Problem](), true, "Problem")
 
+	// Keep ai.status and backup.updated documented in the description without
+	// expanding the v1.0.0 AdminEventEnvelope oneOf so oasdiff stays
+	// backward-compatible for strict OpenAPI 1.x clients.
 	reg.Map()["AdminEventEnvelope"] = &huma.Schema{
 		Title:       "AdminEventEnvelope",
-		Description: "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, auth.expired).",
+		Description: "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, ai.status, auth.expired).",
 		OneOf: []*huma.Schema{
 			logEntryRef,
 			overviewRef,
@@ -207,7 +210,7 @@ func registerAdminStreamOpenAPISchemas(api huma.API) {
 		Get: &huma.Operation{
 			OperationID: "streamAdminEvents",
 			Summary:     "Stream live Admin telemetry and log events via Server-Sent Events",
-			Description: "Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, and backup.updated events plus ': ping' keepalives every 25s.",
+			Description: "Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, backup.updated events, and ai.status events plus ': ping' keepalives every 25s.",
 			Tags:        []string{adminTag},
 			Security:    authenticatedSecurity,
 			Responses: map[string]*huma.Response{

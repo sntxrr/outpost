@@ -1,0 +1,553 @@
+@reference "../styles.css";
+
+@layer components.admin-ai {
+  .admin-ai {
+    @apply grid min-w-0 gap-6;
+    inline-size: 100%;
+  }
+
+  /* Card container structured so future MCP, Chat, and Background cards stack below cleanly. */
+  .admin-ai-card {
+    @apply grid min-w-0 content-start gap-5;
+    container-type: inline-size;
+  }
+
+  :root[data-surface="inset"] .admin-ai-card {
+    @apply rounded-xl p-5;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-ai-card {
+    @apply rounded-xl p-5;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="flat"] .admin-ai-card {
+    @apply p-0;
+    background: transparent;
+  }
+
+  :root[data-surface="flat"] .admin-ai-card + .admin-ai-card {
+    padding-block-start: 1.5rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .admin-ai-card-header {
+    @apply flex flex-wrap items-start justify-between gap-3;
+  }
+
+  .admin-ai-card-heading {
+    @apply grid min-w-0 gap-1;
+  }
+
+  .admin-ai-card-heading h2 {
+    @apply text-[1.15rem] font-semibold tracking-tight;
+  }
+
+  .admin-ai-card-heading p {
+    @apply text-sm;
+    color: var(--text-secondary);
+  }
+
+  /* Live status block inside the card. */
+  .admin-ai-status {
+    @apply grid min-w-0 gap-3.5 rounded-lg p-4;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-ai-status,
+  :root[data-surface="flat"] .admin-ai-status {
+    background: var(--bg-subtle);
+  }
+
+  .admin-ai-status-top {
+    @apply flex flex-wrap items-center justify-between gap-2;
+  }
+
+  .admin-ai-status-badges {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  .admin-ai-badge {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium;
+    background: var(--badge-bg);
+    color: var(--badge-text);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .admin-ai-badge[data-tone="ok"] {
+    color: var(--status-ok);
+    background: color-mix(in oklab, var(--status-ok) 12%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-ok) 35%, var(--border-hairline));
+  }
+
+  .admin-ai-badge[data-tone="warn"] {
+    color: var(--status-warn);
+    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-warn) 40%, var(--border-hairline));
+  }
+
+  .admin-ai-badge[data-tone="err"] {
+    color: var(--status-err);
+    background: color-mix(in oklab, var(--status-err) 12%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-err) 35%, var(--border-hairline));
+  }
+
+  .admin-ai-badge[data-tone="accent"] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--selection-border);
+  }
+
+  .admin-ai-lock-badge {
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-metrics {
+    @apply grid min-w-0 gap-3;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  }
+
+  .admin-ai-metric {
+    @apply grid min-w-0 content-start gap-0.5;
+  }
+
+  .admin-ai-metric dt {
+    @apply text-xs;
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-metric dd {
+    @apply min-w-0 text-sm font-medium tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-ai-metric small {
+    @apply block text-xs font-normal;
+    color: var(--text-secondary);
+  }
+
+  /* Native <progress> styling for backfill & model downloads. */
+  .admin-ai-progress-block {
+    @apply grid min-w-0 gap-1.5 rounded-md p-3;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-ai-progress-block,
+  :root[data-surface="flat"] .admin-ai-progress-block {
+    background: var(--bg-canvas);
+  }
+
+  .admin-ai-progress-header {
+    @apply flex flex-wrap items-center justify-between gap-2 text-xs;
+  }
+
+  .admin-ai-progress-header strong {
+    @apply font-medium;
+    color: var(--text-primary);
+  }
+
+  .admin-ai-progress-meta {
+    @apply tabular-nums;
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-progress {
+    inline-size: 100%;
+    block-size: 0.5rem;
+    accent-color: var(--accent);
+    border-radius: 999px;
+    overflow: clip;
+  }
+
+  .admin-ai-status-actions {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  /* Callouts & notices (non-alarmist info, warning, error). */
+  .admin-ai-notice {
+    @apply flex items-start gap-2.5 rounded-lg p-3 text-sm leading-relaxed;
+    background: var(--accent-soft);
+    border: 1px solid var(--selection-border);
+    color: var(--text-primary);
+  }
+
+  .admin-ai-notice > svg {
+    @apply mt-0.5 shrink-0;
+    color: var(--accent-text);
+  }
+
+  .admin-ai-notice[data-tone="warn"] {
+    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-warn) 45%, var(--border-hairline));
+  }
+
+  .admin-ai-notice[data-tone="warn"] > svg {
+    color: var(--status-warn);
+  }
+
+  .admin-ai-notice[data-tone="err"] {
+    background: color-mix(in oklab, var(--status-err) 10%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-err) 38%, var(--border-hairline));
+  }
+
+  .admin-ai-notice[data-tone="err"] > svg {
+    color: var(--status-err);
+  }
+
+  .admin-ai-notice[data-tone="ok"] {
+    background: color-mix(in oklab, var(--status-ok) 12%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-ok) 35%, var(--border-hairline));
+  }
+
+  .admin-ai-notice[data-tone="ok"] > svg {
+    color: var(--status-ok);
+  }
+
+  .admin-ai-notice-body {
+    @apply grid min-w-0 flex-1 gap-1;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-ai-notice-body p {
+    @apply m-0;
+  }
+
+  .admin-ai-notice-body a {
+    @apply inline-flex items-center gap-1 font-medium underline;
+    color: var(--accent-text);
+  }
+
+  .admin-ai-notice-body code {
+    @apply rounded px-1 py-0.5 font-mono text-xs;
+    background: var(--bg-code);
+  }
+
+  /* Configuration form. */
+  .admin-ai-form {
+    @apply grid min-w-0 gap-5;
+    max-inline-size: none;
+  }
+
+  .admin-ai-fieldset {
+    @apply grid min-w-0 gap-3 border-0 p-0;
+  }
+
+  .admin-ai-fieldset > legend {
+    @apply mb-1 flex flex-wrap items-center gap-2 text-sm font-semibold;
+    color: var(--text-primary);
+  }
+
+  .admin-ai-mode-grid {
+    @apply grid min-w-0 gap-2.5;
+    grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  }
+
+  .admin-ai-mode-option {
+    @apply flex cursor-pointer items-start gap-2.5 rounded-lg p-3 text-sm transition-colors;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+  }
+
+  .admin-ai-mode-option:has(input:checked) {
+    background: var(--selection-bg);
+    border-color: var(--selection-border);
+  }
+
+  .admin-ai-mode-option:has(input:disabled) {
+    @apply cursor-not-allowed opacity-65;
+  }
+
+  .admin-ai-mode-option:not(:has(input:disabled)):hover {
+    background: var(--bg-hover);
+  }
+
+  .admin-ai-mode-option:has(input:checked):not(:has(input:disabled)):hover {
+    background: var(--selection-bg);
+  }
+
+  .admin-ai-mode-option input {
+    @apply mt-0.5 shrink-0;
+    accent-color: var(--accent);
+  }
+
+  .admin-ai-mode-copy {
+    @apply grid min-w-0 gap-0.5;
+  }
+
+  .admin-ai-mode-copy strong {
+    @apply font-medium;
+  }
+
+  .admin-ai-mode-copy small {
+    @apply text-xs;
+    color: var(--text-secondary);
+  }
+
+  /* Built-in & external mode panels. */
+  .admin-ai-panel {
+    @apply grid min-w-0 gap-4 pt-4;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .admin-ai-subhead {
+    @apply grid min-w-0 gap-0.5;
+  }
+
+  .admin-ai-subhead h3 {
+    @apply text-sm font-semibold;
+  }
+
+  .admin-ai-subhead p {
+    @apply text-xs;
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-subhead code {
+    @apply rounded px-1 py-0.5 font-mono;
+    background: var(--bg-code);
+    color: var(--text-primary);
+  }
+
+  /* Curated model catalog list. */
+  .admin-ai-catalog {
+    @apply grid min-w-0 gap-2.5;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .admin-ai-catalog-item {
+    @apply grid min-w-0 gap-2.5 rounded-lg p-3.5;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-ai-catalog-item,
+  :root[data-surface="flat"] .admin-ai-catalog-item {
+    background: var(--bg-subtle);
+  }
+
+  .admin-ai-catalog-row {
+    @apply flex flex-wrap items-start justify-between gap-3;
+  }
+
+  .admin-ai-catalog-info {
+    @apply grid min-w-0 flex-1 gap-1;
+  }
+
+  .admin-ai-catalog-title {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  .admin-ai-catalog-title strong {
+    @apply text-sm font-semibold;
+  }
+
+  .admin-ai-catalog-meta {
+    @apply flex flex-wrap items-center gap-x-3 gap-y-1 text-xs;
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-catalog-meta a {
+    @apply inline-flex items-center gap-1 underline;
+    color: var(--accent-text);
+  }
+
+  .admin-ai-catalog-actions {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  /* Installed local .gguf files list. */
+  .admin-ai-installed {
+    @apply grid min-w-0 gap-2;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .admin-ai-installed-item {
+    @apply flex flex-wrap items-center justify-between gap-2.5 rounded-lg px-3.5 py-2.5;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-ai-installed-item,
+  :root[data-surface="flat"] .admin-ai-installed-item {
+    background: var(--bg-subtle);
+  }
+
+  .admin-ai-installed-item:has(input:checked) {
+    background: var(--selection-bg);
+    border-color: var(--selection-border);
+  }
+
+  .admin-ai-installed-choice {
+    @apply flex min-w-0 flex-1 cursor-pointer items-center gap-2.5;
+  }
+
+  .admin-ai-installed-choice input {
+    @apply shrink-0;
+    accent-color: var(--accent);
+  }
+
+  .admin-ai-installed-meta {
+    @apply grid min-w-0 gap-0.5;
+  }
+
+  .admin-ai-installed-name {
+    @apply flex flex-wrap items-center gap-2 font-mono text-xs font-medium;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-ai-installed-size {
+    @apply text-xs tabular-nums;
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-empty-models {
+    @apply rounded-lg p-3.5 text-sm;
+    background: var(--bg-canvas);
+    border: 1px dashed var(--border-strong);
+    color: var(--text-secondary);
+  }
+
+  .admin-ai-empty-models code {
+    @apply rounded px-1 py-0.5 font-mono text-xs;
+    background: var(--bg-code);
+    color: var(--text-primary);
+  }
+
+  /* External mode fields & actions. */
+  .admin-ai-field-header {
+    @apply flex flex-wrap items-center justify-between gap-2;
+  }
+
+  .admin-ai-external-fields {
+    @apply grid min-w-0 gap-3.5;
+  }
+
+  .admin-ai-key-group {
+    @apply grid min-w-0 gap-2;
+  }
+
+  .admin-ai-form-actions {
+    @apply flex flex-wrap items-center gap-2.5 pt-2;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  /* Native <dialog> modals following modern-web-guidance. */
+  dialog.admin-ai-dialog {
+    margin: auto;
+    padding: 0;
+    inline-size: min(32rem, calc(100% - 2rem));
+    max-block-size: 85dvh;
+    border-radius: 0.75rem;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-overlay);
+    overflow: clip;
+  }
+
+  dialog.admin-ai-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* MANDATORY (modern-web-guidance dialog): prevent page scroll under modal dialog. */
+  dialog.admin-ai-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.admin-ai-dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: var(--overlay-scrim);
+  }
+
+  .admin-ai-dialog-head {
+    @apply flex min-h-12 shrink-0 items-center justify-between gap-3 px-4 py-3;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  .admin-ai-dialog-head h2 {
+    @apply text-sm font-semibold;
+  }
+
+  .admin-ai-dialog-body {
+    @apply grid min-h-0 gap-3.5 overflow-y-auto p-4 text-sm leading-relaxed;
+    overscroll-behavior: contain;
+  }
+
+  .admin-ai-dialog-body p {
+    @apply m-0;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-ai-dialog-links {
+    @apply flex flex-wrap gap-3 text-sm;
+  }
+
+  .admin-ai-dialog-links a {
+    @apply inline-flex items-center gap-1 font-medium underline;
+    color: var(--accent-text);
+  }
+
+  .admin-ai-dialog-stats {
+    @apply grid gap-1 rounded-md p-3 text-xs;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .admin-ai-dialog-stats strong {
+    @apply font-semibold;
+    color: var(--text-primary);
+  }
+
+  .admin-ai-dialog-actions {
+    @apply flex flex-wrap items-center justify-end gap-2 px-4 py-3;
+    border-block-start: 1px solid var(--border-hairline);
+    background: var(--bg-elevated);
+  }
+
+  @container (inline-size < 30rem) {
+    .admin-ai-catalog-row {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .admin-ai-catalog-actions {
+      justify-content: flex-start;
+    }
+
+    .admin-ai-installed-item {
+      flex-direction: column;
+      align-items: stretch;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .admin-ai-mode-option {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    dialog.admin-ai-dialog,
+    .admin-ai-card,
+    .admin-ai-status,
+    .admin-ai-catalog-item,
+    .admin-ai-installed-item {
+      border: 1px solid CanvasText;
+    }
+  }
+}

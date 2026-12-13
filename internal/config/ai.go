@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -9,11 +10,22 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 )
 
+// ErrAIEmbeddingsCryptoUnavailable reports that a DB-stored ai.embeddings.api_key
+// cannot be decrypted because no crypto decryptor is available.
+var ErrAIEmbeddingsCryptoUnavailable = errors.New("crypto service unavailable to decrypt ai.embeddings.api_key")
+
 const (
 	AIEmbeddingsURLKey       = "ai.embeddings.url"
 	AIEmbeddingsModelFileKey = "ai.embeddings.model_file"
 	AIEmbeddingsModelKey     = "ai.embeddings.model"
 	AIEmbeddingsAPIKeyKey    = "ai.embeddings.api_key"
+	AIEmbeddingsThreadsKey   = "ai.embeddings.threads"
+
+	// AIEmbeddingsAPIKeyRecordID is the Instance DEK encryption record ID for ai.embeddings.api_key.
+	AIEmbeddingsAPIKeyRecordID = "instance_ai_embeddings"
+
+	// AIEmbeddingsMaxThreads is the maximum configurable CPU thread cap for the built-in AI helper.
+	AIEmbeddingsMaxThreads = 256
 )
 
 // AIEmbeddingsMode identifies how the Instance computes text embeddings.
@@ -31,13 +43,14 @@ type AISettings struct {
 	Embeddings AIEmbeddingsSettings
 }
 
-// AIEmbeddingsSettings holds boot-time infrastructure settings for semantic
+// AIEmbeddingsSettings holds operational runtime settings for semantic
 // search embeddings.
 type AIEmbeddingsSettings struct {
 	URL       string
 	ModelFile string
 	Model     string
 	APIKey    string
+	Threads   int
 }
 
 // Mode reports whether embeddings are disabled, using the built-in AI helper,
@@ -95,8 +108,8 @@ func aiFields() []FieldSpec {
 			EnvVar:          "OUTPOST_AI_EMBEDDINGS_URL",
 			Type:            TypeString,
 			Default:         "",
-			Scope:           ScopeInfra,
-			RestartRequired: true,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
 			Description:     "Base URL of an external OpenAI-compatible embeddings endpoint (for example http://127.0.0.1:11434, http://ollama:11434, or https://api.openai.com). Empty selects the built-in AI helper when ai.embeddings.model_file is set. Private LAN and Docker short-name origins (such as http://ollama:11434) must be approved in Admin under Connected Accounts -> Servers on your own network. Privacy warning: configuring a remote public API sends Note, Drive, and Email text outside your Instance.",
 		},
 		{
@@ -104,8 +117,8 @@ func aiFields() []FieldSpec {
 			EnvVar:          "OUTPOST_AI_EMBEDDINGS_MODEL_FILE",
 			Type:            TypeString,
 			Default:         "",
-			Scope:           ScopeInfra,
-			RestartRequired: true,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
 			Description:     "Path to a GGUF embedding model file for the built-in AI helper. Relative paths resolve inside <data.dir>/models and reject path traversal. Leave empty when using an external URL or keeping embeddings disabled.",
 		},
 		{
@@ -113,8 +126,8 @@ func aiFields() []FieldSpec {
 			EnvVar:          "OUTPOST_AI_EMBEDDINGS_MODEL",
 			Type:            TypeString,
 			Default:         "",
-			Scope:           ScopeInfra,
-			RestartRequired: true,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
 			Description:     "Model name sent to /v1/embeddings for external endpoints (required when ai.embeddings.url is set; defaults to the ai.embeddings.model_file filename stem for the built-in helper).",
 		},
 		{
@@ -122,10 +135,19 @@ func aiFields() []FieldSpec {
 			EnvVar:          "OUTPOST_AI_EMBEDDINGS_API_KEY",
 			Type:            TypeString,
 			Default:         "",
-			Scope:           ScopeInfra,
-			RestartRequired: true,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
 			Sensitive:       true,
-			Description:     "Optional Bearer API key sent to an external OpenAI-compatible embeddings endpoint.",
+			Description:     "Optional Bearer API key sent to an external OpenAI-compatible embeddings endpoint, encrypted under the Instance key when stored in SQLite.",
+		},
+		{
+			Key:             AIEmbeddingsThreadsKey,
+			EnvVar:          "OUTPOST_AI_EMBEDDINGS_THREADS",
+			Type:            TypeInt,
+			Default:         0,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
+			Description:     "CPU thread cap for the built-in AI helper (0 to 256). Zero uses automatic sizing (half of available CPU cores, minimum 1). Positive values are clamped to available cores at runtime.",
 		},
 	}
 }
@@ -140,17 +162,22 @@ func (a *AISettings) assign(key string, val any) bool {
 		a.Embeddings.Model = val.(string)
 	case AIEmbeddingsAPIKeyKey:
 		a.Embeddings.APIKey = val.(string)
+	case AIEmbeddingsThreadsKey:
+		a.Embeddings.Threads = val.(int)
 	default:
 		return false
 	}
 	return true
 }
 
-func (a *AISettings) validate(dataDir string) error {
-	return a.Embeddings.validate(dataDir)
+func (a *AISettings) validate(dataDir string, apiKeyFromDB bool) error {
+	return a.Embeddings.validate(dataDir, apiKeyFromDB)
 }
 
-func (s *AIEmbeddingsSettings) validate(dataDir string) error {
+func (s *AIEmbeddingsSettings) validate(dataDir string, apiKeyFromDB bool) error {
+	if s.Threads < 0 || s.Threads > AIEmbeddingsMaxThreads {
+		return fmt.Errorf("config %s must be between 0 and %d", AIEmbeddingsThreadsKey, AIEmbeddingsMaxThreads)
+	}
 	if strings.ContainsFunc(s.URL, unicode.IsControl) {
 		return fmt.Errorf("config %s must not contain control characters", AIEmbeddingsURLKey)
 	}
@@ -160,8 +187,16 @@ func (s *AIEmbeddingsSettings) validate(dataDir string) error {
 	if strings.ContainsFunc(s.Model, unicode.IsControl) {
 		return fmt.Errorf("config %s must not contain control characters", AIEmbeddingsModelKey)
 	}
-	if strings.ContainsFunc(s.APIKey, unicode.IsControl) {
-		return fmt.Errorf("config %s must not contain control characters", AIEmbeddingsAPIKeyKey)
+	// Encrypted DB values include JSON envelope and base64 overhead; plaintext
+	// control-character and length checks apply to env/TOML inputs here
+	// (decrypted DB keys are validated when constructing the embeddings client).
+	if !apiKeyFromDB {
+		if strings.ContainsFunc(s.APIKey, unicode.IsControl) {
+			return fmt.Errorf("config %s must not contain control characters", AIEmbeddingsAPIKeyKey)
+		}
+		if len(s.APIKey) > 4096 {
+			return fmt.Errorf("config %s must be at most 4096 bytes", AIEmbeddingsAPIKeyKey)
+		}
 	}
 
 	s.URL = strings.TrimSpace(s.URL)
@@ -192,6 +227,136 @@ func (s *AIEmbeddingsSettings) validate(dataDir string) error {
 	}
 
 	return nil
+}
+
+// ResolveAIEmbeddingsAPIKey returns the effective Bearer API key for external
+// embeddings. It invokes decrypt only when ai.embeddings.api_key comes from
+// SQLite (SourceDB) and ai.embeddings.url is not overridden by env or
+// outpost.toml; env/TOML keys are returned untouched without calling decrypt.
+func (c *Config) ResolveAIEmbeddingsAPIKey(decrypt func(recordID, purpose, encodedEnvelope string) ([]byte, error)) (string, error) {
+	raw := c.AI.Embeddings.APIKey
+	if raw == "" {
+		return "", nil
+	}
+	apiKeySetting, _ := c.Setting(AIEmbeddingsAPIKeyKey)
+	if apiKeySetting.Source != SourceDB {
+		return raw, nil
+	}
+	urlSetting, _ := c.Setting(AIEmbeddingsURLKey)
+	if urlSetting.Source == SourceEnv || urlSetting.Source == SourceTOML || c.AI.Embeddings.Mode() != AIEmbeddingsExternal {
+		return "", nil
+	}
+	if decrypt == nil {
+		return "", ErrAIEmbeddingsCryptoUnavailable
+	}
+	plain, err := decrypt(AIEmbeddingsAPIKeyRecordID, AIEmbeddingsAPIKeyKey, raw)
+	if err != nil {
+		return "", fmt.Errorf("decrypt %s: %w", AIEmbeddingsAPIKeyKey, err)
+	}
+	return string(plain), nil
+}
+
+// reconcileAIEmbeddings resolves cross-layer mode precedence and ensures a
+// DB-stored ai.embeddings.api_key is never applied when ai.embeddings.url is
+// overridden by env or outpost.toml.
+func (c *Config) reconcileAIEmbeddings() {
+	urlSetting := c.resolved[AIEmbeddingsURLKey]
+	modelFileSetting := c.resolved[AIEmbeddingsModelFileKey]
+	modelSetting := c.resolved[AIEmbeddingsModelKey]
+	apiKeySetting := c.resolved[AIEmbeddingsAPIKeyKey]
+
+	hasURL := strings.TrimSpace(c.AI.Embeddings.URL) != ""
+	hasModelFile := strings.TrimSpace(c.AI.Embeddings.ModelFile) != ""
+
+	if hasURL && hasModelFile {
+		urlRank := sourceRank(urlSetting.Source)
+		modelFileRank := sourceRank(modelFileSetting.Source)
+		switch {
+		case urlRank > modelFileRank:
+			// Higher-precedence env/toml external URL overrides a lower-precedence model_file
+			// and any model name at or below the overridden layer.
+			c.AI.Embeddings.ModelFile = ""
+			modelFileSetting.Value = ""
+			if modelFileSetting.Source == SourceDB {
+				modelFileSetting.Source = SourceDefault
+			}
+			c.resolved[AIEmbeddingsModelFileKey] = modelFileSetting
+
+			if sourceRank(modelSetting.Source) <= modelFileRank {
+				c.AI.Embeddings.Model = ""
+				modelSetting.Value = ""
+				if modelSetting.Source == SourceDB {
+					modelSetting.Source = SourceDefault
+				}
+				c.resolved[AIEmbeddingsModelKey] = modelSetting
+			}
+		case modelFileRank > urlRank:
+			// Higher-precedence env/toml built-in model_file overrides a lower-precedence URL
+			// and any external model name at or below the overridden layer / DB API key.
+			c.AI.Embeddings.URL = ""
+			urlSetting.Value = ""
+			if urlSetting.Source == SourceDB {
+				urlSetting.Source = SourceDefault
+			}
+			c.resolved[AIEmbeddingsURLKey] = urlSetting
+
+			if sourceRank(modelSetting.Source) <= urlRank {
+				c.AI.Embeddings.Model = ""
+				modelSetting.Value = ""
+				if modelSetting.Source == SourceDB {
+					modelSetting.Source = SourceDefault
+				}
+				c.resolved[AIEmbeddingsModelKey] = modelSetting
+			}
+			if apiKeySetting.Source == SourceDB {
+				c.AI.Embeddings.APIKey = ""
+				apiKeySetting.Value = ""
+				apiKeySetting.Source = SourceDefault
+				c.resolved[AIEmbeddingsAPIKeyKey] = apiKeySetting
+			}
+		}
+	}
+
+	// Never apply a DB-stored API key when ai.embeddings.url is overridden by env or outpost.toml.
+	if apiKeySetting.Source == SourceDB && (urlSetting.Source == SourceEnv || urlSetting.Source == SourceTOML) {
+		c.AI.Embeddings.APIKey = ""
+		apiKeySetting.Value = ""
+		apiKeySetting.Source = SourceDefault
+		c.resolved[AIEmbeddingsAPIKeyKey] = apiKeySetting
+	}
+}
+
+func sourceRank(src Source) int {
+	switch src {
+	case SourceEnv:
+		return 3
+	case SourceTOML:
+		return 2
+	case SourceDB:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ResolveAIModelPath validates raw and resolves it to a clean filesystem path.
+// Relative paths resolve inside <dataDir>/models and reject path traversal.
+func ResolveAIModelPath(dataDir, raw string) (string, error) {
+	if strings.ContainsFunc(raw, unicode.IsControl) {
+		return "", fmt.Errorf("config %s must not contain control characters", AIEmbeddingsModelFileKey)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("config %s is required", AIEmbeddingsModelFileKey)
+	}
+	cleaned, err := validateAIModelFile(dataDir, trimmed)
+	if err != nil {
+		return "", fmt.Errorf("config %s: %w", AIEmbeddingsModelFileKey, err)
+	}
+	if filepath.IsAbs(cleaned) {
+		return cleaned, nil
+	}
+	return filepath.Join(dataDir, "models", cleaned), nil
 }
 
 func validateAIModelFile(dataDir, raw string) (string, error) {
