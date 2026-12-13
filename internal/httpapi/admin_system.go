@@ -186,16 +186,18 @@ func registerAdminStreamOpenAPISchemas(api huma.API) {
 	logEntryRef := reg.Schema(reflect.TypeFor[logging.LogEntry](), true, "LogEntry")
 	overviewRef := reg.Schema(reflect.TypeFor[SystemOverview](), true, "SystemOverview")
 	readingRef := reg.Schema(reflect.TypeFor[SystemReading](), true, "SystemReading")
+	aiStatusRef := registerNamedSchema[adminstream.AIStatusEvent](reg, "AdminAIStatusEvent")
 	authExpiredRef := registerNamedSchema[adminstream.AdminAuthExpiredEvent](reg, "AdminAuthExpiredEvent")
 	problemRef := reg.Schema(reflect.TypeFor[Problem](), true, "Problem")
 
 	reg.Map()["AdminEventEnvelope"] = &huma.Schema{
 		Title:       "AdminEventEnvelope",
-		Description: "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, auth.expired).",
+		Description: "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, ai.status, auth.expired).",
 		OneOf: []*huma.Schema{
 			logEntryRef,
 			overviewRef,
 			readingRef,
+			aiStatusRef,
 			authExpiredRef,
 		},
 	}
@@ -207,7 +209,7 @@ func registerAdminStreamOpenAPISchemas(api huma.API) {
 		Get: &huma.Operation{
 			OperationID: "streamAdminEvents",
 			Summary:     "Stream live Admin telemetry and log events via Server-Sent Events",
-			Description: "Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, and backup.updated events plus ': ping' keepalives every 25s.",
+			Description: "Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, backup.updated events, and ai.status events plus ': ping' keepalives every 25s.",
 			Tags:        []string{adminTag},
 			Security:    authenticatedSecurity,
 			Responses: map[string]*huma.Response{

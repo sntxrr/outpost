@@ -260,7 +260,7 @@ export interface paths {
         };
         /**
          * Stream live Admin telemetry and log events via Server-Sent Events
-         * @description Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, and backup.updated events plus ': ping' keepalives every 25s.
+         * @description Dedicated Admin-only SSE stream separate from the per-User Workspace stream. Emits redacted log.entry records, 1-minute system.reading and system.overview snapshots, Instance job events, backup.updated events, and ai.status events plus ': ping' keepalives every 25s.
          */
         get: operations["streamAdminEvents"];
         put?: never;
@@ -5531,6 +5531,97 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AIBackfillStatus: {
+            /** @description Item kinds finished in the current backfill run. */
+            completed_kinds?: string[] | null;
+            /** @description Item kind currently being scanned (note, drive, mail). */
+            current_kind?: string;
+            /**
+             * Format: int64
+             * @description Total items newly embedded so far.
+             */
+            embedded: number;
+            /**
+             * Format: int64
+             * @description Total items that failed and were requeued.
+             */
+            failed: number;
+            /**
+             * Format: int64
+             * @description Target embedding index generation ID.
+             */
+            index_id?: number;
+            /** @description Opaque background job ID for embeddings.backfill. */
+            job_id?: string;
+            /**
+             * Format: int64
+             * @description Total items inspected so far.
+             */
+            processed: number;
+            /**
+             * Format: int64
+             * @description Total items skipped via content-hash reuse or ineligibility.
+             */
+            skipped: number;
+            /** @description Backfill lifecycle status (queued, running, completed, cancelled). */
+            status: string;
+            /**
+             * Format: int64
+             * @description Total eligible items across Notes, Drive, and Mail when known.
+             */
+            total_eligible?: number;
+        };
+        AIDownloadStatus: {
+            /**
+             * Format: int64
+             * @description Bytes downloaded so far.
+             */
+            bytes_downloaded: number;
+            /** @description Redacted error summary when stage is failed. */
+            error?: string;
+            /** @description Opaque background job ID for maintenance.download_ai_model. */
+            job_id?: string;
+            /** @description Curated catalog model identifier. */
+            model_id: string;
+            /** @description Download stage (queued, downloading, verifying, ready, failed, cancelled). */
+            stage: string;
+            /**
+             * Format: int64
+             * @description Expected total file size in bytes.
+             */
+            total_bytes: number;
+        };
+        AIIndexSummary: {
+            /**
+             * Format: int64
+             * @description Approximate stored float32 vector payload size in bytes.
+             */
+            approx_vector_bytes: number;
+            /**
+             * Format: int64
+             * @description Total indexed chunks in this generation.
+             */
+            chunk_count: number;
+            /**
+             * Format: int64
+             * @description Vector dimensions (for example 768 or 384).
+             */
+            dimensions: number;
+            /**
+             * Format: int64
+             * @description Embedding index generation ID.
+             */
+            id: number;
+            /**
+             * Format: int64
+             * @description Total indexed items referencing this generation.
+             */
+            item_count: number;
+            /** @description Embedding model name. */
+            model: string;
+            /** @description Index lifecycle status (building, active, retiring). */
+            status: string;
+        };
         Address: {
             country?: string;
             extended?: string;
@@ -5557,6 +5648,33 @@ export interface components {
             sync_connection_id?: string;
             /** @description Whether this Address Book accepts Contact mutations */
             writable: boolean;
+        };
+        AdminAIStatusEvent: {
+            /** @description Currently active embedding index metadata, if any. */
+            active_index?: components["schemas"]["AIIndexSummary"];
+            /** @description Privacy-safe aggregate embeddings backfill progress, if active or just completed. */
+            backfill?: components["schemas"]["AIBackfillStatus"];
+            /** @description In-progress building embedding index metadata during model switches, if any. */
+            building_index?: components["schemas"]["AIIndexSummary"];
+            /** @description Curated model download progress, if a model download is active or finished. */
+            download?: components["schemas"]["AIDownloadStatus"];
+            /** @description Redacted runtime status error when embeddings are degraded. */
+            error?: string;
+            /** @description Machine-readable status error code when embeddings are degraded. */
+            error_code?: string;
+            /** @description Configured semantic search embeddings mode (disabled, built_in, external). */
+            mode?: string;
+            /** @description Effective configured embedding model name. */
+            model?: string;
+            /** @description Category of AI status update (helper, backfill, reconfigure, download). */
+            reason: string;
+            /** @description Live embeddings runtime state (off, starting, running, external, unhealthy, backoff, missing_binary, error). */
+            state?: string;
+            /**
+             * Format: date-time
+             * @description Timestamp when this status snapshot was emitted.
+             */
+            updated_at: string;
         };
         AdminAuditLogEntry: {
             /** @description Audited security or administration action name. */
@@ -5779,9 +5897,9 @@ export interface components {
         };
         /**
          * AdminEventEnvelope
-         * @description Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, auth.expired).
+         * @description Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, ai.status, auth.expired).
          */
-        AdminEventEnvelope: components["schemas"]["LogEntry"] | components["schemas"]["SystemOverview"] | components["schemas"]["SystemReading"] | components["schemas"]["AdminAuthExpiredEvent"] | components["schemas"]["AdminJobUpdatedEvent"];
+        AdminEventEnvelope: components["schemas"]["LogEntry"] | components["schemas"]["SystemOverview"] | components["schemas"]["SystemReading"] | components["schemas"]["AdminAIStatusEvent"] | components["schemas"]["AdminAuthExpiredEvent"] | components["schemas"]["AdminJobUpdatedEvent"];
         AdminJob: {
             /**
              * Format: int64

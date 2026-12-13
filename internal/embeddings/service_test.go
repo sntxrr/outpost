@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,7 +43,7 @@ func TestMain(m *testing.M) {
 func runFakeEmbeddingsHelper(args []string) int {
 	flags := make(map[string]string)
 	for i := 0; i < len(args); i++ {
-		if strings.HasPrefix(args[i], "--") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		if (strings.HasPrefix(args[i], "--") || args[i] == "-m") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 			flags[args[i]] = args[i+1]
 			i++
 		}
@@ -60,6 +61,18 @@ func runFakeEmbeddingsHelper(args []string) int {
 	}
 	expectedKey := strings.TrimSpace(string(keyRaw))
 
+	embedDim := 4
+	if modelFile := flags["-m"]; modelFile != "" {
+		if raw, rerr := os.ReadFile(modelFile); rerr == nil {
+			txt := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(txt, "dim=") {
+				if parsed, perr := strconv.Atoi(strings.TrimPrefix(txt, "dim=")); perr == nil && parsed > 0 {
+					embedDim = parsed
+				}
+			}
+		}
+	}
+
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
@@ -70,6 +83,19 @@ func runFakeEmbeddingsHelper(args []string) int {
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	})
+	mux.HandleFunc("/test-meta", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"pid":          os.Getpid(),
+			"model_file":   flags["-m"],
+			"threads":      flags["--threads"],
+			"ctx_size":     flags["--ctx-size"],
+			"batch_size":   flags["--batch-size"],
+			"ubatch_size":  flags["--ubatch-size"],
+			"api_key_file": apiKeyFile,
+			"dim":          embedDim,
+		})
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+expectedKey {
@@ -100,7 +126,7 @@ func runFakeEmbeddingsHelper(args []string) int {
 			Data []datum `json:"data"`
 		}{Data: make([]datum, len(req.Input))}
 		for i, text := range req.Input {
-			resp.Data[i] = datum{Index: i, Embedding: deterministicVector(text, 4)}
+			resp.Data[i] = datum{Index: i, Embedding: deterministicVector(text, embedDim)}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -266,6 +292,18 @@ func (p *fakeProvider) HasUnembeddedItems(_ context.Context, indexID int64) (boo
 		return fn(indexID)
 	}
 	return hasAny, nil
+}
+
+func (p *fakeProvider) CountEligibleItems(_ context.Context) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var count int64
+	for _, it := range p.items {
+		if it.eligible {
+			count++
+		}
+	}
+	return count, nil
 }
 
 type fakeEmbedServer struct {

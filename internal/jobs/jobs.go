@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -215,6 +216,7 @@ type poolState struct {
 type runningCancelFlag struct {
 	leaseOwner string
 	requested  atomic.Bool
+	done       chan struct{}
 }
 
 // Manager owns the SQLite durable jobs queue, isolated worker pools, lease
@@ -726,7 +728,7 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 		case sem <- struct{}{}:
 		}
 
-		claimed, ok, err := m.claimNextJob(context.Background(), ps.pool)
+		claimed, cancelFlag, ok, err := m.claimNextJob(context.Background(), ps.pool)
 		if err != nil {
 			<-sem
 			m.logger.Error("job claim failed", "pool", ps.pool, "error", err)
@@ -739,7 +741,7 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 		if ok {
 			m.notifyUpdated(claimed)
 			m.jobWG.Add(1)
-			go func(job Job) {
+			go func(job Job, flag *runningCancelFlag) {
 				defer m.jobWG.Done()
 				defer func() {
 					<-sem
@@ -749,8 +751,8 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 					}
 					m.wakePool(ps.pool)
 				}()
-				m.executeJob(job)
-			}(claimed)
+				m.executeJob(job, flag)
+			}(claimed, cancelFlag)
 			continue
 		}
 
@@ -819,23 +821,30 @@ func (m *Manager) waitErrorBackoff(ps *poolState, slotFreedCh <-chan struct{}) b
 	}
 }
 
-func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, bool, error) {
+func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCancelFlag, bool, error) {
 	now := m.clock.Now().UTC()
 	nowStr := db.FormatTime(now)
 	leaseToken, err := id.New(id.PrefixJob)
 	if err != nil {
-		return Job{}, false, fmt.Errorf("jobs: generate lease token: %w", err)
+		return Job{}, nil, false, fmt.Errorf("jobs: generate lease token: %w", err)
 	}
 	leaseOwner := fmt.Sprintf("%s:%s:%s", m.ownerPrefix, pool, leaseToken)
 	leaseExpStr := db.FormatTime(now.Add(m.leaseDuration))
 
 	var claimed Job
+	var cancelFlag *runningCancelFlag
 	var found bool
 	var expiredCancelled []Job
 	var expiredFailed []Job
 	var expiredRequeued []Job
 
 	err = m.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if cancelFlag != nil {
+			m.unregisterRunningCancelFlag(claimed.ID, claimed.LeaseOwner)
+			cancelFlag = nil
+		}
+		claimed = Job{}
+		found = false
 		expiredCancelled = expiredCancelled[:0]
 		expiredFailed = expiredFailed[:0]
 		expiredRequeued = expiredRequeued[:0]
@@ -940,10 +949,14 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, bool, error
 		}
 		claimed = j
 		found = true
+		cancelFlag = m.registerRunningCancelFlag(claimed.ID, claimed.LeaseOwner)
 		return nil
 	})
 	if err != nil {
-		return Job{}, false, err
+		if cancelFlag != nil {
+			m.unregisterRunningCancelFlag(claimed.ID, claimed.LeaseOwner)
+		}
+		return Job{}, nil, false, err
 	}
 
 	for _, j := range expiredCancelled {
@@ -957,7 +970,7 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, bool, error
 	for _, j := range expiredRequeued {
 		m.notifyUpdated(j)
 	}
-	return claimed, found, nil
+	return claimed, cancelFlag, found, nil
 }
 
 func (m *Manager) nextWakeTime(ctx context.Context, pool Pool) (time.Time, bool, error) {
@@ -990,7 +1003,12 @@ func (m *Manager) nextWakeTime(ctx context.Context, pool Pool) (time.Time, bool,
 	return earliest, hasEarliest, nil
 }
 
-func (m *Manager) executeJob(job Job) {
+func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
+	if cancelFlag == nil {
+		cancelFlag = m.registerRunningCancelFlag(job.ID, job.LeaseOwner)
+	}
+	defer m.unregisterRunningCancelFlag(job.ID, job.LeaseOwner)
+
 	if m.execCtx.Err() != nil {
 		return
 	}
@@ -1003,11 +1021,8 @@ func (m *Manager) executeJob(job Job) {
 		return
 	}
 
-	cancelFlag := m.registerRunningCancelFlag(job.ID, job.LeaseOwner)
-	defer m.unregisterRunningCancelFlag(job.ID, job.LeaseOwner)
-
 	// If an Admin requested cancellation between ClaimJob committing and this
-	// goroutine registering its flag, stop before invoking the handler.
+	// goroutine starting, stop before invoking the handler.
 	if cancelFlag.requested.Load() || m.isJobCancelRequested(m.execCtx, m.store.Queries(), job) {
 		cancelFlag.requested.Store(true)
 		m.finishCancelled(job)
@@ -1377,7 +1392,10 @@ func (m *Manager) isJobCancelRequested(ctx context.Context, q *sqlcgen.Queries, 
 }
 
 func (m *Manager) registerRunningCancelFlag(jobID, leaseOwner string) *runningCancelFlag {
-	flag := &runningCancelFlag{leaseOwner: leaseOwner}
+	flag := &runningCancelFlag{
+		leaseOwner: leaseOwner,
+		done:       make(chan struct{}),
+	}
 	m.mu.Lock()
 	m.runningCancelFlags[jobID] = flag
 	m.mu.Unlock()
@@ -1386,10 +1404,16 @@ func (m *Manager) registerRunningCancelFlag(jobID, leaseOwner string) *runningCa
 
 func (m *Manager) unregisterRunningCancelFlag(jobID, leaseOwner string) {
 	m.mu.Lock()
-	if cur, ok := m.runningCancelFlags[jobID]; ok && cur.leaseOwner == leaseOwner {
+	cur, ok := m.runningCancelFlags[jobID]
+	if ok && cur.leaseOwner == leaseOwner {
 		delete(m.runningCancelFlags, jobID)
+	} else {
+		cur = nil
 	}
 	m.mu.Unlock()
+	if cur != nil {
+		close(cur.done)
+	}
 }
 
 func (m *Manager) markRunningCancelRequested(jobID string) {
@@ -1774,4 +1798,101 @@ func (m *Manager) afterCommitNotify(ctx context.Context, rows []sqlcgen.Job) {
 			m.notifyUpdated(j)
 		}
 	})
+}
+
+// RequestCancelActiveByKinds cancels all queued jobs and requests cooperative
+// cancellation for all running jobs whose kind matches any of kinds. It returns
+// wait channels that close once each currently running job in this Manager has
+// finished executing and committed its terminal state to SQLite.
+func (m *Manager) RequestCancelActiveByKinds(ctx context.Context, kinds ...string) ([]<-chan struct{}, error) {
+	if m == nil || len(kinds) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(kinds))
+	placeholders := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		if k == "" {
+			continue
+		}
+		args = append(args, k)
+		placeholders = append(placeholders, "?")
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+
+	var runningIDs []string
+	query := fmt.Sprintf(
+		"SELECT id FROM jobs WHERE status IN ('queued', 'running') AND kind IN (%s) ORDER BY created_at ASC, id ASC",
+		strings.Join(placeholders, ", "),
+	)
+	err := m.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		runningIDs = runningIDs[:0]
+		rows, err := q.DB().QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("jobs: list active jobs by kind for cancel: %w", err)
+		}
+		var jobIDs []string
+		for rows.Next() {
+			var jobID string
+			if err := rows.Scan(&jobID); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("jobs: scan active job id for cancel: %w", err)
+			}
+			jobIDs = append(jobIDs, jobID)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("jobs: iterate active jobs for cancel: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("jobs: close active jobs for cancel: %w", err)
+		}
+
+		for _, jobID := range jobIDs {
+			_, prevStatus, err := m.CancelJobTx(ctx, q, jobID)
+			if errors.Is(err, ErrJobNotCancellable) || errors.Is(err, ErrJobNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if prevStatus == StatusRunning {
+				runningIDs = append(runningIDs, jobID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(runningIDs) == 0 {
+		return nil, nil
+	}
+
+	waiters := make([]<-chan struct{}, 0, len(runningIDs))
+	m.mu.RLock()
+	for _, jobID := range runningIDs {
+		if cur, ok := m.runningCancelFlags[jobID]; ok && cur != nil {
+			waiters = append(waiters, cur.done)
+		}
+	}
+	m.mu.RUnlock()
+	return waiters, nil
+}
+
+// WaitDone blocks until every wait channel returned by RequestCancelActiveByKinds
+// has closed or ctx is cancelled.
+func WaitDone(ctx context.Context, waiters []<-chan struct{}) error {
+	for _, ch := range waiters {
+		if ch == nil {
+			continue
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }

@@ -460,6 +460,12 @@ func (p *appFakeNoteProvider) HasUnembeddedItems(_ context.Context, _ int64) (bo
 	return len(p.items) > 0, nil
 }
 
+func (p *appFakeNoteProvider) CountEligibleItems(_ context.Context) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return int64(len(p.items)), nil
+}
+
 func TestEmbeddingsStartupBackfillAndAdminJobsPrivacyHTTP(t *testing.T) {
 	t.Parallel()
 

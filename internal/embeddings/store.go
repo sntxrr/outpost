@@ -194,6 +194,44 @@ type OrphanSweepResult struct {
 	DeletedDirtyItems int64
 }
 
+// ClearVectorsResult summarizes rows and tables removed by ClearAllVectors.
+type ClearVectorsResult struct {
+	DroppedIndexes    int64
+	DroppedTables     int64
+	DeletedChunks     int64
+	DeletedItemRefs   int64
+	DeletedDirtyItems int64
+}
+
+// IndexStats summarizes metadata, indexed counts, and approximate float32
+// vector storage bytes for one embedding_indexes generation.
+type IndexStats struct {
+	ID                int64       `json:"id"`
+	Model             string      `json:"model"`
+	Dimensions        int         `json:"dimensions"`
+	Quantization      string      `json:"quantization"`
+	SimilarityFloor   float64     `json:"similarity_floor"`
+	Status            IndexStatus `json:"status"`
+	ChunkCount        int64       `json:"chunk_count"`
+	ItemCount         int64       `json:"item_count"`
+	ApproxVectorBytes int64       `json:"approx_vector_bytes"`
+	CreatedAt         string      `json:"created_at,omitempty"`
+	UpdatedAt         string      `json:"updated_at,omitempty"`
+	ActivatedAt       string      `json:"activated_at,omitempty"`
+}
+
+// StoreStats summarizes persisted embedding index generations, total chunks,
+// pending dirty items, and approximate stored float32 vector bytes across all
+// indexes.
+type StoreStats struct {
+	ActiveIndex       *IndexStats  `json:"active_index,omitempty"`
+	BuildingIndex     *IndexStats  `json:"building_index,omitempty"`
+	Indexes           []IndexStats `json:"indexes,omitempty"`
+	TotalChunkCount   int64        `json:"total_chunk_count"`
+	TotalVectorBytes  int64        `json:"total_vector_bytes"`
+	PendingDirtyCount int64        `json:"pending_dirty_count"`
+}
+
 // Store owns SQLite persistence and sqlite-vec (vec0) operations for embeddings.
 type Store struct {
 	db    *db.Store
@@ -2425,6 +2463,252 @@ func queryIndexWhere(ctx context.Context, dbtx sqlcgen.DBTX, whereClause string,
 		return Index{}, false, fmt.Errorf("embeddings: query index: %w", err)
 	}
 	return idx, true, nil
+}
+
+// ClearAllVectors purges every embedding index generation, its vec0 virtual
+// table and cleanup trigger, and all rows from embedding_dirty_items,
+// embedding_item_refs, embedding_chunks, and embedding_indexes inside a single
+// write transaction so subsequent VACUUM or backups reclaim vector storage.
+// Active embedding jobs should be cancelled before calling ClearAllVectors.
+func (s *Store) ClearAllVectors(ctx context.Context) (ClearVectorsResult, error) {
+	now := db.FormatTime(s.clock.Now())
+	var result ClearVectorsResult
+
+	err := s.db.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		dbtx := q.DB()
+		exists, err := tableExistsTx(ctx, dbtx, "embedding_indexes")
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+
+		// 1. Drop all per-index chunk cleanup triggers first so deleting from
+		// embedding_chunks never references an already-dropped vec0 table.
+		trigRows, err := dbtx.QueryContext(ctx, `
+			SELECT name
+			FROM sqlite_master
+			WHERE type = 'trigger'
+			  AND name LIKE 'embedding_chunks_after_delete_%'
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: list chunk triggers for clear: %w", err)
+		}
+		var triggers []string
+		for trigRows.Next() {
+			var name string
+			if err := trigRows.Scan(&name); err != nil {
+				_ = trigRows.Close()
+				return fmt.Errorf("embeddings: scan chunk trigger name for clear: %w", err)
+			}
+			if chunkTriggerNamePattern.MatchString(name) {
+				triggers = append(triggers, name)
+			}
+		}
+		if err := trigRows.Err(); err != nil {
+			_ = trigRows.Close()
+			return fmt.Errorf("embeddings: iterate chunk triggers for clear: %w", err)
+		}
+		if err := trigRows.Close(); err != nil {
+			return fmt.Errorf("embeddings: close chunk trigger scan for clear: %w", err)
+		}
+		for _, name := range triggers {
+			if _, err := dbtx.ExecContext(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS %s", name)); err != nil {
+				return fmt.Errorf("embeddings: drop trigger %s during clear: %w", name, err)
+			}
+		}
+
+		// 2. Drop every embedding_vec_<id> virtual table (which also removes
+		// sqlite-vec's internal shadow tables).
+		tblRows, err := dbtx.QueryContext(ctx, `
+			SELECT name
+			FROM sqlite_master
+			WHERE type = 'table'
+			  AND name LIKE 'embedding_vec_%'
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: list vec0 tables for clear: %w", err)
+		}
+		var vecTables []string
+		for tblRows.Next() {
+			var name string
+			if err := tblRows.Scan(&name); err != nil {
+				_ = tblRows.Close()
+				return fmt.Errorf("embeddings: scan vec0 table name for clear: %w", err)
+			}
+			if vecTableNamePattern.MatchString(name) {
+				vecTables = append(vecTables, name)
+			}
+		}
+		if err := tblRows.Err(); err != nil {
+			_ = tblRows.Close()
+			return fmt.Errorf("embeddings: iterate vec0 tables for clear: %w", err)
+		}
+		if err := tblRows.Close(); err != nil {
+			return fmt.Errorf("embeddings: close vec0 table scan for clear: %w", err)
+		}
+		for _, name := range vecTables {
+			if _, err := dbtx.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", name)); err != nil {
+				return fmt.Errorf("embeddings: drop vec0 table %s during clear: %w", name, err)
+			}
+			result.DroppedTables++
+		}
+
+		// 3. Delete all rows from embedding tables. Delete embedding_chunks
+		// before embedding_item_refs so chunk cleanup happens in one bulk
+		// delete (and reports exact DeletedChunks) instead of row-by-row via
+		// the AFTER DELETE ON embedding_item_refs trigger.
+		if res, err := dbtx.ExecContext(ctx, `DELETE FROM embedding_dirty_items`); err != nil {
+			return fmt.Errorf("embeddings: clear dirty items: %w", err)
+		} else if n, err := res.RowsAffected(); err == nil {
+			result.DeletedDirtyItems = n
+		}
+
+		if res, err := dbtx.ExecContext(ctx, `DELETE FROM embedding_chunks`); err != nil {
+			return fmt.Errorf("embeddings: clear chunks: %w", err)
+		} else if n, err := res.RowsAffected(); err == nil {
+			result.DeletedChunks = n
+		}
+
+		if res, err := dbtx.ExecContext(ctx, `DELETE FROM embedding_item_refs`); err != nil {
+			return fmt.Errorf("embeddings: clear item refs: %w", err)
+		} else if n, err := res.RowsAffected(); err == nil {
+			result.DeletedItemRefs = n
+		}
+
+		if res, err := dbtx.ExecContext(ctx, `DELETE FROM embedding_indexes`); err != nil {
+			return fmt.Errorf("embeddings: clear indexes: %w", err)
+		} else if n, err := res.RowsAffected(); err == nil {
+			result.DroppedIndexes = n
+		}
+
+		// 4. Clear active model/dimension metadata in embedding_runtime_state.
+		rsExists, err := tableExistsTx(ctx, dbtx, "embedding_runtime_state")
+		if err != nil {
+			return err
+		}
+		if rsExists {
+			if _, err := dbtx.ExecContext(ctx, `
+				UPDATE embedding_runtime_state
+				SET active_model = '', active_dimensions = 0, updated_at = ?
+				WHERE id = 1
+			`, now); err != nil {
+				return fmt.Errorf("embeddings: reset runtime state after clear: %w", err)
+			}
+		}
+		return nil
+	})
+	return result, err
+}
+
+// Stats returns a consistent, privacy-safe aggregate snapshot of persisted
+// embedding indexes, chunk and item counts, pending dirty queue count, and
+// approximate stored float32 vector payload size in bytes.
+func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
+	var stats StoreStats
+	err := s.db.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		exists, err := tableExistsTx(ctx, tx, "embedding_indexes")
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+
+		indexes, err := listIndexesTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		chunkCounts := make(map[int64]int64, len(indexes))
+		chunkRows, err := tx.QueryContext(ctx, `
+			SELECT index_id, COUNT(*)
+			FROM embedding_chunks
+			GROUP BY index_id
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: count chunks by index: %w", err)
+		}
+		for chunkRows.Next() {
+			var idxID, cnt int64
+			if err := chunkRows.Scan(&idxID, &cnt); err != nil {
+				_ = chunkRows.Close()
+				return fmt.Errorf("embeddings: scan chunk count: %w", err)
+			}
+			chunkCounts[idxID] = cnt
+		}
+		if err := chunkRows.Err(); err != nil {
+			_ = chunkRows.Close()
+			return fmt.Errorf("embeddings: iterate chunk counts: %w", err)
+		}
+		if err := chunkRows.Close(); err != nil {
+			return fmt.Errorf("embeddings: close chunk counts: %w", err)
+		}
+
+		itemCounts := make(map[int64]int64, len(indexes))
+		itemRows, err := tx.QueryContext(ctx, `
+			SELECT index_id, COUNT(*)
+			FROM embedding_item_refs
+			GROUP BY index_id
+		`)
+		if err != nil {
+			return fmt.Errorf("embeddings: count item refs by index: %w", err)
+		}
+		for itemRows.Next() {
+			var idxID, cnt int64
+			if err := itemRows.Scan(&idxID, &cnt); err != nil {
+				_ = itemRows.Close()
+				return fmt.Errorf("embeddings: scan item ref count: %w", err)
+			}
+			itemCounts[idxID] = cnt
+		}
+		if err := itemRows.Err(); err != nil {
+			_ = itemRows.Close()
+			return fmt.Errorf("embeddings: iterate item ref counts: %w", err)
+		}
+		if err := itemRows.Close(); err != nil {
+			return fmt.Errorf("embeddings: close item ref counts: %w", err)
+		}
+
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_dirty_items`).Scan(&stats.PendingDirtyCount); err != nil {
+			return fmt.Errorf("embeddings: count pending dirty items: %w", err)
+		}
+
+		stats.Indexes = make([]IndexStats, 0, len(indexes))
+		for _, idx := range indexes {
+			chunks := chunkCounts[idx.ID]
+			items := itemCounts[idx.ID]
+			approxBytes := chunks * int64(idx.Dimensions) * 4
+			entry := IndexStats{
+				ID:                idx.ID,
+				Model:             idx.Model,
+				Dimensions:        idx.Dimensions,
+				Quantization:      idx.Quantization,
+				SimilarityFloor:   idx.SimilarityFloor,
+				Status:            idx.Status,
+				ChunkCount:        chunks,
+				ItemCount:         items,
+				ApproxVectorBytes: approxBytes,
+				CreatedAt:         idx.CreatedAt,
+				UpdatedAt:         idx.UpdatedAt,
+				ActivatedAt:       idx.ActivatedAt,
+			}
+			stats.Indexes = append(stats.Indexes, entry)
+			stats.TotalChunkCount += chunks
+			stats.TotalVectorBytes += approxBytes
+			switch idx.Status {
+			case IndexStatusActive:
+				cp := entry
+				stats.ActiveIndex = &cp
+			case IndexStatusBuilding:
+				cp := entry
+				stats.BuildingIndex = &cp
+			}
+		}
+		return nil
+	})
+	return stats, err
 }
 
 func deduplicateNonEmptyStrings(in []string) []string {
