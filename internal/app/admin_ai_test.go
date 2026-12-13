@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
+	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
@@ -30,6 +33,8 @@ import (
 const (
 	adminAIEmbeddingsPath     = "/api/v1/admin/ai/embeddings"
 	adminAIEmbeddingsTestPath = "/api/v1/admin/ai/embeddings/test"
+	adminAIModelsDownloadPath = "/api/v1/admin/ai/models/download"
+	adminAIModelsBasePath     = "/api/v1/admin/ai/models"
 )
 
 func init() {
@@ -46,13 +51,65 @@ func init() {
 			out.WriteByte('\n')
 		}
 
-		// 1. Inspect GET before enabling (must reflect Alice's planted eligible items without leaking text).
+		// 1. Plant an unused local .gguf and inspect GET before enabling (must reflect
+		// Alice's planted eligible items and local installed_models without leaking text).
+		modelsDir := filepath.Join(f.ti.DataDir, "models")
+		if err := os.MkdirAll(modelsDir, 0o750); err != nil {
+			t.Fatalf("mkdir models dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(modelsDir, "privacy-check.gguf"), []byte("GGUF-privacy-check"), 0o640); err != nil {
+			t.Fatalf("write privacy-check.gguf: %v", err)
+		}
+
 		initialBody := f.getAdmin(t, adminAIEmbeddingsPath)
 		appendBytes(initialBody)
 		initial := decodeIsolation[settings.AIEmbeddingsResource](t, initialBody)
 		if initial.Status.EligibleItems.Total == 0 {
 			t.Fatalf("expected Alice's planted items in eligible_items.total, got %+v", initial.Status.EligibleItems)
 		}
+		if len(initial.InstalledModels) == 0 {
+			t.Fatalf("expected planted privacy-check.gguf in installed_models, got %+v", initial.InstalledModels)
+		}
+
+		// Exercise model download validation error, 202 download response, live
+		// status.download in GET, and model deletion surfaces without hitting any external network.
+		resp, dlErrBody := doJSONReq(t, f.ti, http.MethodPost, adminAIModelsDownloadPath, map[string]any{
+			"model_id": embeddings.CatalogIDEmbeddingGemma300MQ8,
+		}, f.adminCookie, headers)
+		assertAccountStatus(t, resp, dlErrBody, http.StatusBadRequest, "license_acceptance_required")
+		appendBytes(dlErrBody)
+
+		queuedJob, qerr := f.ti.Jobs.Enqueue(t.Context(), jobs.EnqueueInput{
+			Pool:        jobs.PoolMaintenance,
+			Kind:        embeddings.JobKindDownloadModel,
+			DedupeKey:   embeddings.DownloadModelDedupeKey,
+			Payload:     json.RawMessage(`{"model_id":"` + embeddings.CatalogIDAllMiniLML6V2Q8 + `"}`),
+			MaxAttempts: 1,
+			RunAt:       f.ti.Clock.Now().Add(time.Hour),
+		})
+		if qerr != nil {
+			t.Fatalf("enqueue future download job for privacy check: %v", qerr)
+		}
+		resp, dl202Body := doJSONReq(t, f.ti, http.MethodPost, adminAIModelsDownloadPath, map[string]any{
+			"model_id": embeddings.CatalogIDAllMiniLML6V2Q8,
+		}, f.adminCookie, headers)
+		assertAccountStatus(t, resp, dl202Body, http.StatusAccepted, "")
+		appendBytes(dl202Body)
+
+		withDownloadBody := f.getAdmin(t, adminAIEmbeddingsPath)
+		appendBytes(withDownloadBody)
+		withDownload := decodeIsolation[settings.AIEmbeddingsResource](t, withDownloadBody)
+		if withDownload.Status.Download == nil || withDownload.Status.Download.JobID != queuedJob.ID {
+			t.Fatalf("expected status.download populated in GET during privacy check, got %+v", withDownload.Status.Download)
+		}
+
+		resp, cancelBody := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/admin/jobs/"+queuedJob.ID+"/cancel", nil, f.adminCookie, headers)
+		assertAccountStatus(t, resp, cancelBody, http.StatusOK, "")
+		appendBytes(cancelBody)
+
+		resp, delBody := doJSONReq(t, f.ti, http.MethodDelete, adminAIModelsBasePath+"/privacy-check.gguf", nil, f.adminCookie, headers)
+		assertAccountStatus(t, resp, delBody, http.StatusNoContent, "")
+		appendBytes(delBody)
 
 		// 2. Test connection against loopback fake server.
 		resp, testBody := doJSONReq(t, f.ti, http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{
@@ -212,6 +269,8 @@ func TestAdminAIEmbeddingsAuthAndStepUp(t *testing.T) {
 		{http.MethodGet, adminAIEmbeddingsPath, nil},
 		{http.MethodPatch, adminAIEmbeddingsPath, map[string]any{}},
 		{http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{}},
+		{http.MethodPost, adminAIModelsDownloadPath, map[string]any{"model_id": embeddings.CatalogIDNomicEmbedTextV15Q8}},
+		{http.MethodDelete, adminAIModelsBasePath + "/placeholder-id", nil},
 	} {
 		resp, body := doJSONReq(t, f.ti, tc.method, tc.path, tc.body, nil, headers)
 		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
@@ -226,12 +285,14 @@ func TestAdminAIEmbeddingsAuthAndStepUp(t *testing.T) {
 		{http.MethodGet, adminAIEmbeddingsPath, nil},
 		{http.MethodPatch, adminAIEmbeddingsPath, map[string]any{}},
 		{http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{}},
+		{http.MethodPost, adminAIModelsDownloadPath, map[string]any{"model_id": embeddings.CatalogIDNomicEmbedTextV15Q8}},
+		{http.MethodDelete, adminAIModelsBasePath + "/placeholder-id", nil},
 	} {
 		resp, body := doJSONReq(t, f.ti, tc.method, tc.path, tc.body, f.bobCookie, headers)
 		assertAccountStatus(t, resp, body, http.StatusForbidden, "admin_required")
 	}
 
-	// Expired step-up allows GET (adminAPI) but rejects PATCH and POST /test with 403 step_up_required.
+	// Expired step-up allows GET (adminAPI) but rejects mutating routes with 403 step_up_required.
 	f.ti.Clock.Advance(auth.StepUpWindow + time.Minute)
 	resp, body := doJSONReq(t, f.ti, http.MethodGet, adminAIEmbeddingsPath, nil, f.adminCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
@@ -240,6 +301,12 @@ func TestAdminAIEmbeddingsAuthAndStepUp(t *testing.T) {
 	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
 
 	resp, body = doJSONReq(t, f.ti, http.MethodPost, adminAIEmbeddingsTestPath, map[string]any{}, f.adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, adminAIModelsDownloadPath, map[string]any{"model_id": embeddings.CatalogIDNomicEmbedTextV15Q8}, f.adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodDelete, adminAIModelsBasePath+"/placeholder-id", nil, f.adminCookie, headers)
 	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
 }
 

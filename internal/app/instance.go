@@ -113,6 +113,8 @@ type Options struct {
 	EmbeddingsBatchSize          int
 	EmbeddingsInteractiveTimeout time.Duration
 	OnEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
+	ModelDownloadClient          *http.Client
+	ModelCatalogOverride         []embeddings.CatalogModel
 }
 
 type authHolder struct {
@@ -436,20 +438,22 @@ func (i *Instance) Start(ctx context.Context) error {
 		embeddingsModelPath = cfg.AIEmbeddingsModelPath()
 	}
 	embeddingsSvc, err := embeddings.NewService(embeddings.ServiceOptions{
-		DB:                 store,
-		Jobs:               jobsMgr,
-		Config:             embeddingsCfg,
-		ModelPath:          embeddingsModelPath,
-		ModelsDir:          cfg.AIModelsDir(),
-		AdminStream:        adminStream,
-		Clock:              i.clock,
-		Logger:             logging.WithSubsystem(i.logger, "embeddings"),
-		ProviderNetwork:    i.opts.ProviderNetwork,
-		InteractiveTimeout: i.opts.EmbeddingsInteractiveTimeout,
-		BatchSize:          i.opts.EmbeddingsBatchSize,
-		Providers:          i.opts.EmbeddingsProviders,
-		CustomizeHelper:    i.opts.CustomizeAIHelper,
-		OnBackfillBatch:    i.opts.OnEmbeddingsBackfillBatch,
+		DB:                   store,
+		Jobs:                 jobsMgr,
+		Config:               embeddingsCfg,
+		ModelPath:            embeddingsModelPath,
+		ModelsDir:            cfg.AIModelsDir(),
+		AdminStream:          adminStream,
+		Clock:                i.clock,
+		Logger:               logging.WithSubsystem(i.logger, "embeddings"),
+		ProviderNetwork:      i.opts.ProviderNetwork,
+		InteractiveTimeout:   i.opts.EmbeddingsInteractiveTimeout,
+		BatchSize:            i.opts.EmbeddingsBatchSize,
+		Providers:            i.opts.EmbeddingsProviders,
+		CustomizeHelper:      i.opts.CustomizeAIHelper,
+		OnBackfillBatch:      i.opts.OnEmbeddingsBackfillBatch,
+		ModelDownloadClient:  i.opts.ModelDownloadClient,
+		ModelCatalogOverride: i.opts.ModelCatalogOverride,
 	})
 	if err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: init embeddings service: %w", err))
