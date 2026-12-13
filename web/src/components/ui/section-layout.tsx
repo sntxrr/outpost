@@ -44,7 +44,7 @@ export interface SectionGroup {
   sections: SectionEntry[];
 }
 
-export function SectionLayout({ title, home, current, fallback, groups, children, testID = 'section-layout' }: {
+export function SectionLayout({ title, home, current, fallback, groups, children, testID = 'section-layout', fitViewport = false }: {
   title: string;
   home: LinkProps['to'];
   current: string | null;
@@ -53,10 +53,13 @@ export function SectionLayout({ title, home, current, fallback, groups, children
   groups: SectionGroup[];
   children: ReactNode;
   testID?: string;
+  /** Lock the layout to the viewport height so an inner pane owns vertical scrolling. */
+  fitViewport?: boolean;
 }) {
   const section = groups.flatMap((group) => group.sections).find((entry) => entry.id === current);
   return (
-    <div className="section-layout" data-view={section ? 'section' : 'list'} data-testid={testID}>
+    <div className="section-layout" data-view={section ? 'section' : 'list'}
+      data-fit-viewport={fitViewport ? 'true' : undefined} data-testid={testID}>
       <nav className="section-layout-nav" aria-label={title + ' sections'}>
         <div className="section-layout-nav-list">
           {groups.map((group, index) => (

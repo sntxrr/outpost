@@ -1,7 +1,7 @@
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useEffect, useMemo, useState } from 'react';
 import { validateCalendarSearch, type WeekStart } from '../calendar/dates';
-import { MiniMonth } from '../calendar/mini-month';
+import { MiniMonth } from '../components/ui/mini-month';
 import { todayKey, useDateTimePreferences } from '../lib/date-time';
 
 export function WorkbenchMiniCalendar({ userID }: { userID: string }) {

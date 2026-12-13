@@ -10,6 +10,7 @@ import {
   type ContextMenuSelection,
 } from './context-menu-rules';
 import { MenuItem, MenuSeparator } from './menu';
+import { releaseOverlayMenuTarget, rememberOverlayMenuTarget } from './overlay-focus';
 
 export {
   defineContextMenuActions,
@@ -177,6 +178,7 @@ export function ContextMenu<TTarget>({
   const [activeState, setActiveState] = useState<ContextMenuOpenState<TTarget>>();
   const lastOpenStateRef = useRef<ContextMenuOpenState<TTarget> | undefined>(undefined);
   const markedElementRef = useRef<HTMLElement | null>(null);
+  const menuReturnTargetRef = useRef<HTMLElement | null>(null);
 
   const effectiveIgnoreTouch = ignoreTouchEvents ?? Boolean(selection);
 
@@ -206,7 +208,11 @@ export function ContextMenu<TTarget>({
     markedElementRef.current = null;
   }
 
-  useEffect(() => () => clearMarkedElement(), []);
+  useEffect(() => () => {
+    clearMarkedElement();
+    releaseOverlayMenuTarget(menuReturnTargetRef.current);
+    menuReturnTargetRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!triggerEl) return;
@@ -299,6 +305,8 @@ export function ContextMenu<TTarget>({
       onOpenChange={(open, details) => {
         clearMarkedElement();
         if (!open) {
+          releaseOverlayMenuTarget(menuReturnTargetRef.current);
+          menuReturnTargetRef.current = null;
           onOpenChange?.(false, lastOpenStateRef.current);
           return;
         }
@@ -347,6 +355,10 @@ export function ContextMenu<TTarget>({
           markedElementRef.current = resolved.element;
           resolved.element.setAttribute('data-menu-target', '');
         }
+
+        const returnTarget = (focusSelector ? resolved.element.querySelector<HTMLElement>(focusSelector) : null) ?? resolved.element;
+        menuReturnTargetRef.current = returnTarget;
+        rememberOverlayMenuTarget(returnTarget);
 
         lastOpenStateRef.current = nextState;
         setActiveState(nextState);
