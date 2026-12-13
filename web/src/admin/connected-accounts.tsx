@@ -433,7 +433,7 @@ function Advanced({ settings, save }: { settings: Settings; save: (patch: Partia
         ))}
       </SettingRows>
       <SettingRows title="Servers on your own network" testID="connected-origins"
-        description="Outpost won't connect to addresses on a private network, like a calendar server at home, unless they're listed here.">
+        description="Outpost won't connect to addresses on a private network, like a calendar server at home or a Docker service, unless they're listed here.">
         <SettingRow label="Allowed servers" value={origins.length ? origins.join(', ') : 'None'}
           action={<EditButton label="Allowed servers" onClick={() => setEditing('origins')} />} />
       </SettingRows>
@@ -450,7 +450,7 @@ function Advanced({ settings, save }: { settings: Settings; save: (patch: Partia
             private_origins: String(form.get('private_origins') ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
           })}>
           <label className="account-field">Allowed servers
-            <small>One address per line, with its port if it needs one, like https://dav.home.example:5232</small>
+            <small>One address per line, with its port if it needs one, like https://dav.home.example:5232 or a Docker service name like http://ollama:11434</small>
             <textarea name="private_origins" rows={4} defaultValue={origins.join('\n')} {...text} />
           </label>
         </EditSettingDialog>

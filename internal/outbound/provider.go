@@ -23,6 +23,7 @@ var ErrURL = errors.New("Enter an absolute HTTP or HTTPS URL without credentials
 var ErrAddress = errors.New("Enter a valid host name or IP address and port.")
 
 var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var singleLabelDNS = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // Network allows integration tests to supply deterministic DNS, a local
 // socket, and optional test root CAs for a vetted address. Production always
@@ -37,6 +38,10 @@ type Network struct {
 }
 
 func URL(raw string) (*url.URL, error) {
+	return parseURL(raw, false)
+}
+
+func parseURL(raw string, allowSingleLabel bool) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Opaque != "" || (u.Scheme != "http" && u.Scheme != "https") ||
 		u.User != nil || u.Host == "" || strings.Contains(raw, "#") {
@@ -49,9 +54,7 @@ func URL(raw string) (*url.URL, error) {
 			return nil, ErrDestination
 		}
 		host = ip.Unmap().String()
-	} else if len(host) > 253 || !dnsName.MatchString(host) ||
-		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".localdomain") ||
-		host == "metadata.google.internal" || host == "instance-data.ec2.internal" {
+	} else if !isAllowedHostname(host) && (!allowSingleLabel || !isSingleLabelDockerHost(host)) {
 		return nil, ErrDestination
 	}
 	port := u.Port()
@@ -98,8 +101,10 @@ func FeedURL(raw string) (*url.URL, error) {
 func Origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
 
 // PrivateOrigin accepts a named, exact origin, including scheme and port.
+// Explicit single-label Docker service hostnames (such as http://ollama:11434)
+// are accepted here without relaxing URL, FeedURL, or PrivateHostPort globally.
 func PrivateOrigin(raw string) (string, error) {
-	u, err := URL(raw)
+	u, err := parseURL(raw, true)
 	if err != nil {
 		return "", err
 	}
@@ -217,6 +222,40 @@ func isAllowedHostname(host string) bool {
 	return true
 }
 
+func isSingleLabelDockerHost(host string) bool {
+	if !singleLabelDNS.MatchString(host) {
+		return false
+	}
+	switch host {
+	case "localhost", "localdomain", "metadata", "instance-data", "wpad", "broadcasthost":
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 'a' && host[i] <= 'z' {
+			hasLetter = true
+			break
+		}
+	}
+	if !hasLetter {
+		return false
+	}
+	if strings.HasPrefix(host, "0x") && len(host) > 2 && isAllHex(host[2:]) {
+		return false
+	}
+	return true
+}
+
+func isAllHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isLocalBridgeHostname(host string) bool {
 	if host == "localhost" {
 		return true
@@ -257,12 +296,31 @@ type Policy struct {
 
 func (p Policy) allowsPrivateOrigin(u *url.URL) bool {
 	target := Origin(u)
-	for _, origin := range p.PrivateOrigins {
-		if origin == target {
+	for _, raw := range p.PrivateOrigins {
+		if normalized, err := PrivateOrigin(strings.TrimSpace(raw)); err == nil && normalized == target {
 			return true
 		}
 	}
 	return false
+}
+
+// requestURL vets u for an HTTP request under p. Standard URLs follow
+// RequestURL; a single-label Docker service hostname is accepted only when it
+// matches an exact Admin-approved PrivateOrigins entry.
+func (p Policy) requestURL(u *url.URL) (*url.URL, error) {
+	if vetted, err := RequestURL(u); err == nil {
+		return vetted, nil
+	}
+	clean := *u
+	clean.Fragment, clean.RawFragment = "", ""
+	candidate, err := parseURL(clean.String(), true)
+	if err != nil {
+		return nil, err
+	}
+	if !p.allowsPrivateOrigin(candidate) {
+		return nil, ErrDestination
+	}
+	return candidate, nil
 }
 
 func (p Policy) allowsPrivateHostPort(host, port string) bool {
@@ -455,7 +513,14 @@ func (p Policy) addresses(ctx context.Context, u *url.URL) ([]netip.Addr, error)
 		return []netip.Addr{ip}, nil
 	}
 	allowPrivate := p.allowsPrivateOrigin(u)
-	ips, err := p.lookupIP(ctx, "ip", host+".")
+	if !strings.Contains(host, ".") && !allowPrivate {
+		return nil, ErrDestination
+	}
+	lookupName := host
+	if strings.Contains(host, ".") {
+		lookupName = host + "."
+	}
+	ips, err := p.lookupIP(ctx, "ip", lookupName)
 	if err != nil || len(ips) == 0 {
 		return nil, errors.New("Could not resolve the provider host.")
 	}
@@ -491,15 +556,18 @@ func (p Policy) Client() *http.Client {
 			if previous.Scheme == "https" && req.URL.Scheme != "https" {
 				return ErrDestination
 			}
-			initial, err := RequestURL(via[0].URL)
+			initial, err := p.requestURL(via[0].URL)
 			if err != nil {
 				return err
 			}
-			target, err := RequestURL(req.URL)
+			target, err := p.requestURL(req.URL)
 			if err != nil {
 				return err
 			}
 			if Origin(initial) != Origin(target) {
+				if p.allowsPrivateOrigin(target) {
+					return ErrDestination
+				}
 				if req.Method != http.MethodGet && req.Method != http.MethodHead {
 					return ErrDestination
 				}
@@ -523,7 +591,7 @@ func (t policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Host != "" && req.Host != req.URL.Host {
 		return nil, ErrDestination
 	}
-	u, err := RequestURL(req.URL)
+	u, err := t.policy.requestURL(req.URL)
 	if err != nil {
 		return nil, err
 	}
