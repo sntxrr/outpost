@@ -297,7 +297,7 @@ func Run(ctx context.Context, opts Options) Report {
 
 	// 10. Semantic search embeddings readiness (disabled, built-in static checks,
 	// or external Option B outbound policy + remote privacy warning + live probe).
-	checks = append(checks, checkEmbeddings(ctx, cfg, store, schemaCurrent, goos, lookPathFn, statFn, accessFn, opts.EmbeddingsNetwork))
+	checks = append(checks, checkEmbeddings(ctx, cfg, store, cryptoSvc, schemaCurrent, goos, lookPathFn, statFn, accessFn, opts.EmbeddingsNetwork))
 
 	// 11. Public URL and proxy/TLS consistency.
 	checks = append(checks, checkPublicURLAndProxy(cfg, loadKeyPairFn, clk.Now()))

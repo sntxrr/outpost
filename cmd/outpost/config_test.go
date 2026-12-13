@@ -145,12 +145,18 @@ func TestConfigDumpRedactsSecrets(t *testing.T) {
 	t.Parallel()
 	cli := newTestCLI(t)
 	const (
-		envSecret  = "env-master-key-secret-0001"
-		fileSecret = "toml-s3-secret-0002"
-		dbSecret   = "db-smtp-password-secret-0003"
-		bootstrap  = "bootstrap-password-secret-0004"
+		envSecret   = "env-master-key-secret-0001"
+		fileSecret  = "toml-s3-secret-0002"
+		dbSecret    = "db-smtp-password-secret-0003"
+		dbAISecret  = "db-ai-embeddings-api-key-secret-0007"
+		bootstrap   = "bootstrap-password-secret-0004"
 	)
-	store := seedConfigDB(t, cli.DataDir, map[string]string{config.SMTPPasswordKey: dbSecret})
+	store := seedConfigDB(t, cli.DataDir, map[string]string{
+		config.SMTPPasswordKey:       dbSecret,
+		config.AIEmbeddingsURLKey:    "https://api.openai.com/v1",
+		config.AIEmbeddingsModelKey:  "text-embedding-3-small",
+		config.AIEmbeddingsAPIKeyKey: dbAISecret,
+	})
 	if err := store.Close(); err != nil {
 		t.Fatalf("close database: %v", err)
 	}
@@ -168,7 +174,7 @@ secret_access_key = "bob-secret-0005"
 	cli.Env["OUTPOST_BOOTSTRAP_ADMIN_EMAIL"] = "admin@example.com"
 	cli.Env["OUTPOST_BOOTSTRAP_ADMIN_PASSWORD"] = bootstrap
 
-	secrets := []string{envSecret, fileSecret, dbSecret, bootstrap, "bob-secret-0005", "bob-bucket"}
+	secrets := []string{envSecret, fileSecret, dbSecret, dbAISecret, bootstrap, "bob-secret-0005", "bob-bucket"}
 	jsonRes := cli.run("config", "dump", "--redacted", "--json", "--config", tomlPath)
 	textRes := cli.run("config", "dump", "--redacted", "--config", tomlPath)
 	for _, res := range []cliResult{jsonRes, textRes} {
@@ -186,6 +192,7 @@ secret_access_key = "bob-secret-0005"
 		"storage.s3.secret_access_key":   config.SourceTOML,
 		"storage.workspace_s3_overrides": config.SourceTOML,
 		config.SMTPPasswordKey:           config.SourceDB,
+		config.AIEmbeddingsAPIKeyKey:     config.SourceDB,
 	} {
 		got := dumpSetting(t, out, key)
 		if !got.Secret || !got.Redacted || got.Value != config.RedactedValue || got.Source != string(source) {

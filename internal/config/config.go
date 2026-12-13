@@ -687,6 +687,8 @@ func Resolve(in Input) (*Config, error) {
 	// or TOML ignores a record left from an earlier Admin-saved provider.
 	cfg.oidcAwaitingTest = in.DBSettings[OIDCAwaitingTestKey] == "true" && cfg.oidcProviderSavedInAdmin()
 
+	cfg.reconcileAIEmbeddings()
+
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -1166,7 +1168,8 @@ func (c *Config) validate() error {
 	if err := c.Metrics.validate(); err != nil {
 		return err
 	}
-	if err := c.AI.validate(c.DataDir); err != nil {
+	aiAPIKeySetting, _ := c.Setting(AIEmbeddingsAPIKeyKey)
+	if err := c.AI.validate(c.DataDir, aiAPIKeySetting.Source == SourceDB); err != nil {
 		return err
 	}
 	return c.OIDC.validate()
@@ -1256,6 +1259,12 @@ func (c *Config) WithOperationalSettings(changes map[string]string) (*Config, er
 		setting.Value = value
 		next.resolved[spec.Key] = setting
 		assignField(&next, spec.Key, value)
+	}
+	urlSetting := next.resolved[AIEmbeddingsURLKey]
+	aiAPIKeySetting := next.resolved[AIEmbeddingsAPIKeyKey]
+	if aiAPIKeySetting.Source == SourceDB && next.AI.Embeddings.APIKey != "" &&
+		(urlSetting.Source == SourceEnv || urlSetting.Source == SourceTOML) {
+		return nil, fmt.Errorf("config %s cannot be stored in database while %s is managed by %s", AIEmbeddingsAPIKeyKey, AIEmbeddingsURLKey, urlSetting.Source)
 	}
 	if err := next.validate(); err != nil {
 		return nil, err
