@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { admin, expect, post, setPreferences, test } from './instance';
+import { admin, expect, pickTime, post, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -324,8 +324,8 @@ test('initializes Task dialog Reminder selector from Settings -> Tasks defaults 
 
   // Adding a due time switches cleanly to timed options initialized from Settings -> Tasks timed default (15m).
   const dueTimeInput = dialog.getByTestId('task-dialog-due-time');
-  await dueTimeInput.fill('2:00 PM');
-  await dueTimeInput.press('Enter');
+  await pickTime(dueTimeInput, '14:00');
+  await expect(dueTimeInput).toHaveValue('2:00 PM');
 
   await expect(reminderSelect).toHaveAttribute('data-reminder-mode', 'timed');
   await expect(reminderSelect).toHaveValue('15m');
@@ -388,8 +388,9 @@ test('initializes Task dialog Reminder selector from Settings -> Tasks defaults 
   await expect(dialog.getByTestId('task-dialog-reminder')).toHaveAttribute('data-reminder-mode', 'date');
   await expect(dialog.getByTestId('task-dialog-reminder')).toHaveValue('on_day');
 
-  await dialog.getByTestId('task-dialog-due-time').fill('4:00 PM');
-  await dialog.getByTestId('task-dialog-due-time').press('Enter');
+  const draftDueTime = dialog.getByTestId('task-dialog-due-time');
+  await pickTime(draftDueTime, '16:00');
+  await expect(draftDueTime).toHaveValue('4:00 PM');
   await expect(dialog.getByTestId('task-dialog-reminder')).toHaveAttribute('data-reminder-mode', 'timed');
   await expect(dialog.getByTestId('task-dialog-reminder')).toHaveValue('15m');
 

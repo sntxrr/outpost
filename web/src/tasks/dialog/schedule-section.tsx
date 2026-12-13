@@ -1,5 +1,7 @@
-import type { TimeFormat, WeekStart } from '../../calendar/dates';
-import { formatDueDate } from '../api/format';
+import { useId } from 'react';
+import type { TimeFormat, WeekStart } from '../../lib/date-time';
+import { TimeCombobox } from '../../components/ui/time-combobox';
+import { formatDueDate, normalizeTaskClockTime } from '../api/format';
 import type { Task, TaskDialogSlots, TaskFollow } from '../api/types';
 import { formatFollowSummary } from '../follow';
 import { RecurrencePicker, RecurringShowFromField } from '../recurrence-picker';
@@ -7,7 +9,6 @@ import {
   FollowLeadField,
   selectValueToReminderInput,
   TaskDatePickerField,
-  TaskQuickTimeField,
   TaskReminderField,
   type TaskReminderDefaults,
 } from './fields';
@@ -50,6 +51,9 @@ export function TaskDialogScheduleSection({
   onShowNow: () => void;
   onStopRepeating: () => void;
 }) {
+  const dueTimeID = useId();
+  const dueTimeLabelID = useId();
+
   if (slots?.schedule) {
     return <div data-testid="task-dialog-schedule-slot">{slots.schedule(task)}</div>;
   }
@@ -112,7 +116,6 @@ export function TaskDialogScheduleSection({
         allowClear={!task.has_recurrence || Boolean(task.follow)}
         testID="task-dialog-due-date"
         clearTestID="task-dialog-due-date-clear"
-        portalContainer={dialogEl}
         onChange={(nextDate) => {
           const applyDueDateChange = (detachFollow: boolean) => {
             const followPatch = detachFollow ? { follow: { kind: 'none' as const } } : {};
@@ -159,45 +162,58 @@ export function TaskDialogScheduleSection({
           </>
         }
       />
-      <TaskQuickTimeField
-        key={`due-time-${detachCancelSeq}`}
-        label="Due time"
-        value={effectiveDueTime}
-        timeFormat={timeFormat}
-        disabled={!effectiveDueDate || conflict}
-        testID="task-dialog-due-time"
-        clearTestID="task-dialog-due-time-clear"
-        onChange={(nextTime) => {
-          const applyDueTimeChange = (detachFollow: boolean) => {
-            const followPatch = detachFollow ? { follow: { kind: 'none' as const } } : {};
-            const hadTime = Boolean(effectiveDueTime);
-            const willHaveTime = Boolean(nextTime);
-            if (hadTime !== willHaveTime) {
-              delete pendingPatchRef.current.reminder;
-              const def = selectValueToReminderInput(
-                willHaveTime ? reminderDefaults.timed : reminderDefaults.date,
-              );
-              setScheduleDraft((prev) => ({
-                ...prev,
-                dueDate: effectiveDueDate,
-                dueTime: nextTime,
-                reminder: def.kind === 'none' ? null : def,
-              }));
-            } else {
-              setScheduleDraft((prev) => ({ ...prev, dueTime: nextTime }));
+      <div className="task-field">
+        <label id={dueTimeLabelID} className="task-field-label" htmlFor={dueTimeID}>
+          Due time
+        </label>
+        <TimeCombobox
+          key={`due-time-${detachCancelSeq}-${Boolean(effectiveDueDate)}`}
+          id={dueTimeID}
+          label="Due time"
+          labelledBy={dueTimeLabelID}
+          value={effectiveDueTime}
+          timeFormat={timeFormat}
+          disabled={!effectiveDueDate || conflict}
+          allowClear
+          clearTestID="task-dialog-due-time-clear"
+          testID="task-dialog-due-time"
+          size="compact"
+          align="end"
+          placeholder={!effectiveDueDate ? 'Set a due date first' : timeFormat === '24h' ? 'Add time (e.g. 17:00)' : 'Add time (e.g. 5pm)'}
+          portalContainer={dialogEl}
+          onChange={(nextTime) => {
+            const hhmm = normalizeTaskClockTime(nextTime);
+            const applyDueTimeChange = (detachFollow: boolean) => {
+              const followPatch = detachFollow ? { follow: { kind: 'none' as const } } : {};
+              const hadTime = Boolean(effectiveDueTime);
+              const willHaveTime = Boolean(hhmm);
+              if (hadTime !== willHaveTime) {
+                delete pendingPatchRef.current.reminder;
+                const def = selectValueToReminderInput(
+                  willHaveTime ? reminderDefaults.timed : reminderDefaults.date,
+                );
+                setScheduleDraft((prev) => ({
+                  ...prev,
+                  dueDate: effectiveDueDate,
+                  dueTime: hhmm,
+                  reminder: def.kind === 'none' ? null : def,
+                }));
+              } else {
+                setScheduleDraft((prev) => ({ ...prev, dueTime: hhmm }));
+              }
+              queuePatch({ ...followPatch, due_time: hhmm }, true);
+            };
+            if (task.follow) {
+              onRequestDetach({
+                follow: task.follow,
+                apply: () => applyDueTimeChange(true),
+              });
+              return;
             }
-            queuePatch({ ...followPatch, due_time: nextTime }, true);
-          };
-          if (task.follow) {
-            onRequestDetach({
-              follow: task.follow,
-              apply: () => applyDueTimeChange(true),
-            });
-            return;
-          }
-          applyDueTimeChange(false);
-        }}
-      />
+            applyDueTimeChange(false);
+          }}
+        />
+      </div>
       <TaskReminderField
         hasDueDate={Boolean(effectiveDueDate)}
         hasDueTime={Boolean(effectiveDueDate && effectiveDueTime)}
@@ -252,7 +268,6 @@ export function TaskDialogScheduleSection({
           disabled={conflict}
           testID="task-dialog-start-date"
           clearTestID="task-dialog-start-date-clear"
-          portalContainer={dialogEl}
           onChange={(nextStart) => queuePatch({ start_date: nextStart }, true)}
           footer={startDateFooter}
         />
