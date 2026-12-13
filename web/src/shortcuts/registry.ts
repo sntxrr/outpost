@@ -39,9 +39,11 @@ export type ShortcutActionId =
   | 'nav.settings'
   | 'nav.admin'
   | 'notes.new'
+  | 'notes.trash'
   | 'drive.hiddenFiles'
   | 'drive.details'
   | 'drive.move'
+  | 'drive.trash'
   | 'email.reply'
   | 'email.replyAll'
   | 'email.forward'
@@ -111,8 +113,8 @@ export function isScopeActive(scope: ShortcutScope, activePillar: PillarShortcut
 
 /**
  * Single-key mutations that trash or archive items immediately (Email Archive `e`,
- * Email Move to Trash `#`, Calendar Delete `Delete`). Blocked while the
- * non-modal `?` shortcut card is open so glancing at keys never triggers them.
+ * Email/Tasks Move to Trash `#`, Calendar/Drive/Notes Trash `Delete`). Blocked
+ * while the non-modal `?` shortcut card is open so glancing at keys never triggers them.
  */
 export const destructiveShortcutActions: ReadonlySet<ShortcutActionId> = new Set([
   'mail.archive',
@@ -120,6 +122,8 @@ export const destructiveShortcutActions: ReadonlySet<ShortcutActionId> = new Set
   'calendar.delete',
   'tasks.archive',
   'tasks.trash',
+  'drive.trash',
+  'notes.trash',
 ]);
 
 const pillarGroupTitles: Record<PillarShortcutScope, string> = {
@@ -212,9 +216,11 @@ export const shortcuts: readonly ShortcutDefinition[] = [
   { id: 'nav.settings', label: 'Go to User Settings', scope: 'Navigation', description: 'Open User Settings', binding: 'alt+shift+s' },
   { id: 'nav.admin', label: 'Go to Admin', scope: 'Navigation', description: 'Open Admin', binding: 'alt+shift+a' },
   { id: 'notes.new', label: 'New note', scope: 'Notes', description: 'Create a note in the selected folder', binding: 'n' },
+  { id: 'notes.trash', label: 'Move to Trash', scope: 'Notes', description: 'Move the selected notes to Trash (Backspace and ⌘⌫ work too)', binding: 'delete', fallbackBindings: ['backspace', 'meta+backspace'] },
   { id: 'drive.hiddenFiles', label: 'Toggle hidden files', scope: 'Drive', description: 'Show or hide dotfiles in Drive', binding: 'mod+.' },
   { id: 'drive.details', label: 'Toggle Details', scope: 'Drive', description: 'Show or hide the Drive item inspector', binding: 'i' },
   { id: 'drive.move', label: 'Move to folder', scope: 'Drive', description: 'Choose a folder to move the selected items to', binding: 'v' },
+  { id: 'drive.trash', label: 'Move to Trash', scope: 'Drive', description: 'Move the selected items to Trash (Backspace works too)', binding: 'delete', fallbackBindings: ['backspace'] },
   { id: 'email.reply', label: 'Reply', scope: 'Email', description: 'Reply to the open conversation', binding: 'r' },
   { id: 'email.replyAll', label: 'Reply all', scope: 'Email', description: 'Reply to everyone in the open conversation', binding: 'a' },
   { id: 'email.forward', label: 'Forward', scope: 'Email', description: 'Forward the open conversation’s newest message', binding: 'f' },

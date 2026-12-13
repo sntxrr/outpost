@@ -1090,8 +1090,11 @@ test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad,
   await expect(pane).toBeFocused();
   await expect(content).not.toBeFocused();
 
-  // Backspace right after Escape blur must NOT trash the open note; ? opens shortcut guide immediately.
+  // Backspace, Delete, and Meta+Backspace right after Escape blur must NOT trash the open note; ? opens shortcut guide immediately.
   await page.keyboard.press('Backspace');
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Meta+Backspace');
+  await expect(page.getByTestId('toast')).toHaveCount(0);
   await expect(pane).toBeVisible();
   await expect(page.getByTestId('notes-list')).toContainText('EscapeFocus');
   await page.keyboard.press('?');
@@ -1108,10 +1111,13 @@ test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad,
   await expect(editorHost).toHaveAttribute('data-mode', 'raw');
   await expect(content).toBeFocused();
 
-  // Raw mode Escape blurs to note-editor-pane so ? opens shortcut guide immediately.
+  // Raw mode Escape blurs to note-editor-pane so Backspace stays safe and ? opens shortcut guide immediately.
   await page.keyboard.type(' raw');
   await page.keyboard.press('Escape');
   await expect(pane).toBeFocused();
+  await page.keyboard.press('Backspace');
+  await expect(page.getByTestId('toast')).toHaveCount(0);
+  await expect(pane).toBeVisible();
   await page.keyboard.press('?');
   await expect(shortcutGuide).toBeVisible();
   await page.keyboard.press('Escape');
@@ -1131,7 +1137,7 @@ test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad,
   await expect(editorHost).toHaveAttribute('data-mode', 'styled');
   await expect(content).toBeFocused();
 
-  // 3. Notes Scratchpad Escape blurs CodeMirror to notes-scratchpad-pane so ? works immediately.
+  // 3. Notes Scratchpad Escape blurs CodeMirror to notes-scratchpad-pane so Backspace/Delete never trash and ? works immediately.
   await page.goto('/notes?view=scratchpad');
   const scratchPane = page.getByTestId('notes-scratchpad-pane');
   const scratchContent = page.getByTestId('notes-scratchpad-editor').locator('.cm-content');
@@ -1141,6 +1147,10 @@ test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad,
   await page.keyboard.press('Escape');
   await expect(scratchPane).toBeFocused();
   await expect(scratchContent).not.toBeFocused();
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Meta+Backspace');
+  await expect(page.getByTestId('toast')).toHaveCount(0);
   await page.keyboard.press('?');
   await expect(shortcutGuide).toBeVisible();
   await page.keyboard.press('Escape');
@@ -1159,6 +1169,8 @@ test('Escape exits CodeMirror to non-text editor panes across Notes, Scratchpad,
   await expect(drivePane).toBeFocused();
   await expect(driveContent).not.toBeFocused();
   await page.keyboard.press('Backspace');
+  await page.keyboard.press('Delete');
+  await expect(page.getByTestId('toast')).toHaveCount(0);
   await expect(drivePane).toBeVisible();
   await page.keyboard.press('?');
   await expect(shortcutGuide).toBeVisible();

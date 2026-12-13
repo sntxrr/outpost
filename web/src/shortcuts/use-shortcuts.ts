@@ -269,9 +269,10 @@ function onGlobalKeyDown(event: KeyboardEvent) {
 
 /**
  * Guards live shortcuts while the non-modal `?` shortcut card is open:
- * blocks destructive single-key mutations (including direct Delete/Backspace
- * list handlers in Drive, Notes and Calendar) and notifies `onSafeAction`
- * whenever a safe shortcut executes so the card can close immediately.
+ * blocks destructive single-key mutations (registered via
+ * `destructiveShortcutActions`, plus a capture guard on bare Delete,
+ * Backspace, and ⌘⌫) and notifies `onSafeAction` whenever a safe shortcut
+ * executes so the card can close immediately.
  */
 export function useShortcutCardGuard(active: boolean, onSafeAction: (action: ShortcutActionId) => void) {
   const onSafeActionRef = useRef(onSafeAction);
