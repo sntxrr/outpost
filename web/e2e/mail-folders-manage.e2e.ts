@@ -749,6 +749,10 @@ test('drags mail onto Starred, Spam, Trash, and folders across accounts with mix
   await dragOnto(page, row('Personal report'), personalProjects, { expectedDrop: 'invalid', drop: true });
   const mixedToast = page.getByTestId('toast').filter({ hasText: 'Can’t move to Projects' });
   await expect(mixedToast).toContainText('These messages are from different accounts. Projects only takes mail from Personal.');
+  // Unrelated multi-line error/detail toasts keep normal wrapping rather than single-line truncation.
+  await expect(mixedToast).not.toHaveAttribute('data-structured-title');
+  await expect(mixedToast.locator('.toast-title')).not.toHaveAttribute('data-truncated');
+  await expect(mixedToast.locator('.toast-detail')).toHaveCSS('white-space', 'normal');
   await mixedToast.locator('.toast-close').click();
   await expect(mixedToast).toHaveCount(0);
   await expect(rows).toHaveCount(7);
@@ -829,4 +833,14 @@ test('drags mail onto Starred, Spam, Trash, and folders across accounts with mix
   await expect(rows).toHaveCount(1);
   await expect(row('Work trash')).toBeVisible();
   await expect(row('Personal trash')).toHaveCount(0);
+
+  // 7. Dragging a single message onto Trash names the moved subject and offers Undo.
+  await side.unifiedItem('All Inboxes').click();
+  await expect(rows).toHaveCount(2);
+  await dragOnto(page, row('Personal report'), personalTrash);
+  await expect(row('Personal report')).toHaveCount(0);
+  const singleTrashToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: "Moved 'Personal report' to Trash" });
+  await expect(singleTrashToast).toBeVisible();
+  await singleTrashToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Personal report')).toBeVisible();
 });

@@ -81,7 +81,7 @@ export function conversationRow(c: MailConversationSummary): ListRow {
 }
 
 /** What the rows are called in a notice. */
-export function rowNoun(rows: ListRow[]): string {
+export function rowNoun(rows: readonly Pick<ListRow, 'id'>[]): string {
   const conversations = rows.filter((row) => row.id.startsWith('thr_')).length;
   if (conversations === rows.length) return 'conversation';
   return conversations === 0 ? 'message' : 'item';

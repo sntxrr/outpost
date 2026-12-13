@@ -73,7 +73,7 @@ test('E then Z puts the message back in the Inbox, unread and open; Ctrl+Z and t
   await expect(item('Alder report').getByLabel('Starred')).toBeVisible();
   await page.keyboard.press('#');
   await expect(row('Alder report')).toHaveCount(0);
-  await expect(toast('Moved 1 message to Trash')).toBeVisible();
+  await expect(toast("Moved 'Alder report' to Trash")).toBeVisible();
   await page.keyboard.press('Control+z');
   await expect(openRow).toContainText('Alder report');
   await expect(rows).toHaveCount(3);
@@ -296,4 +296,231 @@ test('stacks action toasts cleanly above bottom-center Undo send on desktop and 
       && tBox.y + tBox.height <= sBox.y
     );
   }).toBe(true);
+});
+
+test('names single Trash toasts with fixed-width subject ellipsis, subjectless fallback, bulk Undo, and rapid stacking', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  const longSubject =
+    'Quarterly budget review and multi-region infrastructure capacity planning update for fiscal year 2027';
+  const seeded = [
+    { subject: 'Short note', body: 'Brief note.' },
+    { subject: longSubject, body: 'Detailed capacity review.' },
+    { subject: '', body: 'Message with no subject line.' },
+    { subject: 'Rapid alpha', body: 'First rapid delete.' },
+    { subject: 'Rapid beta', body: 'Second rapid delete.' },
+  ] as const;
+
+  for (const [index, item] of seeded.entries()) {
+    await fakeMail.deliverMessage({
+      from: 'Rowan Park <rowan@grove.example>',
+      to: [fakeMail.username],
+      subject: item.subject,
+      body: item.body,
+      headers: { 'Message-ID': `<trash-toast-${index}@grove.example>` },
+      date: hoursAgo(index + 1),
+    });
+  }
+  await connectSendingAccount(context, origin, fakeMail, { undoSendSeconds: 30 });
+  await setPreferences(context, origin, {
+    mail_mark_read_delay: 'manual',
+    mail_conversation_grouping: false,
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/mail');
+  const listPane = page.getByTestId('mail-list-pane');
+  const rows = listPane.locator('.mail-message-row');
+  const row = (text: string) => listPane.locator('.mail-message-row', { hasText: text });
+  const toastViewport = page.getByTestId('toast-viewport');
+  await expect(rows).toHaveCount(5);
+
+  async function expectSingleLineTruncatedToast(toastLoc: ReturnType<typeof liveToast>, expectedWidth?: number) {
+    const [tBox, vpBox, prefixBox, subjectBox, suffixBox, undoBox] = await Promise.all([
+      toastLoc.boundingBox(),
+      toastViewport.boundingBox(),
+      toastLoc.locator('.toast-title-affix').first().boundingBox(),
+      toastLoc.locator('.toast-title-truncate').boundingBox(),
+      toastLoc.locator('.toast-title-affix').last().boundingBox(),
+      toastLoc.getByRole('button', { name: 'Undo' }).boundingBox(),
+    ]);
+    if (!tBox || !vpBox || !prefixBox || !subjectBox || !suffixBox || !undoBox) return false;
+    const widthMatchesViewport = Math.abs(tBox.width - vpBox.width) <= 1;
+    const widthMatchesExpected = expectedWidth === undefined || Math.abs(tBox.width - expectedWidth) <= 1;
+    const suffixInsideToast = suffixBox.x + suffixBox.width <= tBox.x + tBox.width + 1;
+    const undoInsideToast = undoBox.x + undoBox.width <= tBox.x + tBox.width + 1;
+    const onOneLine =
+      Math.abs(prefixBox.y - suffixBox.y) <= 2
+      && Math.abs(subjectBox.y - suffixBox.y) <= 2
+      && Math.abs((prefixBox.y + prefixBox.height / 2) - (undoBox.y + undoBox.height / 2)) <= 6;
+    const truncationMetrics = await toastLoc.evaluate((el) => {
+      const subj = el.querySelector('.toast-title-truncate') as HTMLElement | null;
+      const affixes = Array.from(el.querySelectorAll('.toast-title-affix')) as HTMLElement[];
+      if (!subj || affixes.length !== 2) return null;
+      const style = getComputedStyle(subj);
+      return {
+        truncated: subj.scrollWidth > subj.clientWidth,
+        ellipsis: style.textOverflow === 'ellipsis' && style.overflow === 'hidden' && style.whiteSpace === 'nowrap' && style.minWidth === '0px',
+        affixesUnclipped: affixes.every((a) => a.scrollWidth <= a.clientWidth + 1),
+      };
+    });
+    return Boolean(
+      widthMatchesViewport
+      && widthMatchesExpected
+      && suffixInsideToast
+      && undoInsideToast
+      && onOneLine
+      && truncationMetrics?.truncated
+      && truncationMetrics?.ellipsis
+      && truncationMetrics?.affixesUnclipped,
+    );
+  }
+
+  // 1. Short named subject locks to the fixed toast-viewport width.
+  await row('Short note').click();
+  await page.keyboard.press('#');
+  await expect(row('Short note')).toHaveCount(0);
+  const shortToast = liveToast(page, "Moved 'Short note' to Trash");
+  await expect(shortToast).toBeVisible();
+  await expect(shortToast).toHaveCSS('opacity', '1');
+  await expect(shortToast).toHaveAccessibleName("Moved 'Short note' to Trash");
+  const shortBox = (await shortToast.boundingBox())!;
+  const initialVpBox = (await toastViewport.boundingBox())!;
+  expect(Math.abs(shortBox.width - initialVpBox.width)).toBeLessThanOrEqual(1);
+  await shortToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Short note')).toBeVisible();
+
+  // 2. Very long subject stays the exact same fixed width and single-line height,
+  //    truncating only the subject span while keeping "Moved '", "' to Trash", and Undo visible.
+  await row(longSubject).click();
+  await page.keyboard.press('#');
+  await expect(row(longSubject)).toHaveCount(0);
+  const longToast = liveToast(page, `Moved '${longSubject}' to Trash`);
+  await expect(longToast).toBeVisible();
+  await expect(longToast).toHaveCSS('opacity', '1');
+  await expect(longToast).toHaveAccessibleName(`Moved '${longSubject}' to Trash`);
+  await longToast.hover();
+  await expect.poll(() => expectSingleLineTruncatedToast(longToast, shortBox.width)).toBe(true);
+  const longBox = (await longToast.boundingBox())!;
+  expect(Math.abs(longBox.height - shortBox.height)).toBeLessThanOrEqual(2);
+
+  // Adapts cleanly beside a docked Compose sheet.
+  await page.getByRole('button', { name: 'Compose', exact: true }).click();
+  const composeSheet = page.getByTestId('compose-sheet');
+  await expect(composeSheet).toBeVisible();
+  await longToast.hover();
+  await expect.poll(async () => {
+    const [ok, tBox, cBox] = await Promise.all([
+      expectSingleLineTruncatedToast(longToast),
+      longToast.boundingBox(),
+      composeSheet.boundingBox(),
+    ]);
+    return Boolean(ok && tBox && cBox && tBox.x + tBox.width <= cBox.x + 1);
+  }).toBe(true);
+  await composeSheet.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(composeSheet).toHaveCount(0);
+
+  // Adapts cleanly beside an open/docked Workbench drawer.
+  await page.getByTestId('workbench-toggle').click();
+  const workbench = page.getByTestId('workbench-drawer');
+  await expect(workbench).toBeVisible();
+  await longToast.hover();
+  await expect.poll(async () => {
+    const [ok, tBox, wbBox] = await Promise.all([
+      expectSingleLineTruncatedToast(longToast),
+      longToast.boundingBox(),
+      workbench.boundingBox(),
+    ]);
+    return Boolean(ok && tBox && wbBox && tBox.x + tBox.width <= wbBox.x + 1);
+  }).toBe(true);
+  await page.getByTestId('workbench-toggle').click();
+  await expect(workbench).toHaveCount(0);
+
+  // Adapts cleanly on narrow phone screens without horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await longToast.hover();
+  await expect.poll(async () => {
+    const [ok, tBox, overflow] = await Promise.all([
+      expectSingleLineTruncatedToast(longToast),
+      longToast.boundingBox(),
+      page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth),
+    ]);
+    return Boolean(ok && tBox && tBox.width <= 390 - 30 && !overflow);
+  }).toBe(true);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await longToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row(longSubject)).toBeVisible();
+
+  // 3. Subjectless single message falls back to "Moved 1 message to Trash" with Undo.
+  await row('(No subject)').click();
+  await page.keyboard.press('#');
+  await expect(row('(No subject)')).toHaveCount(0);
+  const subjectlessToast = liveToast(page, 'Moved 1 message to Trash');
+  await expect(subjectlessToast).toBeVisible();
+  await expect(subjectlessToast).not.toHaveAttribute('data-structured-title');
+  await subjectlessToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('(No subject)')).toBeVisible();
+
+  // 4. Rapid sequential deletes stack so each keeps its own Undo button.
+  await row('Rapid alpha').click();
+  await page.keyboard.press('#');
+  const alphaToast = liveToast(page, "Moved 'Rapid alpha' to Trash");
+  await expect(alphaToast).toBeVisible();
+  await row('Rapid beta').click();
+  await page.keyboard.press('#');
+  const betaToast = liveToast(page, "Moved 'Rapid beta' to Trash");
+  await expect(betaToast).toBeVisible();
+  await expect(alphaToast).toBeVisible();
+  await expect(alphaToast.getByRole('button', { name: 'Undo' })).toBeVisible();
+  await expect(betaToast.getByRole('button', { name: 'Undo' })).toBeVisible();
+  await alphaToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Rapid alpha')).toBeVisible();
+  await betaToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Rapid beta')).toBeVisible();
+
+  // 5. Bulk Trash uses "Moved <N> messages to Trash" with Undo restoring every item.
+  await row('Rapid alpha').click();
+  await row('Rapid beta').click({ modifiers: ['ControlOrMeta'] });
+  const bulkBar = page.getByTestId('mail-bulk-bar');
+  await expect(bulkBar).toContainText('2 selected');
+  await bulkBar.getByRole('button', { name: 'Trash', exact: true }).click();
+  await expect(row('Rapid alpha')).toHaveCount(0);
+  await expect(row('Rapid beta')).toHaveCount(0);
+  const bulkToast = liveToast(page, 'Moved 2 messages to Trash');
+  await expect(bulkToast).toBeVisible();
+  await bulkToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Rapid alpha')).toBeVisible();
+  await expect(row('Rapid beta')).toBeVisible();
+
+  // 6. Conversation grouping mode names single conversations, falls back to "1 conversation", and uses "conversations" for bulk.
+  await setPreferences(context, origin, { mail_conversation_grouping: true });
+  await page.reload();
+  await expect(rows).toHaveCount(5);
+
+  await row('Short note').click();
+  await page.keyboard.press('#');
+  const convNamedToast = liveToast(page, "Moved 'Short note' to Trash");
+  await expect(convNamedToast).toBeVisible();
+  await convNamedToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Short note')).toBeVisible();
+
+  await row('(No subject)').click();
+  await page.keyboard.press('#');
+  const convSubjectlessToast = liveToast(page, 'Moved 1 conversation to Trash');
+  await expect(convSubjectlessToast).toBeVisible();
+  await convSubjectlessToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('(No subject)')).toBeVisible();
+
+  await row('Rapid alpha').click();
+  await row('Rapid beta').click({ modifiers: ['ControlOrMeta'] });
+  await bulkBar.getByRole('button', { name: 'Trash', exact: true }).click();
+  const convBulkToast = liveToast(page, 'Moved 2 conversations to Trash');
+  await expect(convBulkToast).toBeVisible();
+  await convBulkToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Rapid alpha')).toBeVisible();
+  await expect(row('Rapid beta')).toBeVisible();
 });
