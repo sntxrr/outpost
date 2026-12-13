@@ -7,10 +7,13 @@ import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { addDays, eventRange, formatDate, formatMinutes, wallMinutes, type CalendarEvent, type CalendarResource, type TimeFormat } from './dates';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
+import { DatePicker } from '../components/ui/date-picker';
 import { IconButton } from '../components/ui/icon-button';
 import { Menu, MenuItem, MenuLinkItem, MenuSeparator, MenuTrigger } from '../components/ui/menu';
 import { Popover } from '../components/ui/popover';
 import { Sheet } from '../components/ui/sheet';
+import { TimeCombobox } from '../components/ui/time-combobox';
+import { clockTimeToMinutes } from '../lib/clock-time';
 import { useNarrowScreen } from './narrow';
 import { QuickEventForm, type CreateDraft } from './quick-create';
 import { wallTime } from './quick-time';
@@ -19,6 +22,13 @@ import { TimeZoneField } from './time-zone-field';
 import { convertWall, viewerWall, zoneLabel } from './time-zones';
 import { changeEventTiming, getCalendarEvent, patchCalendarEvent, type RecurrenceScope } from './event-mutation';
 import { shiftEndForStartChange, validEventDuration, type GridCreateTime, type GridTimeChange } from './event-timing';
+import {
+  splitWallDateTime,
+  updateTimedEndDate,
+  updateTimedEndTime,
+  updateTimedStartDate,
+  updateTimedStartTime,
+} from './wall-fields';
 import type { PendingDelete } from './pending-deletes';
 import type { LinkedEmailSeed } from '../shell/create-actions';
 
@@ -102,11 +112,6 @@ function RecurrenceScopeField({ scope, onChange, seriesLocked }: {
 }
 type Draft = CalendarEventDraftFields;
 type EventEditSource = CalendarEventEditSource;
-
-// Seconds show only for a time that has them, such as one synced from elsewhere.
-function secondsStep(allDay: boolean, value: string) {
-  return allDay || /T\d\d:\d\d(:00)?$/.test(value) ? undefined : 1;
-}
 
 function initialDraft(
   date: string,
@@ -399,6 +404,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const [pendingResponse, setPendingResponse] = useState<Answer>();
   const [proposingCounter, setProposingCounter] = useState(false);
   const [counterStatus, setCounterStatus] = useState('');
+  const [startTimeValid, setStartTimeValid] = useState(true);
+  const [endTimeValid, setEndTimeValid] = useState(true);
   const returnFocusAfterCounterRef = useRef(false);
   const [sendStep, setSendStep] = useState<{
     from: SavingMode;
@@ -556,6 +563,13 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   if (currentDuration !== undefined) {
     lastValidDurationRef.current = { allDay: draft.allDay, duration: currentDuration };
   }
+
+  useEffect(() => {
+    if (draft.allDay || (mode !== 'quick' && mode !== 'create' && mode !== 'edit')) {
+      setStartTimeValid(true);
+      setEndTimeValid(true);
+    }
+  }, [draft.allDay, mode]);
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]) {
     if (key === 'calendar_id') userPickedCalendar.current = true;
@@ -880,6 +894,20 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     }
     if (mode === 'details' || mode === 'quickEdit' || mode === 'respondScope') return;
     if (mode === 'delete' && askFollowingTasks) return;
+    if (mode === 'quick' || mode === 'create' || mode === 'edit') {
+      if (!draft.allDay && !startTimeValid) {
+        dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-start-time"]')?.focus();
+        return;
+      }
+      if (!draft.allDay && !endTimeValid) {
+        dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-end-time"]')?.focus();
+        return;
+      }
+      if (draft.recurrence?.until && draft.start && draft.recurrence.until < draft.start.slice(0, 10)) {
+        dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-recurrence-until"]')?.focus();
+        return;
+      }
+    }
     const plan = invitationAsk(mode);
     // Without a sending address the event saves quietly, as the editor's
     // notice says. While the addresses load, the question waits for them.
@@ -971,7 +999,16 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       {writable.map(({ id: value, name }) => <option key={value} value={value}>{name}</option>)}
     </select></label>
   );
-  const dateType = draft.allDay ? 'date' : 'datetime-local';
+  const startParts = splitWallDateTime(draft.start);
+  const endParts = splitWallDateTime(draft.end);
+  const startMinutes = !draft.allDay && startParts.time ? clockTimeToMinutes(startParts.time) : undefined;
+  const sameTimedDay = !draft.allDay && Boolean(startParts.date && (!endParts.date || endParts.date === startParts.date));
+  const startDateId = `${id}-start-date`;
+  const startDateLabelId = `${id}-start-date-label`;
+  const startTimeId = `${id}-start-time`;
+  const endDateId = `${id}-end-date`;
+  const endDateLabelId = `${id}-end-date-label`;
+  const endTimeId = `${id}-end-time`;
   const join = actionRules?.meetingLink;
   const urlHref = safeHttpURL(shown?.url);
   const showUrl = Boolean(shown?.url) && (!join || urlHref !== join.href);
@@ -1337,13 +1374,123 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                 {(!scoped || scope !== 'occurrence') && calendarField}
                 <label className="calendar-event-all-day"><input type="checkbox" checked={draft.allDay} disabled={timingLocked}
                   onChange={(change) => toggleAllDay(change.currentTarget.checked)} /> All day</label>
-                <div className="calendar-event-times">
-                  <label>Start<input type={dateType} step={secondsStep(draft.allDay, draft.start)} required value={draft.start} disabled={timingLocked}
-                    onChange={(change) => updateStart(change.currentTarget.value)} /></label>
-                  {(full || createTime?.end) && <label>End<input type={dateType} step={secondsStep(draft.allDay, draft.end)} value={draft.end}
-                    aria-describedby={draft.allDay ? id + '-exclusive' : undefined}
-                    onChange={(change) => update('end', normalizeWall(change.currentTarget.value))} /></label>}
-                </div>
+                {draft.allDay ? (
+                  <div className="calendar-event-times">
+                    <div className="calendar-field">
+                      <label id={startDateLabelId} htmlFor={startDateId}>Start date</label>
+                      <DatePicker
+                        id={startDateId}
+                        labelledBy={startDateLabelId}
+                        popoverLabel="Choose start date"
+                        value={draft.start}
+                        disabled={pending || timingLocked}
+                        size="compact"
+                        testID="calendar-event-start-date"
+                        onChange={(nextDate) => {
+                          if (nextDate) updateStart(nextDate);
+                        }}
+                      />
+                    </div>
+                    {(full || createTime?.end) && (
+                      <div className="calendar-field">
+                        <label id={endDateLabelId} htmlFor={endDateId}>End date</label>
+                        <DatePicker
+                          id={endDateId}
+                          labelledBy={endDateLabelId}
+                          popoverLabel="Choose end date"
+                          placeholder="Optional"
+                          value={draft.end}
+                          allowClear
+                          clearLabel="Clear end date"
+                          disabled={pending}
+                          describedBy={id + '-exclusive'}
+                          size="compact"
+                          testID="calendar-event-end-date"
+                          onChange={(nextDate) => update('end', nextDate)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="calendar-event-datetime-stack">
+                    <div className="calendar-event-datetime-row">
+                      <div className="calendar-field">
+                        <label id={startDateLabelId} htmlFor={startDateId}>Start date</label>
+                        <DatePicker
+                          id={startDateId}
+                          labelledBy={startDateLabelId}
+                          popoverLabel="Choose start date"
+                          value={startParts.date}
+                          disabled={pending || timingLocked}
+                          size="compact"
+                          testID="calendar-event-start-date"
+                          onChange={(nextDate) => {
+                            if (nextDate) updateStart(updateTimedStartDate(nextDate, draft.start));
+                          }}
+                        />
+                      </div>
+                      <div className="calendar-field">
+                        <label htmlFor={startTimeId}>Start time</label>
+                        <TimeCombobox
+                          id={startTimeId}
+                          popupLabel="Start time options"
+                          value={startParts.time}
+                          timeFormat={format}
+                          stepMinutes={30}
+                          required
+                          disabled={pending || timingLocked}
+                          size="compact"
+                          testID="calendar-event-start-time"
+                          onValidityChange={(valid) => setStartTimeValid(valid)}
+                          onChange={(nextTime) => {
+                            if (nextTime) updateStart(updateTimedStartTime(nextTime, draft.start, date));
+                          }}
+                        />
+                      </div>
+                    </div>
+                    {(full || createTime?.end) && (
+                      <div className="calendar-event-datetime-row">
+                        <div className="calendar-field">
+                          <label id={endDateLabelId} htmlFor={endDateId}>End date</label>
+                          <DatePicker
+                            id={endDateId}
+                            labelledBy={endDateLabelId}
+                            popoverLabel="Choose end date"
+                            placeholder="Optional"
+                            value={endParts.date}
+                            allowClear
+                            clearLabel="Clear end date"
+                            disabled={pending}
+                            size="compact"
+                            testID="calendar-event-end-date"
+                            onChange={(nextDate) => update('end', updateTimedEndDate(nextDate, draft.end, draft.start))}
+                          />
+                        </div>
+                        <div className="calendar-field">
+                          <label htmlFor={endTimeId}>End time</label>
+                          <TimeCombobox
+                            id={endTimeId}
+                            popupLabel="End time options"
+                            placeholder="Optional"
+                            value={endParts.time}
+                            timeFormat={format}
+                            stepMinutes={sameTimedDay ? 15 : 30}
+                            referenceMinutes={sameTimedDay ? startMinutes : undefined}
+                            showDuration={sameTimedDay && startMinutes !== undefined}
+                            allowMidnightEnd={sameTimedDay}
+                            allowClear
+                            clearLabel="Clear end time"
+                            disabled={pending}
+                            size="compact"
+                            testID="calendar-event-end-time"
+                            onValidityChange={(valid) => setEndTimeValid(valid)}
+                            onChange={(nextTime) => update('end', updateTimedEndTime(nextTime, draft.end, draft.start, date))}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {(full || createTime?.end) && draft.allDay && <small id={id + '-exclusive'}>The end date is the first day after the event.</small>}
                 {full && !draft.allDay && <TimeZoneField label="Event time zone" value={draft.timezone} zones={zoneOptions}
                   disabled={timingLocked} onChange={(zone) => update('timezone', zone)} />}

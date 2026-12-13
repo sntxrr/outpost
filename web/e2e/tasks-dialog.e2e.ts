@@ -724,3 +724,63 @@ test('Single Escape inside task-dialog-description closes dialog (stepping Subta
   await expect(wbRow).toBeFocused();
 });
 
+test('Task dialog keeps Task intact on Enter in title followed by Backspace, while # and Delete still move it to Trash', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const colsRes = await context.request.get(origin + '/api/v1/tasks/columns');
+  await expect(colsRes).toBeOK();
+  const cols = (await colsRes.json() as { items: { id: string; name: string; role?: string }[] }).items;
+  const inboxCol = cols.find((c) => c.role === 'inbox')!;
+
+  const task = (await post(context, origin, '/tasks', {
+    title: 'Keep me safe on Backspace',
+    column_id: inboxCol.id,
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const card = page.getByTestId(`task-card-${task.ref}`);
+  await expect(card).toBeVisible();
+
+  await card.dblclick();
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+
+  // Edit title, press Enter (which settles title and blurs the input), then press Backspace:
+  // the dialog must remain open and the Task must NOT be deleted.
+  const titleInput = dialog.getByTestId('task-dialog-title');
+  await titleInput.click();
+  await titleInput.fill('Updated title before Backspace');
+  await titleInput.press('Enter');
+  await expect(titleInput).not.toBeFocused();
+
+  await page.keyboard.press('Backspace');
+  await expect(dialog).toBeVisible();
+  await expect(titleInput).toHaveValue('Updated title before Backspace');
+  await expect(page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Trash/ })).toHaveCount(0);
+
+  // Verify backend still has the Task active (not deleted).
+  const checkRes = await context.request.get(`${origin}/api/v1/tasks/${task.ref}`);
+  await expect(checkRes).toBeOK();
+  const checkBody = (await checkRes.json()) as { title: string; deleted_at?: string | null };
+  expect(checkBody.title).toBe('Updated title before Backspace');
+  expect(checkBody.deleted_at ?? null).toBeNull();
+
+  // Plain Delete inside the Task dialog (when not typing) still moves the Task to Trash with Undo.
+  await page.keyboard.press('Delete');
+  await expect(dialog).toBeHidden();
+  await expect(card).toHaveCount(0);
+  const deleteToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Moved .* to Trash/ });
+  await expect(deleteToast).toBeVisible();
+  await deleteToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(card).toBeVisible();
+
+  // `#` inside the Task dialog (when not typing) still moves the Task to Trash.
+  await card.dblclick();
+  await expect(dialog).toBeVisible();
+  await dialog.click({ position: { x: 12, y: 12 } });
+  await page.keyboard.press('#');
+  await expect(dialog).toBeHidden();
+  await expect(card).toHaveCount(0);
+});
+

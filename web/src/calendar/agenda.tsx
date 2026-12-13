@@ -43,7 +43,7 @@ import { changeEventTiming, getCalendarEvent, patchCalendarEvent } from './event
 import type { GridCreateTime, GridTimeChange } from './event-timing';
 import { CalendarColorChoice } from './color-choice';
 import { CalendarTrashView, shouldExitCalendarTrashOnEscape } from './calendar-trash-view';
-import { MiniMonth } from './mini-month';
+import { MiniMonth } from '../components/ui/mini-month';
 import { subscriptionsAttentionTarget, syncAttentionReason, syncConnectionNeedsAttention } from './sidebar-sync';
 import { AgendaList, calendarColor, CalendarScheduleContextMenu, MonthGrid, TimeGrid, type ScheduleEventActionOptions } from './schedule';
 import { QuickCreate, type CreateDraft } from './quick-create';
@@ -770,6 +770,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     if (eventForm || calendarForm || openTaskRef || confirmReplaceDraftSeed || (!searchOpen && !search.event)) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector('[data-date-picker-popover="true"]:not([data-ending-style])')) return;
       event.preventDefault();
       if (search.event) closeLinkedEvent();
       else closeSearch();

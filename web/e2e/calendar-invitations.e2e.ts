@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, post, test, type FakeMailServer } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, pickDate, pickTime, post, test, type FakeMailServer } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -12,8 +12,10 @@ async function newEvent(page: Page, title: string, attendees: string) {
   await quick.getByLabel('Event title').fill(title);
   await quick.getByRole('button', { name: 'More options' }).click();
   const full = page.getByRole('dialog', { name: 'Event options' });
-  await full.getByLabel('Start', { exact: true }).fill('2027-03-15T10:00');
-  await full.getByLabel('End', { exact: true }).fill('2027-03-15T11:00');
+  await pickDate(full.getByTestId('calendar-event-start-date'), '2027-03-15');
+  await pickTime(full.getByTestId('calendar-event-start-time'), '10:00');
+  await pickDate(full.getByTestId('calendar-event-end-date'), '2027-03-15');
+  await pickTime(full.getByTestId('calendar-event-end-time'), '11:00');
   await full.getByRole('combobox', { name: 'Add attendee' }).fill(attendees);
   await full.getByRole('button', { name: 'Save event' }).click();
 }
@@ -529,8 +531,10 @@ test('proposes a new time for a recurring occurrence from Calendar and shows blo
   await expect(form.getByRole('radio', { name: 'Maybe' })).toBeChecked();
 
   // Start change preserves 1-hour duration automatically.
-  await form.getByLabel('Start', { exact: true }).fill('2027-03-15T14:00');
-  await expect(form.getByLabel('End', { exact: true })).toHaveValue(/^2027-03-15T15:00/);
+  await pickDate(form.getByTestId('counter-proposal-start-date'), '2027-03-15');
+  await pickTime(form.getByTestId('counter-proposal-start-time'), '14:00');
+  await expect(form.getByTestId('counter-proposal-end-date')).toHaveAttribute('data-value', '2027-03-15');
+  await expect(form.getByTestId('counter-proposal-end-time')).toHaveAttribute('data-value', '15:00');
   await form.getByLabel('Note (optional)').fill('Afternoon works better for this week.');
   await form.getByRole('button', { name: 'Send proposal', exact: true }).click();
 

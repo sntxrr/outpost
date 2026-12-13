@@ -408,6 +408,7 @@ export function DraftsView({
       }
 
       if ((event.key === 'Delete' || event.key === 'Backspace') && noMod && !event.shiftKey) {
+        if (event.repeat) return;
         if (targetEl?.closest('button:not(.drafts-row-button), a[href]')) return;
         const focusedID = targetEl?.closest<HTMLElement>('[data-row-id]')?.dataset.rowId;
         const targets =

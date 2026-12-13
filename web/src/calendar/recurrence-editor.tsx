@@ -1,5 +1,6 @@
 import { useId, useState } from 'react';
 import type { components } from '../api/schema';
+import { DatePicker } from '../components/ui/date-picker';
 
 export type RecurrenceRule = components['schemas']['RecurrenceRule'];
 type Frequency = Exclude<RecurrenceRule['frequency'], 'none'>;
@@ -32,6 +33,8 @@ export function RecurrenceEditor({ original, advancedSummary, preserveLabel = 'K
   onChange: (rule?: RecurrenceRule) => void;
 }) {
   const id = useId();
+  const untilId = `${id}-until`;
+  const untilLabelId = `${id}-until-label`;
   const [preset, setPreset] = useState<Preset>(() => advancedSummary ? 'preserve' : initialPreset(original));
   const [customUnit, setCustomUnit] = useState<Frequency>(() =>
     original && original.frequency !== 'none' ? original.frequency : 'weekly');
@@ -43,6 +46,9 @@ export function RecurrenceEditor({ original, advancedSummary, preserveLabel = 'K
   const [until, setUntil] = useState(original?.until);
   const startDate = start.slice(0, 10);
   const lastDate = until ?? startDate;
+  const untilInvalid = Boolean(
+    preset !== 'none' && preset !== 'preserve' && endMode === 'date' && startDate && lastDate && lastDate < startDate,
+  );
 
   function update(change: {
     preset?: Preset; customUnit?: Frequency; interval?: number; days?: string[];
@@ -143,8 +149,27 @@ export function RecurrenceEditor({ original, advancedSummary, preserveLabel = 'K
             <option value="date">On date</option>
             <option value="count">After a number of occurrences</option>
           </select></label>
-          {endMode === 'date' && <label>Last repeat date<input type="date" required min={startDate} value={lastDate}
-            onChange={event => { setUntil(event.currentTarget.value); update({ until: event.currentTarget.value }); }} /></label>}
+          {endMode === 'date' && (
+            <div className="calendar-field grid min-w-0 gap-1">
+              <label id={untilLabelId} htmlFor={untilId}>Last repeat date</label>
+              <DatePicker
+                id={untilId}
+                labelledBy={untilLabelId}
+                popoverLabel="Choose last repeat date"
+                min={startDate || undefined}
+                value={lastDate}
+                invalid={untilInvalid}
+                error={untilInvalid ? 'Last repeat date must be on or after the start date.' : undefined}
+                size="compact"
+                testID="calendar-recurrence-until"
+                onChange={(nextDate) => {
+                  if (!nextDate) return;
+                  setUntil(nextDate);
+                  update({ until: nextDate });
+                }}
+              />
+            </div>
+          )}
           {endMode === 'count' && <label>Occurrence count<input type="number" required min={1} max={10000} value={count || ''}
             onChange={event => { const value = Number(event.currentTarget.value); setCount(value); update({ count: value }); }} /></label>}
         </div>
