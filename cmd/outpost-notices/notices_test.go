@@ -60,6 +60,8 @@ func TestMergeGoReportsCrossPlatform(t *testing.T) {
 	oidcLicense := writeFixture("oidc/LICENSE", "Apache 2.0 text\n")
 	writeFixture("oidc/NOTICE", "CoreOS Project\r\nCopyright 2014 CoreOS, Inc\r\n")
 	isattyLicense := writeFixture("isatty/LICENSE", "MIT License\n")
+	sqliteLicense := writeFixture("sqlite/LICENSE", "BSD 3-Clause Sqlite\n")
+	writeFixture("sqlite/LICENSE-SQLITE_VEC", "MIT License\r\nCopyright (c) 2024 Alex Garcia\r\n")
 
 	linuxAMD64 := []RawGoEntry{
 		{Name: "golang.org/x/sys", Version: "v0.50.0", LicensePath: sysLicense, LicenseName: "BSD-3-Clause"},
@@ -67,6 +69,7 @@ func TestMergeGoReportsCrossPlatform(t *testing.T) {
 		{Name: "github.com/klauspost/compress", Version: "v1.20.5", LicensePath: compressLicense, LicenseName: "Apache-2.0"},
 		{Name: "github.com/klauspost/compress", Version: "v1.20.5", LicensePath: compressLicense, LicenseName: "BSD-3-Clause"},
 		{Name: "github.com/coreos/go-oidc/v3/oidc", Version: "v3.21.0", LicensePath: oidcLicense, LicenseName: "Apache-2.0"},
+		{Name: "modernc.org/sqlite", Version: "v1.63.0", LicensePath: sqliteLicense, LicenseName: "BSD-3-Clause"},
 	}
 	linuxARM64 := []RawGoEntry{
 		// On linux/arm64, only golang.org/x/sys/unix is imported, sharing the exact same LICENSE file.
@@ -75,11 +78,13 @@ func TestMergeGoReportsCrossPlatform(t *testing.T) {
 		{Name: "github.com/klauspost/compress", Version: "v1.20.5", LicensePath: compressLicense, LicenseName: "MIT"},
 		{Name: "github.com/klauspost/compress", Version: "v1.20.5", LicensePath: compressLicense, LicenseName: "Apache-2.0"},
 		{Name: "github.com/coreos/go-oidc/v3/oidc", Version: "v3.21.0", LicensePath: oidcLicense, LicenseName: "Apache-2.0"},
+		{Name: "modernc.org/sqlite", Version: "v1.63.0", LicensePath: sqliteLicense, LicenseName: "BSD-3-Clause"},
 	}
 	darwinARM64 := []RawGoEntry{
 		{Name: "golang.org/x/sys", Version: "v0.50.0", LicensePath: sysLicense, LicenseName: "BSD-3-Clause"},
 		{Name: "github.com/mattn/go-isatty", Version: "v0.0.24", LicensePath: isattyLicense, LicenseName: "MIT"},
 		{Name: "github.com/coreos/go-oidc/v3/oidc", Version: "v3.21.0", LicensePath: oidcLicense, LicenseName: "Apache-2.0"},
+		{Name: "modernc.org/sqlite", Version: "v1.63.0", LicensePath: sqliteLicense, LicenseName: "BSD-3-Clause"},
 	}
 
 	depsA, err := MergeGoReports([][]RawGoEntry{linuxAMD64, linuxARM64, darwinARM64})
@@ -92,8 +97,8 @@ func TestMergeGoReportsCrossPlatform(t *testing.T) {
 		t.Fatalf("MergeGoReports(B) failed: %v", err)
 	}
 
-	if len(depsA) != 4 {
-		t.Fatalf("expected 4 merged Go deps, got %d: %+v", len(depsA), depsA)
+	if len(depsA) != 5 {
+		t.Fatalf("expected 5 merged Go deps, got %d: %+v", len(depsA), depsA)
 	}
 	if len(depsA) != len(depsB) {
 		t.Fatalf("target order changed length: %d vs %d", len(depsA), len(depsB))
@@ -109,6 +114,7 @@ func TestMergeGoReportsCrossPlatform(t *testing.T) {
 		{"github.com/klauspost/compress", "v1.20.5", "Apache-2.0, BSD-3-Clause, MIT"},
 		{"github.com/mattn/go-isatty", "v0.0.24", "MIT"},
 		{"golang.org/x/sys", "v0.50.0", "BSD-3-Clause"},
+		{"modernc.org/sqlite", "v1.63.0", "BSD-3-Clause, MIT"},
 	}
 	for i, want := range wantOrder {
 		got := depsA[i]
@@ -129,6 +135,12 @@ func TestMergeGoReportsCrossPlatform(t *testing.T) {
 	}
 	if strings.Contains(depsA[0].Notices[0].Text, "\r") {
 		t.Errorf("expected CRLF normalized in NOTICE text: %q", depsA[0].Notices[0].Text)
+	}
+	if len(depsA[4].ExtraLicenses) != 1 || depsA[4].ExtraLicenses[0].FileName != "LICENSE-SQLITE_VEC" {
+		t.Fatalf("expected LICENSE-SQLITE_VEC companion license for modernc.org/sqlite, got %+v", depsA[4].ExtraLicenses)
+	}
+	if strings.Contains(depsA[4].ExtraLicenses[0].Text, "\r") || !strings.Contains(depsA[4].ExtraLicenses[0].Text, "Alex Garcia") {
+		t.Errorf("unexpected LICENSE-SQLITE_VEC text: %q", depsA[4].ExtraLicenses[0].Text)
 	}
 
 	// Verify Unknown metadata is rejected.
@@ -198,11 +210,12 @@ func TestRenderDeterministicAndComplete(t *testing.T) {
 		GoDeps: []GoDep{
 			{Name: "github.com/go-chi/chi/v5", Version: "v5.5.0", License: "MIT", LicenseText: "MIT License chi"},
 			{
-				Name:        "github.com/coreos/go-oidc/v3/oidc",
-				Version:     "v3.21.0",
-				License:     "Apache-2.0",
-				LicenseText: "Apache 2.0 License",
-				Notices:     []NoticeFile{{FileName: "NOTICE", Text: "CoreOS Notice"}},
+				Name:          "github.com/coreos/go-oidc/v3/oidc",
+				Version:       "v3.21.0",
+				License:       "Apache-2.0",
+				LicenseText:   "Apache 2.0 License",
+				Notices:       []NoticeFile{{FileName: "NOTICE", Text: "CoreOS Notice"}},
+				ExtraLicenses: []NoticeFile{{FileName: "LICENSE-SQLITE_VEC", Text: "MIT License\r\nAlex Garcia"}},
 			},
 		},
 		WebDeps: []WebDep{
@@ -300,6 +313,12 @@ func TestRenderDeterministicAndComplete(t *testing.T) {
 	}
 	if !strings.Contains(out1["notices/go-licenses.txt"], "MIT License Simon Ser") {
 		t.Errorf("go-licenses.txt missing adapted emersion/go-webdav license")
+	}
+	if !strings.Contains(out1["NOTICE"], "LICENSE-SQLITE_VEC") || !strings.Contains(out1["NOTICE"], "Alex Garcia") {
+		t.Errorf("NOTICE missing companion LICENSE-SQLITE_VEC notice")
+	}
+	if !strings.Contains(out1["notices/go-licenses.txt"], "--- LICENSE-SQLITE_VEC ---") || !strings.Contains(out1["notices/go-licenses.txt"], "Alex Garcia") {
+		t.Errorf("go-licenses.txt missing companion LICENSE-SQLITE_VEC license")
 	}
 	if !strings.Contains(out1["notices/go-licenses.txt"], "MIT License chi") {
 		t.Errorf("go-licenses.txt missing chi license")
@@ -482,12 +501,17 @@ func TestCommittedNoticesConsistent(t *testing.T) {
 	if !strings.Contains(contents["notices/go-licenses.txt"], "Go Standard Library (The Go Authors)") {
 		t.Errorf("notices/go-licenses.txt missing Go standard library license")
 	}
+	if !strings.Contains(contents["notices/go-licenses.txt"], "--- LICENSE-SQLITE_VEC ---") || !strings.Contains(contents["notices/go-licenses.txt"], "Copyright (c) 2024 Alex Garcia") {
+		t.Errorf("notices/go-licenses.txt missing sqlite-vec MIT license (LICENSE-SQLITE_VEC)")
+	}
 
 	notice := contents["NOTICE"]
 	for _, must := range []string{
 		"/third-party-licenses.md",
 		"/usr/share/doc/outpost/debian-sources.txt",
 		"emersion/go-webdav",
+		"LICENSE-SQLITE_VEC",
+		"Copyright (c) 2024 Alex Garcia",
 	} {
 		if !strings.Contains(notice, must) {
 			t.Errorf("NOTICE missing %q", must)
