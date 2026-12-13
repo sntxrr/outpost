@@ -22,6 +22,7 @@ const indexBatchSize = 128
 
 type foundItem struct {
 	relPath          string
+	sourceRelPath    string // Set on local Copy entries so explicit tags clone cleanly.
 	info             fs.FileInfo
 	localID          string
 	isDir            bool

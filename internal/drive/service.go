@@ -76,6 +76,7 @@ type Service struct {
 	noteSearchEnabled      bool
 	notePropertiesEnabled  bool
 	noteLinksEnabled       bool
+	driveTagsEnabled       bool
 	embeddingsTableEnabled bool
 	embeddings             atomic.Pointer[embeddings.Service]
 
@@ -218,6 +219,7 @@ func OpenWithOptions(ctx context.Context, opts Options) (*Service, error) {
 	s.noteSearchEnabled = detectNoteSearch(ctx, opts.Store)
 	s.notePropertiesEnabled = detectNoteProperties(ctx, opts.Store)
 	s.noteLinksEnabled = detectNoteLinks(ctx, opts.Store)
+	s.driveTagsEnabled = detectDriveTags(ctx, opts.Store)
 	s.embeddingsTableEnabled = detectEmbeddingsTables(ctx, opts.Store)
 	if err := s.loadWorkspaceStorage(ctx, cfg); err != nil {
 		if users != nil {

@@ -453,6 +453,21 @@ type DriveItem struct {
 	MissingSince   int64          `json:"missing_since"`
 }
 
+type DriveItemTag struct {
+	WorkspaceID string `json:"workspace_id"`
+	ItemID      string `json:"item_id"`
+	Tag         string `json:"tag"`
+	Source      string `json:"source"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type DriveItemTagPath struct {
+	WorkspaceID string `json:"workspace_id"`
+	ItemID      string `json:"item_id"`
+	Path        string `json:"path"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
 type DriveSearchState struct {
 	WorkspaceID   string `json:"workspace_id"`
 	SchemaVersion int64  `json:"schema_version"`

@@ -1361,6 +1361,38 @@
         ],
         "type": "object"
       },
+      "BulkTagResult": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Eligible Drive items with refreshed tags in request order.",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array"
+          },
+          "skipped_item_ids": {
+            "description": "Selected Note Folder Markdown item IDs skipped because they are owned by Notes.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "updated_count": {
+            "description": "Number of items whose explicit tags changed.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "updated_count",
+          "items"
+        ],
+        "type": "object"
+      },
       "BulkTasksInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -1487,6 +1519,53 @@
           "action",
           "updated_count",
           "tasks"
+        ],
+        "type": "object"
+      },
+      "BulkUpdateDriveItemTagsInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "add": {
+            "description": "Explicit Drive tags to add to each selected item (up to 50 distinct tags per item).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "item_ids": {
+            "description": "1 to 100 Drive item IDs to update atomically.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "remove": {
+            "description": "Explicit Drive tags to remove from each selected item.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "show_hidden": {
+            "description": "Allow indexed items shown only when hidden files are included.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "item_ids"
         ],
         "type": "object"
       },
@@ -4880,6 +4959,57 @@
         ],
         "type": "object"
       },
+      "DriveTag": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "description": "Distinct active Drive items with this tag or one of its descendants.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "path": {
+            "description": "Normalized tag path without a leading hash.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "count"
+        ],
+        "type": "object"
+      },
+      "DriveTagList": {
+        "additionalProperties": false,
+        "properties": {
+          "has_more": {
+            "description": "True when additional items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in this page.",
+            "items": {
+              "$ref": "#/components/schemas/DriveTag"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for fetching the next page, or null when no more items exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "DriveTrashImpactInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -4962,8 +5092,28 @@
       "DriveUploadResult": {
         "additionalProperties": false,
         "properties": {
+          "content_tags": {
+            "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "etag": {
             "type": "string"
+          },
+          "explicit_tags": {
+            "description": "Explicit Drive tags stored in outpost.db without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "has_subfolders": {
             "description": "Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only.",
@@ -5011,6 +5161,16 @@
           },
           "starred": {
             "type": "boolean"
+          },
+          "tags": {
+            "description": "Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5978,6 +6138,26 @@
       "Item": {
         "additionalProperties": false,
         "properties": {
+          "content_tags": {
+            "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "explicit_tags": {
+            "description": "Explicit Drive tags stored in outpost.db without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "has_subfolders": {
             "description": "Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only.",
             "type": "boolean"
@@ -6024,6 +6204,16 @@
           },
           "starred": {
             "type": "boolean"
+          },
+          "tags": {
+            "description": "Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6148,6 +6338,38 @@
           "target_id",
           "title",
           "canonical_uri"
+        ],
+        "type": "object"
+      },
+      "ItemTags": {
+        "additionalProperties": false,
+        "properties": {
+          "content_tags": {
+            "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "explicit_tags": {
+            "description": "Explicit Drive tags stored in outpost.db without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tags": {
+            "description": "Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags",
+          "explicit_tags",
+          "content_tags"
         ],
         "type": "object"
       },
@@ -10238,6 +10460,26 @@
       "NoteAttachment": {
         "additionalProperties": false,
         "properties": {
+          "content_tags": {
+            "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "explicit_tags": {
+            "description": "Explicit Drive tags stored in outpost.db without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "has_subfolders": {
             "description": "Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only.",
             "type": "boolean"
@@ -10284,6 +10526,16 @@
           },
           "starred": {
             "type": "boolean"
+          },
+          "tags": {
+            "description": "Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "wiki_target": {
             "description": "Shortest unambiguous wikilink target for an item ID, if it can be represented in wiki syntax.",
@@ -13410,6 +13662,26 @@
       "RenameResult": {
         "additionalProperties": false,
         "properties": {
+          "content_tags": {
+            "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "explicit_tags": {
+            "description": "Explicit Drive tags stored in outpost.db without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "has_subfolders": {
             "description": "Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only.",
             "type": "boolean"
@@ -13459,6 +13731,16 @@
           },
           "starred": {
             "type": "boolean"
+          },
+          "tags": {
+            "description": "Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -14688,6 +14970,26 @@
         ],
         "type": "object"
       },
+      "SetDriveItemTagsInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "tags": {
+            "description": "Whole-list replacement of explicit Drive tags (case-folded, leading # stripped, up to 50 distinct tags). Pass an empty array to clear explicit tags.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "tags"
+        ],
+        "type": "object"
+      },
       "SetDriveStarsInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -14972,12 +15274,17 @@
         "additionalProperties": false,
         "properties": {
           "count": {
-            "description": "Summed count of eligible Notes and active Tasks carrying this tag or a descendant.",
+            "description": "Summed count of eligible Notes, active Tasks, and active Drive items carrying this tag or a descendant.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "drive_count": {
+            "description": "Count of active Drive items carrying this tag or a descendant.",
             "format": "int64",
             "type": "integer"
           },
           "last_used_at": {
-            "description": "Newest timestamp when a Note or Task carrying this tag was updated.",
+            "description": "Newest timestamp when a Note, Task, or Drive item carrying this tag was updated.",
             "format": "date-time",
             "type": "string"
           },
@@ -15000,7 +15307,8 @@
           "path",
           "count",
           "note_count",
-          "task_count"
+          "task_count",
+          "drive_count"
         ],
         "type": "object"
       },
@@ -34138,6 +34446,122 @@
         ]
       }
     },
+    "/api/v1/drive/items/tags": {
+      "post": {
+        "description": "Atomically adds and/or removes explicit Drive tags across 1 to 100 Drive files and folders, enforcing the 50-explicit-tag cap per item. Note Folder Markdown items are skipped in mixed selections and rejected with 422 when selected alone.",
+        "operationId": "bulkUpdateDriveItemTags",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkUpdateDriveItemTagsInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkTagResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Outpost-Latest-Seq": {
+                "schema": {
+                  "description": "Latest workspace_changes sequence number visible after this bulk tag update.",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Add or remove explicit Drive tags across multiple items",
+        "tags": [
+          "Drive"
+        ]
+      }
+    },
     "/api/v1/drive/items/transfer": {
       "post": {
         "description": "Validates the selection and destination. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.",
@@ -36281,6 +36705,144 @@
         ]
       }
     },
+    "/api/v1/drive/items/{id}/tags": {
+      "put": {
+        "description": "Replaces all explicit Drive tags stored in outpost.db for a Drive file or folder without modifying file bytes. Rejects Markdown files inside active Note Folders with 422.",
+        "operationId": "setDriveItemTags",
+        "parameters": [
+          {
+            "description": "Type-prefixed Drive item ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed Drive item ID.",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Allow an indexed item shown only when hidden files are included.",
+            "explode": false,
+            "in": "query",
+            "name": "show_hidden",
+            "schema": {
+              "description": "Allow an indexed item shown only when hidden files are included.",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDriveItemTagsInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemTags"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Outpost-Latest-Seq": {
+                "schema": {
+                  "description": "Latest workspace_changes sequence number visible after this tag update.",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Replace explicit Drive tags on an item",
+        "tags": [
+          "Drive"
+        ]
+      }
+    },
     "/api/v1/drive/items/{id}/thumbnail": {
       "get": {
         "description": "Returns a thumbnail up to 400 pixels on its longest edge. Retry after a 202 response or when a preview.ready signal arrives for this item.",
@@ -37031,6 +37593,115 @@
           }
         ],
         "summary": "Search Drive items in the authenticated Workspace",
+        "tags": [
+          "Drive"
+        ]
+      }
+    },
+    "/api/v1/drive/tags": {
+      "get": {
+        "operationId": "listDriveTags",
+        "parameters": [
+          {
+            "description": "Tag ordering: name (alphabetical path) or count (most-used descending, tie-broken alphabetically by path).",
+            "explode": false,
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "default": "name",
+              "description": "Tag ordering: name (alphabetical path) or count (most-used descending, tie-broken alphabetically by path).",
+              "enum": [
+                "name",
+                "count"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque pagination cursor.",
+            "explode": false,
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Opaque pagination cursor.",
+              "maxLength": 4096,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveTagList"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List nested Drive tags and active item counts",
         "tags": [
           "Drive"
         ]
@@ -65676,7 +66347,7 @@
     },
     "/api/v1/tags": {
       "get": {
-        "description": "Case-insensitively merges Notes and Task tags for the authenticated Workspace, summing counts and taking newest last_used_at. Empty prefix returns the most recently used tags; non-empty prefix ranks prefix matches then nested-segment prefix matches with ties broken by count, capped at 8 rows.",
+        "description": "Case-insensitively merges Notes, Task, and Drive tags for the authenticated Workspace, summing counts and taking newest last_used_at. Empty prefix returns the most recently used tags; non-empty prefix ranks prefix matches then nested-segment prefix matches with ties broken by count, capped at 8 rows.",
         "operationId": "listSharedTags",
         "parameters": [
           {
@@ -65795,7 +66466,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List merged Workspace-wide tags across Notes and Tasks",
+        "summary": "List merged Workspace-wide tags across Notes, Tasks, and Drive",
         "tags": [
           "Tags"
         ]

@@ -125,6 +125,38 @@ func init() {
 			},
 			allowed: http.StatusNoContent,
 		},
+		{http.MethodPut, driveItemsPath + "/{id}/tags"}: {
+			target: func(t *testing.T, f isolationFixture) isolationTarget {
+				file := seedDownloadFile(t, f, "Tag single.txt", "private")
+				return isolationTarget{
+					id:      file.ID,
+					payload: map[string]any{"tags": []string{"private-tag"}},
+					assertUnchanged: func(t *testing.T) {
+						got := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
+						if len(got.Tags) != 0 {
+							t.Fatalf("denied tag PUT mutated Alice's file tags: %v", got.Tags)
+						}
+					},
+				}
+			},
+			allowed: http.StatusOK,
+		},
+		{http.MethodPost, driveItemsPath + "/tags"}: {
+			target: func(t *testing.T, f isolationFixture) isolationTarget {
+				file := seedDownloadFile(t, f, "Tag bulk.txt", "private")
+				return isolationTarget{
+					id:      file.ID,
+					payload: map[string]any{"item_ids": []string{file.ID}, "add": []string{"private-bulk-tag"}},
+					assertUnchanged: func(t *testing.T) {
+						got := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
+						if len(got.Tags) != 0 {
+							t.Fatalf("denied bulk tag POST mutated Alice's file tags: %v", got.Tags)
+						}
+					},
+				}
+			},
+			allowed: http.StatusOK,
+		},
 		{http.MethodPost, driveTrashPath}: {
 			target: func(t *testing.T, f isolationFixture) isolationTarget {
 				file := seedDownloadFile(t, f, "Trash selection.txt", "private")

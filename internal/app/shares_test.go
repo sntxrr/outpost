@@ -1297,3 +1297,62 @@ func TestShareLinkPasswordRevealRequiresRecentOwnerVerification(t *testing.T) {
 		t.Fatal("logs disclosed a Share Link password")
 	}
 }
+
+func TestPublicShareLinksAndPreviewNeverExposeDriveTags(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserFixture(t)
+
+	folder := driveCreateFolder(t, f, "", "Shared Folder", nil)
+	child := successfulUpload(t, f, folder.ID, "brief.txt", []byte("Public brief content"), nil).Item
+	single := successfulUpload(t, f, "", "handout.txt", []byte("Public handout content"), nil).Item
+
+	const (
+		secretFolderTag = "private-client-folder-tag"
+		secretChildTag  = "private-child-review-tag"
+		secretFileTag   = "private-handout-secret-tag"
+	)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, folder.ID, []string{secretFolderTag}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, child.ID, []string{secretChildTag}, false)
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, single.ID, []string{secretFileTag}, false)
+
+	fileShare := createShareLinkForTest(t, f, single.ID, "Handout")
+	fileToken := extractShareToken(t, fileShare.URL)
+	folderShare := createShareLinkForTest(t, f, folder.ID, "Folder")
+	folderToken := extractShareToken(t, folderShare.URL)
+
+	assertNoTagLeak := func(label string, raw []byte) {
+		t.Helper()
+		for _, secret := range []string{secretFolderTag, secretChildTag, secretFileTag, `"tags"`, `"explicit_tags"`, `"content_tags"`} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Fatalf("%s leaked %s: %s", label, secret, raw)
+			}
+		}
+	}
+
+	// 1. Public Share Link HTML pages (/s/{token}) never expose Drive tags.
+	for _, endpoint := range []string{"/s/" + fileToken, "/s/" + folderToken} {
+		res, raw := doJSONReq(t, f.ti, http.MethodGet, endpoint, nil, nil, nil)
+		assertAccountStatus(t, res, raw, http.StatusOK, "")
+		assertPublicSharePrivacyHeaders(t, res)
+		assertNoTagLeak("GET "+endpoint, raw)
+	}
+
+	// 2. Public Share Link JSON endpoints (/api/v1/public/shares/{token}*) never expose Drive tags.
+	for _, endpoint := range []string{
+		"/api/v1/public/shares/" + fileToken,
+		"/api/v1/public/shares/" + fileToken + "/metadata",
+		"/api/v1/public/shares/" + folderToken,
+		"/api/v1/public/shares/" + folderToken + "/entries",
+		"/api/v1/public/shares/" + folderToken + "/metadata?path=brief.txt",
+	} {
+		res, raw := doJSONReq(t, f.ti, http.MethodGet, endpoint, nil, nil, nil)
+		assertAccountStatus(t, res, raw, http.StatusOK, "")
+		assertPublicSharePrivacyHeaders(t, res)
+		assertNoTagLeak("GET "+endpoint, raw)
+	}
+
+	// 3. PreviewDetails / GET /api/v1/drive/items/{id}/metadata never includes Drive tags.
+	res, raw := doJSONReq(t, f.ti, http.MethodGet, driveItemsPath+"/"+single.ID+"/metadata", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, res, raw, http.StatusOK, "")
+	assertNoTagLeak("GET /api/v1/drive/items/{id}/metadata", raw)
+}

@@ -23,13 +23,14 @@ const (
 	maxSharedTagsLimit     = 8
 )
 
-// SharedTag is one merged Workspace-wide tag suggestion combining Notes and Tasks.
+// SharedTag is one merged Workspace-wide tag suggestion combining Notes, Tasks, and Drive.
 type SharedTag struct {
 	Path       string     `json:"path" doc:"Normalized lowercase tag path without a leading hash."`
-	Count      int64      `json:"count" doc:"Summed count of eligible Notes and active Tasks carrying this tag or a descendant."`
+	Count      int64      `json:"count" doc:"Summed count of eligible Notes, active Tasks, and active Drive items carrying this tag or a descendant."`
 	NoteCount  int64      `json:"note_count" doc:"Count of eligible Notes carrying this tag or a descendant."`
 	TaskCount  int64      `json:"task_count" doc:"Count of active Tasks carrying this tag or a descendant."`
-	LastUsedAt *time.Time `json:"last_used_at,omitempty" doc:"Newest timestamp when a Note or Task carrying this tag was updated."`
+	DriveCount int64      `json:"drive_count" doc:"Count of active Drive items carrying this tag or a descendant."`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty" doc:"Newest timestamp when a Note, Task, or Drive item carrying this tag was updated."`
 }
 
 // SharedTagList is the payload of GET /api/v1/tags.
@@ -318,8 +319,9 @@ func (s *Service) ListTaskTags(ctx context.Context, workspaceID string) (TaskTag
 }
 
 // ListSharedTags returns the merged, case-insensitive Workspace-wide tag list
-// combining eligible Notes (note_tag_paths) and active Tasks (task_tag_paths),
-// summing counts and taking newest last_used_at.
+// combining eligible Notes (note_tag_paths), active Tasks (task_tag_paths),
+// and active Drive items (drive_item_tag_paths), summing counts and taking
+// newest last_used_at.
 //
 // Empty prefix returns the most recently used tags (capped at limit, max 8).
 // Non-empty prefix ranks prefix matches first, then nested-segment prefix matches
@@ -389,6 +391,29 @@ func (s *Service) ListSharedTags(ctx context.Context, workspaceID string, params
 				entry.Count += row.NoteCount
 				if row.LastUsedNs > 0 {
 					mergeTimestamp(&entry.LastUsedAt, time.Unix(0, row.LastUsedNs))
+				}
+			}
+		}
+
+		if s.driveTagsEnabled {
+			driveRows, err := q.ListActiveDriveTagCounts(ctx, workspaceID)
+			if err != nil && !isMissingTableErr(err) {
+				return fmt.Errorf("tasks: list active drive tag counts: %w", err)
+			}
+			for _, row := range driveRows {
+				key := foldTagKey(row.Path)
+				if key == "" {
+					continue
+				}
+				entry, ok := merged[key]
+				if !ok {
+					entry = &SharedTag{Path: key}
+					merged[key] = entry
+				}
+				entry.DriveCount += row.DriveCount
+				entry.Count += row.DriveCount
+				if ts, pErr := time.Parse(time.RFC3339Nano, row.LastUsedAt); pErr == nil {
+					mergeTimestamp(&entry.LastUsedAt, ts)
 				}
 			}
 		}

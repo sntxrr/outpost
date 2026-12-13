@@ -125,6 +125,7 @@ func registerDrive(api huma.API, deps Dependencies) {
 	registerDriveWatch(api, deps)
 	registerDriveTrash(api, deps)
 	registerDriveSearch(api, deps)
+	registerDriveTags(api, deps)
 	registerDriveMutations(api, deps)
 	registerDriveViewMutations(api, deps)
 }
@@ -233,6 +234,12 @@ func mapDriveError(ctx context.Context, deps Dependencies, err error) error {
 		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_trash_folder", "Name a folder path inside the Workspace, such as Notes")
 	case errors.Is(err, drive.ErrInvalidSearch):
 		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_drive_search", "Invalid Drive search parameters")
+	case errors.Is(err, drive.ErrInvalidTag):
+		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_tag", "Choose valid tag names (letters, numbers, hyphens, underscores, and / segments; not all-numeric)")
+	case errors.Is(err, drive.ErrTooManyTags):
+		problem = NewProblem(http.StatusUnprocessableEntity, "too_many_tags", "An item can carry at most 50 explicit tags")
+	case errors.Is(err, drive.ErrNoteFolderMarkdown):
+		problem = NewProblem(http.StatusUnprocessableEntity, "note_folder_markdown", "Markdown files inside a Note Folder are tagged in Notes")
 	case errors.Is(err, drive.ErrPartialMutation):
 		if deps.Logger != nil {
 			logging.FromContext(ctx, deps.Logger).ErrorContext(ctx, "Drive mutation partly committed", "error", err)
