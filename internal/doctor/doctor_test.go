@@ -185,6 +185,7 @@ func TestHealthyInstallPassesAllChecks(t *testing.T) {
 		"master_key_location",
 		"storage_backend:default",
 		"media_tools",
+		"embeddings",
 		"public_url_proxy",
 		"backups",
 	} {
@@ -423,7 +424,7 @@ func TestDatabaseIntegrityAndJournalModeFailures(t *testing.T) {
 			t.Fatalf("doctor created missing outpost.db: stat err = %v", err)
 		}
 		// Checks that need no database still ran.
-		for _, id := range []string{"data_dir_permissions", "key_file_permissions", "master_key_location", "media_tools", "public_url_proxy"} {
+		for _, id := range []string{"data_dir_permissions", "key_file_permissions", "master_key_location", "media_tools", "embeddings", "public_url_proxy"} {
 			if c := findCheck(t, report, id); c.Status != doctor.StatusPass {
 				t.Errorf("%s = %+v, want pass without a database", id, c)
 			}
