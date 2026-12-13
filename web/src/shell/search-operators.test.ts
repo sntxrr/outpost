@@ -790,5 +790,39 @@ describe('search-operators', () => {
       });
       expect(excluded.suggestions.map((s) => s.label)).toEqual(['#project/alpha', '#urgent']);
     });
+
+    it('filters # autocomplete to tags present in the active app scope and displays that app count', () => {
+      const driveScoped = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        scope: 'drive',
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(driveScoped.mode).toBe('value');
+      expect(driveScoped.suggestions.map((s) => ({ label: s.label, description: s.description }))).toEqual([
+        { label: '#project', description: 'Tag · 1 item' },
+        { label: '#project/alpha', description: 'Tag · 1 item' },
+      ]);
+
+      const tasksScoped = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        scope: 'tasks',
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(tasksScoped.mode).toBe('value');
+      expect(tasksScoped.suggestions.map((s) => ({ label: s.label, description: s.description }))).toEqual([
+        { label: '#project', description: 'Tag · 1 item' },
+        { label: '#urgent', description: 'Tag · 1 item' },
+      ]);
+
+      const unscoped = getOperatorSuggestions('#', {
+        searchablePillars: ALL_PILLARS,
+        tagSuggestions: SAMPLE_TAGS,
+      });
+      expect(unscoped.suggestions.map((s) => ({ label: s.label, description: s.description }))).toEqual([
+        { label: '#project', description: 'Tag · 3 items' },
+        { label: '#project/alpha', description: 'Tag · 2 items' },
+        { label: '#urgent', description: 'Tag · 1 item' },
+      ]);
+    });
   });
 });

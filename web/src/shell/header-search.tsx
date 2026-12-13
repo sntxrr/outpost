@@ -217,8 +217,13 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     && !state.parsed.commandsOnly
     && !state.parsed.createMode,
   );
+  const tagFetchLimit = state.parsed.effectiveScope === 'notes'
+    || state.parsed.effectiveScope === 'tasks'
+    || state.parsed.effectiveScope === 'drive'
+    ? 25
+    : 8;
   const sharedTagsResult = useQuery({
-    ...sharedTagsQuery(user.id, state.activeTagQuery?.prefix ?? '', 8),
+    ...sharedTagsQuery(user.id, state.activeTagQuery?.prefix ?? '', tagFetchLimit),
     enabled: tagAutocompleteEnabled,
     placeholderData: keepPreviousData,
   });
@@ -900,30 +905,30 @@ function HeaderSearchOption({ entry }: { entry: SearchEntry }) {
       ? `header-search-create-${entry.createAction.id}`
       : undefined;
   return (
-      <Combobox.Item
-        value={entry}
-        disabled={entry.disabled}
-        className="header-search-item"
-        data-kind={entry.kind}
-        data-operator={entry.operatorSuggestion ? entry.operatorSuggestion.insertText.trim() : undefined}
-        data-tag-suggestion={entry.operatorSuggestion?.isTag ? 'true' : undefined}
-        data-testid={testID}
-      >
-        <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
-        <span className="header-search-item-text">
-          <bdi>{entry.highlight ? <HighlightedTextView value={entry.highlight} /> : entry.label}</bdi>
-          {entry.path && <bdi>{entry.path}</bdi>}
-          {entry.snippet && <bdi><HighlightedTextView value={entry.snippet} /></bdi>}
-          {entry.tags && entry.tags.length > 0 && (
-            <TagPillList
-              tags={entry.tags}
-              maxVisible={3}
-              className="header-search-item-tags"
-              testID={`header-search-item-tags-${entry.id}`}
-            />
-          )}
-        </span>
-        {KindIcon && <KindIcon size={14} strokeWidth={1.75} aria-hidden="true" />}
-      </Combobox.Item>
+    <Combobox.Item
+      value={entry}
+      disabled={entry.disabled}
+      className="header-search-item"
+      data-kind={entry.kind}
+      data-operator={entry.operatorSuggestion ? entry.operatorSuggestion.insertText.trim() : undefined}
+      data-tag-suggestion={entry.operatorSuggestion?.isTag ? 'true' : undefined}
+      data-testid={testID}
+    >
+      <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+      <span className="header-search-item-text">
+        <bdi>{entry.highlight ? <HighlightedTextView value={entry.highlight} /> : entry.label}</bdi>
+        {entry.path && <bdi>{entry.path}</bdi>}
+        {entry.snippet && <bdi><HighlightedTextView value={entry.snippet} /></bdi>}
+        {entry.tags && entry.tags.length > 0 && (
+          <TagPillList
+            tags={entry.tags}
+            maxVisible={3}
+            className="header-search-item-tags"
+            testID={`header-search-item-tags-${entry.id}`}
+          />
+        )}
+      </span>
+      {KindIcon && <KindIcon size={14} strokeWidth={1.75} aria-hidden="true" />}
+    </Combobox.Item>
   );
 }

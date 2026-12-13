@@ -1063,9 +1063,19 @@ export function getOperatorSuggestions(
     const supportedTagPillars = TAG_PILLARS.filter((p) => enabledSet.has(p));
     const primary = pickPrimaryPillar(supportedTagPillars, scope, activePillar);
 
+    const countForScope = (item: SearchTagSuggestion): number => {
+      if (scope === 'notes' && typeof item.note_count === 'number') return item.note_count;
+      if (scope === 'tasks' && typeof item.task_count === 'number') return item.task_count;
+      if (scope === 'drive' && typeof item.drive_count === 'number') return item.drive_count;
+      return item.count;
+    };
+
     const matched = tagSuggestions.filter((item) => {
       const dedupeKey = `${prefixSign}tag:${item.path}`;
       if (excludeTagKeys?.has(dedupeKey)) return false;
+      if ((scope === 'notes' || scope === 'tasks' || scope === 'drive') && countForScope(item) <= 0) {
+        return false;
+      }
       if (foldedPrefix === '') return true;
       return item.path === foldedPrefix
         || item.path.startsWith(foldedPrefix)
@@ -1078,7 +1088,8 @@ export function getOperatorSuggestions(
 
     const toSuggestion = (item: SearchTagSuggestion): OperatorSuggestion => {
       const token = `${prefixSign}#${item.path}`;
-      const countText = item.count === 1 ? '1 item' : `${item.count} items`;
+      const visibleCount = countForScope(item);
+      const countText = visibleCount === 1 ? '1 item' : `${visibleCount} items`;
       return {
         id: `op-tag-${token}`,
         label: token,
@@ -1094,7 +1105,7 @@ export function getOperatorSuggestions(
 
     const hasExactMatch = foldedPrefix !== '' && matched.some((item) => item.path === foldedPrefix);
     if (hasExactMatch) {
-      const longer = matched.filter((item) => item.path !== foldedPrefix);
+      const longer = matched.filter((item) => item.path !== foldedPrefix).slice(0, 8);
       if (longer.length === 0) {
         return { mode: 'none', suggestions: [] };
       }
@@ -1106,7 +1117,7 @@ export function getOperatorSuggestions(
 
     return {
       mode: 'value',
-      suggestions: matched.map(toSuggestion),
+      suggestions: matched.slice(0, 8).map(toSuggestion),
     };
   }
 
