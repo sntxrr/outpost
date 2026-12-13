@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext } from '@playwright/test';
-import { admin, expect, post, regularUser, test } from './instance';
+import { admin, expect, pickDate, post, regularUser, setPreferences, test } from './instance';
 
 async function seedAuditEntries(context: BrowserContext, browser: import('@playwright/test').Browser, origin: string) {
   await post(context, origin, '/auth/setup', admin);
@@ -24,6 +24,12 @@ async function seedAuditEntries(context: BrowserContext, browser: import('@playw
   return user;
 }
 
+function futureCivilDate(monthsAhead: number, day: number): string {
+  const now = new Date();
+  const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + monthsAhead, day));
+  return target.toISOString().slice(0, 10);
+}
+
 test.describe('Audit log at desktop size', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
@@ -31,6 +37,11 @@ test.describe('Audit log at desktop size', () => {
     page, context, browser, origin,
   }) => {
     const user = await seedAuditEntries(context, browser, origin);
+    await setPreferences(context, origin, {
+      calendar_timezone: 'UTC',
+      date_format: 'dmy',
+      calendar_week_start: 'monday',
+    });
 
     await page.goto('/admin/audit');
     const audit = page.getByTestId('admin-audit');
@@ -103,8 +114,40 @@ test.describe('Audit log at desktop size', () => {
     await expect(entry('Created a user')).toBeVisible();
     await expect(entry('Signed in')).toBeVisible();
     await when.selectOption({ label: 'Choose dates…' });
-    await audit.getByLabel('From', { exact: true }).fill('2099-01-01');
+    await expect(audit.locator('input[type="date"]')).toHaveCount(0);
+    const fromPicker = audit.getByLabel('From', { exact: true });
+    const toPicker = audit.getByLabel('To', { exact: true });
+    const futureFrom = futureCivilDate(2, 5);
+    const futureTo = futureCivilDate(2, 12);
+
+    // DatePicker honors weekStart (Monday first) and date_format (DMY) preferences.
+    await fromPicker.click();
+    const fromPickerId = await fromPicker.getAttribute('data-date-picker-id');
+    const fromPopover = page.locator(`[data-date-picker-popover="true"][data-date-picker-id=${JSON.stringify(fromPickerId)}]`);
+    await expect(fromPopover.locator('thead th').first()).toHaveAttribute('aria-label', 'Monday');
+    await page.keyboard.press('Escape');
+    await expect(fromPopover).toBeHidden();
+
+    await pickDate(fromPicker, futureFrom);
+    await expect(fromPicker).toHaveAttribute('data-value', futureFrom);
+    await expect(fromPicker).toContainText(/^5 [A-Z][a-z]{2} \d{4}$/);
     await expect(audit.getByText('Nothing matches these filters.')).toBeVisible();
+
+    const [rangeRequest] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes('/api/v1/admin/audit-log?') && new URL(r.url()).searchParams.get('to') === futureTo),
+      pickDate(toPicker, futureTo),
+    ]);
+    const rangeParams = new URL(rangeRequest.url()).searchParams;
+    expect(rangeParams.get('from')).toBe(futureFrom);
+    expect(rangeParams.get('to')).toBe(futureTo);
+    await expect(toPicker).toHaveAttribute('data-value', futureTo);
+
+    // Clearing From individually removes the start bound while keeping To set.
+    await audit.getByRole('button', { name: 'Clear start date', exact: true }).click();
+    await expect(fromPicker).toHaveAttribute('data-value', '');
+    await expect(toPicker).toHaveAttribute('data-value', futureTo);
+    await expect(entry('Created a user')).toBeVisible();
+
     await audit.getByRole('button', { name: 'Clear filters' }).click();
     await expect(audit.getByLabel('From', { exact: true })).toHaveCount(0);
     await expect(entry('Created a user')).toBeVisible();
