@@ -104,6 +104,41 @@ if "$script" --list ./missing/ 1/2 >/dev/null 2>&1; then
     fail "accepted a package that does not exist"
 fi
 
+# Package-level slicing (--packages) covers every non-excluded package once,
+# runs only the packages in its slice, and enforces exact-one exclusion.
+mkdir -p "$scratch/mod/alpha" "$scratch/mod/bravo" "$scratch/mod/charlie" "$scratch/mod/skipme"
+for name in alpha bravo charlie skipme; do
+    cat >"$scratch/mod/$name/${name}_test.go" <<GO
+package $name
+
+import "testing"
+
+func Test_${name}(t *testing.T) {}
+GO
+done
+
+want_pkgs=$(printf '%s\n' example.test/shard/alpha example.test/shard/bravo example.test/shard/charlie example.test/shard/pkg)
+got_pkgs=""
+for i in 1 2 3; do
+    got_pkgs+=$("$script" --packages --list --exclude /skipme "$i/3")$'\n'
+done
+got_pkgs=$(printf '%s' "$got_pkgs" | LC_ALL=C sort)
+[[ $got_pkgs == "$want_pkgs" ]] || fail "3 package slices listed: $(echo "$got_pkgs" | tr '\n' ' ')"
+
+mine_pkgs=$("$script" --packages --list --exclude /skipme 1/2 | LC_ALL=C sort)
+ran_pkgs=$("$script" --packages --exclude /skipme 1/2 -v 2>/dev/null | sed -n -E 's/^ok[[:space:]]+([^[:space:]]+).*/\1/p' | LC_ALL=C sort -u)
+[[ $ran_pkgs == "$mine_pkgs" ]] || fail "package slice 1/2 ran '$(echo "$ran_pkgs" | tr '\n' ' ')', listed '$(echo "$mine_pkgs" | tr '\n' ' ')'"
+
+if "$script" --packages --list --exclude /doesnotexist 1/2 >/dev/null 2>&1; then
+    fail "accepted --exclude matching 0 packages"
+fi
+if "$script" --packages --list --exclude /skipme 5/5 >/dev/null 2>&1; then
+    fail "accepted an empty package slice (5 of 5 with 4 packages)"
+fi
+if "$script" --list --exclude /skipme ./pkg/ 1/2 >/dev/null 2>&1; then
+    fail "accepted --exclude without --packages"
+fi
+
 if ((failures)); then
     printf '%d check(s) failed\n' "$failures" >&2
     exit 1
