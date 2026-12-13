@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { EventSourceMessage } from 'eventsource-parser/stream';
+import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, type MailFolder } from '../mail/api';
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
@@ -76,6 +77,7 @@ interface CoalescedRefresher {
 }
 
 const coalescedRefreshDelayMs = 120;
+const mailArchiveRefreshMaxWaitMs = 600;
 const searchRefreshDelayMs = 100;
 const storageUsageRefreshDelayMs = 200;
 
@@ -157,17 +159,27 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
 function coalescedRefresher(
   queryClient: QueryClient,
   queryKey: readonly unknown[],
-  options?: { preservePagination?: boolean; delayMs?: number },
+  options?: { preservePagination?: boolean; delayMs?: number; maxWaitMs?: number },
 ): CoalescedRefresher {
   const filters = { queryKey };
   const preservePagination = options?.preservePagination ?? false;
   const delayMs = options?.delayMs ?? coalescedRefreshDelayMs;
+  const maxWaitMs = options?.maxWaitMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let maxTimer: ReturnType<typeof setTimeout> | undefined;
   let needed = false;
   let refreshing = false;
   let stopped = false;
 
+  function clearTimers() {
+    clearTimeout(timer);
+    timer = undefined;
+    clearTimeout(maxTimer);
+    maxTimer = undefined;
+  }
+
   async function run() {
+    clearTimers();
     if (refreshing || !needed || stopped) return;
     needed = false;
     refreshing = true;
@@ -202,6 +214,12 @@ function coalescedRefresher(
       timer = undefined;
       void run();
     }, delayMs);
+    if (maxWaitMs !== undefined && maxTimer === undefined) {
+      maxTimer = setTimeout(() => {
+        maxTimer = undefined;
+        void run();
+      }, maxWaitMs);
+    }
   }
 
   return {
@@ -217,8 +235,7 @@ function coalescedRefresher(
     stop() {
       stopped = true;
       needed = false;
-      clearTimeout(timer);
-      timer = undefined;
+      clearTimers();
     },
   };
 }
@@ -262,6 +279,9 @@ export function createWorkspaceEventDispatcher(
     const birthdays = coalescedRefresher(queryClient, ['calendar-birthdays', userID]);
     const drive = coalescedRefresher(queryClient, ['drive', userID], { preservePagination: true });
     const mail = coalescedRefresher(queryClient, ['mail', userID]);
+    const mailAccounts = coalescedRefresher(queryClient, mailAccountsKey(userID), {
+      maxWaitMs: mailArchiveRefreshMaxWaitMs,
+    });
     const tasks = coalescedRefresher(queryClient, ['tasks'], { preservePagination: true });
     const eventDeletedNotices = coalescedRefresher(queryClient, ['task-event-deleted-notices', userID]);
     // Reconciliation and folder operations can emit batches of item changes.
@@ -323,6 +343,7 @@ export function createWorkspaceEventDispatcher(
       birthdays.stop();
       drive.stop();
       mail.stop();
+      mailAccounts.stop();
       tasks.stop();
       eventDeletedNotices.stop();
       storageUsage.stop();
@@ -373,6 +394,12 @@ export function createWorkspaceEventDispatcher(
       }
       if (job.kind === 'mail.auto_apply_calendar_invite' && job.status === 'succeeded') {
         void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'invitation'] });
+      }
+      if (
+        job.kind === 'maintenance.mail_search_archive_backfill'
+        || job.kind === 'maintenance.mail_search_archive_purge'
+      ) {
+        mailAccounts.queue();
       }
       if (
         job.status === 'succeeded'

@@ -679,6 +679,55 @@ describe('WorkspaceEventDispatcher — cross-Pillar invalidation, jobs, reconnec
     expect(driveSearchFetch).toHaveBeenCalledTimes(1);
   });
 
+  it('coalesces mail accounts refreshes on mail search archive backfill and purge job.updated events', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const accountsFetch = vi.fn(async () => ['acct']);
+    const mailListFetch = vi.fn(async () => ['msg']);
+
+    observeQuery(queryClient, ['mail', userID, 'accounts'], accountsFetch);
+    observeQuery(queryClient, ['mail', userID, 'list'], mailListFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    accountsFetch.mockClear();
+    mailListFetch.mockClear();
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open({ latestSeq: 0n });
+    await vi.advanceTimersByTimeAsync(120);
+    accountsFetch.mockClear();
+    mailListFetch.mockClear();
+
+    // Rapid backfill progress events coalesce into one mail accounts refetch without touching mail lists.
+    conn.emit('job.updated', { kind: 'maintenance.mail_search_archive_backfill', status: 'running' });
+    await vi.advanceTimersByTimeAsync(60);
+    conn.emit('job.updated', { kind: 'maintenance.mail_search_archive_backfill', status: 'running' });
+    await vi.advanceTimersByTimeAsync(119);
+    expect(accountsFetch).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(accountsFetch).toHaveBeenCalledTimes(1);
+    expect(mailListFetch).not.toHaveBeenCalled();
+
+    // Purge updates also refresh mail accounts cleanly.
+    conn.emit('job.updated', { kind: 'maintenance.mail_search_archive_purge', status: 'succeeded' });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(accountsFetch).toHaveBeenCalledTimes(2);
+    expect(mailListFetch).not.toHaveBeenCalled();
+
+    // A continuous stream of backfill progress events faster than the 120ms debounce
+    // must still flush at maxWaitMs (600ms) instead of starving live UI updates.
+    accountsFetch.mockClear();
+    for (let i = 0; i < 10; i++) {
+      conn.emit('job.updated', { kind: 'maintenance.mail_search_archive_backfill', status: 'running' });
+      await vi.advanceTimersByTimeAsync(60);
+    }
+    expect(accountsFetch).toHaveBeenCalledTimes(1);
+    expect(mailListFetch).not.toHaveBeenCalled();
+  });
+
   it('broadcasts reconnect and resync.required refreshes and supports StrictMode stop/restart', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const { userID, queryClient, transport, dispatcher } = setupDispatcher();

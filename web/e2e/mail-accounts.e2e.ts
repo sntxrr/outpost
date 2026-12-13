@@ -1,5 +1,6 @@
 import { admin, connectLocalBridgeMailAccount, expect, hoursAgo, post, test } from './instance';
 import type { Locator, Page } from '@playwright/test';
+import type { components } from '../src/api/schema';
 
 test.use({ preSeedAdmin: true });
 
@@ -419,4 +420,224 @@ test('reorders mail accounts by dragging in the sidebar, keeps the order everywh
   await dragAccountTo(page, toggleByName('Work'), groupByName('Archive'), 'before');
   await expect(accountLabels).toHaveText(['Archive', 'Personal', 'Work']);
   await expect(page.getByTestId('toast').getByText('Could not save account order')).toBeVisible();
+});
+
+test('toggles Make all mail searchable for IMAP only, preserves fresh ETag for sibling edits, handles save failures, and confirms turn-off purge with live SSE updates', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await fakeMail.addAccount('pop@example.test', 'pop-secret-pw');
+
+  // Seed one older message outside the default 90-day local-copy window (exercised by
+  // #819's backfill runner and checked below to confirm its header survives turn-off purge)
+  // plus one recent message inside the local-copy window.
+  await fakeMail.deliverMessage({
+    from: 'Archive Sender <archive@grove.example>',
+    to: [fakeMail.username],
+    subject: 'Older invoice from six months ago',
+    body: 'Quarterly summary discussing ripgrep indexing options.',
+    headers: { 'Message-ID': '<older-search-archive-msg@grove.example>' },
+    date: hoursAgo(24 * 180),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Recent Sender <recent@grove.example>',
+    to: [fakeMail.username],
+    subject: 'Recent check-in',
+    body: 'Checking in for this week.',
+    headers: { 'Message-ID': '<recent-search-archive-msg@grove.example>' },
+    date: hoursAgo(1),
+  });
+
+  const imapAccount = await connectLocalBridgeMailAccount(context, origin, fakeMail, {
+    name: 'Personal',
+  });
+  const pop3Account = await post<components['schemas']['MailAccountResource']>(context, origin, '/mail/accounts', {
+    name: 'Home POP',
+    email: 'pop@example.test',
+    color: '#10b981',
+    provider: 'pop3',
+    imap_host: fakeMail.pop3Host,
+    imap_port: fakeMail.pop3Port,
+    imap_security: 'local_bridge',
+    imap_username: 'pop@example.test',
+    imap_password: 'pop-secret-pw',
+  });
+
+  await post(context, origin, `/mail/accounts/${imapAccount.id}/sync`);
+
+  // POP3 accounts hide "Make all mail searchable" inside the !pop3 guard.
+  await page.goto(`/settings/mail/${pop3Account.id}`);
+  const pop3Article = page.getByRole('article', { name: 'Home POP' });
+  await expect(pop3Article.getByText('Mail left on the server')).toBeVisible();
+  await expect(pop3Article.getByRole('switch', { name: 'Make all mail searchable' })).toHaveCount(0);
+  await expect(pop3Article.getByTestId(`mail-search-all-${pop3Account.id}`)).toHaveCount(0);
+
+  // IMAP account shows "Make all mail searchable" right beside "Mail kept on Outpost".
+  await page.goto(`/settings/mail/${imapAccount.id}`);
+  const imapArticle = page.getByRole('article', { name: 'Personal' });
+  await expect(imapArticle).toContainText('Synced ·');
+
+  const keptMail = imapArticle.locator('details.mail-local-copy');
+  const searchAll = imapArticle.getByTestId(`mail-search-all-${imapAccount.id}`);
+  const toggle = searchAll.getByRole('switch', { name: 'Make all mail searchable' });
+  const progress = searchAll.getByTestId(`mail-search-all-progress-${imapAccount.id}`);
+
+  await expect(keptMail).toBeVisible();
+  await expect(searchAll).toBeVisible();
+  expect((await keptMail.boundingBox())!.y).toBeLessThan((await searchAll.boundingBox())!.y);
+  await expect(toggle).not.toBeChecked();
+  await expect(searchAll).toContainText(
+    'indexes plain text for older messages so full-text and semantic search find them without storing full messages on disk',
+  );
+  await expect(progress).toHaveCount(0);
+
+  // A failed enable rolls the switch back to OFF and shows an inline alert.
+  const accountPatchURL = `**/api/v1/mail/accounts/${imapAccount.id}`;
+  await page.route(accountPatchURL, async (route) => {
+    if (route.request().method() !== 'PATCH') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      body: JSON.stringify({ title: 'Internal Error', status: 500, detail: 'simulated enable failure' }),
+    });
+  });
+  try {
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    await expect(searchAll.getByRole('alert')).toContainText('simulated enable failure');
+    await expect(progress).toHaveCount(0);
+  } finally {
+    await page.unroute(accountPatchURL);
+  }
+
+  // Turn ON and observe progress UI update (running or completed works both before and after #819).
+  const enablePatch = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/v1/mail/accounts/${imapAccount.id}`) && res.request().method() === 'PATCH',
+  );
+  await toggle.click();
+  const enableRes = await enablePatch;
+  expect(enableRes.status()).toBe(200);
+  await expect(toggle).toBeChecked();
+  await expect(searchAll.getByRole('alert')).toHaveCount(0);
+  await expect(progress).toBeVisible();
+  await expect(progress).toHaveAttribute('data-status', /^(running|completed)$/);
+
+  // Immediately editing a sibling Settings control uses the fresh ETag cached from the toggle
+  // (concurrent background progress ETag isolation is verified in Go TestMailSearchAllSettingAndPurgeHTTP).
+  await keptMail.getByText('Mail kept on Outpost').click();
+  const siblingPatch = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/v1/mail/accounts/${imapAccount.id}`) && res.request().method() === 'PATCH',
+  );
+  await keptMail.getByRole('radio', { name: 'Last year' }).check();
+  expect((await siblingPatch).status()).toBe(200);
+  await expect(keptMail.getByRole('status')).toHaveText('Saved');
+
+  // Reload confirms both settings persist cleanly.
+  const eventsReady = page.waitForResponse(
+    (res) => res.url() === `${origin}/api/v1/events` && res.ok(),
+  );
+  await page.reload();
+  await eventsReady;
+  const reloadedArticle = page.getByRole('article', { name: 'Personal' });
+  const reloadedSearchAll = reloadedArticle.getByTestId(`mail-search-all-${imapAccount.id}`);
+  const reloadedToggle = reloadedSearchAll.getByRole('switch', { name: 'Make all mail searchable' });
+  const reloadedProgress = reloadedSearchAll.getByTestId(`mail-search-all-progress-${imapAccount.id}`);
+  await expect(reloadedToggle).toBeChecked();
+  await expect(reloadedProgress).toBeVisible();
+  await expect(reloadedProgress).toHaveAttribute('data-status', /^(running|completed)$/);
+
+  // Turning OFF opens a confirmation dialog first; Cancel keeps it ON without sending PATCH.
+  let patchCountDuringCancel = 0;
+  const countPatch = (req: { url: () => string; method: () => string }) => {
+    if (req.url().endsWith(`/api/v1/mail/accounts/${imapAccount.id}`) && req.method() === 'PATCH') {
+      patchCountDuringCancel++;
+    }
+  };
+  page.on('request', countPatch);
+  try {
+    await reloadedToggle.click();
+    const dialog = page.getByRole('dialog', { name: 'Turn off Make all mail searchable?' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('archived plain text and semantic search entries for older messages');
+    await expect(dialog).toContainText('Message headers, folders, and recent local copies stay intact');
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(reloadedToggle).toBeChecked();
+    expect(patchCountDuringCancel).toBe(0);
+  } finally {
+    page.off('request', countPatch);
+  }
+
+  // A failed turn-off keeps the confirmation dialog open and shows the error inside the dialog.
+  await reloadedToggle.click();
+  const dialog = page.getByRole('dialog', { name: 'Turn off Make all mail searchable?' });
+  await expect(dialog).toBeVisible();
+  await page.route(accountPatchURL, async (route) => {
+    if (route.request().method() !== 'PATCH') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      body: JSON.stringify({ title: 'Internal Error', status: 500, detail: 'simulated disable failure' }),
+    });
+  });
+  try {
+    await dialog.getByRole('button', { name: 'Turn off' }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('alert')).toContainText('simulated disable failure');
+    await expect(reloadedToggle).toBeChecked();
+  } finally {
+    await page.unroute(accountPatchURL);
+  }
+
+  // Confirming turn-off sends PATCH, closes the dialog, and resets archive state back to idle.
+  const disablePatch = page.waitForResponse(
+    (res) => res.url().endsWith(`/api/v1/mail/accounts/${imapAccount.id}`) && res.request().method() === 'PATCH',
+  );
+  await dialog.getByRole('button', { name: 'Turn off' }).click();
+  expect((await disablePatch).status()).toBe(200);
+  await expect(dialog).toBeHidden();
+  await expect(reloadedToggle).not.toBeChecked();
+  await expect(reloadedProgress).toHaveCount(0);
+
+  const accountAfterPurge = await (await context.request.get(`${origin}/api/v1/mail/accounts/${imapAccount.id}`)).json() as components['schemas']['MailAccountResource'];
+  expect(accountAfterPurge.search_all_mail).toBe(false);
+  expect(accountAfterPurge.search_archive?.status).toBe('idle');
+
+  // Both the 180-day-old message header and the recent message stay intact after purge.
+  const messagesPage = await (
+    await context.request.get(`${origin}/api/v1/mail/messages?account_id=${imapAccount.id}`)
+  ).json() as { items?: { subject: string }[] };
+  const subjects = (messagesPage.items ?? []).map((m) => m.subject);
+  expect(subjects).toContain('Older invoice from six months ago');
+  expect(subjects).toContain('Recent check-in');
+
+  // Out-of-band toggle ON and OFF (no click in the page, no reload) updates the switch and
+  // progress UI live via SSE events, including purge completion back to idle.
+  const outOfBandOn = await context.request.patch(`${origin}/api/v1/mail/accounts/${imapAccount.id}`, {
+    headers: { Origin: origin, 'If-Match': accountAfterPurge.etag },
+    data: { search_all_mail: true },
+  });
+  expect(outOfBandOn.status()).toBe(200);
+  const outOfBandOnBody = await outOfBandOn.json() as components['schemas']['MailAccountResource'];
+  await expect(reloadedToggle).toBeChecked();
+  await expect(reloadedProgress).toBeVisible();
+  await expect(reloadedProgress).toHaveAttribute('data-status', /^(running|completed)$/);
+
+  const outOfBandOff = await context.request.patch(`${origin}/api/v1/mail/accounts/${imapAccount.id}`, {
+    headers: { Origin: origin, 'If-Match': outOfBandOnBody.etag },
+    data: { search_all_mail: false },
+  });
+  expect(outOfBandOff.status()).toBe(200);
+  await expect(reloadedToggle).not.toBeChecked();
+  await expect(reloadedProgress).toHaveCount(0);
 });
