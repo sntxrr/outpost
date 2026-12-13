@@ -160,9 +160,10 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 	}
 	var items []Item
 	var changes []wsync.Change
+	var embeddingsDirty bool
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var err error
-		items, changes, err = s.indexMutation(ctx, q, m)
+		items, changes, embeddingsDirty, err = s.indexMutation(ctx, q, m)
 		if err != nil || m.finalize == nil {
 			return err
 		}
@@ -170,6 +171,9 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 	})
 	if err == nil {
 		s.notifyChanges(changes)
+		if embeddingsDirty {
+			s.wakeEmbeddingsDirtyWorker(ctx)
+		}
 		for i, op := range m.applied {
 			if op.uploaded {
 				s.queueUploadedThumbnail(m.workspaceID, items[i])
@@ -377,34 +381,38 @@ func (m *storageMutation) openFolder(rel string) (*os.Root, error) {
 	return folder, err
 }
 
-func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *storageMutation) ([]Item, []wsync.Change, error) {
+func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *storageMutation) ([]Item, []wsync.Change, bool, error) {
 	items := make([]Item, 0, len(m.applied))
 	var changes []wsync.Change
+	var embeddingsDirty bool
 	for _, op := range m.applied {
 		target := op.entries[0].relPath
 		if !op.entries[0].preserveIdentity && op.trashTransition != trashMoving {
 			removed, err := s.removeStaleSubtree(ctx, q, m.workspaceID, target)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
 			changes = append(changes, removed...)
 		}
 		if op.move != nil {
-			row, moved, err := s.relocateSubtree(ctx, q, m.workspaceID, *op.move, op.entries, op.trashTransition == trashMoving)
+			row, moved, dirty, err := s.relocateSubtree(ctx, q, m.workspaceID, *op.move, op.entries, op.trashTransition == trashMoving)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 			changes = append(changes, moved...)
 			if op.trashTransition != "" {
 				change, err := s.finishTrashMove(ctx, q, row, op.trashTransition)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, false, err
 				}
 				changes = append(changes, change)
 			}
 			item, err := itemWithStar(ctx, q, row)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
 			items = append(items, item)
 			continue
@@ -412,11 +420,15 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 		for i, found := range op.entries {
 			row, indexed, err := s.indexItemTx(ctx, q, m.workspaceID, 0, found, true)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
 			if found.noteMetadata != nil {
-				if _, err := s.writeNoteMetadataTx(ctx, q, m.workspaceID, row.ID, noteMetadataContentVersion(found), *found.noteMetadata); err != nil {
-					return nil, nil, err
+				_, dirty, err := s.writeNoteMetadataTx(ctx, q, m.workspaceID, row.ID, noteMetadataContentVersion(found), *found.noteMetadata)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				if dirty {
+					embeddingsDirty = true
 				}
 			}
 			changes = append(changes, indexed...)
@@ -425,7 +437,7 @@ func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *stor
 			}
 		}
 	}
-	return items, changes, nil
+	return items, changes, embeddingsDirty, nil
 }
 
 func driveSubtree(ctx context.Context, q *sqlcgen.Queries, workspaceID, rel string) ([]sqlcgen.DriveItem, error) {
@@ -455,20 +467,20 @@ func (s *Service) removeStaleSubtree(ctx context.Context, q *sqlcgen.Queries, wo
 	return changes, nil
 }
 
-func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, workspaceID string, old sqlcgen.DriveItem, entries []foundItem, toTrash bool) (sqlcgen.DriveItem, []wsync.Change, error) {
+func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, workspaceID string, old sqlcgen.DriveItem, entries []foundItem, toTrash bool) (sqlcgen.DriveItem, []wsync.Change, bool, error) {
 	target := entries[0]
 	rows, err := driveSubtree(ctx, q, workspaceID, old.RelPath)
 	if err != nil {
-		return old, nil, err
+		return old, nil, false, err
 	}
 	if len(rows) == 0 || rows[0].ID != old.ID {
-		return old, nil, sql.ErrNoRows
+		return old, nil, false, sql.ErrNoRows
 	}
 	var parentID string
 	if !toTrash {
 		parentID, err = parentItemID(ctx, q, workspaceID, target.relPath)
 		if err != nil {
-			return old, nil, err
+			return old, nil, false, err
 		}
 	}
 	classes := make(map[string]string, len(rows))
@@ -486,7 +498,7 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 			if !exists || row.Kind != found.kind() {
 				extra, err := s.expireDriveItem(ctx, q, row)
 				if err != nil {
-					return old, nil, err
+					return old, nil, false, err
 				}
 				changes = append(changes, extra...)
 				rows[i].ID = ""
@@ -530,32 +542,32 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 			WorkspaceID: workspaceID, ID: row.ID,
 		})
 		if err != nil {
-			return old, nil, err
+			return old, nil, false, err
 		}
 		if updated != 1 {
-			return old, nil, sql.ErrNoRows
+			return old, nil, false, sql.ErrNoRows
 		}
 		if remoteEntry || i == 0 {
 			if !remoteEntry {
 				found = target
 			}
 			if err := setDriveObservation(ctx, q, workspaceID, row.ID, found); err != nil {
-				return old, nil, err
+				return old, nil, false, err
 			}
 		}
 		if toTrash {
 			if i == 0 {
 				if err := s.syncDriveFTSTx(ctx, q, workspaceID, row.ID, originalName, originalPath, row.Kind, originalClass, false, preserveBody); err != nil {
-					return old, nil, err
+					return old, nil, false, err
 				}
 			} else {
 				if err := s.deleteDriveFTSTx(ctx, q, workspaceID, row.ID); err != nil {
-					return old, nil, err
+					return old, nil, false, err
 				}
 			}
 		} else {
 			if err := s.syncDriveFTSTx(ctx, q, workspaceID, row.ID, row.Name, row.RelPath, row.Kind, row.Classification, false, preserveBody); err != nil {
-				return old, nil, err
+				return old, nil, false, err
 			}
 		}
 		rows[i] = row
@@ -565,7 +577,7 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 		}
 		change, err := s.appendChange(ctx, q, workspaceID, row.ID, eventParent, op)
 		if err != nil {
-			return old, nil, err
+			return old, nil, false, err
 		}
 		changes = append(changes, change)
 	}
@@ -574,26 +586,44 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 			if _, needsIndex := remote[found.relPath]; needsIndex {
 				_, extra, err := s.indexItemTx(ctx, q, workspaceID, 0, found, true)
 				if err != nil {
-					return old, nil, err
+					return old, nil, false, err
 				}
 				changes = append(changes, extra...)
 			}
 		}
 	}
-	if toTrash && s.onItemsInvalidated != nil {
+	var embeddingsDirty bool
+	if toTrash {
 		itemIDs := make([]string, 0, len(rows))
 		for _, row := range rows {
 			if row.ID != "" {
 				itemIDs = append(itemIDs, row.ID)
 			}
 		}
-		extra, err := s.onItemsInvalidated(ctx, q, workspaceID, itemIDs, "trashed")
-		if err != nil {
-			return old, nil, err
+		if err := s.purgeNoteEmbeddingsTx(ctx, q.DB(), workspaceID, itemIDs); err != nil {
+			return old, nil, false, err
 		}
-		changes = append(changes, extra...)
+		if s.onItemsInvalidated != nil {
+			extra, err := s.onItemsInvalidated(ctx, q, workspaceID, itemIDs, "trashed")
+			if err != nil {
+				return old, nil, false, err
+			}
+			changes = append(changes, extra...)
+		}
+	} else {
+		fileIDs := make([]string, 0, len(rows))
+		for _, row := range rows {
+			if row.ID != "" && row.Kind == "file" {
+				fileIDs = append(fileIDs, row.ID)
+			}
+		}
+		dirty, err := s.syncRelocatedNoteEmbeddingsTx(ctx, q.DB(), workspaceID, fileIDs)
+		if err != nil {
+			return old, nil, false, err
+		}
+		embeddingsDirty = dirty
 	}
-	return rows[0], changes, nil
+	return rows[0], changes, embeddingsDirty, nil
 }
 
 func (s *Service) notifyChanges(changes []wsync.Change) {

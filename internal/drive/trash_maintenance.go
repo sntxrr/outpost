@@ -143,6 +143,12 @@ func (s *Service) removeTrashedIndexTx(ctx context.Context, q *sqlcgen.Queries, 
 			return wsync.Change{}, err
 		}
 	}
+	purgeIDs := make([]string, 0, len(ids)+1)
+	purgeIDs = append(purgeIDs, row.ItemID)
+	purgeIDs = append(purgeIDs, ids...)
+	if err := s.purgeNoteEmbeddingsTx(ctx, q.DB(), row.WorkspaceID, purgeIDs); err != nil {
+		return wsync.Change{}, err
+	}
 	if err := q.DeleteDriveTrashedSubtree(ctx, sqlcgen.DeleteDriveTrashedSubtreeParams{
 		Workspace: row.WorkspaceID, RootPath: rel, ChildStart: rel + "/", ChildEnd: rel + "0",
 	}); err != nil {

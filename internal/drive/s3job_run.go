@@ -560,6 +560,7 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 	unlock := s.lockWorkspace(workspaceID)
 	defer unlock()
 	var changes []wsync.Change
+	var embeddingsDirty bool
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		action := payload.Action
 		switch {
@@ -606,9 +607,12 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 				}
 				mutation.applied = append(mutation.applied, op)
 			}
-			_, extra, err := s.indexMutation(ctx, q, mutation)
+			_, extra, dirty, err := s.indexMutation(ctx, q, mutation)
 			if err != nil {
 				return err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 			changes = append(changes, extra...)
 		}
@@ -616,6 +620,9 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 	})
 	if err == nil {
 		s.notifyChanges(changes)
+		if embeddingsDirty {
+			s.wakeEmbeddingsDirtyWorker(ctx)
+		}
 	}
 	return err
 }
