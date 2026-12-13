@@ -5,12 +5,13 @@
  */
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { ChevronRight, Download } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { APIError, checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { ActionError, Field, SelectField } from '../account/controls';
 import { DateTime } from '../account/pagination';
+import { DatePicker } from '../components/ui/date-picker';
 import { ListEnd } from '../components/ui/list-end';
 import { todayKey, useDateTimePreferences } from '../lib/date-time';
 import { useInvites } from './users';
@@ -103,7 +104,7 @@ export function addressName(entry: AuditEntry) {
 }
 
 export function AdminAudit({ userID }: { userID: string }) {
-  const { timezone } = useDateTimePreferences(userID);
+  const { timezone, dateFormat, weekStart } = useDateTimePreferences(userID);
   const [action, setAction] = useState('');
   const [actorInput, setActorInput] = useState('');
   const [actor, setActor] = useState('');
@@ -113,6 +114,12 @@ export function AdminAudit({ userID }: { userID: string }) {
   const [exportStatus, setExportStatus] = useState('');
   const [exportError, setExportError] = useState<Error | null>(null);
   const exportRequest = useRef<AbortController | null>(null);
+  const fromID = useId();
+  const fromLabelID = useId();
+  const toID = useId();
+  const toLabelID = useId();
+  const rangeErrorID = useId();
+  const today = todayKey({ timezone });
 
   useEffect(() => () => exportRequest.current?.abort(), []);
 
@@ -250,10 +257,48 @@ export function AdminAudit({ userID }: { userID: string }) {
             </SelectField>
             {when === 'custom' && (
               <>
-                <Field label="From" name="audit_from" type="date" value={custom.from} max={custom.to || undefined}
-                  onChange={(event) => setCustom({ ...custom, from: event.currentTarget.value })} />
-                <Field label="To" name="audit_to" type="date" value={custom.to} min={custom.from || undefined}
-                  onChange={(event) => setCustom({ ...custom, to: event.currentTarget.value })} />
+                <div className="account-field">
+                  <label id={fromLabelID} htmlFor={fromID}>From</label>
+                  <DatePicker
+                    id={fromID}
+                    name="audit_from"
+                    labelledBy={fromLabelID}
+                    popoverLabel="Choose start date"
+                    clearLabel="Clear start date"
+                    value={custom.from}
+                    today={today}
+                    dateFormat={dateFormat}
+                    weekStart={weekStart}
+                    max={custom.to || undefined}
+                    allowClear
+                    showTodayButton
+                    invalid={Boolean(rangeError)}
+                    describedBy={rangeError ? rangeErrorID : undefined}
+                    testID="audit_from"
+                    onChange={(nextDate) => setCustom((prev) => ({ ...prev, from: nextDate }))}
+                  />
+                </div>
+                <div className="account-field">
+                  <label id={toLabelID} htmlFor={toID}>To</label>
+                  <DatePicker
+                    id={toID}
+                    name="audit_to"
+                    labelledBy={toLabelID}
+                    popoverLabel="Choose end date"
+                    clearLabel="Clear end date"
+                    value={custom.to}
+                    today={today}
+                    dateFormat={dateFormat}
+                    weekStart={weekStart}
+                    min={custom.from || undefined}
+                    allowClear
+                    showTodayButton
+                    invalid={Boolean(rangeError)}
+                    describedBy={rangeError ? rangeErrorID : undefined}
+                    testID="audit_to"
+                    onChange={(nextDate) => setCustom((prev) => ({ ...prev, to: nextDate }))}
+                  />
+                </div>
               </>
             )}
             {filtered && (
@@ -274,7 +319,7 @@ export function AdminAudit({ userID }: { userID: string }) {
           ))}
         </div>
 
-        <ActionError error={rangeError} />
+        {rangeError && <p id={rangeErrorID} role="alert" className="inline-error">{rangeError.message}</p>}
         {!query.isFetchNextPageError && <ActionError error={query.error} />}
         <ActionError error={exportError} />
         {!query.isFetchNextPageError && query.error && !items.length && (
