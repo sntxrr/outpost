@@ -1,11 +1,13 @@
-import { useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import { X } from 'lucide-react';
+import { DatePicker } from '../components/ui/date-picker';
 import { IconButton } from '../components/ui/icon-button';
 import { Popover } from '../components/ui/popover';
+import { TimeCombobox } from '../components/ui/time-combobox';
+import { clockTimeToMinutes, minutesToClockTime } from '../lib/clock-time';
 import { useNarrowScreen } from './narrow';
-import { formatDate, formatMinutes, type CalendarResource, type TimeFormat } from './dates';
+import { formatDate, type CalendarResource, type TimeFormat } from './dates';
 import { isShellNavigationEvent } from '../shell/chrome';
-import { endSuggestions, parseClockTime, startSuggestions } from './quick-time';
 import { calendarColor } from './schedule';
 
 /** A new event being placed on the time grid, before it is saved. */
@@ -20,36 +22,6 @@ export type CreateDraft = {
 };
 
 const dayMinutes = 1440;
-
-function TimeField({ label, minutes, format, options, onChange }: {
-  label: string;
-  minutes: number;
-  format: TimeFormat;
-  options: { value: string; label: string }[];
-  onChange: (minutes: number) => void;
-}) {
-  const list = useId();
-  const shown = formatMinutes(minutes % dayMinutes, format);
-  // The typed text stays until it reads as a time; leaving the field shows
-  // the time the draft holds.
-  const [text, setText] = useState<string>();
-  return (
-    <label>{label}
-      <input value={text ?? shown} list={list} inputMode="text" autoComplete="off" enterKeyHint="done"
-        aria-invalid={text !== undefined && parseClockTime(text) === undefined || undefined}
-        onChange={(event) => {
-          const value = event.currentTarget.value;
-          setText(value);
-          const parsed = parseClockTime(value);
-          if (parsed !== undefined) onChange(parsed);
-        }}
-        onBlur={() => setText(undefined)} />
-      <datalist id={list}>
-        {options.map((option) => <option key={option.value} value={option.value} label={option.label || undefined} />)}
-      </datalist>
-    </label>
-  );
-}
 
 /**
  * The short event form shared by creating on the grid and editing in the
@@ -71,8 +43,24 @@ export function QuickEventForm({ draft, calendars, format, pending, error, label
   /** Shown as a Cancel button when given. */
   onCancel?: () => void;
 }) {
+  const fieldId = useId();
+  const dateId = `${fieldId}-date`;
+  const dateLabelId = `${fieldId}-date-label`;
+  const startId = `${fieldId}-start`;
+  const endId = `${fieldId}-end`;
+  const startTimeWrapRef = useRef<HTMLDivElement>(null);
+  const endTimeWrapRef = useRef<HTMLDivElement>(null);
+  const [startValid, setStartValid] = useState(true);
+  const [endValid, setEndValid] = useState(true);
   const calendar = calendars.find(({ id }) => id === draft.calendar_id);
   const update = (change: Partial<CreateDraft>) => onChange({ ...draft, ...change });
+
+  useEffect(() => {
+    if (draft.allDay) {
+      setStartValid(true);
+      setEndValid(true);
+    }
+  }, [draft.allDay]);
 
   function setStart(start: number) {
     // Moving the start keeps the length, as a calendar block would.
@@ -89,8 +77,20 @@ export function QuickEventForm({ draft, calendars, format, pending, error, label
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!pending) onSubmit();
+    if (pending) return;
+    if (!draft.allDay && !startValid) {
+      startTimeWrapRef.current?.querySelector<HTMLInputElement>('input.time-combobox-input')?.focus();
+      return;
+    }
+    if (!draft.allDay && !endValid) {
+      endTimeWrapRef.current?.querySelector<HTMLInputElement>('input.time-combobox-input')?.focus();
+      return;
+    }
+    onSubmit();
   }
+
+  const startClock = minutesToClockTime(draft.start);
+  const endClock = minutesToClockTime(draft.end, { allowMidnightEnd: true });
 
   return (
     <form onSubmit={submit} aria-busy={pending}>
@@ -99,19 +99,66 @@ export function QuickEventForm({ draft, calendars, format, pending, error, label
           <input ref={titleRef} required value={draft.summary} maxLength={255} placeholder="New event" enterKeyHint="done"
             onChange={(event) => update({ summary: event.currentTarget.value })} />
         </label>
-        {pickDay ? <label>Date
-          {/* Reads "Thu, Dec 3"; a tap opens the native picker. The real field shows when focused from the keyboard. */}
-          <span className="calendar-quick-date">
-            <span aria-hidden="true">{formatDate(draft.day, { weekday: 'short', month: 'short', day: 'numeric' })}</span>
-            <input type="date" required value={draft.day}
-              onClick={(event) => { try { event.currentTarget.showPicker(); } catch { /* the field still takes typing */ } }}
-              onChange={(event) => { if (event.currentTarget.value) update({ day: event.currentTarget.value }); }} />
-          </span>
-        </label> : <p className="calendar-quick-day">{formatDate(draft.day, { weekday: 'long', month: 'long', day: 'numeric' })}</p>}
+        {pickDay ? (
+          <div className="calendar-field">
+            <label id={dateLabelId} htmlFor={dateId}>Date</label>
+            <DatePicker
+              id={dateId}
+              labelledBy={dateLabelId}
+              popoverLabel="Choose date"
+              value={draft.day}
+              disabled={pending}
+              size="compact"
+              testID="calendar-quick-date"
+              onChange={(nextDay) => {
+                if (nextDay) update({ day: nextDay });
+              }}
+            />
+          </div>
+        ) : <p className="calendar-quick-day">{formatDate(draft.day, { weekday: 'long', month: 'long', day: 'numeric' })}</p>}
         {!draft.allDay && <div className="calendar-quick-times">
-          <TimeField label="Start" minutes={draft.start} format={format} options={startSuggestions(format)} onChange={setStart} />
-          <span aria-hidden="true">–</span>
-          <TimeField label="End" minutes={draft.end} format={format} options={endSuggestions(draft.start, format)} onChange={setEnd} />
+          <div ref={startTimeWrapRef} className="calendar-field">
+            <label htmlFor={startId}>Start</label>
+            <TimeCombobox
+              id={startId}
+              popupLabel="Start time options"
+              value={startClock}
+              timeFormat={format}
+              stepMinutes={30}
+              required
+              disabled={pending}
+              size="compact"
+              testID="calendar-quick-start"
+              onValidityChange={(valid) => setStartValid(valid)}
+              onChange={(next) => {
+                const parsed = clockTimeToMinutes(next);
+                if (parsed !== undefined) setStart(parsed);
+              }}
+            />
+          </div>
+          <span className="calendar-quick-times-sep" aria-hidden="true">–</span>
+          <div ref={endTimeWrapRef} className="calendar-field">
+            <label htmlFor={endId}>End</label>
+            <TimeCombobox
+              id={endId}
+              popupLabel="End time options"
+              value={endClock}
+              timeFormat={format}
+              stepMinutes={15}
+              referenceMinutes={draft.start}
+              showDuration
+              allowMidnightEnd
+              required
+              disabled={pending}
+              size="compact"
+              testID="calendar-quick-end"
+              onValidityChange={(valid) => setEndValid(valid)}
+              onChange={(next) => {
+                const parsed = clockTimeToMinutes(next, { allowMidnightEnd: true });
+                if (parsed !== undefined) setEnd(parsed);
+              }}
+            />
+          </div>
         </div>}
         <div className="calendar-quick-row">
           <label className="calendar-quick-calendar">

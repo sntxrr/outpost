@@ -1,5 +1,5 @@
 import type { BrowserContext, Locator, Page } from '@playwright/test';
-import { expect, post, test } from './instance';
+import { expect, pickTime, post, test } from './instance';
 import type { components } from '../src/api/schema';
 
 test.use({ preSeedAdmin: true });
@@ -95,9 +95,9 @@ test.skip('creates an event in place from a click on the grid', async ({ page, c
   await expect(quick.getByLabel('All day')).not.toBeChecked();
 
   // A new end time resizes the draft before it is saved.
-  await quick.getByLabel('End', { exact: true }).fill('1:00 PM');
+  await pickTime(quick.getByTestId('calendar-quick-end'), '13:00');
   await expect(draft).toContainText('11:15 AM – 1:00 PM');
-  await quick.getByLabel('End', { exact: true }).fill('12:15 pm');
+  await pickTime(quick.getByTestId('calendar-quick-end'), '12:15');
   await expect(draft).toContainText('11:15 AM – 12:15 PM');
 
   // Enter saves. The event lands where it was clicked and stays selected.
@@ -140,8 +140,10 @@ test.skip('creates an event in place from a click on the grid', async ({ page, c
   await quick.getByRole('button', { name: 'More options' }).click();
   const editor = page.getByRole('dialog', { name: 'Event options' });
   await expect(editor.getByLabel('Event title')).toHaveValue('Gym');
-  await expect(editor.getByLabel('Start', { exact: true })).toHaveValue('2027-03-09T13:00');
-  await expect(editor.getByLabel('End', { exact: true })).toHaveValue('2027-03-09T14:00');
+  await expect(editor.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-09');
+  await expect(editor.getByTestId('calendar-event-start-time')).toHaveAttribute('data-value', '13:00');
+  await expect(editor.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-09');
+  await expect(editor.getByTestId('calendar-event-end-time')).toHaveAttribute('data-value', '14:00');
   await expect(quick).toHaveCount(0);
 });
 
@@ -184,6 +186,7 @@ test('drags to create, move and resize Calendar events in 15-minute steps', asyn
   expect((await readEvent(context, origin, standup.id)).start).toBe('2027-03-11T11:30:00');
 
   // A small, unsnapped nudge does not write anything.
+  await expect(moved).toHaveAttribute('data-draggable', 'true');
   const writes: string[] = [];
   page.on('request', (request) => { if (request.method() === 'PATCH') writes.push(request.url()); });
   const nudge = (await moved.boundingBox())!;
