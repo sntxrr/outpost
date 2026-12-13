@@ -196,7 +196,7 @@ export function TasksSurface({
   onChangeListPrefs: (next: ListPrefs) => void;
   onToggleListDoneOpen: () => void;
   onOpenTask: (task: Task) => void;
-  onToggleAdd: (columnID: string) => void;
+  onToggleAdd: (columnID: string, trigger?: HTMLElement | null) => void;
   onCloseAdd: () => void;
   onSubmitAdd: (columnID: string, payload: QuickAddSubmitPayload) => Promise<boolean>;
   onToggleDone: (task: Task, nextDone: boolean) => void;
