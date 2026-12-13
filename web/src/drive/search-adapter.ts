@@ -56,6 +56,7 @@ export function createDriveSearchAdapter(
             return {
               folder: valid.folder,
               view: valid.view,
+              tags: valid.tags,
               type: valid.type,
               scope: valid.scope,
               hidden: valid.preview ? undefined : valid.hidden,
@@ -112,6 +113,7 @@ export function createDriveSearchAdapter(
         highlight: hit.name_highlight,
         path: hit.path,
         snippet: hit.body_snippet,
+        tags: hit.tags && hit.tags.length > 0 ? hit.tags : undefined,
         run: () => {
           if (hit.in_trash) {
             navigate({ to: '/drive', search: { view: 'trash', q: query } });

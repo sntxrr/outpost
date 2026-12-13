@@ -1,6 +1,6 @@
-import { caseFold } from 'unicode-case-folding';
+import { MAX_TAG_BYTES, normalizeCanonicalTag } from '../lib/tags';
 
-export const MAX_TAG_BYTES = 256;
+export { MAX_TAG_BYTES, normalizeCanonicalTag };
 
 /** Characters allowed inside an inline `#tag` body (letters, combining marks, numbers, `_`, `-`, `/`). */
 export const TAG_CHAR_RE = /[\p{L}\p{M}\p{N}_/-]/u;
@@ -8,11 +8,8 @@ export const TAG_CHAR_RE = /[\p{L}\p{M}\p{N}_/-]/u;
 /** Characters that cannot immediately precede `#` for a valid inline `#tag` (mirrors Go `notemeta/parse.go`). */
 export const PRECEDING_FORBIDDEN_RE = /[\p{L}\p{M}\p{N}_#/\\-]/u;
 
-const TAG_SEGMENT_RE = /^[\p{L}\p{M}\p{N}_-]+$/u;
-const TAG_NON_DIGIT_RE = /[^\p{N}/]/u;
 const URL_TOKEN_PREFIX_RE = /^(?:https?:\/\/|www\.)/i;
 const LEADING_URL_WRAPPER_RE = /^[([<]+/;
-const utf8Encoder = new TextEncoder();
 
 export interface InlineTagMatch {
   /** UTF-16 offset of the leading `#`. */
@@ -28,24 +25,6 @@ export interface InlineTagMatch {
 export type InlineTagToken =
   | { kind: 'text'; text: string }
   | { kind: 'tag'; raw: string; tag: string };
-
-/**
- * Mirrors Go `notemeta.NormalizeTag`: strips whitespace and a single leading `#`,
- * validates non-empty `/`-separated segments and max 256 UTF-8 bytes, rejects
- * numeric-only tokens (`#123`, `#123/456`), and applies Unicode case folding + NFC.
- */
-export function normalizeCanonicalTag(raw: string): string | null {
-  let value = raw.trim();
-  if (value.startsWith('#')) value = value.slice(1);
-  if (!value) return null;
-  if (utf8Encoder.encode(value).length > MAX_TAG_BYTES) return null;
-  const segments = value.split('/');
-  for (const seg of segments) {
-    if (!seg || !TAG_SEGMENT_RE.test(seg)) return null;
-  }
-  if (!TAG_NON_DIGIT_RE.test(value)) return null;
-  return caseFold(value).normalize('NFC');
-}
 
 function prevCodePointChar(text: string, index: number): string {
   if (index <= 0) return '';

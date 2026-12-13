@@ -46,6 +46,7 @@ type Service struct {
 	taskTagsEnabled       bool
 	taskWaitingEnabled    bool
 	noteTagsEnabled       bool
+	driveTagsEnabled      bool
 	reminderPushesEnabled bool
 }
 
@@ -81,6 +82,7 @@ func NewService(opts Options) (*Service, error) {
 		taskTagsEnabled:       detectTableOrView(bgCtx, opts.Store, "table", "task_tag_paths"),
 		taskWaitingEnabled:    detectTableOrView(bgCtx, opts.Store, "table", "task_waiting_on"),
 		noteTagsEnabled:       detectTableOrView(bgCtx, opts.Store, "view", "indexed_note_metadata"),
+		driveTagsEnabled:      detectTableOrView(bgCtx, opts.Store, "table", "drive_item_tag_paths") && detectTableOrView(bgCtx, opts.Store, "view", "active_note_folders"),
 		reminderPushesEnabled: reminderPushesEnabled,
 	}, nil
 }

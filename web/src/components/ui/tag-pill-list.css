@@ -1,0 +1,37 @@
+@reference "../../styles.css";
+
+@layer components.ui {
+  .tag-pill-list {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: hidden;
+  }
+
+  .tag-pill-list-item {
+    min-inline-size: 0;
+    max-inline-size: 8.5rem;
+    flex: 0 1 auto;
+  }
+
+  .tag-pill-list-label {
+    display: block;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tag-pill-list-overflow {
+    flex: none;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  :where(:root[data-surface="flat"]) .tag-pill-list-overflow {
+    border-color: var(--border-hairline);
+  }
+}

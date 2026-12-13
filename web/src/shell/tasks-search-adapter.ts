@@ -110,6 +110,7 @@ export function createTasksSearchAdapter(
         highlight: hit.title_highlight.text ? hit.title_highlight : undefined,
         snippet: hit.excerpt,
         pinned: Boolean(hit.pinned),
+        tags: hit.tags && hit.tags.length > 0 ? hit.tags : undefined,
         run: () => navigate({
           to: '/tasks/$taskRef',
           params: { taskRef: targetRef },

@@ -48,6 +48,7 @@ type SearchHit struct {
 	Hidden        bool             `json:"hidden"`
 	InTrash       bool             `json:"in_trash"`
 	ExpiresAt     *time.Time       `json:"expires_at,omitempty"`
+	Tags          []string         `json:"tags,omitempty" nullable:"false" doc:"Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash."`
 	NameHighlight HighlightedText  `json:"name_highlight"`
 	PathHighlight HighlightedText  `json:"path_highlight"`
 	BodySnippet   *HighlightedText `json:"body_snippet,omitempty" doc:"Plain-text excerpt and code point highlights when the file body matches."`
@@ -63,6 +64,7 @@ type SearchResults struct {
 // SearchOptions configures a Workspace-scoped Drive search.
 type SearchOptions struct {
 	Query              string
+	Tags               []string
 	Type               string
 	Ext                string
 	Folder             string
@@ -108,8 +110,11 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 		return results, ErrInvalidSearch
 	}
 
-	parsed := parseSearchQuery(opts)
-	fingerprint := searchCursorFingerprint(workspaceID, opts, sortBy)
+	parsed, err := parseSearchQuery(opts)
+	if err != nil {
+		return results, err
+	}
+	fingerprint := searchCursorFingerprint(workspaceID, opts, parsed.anyTags, sortBy)
 	freeText := embeddings.ExtractPositiveFreeText(opts.Query)
 	hybridEligible := sortBy == "relevance" &&
 		!parsed.inTrash &&
@@ -145,7 +150,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 				return results, pagination.ErrInvalidCursor
 			}
 			activeIdx = idx
-			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, sortBy, activeIdx.ID)
+			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, parsed.anyTags, sortBy, activeIdx.ID)
 			decoded, err := embeddings.DecodeHybridCursor(opts.Cursor, hybridFP)
 			if err != nil {
 				return results, err
@@ -168,7 +173,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 			s.logDriveSearchEmbeddingsWarning(ctx, "drive search active index lookup failed; falling back to FTS5", err, "embeddings active index lookup failed")
 		} else if ok {
 			activeIdx = idx
-			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, sortBy, activeIdx.ID)
+			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, parsed.anyTags, sortBy, activeIdx.ID)
 			wantHybrid = true
 		}
 	}
@@ -210,10 +215,10 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 		}
 
 		wsToken := fts.WorkspaceToken(workspaceID)
-		matchExpr := buildDriveFTSMatch(wsToken, parsed)
+		matchExpr := buildDriveFTSMatchForSchema(wsToken, parsed, s.driveFTSTagsEnabled)
 		nowUnix := s.clock.Now().Unix()
 
-		fromWhere, baseArgs := buildDriveSearchFromWhere(workspaceID, matchExpr, parsed, nowUnix)
+		fromWhere, baseArgs := buildDriveSearchFromWhere(workspaceID, matchExpr, parsed, nowUnix, s.driveTagsEnabled)
 
 		var total int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) "+fromWhere, baseArgs...).Scan(&total); err != nil {
@@ -221,7 +226,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 		}
 		results.TotalCount = total
 
-		rows, err := queryDriveSearchRows(ctx, tx, fromWhere, baseArgs, parsed, sortBy, after, limit)
+		rows, err := queryDriveSearchRows(ctx, tx, fromWhere, baseArgs, parsed, sortBy, after, limit, s.driveFTSTagsEnabled)
 		if err != nil {
 			return err
 		}
@@ -235,6 +240,9 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 		hits := make([]SearchHit, 0, len(page.Items))
 		for _, row := range page.Items {
 			hits = append(hits, row.hit)
+		}
+		if err := s.attachDriveSearchHitTagsTx(ctx, q, workspaceID, hits); err != nil {
+			return err
 		}
 		results.Items = hits
 		results.NextCursor = page.NextCursor
@@ -254,11 +262,9 @@ func (s *Service) logDriveSearchEmbeddingsWarning(ctx context.Context, msg strin
 	)
 }
 
-func driveHybridCursorFingerprint(workspaceID string, opts SearchOptions, sortBy string, indexID int64) string {
-	return embeddings.HybridFingerprint(
-		workspaceID,
-		"UTC",
-		opts.Query,
+func driveHybridCursorFingerprint(workspaceID string, opts SearchOptions, anyTags []string, sortBy string, indexID int64) string {
+	extra := make([]string, 0, 10+len(anyTags))
+	extra = append(extra,
 		"drive",
 		opts.Type,
 		opts.Ext,
@@ -268,7 +274,10 @@ func driveHybridCursorFingerprint(workspaceID string, opts SearchOptions, sortBy
 		boolString(opts.IncludeHidden),
 		sortBy,
 		strconv.FormatInt(indexID, 10),
+		strconv.Itoa(len(anyTags)),
 	)
+	extra = append(extra, anyTags...)
+	return embeddings.HybridFingerprint(workspaceID, "UTC", opts.Query, extra...)
 }
 
 func (s *Service) searchDriveHybrid(
@@ -330,7 +339,7 @@ func (s *Service) searchDriveHybrid(
 				return results, false, nil
 			}
 			activeIdx = reloaded
-			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, sortBy, activeIdx.ID)
+			hybridFP = driveHybridCursorFingerprint(workspaceID, opts, parsed.anyTags, sortBy, activeIdx.ID)
 		}
 		queryVec = qe.Vector
 	}
@@ -377,12 +386,12 @@ func (s *Service) searchDriveHybrid(
 		}
 
 		wsToken := fts.WorkspaceToken(workspaceID)
-		matchExpr := buildDriveFTSMatch(wsToken, parsed)
+		matchExpr := buildDriveFTSMatchForSchema(wsToken, parsed, s.driveFTSTagsEnabled)
 		nowUnix := s.clock.Now().Unix()
 
-		fromWhere, baseArgs := buildDriveSearchFromWhere(workspaceID, matchExpr, parsed, nowUnix)
+		fromWhere, baseArgs := buildDriveSearchFromWhere(workspaceID, matchExpr, parsed, nowUnix, s.driveTagsEnabled)
 
-		canonicalByID, err := loadFilteredDriveSemanticCandidatesTx(ctx, tx, workspaceID, wsToken, parsed, vecItemHits, s.noteMetadataEnabled)
+		canonicalByID, err := loadFilteredDriveSemanticCandidatesTx(ctx, tx, workspaceID, wsToken, parsed, vecItemHits, s.noteMetadataEnabled, s.driveTagsEnabled, s.driveFTSTagsEnabled)
 		if err != nil {
 			return err
 		}
@@ -401,7 +410,7 @@ func (s *Service) searchDriveHybrid(
 			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) "+fromWhere, baseArgs...).Scan(&exactFTSCount); err != nil {
 				return fmt.Errorf("drive search: count matches: %w", err)
 			}
-			rows, err := queryDriveSearchRows(ctx, tx, fromWhere, baseArgs, parsed, sortBy, nil, limit)
+			rows, err := queryDriveSearchRows(ctx, tx, fromWhere, baseArgs, parsed, sortBy, nil, limit, s.driveFTSTagsEnabled)
 			if err != nil {
 				return err
 			}
@@ -414,6 +423,9 @@ func (s *Service) searchDriveHybrid(
 			hits := make([]SearchHit, 0, len(page.Items))
 			for _, row := range page.Items {
 				hits = append(hits, row.hit)
+			}
+			if err := s.attachDriveSearchHitTagsTx(ctx, q, workspaceID, hits); err != nil {
+				return err
 			}
 			results = SearchResults{
 				Page: pagination.Page[SearchHit]{
@@ -430,7 +442,7 @@ func (s *Service) searchDriveHybrid(
 		// Rank all exact FTS5 matches using a lightweight ID-only scan (deferring
 		// highlight/snippet hydration until after pagination) so every exact match
 		// remains reachable across pages and late FTS+vector overlaps fuse cleanly.
-		ftsIDs, err := queryDriveSearchRankIDsTx(ctx, tx, fromWhere, baseArgs)
+		ftsIDs, err := queryDriveSearchRankIDsTx(ctx, tx, fromWhere, baseArgs, s.driveFTSTagsEnabled)
 		if err != nil {
 			return err
 		}
@@ -482,6 +494,9 @@ func (s *Service) searchDriveHybrid(
 			}
 			hits = append(hits, hit)
 		}
+		if err := s.attachDriveSearchHitTagsTx(ctx, q, workspaceID, hits); err != nil {
+			return err
+		}
 
 		results = SearchResults{
 			Page: pagination.Page[SearchHit]{
@@ -500,9 +515,17 @@ func (s *Service) searchDriveHybrid(
 	return results, true, nil
 }
 
-func queryDriveSearchRankIDsTx(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any) ([]string, error) {
+func driveBM25Expr(ftsTagsEnabled bool) string {
+	if ftsTagsEnabled {
+		// Column order: ws_token, item_id, name, rel_path, extension, media_category, body_text, tags.
+		return "bm25(drive_fts, 0.0, 0.0, 10.0, 4.0, 6.0, 3.0, 1.0, 8.0)"
+	}
+	return "bm25(drive_fts, 0.0, 0.0, 10.0, 4.0, 6.0, 3.0, 1.0)"
+}
+
+func queryDriveSearchRankIDsTx(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any, ftsTagsEnabled bool) ([]string, error) {
 	query := `SELECT di.id AS item_id,
-	bm25(drive_fts, 0.0, 0.0, 10.0, 4.0, 6.0, 3.0, 1.0) AS rank_score,
+	` + driveBM25Expr(ftsTagsEnabled) + ` AS rank_score,
 	lower(CASE WHEN instr(di.rel_path, '/') > 0 THEN substr(di.rel_path, length(rtrim(di.rel_path, replace(di.rel_path, '/', ''))) + 1) ELSE di.rel_path END) AS sort_name
 ` + fromWhere + ` ORDER BY rank_score ASC, sort_name ASC, item_id ASC`
 	rows, err := tx.QueryContext(ctx, query, baseArgs...)
@@ -606,6 +629,8 @@ func loadFilteredDriveSemanticCandidatesTx(
 	parsed parsedSearchQuery,
 	candidates []embeddings.VectorItemHit,
 	noteMetadataEnabled bool,
+	driveTagsEnabled bool,
+	ftsTagsEnabled bool,
 ) (map[string]SearchHit, error) {
 	out := make(map[string]SearchHit)
 	if len(candidates) == 0 {
@@ -658,10 +683,10 @@ AND trim(drive_fts.body_text, ' ' || char(9) || char(10) || char(13)) <> ''`)
 		b.WriteString(" AND di.classification = 'visible'")
 	}
 
-	args = appendDriveSearchFilterClauses(&b, args, parsed, "di.rel_path", "di.kind")
+	args = appendDriveSearchFilterClauses(&b, args, parsed, "di.rel_path", "di.kind", driveTagsEnabled)
 
 	if len(parsed.excludedTerms) > 0 {
-		exclMatch := fts.Match(wsToken, driveFTSUserColumns, nil, parsed.excludedTerms)
+		exclMatch := fts.Match(wsToken, driveFTSColumns(ftsTagsEnabled), nil, parsed.excludedTerms)
 		b.WriteString(` AND EXISTS (
 			SELECT 1 FROM drive_fts
 			WHERE drive_fts.rowid = fe.fts_rowid
@@ -727,7 +752,7 @@ func findSearchScopeFolder(ctx context.Context, q *sqlcgen.Queries, workspaceID,
 	return row, nil
 }
 
-func buildDriveSearchFromWhere(workspaceID, matchExpr string, parsed parsedSearchQuery, nowUnix int64) (string, []any) {
+func buildDriveSearchFromWhere(workspaceID, matchExpr string, parsed parsedSearchQuery, nowUnix int64, driveTagsEnabled bool) (string, []any) {
 	var b strings.Builder
 	args := make([]any, 0, 16)
 
@@ -781,11 +806,24 @@ AND di.classification <> 'external_tool'`)
 		kindCol = "dt.kind"
 	}
 
-	args = appendDriveSearchFilterClauses(&b, args, parsed, pathExpr, kindCol)
+	args = appendDriveSearchFilterClauses(&b, args, parsed, pathExpr, kindCol, driveTagsEnabled)
 	return b.String(), args
 }
 
-func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parsedSearchQuery, pathExpr, kindCol string) []any {
+const driveNoteFolderMarkdownSQL = `(
+	di.kind = 'file'
+	AND di.classification = 'visible'
+	AND length(di.name) > 3
+	AND lower(di.name) LIKE '%.md'
+	AND EXISTS (
+		SELECT 1 FROM active_note_folders AS nf
+		WHERE nf.workspace_id = di.workspace_id
+		  AND di.rel_path >= nf.rel_path || '/'
+		  AND di.rel_path < nf.rel_path || '0'
+	)
+)`
+
+func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parsedSearchQuery, pathExpr, kindCol string, driveTagsEnabled bool) []any {
 	if parsed.onlyStarred {
 		b.WriteString(" AND ds.item_id IS NOT NULL")
 	}
@@ -858,6 +896,46 @@ func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parse
 		}
 	}
 
+	if len(parsed.anyTags) > 0 || len(parsed.includeTags) > 0 || len(parsed.excludeTags) > 0 {
+		if !driveTagsEnabled {
+			if len(parsed.anyTags) > 0 || len(parsed.includeTags) > 0 {
+				b.WriteString(" AND 0")
+			}
+		} else {
+			if !parsed.inTrash {
+				b.WriteString(" AND NOT " + driveNoteFolderMarkdownSQL)
+			}
+			if len(parsed.anyTags) > 0 {
+				b.WriteString(` AND EXISTS (
+					SELECT 1 FROM drive_item_tag_paths AS tp
+					WHERE tp.workspace_id = di.workspace_id
+					  AND tp.item_id = di.id
+					  AND tp.path IN (`)
+				for i, tag := range parsed.anyTags {
+					if i > 0 {
+						b.WriteString(", ")
+					}
+					b.WriteByte('?')
+					args = append(args, tag)
+				}
+				b.WriteString("))")
+			}
+			const driveTagPredicate = `EXISTS (
+				SELECT 1 FROM drive_item_tag_paths AS tp
+				WHERE tp.workspace_id = di.workspace_id
+				  AND tp.item_id = di.id
+				  AND tp.path = ?)`
+			for _, tag := range parsed.includeTags {
+				b.WriteString(" AND " + driveTagPredicate)
+				args = append(args, tag)
+			}
+			for _, tag := range parsed.excludeTags {
+				b.WriteString(" AND NOT " + driveTagPredicate)
+				args = append(args, tag)
+			}
+		}
+	}
+
 	return args
 }
 
@@ -869,19 +947,20 @@ type driveSearchRow struct {
 	sortName string
 }
 
-func buildDriveSearchPageQuery(fromWhere string, baseArgs []any, parsed parsedSearchQuery, sortBy string, after *searchCursor, limit int) (string, []any) {
+func buildDriveSearchPageQuery(fromWhere string, baseArgs []any, parsed parsedSearchQuery, sortBy string, after *searchCursor, limit int, ftsTagsEnabled bool) (string, []any) {
+	bm25Expr := driveBM25Expr(ftsTagsEnabled)
 	var selectCols string
 	if parsed.inTrash {
 		selectCols = `SELECT dt.item_id, '' AS parent_id, dt.original_path AS rel_path, dt.kind, dt.size_bytes,
 	di.modified_ns, (ds.item_id IS NOT NULL) AS starred, dt.expires_at,
-	CASE WHEN ? THEN bm25(drive_fts, 0.0, 0.0, 10.0, 4.0, 6.0, 3.0, 1.0) ELSE 0.0 END AS rank_score,
+	CASE WHEN ? THEN ` + bm25Expr + ` ELSE 0.0 END AS rank_score,
 	highlight(drive_fts, 2, ?, ?) AS hl_name,
 	highlight(drive_fts, 3, ?, ?) AS hl_path,
 	CASE WHEN ? THEN COALESCE(snippet(drive_fts, 6, ?, ?, '…', 24), '') ELSE '' END AS hl_body `
 	} else {
 		selectCols = `SELECT di.id AS item_id, di.parent_id, di.rel_path, di.kind, di.size_bytes,
 	di.modified_ns, (ds.item_id IS NOT NULL) AS starred, 0 AS expires_at,
-	CASE WHEN ? THEN bm25(drive_fts, 0.0, 0.0, 10.0, 4.0, 6.0, 3.0, 1.0) ELSE 0.0 END AS rank_score,
+	CASE WHEN ? THEN ` + bm25Expr + ` ELSE 0.0 END AS rank_score,
 	highlight(drive_fts, 2, ?, ?) AS hl_name,
 	highlight(drive_fts, 3, ?, ?) AS hl_path,
 	CASE WHEN ? THEN COALESCE(snippet(drive_fts, 6, ?, ?, '…', 24), '') ELSE '' END AS hl_body `
@@ -939,8 +1018,8 @@ FROM matched `)
 	return q.String(), args
 }
 
-func queryDriveSearchRows(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any, parsed parsedSearchQuery, sortBy string, after *searchCursor, limit int) ([]driveSearchRow, error) {
-	query, args := buildDriveSearchPageQuery(fromWhere, baseArgs, parsed, sortBy, after, limit)
+func queryDriveSearchRows(ctx context.Context, tx *sql.Tx, fromWhere string, baseArgs []any, parsed parsedSearchQuery, sortBy string, after *searchCursor, limit int, ftsTagsEnabled bool) ([]driveSearchRow, error) {
+	query, args := buildDriveSearchPageQuery(fromWhere, baseArgs, parsed, sortBy, after, limit, ftsTagsEnabled)
 	sqlRows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("drive search: execute query: %w", err)

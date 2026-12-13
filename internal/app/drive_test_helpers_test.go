@@ -482,6 +482,7 @@ type noteSearchResponse struct {
 		ID             string                 `json:"id"`
 		Title          string                 `json:"title"`
 		Path           string                 `json:"path"`
+		Tags           []string               `json:"tags"`
 		TitleHighlight drive.HighlightedText  `json:"title_highlight"`
 		Snippet        *drive.HighlightedText `json:"snippet"`
 	} `json:"items"`

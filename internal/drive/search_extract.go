@@ -16,8 +16,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -156,8 +158,9 @@ func (s *Service) enqueueDriveBodyJobTx(ctx context.Context, q *sqlcgen.Queries,
 }
 
 type extractedDriveBody struct {
-	task driveBodyTask
-	body sql.NullString
+	task        driveBodyTask
+	body        sql.NullString
+	contentTags *[]string // Non-nil for Markdown files so source='content' tags sync atomically.
 }
 
 func (s *Service) runDriveBodyExtraction(ctx context.Context, rc jobs.RunContext) error {
@@ -181,7 +184,7 @@ func (s *Service) runDriveBodyExtraction(ctx context.Context, rc jobs.RunContext
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		result, err := s.extractDriveBody(ctx, workspaceID, task)
+		result, contentTags, err := s.extractDriveBody(ctx, workspaceID, task)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			continue // This extraction generation was completed or superseded.
@@ -190,7 +193,7 @@ func (s *Service) runDriveBodyExtraction(ctx context.Context, rc jobs.RunContext
 		case err != nil:
 			readErr = err
 		default:
-			results = append(results, extractedDriveBody{task, result})
+			results = append(results, extractedDriveBody{task: task, body: result, contentTags: contentTags})
 		}
 		if deferred {
 			break
@@ -215,9 +218,18 @@ func (s *Service) publishExtractedDriveBodies(ctx context.Context, workspaceID s
 		return nil
 	}
 	var anyDirty bool
+	var tagChanges []wsync.Change
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		anyDirty = false
+		tagChanges = nil
 		var purgeIDs []string
+		var tagNowStr string
+		getTagNow := func() string {
+			if tagNowStr == "" {
+				tagNowStr = db.FormatTime(s.clock.Now())
+			}
+			return tagNowStr
+		}
 		for _, result := range results {
 			// Invalidation and Note Folder changes replace the mapped row ID.
 			// The workspace and canonical item still have to be live at publish.
@@ -237,6 +249,34 @@ func (s *Service) publishExtractedDriveBodies(ctx context.Context, workspaceID s
 			}
 			if affected == 0 {
 				continue
+			}
+			if s.driveTagsEnabled && result.contentTags != nil {
+				live, liveErr := q.GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
+					WorkspaceID: workspaceID,
+					ID:          result.task.ItemID,
+				})
+				if liveErr != nil && !errors.Is(liveErr, sql.ErrNoRows) {
+					return liveErr
+				}
+				if liveErr == nil {
+					standalone, checkErr := isStandaloneDriveMarkdownRowTx(ctx, q, live)
+					if checkErr != nil {
+						return checkErr
+					}
+					if standalone {
+						changed, tagErr := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, live.ID, DriveTagSourceContent, *result.contentTags, getTagNow())
+						if tagErr != nil {
+							return tagErr
+						}
+						if changed {
+							change, chErr := s.appendChange(ctx, q, workspaceID, live.ID, live.ParentID, wsync.OpUpsert)
+							if chErr != nil {
+								return chErr
+							}
+							tagChanges = append(tagChanges, change)
+						}
+					}
+				}
 			}
 			if hasExtractedDriveBody(result.body) {
 				marked, err := s.markDriveEmbeddingDirtyTx(ctx, q.DB(), workspaceID, result.task.ItemID)
@@ -260,13 +300,16 @@ func (s *Service) publishExtractedDriveBodies(ctx context.Context, workspaceID s
 	if err != nil {
 		return err
 	}
+	if len(tagChanges) > 0 {
+		s.notifyChanges(tagChanges)
+	}
 	if anyDirty {
 		s.wakeEmbeddingsDirtyWorker(ctx)
 	}
 	return nil
 }
 
-func (s *Service) extractDriveBody(ctx context.Context, workspaceID string, task driveBodyTask) (sql.NullString, error) {
+func (s *Service) extractDriveBody(ctx context.Context, workspaceID string, task driveBodyTask) (sql.NullString, *[]string, error) {
 	var row sqlcgen.DriveItem
 	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var pending bool
@@ -284,76 +327,89 @@ func (s *Service) extractDriveBody(ctx context.Context, workspaceID string, task
 		return err
 	})
 	if err != nil {
-		return sql.NullString{}, err
+		return sql.NullString{}, nil, err
 	}
 	format := driveBodyFormat(row.Name, row.Kind)
 	if format == bodyUnsupported {
-		return sql.NullString{}, nil
+		return sql.NullString{}, nil, nil
 	}
 	workCtx, cancel := context.WithTimeout(ctx, searchExtractionLimit)
 	defer cancel()
-	body, err := s.readDriveSearchBody(workCtx, workspaceID, row, format)
+	body, contentTags, err := s.readDriveSearchBody(workCtx, workspaceID, row, format)
 	if errors.Is(err, errPDFToolMissing) {
-		return sql.NullString{}, nil
+		return sql.NullString{}, nil, nil
 	}
 	if format == bodyPDF && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 		// A PDF that exhausts its extraction budget keeps metadata only.
 		// Cancellation of the job itself remains recoverable on restart.
-		return sql.NullString{String: emptyDriveBody, Valid: true}, nil
+		return sql.NullString{String: emptyDriveBody, Valid: true}, nil, nil
 	}
 	if err != nil {
-		return sql.NullString{}, err
+		return sql.NullString{}, nil, err
 	}
 	if body == "" {
 		body = emptyDriveBody
 	}
-	return sql.NullString{String: body, Valid: true}, nil
+	return sql.NullString{String: body, Valid: true}, contentTags, nil
 }
 
 var errPDFToolMissing = errors.New("drive search: pdftotext unavailable")
 
-func (s *Service) readDriveSearchBody(ctx context.Context, workspaceID string, row sqlcgen.DriveItem, format bodyFormat) (string, error) {
+func (s *Service) readDriveSearchBody(ctx context.Context, workspaceID string, row sqlcgen.DriveItem, format bodyFormat) (string, *[]string, error) {
 	var program string
 	if format == bodyPDF {
 		var err error
 		program, err = exec.LookPath("pdftotext")
 		if err != nil {
-			return "", errPDFToolMissing
+			return "", nil, errPDFToolMissing
 		}
 	}
 	content, err := s.openBrowsableContent(ctx, workspaceID, row.ID, true)
 	if err != nil {
 		if errors.Is(err, ErrIndexing) {
-			return "", ErrIndexing
+			return "", nil, ErrIndexing
 		}
-		return "", errors.New("drive search: content unavailable for extraction")
+		return "", nil, errors.New("drive search: content unavailable for extraction")
 	}
 	defer content.Reader.Close()
+	isMD := IsMarkdownName(row.Name)
+	emptyTags := func() *[]string {
+		if !isMD {
+			return nil
+		}
+		var empty []string
+		return &empty
+	}
 	if content.Size > format.inputLimit() {
-		return "", nil
+		return "", emptyTags(), nil
 	}
 	if row.LocalVersion != "" && content.ETag != contentETag(row.LocalVersion) {
-		return "", ErrContentChanged
+		return "", nil, ErrContentChanged
 	}
 	raw, err := io.ReadAll(io.LimitReader(content.Reader, format.inputLimit()+1))
 	if err != nil {
-		return "", errors.New("drive search: could not read content for extraction")
+		return "", nil, errors.New("drive search: could not read content for extraction")
 	}
 	if int64(len(raw)) > format.inputLimit() {
-		return "", nil
+		return "", emptyTags(), nil
+	}
+	var contentTags *[]string
+	if isMD {
+		tags := parseDriveMarkdownContentTags(raw)
+		contentTags = &tags
 	}
 	if format == bodyPDF {
 		if !pdfPrefix(raw) {
-			return "", nil
+			return "", nil, nil
 		}
 		raw, err = pdfSearchText(ctx, program, raw)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	} else if !isTextContent(raw, false) {
-		return "", nil
+		return "", contentTags, nil
 	}
-	return normalizeDriveSearchBody(raw), nil
+	return normalizeDriveSearchBody(raw), contentTags, nil
 }
 
 func pdfSearchText(ctx context.Context, program string, raw []byte) ([]byte, error) {

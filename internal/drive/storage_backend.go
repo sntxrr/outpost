@@ -79,16 +79,17 @@ type storageReadResult struct {
 }
 
 type storageStagedWrite struct {
-	Staging        *os.Root
-	Stage          string
-	Sibling        string
-	ParentPath     string
-	Name           string
-	KeepBoth       bool
-	IfMatch        string
-	ExactName      bool
-	PreserveMode   bool
-	NoteProjection *noteProjection
+	Staging          *os.Root
+	Stage            string
+	Sibling          string
+	ParentPath       string
+	Name             string
+	KeepBoth         bool
+	IfMatch          string
+	ExactName        bool
+	PreserveMode     bool
+	NoteProjection   *noteProjection
+	DriveContentTags *[]string
 }
 
 type storageWriteResult struct {

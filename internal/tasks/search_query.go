@@ -52,9 +52,11 @@ type taskSearchQuery struct {
 	priorities []taskSearchPredicate
 	inScopes   []taskSearchPredicate
 
-	// includeTags and excludeTags are normalized via notemeta.NormalizeTag so
-	// tag: never leaks as literal text and #589 can plug task_tag_paths straight
-	// into taskTagPredicate.
+	// anyTags (OR semantics from repeatable ?tag= params), includeTags (AND
+	// semantics from typed #tag / tag:), and excludeTags (NOT semantics from
+	// -#tag / -tag:) are normalized via notemeta.NormalizeTag and evaluated
+	// against task_tag_paths so exact tags and nested descendants match cleanly.
+	anyTags     []string
 	includeTags []string
 	excludeTags []string
 }
@@ -67,6 +69,7 @@ func (q taskSearchQuery) empty() bool {
 		len(q.columns) == 0 &&
 		len(q.priorities) == 0 &&
 		len(q.inScopes) == 0 &&
+		len(q.anyTags) == 0 &&
 		len(q.includeTags) == 0 &&
 		len(q.excludeTags) == 0
 }
@@ -94,6 +97,18 @@ func (q taskSearchQuery) conditions(wsToken string) []taskSearchPredicate {
 	}
 	if len(q.inScopes) == 0 {
 		out = append(out, taskSearchPredicate{sql: "(t.archived_at IS NULL AND t.deleted_at IS NULL)"})
+	}
+	if len(q.anyTags) > 0 {
+		placeholders := make([]string, len(q.anyTags))
+		args := make([]any, len(q.anyTags))
+		for i, tag := range q.anyTags {
+			placeholders[i] = "?"
+			args[i] = tag
+		}
+		out = append(out, taskSearchPredicate{
+			sql:  "(EXISTS (SELECT 1 FROM task_tag_paths tp WHERE tp.workspace_id = t.workspace_id AND tp.task_id = t.id AND tp.path IN (" + strings.Join(placeholders, ", ") + ")))",
+			args: args,
+		})
 	}
 	for _, tag := range q.includeTags {
 		out = append(out, taskTagPredicate(tag, false))
@@ -142,6 +157,18 @@ func parseTaskSearch(raw, today string, loc *time.Location, scopedToTasks bool) 
 
 	for _, lex := range fts.Lex(raw) {
 		if !lex.Quoted {
+			if tag, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !(lex.Negated && shorthandNeg) {
+				if lex.Negated || shorthandNeg {
+					if !slices.Contains(q.excludeTags, tag) {
+						q.excludeTags = append(q.excludeTags, tag)
+					}
+				} else {
+					if !slices.Contains(q.includeTags, tag) {
+						q.includeTags = append(q.includeTags, tag)
+					}
+				}
+				continue
+			}
 			if key, value, quoted, ok := fts.SplitOperator(lex.Text); ok && q.applyOperator(key, value, quoted, lex.Negated, today, todayDate) {
 				continue
 			}

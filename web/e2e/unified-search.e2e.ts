@@ -442,15 +442,20 @@ test.describe('Unified Workspace Header search on desktop', () => {
     await expect(searchInput).toHaveValue('beacon');
     await expect(driveTable.getByRole('rowheader', { name: 'Beacon Report.pdf' })).toBeVisible();
 
-    // 4. Shared `tag:` operator narrows to Notes + Tasks (skipping Mail/Drive/Contacts/Calendar) + lowercase `tag:alpha` pill.
+    // 4. Shared `tag:` operator narrows to Notes + Tasks + Drive (skipping Mail/Contacts/Calendar) + `#alpha` tag pill.
     await page.keyboard.press('ControlOrMeta+k');
     await searchInput.fill('tag:alpha');
     await expect(scopeChip).toHaveCount(0);
-    await expect(dropdown.getByRole('group', { name: 'Notes', exact: true }).getByRole('option', { name: /Beacon Tag Note/ })).toBeVisible();
-    await expect(dropdown.getByRole('group', { name: /^(Mail|Drive|Contacts|Calendar)$/ })).toHaveCount(0);
+    const tagNoteOption = dropdown.getByRole('group', { name: 'Notes', exact: true }).getByRole('option', { name: /Beacon Tag Note/ });
+    await expect(tagNoteOption).toBeVisible();
+    await expect(tagNoteOption.locator('.tag-pill', { hasText: '#alpha' })).toBeVisible();
+    await expect(dropdown.getByRole('group', { name: /^(Mail|Contacts|Calendar)$/ })).toHaveCount(0);
     await dropdown.getByTestId('header-search-see-all-notes').click();
     await expect(page).toHaveURL((url) => url.pathname === '/notes' && url.searchParams.get('q') === 'tag:alpha');
-    const notesTagChip = page.getByTestId('notes-search-chips').getByRole('button', { name: 'Remove filter: tag:alpha' });
+    await expect(headerPills).toHaveText(['#alpha']);
+    await expect(headerPills.first()).toHaveClass(/\btag-pill\b/);
+    await expect(page.locator('#notes-search-hits .notes-search-hit .tag-pill', { hasText: '#alpha' })).toBeVisible();
+    const notesTagChip = page.getByTestId('notes-search-chips').getByRole('button', { name: 'Remove filter: #alpha' });
     await expect(notesTagChip).toBeVisible();
     await notesTagChip.click();
     await expect(searchInput).toHaveValue('');
@@ -910,6 +915,161 @@ test.describe('Unified Workspace Header search on desktop', () => {
     await expect(filtersGroup.locator('[data-operator="in:hidden"]')).toBeVisible();
     await expect(filtersGroup.locator('[data-operator="in:inbox"]')).toHaveCount(0);
   });
+
+  test('supports live # autocomplete, committed #tag/-#tag pills and tag: alias, cross-app result pills, in:drive scoping, and numeric #828 plain text', async ({ page, context, origin, dataDir }) => {
+    const root = join(dataDir, 'storage', 'users', 'drive-smoke');
+    await writeFile(
+      join(root, 'Notes', 'Project Brief.md'),
+      '# Project Brief\n#project #urgent\nReference for issue #828 inside Notes.\n',
+    );
+    await writeFile(join(root, 'Files', 'Reports', 'Project Plan.txt'), 'Project plan in Drive.');
+    await writeFile(join(root, 'Files', 'Reports', 'Old Project.txt'), 'Archived project spec in Drive.');
+    await writeFile(join(root, 'Files', 'Reports', 'Issue 828.txt'), 'Tracking plain text token #828 in Drive.');
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+
+    // Look up Drive file IDs and tag them explicitly in SQLite.
+    const driveSearchRes = await context.request.get(`${origin}/api/v1/drive/search?q=Project`);
+    expect(driveSearchRes.ok()).toBe(true);
+    const driveHits = ((await driveSearchRes.json()).items ?? []) as { id: string; name: string }[];
+    const planItem = driveHits.find((item) => item.name === 'Project Plan.txt');
+    const oldItem = driveHits.find((item) => item.name === 'Old Project.txt');
+    expect(planItem).toBeDefined();
+    expect(oldItem).toBeDefined();
+
+    expect((await context.request.put(`${origin}/api/v1/drive/items/${planItem!.id}/tags`, {
+      data: { tags: ['project', 'specs'] },
+      headers: { Origin: origin },
+    })).ok()).toBe(true);
+    expect((await context.request.put(`${origin}/api/v1/drive/items/${oldItem!.id}/tags`, {
+      data: { tags: ['project', 'archive'] },
+      headers: { Origin: origin },
+    })).ok()).toBe(true);
+
+    // Create a tagged Task and an untagged Contact sharing the word "Project".
+    await post(context, origin, '/tasks', {
+      title: 'Project Launch',
+      tags: ['project', 'tasks-only'],
+    });
+    const books = await context.request.get(`${origin}/api/v1/address-books`);
+    const bookItems = (await books.json()).items as { id: string }[];
+    const bookID = bookItems[0]?.id ?? (await post<{ id: string }>(context, origin, '/address-books', { name: 'Personal' })).id;
+    await post(context, origin, `/address-books/${bookID}/contacts`, {
+      first_name: 'Project',
+      last_name: 'Contact',
+      details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'project@example.test' }],
+    });
+
+    // Wait for the shared tag bank to reflect Notes + Tasks + Drive tags.
+    await expect.poll(async () => {
+      const res = await context.request.get(`${origin}/api/v1/tags?limit=8`);
+      const items = ((await res.json()).items ?? []) as { path: string }[];
+      const paths = items.map((item) => item.path);
+      return ['project', 'urgent', 'specs', 'archive', 'tasks-only'].every((tag) => paths.includes(tag));
+    }).toBe(true);
+
+    await page.goto('/drive');
+    await expect(page.getByRole('heading', { level: 1, name: 'Drive', exact: true })).toBeVisible();
+
+    const searchInput = page.getByTestId('header-search-input');
+    const dropdown = page.getByTestId('header-search-dropdown');
+    const scopeChip = page.getByTestId('header-search-scope');
+    const headerPills = page.getByTestId('header-search-filter');
+    const filtersGroup = dropdown.getByRole('group', { name: 'Filters', exact: true });
+
+    // 1. Live `#` autocomplete pulls tags from Notes, Tasks, and Drive, and picking `#project` commits a `.tag-pill` filter pill.
+    await page.keyboard.press('ControlOrMeta+k');
+    await expect(dropdown).toBeVisible();
+    await searchInput.fill('#');
+    await expect(filtersGroup.locator('[data-operator="#project"]')).toBeVisible();
+    await expect(filtersGroup.locator('[data-operator="#urgent"]')).toBeVisible();
+    await expect(filtersGroup.locator('[data-operator="#specs"]')).toBeVisible();
+    await expect(filtersGroup.locator('[data-operator="#tasks-only"]')).toBeVisible();
+
+    await searchInput.fill('#pro');
+    const projectSuggestion = filtersGroup.locator('[data-operator="#project"]');
+    await expect(projectSuggestion).toBeVisible();
+    await projectSuggestion.click();
+
+    await expect(headerPills).toHaveText(['#project']);
+    await expect(headerPills.first()).toHaveClass(/\btag-pill\b/);
+    await expect(searchInput).toHaveValue('');
+
+    // 2. Unscoped `#project` returns Notes, Tasks, and Drive hits with `.tag-pill` badges (skipping Mail/Calendar/Contacts).
+    const notesOption = dropdown.getByRole('group', { name: 'Notes', exact: true }).getByRole('option', { name: /Project Brief/ });
+    const drivePlanOption = dropdown.getByRole('group', { name: 'Drive', exact: true }).getByRole('option', { name: /Project Plan\.txt/ });
+    const driveOldOption = dropdown.getByRole('group', { name: 'Drive', exact: true }).getByRole('option', { name: /Old Project\.txt/ });
+    const taskOption = dropdown.getByRole('group', { name: 'Tasks', exact: true }).getByRole('option', { name: /Project Launch/ });
+    await expect(notesOption).toBeVisible();
+    await expect(drivePlanOption).toBeVisible();
+    await expect(driveOldOption).toBeVisible();
+    await expect(taskOption).toBeVisible();
+    await expect(notesOption.locator('.tag-pill', { hasText: '#project' })).toBeVisible();
+    await expect(notesOption.locator('.tag-pill', { hasText: '#urgent' })).toBeVisible();
+    await expect(drivePlanOption.locator('.tag-pill', { hasText: '#project' })).toBeVisible();
+    await expect(drivePlanOption.locator('.tag-pill', { hasText: '#specs' })).toBeVisible();
+    await expect(taskOption.locator('.tag-pill', { hasText: '#project' })).toBeVisible();
+    await expect(taskOption.locator('.tag-pill', { hasText: '#tasks-only' })).toBeVisible();
+    await expect(dropdown.getByRole('group', { name: /^(Mail|Contacts|Calendar)$/ })).toHaveCount(0);
+
+    // 3. Committed `-#tag` exclusion pill and `tag:` alias commit as `.tag-pill` pills and pop right-to-left on Backspace.
+    await searchInput.pressSequentially('-#archive');
+    await searchInput.press('Space');
+    await expect(headerPills).toHaveText(['#project', '-#archive']);
+    await expect(headerPills.nth(1)).toHaveClass(/\btag-pill\b/);
+    await expect(drivePlanOption).toBeVisible();
+    await expect(driveOldOption).toHaveCount(0);
+
+    await searchInput.pressSequentially('tag:specs');
+    await searchInput.press('Space');
+    await expect(headerPills).toHaveText(['#project', '-#archive', '#specs']);
+    await expect(headerPills.nth(2)).toHaveClass(/\btag-pill\b/);
+
+    await searchInput.press('Backspace');
+    await expect(headerPills).toHaveText(['#project', '-#archive']);
+    await searchInput.press('Backspace');
+    await expect(headerPills).toHaveText(['#project']);
+    await searchInput.press('Backspace');
+    await expect(headerPills).toHaveCount(0);
+
+    // 4. `in:drive` starter suggestions include `tag:`, and `in:drive #project` scopes strictly to Drive.
+    await searchInput.pressSequentially('in:drive');
+    await searchInput.press('Space');
+    await expect(scopeChip).toHaveText('in:drive');
+    await expect(filtersGroup.locator('[data-operator="tag:"]')).toBeVisible();
+
+    await searchInput.pressSequentially('#project');
+    await searchInput.press('Space');
+    await expect(headerPills).toHaveText(['#project']);
+    await expect(drivePlanOption).toBeVisible();
+    await expect(driveOldOption).toBeVisible();
+    await expect(dropdown.getByRole('group', { name: /^(Notes|Tasks|Mail|Contacts|Calendar)$/ })).toHaveCount(0);
+
+    // 5. Notes per-App search results also render compact `.tag-pill` badges (TP-4).
+    await page.goto('/notes?q=%23project');
+    await expect(headerPills).toHaveText(['#project']);
+    const notesHit = page.locator('#notes-search-hits .notes-search-hit').filter({ hasText: 'Project Brief' });
+    await expect(notesHit).toBeVisible();
+    await expect(notesHit.locator('.tag-pill', { hasText: '#project' })).toBeVisible();
+    await expect(notesHit.locator('.tag-pill', { hasText: '#urgent' })).toBeVisible();
+
+    // 6. Numeric `#828`, invalid `#foo!`, and quoted `"#project"` stay plain text (never commit into filter pills).
+    await page.keyboard.press('ControlOrMeta+k');
+    await searchInput.fill('');
+    await searchInput.pressSequentially('#828');
+    await searchInput.press('Space');
+    await expect(headerPills).toHaveCount(0);
+    await expect(searchInput).toHaveValue('#828 ');
+    await expect(dropdown.getByRole('group', { name: 'Notes', exact: true }).getByRole('option', { name: /Project Brief/ })).toBeVisible();
+    await expect(dropdown.getByRole('group', { name: 'Drive', exact: true }).getByRole('option', { name: /Issue 828\.txt/ })).toBeVisible();
+
+    await searchInput.fill('');
+    await searchInput.pressSequentially('#foo!');
+    await searchInput.press('Space');
+    await searchInput.pressSequentially('"#project"');
+    await searchInput.press('Space');
+    await expect(headerPills).toHaveCount(0);
+  });
 });
 
 test.describe('Unified Workspace Header search on phone', () => {
@@ -963,6 +1123,11 @@ test.describe('Unified Workspace Header search on phone', () => {
     // Close button dismisses the full-width search bar.
     await trigger.tap();
     await expect(searchInput).toBeVisible();
+    await searchInput.pressSequentially('#mobile-tag');
+    await searchInput.press('Space');
+    await expect(page.getByTestId('header-search-filter')).toHaveText(['#mobile-tag']);
+    await expect(page.getByTestId('header-search-filter').first()).toHaveClass(/\btag-pill\b/);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
     await page.getByTestId('header-search-close').tap();
     await expect(searchInput).toBeHidden();
     await expect(trigger).toBeVisible();

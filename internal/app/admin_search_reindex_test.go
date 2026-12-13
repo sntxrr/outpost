@@ -742,3 +742,57 @@ func TestAdminSearchReindexResetsAndReembedsSemanticPillars(t *testing.T) {
 	// Wait for the enqueued backfill to restore drive's vector ref cleanly.
 	waitAppItemEmbedded(t, f.ti, active.ID, f.alice.WorkspaceID, embeddings.ItemKindDrive, driveFile.ID)
 }
+
+func TestAdminDriveSearchReindexRebuildsTagsAndStandaloneMarkdown(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newIsolationFixture(t)
+
+	files := driveCreateFolder(t, f, "", "Files", nil)
+	taggedFile := successfulUpload(t, f, files.ID, "manual-ops.txt", []byte("Drive manual body token"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, taggedFile.ID, []string{"ops/manual"}, false)
+	standaloneMD := successfulUpload(t, f, files.ID, "runbook.md", []byte("---\ntags:\n  - ops/yaml\n---\n# Runbook\n\nBody with #ops/markdown.\n"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, standaloneMD.ID, []string{"ops/explicit"}, false)
+
+	// Corrupt drive_fts.tags and wipe content-sourced Markdown tags while keeping explicit tags intact.
+	if _, err := f.ti.DB.Writer().ExecContext(ctx, `UPDATE drive_fts SET tags = 'corrupted-stale-tag' WHERE item_id IN (?, ?)`, taggedFile.ID, standaloneMD.ID); err != nil {
+		t.Fatalf("corrupt drive_fts.tags: %v", err)
+	}
+	if _, err := f.ti.DB.Writer().ExecContext(ctx, `DELETE FROM drive_item_tags WHERE workspace_id = ? AND item_id = ? AND source = 'content'`, f.alice.WorkspaceID, standaloneMD.ID); err != nil {
+		t.Fatalf("wipe content drive_item_tags: %v", err)
+	}
+	if _, err := f.ti.DB.Writer().ExecContext(ctx, `DELETE FROM drive_item_tag_paths WHERE workspace_id = ? AND item_id = ? AND path IN ('ops/yaml', 'ops/markdown')`, f.alice.WorkspaceID, standaloneMD.ID); err != nil {
+		t.Fatalf("wipe content drive_item_tag_paths: %v", err)
+	}
+
+	if got := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#ops/markdown"}}); got.TotalCount != 0 {
+		t.Fatalf("expected 0 hits for wiped content tag before reindex, got %+v", got)
+	}
+
+	adminCtx, adminCancel := context.WithCancel(ctx)
+	defer adminCancel()
+	adminResp, adminReader := openSSEWithCookie(t, f.ti, adminCtx, adminEventsPath, f.adminCookie)
+	defer adminResp.Body.Close()
+
+	headers := sameOriginHeaders(f.ti)
+	headers["Idempotency-Key"] = uuid.NewString()
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, adminSearchReindexAPIPath, map[string]any{"pillar": "drive"}, f.adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusAccepted, "")
+	job := decodeIsolation[httpapi.AdminJob](t, body)
+	waitForAdminJobEvent(t, adminReader, job.ID, "succeeded")
+
+	// Both explicit tags and standalone Markdown content tags are restored in drive_fts.tags and drive_item_tag_paths.
+	if got := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#ops/manual"}}); got.TotalCount != 1 || got.Items[0].ID != taggedFile.ID {
+		t.Fatalf("expected taggedFile via #ops/manual after drive reindex, got %+v", got)
+	}
+	if got := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#ops/markdown #ops/yaml #ops/explicit"}}); got.TotalCount != 1 || got.Items[0].ID != standaloneMD.ID {
+		t.Fatalf("expected standaloneMD with restored content + explicit tags after drive reindex, got %+v", got)
+	}
+	// Plain-text search against drive_fts.tags also finds the repaired tag tokens (and not the corrupted token).
+	if got := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"corrupted-stale-tag"}}); got.TotalCount != 0 {
+		t.Fatalf("corrupted drive_fts.tags token survived reindex: %+v", got)
+	}
+	if got := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"ops/yaml"}}); got.TotalCount != 1 || got.Items[0].ID != standaloneMD.ID {
+		t.Fatalf("expected plain-text ops/yaml match in drive_fts.tags after reindex, got %+v", got)
+	}
+}

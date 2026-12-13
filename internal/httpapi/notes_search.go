@@ -10,7 +10,7 @@ import (
 )
 
 type searchNotesInput struct {
-	Query    string   `query:"q" maxLength:"1024" doc:"Prefix/accent-insensitive terms, quoted phrases, exclusions, folder: or tag: filters, or a standalone property equality such as status = draft."`
+	Query    string   `query:"q" maxLength:"1024" doc:"Prefix/accent-insensitive terms, quoted phrases, exclusions, #tag/-#tag shorthand, folder: or tag: filters, or a standalone property equality such as status = draft."`
 	Tag      []string `query:"tag,explode" maxItems:"20" required:"false" doc:"Repeatable tag filter with OR semantics; matches notes carrying any specified tag or a nested descendant. Case-insensitive."`
 	Folder   string   `query:"folder" maxLength:"1024" doc:"Optional Workspace-relative folder path prefix."`
 	FolderID string   `query:"folder_id" maxLength:"64" doc:"Optional Drive folder ID scoping search to its subtree."`

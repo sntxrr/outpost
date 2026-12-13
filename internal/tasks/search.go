@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ import (
 const (
 	defaultSearchLimit     = 25
 	maxSearchLimit         = 100
+	maxSearchTagFilters    = 20
 	maxTaskSearchDescBytes = 256 * 1024
 	taskListItemSeparator  = " · "
 )
@@ -50,6 +52,7 @@ type TaskSearchExtra struct {
 // SearchParams configures one page of a Tasks search.
 type SearchParams struct {
 	Query         string
+	Tags          []string
 	ColumnID      string
 	Timezone      string
 	Cursor        string
@@ -79,6 +82,7 @@ type TaskSearchHit struct {
 	CompletedAt    *time.Time           `json:"completed_at,omitempty" doc:"UTC timestamp when checked off."`
 	ArchivedAt     *time.Time           `json:"archived_at,omitempty" doc:"UTC timestamp when archived."`
 	DeletedAt      *time.Time           `json:"deleted_at,omitempty" doc:"UTC timestamp when moved to Trash."`
+	Tags           []string             `json:"tags,omitempty" nullable:"false" doc:"Normalized explicit tags attached to this Task (without leading #)."`
 	Pinned         bool                 `json:"pinned,omitempty" doc:"True when this Task matched an exact T- reference (or bare number in Tasks scope) and is pinned first."`
 	TitleHighlight fts.HighlightedText  `json:"title_highlight" doc:"Plain task title with Unicode code point highlight spans."`
 	Excerpt        *fts.HighlightedText `json:"excerpt,omitempty" doc:"Plain-text matching excerpt from description, tags, or Waiting On."`
@@ -287,10 +291,18 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 	if limit < 1 || limit > maxSearchLimit {
 		return result, fmt.Errorf("%w: limit must be between 1 and %d", ErrValidation, maxSearchLimit)
 	}
+	if len(params.Tags) > maxSearchTagFilters {
+		return result, fmt.Errorf("%w: at most %d tag filters allowed", ErrValidation, maxSearchTagFilters)
+	}
+	anyTags, err := normalizeTagFilter(params.Tags)
+	if err != nil {
+		return result, err
+	}
+	slices.Sort(anyTags)
 
 	_, loc := s.resolveToday(ctx, workspaceID, params.Timezone)
-	scope := fmt.Sprintf("%x:", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%s",
-		workspaceID, loc.String(), colID, params.ScopedToTasks, raw))))
+	scope := fmt.Sprintf("%x:", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%s\x00%d\x00%s",
+		workspaceID, loc.String(), colID, params.ScopedToTasks, raw, len(anyTags), strings.Join(anyTags, "\x00")))))
 
 	ref := s.clock.Now().UTC()
 	var after *taskSearchCursor
@@ -304,6 +316,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 	today := ref.In(loc).Format("2006-01-02")
 
 	parsed := parseTaskSearch(raw, today, loc, params.ScopedToTasks)
+	parsed.anyTags = anyTags
 
 	type rankedHit struct {
 		id          string
@@ -314,7 +327,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 		hit         TaskSearchHit
 	}
 
-	err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
 		if colID != "" {
 			if _, err := q.GetTaskColumn(ctx, sqlcgen.GetTaskColumnParams{
@@ -389,6 +402,21 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 			byID[row.ID] = row
 		}
 
+		var tagsByTask map[string][]string
+		if s.taskTagsEnabled {
+			tagRows, err := q.ListTaskExplicitTagsByTaskIDs(ctx, sqlcgen.ListTaskExplicitTagsByTaskIDsParams{
+				WorkspaceID: workspaceID,
+				IdsJson:     string(idsJSON),
+			})
+			if err != nil {
+				return fmt.Errorf("tasks: batch load search hit tags: %w", err)
+			}
+			tagsByTask = make(map[string][]string, len(page.Items))
+			for _, tr := range tagRows {
+				tagsByTask[tr.TaskID] = append(tagsByTask[tr.TaskID], tr.Path)
+			}
+		}
+
 		for _, r := range page.Items {
 			// If this row was pinned via exact task_number lookup and the query
 			// had FTS text terms (e.g. "T-12 plumber" or bare "12" matching title),
@@ -422,7 +450,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 			if !ok {
 				continue
 			}
-			hit, err := taskSearchHitFromRow(row, today, r.pinRank == 0, r.titleMarked, r.excerpts)
+			hit, err := taskSearchHitFromRow(row, today, r.pinRank == 0, r.titleMarked, r.excerpts, tagsByTask[r.id])
 			if err != nil {
 				return err
 			}
@@ -582,7 +610,7 @@ WHERE t.workspace_id = ?` + condSQL.String()
 	}
 }
 
-func taskSearchHitFromRow(row sqlcgen.ListTaskSearchRowsByIDsRow, today string, pinned bool, titleMarked string, excerpts [3]string) (TaskSearchHit, error) {
+func taskSearchHitFromRow(row sqlcgen.ListTaskSearchRowsByIDsRow, today string, pinned bool, titleMarked string, excerpts [3]string, tags []string) (TaskSearchHit, error) {
 	hit := TaskSearchHit{
 		ID:             row.ID,
 		TaskNumber:     row.TaskNumber,
@@ -600,6 +628,7 @@ func taskSearchHitFromRow(row sqlcgen.ListTaskSearchRowsByIDsRow, today string, 
 		ReturnDate:     nullStringPtr(row.ReturnDate),
 		HasRecurrence:  (row.RecurrenceFreq.Valid && row.RecurrenceFreq.String != "") || row.FollowKind == FollowKindBirthday,
 		IsDone:         row.CompletedAt.Valid && (!row.ReturnDate.Valid || row.ReturnDate.String > today),
+		Tags:           tags,
 		Pinned:         pinned,
 		TitleHighlight: fts.Highlights(titleMarked, row.Title),
 	}

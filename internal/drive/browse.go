@@ -23,6 +23,9 @@ type Item struct {
 	Path          string     `json:"path" doc:"Workspace-relative item path."`
 	Starred       bool       `json:"starred"`
 	Hidden        bool       `json:"hidden" doc:"Item is shown only when hidden files are included."`
+	Tags          []string   `json:"tags,omitempty" doc:"Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash."`
+	ExplicitTags  []string   `json:"explicit_tags,omitempty" doc:"Explicit Drive tags stored in outpost.db without a leading hash."`
+	ContentTags   []string   `json:"content_tags,omitempty" doc:"Read-only tags parsed from standalone Markdown document content without a leading hash."`
 	ItemCount     *int64     `json:"item_count,omitempty" doc:"Number of items directly inside a folder, counted with the listing's hidden-file setting. Present on folders in Drive listings only."`
 	HasSubfolders *bool      `json:"has_subfolders,omitempty" doc:"Whether a folder directly contains at least one subfolder, counted with the listing's hidden-file setting. Present on folders in Drive listings only."`
 	LatestSeq     int64      `json:"-"`
@@ -95,6 +98,11 @@ func (s *Service) GetBrowsable(ctx context.Context, workspaceID, itemID string, 
 		if err != nil {
 			return err
 		}
+		batch := []Item{item}
+		if err := s.attachDriveItemTagsTx(ctx, q, workspaceID, batch); err != nil {
+			return err
+		}
+		item = batch[0]
 		latestSeq, err = wsync.LatestSeqTx(ctx, q, workspaceID)
 		if err != nil {
 			return err
@@ -120,8 +128,10 @@ func (s *Service) GetBrowsable(ctx context.Context, workspaceID, itemID string, 
 		return Item{}, verr
 	}
 	starred := item.Starred
+	tags, explicitTags, contentTags := item.Tags, item.ExplicitTags, item.ContentTags
 	item = itemView(fresh)
 	item.Starred = starred
+	item.Tags, item.ExplicitTags, item.ContentTags = tags, explicitTags, contentTags
 	item.LatestSeq = latestSeq
 	return item, nil
 }

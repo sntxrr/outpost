@@ -79,7 +79,7 @@ export function TasksPage({
   );
 
   const { data: columns = [], isLoading: columnsLoading } = useTaskColumns(userID);
-  const { data: taskTags = [] } = useTaskTags(userID);
+  const taskTagsQuery = useTaskTags(userID);
   const { data: tasks = [], isLoading: tasksLoading } = useTasksList(userID, effectiveView, {
     enabled: !isArchiveOrTrash,
     tags: activeTags,
@@ -337,7 +337,10 @@ export function TasksPage({
     <TasksSidebar
       view={view}
       counts={counts}
-      taskTags={taskTags}
+      taskTags={taskTagsQuery.data}
+      taskTagsLoading={taskTagsQuery.isPending}
+      taskTagsError={taskTagsQuery.isError}
+      onRetryTaskTags={() => void taskTagsQuery.refetch()}
       activeTags={activeTags}
       sidebarTagsSlot={extensions?.sidebarTagsSlot}
       onNavigateView={go}

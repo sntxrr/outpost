@@ -80,6 +80,7 @@ func TestTasksSearchFTSQueryPlans(t *testing.T) {
 	cases := []struct {
 		name          string
 		raw           string
+		anyTags       []string
 		colID         string
 		scopedToTasks bool
 		after         *taskSearchCursor
@@ -87,6 +88,7 @@ func TestTasksSearchFTSQueryPlans(t *testing.T) {
 		{name: "normal_text", raw: "plumber"},
 		{name: "normal_text_with_cursor", raw: "plumber", after: cursor},
 		{name: "normal_text_with_column_and_filters", raw: "plumber tag:home -tag:done priority:high due:today", colID: colID, after: cursor},
+		{name: "normal_text_with_hashtag_and_sidebar_or_tags", raw: "plumber #urgent -#done", anyTags: []string{"home", "work"}, colID: colID, after: cursor},
 		{name: "normal_text_in_archive", raw: "plumber in:archive"},
 		{name: "normal_text_in_trash", raw: "plumber in:trash"},
 		{name: "normal_excluded_only", raw: "-noise", colID: colID},
@@ -101,6 +103,7 @@ func TestTasksSearchFTSQueryPlans(t *testing.T) {
 
 	for _, tc := range cases {
 		parsed := parseTaskSearch(tc.raw, today, time.UTC, tc.scopedToTasks)
+		parsed.anyTags = tc.anyTags
 		if !parsed.hasText() {
 			t.Fatalf("%s expected hasText() == true", tc.name)
 		}

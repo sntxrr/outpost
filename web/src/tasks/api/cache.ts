@@ -9,9 +9,6 @@ export const taskColumnsKey = (userID: string, timezone: string) =>
 
 export const taskTagsKey = (userID: string) => ['tasks', userID, 'tags'] as const;
 
-export const sharedTagsKey = (userID: string, prefix: string, limit: number) =>
-  ['tags', userID, 'shared', prefix, limit] as const;
-
 export const taskListKey = (
   userID: string,
   view: TasksView,

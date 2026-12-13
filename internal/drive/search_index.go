@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"strings"
 
@@ -12,14 +13,15 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
 	// driveSearchSchemaVersion tracks the FTS5 table/tokenizer/tokenization
 	// schema version. Bumping this triggers a non-blocking background rebuild
-	// via the durable jobs queue for existing Workspaces. Version 4 keeps list
-	// items apart in Note excerpts and leaves out struck-through text.
-	driveSearchSchemaVersion = 4
+	// via the durable jobs queue for existing Workspaces. Version 5 adds the
+	// drive_fts.tags column and backfills Drive tags + standalone Markdown tags.
+	driveSearchSchemaVersion = 5
 
 	// DriveSearchRebuildJobKind is the durable job kind for rebuilding a
 	// Workspace's Drive FTS5 search index in bounded batches.
@@ -102,6 +104,11 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 	}
 	keepBody := preserveBody && format == bodyFormatForExtension(oldExt) && body.Valid &&
 		(eligible || (inTrash && body.String != "" && body.String != pendingDriveBody))
+	if s.driveTagsEnabled && eligible && IsMarkdownName(name) && oldName != "" && !IsMarkdownName(oldName) {
+		// Renaming a non-Markdown text file to .md must trigger extraction so
+		// standalone Markdown content tags are parsed (including on S3).
+		keepBody = false
+	}
 	if retryPending && body.String == pendingDriveBody {
 		keepBody = false
 	}
@@ -158,12 +165,26 @@ func (s *Service) syncDriveFTSItemTx(ctx context.Context, q *sqlcgen.Queries, wo
 	}
 
 	_, _, mediaTokens := mediaClassification(name, kind)
-	if _, err := q.DB().ExecContext(ctx,
-		`INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		rowID, fts.WorkspaceToken(workspaceID), itemID, name, relPath, ext, mediaTokens, nextBody,
-	); err != nil {
-		return fmt.Errorf("drive search: insert FTS row: %w", err)
+	if s.driveFTSTagsEnabled {
+		tagsText, err := s.loadDriveFTSTagsTextTx(ctx, q, workspaceID, itemID, name, relPath, kind, classification)
+		if err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx,
+			`INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text, tags)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rowID, fts.WorkspaceToken(workspaceID), itemID, name, relPath, ext, mediaTokens, nextBody, tagsText,
+		); err != nil {
+			return fmt.Errorf("drive search: insert FTS row: %w", err)
+		}
+	} else {
+		if _, err := q.DB().ExecContext(ctx,
+			`INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			rowID, fts.WorkspaceToken(workspaceID), itemID, name, relPath, ext, mediaTokens, nextBody,
+		); err != nil {
+			return fmt.Errorf("drive search: insert FTS row: %w", err)
+		}
 	}
 	if needsExtraction {
 		batch.add(driveBodyTask{ItemID: itemID, RowID: rowID}, format)
@@ -261,9 +282,27 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 	}
 
 	wsToken := fts.WorkspaceToken(workspaceID)
+	var tagBuckets map[string]*driveItemTagBucket
+	if s.driveFTSTagsEnabled && s.driveTagsEnabled {
+		ids := make([]string, 0, len(newItems))
+		for _, item := range newItems {
+			ids = append(ids, item.id)
+		}
+		var tagErr error
+		tagBuckets, tagErr = s.loadDriveTagBucketsTx(ctx, q, workspaceID, ids)
+		if tagErr != nil {
+			return false, tagErr
+		}
+	}
 	var ftsSQL strings.Builder
-	ftsSQL.WriteString("INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text) VALUES ")
-	ftsArgs := make([]any, 0, len(newItems)*8)
+	var ftsArgs []any
+	if s.driveFTSTagsEnabled {
+		ftsSQL.WriteString("INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text, tags) VALUES ")
+		ftsArgs = make([]any, 0, len(newItems)*9)
+	} else {
+		ftsSQL.WriteString("INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text) VALUES ")
+		ftsArgs = make([]any, 0, len(newItems)*8)
+	}
 	for i, item := range newItems {
 		rowID, ok := rowIDs[item.id]
 		if !ok {
@@ -275,8 +314,17 @@ func (s *Service) syncDriveFTSBatchTx(ctx context.Context, q *sqlcgen.Queries, w
 		if i > 0 {
 			ftsSQL.WriteByte(',')
 		}
-		ftsSQL.WriteString("(?,?,?,?,?,?,?,?)")
-		ftsArgs = append(ftsArgs, rowID, wsToken, item.id, name, item.found.relPath, ext, mediaTokens, nil)
+		if s.driveFTSTagsEnabled {
+			tagsText := ""
+			if bucket := tagBuckets[item.id]; bucket != nil {
+				tagsText = strings.Join(bucket.tags, " ")
+			}
+			ftsSQL.WriteString("(?,?,?,?,?,?,?,?,?)")
+			ftsArgs = append(ftsArgs, rowID, wsToken, item.id, name, item.found.relPath, ext, mediaTokens, nil, tagsText)
+		} else {
+			ftsSQL.WriteString("(?,?,?,?,?,?,?,?)")
+			ftsArgs = append(ftsArgs, rowID, wsToken, item.id, name, item.found.relPath, ext, mediaTokens, nil)
+		}
 	}
 	if _, err := q.DB().ExecContext(ctx, ftsSQL.String(), ftsArgs...); err != nil {
 		return false, fmt.Errorf("drive search: batch insert FTS rows: %w", err)
@@ -372,7 +420,18 @@ func (s *Service) RegisterSearchJobs(m *jobs.Manager) error {
 		if rc.Job.WorkspaceID == "" {
 			return nil
 		}
-		return s.RebuildSearchIndex(ctx, rc.Job.WorkspaceID)
+		if s.isIndexing(rc.Job.WorkspaceID) {
+			return jobs.Defer(jobs.DefaultBaseBackoff, func() bool {
+				return s.isIndexing(rc.Job.WorkspaceID)
+			})
+		}
+		err := s.RebuildSearchIndex(ctx, rc.Job.WorkspaceID)
+		if errors.Is(err, ErrIndexing) {
+			return jobs.Defer(jobs.DefaultBaseBackoff, func() bool {
+				return s.isIndexing(rc.Job.WorkspaceID)
+			})
+		}
+		return err
 	})
 }
 
@@ -430,6 +489,20 @@ func (s *Service) RebuildSearchIndex(ctx context.Context, workspaceID string) er
 		return err
 	}
 
+	// Only backfill standalone Markdown content tags from storage when upgrading
+	// from a pre-v5 schema (where drive_item_tags did not yet exist); once at
+	// schema_version >= 5, live write and reconcile paths keep content tags current
+	// so PDF-backfill or maintenance rebuilds avoid re-reading every .md file.
+	needsMarkdownTagBackfill := false
+	if s.driveTagsEnabled {
+		state, err := s.store.Queries().GetDriveSearchState(ctx, workspaceID)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && state.SchemaVersion < driveSearchSchemaVersion) {
+			needsMarkdownTagBackfill = true
+		} else if err != nil {
+			return fmt.Errorf("drive search rebuild: read search state: %w", err)
+		}
+	}
+
 	// 1. Re-index active non-tool Drive items in bounded batches.
 	var afterID string
 	for {
@@ -447,7 +520,9 @@ func (s *Service) RebuildSearchIndex(ctx context.Context, workspaceID string) er
 		if len(batch) == 0 {
 			break
 		}
+		var mdBackfillIDs []string
 		if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			mdBackfillIDs = nil
 			var extraction driveBodyBatch
 			for _, candidate := range batch {
 				live, err := q.GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
@@ -466,14 +541,29 @@ func (s *Service) RebuildSearchIndex(ctx context.Context, workspaceID string) er
 				if strings.HasPrefix(live.RelPath, ".trash/") || live.Classification == externalTool {
 					continue
 				}
+				beforeText := len(extraction.text)
+				beforePDF := len(extraction.pdf)
 				if err := s.syncDriveFTSItemTx(ctx, q, workspaceID, live.ID, live.Name, live.RelPath, live.Kind, live.Classification,
 					false, true, true, &extraction); err != nil {
 					return err
+				}
+				addedToExtraction := len(extraction.text) > beforeText || len(extraction.pdf) > beforePDF
+				if needsMarkdownTagBackfill && !addedToExtraction && live.Kind == "file" && IsMarkdownName(live.Name) && live.MissingSince == 0 {
+					standalone, err := isStandaloneDriveMarkdownRowTx(ctx, q, live)
+					if err != nil {
+						return err
+					}
+					if standalone {
+						mdBackfillIDs = append(mdBackfillIDs, live.ID)
+					}
 				}
 			}
 			return s.enqueueDriveBodyBatchTx(ctx, q, workspaceID, extraction)
 		}); err != nil {
 			return fmt.Errorf("drive search rebuild: commit active batch: %w", err)
+		}
+		if err := s.backfillStandaloneMarkdownTagsInline(ctx, workspaceID, mdBackfillIDs); err != nil {
+			return fmt.Errorf("drive search rebuild: backfill standalone Markdown tags: %w", err)
 		}
 		afterID = batch[len(batch)-1].ID
 	}
@@ -564,4 +654,118 @@ func (s *Service) RebuildSearchIndex(ctx context.Context, workspaceID string) er
 		}
 		return s.markSearchSchemaCurrentTx(ctx, q, workspaceID)
 	})
+}
+
+// backfillStandaloneMarkdownTagsInline extracts content-sourced Markdown tags
+// for active standalone .md items whose body_text was preserved across a
+// drive_fts schema rebuild so upgraded databases backfill standalone .md tags
+// without discarding or re-extracting existing PDF/text bodies.
+func (s *Service) backfillStandaloneMarkdownTagsInline(ctx context.Context, workspaceID string, itemIDs []string) error {
+	if !s.driveTagsEnabled || len(itemIDs) == 0 {
+		return nil
+	}
+	type mdTagUpdate struct {
+		itemID string
+		tags   []string
+	}
+	updates := make([]mdTagUpdate, 0, len(itemIDs))
+	for _, itemID := range itemIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row, err := s.store.Queries().GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
+			WorkspaceID: workspaceID,
+			ID:          itemID,
+		})
+		if err != nil {
+			continue
+		}
+		if row.SizeBytes == 0 || row.SizeBytes > maxIndexedNoteBytes {
+			updates = append(updates, mdTagUpdate{itemID: row.ID, tags: nil})
+			continue
+		}
+		workCtx, cancel := context.WithTimeout(ctx, searchExtractionLimit)
+		content, err := s.openBrowsableContent(workCtx, workspaceID, row.ID, true)
+		if err != nil {
+			cancel()
+			if errors.Is(err, ErrIndexing) {
+				return ErrIndexing
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "drive search rebuild: skipped standalone Markdown tag backfill", "workspace_id", workspaceID, "item_id", itemID)
+			}
+			continue
+		}
+		if row.LocalVersion != "" && content.ETag != contentETag(row.LocalVersion) {
+			_ = content.Reader.Close()
+			cancel()
+			continue
+		}
+		if content.Size == 0 || content.Size > maxIndexedNoteBytes {
+			_ = content.Reader.Close()
+			cancel()
+			updates = append(updates, mdTagUpdate{itemID: row.ID, tags: nil})
+			continue
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(content.Reader, maxIndexedNoteBytes+1))
+		_ = content.Reader.Close()
+		cancel()
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
+		}
+		var tags []string
+		if int64(len(raw)) <= maxIndexedNoteBytes {
+			tags = parseDriveMarkdownContentTags(raw)
+		}
+		updates = append(updates, mdTagUpdate{itemID: row.ID, tags: tags})
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	var tagChanges []wsync.Change
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		tagChanges = nil
+		nowStr := db.FormatTime(s.clock.Now())
+		for _, u := range updates {
+			live, err := q.GetDriveItemForSearch(ctx, sqlcgen.GetDriveItemForSearchParams{
+				WorkspaceID: workspaceID,
+				ID:          u.itemID,
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			standalone, err := isStandaloneDriveMarkdownRowTx(ctx, q, live)
+			if err != nil {
+				return err
+			}
+			if !standalone {
+				continue
+			}
+			changed, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, live.ID, DriveTagSourceContent, u.tags, nowStr)
+			if err != nil {
+				return err
+			}
+			if changed {
+				change, err := s.appendChange(ctx, q, workspaceID, live.ID, live.ParentID, wsync.OpUpsert)
+				if err != nil {
+					return err
+				}
+				tagChanges = append(tagChanges, change)
+			}
+		}
+		return nil
+	})
+	if err == nil && len(tagChanges) > 0 {
+		s.notifyChanges(tagChanges)
+	}
+	return err
 }

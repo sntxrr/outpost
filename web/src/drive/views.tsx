@@ -12,8 +12,10 @@ import {
   getDateTimePreferences,
   subscribeDateTimePreferences,
 } from '../lib/date-time';
+import type { NoteFolder } from '../notes/api';
 import type { DriveOrder, DriveSort, Item } from './listing';
 import { ShareLinkManager } from './shares';
+import { DriveItemTagEditor } from './tag-picker';
 import { formatSize } from './format-size';
 import { fileKind, fileKindLabel } from './file-kind';
 import { DriveThumbnail } from './thumbnails';
@@ -169,8 +171,8 @@ if (typeof document !== 'undefined') {
   document.addEventListener('keydown', () => { pointerLast = false; }, { capture: true, passive: true });
 }
 
-export function DetailsInspector({ id, userID, item, close, onShare, footer }: {
-  id: string; userID: string; item?: Item; close: () => void; onShare?: (item: Item) => void; footer?: ReactNode;
+export function DetailsInspector({ id, userID, item, noteFolders = [], close, onShare, footer }: {
+  id: string; userID: string; item?: Item; noteFolders?: readonly NoteFolder[]; close: () => void; onShare?: (item: Item) => void; footer?: ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const metadata = useQuery({
@@ -204,6 +206,7 @@ export function DetailsInspector({ id, userID, item, close, onShare, footer }: {
             {item.kind === 'file' && <div><dt>Size</dt><dd>{formatSize(metadata?.size_bytes ?? item.size_bytes)}</dd></div>}
             {item.modified_at && <div><dt>Modified</dt><dd>{modifiedTime(item.modified_at)}</dd></div>}
           </dl>
+          <DriveItemTagEditor userID={userID} item={item} noteFolders={noteFolders} />
           {!item.hidden && (
             <section className="drive-details-shares" aria-label="Share Links">
               <ShareLinkManager userID={userID} item={item} compact openDialog={onShare ? () => onShare(item) : undefined} />

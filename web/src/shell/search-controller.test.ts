@@ -712,4 +712,130 @@ describe('SearchController', () => {
     expect(h.controller.getSnapshot().search).toBe('permit');
     expect(h.controller.getSnapshot().parsed.effectiveScope).toBeUndefined();
   });
+
+  it('commits #tag, -#tag, tag:, and -tag: as #tag pills, pops them on Backspace, ignores #828/#foo!/"#tag", and drives live # autocomplete', () => {
+    const sampleTags = [
+      { path: 'project', count: 3, note_count: 1, task_count: 1, drive_count: 1 },
+      { path: 'project/alpha', count: 2, note_count: 1, task_count: 0, drive_count: 1 },
+      { path: 'archive', count: 1, note_count: 0, task_count: 1, drive_count: 0 },
+    ];
+    const h = createHarness({
+      env: { activePillar: 'drive', locationSearch: {} },
+    });
+
+    h.controller.handleFocusRequest({ scope: null, open: true });
+
+    // 1. Typing bare `#` activates tag autocomplete, marks bareOperatorOnly, and surfaces async suggestions on syncEnvironment.
+    h.controller.handleInputValueChange('#', 'input-change');
+    expect(h.controller.getSnapshot().activeTagQuery).toEqual({
+      prefix: '',
+      negated: false,
+      trigger: 'hash',
+      replaceStart: 0,
+      replaceEnd: 1,
+    });
+    expect(h.controller.getSnapshot().bareOperatorOnly).toBe(true);
+    expect(h.controller.getSnapshot().searching).toBe(false);
+    expect(h.controller.getSnapshot().seeAllPillar).toBeUndefined();
+
+    h.syncEnv({ tagSuggestions: sampleTags });
+    expect(h.controller.getSnapshot().operatorSuggestions.mode).toBe('value');
+    expect(h.controller.getSnapshot().operatorSuggestions.suggestions.map((s) => s.label)).toEqual([
+      '#project',
+      '#project/alpha',
+      '#archive',
+    ]);
+
+    // Selecting `#project` commits a `#project` pill, settles immediately, and keeps the dropdown open.
+    const projectSuggestion = h.controller.getSnapshot().operatorSuggestions.suggestions[0]!;
+    h.controller.handleSelect({
+      id: projectSuggestion.id,
+      label: projectSuggestion.label,
+      kind: 'operator',
+      pillar: projectSuggestion.pillar,
+      icon: ListFilter,
+      operatorSuggestion: projectSuggestion,
+      run: () => {},
+    });
+    expect(h.controller.getSnapshot().filterPills.map((p) => p.label)).toEqual(['#project']);
+    expect(h.controller.getSnapshot().search).toBe('');
+    expect(h.controller.getSnapshot().settledQuery).toBe('#project');
+    expect(h.controller.getSnapshot().open).toBe(true);
+
+    // 2. Typing `-tag:archive` + Space commits a `-#archive` pill, and `tag:project` + Space deduplicates against `#project`.
+    h.controller.handleInputValueChange('-tag:archive', 'input-change');
+    h.controller.handleKeyDown({
+      key: ' ',
+      shiftKey: false,
+      isComposing: false,
+      selectionStart: '-tag:archive'.length,
+      selectionEnd: '-tag:archive'.length,
+      highlightedEntry: null,
+      operatorEntries: [],
+      visibleEntries: [],
+    });
+    expect(h.controller.getSnapshot().filterPills.map((p) => p.label)).toEqual(['#project', '-#archive']);
+    expect(h.controller.getSnapshot().parsed.q).toBe('#project -#archive');
+
+    h.controller.handleInputValueChange('tag:project', 'input-change');
+    h.controller.handleKeyDown({
+      key: ' ',
+      shiftKey: false,
+      isComposing: false,
+      selectionStart: 'tag:project'.length,
+      selectionEnd: 'tag:project'.length,
+      highlightedEntry: null,
+      operatorEntries: [],
+      visibleEntries: [],
+    });
+    expect(h.controller.getSnapshot().filterPills.map((p) => p.label)).toEqual(['#project', '-#archive']);
+
+    // 3. Numeric `#828`, invalid `#foo!`, and quoted `"#tag"` stay plain text even on Space.
+    for (const plain of ['#828', '#foo!', '"#tag"']) {
+      h.controller.handleInputValueChange(plain, 'input-change');
+      const outcome = h.controller.handleKeyDown({
+        key: ' ',
+        shiftKey: false,
+        isComposing: false,
+        selectionStart: plain.length,
+        selectionEnd: plain.length,
+        highlightedEntry: null,
+        operatorEntries: [],
+        visibleEntries: [],
+      });
+      expect(outcome.preventDefault).toBe(false);
+    }
+    expect(h.controller.getSnapshot().filterPills.map((p) => p.label)).toEqual(['#project', '-#archive']);
+
+    // 4. Backspace pops committed tag pills right-to-left.
+    h.controller.handleInputValueChange('', 'input-change');
+    h.controller.handleKeyDown({
+      key: 'Backspace',
+      shiftKey: false,
+      isComposing: false,
+      selectionStart: 0,
+      selectionEnd: 0,
+      highlightedEntry: null,
+      operatorEntries: [],
+      visibleEntries: [],
+    });
+    expect(h.controller.getSnapshot().filterPills.map((p) => p.label)).toEqual(['#project']);
+    h.controller.handleKeyDown({
+      key: 'Backspace',
+      shiftKey: false,
+      isComposing: false,
+      selectionStart: 0,
+      selectionEnd: 0,
+      highlightedEntry: null,
+      operatorEntries: [],
+      visibleEntries: [],
+    });
+    expect(h.controller.getSnapshot().filterPills).toEqual([]);
+
+    // 5. Typing `in:drive #project ` scopes to Drive and commits `#project` pill.
+    h.controller.handleInputValueChange('in:drive #project ', 'input-change');
+    expect(h.controller.getSnapshot().scope).toBe('drive');
+    expect(h.controller.getSnapshot().filterPills.map((p) => p.label)).toEqual(['#project']);
+    expect(h.controller.getSnapshot().search).toBe('');
+  });
 });

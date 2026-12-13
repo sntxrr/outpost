@@ -375,6 +375,181 @@ func TestUnifiedSearchHTTP(t *testing.T) {
 		resp, raw = doJSONReq(t, f.ti, http.MethodGet, "/api/v1/admin/search?q=compass", nil, f.adminCookie, nil)
 		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
 	})
+
+	t.Run("universal_tag_search_and_in_app_scoping", func(t *testing.T) {
+		// Seed across all 6 pillars with a shared tag/term ("kestrel", "#project-x") plus
+		// plain-text fallback markers (#828, #foo!, "#project-x").
+		projNote := createNoteHTTP(t, f, map[string]any{
+			"name":    "KestrelNote.md",
+			"content": "# Kestrel Plan\n\n#project-x/alpha #828 `#foo!` `\"#project-x\"` kestrel note body.\n",
+		}, nil)
+		archNote := createNoteHTTP(t, f, map[string]any{
+			"name":    "KestrelArchivedNote.md",
+			"content": "# Kestrel Old\n\n#archive kestrel old note.\n",
+		}, nil)
+		projFile := successfulUpload(t, f, "", "kestrel-brief.txt", []byte("kestrel #828 #foo! \"#project-x\" kestrelprojbodyready file body"), nil).Item
+		setDriveItemTagsHTTP(t, f, f.aliceCookie, projFile.ID, []string{"project-x", "shared-doc"}, false)
+		waitForDriveBodyHit(t, f, "kestrelprojbodyready", projFile.ID)
+
+		archFile := successfulUpload(t, f, "", "kestrel-old.txt", []byte("kestrel archived kestrelarchbodyready file body"), nil).Item
+		setDriveItemTagsHTTP(t, f, f.aliceCookie, archFile.ID, []string{"archive"}, false)
+		waitForDriveBodyHit(t, f, "kestrelarchbodyready", archFile.ID)
+
+		trashedFile := successfulUpload(t, f, "", "kestrel-trash.txt", []byte("trashed kestrel"), nil).Item
+		setDriveItemTagsHTTP(t, f, f.aliceCookie, trashedFile.ID, []string{"trashed-proj"}, false)
+		trashDriveSelection(t, f, trashedFile.ID)
+
+		projTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+			"title":       "Kestrel task #828 #foo!",
+			"description": `Literal "#project-x" description.`,
+			"tags":        []string{"project-x/beta"},
+		})
+		archTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+			"title": "Kestrel archived task",
+			"tags":  []string{"archive", "arch-proj"},
+		})
+		resp, raw := doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath+"/"+archTask.ID+"/archive", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+		// Mail message in account named "Unified Mail" containing literal "#project-x", "#828", "#foo!", "kestrel".
+		mailIDs := seedUnifiedSearchMailAccountAndMessages(t, f.ti, f.alice.WorkspaceID, "workmail@example.test", []struct {
+			subject string
+			body    string
+		}{
+			{subject: "Kestrel #project-x update #828", body: `Notes on #project-x, "#project-x", #828, #foo!, and kestrel.`},
+		})
+		mailID := mailIDs[0]
+
+		book := groupBook(t, f, "Kestrel Contacts")
+		contactID, _ := groupContact(t, f, book, "Kestrel #project-x #828 #foo! Contact")
+		cal := createCalendarHTTP(t, f)
+		event := createCalendarEventHTTP(t, f, map[string]string{
+			"calendar_id": cal.ID,
+			"start":       "2027-04-10",
+			"summary":     "Kestrel #project-x #828 #foo! Event",
+		}, "")
+
+		// 1. Unscoped #tag and tag: restrict fan-out strictly to Notes, Tasks, and Drive
+		//    (zero Mail, Calendar, or Contacts hits), preserve Note/Drive dedupe, and populate tags[].
+		for _, q := range []string{"#project-x", "tag:project-x"} {
+			got := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {q}})
+			if len(got.Mail) != 0 || len(got.Calendar) != 0 || len(got.Contacts) != 0 {
+				t.Fatalf("unscoped %q leaked non-tag pillars: mail=%d cal=%d contacts=%d", q, len(got.Mail), len(got.Calendar), len(got.Contacts))
+			}
+			if len(got.Notes) != 1 || got.Notes[0].ID != projNote.ID || !slices.Equal(got.Notes[0].Tags, []string{"project-x/alpha"}) {
+				t.Fatalf("unscoped %q notes = %+v, want %s with [project-x/alpha]", q, got.Notes, projNote.ID)
+			}
+			if len(got.Drive) != 1 || got.Drive[0].ID != projFile.ID || !slices.Equal(got.Drive[0].Tags, []string{"project-x", "shared-doc"}) {
+				t.Fatalf("unscoped %q drive = %+v, want %s with [project-x shared-doc]", q, got.Drive, projFile.ID)
+			}
+			if len(got.Tasks) != 1 || got.Tasks[0].ID != projTask.ID || !slices.Equal(got.Tasks[0].Tags, []string{"project-x/beta"}) {
+				t.Fatalf("unscoped %q tasks = %+v, want %s with [project-x/beta]", q, got.Tasks, projTask.ID)
+			}
+		}
+
+		// 2. Unscoped negative-only tag filter (-#archive / -tag:archive) also restricts fan-out
+		//    to Notes, Tasks, and Drive AND preserves Note Folder .md ownership so the #archive Note
+		//    never leaks into Drive hits.
+		for _, q := range []string{"-#archive kestrel", "-tag:archive kestrel"} {
+			got := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {q}})
+			if len(got.Mail) != 0 || len(got.Calendar) != 0 || len(got.Contacts) != 0 {
+				t.Fatalf("unscoped %q leaked non-tag pillars: mail=%d cal=%d contacts=%d", q, len(got.Mail), len(got.Calendar), len(got.Contacts))
+			}
+			if len(got.Notes) != 1 || got.Notes[0].ID != projNote.ID {
+				t.Fatalf("unscoped %q notes = %+v, want only %s (excluding %s)", q, got.Notes, projNote.ID, archNote.ID)
+			}
+			if len(got.Drive) != 1 || got.Drive[0].ID != projFile.ID {
+				t.Fatalf("unscoped %q drive = %+v, want only %s (excluding %s and Note Folder .md %s)", q, got.Drive, projFile.ID, archFile.ID, archNote.ID)
+			}
+			if len(got.Tasks) != 1 || got.Tasks[0].ID != projTask.ID {
+				t.Fatalf("unscoped %q tasks = %+v, want only %s", q, got.Tasks, projTask.ID)
+			}
+		}
+
+		// 3. Leading in:<app> scope tokens (including in:email alias and bare-number Task pinning).
+		inNotes := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:notes #project-x"}})
+		if len(inNotes.Notes) != 1 || inNotes.Notes[0].ID != projNote.ID || len(inNotes.Drive)+len(inNotes.Tasks)+len(inNotes.Mail)+len(inNotes.Calendar)+len(inNotes.Contacts) != 0 {
+			t.Fatalf("in:notes #project-x = %+v", inNotes)
+		}
+		inDrive := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"In:Drive #project-x"}})
+		if len(inDrive.Drive) != 1 || inDrive.Drive[0].ID != projFile.ID || len(inDrive.Notes)+len(inDrive.Tasks)+len(inDrive.Mail)+len(inDrive.Calendar)+len(inDrive.Contacts) != 0 {
+			t.Fatalf("in:drive #project-x = %+v", inDrive)
+		}
+		inTasks := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:tasks #project-x"}})
+		if len(inTasks.Tasks) != 1 || inTasks.Tasks[0].ID != projTask.ID || len(inTasks.Notes)+len(inTasks.Drive)+len(inTasks.Mail)+len(inTasks.Calendar)+len(inTasks.Contacts) != 0 {
+			t.Fatalf("in:tasks #project-x = %+v", inTasks)
+		}
+		inTasksPin := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {fmt.Sprintf("in:tasks %d", projTask.TaskNumber)}})
+		if len(inTasksPin.Tasks) == 0 || inTasksPin.Tasks[0].ID != projTask.ID || !inTasksPin.Tasks[0].Pinned {
+			t.Fatalf("in:tasks <number> should pin task %s, got %+v", projTask.Ref, inTasksPin.Tasks)
+		}
+		for _, q := range []string{"in:mail #project-x", "in:email #project-x"} {
+			inMail := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {q}})
+			if len(inMail.Mail) != 1 || inMail.Mail[0].ID != mailID || len(inMail.Notes)+len(inMail.Drive)+len(inMail.Tasks)+len(inMail.Calendar)+len(inMail.Contacts) != 0 {
+				t.Fatalf("%q = %+v, want only mail %s", q, inMail, mailID)
+			}
+		}
+		kindsMail := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"#project-x"}, "kinds": {"email"}})
+		if len(kindsMail.Mail) != 1 || kindsMail.Mail[0].ID != mailID {
+			t.Fatalf("kinds=email #project-x = %+v, want mail %s", kindsMail, mailID)
+		}
+		inCal := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:calendar #project-x"}})
+		if len(inCal.Calendar) != 1 || inCal.Calendar[0].ID != event.ID || len(inCal.Notes)+len(inCal.Drive)+len(inCal.Tasks)+len(inCal.Mail)+len(inCal.Contacts) != 0 {
+			t.Fatalf("in:calendar #project-x = %+v, want only event %s", inCal, event.ID)
+		}
+		inContacts := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:contacts #project-x"}})
+		if len(inContacts.Contacts) != 1 || inContacts.Contacts[0].ID != contactID || len(inContacts.Notes)+len(inContacts.Drive)+len(inContacts.Tasks)+len(inContacts.Mail)+len(inContacts.Calendar) != 0 {
+			t.Fatalf("in:contacts #project-x = %+v, want only contact %s", inContacts, contactID)
+		}
+		for _, emptyScope := range []string{"in:mail", "in:email ", "in:drive", "in:notes", "in:calendar", "in:contacts", "in:tasks"} {
+			got := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {emptyScope}})
+			if len(got.Notes)+len(got.Drive)+len(got.Tasks)+len(got.Mail)+len(got.Calendar)+len(got.Contacts) != 0 {
+				t.Fatalf("empty scope %q should return empty arrays, got %+v", emptyScope, got)
+			}
+		}
+
+		// 4. Non-app in: operators (in:trash, in:archive, in:anywhere, Mail in:<account>) keep working untouched.
+		inTrash := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:trash #trashed-proj"}})
+		if len(inTrash.Drive) != 1 || inTrash.Drive[0].ID != trashedFile.ID {
+			t.Fatalf("in:trash #trashed-proj drive = %+v, want %s", inTrash.Drive, trashedFile.ID)
+		}
+		inDriveTrash := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:drive in:trash #trashed-proj"}})
+		if len(inDriveTrash.Drive) != 1 || inDriveTrash.Drive[0].ID != trashedFile.ID {
+			t.Fatalf("in:drive in:trash #trashed-proj drive = %+v, want %s", inDriveTrash.Drive, trashedFile.ID)
+		}
+		inArchive := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:archive #arch-proj"}})
+		if len(inArchive.Tasks) != 1 || inArchive.Tasks[0].ID != archTask.ID {
+			t.Fatalf("in:archive #arch-proj tasks = %+v, want %s", inArchive.Tasks, archTask.ID)
+		}
+		inTasksArchive := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:tasks in:archive #arch-proj"}})
+		if len(inTasksArchive.Tasks) != 1 || inTasksArchive.Tasks[0].ID != archTask.ID {
+			t.Fatalf("in:tasks in:archive #arch-proj tasks = %+v, want %s", inTasksArchive.Tasks, archTask.ID)
+		}
+		inAnywhere := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"in:anywhere kestrel"}})
+		if len(inAnywhere.Mail) != 1 || inAnywhere.Mail[0].ID != mailID {
+			t.Fatalf("in:anywhere kestrel mail = %+v, want %s", inAnywhere.Mail, mailID)
+		}
+		for _, acctQ := range []string{"in:workmail@example.test kestrel", "in:mail in:workmail@example.test kestrel"} {
+			inAcct := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {acctQ}})
+			if len(inAcct.Mail) != 1 || inAcct.Mail[0].ID != mailID {
+				t.Fatalf("%q mail = %+v, want %s", acctQ, inAcct.Mail, mailID)
+			}
+		}
+
+		// 5. Plain-text fallback tokens (#828, #foo!, "#project-x") stay plain text across ALL pillars (no 422).
+		for _, plainQ := range []string{"#828", "#foo!"} {
+			plain := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {plainQ}})
+			if len(plain.Notes) == 0 || len(plain.Drive) == 0 || len(plain.Tasks) == 0 || len(plain.Mail) == 0 || len(plain.Calendar) == 0 || len(plain.Contacts) == 0 {
+				t.Fatalf("plain-text fallback %q should fan out to all 6 pillars, got notes=%d drive=%d tasks=%d mail=%d cal=%d contacts=%d",
+					plainQ, len(plain.Notes), len(plain.Drive), len(plain.Tasks), len(plain.Mail), len(plain.Calendar), len(plain.Contacts))
+			}
+		}
+		quotedHash := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {`"#project-x"`}})
+		if len(quotedHash.Notes) == 0 || len(quotedHash.Drive) == 0 || len(quotedHash.Tasks) == 0 || len(quotedHash.Mail) == 0 {
+			t.Fatalf(`quoted "#project-x" should fan out as plain text across pillars, got notes=%d drive=%d tasks=%d mail=%d`,
+				len(quotedHash.Notes), len(quotedHash.Drive), len(quotedHash.Tasks), len(quotedHash.Mail))
+		}
+	})
 }
 
 func waitAppItemEmbedded(t *testing.T, ti *testutil.TestInstance, indexID int64, wsID string, kind embeddings.ItemKind, itemID string) {
@@ -631,17 +806,47 @@ func TestUnifiedSearchHybridSingleEmbedFallbackAndIsolation(t *testing.T) {
 		t.Fatalf("expected non-null empty spans array in JSON response: %s", string(raw))
 	}
 
-	// 2. 3-character threshold & operator-only queries skip embedding completely (0 calls).
+	// 2. 3-character threshold & operator-only/pure-#tag queries skip embedding completely (0 calls).
 	beforeCalls = embedHandler.callCount()
 	shortRes := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"ri"}})
 	if len(shortRes.Notes) == 0 || len(shortRes.Drive) == 0 || len(shortRes.Mail) == 0 {
 		t.Fatalf("2-char FTS search expected hits across all three Apps, got %+v", shortRes)
 	}
-	for _, skipQuery := range []string{"a b", "tag:cli", "from:steve"} {
-		_ = searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {skipQuery}})
+	for _, skipQuery := range []string{"a b", "tag:cli", "#cli", "-#archive", "from:steve"} {
+		res := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {skipQuery}})
+		if skipQuery == "#cli" {
+			if len(res.Notes) != 1 || res.Notes[0].ID != exactNote.ID || !slices.Equal(res.Notes[0].Tags, []string{"cli"}) {
+				t.Fatalf("pure #cli unified Notes = %+v, want %s with [cli]", res.Notes, exactNote.ID)
+			}
+			if len(res.Mail) != 0 {
+				t.Fatalf("pure #cli unified search should not fan out to Mail: %+v", res.Mail)
+			}
+		}
 	}
 	if got := embedHandler.callCount() - beforeCalls; got != 0 {
-		t.Fatalf("sub-threshold and operator-only queries made %d embed calls, want 0", got)
+		t.Fatalf("sub-threshold and operator-only/#tag-only queries made %d embed calls, want 0", got)
+	}
+
+	// 2b. Mixed "#cli <free text>" embeds ONLY the free-text words ONCE, filters Notes/Drive hybrid RRF
+	//     candidates by #cli, populates structured tags[], and excludes Mail.
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, semFile.ID, []string{"cli"}, false)
+	beforeCalls = embedHandler.callCount()
+	beforeExact := embedHandler.exactInputCount(query)
+	mixedTagRes := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"#cli " + query}})
+	if got := embedHandler.callCount() - beforeCalls; got != 1 {
+		t.Fatalf("mixed #cli unified search embed calls = %d, want 1", got)
+	}
+	if got := embedHandler.exactInputCount(query) - beforeExact; got != 1 {
+		t.Fatalf("mixed #cli unified search should embed only %q (not #cli)", query)
+	}
+	if len(mixedTagRes.Mail) != 0 {
+		t.Fatalf("mixed #cli unified search should not fan out to Mail: %+v", mixedTagRes.Mail)
+	}
+	if len(mixedTagRes.Notes) != 1 || mixedTagRes.Notes[0].ID != exactNote.ID || !slices.Equal(mixedTagRes.Notes[0].Tags, []string{"cli"}) {
+		t.Fatalf("mixed #cli unified Notes = %+v, want only %s with [cli]", mixedTagRes.Notes, exactNote.ID)
+	}
+	if len(mixedTagRes.Drive) != 1 || mixedTagRes.Drive[0].ID != semFile.ID || !slices.Equal(mixedTagRes.Drive[0].Tags, []string{"cli"}) {
+		t.Fatalf("mixed #cli unified Drive = %+v, want only semantic hit %s with [cli]", mixedTagRes.Drive, semFile.ID)
 	}
 
 	// 3. HTTP 500 failure dedupe: embeds at most ONCE (zero retries across Notes, Drive, Email)

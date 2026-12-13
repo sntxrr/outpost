@@ -7,6 +7,7 @@ export interface TasksSearch {
 }
 
 const MAX_TAG_BYTES = 256;
+const MAX_TASKS_SEARCH_TAGS = 20;
 const TAG_SEGMENT_RE = /^[\p{L}\p{M}\p{N}_-]+$/u;
 const TAG_NON_DIGIT_RE = /[^\p{N}/]/u;
 const utf8Encoder = new TextEncoder();
@@ -41,7 +42,10 @@ export function validateTasksSearch(search: Record<string, unknown>): TasksSearc
   for (const item of rawTags) {
     if (typeof item !== 'string') continue;
     const norm = normalizeSearchTag(item);
-    if (norm && !tags.includes(norm)) tags.push(norm);
+    if (norm && !tags.includes(norm)) {
+      tags.push(norm);
+      if (tags.length >= MAX_TASKS_SEARCH_TAGS) break;
+    }
   }
   return {
     ...(view ? { view } : {}),

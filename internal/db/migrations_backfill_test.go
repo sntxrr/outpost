@@ -16,6 +16,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
+	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 )
 
@@ -851,6 +852,96 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	if bfState.Status != "pending" {
 		t.Fatalf("mail_html_text_backfill populated status = %q, want pending", bfState.Status)
+	}
+	_ = s.Close()
+
+	// -------------------------------------------------------------------------
+	// 28. drive_fts_tags: copy-forward rebuild appends tags as the last column
+	//     without losing existing body_text, rowids, or column indices.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("drive_fts_tags")
+	ftsTestWSToken := fts.WorkspaceToken(wsID)
+	const (
+		ftsFileRowID   = 4101
+		ftsMDRowID     = 4102
+		ftsFolderRowID = 4103
+	)
+	mustExec(s, `INSERT INTO drive_items (id, workspace_id, rel_path, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write) VALUES
+		('drv_md1', ?, 'Files/legacy-guide.md', 'legacy-guide.md', 'file', 64, 2, 'visible', 1, 0),
+		('drv_dir1', ?, 'Files', 'Files', 'folder', 0, 2, 'visible', 1, 0)`, wsID, wsID)
+	mustExec(s, `INSERT INTO drive_fts_entries (fts_rowid, workspace_id, item_id) VALUES
+		(?, ?, 'drv_file1'),
+		(?, ?, 'drv_md1'),
+		(?, ?, 'drv_dir1')`,
+		ftsFileRowID, wsID, ftsMDRowID, wsID, ftsFolderRowID, wsID)
+	mustExec(s, `INSERT INTO drive_fts (rowid, ws_token, item_id, name, rel_path, extension, media_category, body_text) VALUES
+		(?, ?, 'drv_file1', 'a.txt', 'Files/a.txt', 'txt', 'text', 'PreservedCopyForwardBody9012 quarterly ledger'),
+		(?, ?, 'drv_md1', 'legacy-guide.md', 'Files/legacy-guide.md', 'md', 'markdown text', 'Standalone markdown body LegacyGuideToken9012'),
+		(?, ?, 'drv_dir1', 'Files', 'Files', '', 'folder', NULL)`,
+		ftsFileRowID, ftsTestWSToken,
+		ftsMDRowID, ftsTestWSToken,
+		ftsFolderRowID, ftsTestWSToken)
+	mustExec(s, `INSERT INTO drive_search_state (workspace_id, schema_version, rebuilt_at) VALUES (?, 4, 1700000000)`, wsID)
+	_ = s.Close()
+
+	s = migrateThrough("drive_fts_tags")
+	// Verify tags is the last column (cid 7) so highlight(2), highlight(3), and snippet(6) stay intact.
+	colRows, err := s.Reader().QueryContext(ctx, `SELECT name FROM pragma_table_info('drive_fts')`)
+	if err != nil {
+		t.Fatalf("drive_fts_tags pragma_table_info: %v", err)
+	}
+	var ftsCols []string
+	for colRows.Next() {
+		var colName string
+		if err := colRows.Scan(&colName); err != nil {
+			_ = colRows.Close()
+			t.Fatal(err)
+		}
+		ftsCols = append(ftsCols, colName)
+	}
+	_ = colRows.Close()
+	wantCols := []string{"ws_token", "item_id", "name", "rel_path", "extension", "media_category", "body_text", "tags"}
+	if strings.Join(ftsCols, ",") != strings.Join(wantCols, ",") {
+		t.Fatalf("drive_fts_tags columns = %v, want %v", ftsCols, wantCols)
+	}
+
+	var gotRowID int64
+	var gotItemID, gotBody, gotTags, gotHLName, gotSnippet string
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT rowid, item_id, body_text, tags,
+		        highlight(drive_fts, 2, '[', ']'),
+		        snippet(drive_fts, 6, '[', ']', '...', 12)
+		 FROM drive_fts
+		 WHERE drive_fts MATCH 'PreservedCopyForwardBody9012'`,
+	).Scan(&gotRowID, &gotItemID, &gotBody, &gotTags, &gotHLName, &gotSnippet); err != nil {
+		t.Fatalf("drive_fts_tags query preserved body_text: %v", err)
+	}
+	if gotRowID != ftsFileRowID || gotItemID != "drv_file1" || gotTags != "" ||
+		!strings.Contains(gotBody, "PreservedCopyForwardBody9012") ||
+		gotHLName != "a.txt" || !strings.Contains(gotSnippet, "[PreservedCopyForwardBody9012]") {
+		t.Fatalf("drive_fts_tags preserved row = (rowid=%d item=%q body=%q tags=%q hl=%q snip=%q)",
+			gotRowID, gotItemID, gotBody, gotTags, gotHLName, gotSnippet)
+	}
+
+	var mdRowID int64
+	var mdBody, mdTags string
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT rowid, body_text, tags FROM drive_fts WHERE drive_fts MATCH 'LegacyGuideToken9012'`,
+	).Scan(&mdRowID, &mdBody, &mdTags); err != nil || mdRowID != ftsMDRowID || mdTags != "" || !strings.Contains(mdBody, "LegacyGuideToken9012") {
+		t.Fatalf("drive_fts_tags preserved md row = (rowid=%d body=%q tags=%q err=%v)", mdRowID, mdBody, mdTags, err)
+	}
+
+	var dirBodyNull bool
+	var dirTags string
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT body_text IS NULL, tags FROM drive_fts WHERE rowid = ?`, ftsFolderRowID,
+	).Scan(&dirBodyNull, &dirTags); err != nil || !dirBodyNull || dirTags != "" {
+		t.Fatalf("drive_fts_tags preserved NULL body row = (isNull=%v tags=%q err=%v)", dirBodyNull, dirTags, err)
+	}
+
+	var schemaVer int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT schema_version FROM drive_search_state WHERE workspace_id = ?`, wsID).Scan(&schemaVer); err != nil || schemaVer != 4 {
+		t.Fatalf("drive_fts_tags schema_version = (%d, %v), want 4 so startup triggers background rebuild", schemaVer, err)
 	}
 	_ = s.Close()
 

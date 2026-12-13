@@ -803,6 +803,9 @@ func TestMailHybridSearchZeroOverheadOffPaths(t *testing.T) {
 			"go",        // < 3 chars
 			"from:a go", // operator + < 3 chars
 			"tag:work",  // shared Note filter stripped by ExtractPositiveFreeText
+			"#work",     // shared bare #tag shorthand stripped by ExtractPositiveFreeText
+			"-#archive", // shared negated -#tag shorthand stripped by ExtractPositiveFreeText
+			"#work/q2",  // nested bare #tag shorthand stripped by ExtractPositiveFreeText
 			"status = done",
 		} {
 			res, err := hf.svc.Search(t.Context(), hf.ws, SearchParams{Query: q, Limit: 1})
@@ -817,6 +820,53 @@ func TestMailHybridSearchZeroOverheadOffPaths(t *testing.T) {
 			t.Fatalf("operator-only/short queries made %d embed calls, want 0", calls)
 		}
 
+		// Regression check: Mail still searches #work as plain FTS text without embedding,
+		// embeds only free text on mixed "#work tooling", and keeps numeric #828, invalid
+		// #foo!, and quoted "#work" intact for hybrid embedding.
+		mailHashMsg := hf.seedMessage(hf.ws, hybridSeedMsg{
+			accountID:   acct,
+			folderID:    inbox,
+			subject:     "Issue #828 and #work update",
+			fromName:    "Samira",
+			fromAddress: "samira@studio.example",
+			body:        "Discussing #work tooling, #828, and #foo! in plain email.",
+		})
+		hashOnlyRes, err := hf.svc.Search(t.Context(), hf.ws, SearchParams{Query: "#work", Limit: 5})
+		if err != nil {
+			t.Fatalf("Search(#work): %v", err)
+		}
+		if hashOnlyRes.TotalCount != 1 || len(hashOnlyRes.Items) != 1 || hashOnlyRes.Items[0].ID != mailHashMsg {
+			t.Fatalf("Mail FTS Search(#work) = %+v, want %s", hashOnlyRes, mailHashMsg)
+		}
+		if calls := hf.embedSrv.callCount(); calls != 0 {
+			t.Fatalf("Mail Search(#work) made %d embed calls, want 0", calls)
+		}
+
+		mixedRes, err := hf.svc.Search(t.Context(), hf.ws, SearchParams{Query: "#work tooling", Limit: 5})
+		if err != nil {
+			t.Fatalf("Search(#work tooling): %v", err)
+		}
+		if mixedRes.TotalCount != 1 || len(mixedRes.Items) != 1 || mixedRes.Items[0].ID != mailHashMsg {
+			t.Fatalf("Mail Search(#work tooling) = %+v, want %s", mixedRes, mailHashMsg)
+		}
+		if calls := hf.embedSrv.callCount(); calls != 1 {
+			t.Fatalf("Mail Search(#work tooling) embed calls = %d, want 1", calls)
+		}
+		for _, plainHashQ := range []string{"#828", "#foo!", `"#work"`} {
+			before := hf.embedSrv.callCount()
+			res, err := hf.svc.Search(t.Context(), hf.ws, SearchParams{Query: plainHashQ, Limit: 5})
+			if err != nil {
+				t.Fatalf("Search(%q): %v", plainHashQ, err)
+			}
+			if res.TotalCount == 0 || len(res.Items) == 0 || res.Items[0].ID != mailHashMsg {
+				t.Fatalf("Mail Search(%q) = %+v, want %s", plainHashQ, res, mailHashMsg)
+			}
+			if gotCalls := hf.embedSrv.callCount() - before; gotCalls != 1 {
+				t.Fatalf("Mail Search(%q) embed calls = %d, want 1 (plain text kept intact)", plainHashQ, gotCalls)
+			}
+		}
+		beforeDropCalls := hf.embedSrv.callCount()
+
 		// Drop active index -> enabled install with no active index stays on zero-overhead FTS5 path.
 		if err := hf.embSvc.Store().DropIndex(t.Context(), hf.idx.ID); err != nil {
 			t.Fatalf("DropIndex: %v", err)
@@ -825,10 +875,10 @@ func TestMailHybridSearchZeroOverheadOffPaths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Search without active index: %v", err)
 		}
-		if res.TotalCount != 1 || len(res.Items) != 1 {
-			t.Fatalf("Search without active index = %+v, want 1 FTS hit", res)
+		if res.TotalCount != 2 || len(res.Items) != 1 {
+			t.Fatalf("Search without active index = %+v, want 2 total FTS hits (limit 1)", res)
 		}
-		if calls := hf.embedSrv.callCount(); calls != 0 {
+		if calls := hf.embedSrv.callCount() - beforeDropCalls; calls != 0 {
 			t.Fatalf("missing active index made %d embed calls, want 0", calls)
 		}
 	})

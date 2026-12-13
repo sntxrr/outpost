@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 )
 
@@ -48,9 +49,12 @@ func TestFileExtensionAndMediaClassification(t *testing.T) {
 func TestParseSearchQueryOperatorsAndSafety(t *testing.T) {
 	t.Parallel()
 
-	parsed := parseSearchQuery(SearchOptions{
+	parsed, err := parseSearchQuery(SearchOptions{
 		Query: `"annual budget" café -draft -"old copy" type:pdf -type:archive ext:.txt -ext:log folder:"Files/Q1 Reports" -folder:Archive in:trash include:hidden is:starred`,
 	})
+	if err != nil {
+		t.Fatalf("parseSearchQuery: %v", err)
+	}
 	if len(parsed.positiveTerms) != 2 || !parsed.positiveTerms[0].Phrase || !slices.Equal(parsed.positiveTerms[0].Tokens, []string{"annual", "budget"}) {
 		t.Fatalf("unexpected positive terms: %+v", parsed.positiveTerms)
 	}
@@ -88,7 +92,10 @@ func TestParseSearchQueryOperatorsAndSafety(t *testing.T) {
 		`item_id:itm_123`,
 	}
 	for _, raw := range adversarial {
-		q := parseSearchQuery(SearchOptions{Query: raw})
+		q, err := parseSearchQuery(SearchOptions{Query: raw})
+		if err != nil {
+			t.Fatalf("parseSearchQuery(%q): %v", raw, err)
+		}
 		match := buildDriveFTSMatch(wsToken, q)
 		if !strings.Contains(match, "ws_token : "+wsToken) {
 			t.Fatalf("query %q produced MATCH without ws_token guard: %q", raw, match)
@@ -98,6 +105,142 @@ func TestParseSearchQueryOperatorsAndSafety(t *testing.T) {
 		if strings.Contains(withoutPrefix, "ws_token :") || strings.Contains(withoutPrefix, "ws_token:") {
 			t.Fatalf("query %q allowed user text to target ws_token: %q", raw, match)
 		}
+	}
+}
+
+func TestParseSearchQueryTagsShorthandAndFreeText(t *testing.T) {
+	t.Parallel()
+
+	// Combined (pillA OR pillB) AND #urgent -#archive with tag: alias and free text.
+	parsed, err := parseSearchQuery(SearchOptions{
+		Tags:  []string{"#PillB", "pillA", "pilla"},
+		Query: `#Urgent tag:Work/Q2 -#Archive -tag:Old budget report`,
+	})
+	if err != nil {
+		t.Fatalf("parseSearchQuery combined: %v", err)
+	}
+	if !slices.Equal(parsed.anyTags, []string{"pilla", "pillb"}) {
+		t.Fatalf("anyTags = %v, want [pilla pillb]", parsed.anyTags)
+	}
+	if !slices.Equal(parsed.includeTags, []string{"urgent", "work/q2"}) {
+		t.Fatalf("includeTags = %v, want [urgent work/q2]", parsed.includeTags)
+	}
+	if !slices.Equal(parsed.excludeTags, []string{"archive", "old"}) {
+		t.Fatalf("excludeTags = %v, want [archive old]", parsed.excludeTags)
+	}
+	if got := embeddings.ExtractPositiveFreeText(`#Urgent tag:Work/Q2 -#Archive -tag:Old budget report`); got != "budget report" {
+		t.Fatalf("ExtractPositiveFreeText() = %q, want %q", got, "budget report")
+	}
+	if got := embeddings.ExtractPositiveFreeText(`from:alice tag:foo! #urgent annual money outlook`); got != "annual money outlook" {
+		t.Fatalf("ExtractPositiveFreeText(operators + tag) = %q, want %q", got, "annual money outlook")
+	}
+	if !parsed.hasUserFilter {
+		t.Fatal("expected hasUserFilter=true")
+	}
+
+	// Pure tag query yields empty freeText so semantic embedding calls are skipped.
+	pureTag, err := parseSearchQuery(SearchOptions{
+		Tags:  []string{"pillA", "pillB"},
+		Query: `#urgent -#archived tag:finance`,
+	})
+	if err != nil {
+		t.Fatalf("parseSearchQuery pureTag: %v", err)
+	}
+	if len(pureTag.positiveTerms) != 0 || embeddings.ExtractPositiveFreeText(`#urgent -#archived tag:finance`) != "" {
+		t.Fatalf("pure tag query leaked free text: terms=%+v", pureTag.positiveTerms)
+	}
+	if !pureTag.hasUserFilter {
+		t.Fatal("expected hasUserFilter=true for pure tag query")
+	}
+
+	// #foo!, #828, "#tag", ##heading, and --#urgent stay plain text without error.
+	for _, tc := range []struct {
+		name         string
+		query        string
+		wantPositive [][]string
+		wantExcluded [][]string
+		wantFreeText string
+	}{
+		{
+			name:         "invalid_punct_tag",
+			query:        `#foo!`,
+			wantPositive: [][]string{{"foo"}},
+			wantFreeText: "#foo!",
+		},
+		{
+			name:         "numeric_tag",
+			query:        `#828`,
+			wantPositive: [][]string{{"828"}},
+			wantFreeText: "#828",
+		},
+		{
+			name:         "quoted_hash_tag",
+			query:        `"#tag"`,
+			wantPositive: [][]string{{"tag"}},
+			wantFreeText: "#tag",
+		},
+		{
+			name:         "double_hash_heading",
+			query:        `##heading`,
+			wantPositive: [][]string{{"heading"}},
+			wantFreeText: "##heading",
+		},
+		{
+			name:         "double_minus_hash",
+			query:        `--#urgent`,
+			wantExcluded: [][]string{{"urgent"}},
+			wantFreeText: "",
+		},
+		{
+			name:         "negated_numeric",
+			query:        `-#828`,
+			wantExcluded: [][]string{{"828"}},
+			wantFreeText: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := parseSearchQuery(SearchOptions{Query: tc.query})
+			if err != nil {
+				t.Fatalf("parseSearchQuery(%q) returned unexpected error: %v", tc.query, err)
+			}
+			if len(q.includeTags) != 0 || len(q.excludeTags) != 0 {
+				t.Fatalf("parseSearchQuery(%q) parsed tags +%v -%v, want none", tc.query, q.includeTags, q.excludeTags)
+			}
+			if len(q.positiveTerms) != len(tc.wantPositive) {
+				t.Fatalf("parseSearchQuery(%q) positiveTerms = %+v, want %v", tc.query, q.positiveTerms, tc.wantPositive)
+			}
+			for i, want := range tc.wantPositive {
+				if !slices.Equal(q.positiveTerms[i].Tokens, want) {
+					t.Fatalf("positiveTerms[%d] = %v, want %v", i, q.positiveTerms[i].Tokens, want)
+				}
+			}
+			if len(q.excludedTerms) != len(tc.wantExcluded) {
+				t.Fatalf("parseSearchQuery(%q) excludedTerms = %+v, want %v", tc.query, q.excludedTerms, tc.wantExcluded)
+			}
+			for i, want := range tc.wantExcluded {
+				if !slices.Equal(q.excludedTerms[i].Tokens, want) {
+					t.Fatalf("excludedTerms[%d] = %v, want %v", i, q.excludedTerms[i].Tokens, want)
+				}
+			}
+			if got := embeddings.ExtractPositiveFreeText(tc.query); got != tc.wantFreeText {
+				t.Fatalf("ExtractPositiveFreeText(%q) = %q, want %q", tc.query, got, tc.wantFreeText)
+			}
+		})
+	}
+
+	// Repeatable tag query parameters reject invalid tags and >20 tags.
+	if _, err := parseSearchQuery(SearchOptions{Tags: []string{"#828"}}); err == nil {
+		t.Fatal("expected error for invalid numeric repeatable tag param")
+	}
+	if _, err := parseSearchQuery(SearchOptions{Tags: []string{"#foo!"}}); err == nil {
+		t.Fatal("expected error for invalid punct repeatable tag param")
+	}
+	tooMany := make([]string, maxDriveSearchTagFilters+1)
+	for i := range tooMany {
+		tooMany[i] = "tag-" + string(rune('a'+i))
+	}
+	if _, err := parseSearchQuery(SearchOptions{Tags: tooMany}); err == nil {
+		t.Fatal("expected error for >20 repeatable tag params")
 	}
 }
 
