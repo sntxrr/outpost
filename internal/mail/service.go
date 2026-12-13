@@ -135,6 +135,13 @@ type Service struct {
 	// List-Unsubscribe and found to have neither, so repeat opens avoid disk I/O.
 	noListHeadersMu sync.Mutex
 	noListHeaders   map[string]struct{}
+
+	// Tuning and test hooks for maintenance.mail_html_text_backfill (guarded by mu).
+	htmlBackfillBatchSize          int
+	htmlBackfillSliceBudget        time.Duration
+	htmlBackfillDeferDelay         time.Duration
+	htmlBackfillMaxBatchesPerSlice int
+	onHTMLBackfillSlice            func(htmlTextBackfillProgress)
 }
 
 // NewService constructs a Mail service bound to an Instance's collaborators.
@@ -256,6 +263,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if err := s.registerThreadJobs(mgr); err != nil {
 		return err
 	}
+	if err := s.registerHTMLTextBackfillJobs(mgr); err != nil {
+		return err
+	}
 	if err := s.registerSnoozeJobs(mgr); err != nil {
 		return err
 	}
@@ -269,6 +279,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 // is running.
 func (s *Service) Start(ctx context.Context) error {
 	if err := s.enqueueThreadBackfill(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueueHTMLTextBackfill(ctx); err != nil {
 		return err
 	}
 	s.idle.start()

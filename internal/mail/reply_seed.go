@@ -384,7 +384,7 @@ func replyQuote(kind string, orig replyOriginal, htmlBody, textBody string) stri
 		if renderChildren(content).Len() > maxQuoteBytes {
 			content = &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
 			if strings.TrimSpace(textBody) == "" {
-				textBody = composeText(cleanedFragment(htmlBody))
+				textBody = extractHTMLTextBody(htmlBody)
 			}
 		}
 	}
