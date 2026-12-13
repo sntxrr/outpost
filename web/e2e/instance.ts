@@ -988,3 +988,103 @@ export function trackCSPViolations(page: Page): string[] {
   });
   return violations;
 }
+
+function assertValidCivilDate(isoDate: string): [number, number] {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  if (!match) {
+    throw new Error(`pickDate: expected YYYY-MM-DD civil date, got ${JSON.stringify(isoDate)}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utc = new Date(0);
+  utc.setUTCFullYear(year, month - 1, day);
+  if (
+    year < 1
+    || utc.getUTCFullYear() !== year
+    || utc.getUTCMonth() !== month - 1
+    || utc.getUTCDate() !== day
+  ) {
+    throw new Error(`pickDate: invalid calendar date ${JSON.stringify(isoDate)}`);
+  }
+  return [year, month];
+}
+
+/**
+ * Picks a civil `YYYY-MM-DD` date in a shared `DatePicker` (trigger button or
+ * `.date-picker` wrapper) or an already-mounted inline `MiniMonth`.
+ *
+ * Uses `data-date-picker-id` to bind to the exact popover opened by `locator`
+ * (avoiding collisions with sidebar or Workbench mini-calendars) and steps
+ * months via `data-month` without locale parsing or fixed sleeps.
+ */
+export async function pickDate(locator: Locator, isoDate: string): Promise<void> {
+  const [targetYear, targetM] = assertValidCivilDate(isoDate);
+  const targetMonth = isoDate.slice(0, 7);
+  const page = locator.page();
+
+  await expect(locator).toBeVisible();
+  const mode = await locator.evaluate((el) => {
+    if (el.classList.contains('calendar-mini')) return 'mini-self';
+    if (el.querySelector('.calendar-mini')) return 'mini-parent';
+    if (el.classList.contains('date-picker') && el.querySelector('button.date-picker-trigger')) return 'picker-wrapper';
+    return 'trigger';
+  });
+
+  let popover: Locator | null = null;
+  let miniMonth: Locator;
+
+  if (mode === 'mini-self') {
+    miniMonth = locator;
+  } else if (mode === 'mini-parent') {
+    miniMonth = locator.locator('.calendar-mini').first();
+  } else {
+    const trigger = mode === 'picker-wrapper'
+      ? locator.locator('button.date-picker-trigger').first()
+      : locator;
+    const pickerId = await trigger.getAttribute('data-date-picker-id');
+    if ((await trigger.getAttribute('aria-expanded')) !== 'true') {
+      await trigger.click();
+    }
+    if (pickerId) {
+      popover = page.locator(`[data-date-picker-popover="true"][data-date-picker-id=${JSON.stringify(pickerId)}]`);
+    } else {
+      const controlsId = await trigger.getAttribute('aria-controls');
+      popover = controlsId
+        ? page.locator(`[id=${JSON.stringify(controlsId)}]`)
+        : page.locator('.popover:has(.calendar-mini)').last();
+    }
+    miniMonth = popover.locator('.calendar-mini');
+    await expect(miniMonth).toBeVisible();
+  }
+
+  const dayButton = miniMonth.locator(`button[data-date="${isoDate}"]`);
+  if ((await dayButton.count()) === 0) {
+    const prevBtn = miniMonth.getByRole('button', { name: 'Previous month in date picker' });
+    const nextBtn = miniMonth.getByRole('button', { name: 'Next month in date picker' });
+    const maxSteps = 600;
+    for (let step = 0; step < maxSteps; step++) {
+      const currentMonth = await miniMonth.getAttribute('data-month');
+      if (!currentMonth || !/^\d{4}-\d{2}$/.test(currentMonth)) {
+        throw new Error(`pickDate: MiniMonth is missing valid data-month attribute (got ${JSON.stringify(currentMonth)})`);
+      }
+      if (currentMonth === targetMonth) break;
+      const [curYear, curM] = currentMonth.split('-').map(Number) as [number, number];
+      const diff = (targetYear - curYear) * 12 + (targetM - curM);
+      if (diff === 0) break;
+      const stepBtn = diff > 0 ? nextBtn : prevBtn;
+      await expect(stepBtn, `pickDate: cannot navigate from ${currentMonth} to ${targetMonth}`).toBeEnabled();
+      await stepBtn.click();
+      await expect(miniMonth).not.toHaveAttribute('data-month', currentMonth);
+    }
+    await expect(miniMonth).toHaveAttribute('data-month', targetMonth);
+  }
+
+  await expect(dayButton).toBeVisible();
+  await expect(dayButton).toBeEnabled();
+  await dayButton.click();
+
+  if (popover) {
+    await expect(popover).toBeHidden();
+  }
+}

@@ -262,4 +262,112 @@ describe('static runtime import boundaries', () => {
       expect(external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg.startsWith('emojibase-data')), `${entry} eagerly imports heavy vendor data`).toEqual([]);
     }
   });
+
+  it('prevents components/ui from importing any App folder or App CSS', () => {
+    const allowedTopFolders = new Set([
+      'lib',
+      'api',
+      'shortcuts',
+      'routing',
+      'shell',
+      'styles.css',
+    ]);
+    const allowedComponentSubfolders = new Set(['ui', 'selection']);
+
+    const isAllowedDependency = (relPath: string): boolean => {
+      const [top = '', second = ''] = relPath.split('/');
+      if (allowedTopFolders.has(top)) return true;
+      if (top === 'components' && allowedComponentSubfolders.has(second)) return true;
+      return false;
+    };
+
+    const walkFiles = (dir: string): string[] => {
+      const entries: string[] = [];
+      for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, dirent.name);
+        if (dirent.isDirectory()) {
+          entries.push(...walkFiles(full));
+        } else if (dirent.isFile() && !/\.test\.tsx?$/.test(dirent.name)) {
+          entries.push(full);
+        }
+      }
+      return entries.sort();
+    };
+
+    const allModuleSpecifiers = (filePath: string): string[] => {
+      const source = readFileSync(filePath, 'utf8');
+      const kind = filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+      const ast = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, false, kind);
+      const out: string[] = [];
+      const visit = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          out.push(node.moduleSpecifier.text);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          out.push(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node)
+          && node.expression.kind === ts.SyntaxKind.ImportKeyword
+          && node.arguments.length > 0
+          && ts.isStringLiteral(node.arguments[0]!)
+        ) {
+          out.push(node.arguments[0]!.text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ast);
+      return out;
+    };
+
+    const cssLocalSpecifiers = (filePath: string): string[] => {
+      const stripped = readFileSync(filePath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      const out: string[] = [];
+      const re = /@(?:import|reference)\s+(?:url\(\s*(?:(['"])([^'"]+)\1|([^)\s'"]+))\s*\)|(['"])([^'"]+)\4)/g;
+      for (const match of stripped.matchAll(re)) {
+        const spec = match[2] ?? match[3] ?? match[5];
+        if (spec && spec.startsWith('.')) out.push(spec);
+      }
+      return out;
+    };
+
+    const uiDir = resolve(srcRoot, 'components/ui');
+    const uiFiles = walkFiles(uiDir);
+    const uiRelative = uiFiles.map((file) => relative(srcRoot, file).replaceAll('\\', '/'));
+    expect(uiRelative).toContain('components/ui/mini-month.tsx');
+    expect(uiRelative).toContain('components/ui/date-picker.tsx');
+
+    const violations: string[] = [];
+    for (const file of uiFiles) {
+      const rel = relative(srcRoot, file).replaceAll('\\', '/');
+      if (file.endsWith('.css')) {
+        for (const spec of cssLocalSpecifiers(file)) {
+          const target = resolveLocal(file, spec);
+          if (!target) continue;
+          const targetRel = relative(srcRoot, target).replaceAll('\\', '/');
+          if (!isAllowedDependency(targetRel)) {
+            violations.push(`${rel} -> ${targetRel}`);
+          }
+        }
+        continue;
+      }
+      if (!file.endsWith('.ts') && !file.endsWith('.tsx')) continue;
+
+      for (const spec of allModuleSpecifiers(file)) {
+        const target = resolveLocal(file, spec);
+        if (!target) continue;
+        const targetRel = relative(srcRoot, target).replaceAll('\\', '/');
+        if (!isAllowedDependency(targetRel)) {
+          violations.push(`${rel} -> ${targetRel}`);
+        }
+      }
+
+      const { local } = collectGraph(rel);
+      for (const dep of local) {
+        if (!isAllowedDependency(dep)) {
+          violations.push(`${rel} (transitive) -> ${dep}`);
+        }
+      }
+    }
+
+    expect(violations, 'components/ui modules may only import shared UI/selection, lib/, api/, shortcuts/, routing/, shell/, and styles.css').toEqual([]);
+  });
 });
