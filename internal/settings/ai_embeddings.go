@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/tumbleweedlabs/outpost/internal/adminstream"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/db"
@@ -84,12 +86,42 @@ type AIEmbeddingsSettingsView struct {
 	ManagedFields  []string                `json:"managed_fields" doc:"Field names overridden by OUTPOST_AI_EMBEDDINGS_* environment variables or outpost.toml."`
 }
 
+// LicenseAcceptanceError is returned when downloading a curated model whose
+// license requires explicit Admin acceptance without accept_license=true.
+type LicenseAcceptanceError struct {
+	ModelID          string
+	LicenseName      string
+	LicenseURL       string
+	ProhibitedUseURL string
+}
+
+func (e *LicenseAcceptanceError) Error() string {
+	return fmt.Sprintf("downloading %q requires accepting %s (set accept_license=true)", e.ModelID, e.LicenseName)
+}
+
 // AIEmbeddingsResource is the full Admin API representation of semantic search
-// embeddings settings, live runtime status, and the curated built-in catalog.
+// embeddings settings, live runtime status, curated built-in catalog, and
+// locally installed .gguf model files.
 type AIEmbeddingsResource struct {
-	Settings AIEmbeddingsSettingsView  `json:"settings" doc:"Effective semantic search embeddings settings and per-field config lock metadata."`
-	Status   embeddings.StatusSnapshot `json:"status" doc:"Live embeddings runtime status, helper availability, index metadata, backfill progress, and aggregate eligible item counts."`
-	Catalog  []embeddings.CatalogModel `json:"catalog" doc:"Curated built-in GGUF embedding model catalog."`
+	Settings        AIEmbeddingsSettingsView    `json:"settings" doc:"Effective semantic search embeddings settings and per-field config lock metadata."`
+	Status          embeddings.StatusSnapshot   `json:"status" doc:"Live embeddings runtime status, helper availability, index metadata, backfill progress, active model download status, and aggregate eligible item counts."`
+	Catalog         []embeddings.CatalogModel   `json:"catalog" doc:"Curated built-in GGUF embedding model catalog."`
+	InstalledModels []embeddings.InstalledModel `json:"installed_models" doc:"Local .gguf model files currently installed directly inside <data.dir>/models."`
+}
+
+// AIModelDownloadRequest is the payload for POST /api/v1/admin/ai/models/download.
+type AIModelDownloadRequest struct {
+	ModelID       string `json:"model_id" maxLength:"128" doc:"Curated catalog model identifier to download."`
+	AcceptLicense bool   `json:"accept_license,omitempty" doc:"Must be true for curated models that require explicit license acceptance (such as EmbeddingGemma)."`
+}
+
+// AIModelDownloadResponse is returned with 202 Accepted by POST /api/v1/admin/ai/models/download.
+type AIModelDownloadResponse struct {
+	JobID      string `json:"job_id" doc:"Background job ID for maintenance.download_ai_model."`
+	ModelID    string `json:"model_id" doc:"Canonical curated catalog model identifier."`
+	Filename   string `json:"filename" doc:"Target GGUF filename inside <data.dir>/models."`
+	Status     string `json:"status" doc:"Background job status (queued or running)."`
+	TotalBytes int64  `json:"total_bytes" doc:"Expected model file size in bytes."`
 }
 
 // AIEmbeddingsPatch is the partial update payload for PATCH /api/v1/admin/ai/embeddings.
@@ -189,8 +221,15 @@ func (s *Service) embeddingsService() (*embeddings.Service, error) {
 	return nil, fmt.Errorf("%w: embeddings service unavailable", ErrServiceUnavailable)
 }
 
+func activeConfiguredModelPath(cfg *config.Config) string {
+	if cfg == nil || strings.TrimSpace(cfg.AI.Embeddings.ModelFile) == "" {
+		return ""
+	}
+	return cfg.AIEmbeddingsModelPath()
+}
+
 // GetAIEmbeddings returns effective embeddings settings, live runtime status,
-// and the curated 4-model built-in catalog.
+// the curated 4-model built-in catalog, and locally installed .gguf model files.
 func (s *Service) GetAIEmbeddings(ctx context.Context) (AIEmbeddingsResource, error) {
 	embSvc, err := s.embeddingsService()
 	if err != nil {
@@ -201,10 +240,15 @@ func (s *Service) GetAIEmbeddings(ctx context.Context) (AIEmbeddingsResource, er
 	if err != nil {
 		return AIEmbeddingsResource{}, err
 	}
+	installed, err := embSvc.ListInstalledModels(activeConfiguredModelPath(cfg))
+	if err != nil {
+		return AIEmbeddingsResource{}, err
+	}
 	return AIEmbeddingsResource{
-		Settings: AIEmbeddingsSettings(cfg),
-		Status:   status,
-		Catalog:  embeddings.CuratedCatalog(),
+		Settings:        AIEmbeddingsSettings(cfg),
+		Status:          status,
+		Catalog:         embSvc.Catalog(),
+		InstalledModels: installed,
 	}, nil
 }
 
@@ -391,10 +435,15 @@ func (s *Service) UpdateAIEmbeddings(ctx context.Context, p *authctx.Principal, 
 		if err != nil {
 			return err
 		}
+		installed, err := embSvc.ListInstalledModels(activeConfiguredModelPath(next))
+		if err != nil {
+			return err
+		}
 		result = AIEmbeddingsResource{
-			Settings: AIEmbeddingsSettings(next),
-			Status:   status,
-			Catalog:  embeddings.CuratedCatalog(),
+			Settings:        AIEmbeddingsSettings(next),
+			Status:          status,
+			Catalog:         embSvc.Catalog(),
+			InstalledModels: installed,
 		}
 		return nil
 	})
@@ -804,4 +853,170 @@ func classifyExternalProbeError(ctx context.Context, result *AIEmbeddingsTestRes
 		result.ErrorCode = "connection_failed"
 		result.Error = logging.SummarizeError(probeErr.Error(), "Could not connect to the embeddings endpoint.")
 	}
+}
+
+// StartAIModelDownload validates a curated catalog model download request,
+// enforces license acceptance and <data.dir>/models writability, enqueues
+// maintenance.download_ai_model under the single Instance-wide dedupe cap, and
+// writes an Admin audit log entry. Requires Admin role and fresh Step-up.
+func (s *Service) StartAIModelDownload(ctx context.Context, p *authctx.Principal, req AIModelDownloadRequest, clientIP string) (AIModelDownloadResponse, error) {
+	embSvc, err := s.embeddingsService()
+	if err != nil {
+		return AIModelDownloadResponse{}, err
+	}
+	if err := s.authorizeMutation(ctx, s.store.Queries(), p, true, true); err != nil {
+		return AIModelDownloadResponse{}, err
+	}
+
+	model, ok := embSvc.CatalogModelByID(req.ModelID)
+	if !ok {
+		return AIModelDownloadResponse{}, fmt.Errorf("%w: %q", embeddings.ErrUnknownModel, strings.TrimSpace(req.ModelID))
+	}
+	if model.RequiresLicenseAcceptance && !req.AcceptLicense {
+		return AIModelDownloadResponse{}, &LicenseAcceptanceError{
+			ModelID:          model.ID,
+			LicenseName:      model.LicenseName,
+			LicenseURL:       model.LicenseURL,
+			ProhibitedUseURL: model.ProhibitedUseURL,
+		}
+	}
+	if err := embSvc.CheckModelsDirWritable(); err != nil {
+		return AIModelDownloadResponse{}, err
+	}
+	// Refuse to silently replace a model file that is already installed on disk
+	// and currently configured as model_file. (If model_file is configured but
+	// missing on disk, downloading it is allowed.)
+	if embSvc.IsActiveInstalledModel(model.Filename, activeConfiguredModelPath(s.cfgFn())) {
+		return AIModelDownloadResponse{}, fmt.Errorf("%w: %q is already installed and currently active", embeddings.ErrModelInUse, model.Filename)
+	}
+
+	var enqueued embeddings.DownloadEnqueueResult
+	err = s.store.WriteTx(ctx, func(txCtx context.Context, q *sqlcgen.Queries) error {
+		if err := s.authorizeMutation(txCtx, q, p, true, true); err != nil {
+			return err
+		}
+		res, err := embSvc.EnqueueModelDownloadTx(txCtx, q, model.ID)
+		if err != nil {
+			return err
+		}
+		enqueued = res
+		if res.Deduplicated {
+			return nil
+		}
+		now := db.FormatTime(s.clock.Now())
+		if err := insertAuditLog(txCtx, q, now, auditEntry{
+			WorkspaceID: p.WorkspaceID,
+			ActorType:   "user",
+			ActorID:     p.UserID,
+			ClientIP:    clientIP,
+			Action:      "admin.ai_model_download_started",
+			TargetType:  "ai_model",
+			TargetID:    model.ID,
+			Metadata: map[string]any{
+				"model_id":       model.ID,
+				"filename":       model.Filename,
+				"job_id":         res.Job.ID,
+				"accept_license": req.AcceptLicense,
+			},
+		}); err != nil {
+			return err
+		}
+		jobID := res.Job.ID
+		db.AfterCommit(txCtx, func() {
+			embSvc.PublishDownloadStatus(adminstream.AIDownloadStatus{
+				JobID:           jobID,
+				ModelID:         model.ID,
+				Stage:           embeddings.DownloadStageQueued,
+				BytesDownloaded: 0,
+				TotalBytes:      model.SizeBytes,
+			})
+		})
+		return nil
+	})
+	if err != nil {
+		return AIModelDownloadResponse{}, err
+	}
+
+	return AIModelDownloadResponse{
+		JobID:      enqueued.Job.ID,
+		ModelID:    enqueued.Model.ID,
+		Filename:   enqueued.Model.Filename,
+		Status:     string(enqueued.Job.Status),
+		TotalBytes: enqueued.Model.SizeBytes,
+	}, nil
+}
+
+// DeleteAIModel removes an unused local .gguf model file from <data.dir>/models
+// and records an Admin audit log entry. Validates basename-only filename and
+// symlink containment, rejecting active configured models and actively
+// downloading models with conflict errors. Requires Admin role and fresh Step-up.
+func (s *Service) DeleteAIModel(ctx context.Context, p *authctx.Principal, filename, clientIP string) error {
+	embSvc, err := s.embeddingsService()
+	if err != nil {
+		return err
+	}
+
+	return s.WithOperationalSettingsLock(func() error {
+		removed := false
+		txErr := s.store.WriteTx(ctx, func(txCtx context.Context, q *sqlcgen.Queries) error {
+			if err := s.authorizeMutation(txCtx, q, p, true, true); err != nil {
+				return err
+			}
+			if err := embeddings.ValidateModelFilename(filename); err != nil {
+				return err
+			}
+
+			current := s.cfgFn()
+			activePath := activeConfiguredModelPath(current)
+
+			dlJobID, dlModelID, dlFilename, _, err := embSvc.ActiveDownloadTx(txCtx, q)
+			if err != nil {
+				return err
+			}
+
+			targetPath, sizeBytes, catalogModelID, err := embSvc.InspectModelForRemoval(filename, activePath, dlJobID, dlModelID, dlFilename)
+			if err != nil {
+				return err
+			}
+
+			now := db.FormatTime(s.clock.Now())
+			meta := map[string]any{
+				"filename":   filename,
+				"size_bytes": sizeBytes,
+			}
+			if catalogModelID != "" {
+				meta["catalog_model_id"] = catalogModelID
+			}
+			// Insert the audit entry before removing the file so a SQLite insert
+			// failure never leaves an unaudited deletion; if os.Remove fails the
+			// transaction rolls back.
+			if err := insertAuditLog(txCtx, q, now, auditEntry{
+				WorkspaceID: p.WorkspaceID,
+				ActorType:   "user",
+				ActorID:     p.UserID,
+				ClientIP:    clientIP,
+				Action:      "admin.ai_model_deleted",
+				TargetType:  "ai_model",
+				TargetID:    filename,
+				Metadata:    meta,
+			}); err != nil {
+				return err
+			}
+			if err := os.Remove(targetPath); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return embeddings.ErrModelNotFound
+				}
+				return fmt.Errorf("settings: remove model file: %w", err)
+			}
+			removed = true
+			return nil
+		})
+		if txErr != nil && removed {
+			s.logger.ErrorContext(ctx, "audit transaction commit failed after removing AI model file",
+				"filename", filename,
+				"error", txErr,
+			)
+		}
+		return txErr
+	})
 }

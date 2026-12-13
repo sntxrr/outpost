@@ -11,7 +11,11 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 )
 
-const adminAIEmbeddingsPath = "/api/v1/admin/ai/embeddings"
+const (
+	adminAIEmbeddingsPath     = "/api/v1/admin/ai/embeddings"
+	adminAIModelsDownloadPath = "/api/v1/admin/ai/models/download"
+	adminAIModelsItemPath     = "/api/v1/admin/ai/models/{filename}"
+)
 
 type adminAIEmbeddingsOutput struct {
 	CacheControl string `header:"Cache-Control"`
@@ -29,6 +33,19 @@ type testAdminAIEmbeddingsInput struct {
 type testAdminAIEmbeddingsOutput struct {
 	CacheControl string `header:"Cache-Control"`
 	Body         settings.AIEmbeddingsTestResult
+}
+
+type downloadAdminAIModelInput struct {
+	Body settings.AIModelDownloadRequest
+}
+
+type downloadAdminAIModelOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         settings.AIModelDownloadResponse
+}
+
+type deleteAdminAIModelInput struct {
+	Filename string `path:"filename" doc:"GGUF model filename directly inside <data.dir>/models."`
 }
 
 // registerAdminAI mounts Admin AI semantic search embeddings settings and
@@ -93,5 +110,39 @@ func registerAdminAI(_ chi.Router, _, adminAPI, adminStepUpAPI huma.API, deps De
 			CacheControl: "no-store",
 			Body:         res,
 		}, nil
+	})
+
+	downloadOp := accountOperation("downloadAdminAIModel", http.MethodPost, adminAIModelsDownloadPath, "Download a curated AI embedding model", adminTag)
+	downloadOp.Description = "Enqueues a single-concurrency background maintenance job (maintenance.download_ai_model) to download and SHA-256-verify a commit-pinned curated GGUF model into <data.dir>/models. Returns 202 Accepted with the active job_id (deduplicating repeated requests for the same model and returning 409 Conflict when a different model download is already active)."
+	downloadOp.DefaultStatus = http.StatusAccepted
+	downloadOp.Errors = []int{http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusServiceUnavailable}
+	huma.Register(adminStepUpAPI, downloadOp, func(ctx context.Context, in *downloadAdminAIModelInput) (*downloadAdminAIModelOutput, error) {
+		svc, p, err := settingsService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		res, err := svc.StartAIModelDownload(ctx, p, in.Body, ClientInfoFromContext(ctx).IP)
+		if err != nil {
+			return nil, mapSettingsError(ctx, deps.Logger, err)
+		}
+		return &downloadAdminAIModelOutput{
+			CacheControl: "no-store",
+			Body:         res,
+		}, nil
+	})
+
+	deleteModelOp := accountOperation("deleteAdminAIModel", http.MethodDelete, adminAIModelsItemPath, "Delete an unused local AI GGUF model file", adminTag)
+	deleteModelOp.Description = "Deletes an unused regular .gguf file directly inside <data.dir>/models after validating basename-only safety and symlink containment. Rejects active configured models and actively downloading models with 409 Conflict."
+	deleteModelOp.DefaultStatus = http.StatusNoContent
+	deleteModelOp.Errors = []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable}
+	huma.Register(adminStepUpAPI, deleteModelOp, func(ctx context.Context, in *deleteAdminAIModelInput) (*struct{}, error) {
+		svc, p, err := settingsService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		if err := svc.DeleteAIModel(ctx, p, in.Filename, ClientInfoFromContext(ctx).IP); err != nil {
+			return nil, mapSettingsError(ctx, deps.Logger, err)
+		}
+		return nil, nil
 	})
 }

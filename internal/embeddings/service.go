@@ -169,6 +169,13 @@ type ServiceOptions struct {
 
 	// HTTPClient optionally overrides the HTTP client for external endpoints (tests).
 	HTTPClient *http.Client
+	// ModelDownloadClient optionally overrides the HTTP client used by
+	// maintenance.download_ai_model (tests only). When nil, Service uses
+	// outbound.Policy{Network: ProviderNetwork}.DownloadClient(...).
+	ModelDownloadClient *http.Client
+	// ModelCatalogOverride optionally replaces the curated catalog entries used
+	// for model downloads and listing (tests only, never exposed in production).
+	ModelCatalogOverride []CatalogModel
 	// CustomizeHelper optionally customizes aihelper.Config in built-in mode (tests).
 	CustomizeHelper func(*aihelper.Config)
 	// ProbeAvailability optionally overrides host binary availability probing (tests).
@@ -181,25 +188,25 @@ type ServiceOptions struct {
 }
 
 type runtimeSnapshot struct {
-	generation        uint64
-	genCancelCh       <-chan struct{}
-	cfg               config.AIEmbeddingsSettings
-	modelPath         string
-	mode              config.AIEmbeddingsMode
-	enabled           bool
-	model             string
-	profile           ModelProfile
-	supervisor        *aihelper.Supervisor
-	externalClient    *Client
+	generation              uint64
+	genCancelCh             <-chan struct{}
+	cfg                     config.AIEmbeddingsSettings
+	modelPath               string
+	mode                    config.AIEmbeddingsMode
+	enabled                 bool
+	model                   string
+	profile                 ModelProfile
+	supervisor              *aihelper.Supervisor
+	externalClient          *Client
 	verifiedDims            int
 	needsDimProbe           bool
 	backfillFreshScanNeeded bool
 	helperStartFailed       bool
-	statusError       string
-	statusErrorCode   string
-	started           bool
-	closed            bool
-	jobs              *jobs.Manager
+	statusError             string
+	statusErrorCode         string
+	started                 bool
+	closed                  bool
+	jobs                    *jobs.Manager
 }
 
 func (snap runtimeSnapshot) indexMatches(idx Index) bool {
@@ -213,25 +220,27 @@ func (snap runtimeSnapshot) indexMatches(idx Index) bool {
 // single-concurrency dirty-item draining, resumable backfill, live
 // reconfiguration, and interactive query embedding.
 type Service struct {
-	db                  *db.Store
-	store               *Store
-	clock               clock.Clock
-	logger              *slog.Logger
-	modelsDir           string
-	adminStream         *adminstream.Hub
-	aiStatusThrottle    time.Duration
-	interactiveTimeout  time.Duration
-	batchTimeout        time.Duration
-	batchSize           int
-	maxChunksPerRequest int
-	deferDelay          time.Duration
-	providerNetwork     outbound.Network
-	loadPrivateOrigins  func(context.Context) ([]string, error)
-	httpClient          *http.Client
-	customizeHelper     func(*aihelper.Config)
-	probeAvailability   func() aihelper.Availability
-	numCPU              func() int
-	onBackfillBatch     func(BackfillCheckpoint)
+	db                   *db.Store
+	store                *Store
+	clock                clock.Clock
+	logger               *slog.Logger
+	modelsDir            string
+	adminStream          *adminstream.Hub
+	aiStatusThrottle     time.Duration
+	interactiveTimeout   time.Duration
+	batchTimeout         time.Duration
+	batchSize            int
+	maxChunksPerRequest  int
+	deferDelay           time.Duration
+	providerNetwork      outbound.Network
+	loadPrivateOrigins   func(context.Context) ([]string, error)
+	httpClient           *http.Client
+	modelDownloadClient  *http.Client
+	modelCatalogOverride []CatalogModel
+	customizeHelper      func(*aihelper.Config)
+	probeAvailability    func() aihelper.Availability
+	numCPU               func() int
+	onBackfillBatch      func(BackfillCheckpoint)
 
 	// reconfigureMu serializes lifecycle transitions (Start, Reconfigure, Close)
 	// so helper startup/shutdown, job cancellation, and SQLite state updates
@@ -239,22 +248,22 @@ type Service struct {
 	reconfigureMu sync.Mutex
 
 	// mu guards all mutable runtime configuration and worker coordination fields.
-	mu                sync.RWMutex
-	generation        uint64
-	genCancelCh       chan struct{}
-	cfg               config.AIEmbeddingsSettings
-	modelPath         string
-	mode              config.AIEmbeddingsMode
-	enabled           bool
-	model             string
-	profile           ModelProfile
-	supervisor        *aihelper.Supervisor
-	externalClient    *Client
-	jobs              *jobs.Manager
-	providers         map[ItemKind]Provider
-	helperClient      *Client
-	helperClientURL   string
-	helperClientKey   string
+	mu                      sync.RWMutex
+	generation              uint64
+	genCancelCh             chan struct{}
+	cfg                     config.AIEmbeddingsSettings
+	modelPath               string
+	mode                    config.AIEmbeddingsMode
+	enabled                 bool
+	model                   string
+	profile                 ModelProfile
+	supervisor              *aihelper.Supervisor
+	externalClient          *Client
+	jobs                    *jobs.Manager
+	providers               map[ItemKind]Provider
+	helperClient            *Client
+	helperClientURL         string
+	helperClientKey         string
 	verifiedDims            int
 	needsDimProbe           bool
 	backfillFreshScanNeeded bool
@@ -269,16 +278,16 @@ type Service struct {
 	jobsRegistered          bool
 	workerDone              chan struct{}
 
-	statusEmitMu         sync.Mutex
-	lastAIStatusEmit     time.Time
-	cachedAvailSet       bool
-	cachedAvail          aihelper.Availability
-	cachedEligibleGen    uint64
-	cachedEligibleAt     time.Time
-	cachedEligibleTotal  int64
-	cachedStatsGen       uint64
-	cachedStatsAt        time.Time
-	cachedStats          StoreStats
+	statusEmitMu        sync.Mutex
+	lastAIStatusEmit    time.Time
+	cachedAvailSet      bool
+	cachedAvail         aihelper.Availability
+	cachedEligibleGen   uint64
+	cachedEligibleAt    time.Time
+	cachedEligibleTotal int64
+	cachedStatsGen      uint64
+	cachedStatsAt       time.Time
+	cachedStats         StoreStats
 
 	workerBusy atomic.Bool
 }
@@ -342,36 +351,43 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	modelPath := resolveModelPath(modelsDir, normalizedCfg, opts.ModelPath)
 	profile := resolveProfileForMode(mode, modelPath, model)
 
+	var catalogOverride []CatalogModel
+	if len(opts.ModelCatalogOverride) > 0 {
+		catalogOverride = append([]CatalogModel(nil), opts.ModelCatalogOverride...)
+	}
+
 	svc := &Service{
-		db:                  opts.DB,
-		store:               NewStore(opts.DB, clk),
-		clock:               clk,
-		logger:              logger,
-		modelsDir:           modelsDir,
-		adminStream:         opts.AdminStream,
-		aiStatusThrottle:    throttle,
-		interactiveTimeout:  interactiveTimeout,
-		batchTimeout:        batchTimeout,
-		batchSize:           batchSize,
-		maxChunksPerRequest: maxChunks,
-		deferDelay:          deferDelay,
-		providerNetwork:     opts.ProviderNetwork,
-		loadPrivateOrigins:  loadOrigins,
-		httpClient:          opts.HTTPClient,
-		customizeHelper:     opts.CustomizeHelper,
-		probeAvailability:   opts.ProbeAvailability,
-		numCPU:              opts.NumCPU,
-		onBackfillBatch:     opts.OnBackfillBatch,
-		generation:          1,
-		genCancelCh:         make(chan struct{}),
-		cfg:                 normalizedCfg,
-		modelPath:           modelPath,
-		mode:                mode,
-		enabled:             enabled,
-		model:               model,
-		profile:             profile,
-		jobs:                opts.Jobs,
-		providers:           make(map[ItemKind]Provider),
+		db:                   opts.DB,
+		store:                NewStore(opts.DB, clk),
+		clock:                clk,
+		logger:               logger,
+		modelsDir:            modelsDir,
+		adminStream:          opts.AdminStream,
+		aiStatusThrottle:     throttle,
+		interactiveTimeout:   interactiveTimeout,
+		batchTimeout:         batchTimeout,
+		batchSize:            batchSize,
+		maxChunksPerRequest:  maxChunks,
+		deferDelay:           deferDelay,
+		providerNetwork:      opts.ProviderNetwork,
+		loadPrivateOrigins:   loadOrigins,
+		httpClient:           opts.HTTPClient,
+		modelDownloadClient:  opts.ModelDownloadClient,
+		modelCatalogOverride: catalogOverride,
+		customizeHelper:      opts.CustomizeHelper,
+		probeAvailability:    opts.ProbeAvailability,
+		numCPU:               opts.NumCPU,
+		onBackfillBatch:      opts.OnBackfillBatch,
+		generation:           1,
+		genCancelCh:          make(chan struct{}),
+		cfg:                  normalizedCfg,
+		modelPath:            modelPath,
+		mode:                 mode,
+		enabled:              enabled,
+		model:                model,
+		profile:              profile,
+		jobs:                 opts.Jobs,
+		providers:            make(map[ItemKind]Provider),
 	}
 
 	for _, p := range opts.Providers {
@@ -507,25 +523,25 @@ func (s *Service) snapshot() runtimeSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return runtimeSnapshot{
-		generation:        s.generation,
-		genCancelCh:       s.genCancelCh,
-		cfg:               s.cfg,
-		modelPath:         s.modelPath,
-		mode:              s.mode,
-		enabled:           s.enabled,
-		model:             s.model,
-		profile:           s.profile,
-		supervisor:        s.supervisor,
-		externalClient:    s.externalClient,
+		generation:              s.generation,
+		genCancelCh:             s.genCancelCh,
+		cfg:                     s.cfg,
+		modelPath:               s.modelPath,
+		mode:                    s.mode,
+		enabled:                 s.enabled,
+		model:                   s.model,
+		profile:                 s.profile,
+		supervisor:              s.supervisor,
+		externalClient:          s.externalClient,
 		verifiedDims:            s.verifiedDims,
 		needsDimProbe:           s.needsDimProbe,
 		backfillFreshScanNeeded: s.backfillFreshScanNeeded,
 		helperStartFailed:       s.helperStartFailed,
-		statusError:       s.statusError,
-		statusErrorCode:   s.statusErrorCode,
-		started:           s.started,
-		closed:            s.closed,
-		jobs:              s.jobs,
+		statusError:             s.statusError,
+		statusErrorCode:         s.statusErrorCode,
+		started:                 s.started,
+		closed:                  s.closed,
+		jobs:                    s.jobs,
 	}
 }
 
@@ -670,6 +686,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	}
 	if err := mgr.Register(JobKindSweepOrphans, jobs.PoolMaintenance, s.handleSweepOrphansJob); err != nil {
 		return fmt.Errorf("embeddings: register %s: %w", JobKindSweepOrphans, err)
+	}
+	if err := mgr.Register(JobKindDownloadModel, jobs.PoolMaintenance, s.handleDownloadModelJob); err != nil {
+		return fmt.Errorf("embeddings: register %s: %w", JobKindDownloadModel, err)
 	}
 	if err := mgr.SchedulePeriodic(jobs.PeriodicSpec{
 		Kind:        JobKindSweepOrphans,

@@ -99,6 +99,7 @@ type StatusSnapshot struct {
 	TotalVectorBytes  int64                   `json:"total_vector_bytes"`
 	PendingDirtyCount int64                   `json:"pending_dirty_count"`
 	Backfill          *BackfillStatus         `json:"backfill,omitempty"`
+	Download          *DownloadStatus         `json:"download,omitempty"`
 	EligibleItems     EligibleItemCounts      `json:"eligible_items"`
 }
 
@@ -142,6 +143,10 @@ func (s *Service) Status(ctx context.Context) (StatusSnapshot, error) {
 	if err != nil {
 		return StatusSnapshot{}, err
 	}
+	download, err := s.activeDownloadStatus(ctx)
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
 
 	helperInfo := s.helperRuntimeInfo(snap, true)
 	runtimeState, errMsg, errCode := deriveRuntimeState(snap, helperInfo)
@@ -161,6 +166,7 @@ func (s *Service) Status(ctx context.Context) (StatusSnapshot, error) {
 		TotalVectorBytes:  storeStats.TotalVectorBytes,
 		PendingDirtyCount: storeStats.PendingDirtyCount,
 		Backfill:          backfill,
+		Download:          download,
 		EligibleItems:     eligible,
 	}, nil
 }

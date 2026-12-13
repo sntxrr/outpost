@@ -15,6 +15,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
@@ -968,6 +969,8 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 	var p *Problem
 	var prefConflict *settings.PreferenceConflict
 	var modelSwitchErr *settings.ModelSwitchConfirmationError
+	var licenseErr *settings.LicenseAcceptanceError
+	var downloadBusy *embeddings.ModelDownloadInProgressError
 	switch {
 	case errors.Is(err, settings.ErrIfMatchRequired):
 		p = NewProblem(http.StatusPreconditionRequired, "precondition_required", err.Error())
@@ -980,6 +983,28 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 		p = NewProblem(http.StatusConflict, "model_switch_confirmation_required", modelSwitchErr.Error()).
 			WithExtension("current_model", modelSwitchErr.CurrentModel).
 			WithExtension("target_model", modelSwitchErr.TargetModel)
+	case errors.As(err, &licenseErr):
+		p = NewProblem(http.StatusBadRequest, "license_acceptance_required", licenseErr.Error()).
+			WithExtension("model_id", licenseErr.ModelID).
+			WithExtension("license_name", licenseErr.LicenseName).
+			WithExtension("license_url", licenseErr.LicenseURL)
+		if licenseErr.ProhibitedUseURL != "" {
+			p.WithExtension("prohibited_use_url", licenseErr.ProhibitedUseURL)
+		}
+	case errors.Is(err, embeddings.ErrUnknownModel):
+		p = NewProblem(http.StatusBadRequest, "unknown_model", err.Error())
+	case errors.Is(err, embeddings.ErrInvalidModelFilename):
+		p = NewProblem(http.StatusBadRequest, "invalid_model_filename", err.Error())
+	case errors.Is(err, embeddings.ErrModelsDirNotWritable):
+		p = NewProblem(http.StatusUnprocessableEntity, "models_dir_not_writable", "The Instance models directory is not writable. Check directory permissions or mount options.")
+	case errors.As(err, &downloadBusy):
+		p = NewProblem(http.StatusConflict, "model_download_in_progress", downloadBusy.Error()).
+			WithExtension("active_job_id", downloadBusy.ActiveJobID).
+			WithExtension("active_model_id", downloadBusy.ActiveModelID)
+	case errors.Is(err, embeddings.ErrModelInUse):
+		p = NewProblem(http.StatusConflict, "model_in_use", err.Error())
+	case errors.Is(err, embeddings.ErrModelNotFound):
+		p = NewProblem(http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, settings.ErrAIEmbeddingsNotConfigured):
 		p = NewProblem(http.StatusUnprocessableEntity, "ai_embeddings_not_configured", err.Error())
 	case errors.Is(err, settings.ErrServiceUnavailable):

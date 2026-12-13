@@ -202,6 +202,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ai/models/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Download a curated AI embedding model
+         * @description Enqueues a single-concurrency background maintenance job (maintenance.download_ai_model) to download and SHA-256-verify a commit-pinned curated GGUF model into <data.dir>/models. Returns 202 Accepted with the active job_id (deduplicating repeated requests for the same model and returning 409 Conflict when a different model download is already active).
+         */
+        post: operations["downloadAdminAIModel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ai/models/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete an unused local AI GGUF model file
+         * @description Deletes an unused regular .gguf file directly inside <data.dir>/models after validating basename-only safety and symlink containment. Rejects active configured models and actively downloading models with 409 Conflict.
+         */
+        delete: operations["deleteAdminAIModel"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/audit-log": {
         parameters: {
             query?: never;
@@ -5721,9 +5761,11 @@ export interface components {
         AIEmbeddingsResource: {
             /** @description Curated built-in GGUF embedding model catalog. */
             catalog: components["schemas"]["CatalogModel"][] | null;
+            /** @description Local .gguf model files currently installed directly inside <data.dir>/models. */
+            installed_models: components["schemas"]["InstalledModel"][] | null;
             /** @description Effective semantic search embeddings settings and per-field config lock metadata. */
             settings: components["schemas"]["AIEmbeddingsSettingsView"];
-            /** @description Live embeddings runtime status, helper availability, index metadata, backfill progress, and aggregate eligible item counts. */
+            /** @description Live embeddings runtime status, helper availability, index metadata, backfill progress, active model download status, and aggregate eligible item counts. */
             status: components["schemas"]["StatusSnapshot"];
         };
         AIEmbeddingsSettingsView: {
@@ -5839,6 +5881,27 @@ export interface components {
             model: string;
             /** @description Index lifecycle status (building, active, retiring). */
             status: string;
+        };
+        AIModelDownloadRequest: {
+            /** @description Must be true for curated models that require explicit license acceptance (such as EmbeddingGemma). */
+            accept_license?: boolean;
+            /** @description Curated catalog model identifier to download. */
+            model_id: string;
+        };
+        AIModelDownloadResponse: {
+            /** @description Target GGUF filename inside <data.dir>/models. */
+            filename: string;
+            /** @description Background job ID for maintenance.download_ai_model. */
+            job_id: string;
+            /** @description Canonical curated catalog model identifier. */
+            model_id: string;
+            /** @description Background job status (queued or running). */
+            status: string;
+            /**
+             * Format: int64
+             * @description Expected model file size in bytes.
+             */
+            total_bytes: number;
         };
         Address: {
             country?: string;
@@ -7655,6 +7718,26 @@ export interface components {
             /** @description Optional deleted blocker Task ID (tsk_... or T-...) to dismiss; omit to dismiss all deleted Task blockers on this Task. */
             target_id?: string;
         };
+        DownloadStatus: {
+            /**
+             * Format: int64
+             * @description Bytes downloaded so far.
+             */
+            bytes_downloaded: number;
+            /** @description Redacted error summary when stage is failed. */
+            error?: string;
+            /** @description Opaque background job ID for maintenance.download_ai_model. */
+            job_id?: string;
+            /** @description Curated catalog model identifier. */
+            model_id: string;
+            /** @description Download stage (queued, downloading, verifying, ready, failed, cancelled). */
+            stage: string;
+            /**
+             * Format: int64
+             * @description Expected total file size in bytes.
+             */
+            total_bytes: number;
+        };
         DraftAttachmentRef: {
             /** @description An uploaded file on this draft (att_...). */
             id?: string;
@@ -8043,6 +8126,19 @@ export interface components {
         InsertNoteTemplateOutputBody: {
             /** @description Expanded Markdown ready to insert into the editor. */
             content: string;
+        };
+        InstalledModel: {
+            /** @description True when this file is currently configured as the active built-in embedding model. */
+            active: boolean;
+            /** @description Curated catalog model ID if this filename matches a curated catalog entry. */
+            catalog_model_id?: string;
+            /** @description GGUF filename inside <data.dir>/models. */
+            filename: string;
+            /**
+             * Format: int64
+             * @description File size on disk in bytes.
+             */
+            size_bytes: number;
         };
         InstanceStorageUsage: {
             categories: components["schemas"]["StorageCategory"][] | null;
@@ -11341,6 +11437,7 @@ export interface components {
             active_index?: components["schemas"]["IndexStats"];
             backfill?: components["schemas"]["BackfillStatus"];
             building_index?: components["schemas"]["IndexStats"];
+            download?: components["schemas"]["DownloadStatus"];
             eligible_items: components["schemas"]["EligibleItemCounts"];
             enabled: boolean;
             error?: string;
@@ -14356,6 +14453,151 @@ export interface operations {
             };
             /** @description Too Many Requests */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    downloadAdminAIModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AIModelDownloadRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIModelDownloadResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteAdminAIModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description GGUF model filename directly inside <data.dir>/models. */
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
