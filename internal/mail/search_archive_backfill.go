@@ -532,12 +532,13 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 		today := s.clock.Now().UTC().Format("2006-01-02")
 
 		var (
-			madeProgress  bool
-			anyRunning    bool
-			anyPaused     bool
-			anyYielded    bool
-			transientErr  error
-			sliceExceeded bool
+			madeProgress      bool
+			anyRunning        bool
+			anyPaused         bool
+			anyYielded        bool
+			yieldedAccountIDs []string
+			transientErr      error
+			sliceExceeded     bool
 		)
 
 		for _, acct := range ordered {
@@ -578,6 +579,7 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 			}
 			if res.yielded {
 				anyYielded = true
+				yieldedAccountIDs = append(yieldedAccountIDs, acct.ID)
 			}
 			switch res.nextStatus {
 			case SearchArchiveStatusRunning:
@@ -596,7 +598,10 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 			return jobs.Defer(cfg.deferDelay, nil)
 		}
 		if anyYielded {
-			return jobs.Defer(cfg.deferDelay, nil)
+			yieldedIDs := yieldedAccountIDs
+			return jobs.Defer(cfg.deferDelay, func() bool {
+				return s.allCommandSlotsBusy(yieldedIDs)
+			})
 		}
 		if transientErr != nil {
 			if madeProgress {

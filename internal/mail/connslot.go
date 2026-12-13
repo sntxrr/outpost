@@ -217,6 +217,29 @@ func (c *commandSlot) hasHigherPriorityWaiter() bool {
 	return waiting
 }
 
+func (c *commandSlot) isBusy() bool {
+	c.mu.Lock()
+	busy := c.held || len(c.highWaiters) > 0
+	c.mu.Unlock()
+	return busy
+}
+
+func (s *Service) allCommandSlotsBusy(accountIDs []string) bool {
+	if len(accountIDs) == 0 {
+		return false
+	}
+	for _, id := range accountIDs {
+		val, ok := s.commandSlots.Load(id)
+		if !ok {
+			return false
+		}
+		if !val.(*commandSlot).isBusy() {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *commandSlot) yieldNotify() <-chan struct{} {
 	c.mu.Lock()
 	ch := c.yieldCh

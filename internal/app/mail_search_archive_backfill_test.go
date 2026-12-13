@@ -161,9 +161,8 @@ func TestMailSearchArchiveBackfillEndToEndHTTP(t *testing.T) {
 		"imap_password": "pw",
 	})
 
-	syncResp, syncBody := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+acct.ID+"/sync", nil, f.aliceCookie, sameOriginHeaders(f.ti))
-	assertAccountStatus(t, syncResp, syncBody, http.StatusAccepted, "")
-	stream.waitJob(t, "", mail.KindSyncAccount, "succeeded")
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+	waitForNoPendingJobs(t, f, mail.KindSyncAccount)
 
 	// Before enabling search_all_mail, searching for the old body token finds 0 hits.
 	preSearchResp, preSearchBody := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/mail/search?q=xylophone", nil, f.aliceCookie, nil)

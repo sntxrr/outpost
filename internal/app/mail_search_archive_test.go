@@ -144,9 +144,8 @@ func TestMailSearchAllSettingAndPurgeHTTP(t *testing.T) {
 
 	// Trigger initial sync of the IMAP account and wait for it to finish so
 	// both real messages exist in SQLite before testing archive purge.
-	syncResp, syncBody := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+imapAcct.ID+"/sync", nil, f.aliceCookie, sameOriginHeaders(f.ti))
-	assertAccountStatus(t, syncResp, syncBody, http.StatusAccepted, "")
-	stream.waitJob(t, "", mail.KindSyncAccount, "succeeded")
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+	waitForNoPendingJobs(t, f, mail.KindSyncAccount)
 	// Reload imapAcct to pick up its current ETag after sync.
 	reloadResp, reloadBody := doJSONReq(t, f.ti, http.MethodGet, mailAccountsPath+"/"+imapAcct.ID, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, reloadResp, reloadBody, http.StatusOK, "")
