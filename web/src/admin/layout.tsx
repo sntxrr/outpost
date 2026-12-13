@@ -15,6 +15,7 @@ export function AdminLayout() {
   const section = adminSectionFor(pathname);
   // The list route shows Users & invites beside the list on desktop.
   const wide = section ? section.wide : true;
+  const fitViewport = section?.id === 'logs';
   return (
     <>
       <header className="workspace-heading settings-heading">
@@ -22,8 +23,9 @@ export function AdminLayout() {
       </header>
       <InsecureHTTPNotice />
       <SectionLayout title="Admin" home="/admin" current={section?.id ?? null} fallback="users"
-        groups={adminGroups} testID="admin-layout">
-        <div className="admin-content account-page" data-width={wide ? 'wide' : 'narrow'}><Outlet /></div>
+        groups={adminGroups} testID="admin-layout" fitViewport={fitViewport}>
+        <div className="admin-content account-page" data-width={wide ? 'wide' : 'narrow'}
+          data-fit-viewport={fitViewport ? 'true' : undefined}><Outlet /></div>
       </SectionLayout>
     </>
   );

@@ -1233,6 +1233,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     <PillarLayout
       pillar={drive}
       barLayout="single"
+      hideTopBar={phone && !showBrowserChrome}
       sidebar={phone ? undefined : viewsNav}
       sidebarFooter={phone ? undefined : settingsFooter}
       bar={driveBar}

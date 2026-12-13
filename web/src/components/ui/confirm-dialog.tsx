@@ -20,6 +20,7 @@
  */
 import { AlertDialog } from '@base-ui/react/alert-dialog';
 import { useId, useRef, useState, type ReactNode } from 'react';
+import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
 import './confirm-dialog.css';
 
 interface ConfirmDialogProps {
@@ -35,12 +36,15 @@ interface ConfirmDialogProps {
   pending?: boolean;
   error?: string;
   testID?: string;
+  /** Where focus returns when the confirmation closes. */
+  finalFocus?: OverlayFinalFocus;
 }
 
 export function ConfirmDialog({
   title, message, confirmLabel, cancelLabel = 'Cancel', destructive = false, typeToConfirm,
-  onConfirm, close, pending = false, error, testID = 'confirm-dialog',
+  onConfirm, close, pending = false, error, testID = 'confirm-dialog', finalFocus,
 }: ConfirmDialogProps) {
+  const { popupRef, finalFocus: resolvedFinalFocus } = useOverlayFinalFocus(finalFocus);
   const [typed, setTyped] = useState('');
   const [running, setRunning] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -71,8 +75,9 @@ export function ConfirmDialog({
     <AlertDialog.Root open onOpenChange={(open) => { if (!open && !busy) close(); }}>
       <AlertDialog.Portal>
         <AlertDialog.Backdrop className="dialog-backdrop" />
-        <AlertDialog.Popup className="dialog confirm-dialog" data-testid={testID}
-          initialFocus={typeToConfirm !== undefined ? field : destructive ? cancel : undefined}>
+        <AlertDialog.Popup ref={popupRef} className="dialog confirm-dialog" data-testid={testID}
+          initialFocus={typeToConfirm !== undefined ? field : destructive ? cancel : undefined}
+          finalFocus={resolvedFinalFocus}>
           <form className="confirm-dialog-body" onSubmit={(event) => { event.preventDefault(); void confirm(); }}>
             <AlertDialog.Title className="confirm-dialog-title">{title}</AlertDialog.Title>
             {message && <AlertDialog.Description className="confirm-dialog-message" render={<div />}>{message}</AlertDialog.Description>}

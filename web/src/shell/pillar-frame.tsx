@@ -72,6 +72,12 @@ export interface PillarLayoutProps {
    * Omit (with no `bar`) for legacy `.workspace-heading` while other Pillars migrate.
    */
   barLayout?: 'single' | 'panes';
+  /**
+   * When true in `'single'` mode, omits the full-width top `<PillarBar>` strip
+   * (keeping a visually hidden `<h1>` for document outline) so a child view that
+   * renders its own header bar does not stack an empty strip above it.
+   */
+  hideTopBar?: boolean;
   children: ReactNode;
 }
 
@@ -82,6 +88,7 @@ export function PillarLayout({
   bar,
   selectionBar,
   barLayout,
+  hideTopBar = false,
   children,
 }: PillarLayoutProps) {
   const sidebarOpen = useShellState((s) => s.sidebarOpen);
@@ -131,32 +138,36 @@ export function PillarLayout({
         )}
 
         {mode === 'single' && (
-          <PillarBar selecting={Boolean(selectionBar)} className="pillar-bar-top">
-            {selectionBar ? (
-              <>
-                <h1 className="sr-only">{pillar.title}</h1>
-                {selectionBar}
-              </>
-            ) : (
-              <>
-                <div className="pillar-bar-lead">
-                  {hasSidebar && (
-                    <>
-                      <SidebarToggleButton
-                        label={toggleLabel}
-                        shortcut={toggleShortcut}
-                        open={sidebarOpen}
-                        onToggle={toggleSidebar}
-                      />
-                      <span className="heading-divider" aria-hidden="true" />
-                    </>
-                  )}
-                  <h1 className="pillar-bar-title">{pillar.title}</h1>
-                </div>
-                {bar}
-              </>
-            )}
-          </PillarBar>
+          hideTopBar ? (
+            <h1 className="sr-only">{pillar.title}</h1>
+          ) : (
+            <PillarBar selecting={Boolean(selectionBar)} className="pillar-bar-top">
+              {selectionBar ? (
+                <>
+                  <h1 className="sr-only">{pillar.title}</h1>
+                  {selectionBar}
+                </>
+              ) : (
+                <>
+                  <div className="pillar-bar-lead">
+                    {hasSidebar && (
+                      <>
+                        <SidebarToggleButton
+                          label={toggleLabel}
+                          shortcut={toggleShortcut}
+                          open={sidebarOpen}
+                          onToggle={toggleSidebar}
+                        />
+                        <span className="heading-divider" aria-hidden="true" />
+                      </>
+                    )}
+                    <h1 className="pillar-bar-title">{pillar.title}</h1>
+                  </div>
+                  {bar}
+                </>
+              )}
+            </PillarBar>
+          )
         )}
 
         <div className="pillar-panes" data-sidebar={sidebarVisible ? 'open' : 'closed'}>
