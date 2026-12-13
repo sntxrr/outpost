@@ -365,6 +365,7 @@ func (b *s3StorageBackend) WriteStaged(ctx context.Context, req storageStagedWri
 		}
 		found := s3FileObservation(rel, s3Class(rel, false), meta)
 		found.noteMetadata = req.NoteProjection
+		found.driveContentTags = req.DriveContentTags
 		return storageWriteResult{
 			Found:     found,
 			WriteETag: s3ContentETag(meta),

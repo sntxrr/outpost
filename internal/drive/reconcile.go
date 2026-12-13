@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
@@ -72,6 +73,13 @@ func (s *Service) scan(ctx context.Context, root *os.Root, workspaceID string, s
 	if err != nil {
 		return outcome, err
 	}
+	var noteFolders []sqlcgen.DriveItem
+	if s.driveTagsEnabled {
+		noteFolders, err = s.store.Queries().ListRegisteredNoteFolders(ctx, workspaceID)
+		if err != nil {
+			return outcome, err
+		}
+	}
 	prior := make(map[string]sqlcgen.DriveItem, len(rows))
 	for _, row := range rows {
 		prior[row.RelPath] = row
@@ -95,6 +103,24 @@ func (s *Service) scan(ctx context.Context, root *os.Root, workspaceID string, s
 					switch {
 					case err == nil:
 						found.contentHash = hash
+						if s.driveTagsEnabled && isStandaloneDriveMarkdown(found.relPath, path.Base(found.relPath), found.class, noteFolders) {
+							tags, tagErr := readLocalDriveContentTags(root, found.relPath, found.version())
+							switch {
+							case tagErr == nil:
+								found.driveContentTags = &tags
+							case errors.Is(tagErr, fs.ErrNotExist), errors.Is(tagErr, ErrNotFound), errors.Is(tagErr, ErrSourceChanged), errors.Is(tagErr, ErrContentChanged), errors.Is(tagErr, ErrUnsafePath):
+								skipped[found.relPath] = struct{}{}
+								outcome.unstable = true
+								return nil
+							case ctx.Err() != nil:
+								return ctx.Err()
+							default:
+								skipped[found.relPath] = struct{}{}
+								outcome.partial = true
+								s.logger.WarnContext(ctx, "Drive scan could not read Markdown content tags", "workspace_id", workspaceID, scanErrorAttr(tagErr))
+								return nil
+							}
+						}
 					case errors.Is(err, fs.ErrNotExist), errors.Is(err, ErrSourceChanged), errors.Is(err, ErrUnsafePath):
 						// Wait for stable bytes before publishing an observation.
 						skipped[found.relPath] = struct{}{}
@@ -194,7 +220,7 @@ func (s *Service) reconcileItems(
 		if update.kind == "folder" {
 			parents[found.relPath] = update.id
 		}
-		if update.changed || update.observationChanged {
+		if update.changed || update.observationChanged || update.clearContentTags {
 			updates = append(updates, update)
 		}
 	}
@@ -223,6 +249,13 @@ func (s *Service) reconcileItems(
 		var changes []wsync.Change
 		var embeddingsDirty bool
 		err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			var tagNowStr string
+			getTagNow := func() string {
+				if tagNowStr == "" {
+					tagNowStr = db.FormatTime(s.clock.Now())
+				}
+				return tagNowStr
+			}
 			for _, update := range batch {
 				if update.displaced.ID != "" {
 					deleted, err := s.expireDriveItem(ctx, q, update.displaced)
@@ -235,8 +268,41 @@ func (s *Service) reconcileItems(
 				if err != nil {
 					return err
 				}
+				var tagsChanged bool
+				if s.driveTagsEnabled {
+					if update.found.driveContentTags != nil {
+						tagsChanged, err = s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, update.id, DriveTagSourceContent, *update.found.driveContentTags, getTagNow())
+						if err != nil {
+							return err
+						}
+					} else if update.clearContentTags {
+						shouldClear := true
+						name := path.Base(update.found.relPath)
+						if update.kind == "file" && IsMarkdownName(name) && update.found.class == visible {
+							inNoteFolder, nfErr := isNoteFolderMarkdownTx(ctx, q, sqlcgen.DriveItem{
+								WorkspaceID: workspaceID, RelPath: update.found.relPath, Name: name, Kind: "file", Classification: visible,
+							})
+							if nfErr != nil {
+								return nfErr
+							}
+							shouldClear = !inNoteFolder
+						}
+						if shouldClear {
+							tagsChanged, err = s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, update.id, DriveTagSourceContent, nil, getTagNow())
+							if err != nil {
+								return err
+							}
+						}
+					}
+				}
 				if update.changed {
 					changes = append(changes, change)
+				} else if tagsChanged {
+					tagChange, err := s.appendChange(ctx, q, workspaceID, update.id, update.parentID, wsync.OpUpsert)
+					if err != nil {
+						return err
+					}
+					changes = append(changes, tagChange)
 				}
 			}
 			driveDirty, err := s.syncDriveFTSBatchTx(ctx, q, workspaceID, batch)
@@ -458,6 +524,7 @@ type reconciledItem struct {
 	created, changed   bool
 	contentChanged     bool
 	observationChanged bool
+	clearContentTags   bool
 }
 
 func planReconciledItem(found foundItem, old, atPath sqlcgen.DriveItem, parentID string) (reconciledItem, error) {
@@ -482,6 +549,14 @@ func planReconciledItem(found foundItem, old, atPath sqlcgen.DriveItem, parentID
 	contentChanged := item.kind == "file" && (s3RowETag(old) != found.etag || (previousVersion != "" && previousVersion != version &&
 		(old.LocalVersion != previousVersion || old.ContentHash == "" || found.contentHash == "" || old.ContentHash != found.contentHash)))
 	item.contentChanged = contentChanged
+	if !item.created && item.kind == "file" {
+		newName := path.Base(found.relPath)
+		if IsMarkdownName(old.Name) && (!IsMarkdownName(newName) || (old.Classification != externalTool && found.class == externalTool)) {
+			item.clearContentTags = true
+		} else if IsMarkdownName(newName) && found.driveContentTags == nil && contentChanged && (item.size == 0 || item.size > maxIndexedNoteBytes) {
+			item.clearContentTags = true
+		}
+	}
 	item.changed = item.created || old.MissingSince != 0 || old.RelPath != found.relPath || old.ParentID != parentID ||
 		old.SizeBytes != item.size || old.ModifiedNs != item.modified || old.Classification != found.class || contentChanged
 	item.observationChanged = old.LocalIdentity != found.localID || old.LocalVersion != version || old.ContentHash != found.contentHash

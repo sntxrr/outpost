@@ -1651,3 +1651,237 @@ func TestDriveS3AssignmentPermissions(t *testing.T) {
 		t.Fatalf("failed validation changed the assignment: %+v", active.S3)
 	}
 }
+
+func TestDriveS3CopyClonesExplicitTagsAcrossFileFolderAndCheckpointResume(t *testing.T) {
+	t.Parallel()
+	const bucket = "copy-tags-bucket"
+	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
+	readmeBody := "---\ntags:\n  - md-yaml\n---\n# Readme\n\nBody #md-inline\n"
+	s3.Put(bucket, "ws/Single.txt", []byte("single payload"), time.Time{})
+	// Virtual subfolders (no trailing-slash placeholders for Project, Sub, or Deep).
+	s3.Put(bucket, "ws/Project/Sub/Deep/plan.txt", []byte("plan payload"), time.Time{})
+	s3.Put(bucket, "ws/Project/Sub/Deep/plain.txt", []byte("plain payload"), time.Time{})
+	s3.Put(bucket, "ws/Project/Sub/readme.md", []byte(readmeBody), time.Time{})
+	s3.Put(bucket, "ws/Project/Empty/", nil, time.Time{})
+	s3.Put(bucket, "ws/Dest/", nil, time.Time{})
+
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithJobBaseBackoff(time.Minute))
+	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
+
+	setTags := func(ti *testutil.TestInstance, cookie *http.Cookie, itemID string, tags []string) drive.ItemTags {
+		t.Helper()
+		res, body := apiclient.DoJSON(t, ti, http.MethodPut, driveItemsPath+"/"+itemID+"/tags",
+			map[string]any{"tags": tags}, cookie, apiclient.SameOriginHeaders(ti))
+		apiclient.AssertStatus(t, res, body, http.StatusOK, "")
+		return apiclient.Decode[drive.ItemTags](t, body)
+	}
+	getItem := func(ti *testutil.TestInstance, cookie *http.Cookie, itemID string) drive.Item {
+		t.Helper()
+		res, body := apiclient.DoJSON(t, ti, http.MethodGet, driveItemsPath+"/"+itemID, nil, cookie, nil)
+		apiclient.AssertStatus(t, res, body, http.StatusOK, "")
+		return apiclient.Decode[drive.Item](t, body)
+	}
+
+	root := listDrive(t, f.TI, f.AliceCookie, "")
+	single := driveItemNamed(t, root.Items, "Single.txt")
+	project := driveItemNamed(t, root.Items, "Project")
+	dest := driveItemNamed(t, root.Items, "Dest")
+
+	projectChildren := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+project.ID).Items
+	sub := driveItemNamed(t, projectChildren, "Sub")
+	emptyDir := driveItemNamed(t, projectChildren, "Empty")
+	subChildren := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+sub.ID).Items
+	deep := driveItemNamed(t, subChildren, "Deep")
+	readme := driveItemNamed(t, subChildren, "readme.md")
+	deepChildren := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+deep.ID).Items
+	planFile := driveItemNamed(t, deepChildren, "plan.txt")
+
+	// Wait for initial S3 body extraction to populate content tags on standalone readme.md.
+	eventuallyDrive(t, "S3 standalone .md content tags extracted", func() bool {
+		got := getItem(f.TI, f.AliceCookie, readme.ID)
+		return slices.Equal(got.ContentTags, []string{"md-inline", "md-yaml"})
+	})
+
+	setTags(f.TI, f.AliceCookie, single.ID, []string{"single-tag", "work/s3"})
+	setTags(f.TI, f.AliceCookie, project.ID, []string{"project-root"})
+	setTags(f.TI, f.AliceCookie, sub.ID, []string{"virtual-sub"})
+	setTags(f.TI, f.AliceCookie, deep.ID, []string{"virtual-deep"})
+	setTags(f.TI, f.AliceCookie, emptyDir.ID, []string{"empty-folder"})
+	setTags(f.TI, f.AliceCookie, planFile.ID, []string{"plan-leaf/v1"})
+	setTags(f.TI, f.AliceCookie, readme.ID, []string{"md-explicit"})
+
+	// Explicit tagging on S3 standalone .md must never mutate S3 object bytes.
+	if data, ok := s3.Object(bucket, "ws/Project/Sub/readme.md"); !ok || string(data) != readmeBody {
+		t.Fatalf("explicit tagging mutated S3 .md bytes: %q", data)
+	}
+
+	// 1. S3 single-file Copy clones explicit tags onto a new item_id.
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"operation": "copy", "item_ids": []string{single.ID}, "destination_id": dest.ID,
+	}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusAccepted, "")
+	singleLoc := res.Header.Get("Location")
+	eventuallyDrive(t, "S3 single-file copy succeeds", func() bool {
+		res, body := apiclient.DoJSON(t, f.TI, http.MethodGet, singleLoc, nil, f.AliceCookie, nil)
+		apiclient.AssertStatus(t, res, body, http.StatusOK, "")
+		job := apiclient.Decode[httpapi.JobResponseBody](t, body)
+		if job.LastError != nil {
+			t.Fatalf("single-file copy job failed: %s", *job.LastError)
+		}
+		return job.Status == "succeeded"
+	})
+	copiedSingle := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+dest.ID).Items, "Single.txt")
+	if copiedSingle.ID == single.ID {
+		t.Fatal("S3 single-file copy reused source item_id")
+	}
+	if !slices.Equal(copiedSingle.ExplicitTags, []string{"single-tag", "work/s3"}) || !slices.Equal(copiedSingle.Tags, []string{"single-tag", "work/s3"}) {
+		t.Fatalf("copied single file tags = %+v", copiedSingle)
+	}
+	setTags(f.TI, f.AliceCookie, copiedSingle.ID, []string{"copy-edited"})
+	if orig := getItem(f.TI, f.AliceCookie, single.ID); !slices.Equal(orig.ExplicitTags, []string{"single-tag", "work/s3"}) {
+		t.Fatalf("mutating copy changed original S3 tags: %+v", orig)
+	}
+
+	// 2. S3 folder Copy interrupted mid-copy survives restart + checkpoint/resume and clones explicit tags onto root, virtual folders, and tagged children.
+	s3.FailWrite(http.MethodPut, "ws/Dest/Project/Sub/Deep/plan.txt", http.StatusServiceUnavailable)
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"operation": "copy", "item_ids": []string{project.ID}, "destination_id": dest.ID,
+	}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusAccepted, "")
+	folderLoc := res.Header.Get("Location")
+
+	eventuallyDrive(t, "S3 folder copy checkpoints and requeues after transient PUT failure", func() bool {
+		res, body := apiclient.DoJSON(t, f.TI, http.MethodGet, folderLoc, nil, f.AliceCookie, nil)
+		apiclient.AssertStatus(t, res, body, http.StatusOK, "")
+		job := apiclient.Decode[httpapi.JobResponseBody](t, body)
+		return job.Status == "queued" && job.Attempts == 1
+	})
+
+	// Restart Instance to prove durable checkpoint/resume preserves source->target tag cloning.
+	dataDir := f.TI.DataDir
+	now := f.TI.Clock.Now()
+	f.TI.Server.Close()
+	if err := f.TI.Instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s3.FailWrite(http.MethodPut, "ws/Dest/Project/Sub/Deep/plan.txt", 0)
+	f.TI = testutil.NewTestInstance(t, testutil.WithDataDir(dataDir), testutil.WithStartTime(now.Add(2*time.Minute)), testutil.WithS3HTTPClient(s3.Client()))
+	f.AliceCookie = apiclient.Login(t, f.TI, "alice", testPassword)
+
+	eventuallyDrive(t, "S3 folder copy finishes after restart", func() bool {
+		res, body := apiclient.DoJSON(t, f.TI, http.MethodGet, folderLoc, nil, f.AliceCookie, nil)
+		apiclient.AssertStatus(t, res, body, http.StatusOK, "")
+		job := apiclient.Decode[httpapi.JobResponseBody](t, body)
+		return job.Status == "succeeded" && job.Attempts == 2
+	})
+
+	copiedProject := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+dest.ID).Items, "Project")
+	if copiedProject.ID == project.ID || !slices.Equal(copiedProject.ExplicitTags, []string{"project-root"}) {
+		t.Fatalf("copied Project = %+v, want new ID and explicit [project-root]", copiedProject)
+	}
+	copiedProjChildren := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+copiedProject.ID).Items
+	copiedSub := driveItemNamed(t, copiedProjChildren, "Sub")
+	copiedEmpty := driveItemNamed(t, copiedProjChildren, "Empty")
+	if copiedSub.ID == sub.ID || !slices.Equal(copiedSub.ExplicitTags, []string{"virtual-sub"}) {
+		t.Fatalf("copied virtual Sub = %+v, want [virtual-sub]", copiedSub)
+	}
+	if copiedEmpty.ID == emptyDir.ID || !slices.Equal(copiedEmpty.ExplicitTags, []string{"empty-folder"}) {
+		t.Fatalf("copied Empty = %+v, want [empty-folder]", copiedEmpty)
+	}
+
+	copiedSubChildren := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+copiedSub.ID).Items
+	copiedDeep := driveItemNamed(t, copiedSubChildren, "Deep")
+	copiedReadme := driveItemNamed(t, copiedSubChildren, "readme.md")
+	if copiedDeep.ID == deep.ID || !slices.Equal(copiedDeep.ExplicitTags, []string{"virtual-deep"}) {
+		t.Fatalf("copied virtual Deep = %+v, want [virtual-deep]", copiedDeep)
+	}
+	if copiedReadme.ID == readme.ID || !slices.Equal(copiedReadme.ExplicitTags, []string{"md-explicit"}) {
+		t.Fatalf("copied readme.md explicit tags = %+v, want [md-explicit]", copiedReadme)
+	}
+
+	copiedDeepChildren := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+copiedDeep.ID).Items
+	copiedPlan := driveItemNamed(t, copiedDeepChildren, "plan.txt")
+	copiedPlain := driveItemNamed(t, copiedDeepChildren, "plain.txt")
+	if copiedPlan.ID == planFile.ID || !slices.Equal(copiedPlan.ExplicitTags, []string{"plan-leaf/v1"}) {
+		t.Fatalf("copied plan.txt tags = %+v, want [plan-leaf/v1]", copiedPlan)
+	}
+	if len(copiedPlain.Tags) != 0 || len(copiedPlain.ExplicitTags) != 0 {
+		t.Fatalf("copied untagged plain.txt inherited folder tags: %+v", copiedPlain)
+	}
+
+	// Copied standalone .md gets its content-sourced tags from indexing while keeping cloned explicit tags.
+	eventuallyDrive(t, "copied S3 standalone .md content tags extracted", func() bool {
+		got := getItem(f.TI, f.AliceCookie, copiedReadme.ID)
+		return slices.Equal(got.ExplicitTags, []string{"md-explicit"}) &&
+			slices.Equal(got.ContentTags, []string{"md-inline", "md-yaml"}) &&
+			slices.Equal(got.Tags, []string{"md-explicit", "md-inline", "md-yaml"})
+	})
+
+	// 3. Saving S3 standalone .md updates content tags immediately without altering explicit tags.
+	doc := getNoteHTTP(t, f.TI, f.AliceCookie, copiedReadme.ID)
+	saveHeaders := apiclient.SameOriginHeaders(f.TI)
+	saveHeaders["If-Match"] = doc.ETag
+	updatedBody := "---\ntags:\n  - md-yaml\n---\n# Readme\n\nBody #md-s3-saved\n"
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPut, notesBasePath+"/"+copiedReadme.ID,
+		map[string]string{"content": updatedBody}, f.AliceCookie, saveHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+
+	savedReadme := getItem(f.TI, f.AliceCookie, copiedReadme.ID)
+	if !slices.Equal(savedReadme.ExplicitTags, []string{"md-explicit"}) ||
+		!slices.Equal(savedReadme.ContentTags, []string{"md-s3-saved", "md-yaml"}) ||
+		!slices.Equal(savedReadme.Tags, []string{"md-explicit", "md-s3-saved", "md-yaml"}) {
+		t.Fatalf("saved S3 standalone .md tags = %+v", savedReadme)
+	}
+	if data, ok := s3.Object(bucket, "ws/Dest/Project/Sub/readme.md"); !ok || string(data) != updatedBody {
+		t.Fatalf("saved S3 .md bytes = %q", data)
+	}
+
+	// 4. S3 move across the Note Folder boundary (out of Notes extracts via async extraction;
+	//    back into Notes hides at query time while preserving explicit tags).
+	runS3Transfer := func(op, destID string, ids []string) {
+		t.Helper()
+		res, body := apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+			"operation": op, "item_ids": ids, "destination_id": destID,
+		}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+		apiclient.AssertStatus(t, res, body, http.StatusAccepted, "")
+		loc := res.Header.Get("Location")
+		eventuallyDrive(t, "S3 "+op+" job succeeds", func() bool {
+			res, body := apiclient.DoJSON(t, f.TI, http.MethodGet, loc, nil, f.AliceCookie, nil)
+			apiclient.AssertStatus(t, res, body, http.StatusOK, "")
+			job := apiclient.Decode[httpapi.JobResponseBody](t, body)
+			if job.LastError != nil {
+				t.Fatalf("S3 %s job failed: %s", op, *job.LastError)
+			}
+			return job.Status == "succeeded"
+		})
+	}
+	notesFolder := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
+	s3Note := createNoteHTTP(t, f, map[string]any{
+		"parent_id": notesFolder.ID,
+		"name":      "Boundary.md",
+		"content":   "# Boundary\n\n#s3-note-boundary\n",
+	}, nil)
+	if inNotes := getItem(f.TI, f.AliceCookie, s3Note.ID); len(inNotes.Tags) != 0 || len(inNotes.ContentTags) != 0 {
+		t.Fatalf("S3 Note inside Notes/ exposed Drive tags: %+v", inNotes)
+	}
+
+	// Move out of Notes/ -> async extraction populates content_tags.
+	runS3Transfer("move", dest.ID, []string{s3Note.ID})
+	eventuallyDrive(t, "S3 .md moved out of Notes extracts content tags", func() bool {
+		got := getItem(f.TI, f.AliceCookie, s3Note.ID)
+		return slices.Equal(got.ContentTags, []string{"s3-note-boundary"})
+	})
+
+	// Add explicit tag, move back into Notes/ -> hidden immediately; move back out -> explicit + content restored.
+	setTags(f.TI, f.AliceCookie, s3Note.ID, []string{"s3-roundtrip"})
+	runS3Transfer("move", notesFolder.ID, []string{s3Note.ID})
+	if backInNotes := getItem(f.TI, f.AliceCookie, s3Note.ID); len(backInNotes.Tags) != 0 || len(backInNotes.ExplicitTags) != 0 {
+		t.Fatalf("S3 .md moved back into Notes/ exposed Drive tags: %+v", backInNotes)
+	}
+	runS3Transfer("move", "", []string{s3Note.ID})
+	eventuallyDrive(t, "S3 .md moved out of Notes again preserves explicit and content tags", func() bool {
+		got := getItem(f.TI, f.AliceCookie, s3Note.ID)
+		return slices.Equal(got.ExplicitTags, []string{"s3-roundtrip"}) &&
+			slices.Equal(got.ContentTags, []string{"s3-note-boundary"})
+	})
+}

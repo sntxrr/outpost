@@ -56,17 +56,19 @@ type s3MutationPayload struct {
 }
 
 type s3MutationPlan struct {
-	ItemID       string
-	Source       string
-	Target       string
-	Folder       bool
-	Parents      []string
-	Objects      []s3MutationObject
-	Skipped      int
-	TrashToken   string
-	OriginalPath string
-	Published    bool
-	Name         string
+	ItemID                  string
+	Source                  string
+	Target                  string
+	Folder                  bool
+	Parents                 []string
+	Objects                 []s3MutationObject
+	Skipped                 int
+	TrashToken              string
+	OriginalPath            string
+	Published               bool
+	Name                    string
+	ExplicitTags            map[string][]string `json:",omitempty"`
+	ExplicitTagsSnapshotted bool                `json:",omitempty"`
 }
 
 type s3MutationObject struct {
@@ -292,6 +294,14 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 		}
 		names[equivalentName(name)] = true
 		plan.Target = itemPath(parent, name)
+		if req.Action == S3Copy && s.driveTagsEnabled {
+			tagsByPath, tagErr := s.loadSourceExplicitTagsForCopyTx(ctx, m.queries, m.workspaceID, row.RelPath)
+			if tagErr != nil {
+				return nil, tagErr
+			}
+			plan.ExplicitTags = tagsByPath
+			plan.ExplicitTagsSnapshotted = true
+		}
 		plans = append(plans, plan)
 	}
 	if req.Action == S3Trash {

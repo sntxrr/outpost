@@ -542,3 +542,208 @@ func TestDriveTagsSSEItemChanged(t *testing.T) {
 	})
 	waitForItemChanged(fileB.ID)
 }
+
+func TestDriveStandaloneMarkdownContentTagsMergeBytesAndNotesBoundary(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserFixture(t)
+
+	saveMarkdown := func(itemID, etag, content string) drive.NoteSaveResult {
+		t.Helper()
+		headers := sameOriginHeaders(f.ti)
+		headers["If-Match"] = etag
+		resp, body := doJSONReq(t, f.ti, http.MethodPut, notesBasePath+"/"+itemID, map[string]string{"content": content}, f.aliceCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		return decodeIsolation[drive.NoteSaveResult](t, body)
+	}
+	driveTagCounts := func() map[string]int {
+		t.Helper()
+		out := make(map[string]int)
+		for _, dt := range listDriveTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"limit": {"100"}}).Items {
+			out[dt.Path] = dt.Count
+		}
+		return out
+	}
+	sharedTagByName := func(prefix string) map[string]struct{ count, note, drive int64 } {
+		t.Helper()
+		out := make(map[string]struct{ count, note, drive int64 })
+		for _, st := range listSharedTagsHTTP(t, f, f.aliceCookie, nil, url.Values{"prefix": {prefix}}).Items {
+			out[st.Path] = struct{ count, note, drive int64 }{st.Count, st.NoteCount, st.DriveCount}
+		}
+		return out
+	}
+
+	// 1. Upload a standalone Drive .md file with YAML tags: and inline #tags (plus numeric/code exclusions).
+	origContent := "---\ntags:\n  - Frontmatter-Tag\n  - work/Q1\n  - \"#Shared\"\n---\n# Guide\n\nBody #Inline/Child #shared #828 `#code-ignored`\n"
+	guide := successfulUpload(t, f, "", "guide.md", []byte(origContent), nil).Item
+
+	wantInitialContent := []string{"frontmatter-tag", "inline/child", "shared", "work/q1"}
+	gotGuide := getDriveItem(t, f.ti, f.aliceCookie, guide.ID)
+	if !slices.Equal(gotGuide.ContentTags, wantInitialContent) ||
+		len(gotGuide.ExplicitTags) != 0 ||
+		!slices.Equal(gotGuide.Tags, wantInitialContent) {
+		t.Fatalf("uploaded standalone .md tags = %+v, want content %v", gotGuide, wantInitialContent)
+	}
+	counts := driveTagCounts()
+	for _, path := range []string{"frontmatter-tag", "inline", "inline/child", "shared", "work", "work/q1"} {
+		if counts[path] != 1 {
+			t.Fatalf("GET /api/v1/drive/tags[%q] = %d, want 1 (all=%v)", path, counts[path], counts)
+		}
+	}
+	for _, excluded := range []string{"828", "code-ignored"} {
+		if _, exists := counts[excluded]; exists {
+			t.Fatalf("excluded token %q leaked into GET /api/v1/drive/tags: %v", excluded, counts)
+		}
+	}
+	if got := sharedTagByName("frontmatter-tag")["frontmatter-tag"]; got.count != 1 || got.drive != 1 || got.note != 0 {
+		t.Fatalf("GET /api/v1/tags frontmatter-tag = %+v, want count=1 drive=1 note=0", got)
+	}
+
+	// 2. Merge explicit DB tags without mutating .md bytes or ETag.
+	wsDir := f.ti.WorkspaceStoragePath(t, f.alice.WorkspaceID)
+	guideDiskPath := filepath.Join(wsDir, "guide.md")
+	beforeDoc := getNoteHTTP(t, f.ti, f.aliceCookie, guide.ID)
+
+	mergedSummary, _ := setDriveItemTagsHTTP(t, f, f.aliceCookie, guide.ID, []string{"db-only", "#SHARED", "work/q2"}, false)
+	if !slices.Equal(mergedSummary.ExplicitTags, []string{"db-only", "shared", "work/q2"}) ||
+		!slices.Equal(mergedSummary.ContentTags, wantInitialContent) ||
+		!slices.Equal(mergedSummary.Tags, []string{"db-only", "frontmatter-tag", "inline/child", "shared", "work/q1", "work/q2"}) {
+		t.Fatalf("merged PUT summary = %+v", mergedSummary)
+	}
+	// Shared/work ancestor counts must count guide.md once, not once per source or child.
+	counts = driveTagCounts()
+	if counts["shared"] != 1 || counts["work"] != 1 || counts["db-only"] != 1 || counts["work/q2"] != 1 {
+		t.Fatalf("merged GET /api/v1/drive/tags counts = %v", counts)
+	}
+	// Verify byte-for-byte preservation on disk and unchanged ETag.
+	diskBytes, err := os.ReadFile(guideDiskPath)
+	if err != nil {
+		t.Fatalf("ReadFile guide.md: %v", err)
+	}
+	if string(diskBytes) != origContent {
+		t.Fatalf("explicit Drive tag edit mutated guide.md bytes: got %q", diskBytes)
+	}
+	afterDoc := getNoteHTTP(t, f.ti, f.aliceCookie, guide.ID)
+	if afterDoc.ETag != beforeDoc.ETag || afterDoc.Content != origContent {
+		t.Fatalf("explicit Drive tag edit changed ETag/content: before=%q after=%q", beforeDoc.ETag, afterDoc.ETag)
+	}
+
+	// Clearing explicit tags leaves content-sourced tags intact and file bytes untouched.
+	clearedSummary, _ := setDriveItemTagsHTTP(t, f, f.aliceCookie, guide.ID, []string{}, false)
+	if len(clearedSummary.ExplicitTags) != 0 ||
+		!slices.Equal(clearedSummary.ContentTags, wantInitialContent) ||
+		!slices.Equal(clearedSummary.Tags, wantInitialContent) {
+		t.Fatalf("after clearing explicit tags = %+v", clearedSummary)
+	}
+	// Bulk explicit tag addition also preserves file bytes and content tags.
+	bulkUpdateDriveItemTagsHTTP(t, f, f.aliceCookie, map[string]any{
+		"item_ids": []string{guide.ID},
+		"add":      []string{"db-keep"},
+	})
+	if diskBytes, err = os.ReadFile(guideDiskPath); err != nil || string(diskBytes) != origContent {
+		t.Fatalf("bulk explicit tag edit mutated guide.md bytes: err=%v bytes=%q", err, diskBytes)
+	}
+
+	// 3. Saving standalone .md replaces ONLY source='content' tags and preserves source='explicit'.
+	saved := saveMarkdown(guide.ID, afterDoc.ETag, "# Guide\n\nUpdated #updated-inline\n")
+	gotAfterSave := getDriveItem(t, f.ti, f.aliceCookie, guide.ID)
+	if !slices.Equal(gotAfterSave.ExplicitTags, []string{"db-keep"}) ||
+		!slices.Equal(gotAfterSave.ContentTags, []string{"updated-inline"}) ||
+		!slices.Equal(gotAfterSave.Tags, []string{"db-keep", "updated-inline"}) {
+		t.Fatalf("after markdown save tags = %+v", gotAfterSave)
+	}
+	counts = driveTagCounts()
+	if counts["updated-inline"] != 1 || counts["db-keep"] != 1 || counts["frontmatter-tag"] != 0 || counts["inline"] != 0 {
+		t.Fatalf("counts after markdown save = %v", counts)
+	}
+
+	// Saving empty markdown clears all content tags while keeping explicit tags.
+	saveMarkdown(guide.ID, saved.ETag, "")
+	gotEmpty := getDriveItem(t, f.ti, f.aliceCookie, guide.ID)
+	if !slices.Equal(gotEmpty.ExplicitTags, []string{"db-keep"}) || len(gotEmpty.ContentTags) != 0 || !slices.Equal(gotEmpty.Tags, []string{"db-keep"}) {
+		t.Fatalf("after empty markdown save tags = %+v", gotEmpty)
+	}
+
+	// 4. Moves across the Note Folder boundary (folder subtree and single .md file).
+	notesFolder := defaultNoteFolder(t, f.ti, f.aliceCookie)
+	subFolder := driveCreateFolder(t, f, notesFolder.ID, "Sub", nil)
+	vaultNote := createNoteHTTP(t, f, map[string]any{
+		"parent_id": subFolder.ID,
+		"name":      "vault-note.md",
+		"content":   "---\ntags:\n  - vault-yaml\n---\n# Vault\n\nBody #vault/child\n",
+	}, nil)
+	vaultPDF := successfulUpload(t, f, subFolder.ID, "diagram.pdf", []byte("%PDF-1.4\n"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, vaultPDF.ID, []string{"pdf-tag"}, false)
+
+	// While in Notes/, vault-note.md is Notes-owned (not in Drive tags, never double-counted in GET /api/v1/tags).
+	if inNotes := getDriveItem(t, f.ti, f.aliceCookie, vaultNote.ID); len(inNotes.Tags) != 0 || len(inNotes.ContentTags) != 0 {
+		t.Fatalf("Note inside Notes/ exposed Drive tags: %+v", inNotes)
+	}
+	counts = driveTagCounts()
+	if counts["vault-yaml"] != 0 || counts["vault"] != 0 || counts["pdf-tag"] != 1 {
+		t.Fatalf("Drive counts while Sub is in Notes/ = %v", counts)
+	}
+	if got := sharedTagByName("vault-yaml")["vault-yaml"]; got.count != 1 || got.note != 1 || got.drive != 0 {
+		t.Fatalf("shared tag vault-yaml in Notes = %+v, want count=1 note=1 drive=0", got)
+	}
+
+	// Move entire folder subtree Notes/Sub OUT of Notes/ to Drive root: content tags extract immediately!
+	driveTransfer(t, f, "", "move", []string{subFolder.ID})
+	movedOutNote := getDriveItem(t, f.ti, f.aliceCookie, vaultNote.ID)
+	if !slices.Equal(movedOutNote.ContentTags, []string{"vault-yaml", "vault/child"}) ||
+		!slices.Equal(movedOutNote.Tags, []string{"vault-yaml", "vault/child"}) {
+		t.Fatalf("subtree moved out of Notes/ missing content tags: %+v", movedOutNote)
+	}
+	counts = driveTagCounts()
+	if counts["vault-yaml"] != 1 || counts["vault"] != 1 || counts["vault/child"] != 1 || counts["pdf-tag"] != 1 {
+		t.Fatalf("Drive counts after moving Sub out of Notes/ = %v", counts)
+	}
+	if got := sharedTagByName("vault-yaml")["vault-yaml"]; got.count != 1 || got.note != 0 || got.drive != 1 {
+		t.Fatalf("shared tag vault-yaml outside Notes = %+v, want count=1 note=0 drive=1", got)
+	}
+
+	// Add explicit tag to vault-note.md, then move Sub BACK INTO Notes/.
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, vaultNote.ID, []string{"survived-roundtrip"}, false)
+	driveTransfer(t, f, notesFolder.ID, "move", []string{subFolder.ID})
+
+	// Query-time active_note_folders hides Drive tags immediately while preserving explicit DB tags.
+	if backInNotes := getDriveItem(t, f.ti, f.aliceCookie, vaultNote.ID); len(backInNotes.Tags) != 0 || len(backInNotes.ExplicitTags) != 0 || len(backInNotes.ContentTags) != 0 {
+		t.Fatalf("moved back into Notes/ still exposed Drive tags: %+v", backInNotes)
+	}
+	counts = driveTagCounts()
+	if counts["survived-roundtrip"] != 0 || counts["vault-yaml"] != 0 || counts["vault"] != 0 || counts["pdf-tag"] != 1 {
+		t.Fatalf("Drive counts after moving Sub back into Notes/ = %v", counts)
+	}
+	if got := sharedTagByName("survived-roundtrip"); len(got) != 0 {
+		t.Fatalf("explicit tag on Note inside Notes/ leaked into GET /api/v1/tags: %+v", got)
+	}
+	resp, body := doJSONReq(t, f.ti, http.MethodPut, driveItemsPath+"/"+vaultNote.ID+"/tags", map[string]any{"tags": []string{"blocked"}}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "note_folder_markdown")
+
+	// Edit vault-note.md while in Notes/, then move the single file back OUT of Notes/.
+	noteDoc := getNoteHTTP(t, f.ti, f.aliceCookie, vaultNote.ID)
+	saveMarkdown(vaultNote.ID, noteDoc.ETag, "---\ntags:\n  - vault-yaml\n---\n# Vault\n\nBody #edited-in-notes\n")
+	movedSingle := driveTransfer(t, f, "", "move", []string{vaultNote.ID})
+	if len(movedSingle) != 1 ||
+		!slices.Equal(movedSingle[0].ExplicitTags, []string{"survived-roundtrip"}) ||
+		!slices.Equal(movedSingle[0].ContentTags, []string{"edited-in-notes", "vault-yaml"}) ||
+		!slices.Equal(movedSingle[0].Tags, []string{"edited-in-notes", "survived-roundtrip", "vault-yaml"}) {
+		t.Fatalf("single .md moved back out of Notes/ = %+v", movedSingle)
+	}
+
+	// 5. Renaming standalone .md -> .txt clears content tags while keeping explicit tags; .txt -> .md re-extracts them.
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, driveItemsPath+"/"+vaultNote.ID, map[string]string{"name": "vault-note.txt"}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	asTxt := decodeIsolation[drive.RenameResult](t, body)
+	if len(asTxt.ContentTags) != 0 || !slices.Equal(asTxt.ExplicitTags, []string{"survived-roundtrip"}) || !slices.Equal(asTxt.Tags, []string{"survived-roundtrip"}) {
+		t.Fatalf("renamed .md -> .txt tags = %+v", asTxt)
+	}
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, driveItemsPath+"/"+vaultNote.ID, map[string]string{"name": "vault-note.md"}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	asMD := decodeIsolation[drive.RenameResult](t, body)
+	if !slices.Equal(asMD.ExplicitTags, []string{"survived-roundtrip"}) ||
+		!slices.Equal(asMD.ContentTags, []string{"edited-in-notes", "vault-yaml"}) ||
+		!slices.Equal(asMD.Tags, []string{"edited-in-notes", "survived-roundtrip", "vault-yaml"}) {
+		t.Fatalf("renamed .txt -> .md tags = %+v", asMD)
+	}
+}
