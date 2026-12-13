@@ -487,11 +487,19 @@ func TestDriveHybridSearchPaginatesPast500FTSMatches(t *testing.T) {
 	active := waitNoteActiveIndex(t, f.TI)
 	driveSvc := f.TI.Instance.Drive()
 
+	// Wait for the workspace monitor's initial filesystem sweep to finish before
+	// seeding SQLite-only test rows directly, so reconcile does not mark them
+	// missing mid-pagination under CPU load.
+	wsID := f.Alice.WorkspaceID
+	eventuallyDrive(t, "drive workspace monitor ready", func() bool {
+		st, err := driveSvc.WatchStatus(ctx, wsID)
+		return err == nil && st.State == "ready"
+	})
+
 	// Seed 505 FTS-matching Drive files in one transaction plus 1 semantic-only
 	// file so hybrid pagination must traverse past the 500th FTS match without
 	// dropping items or truncating before TotalCount.
 	const ftsCount = 505
-	wsID := f.Alice.WorkspaceID
 	wsToken := fts.WorkspaceToken(wsID)
 	seededFTSIDs := make([]string, ftsCount)
 	semanticOnlyID := id.MustNew(id.PrefixItem)
