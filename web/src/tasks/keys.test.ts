@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Task } from './api/types';
 import {
+  captureQuickAddReturnTarget,
+  resolveQuickAddReturnTarget,
   resolveTaskKeyCommand,
   stepHorizontal,
   stepVertical,
+  type QuickAddFocusElementLike,
+  type QuickAddSurfaceLike,
   type TaskKeyEventLike,
 } from './keys';
 
@@ -169,5 +173,85 @@ describe('Tasks keyboard navigation (Story 42)', () => {
       hasActiveTask: true,
       canClearSelection: false,
     })).toBeNull();
+  });
+});
+
+interface MockFocusEl extends QuickAddFocusElementLike {
+  readonly id: string;
+  isConnected: boolean;
+  tagName: string;
+  disabled?: boolean;
+  hidden?: boolean;
+  inQuickAdd?: boolean;
+  inHiddenOrInert?: boolean;
+}
+
+function mockFocusEl(
+  id: string,
+  overrides: Partial<Omit<MockFocusEl, 'id' | 'hasAttribute' | 'closest' | 'focus'>> = {},
+): MockFocusEl {
+  const el: MockFocusEl = {
+    id,
+    isConnected: true,
+    tagName: 'ARTICLE',
+    ...overrides,
+    hasAttribute(name: string) {
+      if (name === 'disabled') return Boolean(el.disabled);
+      if (name === 'hidden') return Boolean(el.hidden);
+      return false;
+    },
+    closest(selector: string) {
+      if (selector.includes('.tasks-quick-add') && el.inQuickAdd) return el;
+      if ((selector.includes('[hidden]') || selector.includes('[inert]')) && el.inHiddenOrInert) return el;
+      return null;
+    },
+    focus() {},
+  };
+  return el;
+}
+
+describe('Tasks quick-add focus capture and restoration (#842)', () => {
+  it('captures a usable active element and ignores body, html, disabled, or quick-add inputs', () => {
+    const card = mockFocusEl('card-1');
+    const colAdd = mockFocusEl('col-add', { tagName: 'BUTTON' });
+    const body = mockFocusEl('body', { tagName: 'BODY' });
+    const html = mockFocusEl('html', { tagName: 'HTML' });
+    const qaInput = mockFocusEl('qa-input', { tagName: 'INPUT', inQuickAdd: true });
+    const disabledBtn = mockFocusEl('disabled-btn', { tagName: 'BUTTON', disabled: true });
+
+    expect(captureQuickAddReturnTarget(card, colAdd)).toBe(card);
+    expect(captureQuickAddReturnTarget(body, colAdd)).toBe(colAdd);
+    expect(captureQuickAddReturnTarget(html, colAdd)).toBe(colAdd);
+    expect(captureQuickAddReturnTarget(qaInput, colAdd)).toBe(colAdd);
+    expect(captureQuickAddReturnTarget(disabledBtn, colAdd)).toBe(colAdd);
+    expect(captureQuickAddReturnTarget(body, null)).toBeNull();
+  });
+
+  it('restores the captured element if connected, or falls back to the Column + button', () => {
+    const card = mockFocusEl('card-1');
+    const inboxAdd = mockFocusEl('inbox-add', { tagName: 'BUTTON' });
+    const todoAdd = mockFocusEl('todo-add', { tagName: 'BUTTON' });
+
+    const surface: QuickAddSurfaceLike<MockFocusEl> = {
+      querySelector<T extends MockFocusEl>(selector: string): T | null {
+        if (selector === '[data-column-role="inbox"] .tasks-column-add') return inboxAdd as T;
+        if (selector === '[data-column-id="col_todo"] .tasks-column-add') return todoAdd as T;
+        if (selector === '.tasks-column-add') return inboxAdd as T;
+        return null;
+      },
+    };
+
+    // Connected card is restored directly.
+    expect(resolveQuickAddReturnTarget({ element: card, columnID: 'col_todo' }, surface)).toBe(card);
+
+    // Disconnected card falls back to the target column's `+` button.
+    card.isConnected = false;
+    expect(resolveQuickAddReturnTarget({ element: card, columnID: 'col_todo' }, surface)).toBe(todoAdd);
+
+    // Missing prior element resolves symbolic `inbox` role fallback.
+    expect(resolveQuickAddReturnTarget({ element: null, columnID: 'inbox' }, surface)).toBe(inboxAdd);
+
+    // If the target column itself was removed, falls back to the first remaining `+` button.
+    expect(resolveQuickAddReturnTarget({ element: null, columnID: 'col_deleted' }, surface)).toBe(inboxAdd);
   });
 });

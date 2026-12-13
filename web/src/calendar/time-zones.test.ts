@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { convertWall, matchZones, viewerWall, zoneCity, zoneLabel } from './time-zones';
+import { convertWall, defaultZoneOptions, matchZones, viewerWall, zoneCity, zoneLabel } from './time-zones';
 
 const zones = ['Africa/Abidjan', 'America/Los_Angeles', 'America/New_York', 'America/Argentina/Buenos_Aires', 'Asia/Tokyo', 'Europe/London', 'UTC'];
 
@@ -17,6 +17,18 @@ describe('time zones', () => {
     expect(matchZones(zones, 'buenos').map(({ zone }) => zone)).toEqual(['America/Argentina/Buenos_Aires']);
     expect(matchZones(zones, 'new york').map(({ zone }) => zone)).toEqual(['America/New_York']);
     expect(matchZones(zones, '')).toEqual([]);
+  });
+
+  it('builds immediate default zone options with the current zone first, common zones next, and no duplicates', () => {
+    const initial = defaultZoneOptions(zones, 'Asia/Tokyo', 5);
+    expect(initial[0]).toBe('Asia/Tokyo');
+    expect(initial).toContain('UTC');
+    expect(initial).toContain('America/New_York');
+    expect(new Set(initial).size).toBe(initial.length);
+    expect(initial.length).toBeLessThanOrEqual(5);
+
+    // Current zone not in the base list is still surfaced first.
+    expect(defaultZoneOptions(zones, 'Pacific/Honolulu', 5)[0]).toBe('Pacific/Honolulu');
   });
 });
 

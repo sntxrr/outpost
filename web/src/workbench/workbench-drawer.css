@@ -18,6 +18,10 @@
     overflow: hidden;
   }
 
+  .workbench-drawer:focus {
+    outline: none;
+  }
+
   .workbench-drawer[data-docked="true"] {
     z-index: 5;
     box-shadow: none;

@@ -43,11 +43,6 @@ export function normalizeCounterWall(value: string): string {
   return value.length === 16 ? value + ':00' : value;
 }
 
-/** Shows seconds on a datetime-local input only when the value has non-zero seconds. */
-export function counterSecondsStep(allDay: boolean, value: string): number | undefined {
-  return allDay || /T\d\d:\d\d(:00)?$/.test(value) ? undefined : 1;
-}
-
 /**
  * Seeds a "Propose new time" draft from an invitation or Calendar occurrence in
  * the viewer's clock time zone, defaulting original-slot availability to Maybe.

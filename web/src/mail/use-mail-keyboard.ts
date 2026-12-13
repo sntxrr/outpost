@@ -221,13 +221,32 @@ export function useMailKeyboard({
   );
 
   useShortcuts((action: ShortcutActionId) => {
-    if (document.activeElement instanceof Element && document.activeElement.closest('[data-workbench]')) return;
+    const active = document.activeElement;
+    if (active instanceof Element && active.closest('[data-workbench], .compose-sheet, .mail-composer-mount')) return;
+    if (
+      action === 'mail.trash' &&
+      (!active || active === document.body || active === document.documentElement) &&
+      document.querySelector('.compose-sheet:not([data-view="minimized"])')
+    ) {
+      return;
+    }
     const rows = triage.actionTargets();
     switch (action) {
       case 'mail.next': moveOpenRow(1); break;
       case 'mail.previous': moveOpenRow(-1); break;
       case 'mail.archive': triage.runAction('archive', rows); break;
-      case 'mail.trash': triage.runAction('trash', rows); break;
+      case 'mail.trash': {
+        if (!searchActive && (view.selectedFolderRole === 'trash' || view.selectedFolderRole === 'spam')) break;
+        const activeFolderRole = activeMessage
+          ? view.folders.find((f) => f.id === activeMessage.folder_id)?.role
+          : undefined;
+        const trashableRows = rows.filter((row) => {
+          const role = row.folderRole ?? (row.id === activeMessage?.id ? activeFolderRole : undefined);
+          return role !== 'trash' && role !== 'spam';
+        });
+        if (trashableRows.length > 0) triage.runAction('trash', trashableRows);
+        break;
+      }
       case 'mail.flag': triage.runAction(rows.every((row) => row.isFlagged) ? 'unflag' : 'flag', rows); break;
       case 'mail.toggleRead': {
         const isOpenSingle =

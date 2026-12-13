@@ -978,6 +978,132 @@ test.describe('Drive', () => {
     await expect(toast).toHaveCount(0);
   });
 
+  test('trashes selected Drive items with Backspace only from list focus, ignores repeat holds, keeps Share Link warning, and no-ops in Trash and Shared', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/drive');
+    await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
+    await page.getByRole('table', { name: 'Files list' }).getByRole('link', { name: 'Reports', exact: true }).click();
+
+    const reports = page.getByRole('table', { name: 'Reports list' });
+    const summary = reports.getByRole('link', { name: 'Summary.txt', exact: true });
+    const budget = reports.getByRole('link', { name: 'Budget [draft].txt', exact: true });
+    const rowOf = (name: string) => reports.getByRole('row').filter({ has: page.getByRole('link', { name, exact: true }) });
+    const selectRow = (name: string) => rowOf(name).getByRole('cell').nth(1).click();
+    const toast = page.getByTestId('toast');
+    const card = page.getByTestId('shortcut-guide');
+
+    const trashRequests: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && /\/api\/v1\/drive\/trash(\/impact)?$/.test(new URL(req.url()).pathname)) {
+        trashRequests.push(new URL(req.url()).pathname);
+      }
+    });
+
+    // Repeated key-hold events (event.repeat) never trigger trash.
+    await selectRow('Summary.txt');
+    await expect(summary).toBeFocused();
+    await summary.evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', repeat: true, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', code: 'Delete', repeat: true, bubbles: true, cancelable: true }));
+    });
+
+    // Backspace on an unselected row or row control trashes nothing.
+    await budget.focus();
+    await page.keyboard.press('Backspace');
+    await rowOf('Summary.txt').getByRole('button', { name: 'Star Summary.txt', exact: true }).focus();
+    await page.keyboard.press('Backspace');
+    // Round-trip a positive shortcut so any stray async trash request would already have fired.
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    expect(trashRequests).toEqual([]);
+    await expect(summary).toBeVisible();
+    await expect(budget).toBeVisible();
+    await expect(toast).toHaveCount(0);
+
+    // Backspace on the selected row trashes it and Undo restores it.
+    await summary.focus();
+    await page.keyboard.press('Backspace');
+    const trashed = toast.filter({ hasText: 'Summary.txt moved to Trash' });
+    await expect(trashed).toBeVisible();
+    await expect(summary).toHaveCount(0);
+    await trashed.getByRole('button', { name: 'Undo' }).click();
+    await expect(summary).toBeVisible();
+    await expect(trashed).toHaveCount(0);
+
+    // Backspace on a shared file opens the Share Link impact confirmation dialog instead of silently trashing.
+    await selectRow('Summary.txt');
+    await page.getByRole('group', { name: 'Selection actions' }).getByRole('button', { name: 'Share', exact: true }).click();
+    const shareDialog = page.getByTestId('drive-share-dialog');
+    await expect(shareDialog).toBeVisible();
+    await shareDialog.getByRole('button', { name: 'Create Share Link', exact: true }).click();
+    await expect(shareDialog.getByTestId('share-link-row')).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    await expect(shareDialog).toHaveCount(0);
+
+    await selectRow('Summary.txt');
+    await expect(summary).toBeFocused();
+    await page.keyboard.press('Backspace');
+    const warning = page.getByTestId('drive-trash-share-warning');
+    await expect(warning).toBeVisible();
+    await expect(warning).toContainText('Move to Trash and revoke Share Links?');
+    await warning.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(warning).toHaveCount(0);
+    await expect(summary).toBeVisible();
+
+    // Trash Budget [draft].txt so Drive Trash has a real row to focus during the Trash-view no-op check.
+    await selectRow('Budget [draft].txt');
+    await expect(budget).toBeFocused();
+    await page.keyboard.press('Backspace');
+    const budgetTrashed = toast.filter({ hasText: 'Budget [draft].txt moved to Trash' });
+    await expect(budgetTrashed).toBeVisible();
+    await budgetTrashed.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(toast).toHaveCount(0);
+    trashRequests.length = 0;
+
+    // Drive Shared view treats Delete and Backspace on a focused row control as no-ops.
+    await page.getByRole('navigation', { name: 'Drive views' }).getByRole('link', { name: 'Shared', exact: true }).click();
+    await expect(page.getByRole('heading', { level: 2, name: 'Shared', exact: true })).toBeVisible();
+    const sharedList = page.getByRole('list', { name: 'Current Share Links' });
+    const sharedCopy = sharedList.getByRole('button', { name: 'Copy link for Summary.txt', exact: true });
+    await expect(sharedCopy).toBeVisible();
+    await sharedCopy.focus();
+    await expect(sharedCopy).toBeFocused();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    expect(trashRequests).toEqual([]);
+    await expect(sharedCopy).toBeVisible();
+    await expect(toast).toHaveCount(0);
+
+    // Drive Trash view treats Delete and Backspace on a focused trashed row and scroll region as no-ops.
+    await page.getByRole('navigation', { name: 'Drive views' }).getByRole('link', { name: 'Trash', exact: true }).click();
+    await expect(page.getByRole('heading', { level: 2, name: 'Trash', exact: true })).toBeVisible();
+    const trashTable = page.getByRole('table', { name: 'Trashed items' });
+    const restoreBudget = trashTable.getByRole('row').filter({ hasText: 'Budget [draft].txt' }).getByRole('button', { name: 'Restore' });
+    await expect(restoreBudget).toBeVisible();
+    await page.getByRole('region', { name: 'Trashed items' }).focus();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await restoreBudget.focus();
+    await expect(restoreBudget).toBeFocused();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    expect(trashRequests).toEqual([]);
+    await expect(restoreBudget).toBeVisible();
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect(toast).toHaveCount(0);
+  });
+
   test('organizes a selection with the keyboard and a folder drop', async ({ page, context, origin }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     await page.goto('/drive');

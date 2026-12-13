@@ -209,12 +209,12 @@ export function Card({
           ((task.tags?.length ?? 0) > 0 && (
             <div className="task-tags" data-testid={`task-tags-${task.ref}`}>
               {task.tags!.slice(0, 2).map((tag) => (
-                <span key={tag} className="task-tag">
+                <span key={tag} className="tag-pill task-tag" data-size="compact">
                   #{tag}
                 </span>
               ))}
               {task.tags!.length > 2 && (
-                <span className="task-tag-more">+{task.tags!.length - 2}</span>
+                <span className="tag-pill task-tag-more" data-size="compact">+{task.tags!.length - 2}</span>
               )}
             </div>
           ))}

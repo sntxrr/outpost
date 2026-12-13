@@ -1,6 +1,5 @@
 import {
   autocompletion,
-  completionStatus,
   pickedCompletion,
   type Completion,
   type CompletionSource,
@@ -39,6 +38,7 @@ import { canCompleteInMarkdown } from './attachment-actions';
 import { AttachmentPicker } from './attachment-picker';
 import {
   concealedFrontmatterMinPos,
+  createEditorEscapeExtension,
   createMarkdownEditorState,
   createRawExtension,
   createStyledExtension,
@@ -64,6 +64,7 @@ import { idleSourceDecorations, revealSource } from './idle-source';
 import { openItemLink, resolveItemLink, type WorkspaceCapabilities } from './item-link-api';
 import {
   completeItemLink,
+  guardedCompletionKeymap,
   itemLinkAutocompleteScope,
   notesAutocompletion,
   noteWikilinkStem,
@@ -84,7 +85,7 @@ import {
 } from './resume';
 import { searchHighlight, searchTerms } from './search-highlight';
 import { formattingKeys, type OpenTemplatePicker } from './styled-actions';
-import { styledMarkdown } from './styled-markdown';
+import { styledMarkdown, styledTagOptions } from './styled-markdown';
 import { flushActiveTableEditor, styledTableEditor, tableWikilinkHandler, type TableWikilinkHandler } from './table-editor';
 import { fetchSharedTags } from '../tasks/api/queries';
 import { noteTagAutocompleteScope } from './tag-autocomplete';
@@ -442,6 +443,7 @@ export interface StandaloneMarkdownStateConfig {
   scope?: StandaloneWikilinkScope;
   itemLinks?: ItemLinkScope;
   itemLinkAutocomplete?: ItemLinkAutocompleteScope;
+  onFilterTag?: (tag: string) => void;
   scopeCompartment?: Compartment;
   readOnly?: boolean;
   readOnlyCompartment?: Compartment;
@@ -491,6 +493,7 @@ export function createStandaloneMarkdownState({
   scope,
   itemLinks,
   itemLinkAutocomplete,
+  onFilterTag,
   scopeCompartment,
   readOnly = false,
   readOnlyCompartment,
@@ -505,6 +508,10 @@ export function createStandaloneMarkdownState({
   const lineSeparator = detectLineSeparator(doc);
   const enableItemLinks = surface !== 'task';
   const scopeExtension = [
+    styledTagOptions.of({
+      enabled: enableItemLinks,
+      ...(enableItemLinks && onFilterTag ? { onFilterTag } : {}),
+    }),
     ...(scope ? [standaloneWikilinkScope.of(scope)] : []),
     ...(enableItemLinks && scope ? [tableWikilinkHandler.of(createStandaloneTableWikilinkHandler(scope))] : []),
     ...(enableItemLinks && itemLinks ? [itemLinkScope.of(itemLinks)] : []),
@@ -539,23 +546,17 @@ export function createStandaloneMarkdownState({
     tooltips({ position: 'fixed' }),
     enableItemLinks
       ? notesAutocompletion([completeStandaloneWikilink, completeItemLink])
-      : autocompletion({ override: [completeStandaloneWikilink], interactionDelay: 0 }),
+      : [
+          autocompletion({ override: [completeStandaloneWikilink], defaultKeymap: false, interactionDelay: 0 }),
+          guardedCompletionKeymap,
+        ],
     emojiShortcodeExtension({ canComplete: canCompleteInMarkdown }),
     standaloneWikilinkWidgets,
     keymap.of([
       ...editorDefaultKeymap,
       ...historyKeymap,
     ]),
-    EditorView.domEventHandlers({
-      keydown(event, view) {
-        // Keep Escape inside CodeMirror while autocomplete is open so a parent
-        // modal <dialog> does not close on the same keystroke.
-        if (event.key === 'Escape' && completionStatus(view.state) !== null) {
-          event.stopPropagation();
-        }
-        return false;
-      },
-    }),
+    createEditorEscapeExtension(surface === 'task' ? 'dialog' : surface === 'workbench' ? 'workbench' : 'pane'),
     ...(onBlur
       ? [
           ViewPlugin.fromClass(class {
@@ -686,6 +687,8 @@ export interface NoteMarkdownEditorProps {
   onLeadingHeading?: (heading: string | null) => void;
   /** A Notes search whose words are marked in the text. */
   highlight?: string;
+  /** Optional Notes tag filter triggered by Cmd/Ctrl+Click on inline `#tag` pills. */
+  onFilterTag?: (tag: string) => void;
   /** True when the note was just created or explicitly opened to rename its title. */
   autoFocusTitle?: boolean;
 }
@@ -713,6 +716,8 @@ export interface StandaloneMarkdownEditorProps {
   enableTaskLinks?: boolean;
   onOpenTask?: (taskRef: string) => void;
   onOpenNote?: (noteID: string, line?: number) => void;
+  /** Optional Notes tag filter triggered by Cmd/Ctrl+Click on inline `#tag` pills. */
+  onFilterTag?: (tag: string) => void;
   onBlur?: () => void;
   editorViewRef?: React.MutableRefObject<EditorView | null>;
   /** Optional portal target for the shared Notes FormatBar (Aa, B, I, Checklist, Link). */
@@ -822,6 +827,7 @@ function StandaloneMarkdownEditor({
   enableTaskLinks = false,
   onOpenTask,
   onOpenNote,
+  onFilterTag,
   onBlur,
   editorViewRef,
   formatSlot,
@@ -854,6 +860,7 @@ function StandaloneMarkdownEditor({
   const onBlurRef = useRef(onBlur);
   const onOpenTaskRef = useRef(onOpenTask);
   const onOpenNoteRef = useRef(onOpenNote);
+  const onFilterTagRef = useRef(onFilterTag);
 
   userIDRef.current = userID;
   resumeKeyRef.current = resumeKey;
@@ -863,6 +870,19 @@ function StandaloneMarkdownEditor({
   onBlurRef.current = onBlur;
   onOpenTaskRef.current = onOpenTask;
   onOpenNoteRef.current = onOpenNote;
+  onFilterTagRef.current = onFilterTag;
+  const filterTag = useCallback(
+    (tag: string) => {
+      if (onFilterTagRef.current) {
+        onFilterTagRef.current(tag);
+        return;
+      }
+      void navigate({ to: '/notes', search: { tags: [tag] } });
+    },
+    [navigate],
+  );
+  const filterTagRef = useRef(filterTag);
+  filterTagRef.current = filterTag;
 
   const openNote = useCallback(
     (id: string, line?: number) => {
@@ -972,6 +992,7 @@ function StandaloneMarkdownEditor({
       scope: scopeRef.current,
       itemLinks: itemLinksScopeRef.current,
       itemLinkAutocomplete: itemAutocompleteRef.current,
+      onFilterTag: surface !== 'task' ? (tag) => filterTagRef.current(tag) : undefined,
       scopeCompartment: scopeCompartment.current,
       readOnly: readOnlyRef.current,
       readOnlyCompartment: readOnlyCompartment.current,
@@ -1091,6 +1112,10 @@ function StandaloneMarkdownEditor({
   useEffect(() => {
     viewRef.current?.dispatch({
       effects: scopeCompartment.current.reconfigure([
+        styledTagOptions.of({
+          enabled: surface !== 'task',
+          ...(surface !== 'task' ? { onFilterTag: (tag) => filterTagRef.current(tag) } : {}),
+        }),
         standaloneWikilinkScope.of(scope),
         ...(surface !== 'task' ? [tableWikilinkHandler.of(createStandaloneTableWikilinkHandler(scope))] : []),
         ...(itemLinksScope ? [itemLinkScope.of(itemLinksScope)] : []),
@@ -1147,6 +1172,7 @@ function NoteMarkdownEditor({
   formatSlot,
   onLeadingHeading,
   highlight,
+  onFilterTag,
   autoFocusTitle = false,
 }: NoteMarkdownEditorProps) {
   const [source, setSource] = useState(initialContent);
@@ -1178,6 +1204,20 @@ function NoteMarkdownEditor({
   const onChangeRef = useRef(onChange);
   const onToggleModeRef = useRef(onToggleMode);
   const openTemplateRef = useRef(openTemplate);
+  const onFilterTagRef = useRef(onFilterTag);
+  onFilterTagRef.current = onFilterTag;
+  const filterTag = useCallback(
+    (tag: string) => {
+      if (onFilterTagRef.current) {
+        onFilterTagRef.current(tag);
+        return;
+      }
+      void navigate({ to: '/notes', search: { tags: [tag] } });
+    },
+    [navigate],
+  );
+  const filterTagRef = useRef(filterTag);
+  filterTagRef.current = filterTag;
 
   const openLink = useCallback((id: string, line?: number) => {
     if (id === note.id) {
@@ -1190,6 +1230,10 @@ function NoteMarkdownEditor({
 
   const scopes = useMemo(() => [
     attachments.scope,
+    styledTagOptions.of({
+      enabled: true,
+      onFilterTag: (tag) => filterTagRef.current(tag),
+    }),
     itemLinkScope.of({
       open: (parsed) => openItemLink({ userID, queryClient, navigate, parsed }),
     }),
@@ -1403,7 +1447,7 @@ function NoteMarkdownEditor({
       ),
     });
 
-    if (hadEditorFocus && mode === 'raw') {
+    if (hadEditorFocus) {
       view.focus();
     }
   }, [mode, openTemplate]);

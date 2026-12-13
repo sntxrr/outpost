@@ -54,7 +54,7 @@ export function Board({
   quickAddInputRef: React.RefObject<HTMLInputElement | null>;
   pendingToggle: boolean;
   onOpen: (task: Task) => void;
-  onToggleAdd: (columnID: string) => void;
+  onToggleAdd: (columnID: string, trigger?: HTMLElement | null) => void;
   onCloseAdd: () => void;
   onSubmitAdd: (columnID: string, payload: QuickAddSubmitPayload) => Promise<boolean>;
   onToggleDone: (task: Task, nextDone: boolean) => void;

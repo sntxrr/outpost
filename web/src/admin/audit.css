@@ -36,7 +36,7 @@
   /* Every filter puts its label on the same line above its box. */
   .admin-audit-filters {
     @apply grid items-start gap-3;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr));
   }
 
   .admin-audit-filters .account-field {

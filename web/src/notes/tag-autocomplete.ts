@@ -4,6 +4,9 @@ import { Facet } from '@codemirror/state';
 import type { SharedTag } from '../tasks/api/types';
 import { normalizeTag } from '../tasks/quick-add-parser';
 import { canCompleteInMarkdown } from './attachment-actions';
+import { PRECEDING_FORBIDDEN_RE, TAG_CHAR_RE } from './inline-tags';
+
+export { PRECEDING_FORBIDDEN_RE, TAG_CHAR_RE };
 
 export interface NoteTagAutocompleteScope {
   suggestTags: (prefix: string, signal: AbortSignal) => Promise<readonly SharedTag[]>;
@@ -20,9 +23,6 @@ export const noteTagAutocompleteScope = Facet.define<
 >({
   combine: (values) => values[0],
 });
-
-const TAG_CHAR_RE = /[\p{L}\p{M}\p{N}_/-]/u;
-const PRECEDING_FORBIDDEN_RE = /[\p{L}\p{M}\p{N}_#/\\-]/u;
 
 function hasUnclosedWikilinkBefore(linePrefix: string): boolean {
   const lastOpen = linePrefix.lastIndexOf('[[');

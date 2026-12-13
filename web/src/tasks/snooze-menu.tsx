@@ -1,6 +1,7 @@
 import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { CalendarClock, ChevronRight, X } from 'lucide-react';
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -10,18 +11,19 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
 } from 'react';
-import '../calendar/mini-month.css';
-import { addDays, addMonths, type TimeFormat, type WeekStart } from '../calendar/dates';
-import { MiniMonth } from '../calendar/mini-month';
-import { parseClockTime, startSuggestions } from '../calendar/quick-time';
+import { addDays, addMonths } from '../lib/civil-date';
+import { MiniMonth } from '../components/ui/mini-month';
+import { TimeCombobox } from '../components/ui/time-combobox';
 import {
   formatWeekdayDate,
   getDateTimePreferences,
   subscribeDateTimePreferences,
   toWallClock,
   type DateFormat,
+  type TimeFormat,
+  type WeekStart,
 } from '../lib/date-time';
-import { formatTaskTime, hhmmToMinutes, minutesToHHMM } from './api/format';
+import { formatTaskTime, hhmmToMinutes, minutesToHHMM, normalizeTaskClockTime } from './api/format';
 import type { Task } from './api/types';
 import './dialog/dialog.css';
 import './tasks.css';
@@ -310,17 +312,26 @@ export function TaskSnoozeDialog({
   onClose,
 }: TaskSnoozeDialogProps) {
   const titleID = useId();
-  const timeListID = useId();
-  const dialogRef = useRef<HTMLDialogElement>(null);
+  const timeFieldID = useId();
+  const timeLabelID = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const pressedOutsideRef = useRef(false);
 
   const [mode, setMode] = useState<'presets' | 'custom'>(initialMode);
   const [pickedDate, setPickedDate] = useState<string>(() => task.due_date || addDays(today, 1));
-  const [timeText, setTimeText] = useState<string>(() =>
-    task.due_time ? formatTaskTime(task.due_time, timeFormat) : '',
-  );
-  const [timeError, setTimeError] = useState('');
+  const [pickedTime, setPickedTime] = useState<string>(() => task.due_time ?? '');
+  const [timeValid, setTimeValid] = useState(true);
+  const pickedTimeRef = useRef(pickedTime);
+  pickedTimeRef.current = pickedTime;
+  const timeValidRef = useRef(timeValid);
+  timeValidRef.current = timeValid;
+
+  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
+    dialogRef.current = node;
+    setDialogEl(node);
+  }, []);
 
   const { dateFormat } = useSyncExternalStore(
     subscribeDateTimePreferences,
@@ -339,7 +350,6 @@ export function TaskSnoozeDialog({
       }),
     [dateFormat, task.due_date, task.due_time, timeFormat, timezone, today],
   );
-  const timeOptions = useMemo(() => startSuggestions(timeFormat), [timeFormat]);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -372,20 +382,15 @@ export function TaskSnoozeDialog({
   };
 
   const submitCustom = () => {
-    if (!pickedDate) return;
-    const trimmed = timeText.trim();
-    if (!trimmed) {
+    if (!pickedDate || !timeValidRef.current) return;
+    const time = pickedTimeRef.current;
+    if (!time) {
       // Explicit empty string clears time if the task had one; undefined preserves undated.
       onSnooze(pickedDate, task.due_time ? '' : undefined);
       onClose();
       return;
     }
-    const mins = parseClockTime(trimmed);
-    if (mins === undefined || mins >= 24 * 60) {
-      setTimeError('Enter a valid time (for example 9:00 AM or 17:00).');
-      return;
-    }
-    onSnooze(pickedDate, minutesToHHMM(mins));
+    onSnooze(pickedDate, time);
     onClose();
   };
 
@@ -401,7 +406,7 @@ export function TaskSnoozeDialog({
 
   return (
     <dialog
-      ref={dialogRef}
+      ref={setDialogNode}
       className="task-snooze-dialog"
       data-testid="task-snooze-dialog"
       aria-labelledby={titleID}
@@ -468,7 +473,8 @@ export function TaskSnoozeDialog({
               data-testid="task-snooze-dialog-pick-date"
               disabled={pending}
               onClick={() => {
-                setTimeError('');
+                timeValidRef.current = true;
+                setTimeValid(true);
                 setMode('custom');
               }}
             >
@@ -490,52 +496,37 @@ export function TaskSnoozeDialog({
               date={pickedDate}
               today={today}
               weekStart={weekStart}
+              dateFormat={dateFormat}
               onDate={setPickedDate}
             />
             <div className="task-snooze-time-row">
-              <label className="task-field">
-                <span className="task-field-label">Time (optional)</span>
-                <div className="task-time-input-wrap">
-                  <input
-                    type="text"
-                    list={timeListID}
-                    inputMode="text"
-                    autoComplete="off"
-                    placeholder="No time"
-                    aria-label="Snooze time"
-                    data-testid="task-snooze-custom-time"
-                    value={timeText}
-                    aria-invalid={timeError ? true : undefined}
-                    onChange={(event) => {
-                      setTimeText(event.target.value);
-                      setTimeError('');
-                    }}
-                  />
-                  {timeText && (
-                    <button
-                      type="button"
-                      className="task-inline-clear"
-                      aria-label="Clear time"
-                      onClick={() => {
-                        setTimeText('');
-                        setTimeError('');
-                      }}
-                    >
-                      <X size={13} aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-                <datalist id={timeListID}>
-                  {timeOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value} />
-                  ))}
-                </datalist>
-              </label>
-              {timeError && (
-                <p className="inline-error" role="alert">
-                  {timeError}
-                </p>
-              )}
+              <div className="task-field">
+                <label id={timeLabelID} className="task-field-label" htmlFor={timeFieldID}>
+                  Time (optional)
+                </label>
+                <TimeCombobox
+                  id={timeFieldID}
+                  label="Snooze time"
+                  labelledBy={timeLabelID}
+                  value={pickedTime}
+                  timeFormat={timeFormat}
+                  placeholder="No time"
+                  allowClear
+                  clearLabel="Clear time"
+                  size="compact"
+                  portalContainer={dialogEl}
+                  testID="task-snooze-custom-time"
+                  onValidityChange={(valid) => {
+                    timeValidRef.current = valid;
+                    setTimeValid(valid);
+                  }}
+                  onChange={(nextTime) => {
+                    const hhmm = normalizeTaskClockTime(nextTime);
+                    pickedTimeRef.current = hhmm;
+                    setPickedTime(hhmm);
+                  }}
+                />
+              </div>
               <p className="task-snooze-zone">
                 Times are in {timezone.replaceAll('_', ' ')}.
               </p>
@@ -561,7 +552,7 @@ export function TaskSnoozeDialog({
                 type="submit"
                 className="primary-button"
                 data-testid="task-snooze-custom-submit"
-                disabled={pending || !pickedDate}
+                disabled={pending || !pickedDate || !timeValid}
               >
                 Snooze
               </button>

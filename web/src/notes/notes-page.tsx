@@ -22,7 +22,7 @@ import { PillarBar, PillarBarLead, PillarLayout } from '../shell/pillar-frame';
 import { pillars } from '../shell/pillars';
 import { useShellState } from '../shell/state';
 import { useFixedKeys } from '../shortcuts/fixed-keys';
-import { configuredShortcuts } from '../shortcuts/registry';
+import { configuredShortcuts, shortcutBinding } from '../shortcuts/registry';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { useAddToTasksController } from '../tasks/add-to-tasks';
 import {
@@ -464,6 +464,24 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   useShortcuts((action) => {
     if (action === 'notes.new' && canWrite && createParent && !createNote.isPending) {
       createNote.mutate({ parentID: createParent.id });
+      return;
+    }
+    if (action === 'notes.trash') {
+      if (!canDelete || !root || deletedView || searching || foldersScreen || scratchpadView || deleting.current) return;
+      if (document.querySelector('[role="menu"]')) return;
+      const container = listNav.current;
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (!container || !active || !container.contains(active)) return;
+      const listRoot = container.querySelector<HTMLElement>('[data-testid="notes-list"]');
+      if (!listRoot || !listRoot.contains(active) || !active.matches('.notes-list-link')) return;
+      const rowID = active.closest<HTMLElement>('[data-note-id]')?.dataset.noteId;
+      if (!rowID) return;
+      if (selection.count >= 2 && selection.isSelected(rowID)) {
+        void removeNotes(selection.selectedItems, true);
+        return;
+      }
+      const note = orderedNotes.find((item) => item.id === rowID);
+      if (note) void removeNote(note, true);
     }
   }, dialogOpen, noteShortcuts);
 
@@ -1253,6 +1271,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
               <IconButton
                 icon={Trash2}
                 label="Delete"
+                shortcut={shortcutBinding('notes.trash', noteShortcuts)}
                 className="notes-bulk-delete"
                 onClick={() => void removeNotes(selection.selectedItems, true)}
               />
@@ -1303,7 +1322,6 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
             endDrag={clearDrag}
             actions={(note) => menuFor(note, note.pinned, true)}
             batchActions={batchMenuFor}
-            batchRemove={canDelete ? (selected) => void removeNotes(selected, true) : undefined}
             focusID={rowFocus}
             onFocused={() => setRowFocus(undefined)}
           />
@@ -1348,6 +1366,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
         secondary={
           noteID ? (
             <NoteEditorPane key={noteID} userID={userID} itemID={noteID} surface="notes" onOpen={revealNote} highlight={search.q}
+              onFilterTag={(tag) => updateSearch({ ...search, tags: toggleNoteSearchTag(search.tags, tag) })}
               back={phone ? { label: deletedView ? 'Recently deleted' : searching ? 'Search' : title || 'Notes', onBack: backToList } : undefined}
               autoFocusTitle={focusTitleID === noteID} onTitleFocused={() => setFocusTitleID(null)} handleRef={editor}
               menu={(doc) => menuFor(doc, listed(doc.id)?.pinned ?? false, false)} />
@@ -1355,6 +1374,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
             <NotesScratchpadPane
               userID={userID}
               back={phone ? { label: title || 'Notes', onBack: backToList } : undefined}
+              onFilterTag={(tag) => updateSearch({ ...search, tags: toggleNoteSearchTag(search.tags, tag) })}
             />
           ) : (
             <section className="work-surface notes-empty-surface" aria-label="Notes">

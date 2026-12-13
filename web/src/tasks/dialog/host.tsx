@@ -1,5 +1,5 @@
 import { X } from 'lucide-react';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { APIError } from '../../api/result';
 import { useTask } from '../api/queries';
 import type { Task, TaskActionExtensions, TaskColumn, TaskDialogSlots } from '../api/types';
@@ -90,6 +90,12 @@ export function TaskDialogHost({
       dialog.close();
     }
   }, [isOpen, taskRef, draftColumnID]);
+
+  // Clear pendingSubtaskEscapeRef once navigation to the parent task settles so
+  // a later close event on the parent task never mistakenly reopens the dialog.
+  useEffect(() => {
+    pendingSubtaskEscapeRef.current = false;
+  }, [taskRef]);
 
   const handleClose = useCallback(
     (overrideTask?: Task | null) => {

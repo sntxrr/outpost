@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { admin, expect, post, test } from './instance';
+import { admin, expect, pickDate, post, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -428,12 +428,8 @@ test('Multi-selection (click, Cmd/Ctrl-click, Shift-click) and bulk bar Move, Pr
   await expect(card1.getByLabel('high priority')).toBeVisible();
   await expect(card2.getByLabel('high priority')).toHaveCount(0);
 
-  // Bulk Due date -> custom date 2027-01-15 on T-03 and T-01.
-  await bulkBar.getByTestId('tasks-bulk-due').click();
-  const duePopover = page.getByTestId('tasks-bulk-due-popover');
-  await expect(duePopover).toBeVisible();
-  await duePopover.getByTestId('tasks-bulk-due-input').fill('2027-01-15');
-  await duePopover.getByTestId('tasks-bulk-due-apply').click();
+  // Bulk Due date -> custom date 2027-01-15 via shared DatePicker on T-03 and T-01.
+  await pickDate(bulkBar.getByTestId('tasks-bulk-due'), '2027-01-15');
   await expect.poll(async () => {
     const [r1, r2, r3] = await Promise.all([
       context.request.get(`${origin}/api/v1/tasks/T-01`).then((r) => r.json() as Promise<{ due_date?: string }>),
@@ -624,5 +620,167 @@ test('Page-load keyboard navigation across Columns, x check-off keeping selectio
   await expect(page.getByTestId('tasks-column-inbox').getByTestId('task-card-T-02')).toBeVisible();
   await page.keyboard.press('d');
   await expect(page.getByTestId('tasks-column-done').getByTestId('task-card-T-02')).toBeVisible();
+});
+
+test('Single Escape inside task-dialog-description closes dialog (stepping Subtask to parent first) and returns focus to Card or Workbench row', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const parent = (await post(context, origin, '/tasks', {
+    title: 'Parent task',
+    description: 'Initial notes',
+  })) as { id: string; ref: string };
+  const child = (await post(context, origin, '/tasks', {
+    title: 'Child subtask',
+    parent_id: parent.id,
+  })) as { id: string; ref: string };
+  const lookup = (await post(context, origin, '/tasks', {
+    title: 'Lookup target',
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const parentCard = page.getByTestId(`task-card-${parent.ref}`);
+  await expect(parentCard).toBeVisible();
+
+  // 1. Open top-level Task, type in description (no autocomplete popup), and press Escape ONCE.
+  await parentCard.dblclick();
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+  const descContent = dialog.locator('[data-testid="task-dialog-description"] .cm-content');
+  await descContent.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' extra desc');
+  await expect(dialog.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/tasks$/);
+  await expect(parentCard).toBeFocused();
+  await expect(parentCard).toHaveAttribute('data-selected', 'true');
+
+  // Verify the typed description flushed cleanly on close.
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/tasks/${parent.ref}`);
+    const body = (await res.json()) as { description: string };
+    return body.description;
+  }).toContain('extra desc');
+
+  // 2. Open Subtask from parent dialog, type in Subtask description -> 1st Escape steps back to parent, 2nd closes and returns focus to parent Card.
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
+  await dialog.getByTestId(`task-dialog-subtask-${child.ref}`).click();
+  await expect(page).toHaveURL(new RegExp(`/tasks/${child.ref}$`));
+  await expect(dialog.getByTestId('task-dialog-title')).toHaveValue('Child subtask');
+
+  const subDesc = dialog.locator('[data-testid="task-dialog-description"] .cm-content');
+  await subDesc.click();
+  await page.keyboard.type('subtask detail');
+  await expect(dialog.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/tasks/${parent.ref}$`));
+  await expect(dialog.getByTestId('task-dialog-title')).toHaveValue('Parent task');
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/tasks$/);
+  await expect(parentCard).toBeFocused();
+
+  // 3. When [[ autocomplete popup IS open, 1st Escape dismisses popup only and 2nd Escape closes dialog.
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
+  await descContent.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(` [[${lookup.ref}`);
+  await expect(page.locator('.cm-tooltip-autocomplete')).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(parentCard).toBeFocused();
+
+  // 4. Opened from Workbench: single Escape from description closes Task dialog and returns focus to the triggering Workbench row.
+  await page.goto('/calendar');
+  await page.getByTestId('workbench-toggle').click();
+  const drawer = page.getByTestId('workbench-drawer');
+  await expect(drawer).toBeVisible();
+  const wbRow = page.getByTestId(`workbench-task-open-${parent.ref}`);
+  await expect(wbRow).toBeVisible();
+  await wbRow.click();
+
+  await expect(dialog).toBeVisible();
+  await descContent.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' via workbench');
+  await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(drawer).toBeVisible();
+  await expect(wbRow).toBeFocused();
+});
+
+test('Task dialog keeps Task intact on Enter in title followed by Backspace, while # and Delete still move it to Trash', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const colsRes = await context.request.get(origin + '/api/v1/tasks/columns');
+  await expect(colsRes).toBeOK();
+  const cols = (await colsRes.json() as { items: { id: string; name: string; role?: string }[] }).items;
+  const inboxCol = cols.find((c) => c.role === 'inbox')!;
+
+  const task = (await post(context, origin, '/tasks', {
+    title: 'Keep me safe on Backspace',
+    column_id: inboxCol.id,
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const card = page.getByTestId(`task-card-${task.ref}`);
+  await expect(card).toBeVisible();
+
+  await card.dblclick();
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+
+  // Edit title, press Enter (which settles title and blurs the input), then press Backspace:
+  // the dialog must remain open and the Task must NOT be deleted.
+  const titleInput = dialog.getByTestId('task-dialog-title');
+  await titleInput.click();
+  await titleInput.fill('Updated title before Backspace');
+  await titleInput.press('Enter');
+  await expect(titleInput).not.toBeFocused();
+
+  await page.keyboard.press('Backspace');
+  await expect(dialog).toBeVisible();
+  await expect(titleInput).toHaveValue('Updated title before Backspace');
+  await expect(page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Trash/ })).toHaveCount(0);
+
+  // Verify backend still has the Task active (not deleted).
+  const checkRes = await context.request.get(`${origin}/api/v1/tasks/${task.ref}`);
+  await expect(checkRes).toBeOK();
+  const checkBody = (await checkRes.json()) as { title: string; deleted_at?: string | null };
+  expect(checkBody.title).toBe('Updated title before Backspace');
+  expect(checkBody.deleted_at ?? null).toBeNull();
+
+  // Plain Delete inside the Task dialog (when not typing) still moves the Task to Trash with Undo.
+  await page.keyboard.press('Delete');
+  await expect(dialog).toBeHidden();
+  await expect(card).toHaveCount(0);
+  const deleteToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: /Moved .* to Trash/ });
+  await expect(deleteToast).toBeVisible();
+  await deleteToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(card).toBeVisible();
+
+  // `#` inside the Task dialog (when not typing) still moves the Task to Trash.
+  await card.dblclick();
+  await expect(dialog).toBeVisible();
+  await dialog.click({ position: { x: 12, y: 12 } });
+  await page.keyboard.press('#');
+  await expect(dialog).toBeHidden();
+  await expect(card).toHaveCount(0);
 });
 

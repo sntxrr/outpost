@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, openCalendarConnection, openSubscribeToCalendar, post, profile, regularUser, searchIn, setPreferences, test } from './instance';
+import { admin, expect, openCalendarConnection, openSubscribeToCalendar, pickDate, pickTime, post, profile, regularUser, searchIn, setPreferences, test } from './instance';
 import type { components } from '../src/api/schema';
 import type { Page } from '@playwright/test';
 
@@ -235,7 +235,7 @@ test('creates, renames and uses a local Calendar in Agenda', async ({ page, cont
   await page.keyboard.press('n');
   await page.getByLabel('Event title').fill('Garden day');
   await page.getByLabel('All day').check();
-  await page.getByLabel('Start', { exact: true }).fill('2027-03-14');
+  await pickDate(page.getByTestId('calendar-event-start-date'), '2027-03-14');
   await page.getByRole('button', { name: 'Save event' }).click();
   await expect(page.getByText('All day · Home')).toBeVisible();
 
@@ -307,14 +307,19 @@ test('opens, edits and duplicates Calendar event details with the keyboard', asy
   await expect(full.getByLabel('Event title')).toBeFocused();
   await expect(full.getByLabel('Event title')).toHaveValue('Planning');
   await expect(full.getByLabel('Location')).toHaveValue('Room 3');
-  await full.getByLabel('Start', { exact: true }).fill('2027-03-14T09:00');
-  const end = full.getByLabel('End', { exact: true });
-  await end.fill('2027-03-15T10:00');
+  await pickDate(full.getByTestId('calendar-event-start-date'), '2027-03-14');
+  await pickTime(full.getByTestId('calendar-event-start-time'), '09:00');
+  const endDate = full.getByTestId('calendar-event-end-date');
+  const endTime = full.getByTestId('calendar-event-end-time');
+  await pickDate(endDate, '2027-03-15');
+  await pickTime(endTime, '10:00');
   await full.getByLabel('All day').check();
-  await expect(end).toHaveValue('2027-03-16');
+  await expect(endDate).toHaveAttribute('data-value', '2027-03-15');
   await full.getByLabel('All day').uncheck();
-  await expect(end).toHaveValue('2027-03-15T10:00');
-  await end.fill('2027-03-14T10:00');
+  await expect(endDate).toHaveAttribute('data-value', '2027-03-15');
+  await expect(endTime).toHaveAttribute('data-value', '10:00');
+  await pickDate(endDate, '2027-03-14');
+  await pickTime(endTime, '10:00');
   // The matching zones float over the form; the fields below stay where they were.
   const location = full.getByLabel('Location');
   const locationY = (await location.boundingBox())!.y;
@@ -345,9 +350,11 @@ test('opens, edits and duplicates Calendar event details with the keyboard', asy
   await editor.getByRole('button', { name: 'More options' }).press('Enter');
   await expect(editor.getByLabel('Event title')).toBeFocused();
   await expect(editor.getByRole('combobox', { name: 'Event time zone' })).toHaveValue('Eastern Time — New York');
-  await expect(editor.getByLabel('Start', { exact: true })).toHaveValue('2027-03-14T09:00');
+  await expect(editor.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-14');
+  await expect(editor.getByTestId('calendar-event-start-time')).toHaveAttribute('data-value', '09:00');
   await editor.getByRole('combobox', { name: 'Calendar', exact: true }).selectOption(work.id);
-  await editor.getByLabel('End', { exact: true }).fill('2027-03-14T10:30');
+  await pickDate(editor.getByTestId('calendar-event-end-date'), '2027-03-14');
+  await pickTime(editor.getByTestId('calendar-event-end-time'), '10:30');
   await editor.getByRole('button', { name: 'Save event' }).press('Enter');
   await expect(editor).toBeHidden();
   const workEntry = page.getByRole('listitem').filter({ hasText: 'Work' }).filter({ has: event });
@@ -666,12 +673,12 @@ test('preserves imported recurrence when editing details and hides unsafe meetin
   await scope.getByRole('button', { name: 'Continue' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit series' });
   const repeat = editor.getByRole('combobox', { name: 'Repeat', exact: true });
-  const seriesStart = editor.getByLabel('Start', { exact: true });
+  const seriesStart = editor.getByTestId('calendar-event-start-date');
   await expect(repeat).toHaveValue('preserve');
   await repeat.selectOption('daily');
-  await seriesStart.fill('2027-03-22');
+  await pickDate(seriesStart, '2027-03-22');
   await repeat.selectOption('preserve');
-  await expect(seriesStart).toHaveValue('2027-03-14');
+  await expect(seriesStart).toHaveAttribute('data-value', '2027-03-14');
   await editor.getByLabel('Event title').fill('Renamed weekly series');
   await editor.getByRole('button', { name: 'Save series', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Renamed weekly series', exact: true })).toBeVisible();
@@ -738,7 +745,7 @@ test('authors and changes a recurring Calendar series from a later occurrence', 
   await scope.getByRole('radio', { name: 'Entire series' }).check();
   await scope.getByRole('button', { name: 'Continue' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit series' });
-  await expect(editor.getByLabel('Start', { exact: true })).toHaveValue('2027-03-15');
+  await expect(editor.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-15');
   await editor.getByRole('combobox', { name: 'Repeat', exact: true }).selectOption('daily');
   await editor.getByLabel('Occurrence count').fill('4');
   await editor.getByRole('button', { name: 'Save series', exact: true }).click();
@@ -772,7 +779,7 @@ test('changes and removes single and following Calendar occurrences', async ({ p
   await expect(scope.getByRole('radio', { name: 'This occurrence', exact: true })).toBeChecked();
   await scope.getByRole('button', { name: 'Continue' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit event', exact: true });
-  await expect(editor.getByLabel('Start', { exact: true })).toHaveValue('2027-03-16');
+  await expect(editor.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-16');
   await expect(editor.getByRole('combobox', { name: 'Repeat', exact: true })).toHaveCount(0);
   await editor.getByLabel('Event title').fill('Workshop exception');
   await editor.getByRole('button', { name: 'Save event' }).click();
@@ -784,7 +791,7 @@ test('changes and removes single and following Calendar occurrences', async ({ p
   await details.getByRole('button', { name: 'Edit event' }).click();
   await scope.getByRole('radio', { name: 'This and following occurrences' }).check();
   await scope.getByRole('button', { name: 'Continue' }).click();
-  await expect(editor.getByLabel('Start', { exact: true })).toHaveValue('2027-03-18');
+  await expect(editor.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-18');
   await editor.getByLabel('Event title').fill('Future workshop');
   await editor.getByRole('button', { name: 'Save event' }).click();
   const future = page.getByRole('button', { name: 'Future workshop', exact: true });
@@ -988,8 +995,8 @@ test('searches Calendar immediately, opens a moved occurrence, and restores the 
   ].join('\r\n');
   const event = await post<{ id: string }>(context, origin, '/calendar/events', { calendar_id: calendar.id, icalendar });
   await input.fill('studio booking');
-  await search.getByLabel('From', { exact: true }).fill('2027-03-22');
-  await search.getByLabel('Through', { exact: true }).fill('2027-03-22');
+  await pickDate(search.getByTestId('calendar-search-from'), '2027-03-22');
+  await pickDate(search.getByTestId('calendar-search-through'), '2027-03-22');
   await expect(search.getByRole('button', { name: 'Remove filter: Mon, Mar 22' })).toBeVisible();
   await expect(search.getByRole('list', { name: 'Matching events' }).getByRole('listitem')).toHaveCount(1);
   await search.getByRole('button', { name: 'Remove filter: Mon, Mar 22' }).click();
@@ -1274,6 +1281,7 @@ test.describe('on a phone', () => {
 
     // The first event shows near the top of the screen, right below the 56px Workspace Header and toolbar.
     const first = page.locator('.calendar-agenda .calendar-event').first();
+    await expect(first).toBeVisible();
     await expect(first).toContainText('Team standup');
     expect((await first.boundingBox())!.y).toBeLessThan(844 / 4 + 16);
 
@@ -1341,8 +1349,9 @@ test.describe('on a phone', () => {
     await add.click();
     const quick = page.getByTestId('calendar-quick-create');
     await expect(quick.getByLabel('Event title')).toBeFocused();
-    await expect(quick.getByLabel('Date')).toHaveValue('2027-01-05');
-    await expect(quick.locator('.calendar-quick-date')).toHaveText('Tue, Jan 5');
+    const quickDate = quick.getByTestId('calendar-quick-date');
+    await expect(quickDate).toHaveAttribute('data-value', '2027-01-05');
+    await expect(quickDate).toContainText('Jan 5, 2027');
     const start = quick.getByRole('combobox', { name: 'Start', exact: true });
     const end = quick.getByRole('combobox', { name: 'End', exact: true });
     await expect(start).toHaveValue(/^11:00\sAM$/);
@@ -1979,7 +1988,7 @@ test('supports right-click on empty time slots, Month days, sidebar calendars, a
   await expect(dayMenu).toBeVisible();
   await dayMenu.getByRole('menuitem', { name: 'New event', exact: true }).click();
   await expect(quickCreate).toBeVisible();
-  await expect(quickCreate.getByLabel('Date')).toHaveValue('2027-03-18');
+  await expect(quickCreate.getByTestId('calendar-quick-date')).toHaveAttribute('data-value', '2027-03-18');
   await page.keyboard.press('Escape');
   await expect(quickCreate).toBeHidden();
 
@@ -2072,30 +2081,36 @@ test('auto-shifts End when editing Start and supports right-click Move to and Ad
   await popover.getByRole('button', { name: 'More options', exact: true }).click();
   const editDialog = page.getByRole('dialog', { name: 'Edit event' });
   await expect(editDialog).toBeVisible();
-  const startInput = editDialog.getByLabel('Start', { exact: true });
-  const endInput = editDialog.getByLabel('End', { exact: true });
-  await expect(startInput).toHaveValue('2027-03-16T09:00');
-  await expect(endInput).toHaveValue('2027-03-16T11:00');
+  const startDate = editDialog.getByTestId('calendar-event-start-date');
+  const startTime = editDialog.getByTestId('calendar-event-start-time');
+  const endDate = editDialog.getByTestId('calendar-event-end-date');
+  const endTime = editDialog.getByTestId('calendar-event-end-time');
+  await expect(startDate).toHaveAttribute('data-value', '2027-03-16');
+  await expect(startTime).toHaveAttribute('data-value', '09:00');
+  await expect(endDate).toHaveAttribute('data-value', '2027-03-16');
+  await expect(endTime).toHaveAttribute('data-value', '11:00');
 
-  await startInput.fill('2027-03-16T14:00');
-  await expect(endInput).toHaveValue('2027-03-16T16:00');
+  await pickTime(startTime, '14:00');
+  await expect(endDate).toHaveAttribute('data-value', '2027-03-16');
+  await expect(endTime).toHaveAttribute('data-value', '16:00');
 
   // If End was manually placed before Start, shifting Start applies a positive 1-hour fallback.
-  await endInput.fill('2027-03-16T12:00');
-  await startInput.fill('2027-03-16T15:00');
-  await expect(endInput).toHaveValue('2027-03-16T16:00');
+  await pickTime(endTime, '12:00');
+  await pickTime(startTime, '15:00');
+  await expect(endDate).toHaveAttribute('data-value', '2027-03-16');
+  await expect(endTime).toHaveAttribute('data-value', '16:00');
   await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(editDialog).toHaveCount(0);
 
-  // 2) Multi-day all-day event Start -> End auto-shift preserves 3-day span.
+  // 2) Multi-day all-day event Start -> End auto-shift preserves 3-day inclusive span.
   await page.getByRole('button', { name: 'Offsite retreat', exact: true }).click();
   await expect(popover).toBeVisible();
   await popover.getByRole('button', { name: 'Edit event', exact: true }).click();
   await expect(editDialog).toBeVisible();
-  await expect(editDialog.getByLabel('Start', { exact: true })).toHaveValue('2027-03-16');
-  await expect(editDialog.getByLabel('End', { exact: true })).toHaveValue('2027-03-19');
-  await editDialog.getByLabel('Start', { exact: true }).fill('2027-03-20');
-  await expect(editDialog.getByLabel('End', { exact: true })).toHaveValue('2027-03-23');
+  await expect(editDialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2027-03-16');
+  await expect(editDialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-18');
+  await pickDate(editDialog.getByTestId('calendar-event-start-date'), '2027-03-20');
+  await expect(editDialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2027-03-22');
   await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(editDialog).toHaveCount(0);
 
@@ -2156,6 +2171,7 @@ test('pre-selects Default Calendar in quick-create and event editor while keepin
   const timed = page.getByRole('region', { name: 'Timed events' });
   const column = timed.getByRole('group', { name: 'Tuesday, March 16, 2027' });
   await expect(column).toBeVisible();
+  await expect(column).toHaveAttribute('data-can-create', 'true');
 
   // 1) Quick-create on the grid pre-selects Work and saves into Work.
   const box = await column.boundingBox();
@@ -2231,8 +2247,10 @@ test('creates, preserves in draft, edits, validates, and clears Video meeting li
   await quick.getByRole('button', { name: 'More options' }).click();
 
   const full = page.getByRole('dialog', { name: 'Event options' });
-  await full.getByLabel('Start', { exact: true }).fill('2027-03-16T10:00');
-  await full.getByLabel('End', { exact: true }).fill('2027-03-16T11:00');
+  await pickDate(full.getByTestId('calendar-event-start-date'), '2027-03-16');
+  await pickTime(full.getByTestId('calendar-event-start-time'), '10:00');
+  await pickDate(full.getByTestId('calendar-event-end-date'), '2027-03-16');
+  await pickTime(full.getByTestId('calendar-event-end-time'), '11:00');
   const videoInput = full.getByLabel('Video meeting link', { exact: true });
   const urlInput = full.getByLabel('URL', { exact: true });
   await videoInput.fill('https://video.example.test/standup');
@@ -2493,4 +2511,110 @@ test('auto-loads Calendar search results on scroll, recovers from next-page fail
   stalePage2Gate.resolve();
   await expect(rows).toHaveCount(1);
   await expect(results).not.toContainText('Paginated summit');
+});
+
+test('Calendar pickers honor date_format, 24h, weekStart, non-zero seconds, and layered Escape', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<components['schemas']['CalendarResource']>(context, origin, '/calendars', { name: 'Work' });
+  await setPreferences(context, origin, {
+    calendar_timezone: 'UTC',
+    date_format: 'dmy',
+    calendar_time_format: '24h',
+    calendar_week_start: 'monday',
+  });
+
+  // Seed an imported event with non-zero seconds and another with no explicit end.
+  const secondsIcs = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Outpost Test//EN',
+    'BEGIN:VEVENT', 'UID:seconds-test@example.test', 'DTSTAMP:20260101T000000Z',
+    'DTSTART:20270316T093015Z', 'DTEND:20270316T104530Z',
+    'SUMMARY:Precision sync', 'END:VEVENT', 'END:VCALENDAR', '',
+  ].join('\r\n');
+  const precisionEvent = await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    icalendar: secondsIcs,
+  });
+
+  // 1) EventDialog preserves non-zero seconds for imported events without showing seconds on empty End.
+  await page.goto(`/calendar?view=day&date=2027-03-16&event=${encodeURIComponent(precisionEvent.id)}`);
+  const popover = page.getByTestId('calendar-event-popover');
+  await expect(popover).toBeVisible();
+  await popover.getByRole('button', { name: 'Edit event', exact: true }).click();
+  await popover.getByRole('button', { name: 'More options', exact: true }).click();
+  const editDialog = page.getByRole('dialog', { name: 'Edit event' });
+  await expect(editDialog.getByTestId('calendar-event-start-date')).toContainText('16 Mar 2027');
+  await expect(editDialog.getByTestId('calendar-event-start-time')).toHaveAttribute('data-value', '09:30:15');
+  await expect(editDialog.getByTestId('calendar-event-start-time')).toHaveValue('09:30:15');
+  await expect(editDialog.getByTestId('calendar-event-end-time')).toHaveAttribute('data-value', '10:45:30');
+  await expect(editDialog.getByTestId('calendar-event-end-time')).toHaveValue('10:45:30');
+  await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(editDialog).toHaveCount(0);
+
+  // 2) New event dialog seeds next whole hour (no seconds), clearing End stays seconds-free, and RecurrenceEditor Last repeat date uses DatePicker (dmy + Monday weekStart).
+  await page.getByRole('button', { name: 'New event', exact: true }).click();
+  const quick = page.getByRole('dialog', { name: 'New event' });
+  await quick.getByLabel('Event title').fill('Weekly check-in');
+  await quick.getByRole('button', { name: 'More options' }).click();
+  const full = page.getByRole('dialog', { name: 'Event options' });
+  await expect(full.getByTestId('calendar-event-start-date')).toContainText('16 Mar 2027');
+  await expect(full.getByTestId('calendar-event-start-time')).toHaveValue(/^\d{2}:00$/);
+  await expect(full.getByTestId('calendar-event-end-time')).toHaveValue(/^\d{2}:00$/);
+  await full.getByRole('button', { name: 'Clear end time', exact: true }).click();
+  await expect(full.getByTestId('calendar-event-end-time')).toHaveValue('');
+  await full.getByRole('combobox', { name: 'Repeat', exact: true }).selectOption('weekly');
+  await full.getByRole('combobox', { name: 'Repeat ends', exact: true }).selectOption('date');
+  const untilPicker = full.getByTestId('calendar-recurrence-until');
+  await expect(untilPicker).toContainText('16 Mar 2027');
+  await untilPicker.click();
+  const untilPopover = page.locator('[data-date-picker-popover="true"]').last();
+  await expect(untilPopover.getByRole('columnheader').first()).toHaveAccessibleName('Monday');
+  await page.keyboard.press('Escape');
+  await expect(untilPopover).toBeHidden();
+  await expect(full).toBeVisible();
+  await pickDate(untilPicker, '2027-03-30');
+  await expect(untilPicker).toHaveAttribute('data-value', '2027-03-30');
+  await expect(untilPicker).toContainText('30 Mar 2027');
+  // Moving Start past Last repeat date flags Last repeat date invalid and blocks Save.
+  await pickDate(full.getByTestId('calendar-event-start-date'), '2027-04-02');
+  await expect(untilPicker).toHaveAttribute('aria-invalid', 'true');
+  await expect(full.getByTestId('calendar-recurrence-until-error')).toHaveText('Last repeat date must be on or after the start date.');
+  await full.getByRole('button', { name: 'Save event' }).click();
+  await expect(full).toBeVisible();
+  await expect(untilPicker).toBeFocused();
+  await pickDate(full.getByTestId('calendar-event-start-date'), '2027-03-16');
+  await expect(untilPicker).not.toHaveAttribute('aria-invalid', 'true');
+  await full.getByRole('button', { name: 'Save event' }).click();
+  await expect(full).toHaveCount(0);
+
+  // 3) QuickCreate Escape inside TimeCombobox reverts an invalid edit without closing QuickCreate.
+  const timed = page.getByRole('region', { name: 'Timed events' });
+  const column = timed.getByRole('group', { name: /March 16, 2027|16 March 2027/ });
+  await expect(column).toHaveAttribute('data-can-create', 'true');
+  const box = (await column.boundingBox())!;
+  await column.click({ button: 'right', position: { x: Math.round(box.width / 2), y: Math.round(box.height * (14 / 24) + 4) } });
+  await page.getByRole('menuitem', { name: 'New event', exact: true }).click();
+  const quickCreate = page.getByTestId('calendar-quick-create');
+  await expect(quickCreate).toBeVisible();
+  const quickStart = quickCreate.getByTestId('calendar-quick-start');
+  await expect(quickStart).toHaveValue('14:00');
+  await quickStart.click();
+  await quickStart.fill('not-a-time');
+  await page.keyboard.press('Escape');
+  await expect(quickCreate).toBeVisible();
+  await expect(quickStart).toHaveValue('14:00');
+  await page.keyboard.press('Escape');
+  await expect(quickCreate).toHaveCount(0);
+
+  // 4) CalendarSearch DatePicker Escape closes only the date picker popover, keeping search open.
+  await searchIn(page, 'calendar', 'Precision');
+  const search = page.locator('#calendar-search-results');
+  await expect(search).toBeVisible();
+  await search.getByRole('button', { name: 'Filter' }).click();
+  const fromPicker = search.getByTestId('calendar-search-from');
+  await fromPicker.click();
+  const searchDatePopover = page.locator('[data-date-picker-popover="true"]').last();
+  await expect(searchDatePopover).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(searchDatePopover).toBeHidden();
+  await expect(search).toBeVisible();
 });

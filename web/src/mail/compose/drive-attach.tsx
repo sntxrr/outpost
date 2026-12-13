@@ -7,15 +7,21 @@ import { APIError, requireData } from '../../api/result';
 import { LazyBoundary, lazyComponent } from '../../components/ui/lazy-boundary';
 import type { Item } from '../../drive/listing';
 import {
+  EMPTY_CUSTOM_EXPIRY,
+  focusCustomExpiryField,
   maximumLifetimeLabel,
   resolveExpiryISO,
   shareLifetime,
+  ShareLinkCustomExpiryFields,
   SharePasswordInput,
   useSharePolicy,
+  type CustomExpiryInvalidField,
+  type CustomExpiryValue,
   type ExpiryPreset,
   type ShareLink,
 } from '../../drive/shares';
-import { formatSize } from '../../drive/views';
+import { formatSize } from '../../drive/format-size';
+import { useDateTimePreferences } from '../../lib/date-time';
 import { encodedSize } from './attachments';
 import type { DriveAttachOutcome } from './drafts';
 import './drive-attach.css';
@@ -330,10 +336,12 @@ function ShareLinkOptionsStep({
   onCreated: (link: ShareLink) => void;
 }) {
   const queryClient = useQueryClient();
+  const dateTimePrefs = useDateTimePreferences(userID);
   const [label, setLabel] = useState('');
   const [preset, setPreset] = useState<ExpiryPreset>('never');
-  const [customExpiry, setCustomExpiry] = useState('');
+  const [customExpiry, setCustomExpiry] = useState<CustomExpiryValue>(EMPTY_CUSTOM_EXPIRY);
   const [customError, setCustomError] = useState('');
+  const [customInvalidField, setCustomInvalidField] = useState<CustomExpiryInvalidField>();
   const [passwordInput, setPasswordInput] = useState('');
   const [copiedPassword, setCopiedPassword] = useState(false);
   const [formError, setFormError] = useState('');
@@ -345,9 +353,8 @@ function ShareLinkOptionsStep({
 
   const labelID = useId();
   const presetID = useId();
-  const customID = useId();
-  const customErrorID = useId();
-  const customInput = useRef<HTMLInputElement>(null);
+  const customFieldset = useRef<HTMLFieldSetElement>(null);
+  const timeValidRef = useRef(true);
   const passwordName = useId() + '-compose-share-password';
 
   async function copyPassword() {
@@ -366,11 +373,18 @@ function ShareLinkOptionsStep({
     if (pending || !sharingEnabled) return;
     setFormError('');
     setCustomError('');
+    setCustomInvalidField(undefined);
 
-    const resolved = resolveExpiryISO(preset, customExpiry);
+    if (preset === 'custom' && !timeValidRef.current) {
+      focusCustomExpiryField(customFieldset.current, 'time');
+      return;
+    }
+
+    const resolved = resolveExpiryISO(preset, customExpiry, dateTimePrefs.timezone);
     if (resolved.error) {
       setCustomError(resolved.error);
-      customInput.current?.focus();
+      setCustomInvalidField(resolved.invalidField);
+      focusCustomExpiryField(customFieldset.current, resolved.invalidField);
       return;
     }
 
@@ -450,6 +464,8 @@ function ShareLinkOptionsStep({
           onChange={(event) => {
             setPreset(event.currentTarget.value as ExpiryPreset);
             setCustomError('');
+            setCustomInvalidField(undefined);
+            timeValidRef.current = true;
           }}
         >
           <option value="never">{maxHours ? maximumLifetimeLabel(maxHours) : 'Never expires'}</option>
@@ -461,28 +477,33 @@ function ShareLinkOptionsStep({
         </select>
       </div>
       {preset === 'custom' && (
-        <div className="account-field">
-          <label htmlFor={customID}>Custom expiration</label>
-          <input
-            ref={customInput}
-            id={customID}
-            name="expires_at"
-            type="datetime-local"
-            value={customExpiry}
-            aria-invalid={customError ? true : undefined}
-            aria-describedby={customError ? customErrorID : undefined}
-            disabled={pending || !sharingEnabled}
-            onChange={(event) => {
-              setCustomExpiry(event.currentTarget.value);
-              if (customError) setCustomError('');
-            }}
-          />
-          {customError && (
-            <p id={customErrorID} className="drive-error" role="alert">
-              {customError}
-            </p>
-          )}
-        </div>
+        <ShareLinkCustomExpiryFields
+          containerRef={customFieldset}
+          value={customExpiry}
+          timezone={dateTimePrefs.timezone}
+          dateFormat={dateTimePrefs.dateFormat}
+          timeFormat={dateTimePrefs.timeFormat}
+          weekStart={dateTimePrefs.weekStart}
+          disabled={pending || !sharingEnabled}
+          error={customError}
+          invalidField={customInvalidField}
+          dateTestID="compose-share-expiry-date"
+          timeTestID="compose-share-expiry-time"
+          onTimeValidityChange={(valid) => {
+            timeValidRef.current = valid;
+            if (!valid && customError) {
+              setCustomError('');
+              setCustomInvalidField(undefined);
+            }
+          }}
+          onChange={(next) => {
+            setCustomExpiry(next);
+            if (customError) {
+              setCustomError('');
+              setCustomInvalidField(undefined);
+            }
+          }}
+        />
       )}
       {sharingEnabled && (
         <div className="compose-drive-password-tools">

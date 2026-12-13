@@ -28,12 +28,14 @@ import {
 } from 'react';
 import { Tip } from '../components/ui/icon-button';
 import { splitKeyAction } from '../components/ui/split-pane-math';
+import { INNER_OVERLAY_SELECTOR } from '../lib/overlay-selectors';
 import { ShellShortcuts } from '../shell/shortcut-actions';
 import { shortcutBinding } from '../shortcuts/registry';
 import { AddToTaskPickerHost, closeAddToExistingTaskPicker } from '../tasks/add-to-tasks';
 import { taskColumnsQuery } from '../tasks/api/columns';
 import { useTasksTimezone } from '../tasks/api/counts';
 import { useLocalToday, useTasksList, useTaskTags } from '../tasks/api/queries';
+import type { Task } from '../tasks/api/types';
 import { TaskSnoozeDialog } from '../tasks/snooze-menu';
 import { TaskTagActionDialog } from '../tasks/tag-picker';
 import { TaskDialogHost } from '../tasks/task-dialog';
@@ -56,18 +58,8 @@ import { WorkbenchScratchpadPanel } from './workbench-scratchpad-panel';
 import { WorkbenchTasksPanel } from './workbench-tasks-panel';
 import './workbench-drawer.css';
 
-const INNER_OVERLAY_SELECTOR = [
-  '[data-workbench].popover',
-  '[data-workbench] .popover',
-  '[data-workbench].menu-popup',
-  '[data-workbench] .menu-popup',
-  '[data-workbench][role="menu"]',
-  '[data-workbench] [role="menu"]',
-  '[data-workbench][role="listbox"]',
-  '[data-workbench] [role="listbox"]',
-  '[data-workbench] dialog[open]',
-  '[data-workbench] [popover]:popover-open',
-].join(', ');
+const GLOBAL_MODAL_OVERLAY_SELECTOR =
+  '.dialog[data-open], dialog[open]:not([data-draft-editor]), [data-pillar-switcher], [data-testid="shortcut-guide"]';
 
 interface EscapeTargetLike {
   type?: string;
@@ -80,6 +72,12 @@ export type WorkbenchEscapeAction = 'close' | 'swallow' | 'passthrough';
 
 export interface WorkbenchEscapeOptions {
   docked?: boolean;
+  /**
+   * True when evaluated from the window-level floating Escape listener
+   * (handles Escape pressed immediately after clicking `workbench-toggle`,
+   * while focus sits on the toggle button outside `<aside data-workbench>`).
+   */
+  fromWindow?: boolean;
   doc?: Pick<Document, 'querySelector'> | null;
 }
 
@@ -91,6 +89,7 @@ export function workbenchEscapeAction(
 ): WorkbenchEscapeAction {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return 'passthrough';
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return 'passthrough';
+  if (options?.fromWindow && options?.docked) return 'passthrough';
   const target = event.target && typeof event.target === 'object' ? (event.target as EscapeTargetLike) : null;
   if (target?.tagName?.toUpperCase() === 'INPUT' && target.type === 'search' && typeof target.value === 'string' && target.value.length > 0) {
     return 'passthrough';
@@ -98,7 +97,17 @@ export function workbenchEscapeAction(
   if (typeof target?.closest === 'function' && target.closest('[role="combobox"][aria-expanded="true"], [role="listbox"], [role="menu"]')) {
     return 'passthrough';
   }
+  if (options?.fromWindow) {
+    const onWorkbenchOrToggle = Boolean(
+      typeof target?.closest === 'function'
+      && target.closest('[data-workbench], [data-testid="workbench-toggle"]'),
+    );
+    if (!onWorkbenchOrToggle) return 'passthrough';
+  }
   const doc = options && 'doc' in options ? options.doc : (typeof document !== 'undefined' ? document : null);
+  if (options?.fromWindow && doc?.querySelector(GLOBAL_MODAL_OVERLAY_SELECTOR)) {
+    return 'passthrough';
+  }
   if (doc?.querySelector(INNER_OVERLAY_SELECTOR)) {
     return 'passthrough';
   }
@@ -146,6 +155,48 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const tasksTabRef = useRef<HTMLButtonElement>(null);
   const scratchpadTabRef = useRef<HTMLButtonElement>(null);
+  const taskDialogReturnFocusRef = useRef<{
+    opener: HTMLElement | null;
+    fromWorkbench: boolean;
+    taskRef: string;
+  } | null>(null);
+  const closedTaskRef = useRef<Task | null>(null);
+  const prevOpenTaskRef = useRef<string | null>(openTaskRef);
+
+  const captureTaskDialogOpener = useCallback((ref: string) => {
+    const active = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    taskDialogReturnFocusRef.current = {
+      opener: active && active !== document.body ? active : null,
+      fromWorkbench: Boolean(active?.closest('[data-workbench]')),
+      taskRef: ref,
+    };
+  }, []);
+
+  // Capture opener before TaskDialogHost's child useLayoutEffect calls showModal(),
+  // even when openTaskRef is triggered externally (e.g. from Scratchpad or a linked chip).
+  if (prevOpenTaskRef.current === null && openTaskRef !== null && taskDialogReturnFocusRef.current === null) {
+    captureTaskDialogOpener(openTaskRef);
+  }
+
+  const handleOpenTask = useCallback(
+    (ref: string) => {
+      if (openTaskRef === null) {
+        captureTaskDialogOpener(ref);
+      }
+      setOpenTaskRef(ref);
+    },
+    [captureTaskDialogOpener, openTaskRef, setOpenTaskRef],
+  );
+
+  const handleCloseTaskDialog = useCallback(
+    (closedTask: Task | null) => {
+      closedTaskRef.current = closedTask;
+      setOpenTaskRef(null);
+    },
+    [setOpenTaskRef],
+  );
 
   const dragStartXRef = useRef(0);
   const dragStartWidthRef = useRef(width);
@@ -256,6 +307,56 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
     }
   }, [clearQuickAddRequest, inTasks, quickAddRequest]);
 
+  // Restore focus after TaskDialogHost closes (runs immediately after the child
+  // dialog's useLayoutEffect calls dialog.close()).
+  useLayoutEffect(() => {
+    const wasOpen = prevOpenTaskRef.current !== null;
+    prevOpenTaskRef.current = openTaskRef;
+    if (!wasOpen || openTaskRef !== null) return;
+    const returnInfo = taskDialogReturnFocusRef.current;
+    taskDialogReturnFocusRef.current = null;
+    const closedTask = closedTaskRef.current;
+    closedTaskRef.current = null;
+    if (!returnInfo) return;
+
+    if (returnInfo.opener?.isConnected) {
+      returnInfo.opener.focus({ preventScroll: true });
+      return;
+    }
+    const drawer = drawerRef.current;
+    if (returnInfo.fromWorkbench && drawer && drawer.isConnected) {
+      const refToFind = closedTask?.ref ?? returnInfo.taskRef;
+      const escapedRef = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(refToFind)
+        : refToFind.replace(/"/g, '\\"');
+      const rowButton = refToFind
+        ? drawer.querySelector<HTMLElement>(`[data-testid="workbench-task-open-${escapedRef}"]`)
+        : null;
+      const fallback =
+        rowButton
+        ?? drawer.querySelector<HTMLElement>('.workbench-task-row-button')
+        ?? tasksTabRef.current
+        ?? closeButtonRef.current
+        ?? drawer;
+      fallback.focus({ preventScroll: true });
+    }
+  }, [openTaskRef]);
+
+  // Listen at window level while floating Workbench is open so pressing Escape
+  // immediately after clicking workbench-toggle closes the drawer cleanly.
+  useEffect(() => {
+    if (!showDrawer || isDocked) return;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      const action = workbenchEscapeAction(event, { docked: false, fromWindow: true });
+      if (action !== 'close') return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeWorkbench({ restoreFocus: true });
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [closeWorkbench, isDocked, showDrawer]);
+
   const handleDrawerKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
       const action = workbenchEscapeAction(
@@ -279,7 +380,7 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
       event.preventDefault();
       event.stopPropagation();
       if (action === 'close') {
-        closeWorkbench();
+        closeWorkbench({ restoreFocus: true });
       }
     },
     [closeWorkbench, isDocked],
@@ -378,6 +479,7 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
           data-docked={isDocked ? 'true' : undefined}
           data-dragging={dragging ? 'true' : undefined}
           aria-labelledby={headingId}
+          tabIndex={-1}
           style={style}
           onKeyDown={handleDrawerKeyDown}
         >
@@ -444,7 +546,7 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
                   className="icon-button workbench-close"
                   data-testid="workbench-close"
                   aria-label="Close Workbench"
-                  onClick={() => closeWorkbench()}
+                  onClick={() => closeWorkbench({ restoreFocus: true })}
                 >
                   <X size={15} strokeWidth={1.75} aria-hidden="true" />
                 </button>
@@ -521,7 +623,7 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
                     isLoading={tasksQuery.isLoading || (taskFilter.scope === 'columns' && columnsQuery.isPending)}
                     toggleDone={toggleDone}
                     pendingToggle={toggleDone.isPending}
-                    onOpenTask={(ref) => setOpenTaskRef(ref)}
+                    onOpenTask={handleOpenTask}
                     onToggleDone={handleToggleDone}
                   />
                 </div>
@@ -553,7 +655,7 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
             timeFormat={timeFormat}
             inboxColumnID={inboxColumn?.id}
             onClose={closePhoneQuickAdd}
-            onOpenTask={(ref) => setOpenTaskRef(ref)}
+            onOpenTask={handleOpenTask}
           />
           <AddToTaskPickerHost userID={userID} />
           <TaskDialogHost
@@ -566,7 +668,7 @@ export function WorkbenchDrawer({ userID, viewportWidth, isPhone }: WorkbenchDra
             pendingToggle={toggleDone.isPending}
             paused={Boolean(snoozeDialog) || Boolean(tagDialog)}
             onNavigateTask={(nextRef) => setOpenTaskRef(nextRef)}
-            onClose={() => setOpenTaskRef(null)}
+            onClose={handleCloseTaskDialog}
             onToggleDone={handleToggleDone}
             actionExtensions={actionExtensions}
           />

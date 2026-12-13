@@ -22,6 +22,12 @@ export function minutesToHHMM(minutes: number): string {
   return `${hh}:${mm}`;
 }
 
+/** Normalizes a canonical `HH:MM` or `HH:MM:SS` value to Tasks' `HH:MM` API format, or `''` when invalid/empty. */
+export function normalizeTaskClockTime(value: string): string {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(value.trim());
+  return match ? `${match[1]}:${match[2]}` : '';
+}
+
 export function formatTaskTime(hhmm: string, timeFormat?: TimeFormat): string {
   const mins = hhmmToMinutes(hhmm);
   if (mins === undefined) return hhmm;

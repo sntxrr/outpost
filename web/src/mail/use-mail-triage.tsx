@@ -10,7 +10,7 @@ import {
   type MailDragContext,
   type MailDropVerdict,
 } from './mail-drag';
-import { messageRow, rowNoun, type ListRow, type UndoPoint } from './mail-list-rows';
+import { messageRow, type ListRow, type UndoPoint } from './mail-list-rows';
 import { isStackedViewport } from './reading-split';
 import { snoozeAllowed, useMailSnooze, useMailUnsnooze } from './snooze/snooze-api';
 import { SnoozeMenu, type SnoozeMenuHandle } from './snooze/snooze-menu';
@@ -18,7 +18,7 @@ import { formatWakeAt } from './snooze/snooze-times';
 import type { ShortcutBindings } from './thread-bar';
 import { availableActions } from './triage';
 import { movingActions, useMailAction, type MailMessageAction } from './triage-api';
-import { claimMoves, movedNotice, restoreUndoPoint, stillUndoable, undoMoves, type MovedMessage } from './undo';
+import { claimMoves, formatMailMoveToast, restoreUndoPoint, stillUndoable, undoMoves, type MailMoveToast, type MovedMessage } from './undo';
 import type { MailSelection } from './unified-nav';
 
 export interface ConfirmDeleteState {
@@ -182,24 +182,25 @@ export function useMailTriage({
    * the ones that moved, since a search can pick mail already there.
    */
   function offerUndo(
-    rows: ListRow[],
     moved: MovedMessage[],
     before: UndoPoint,
-    notice: (count: number, noun: string) => string,
+    notice: MailMoveToast,
     options: { snoozed?: boolean; undoable?: boolean } = {},
   ) {
     if (moved.length === 0) return;
-    const noun = rowNoun(rows);
-    const message = notice(noun === 'conversation' ? rows.length : moved.length, noun === 'conversation' ? noun : 'message');
     const token = claimMoves(moved);
     // Mail that left Snoozed can't be put back there by a move: its wake
     // time is gone.
     const fromSnoozed = moved.some((m) => folders.find((f) => f.id === m.from_folder_id)?.role === 'snoozed');
     if (fromSnoozed || options.undoable === false) {
-      showToast({ message });
+      showToast({ message: notice.message, titleParts: notice.titleParts });
       return;
     }
-    showToast({ message, action: { label: 'Undo', run: () => void runUndo(token, moved, before, options.snoozed ?? false) } });
+    showToast({
+      message: notice.message,
+      titleParts: notice.titleParts,
+      action: { label: 'Undo', run: () => void runUndo(token, moved, before, options.snoozed ?? false) },
+    });
   }
 
   async function runUndo(token: number, all: MovedMessage[], before: UndoPoint, snoozed: boolean) {
@@ -292,8 +293,11 @@ export function useMailTriage({
     }).then((result) => {
       if (action === 'delete' || !movingActions.has(action)) return;
       const destination = action === 'move' ? folders.find((f) => f.id === destinationFolderID) : undefined;
-      offerUndo(rows, result.moved, before, (count, noun) =>
-        movedNotice(action, count, noun, destination ? folderLabel(destination) : undefined));
+      offerUndo(
+        result.moved,
+        before,
+        formatMailMoveToast(action, rows, result.moved, destination ? folderLabel(destination) : undefined),
+      );
     }, () => {});
   }
 
@@ -324,7 +328,7 @@ export function useMailTriage({
       // none of it was snoozed already.
       const moved = new Set(result.moved.map((m) => m.message_id));
       const undoable = result.snoozed.every((id) => moved.has(id));
-      offerUndo(rows, result.moved, before, (count, noun) => movedNotice('snooze', count, noun, formatWakeAt(wakeAt, zone)), {
+      offerUndo(result.moved, before, formatMailMoveToast('snooze', rows, result.moved, formatWakeAt(wakeAt, zone)), {
         snoozed: true,
         undoable,
       });

@@ -1,13 +1,16 @@
 import type { components } from '../api/schema';
 import {
-  formatFullDate,
-  formatLongDate,
-  formatMediumDate,
+  addDays,
+  addMonths,
+  civilDate,
+  firstOfWeek,
+  formatDate,
+  isValidCivilDate,
+  monthDays,
+} from '../lib/civil-date';
+import {
   formatMinutesOfDay,
-  formatNumericDate,
-  formatShortDate,
   formatTime,
-  formatWeekdayDate,
   getDateTimePreferences,
   resolveTimeZone,
   toStrictWallClock,
@@ -16,6 +19,7 @@ import {
   type WeekStart,
 } from '../lib/date-time';
 
+export { addDays, addMonths, formatDate, monthDays };
 export type { DateFormat, TimeFormat, WeekStart };
 
 export const calendarViews = ['day', 'work-week', 'week', 'month', 'agenda', '3day'] as const;
@@ -38,61 +42,20 @@ export type BirthdayOccurrence = components['schemas']['BirthdayOccurrence'];
 export type CalendarTask = components['schemas']['TaskResource'];
 
 const minutesPerDay = 24 * 60;
-const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-
-// UTC is an arithmetic and formatting reference for civil dates. It does
-// not assign the user's date or floating event to a real-world time zone.
-function civilDate(date: string) {
-  const [year, month, day] = date.split('-').map(Number) as [number, number, number];
-  const result = new Date(0);
-  result.setUTCFullYear(year, month - 1, day);
-  return result;
-}
-
-function civilKey(date: Date) {
-  const year = date.getUTCFullYear();
-  if (year < 1) return '0001-01-01';
-  if (year > 9999) return '9999-12-31';
-  return date.toISOString().slice(0, 10);
-}
 
 export function validateCalendarSearch({ date, view, trash, q, event, occurrence, occurrenceDate }: Record<string, unknown>): CalendarSearch {
-  const validDay = (value: unknown): value is string => typeof value === 'string' &&
-    datePattern.test(value) && civilKey(civilDate(value)) === value;
   const query = typeof q === 'number' && Number.isSafeInteger(q) ? String(q) : q;
   const linked = typeof event === 'string' && event.length <= 64;
   const isTrash = trash === true || trash === '1' || trash === 'true' || trash === 1;
   return {
-    ...(validDay(date) && { date }),
+    ...(isValidCivilDate(date) && { date }),
     ...(typeof view === 'string' && calendarViews.includes(view as CalendarView) && { view: view as CalendarView }),
     ...(isTrash && { trash: true as const }),
     ...(typeof query === 'string' && query && { q: query.slice(0, 1024) }),
     ...(linked && { event }),
     ...(linked && typeof occurrence === 'string' && occurrence.length <= 35 && { occurrence }),
-    ...(linked && validDay(occurrenceDate) && { occurrenceDate }),
+    ...(linked && isValidCivilDate(occurrenceDate) && { occurrenceDate }),
   };
-}
-
-export function addDays(date: string, days: number) {
-  const result = civilDate(date);
-  result.setUTCDate(result.getUTCDate() + days);
-  return civilKey(result);
-}
-
-export function addMonths(date: string, months: number) {
-  const result = civilDate(date);
-  const day = result.getUTCDate();
-  result.setUTCDate(1);
-  result.setUTCMonth(result.getUTCMonth() + months);
-  const last = new Date(result);
-  last.setUTCMonth(last.getUTCMonth() + 1, 0);
-  result.setUTCDate(Math.min(day, last.getUTCDate()));
-  return civilKey(result);
-}
-
-function firstOfWeek(date: string, weekStart: WeekStart) {
-  const weekDay = civilDate(date).getUTCDay();
-  return addDays(date, -((weekDay + (weekStart === 'monday' ? 6 : 0)) % 7));
 }
 
 // Monday of the work week for `date`. Weekdays map to their own Mon–Fri week;
@@ -102,50 +65,6 @@ function firstOfWorkWeek(date: string) {
   if (weekDay === 6) return addDays(date, 2);
   if (weekDay === 0) return addDays(date, 1);
   return addDays(date, -(weekDay - 1));
-}
-
-export function formatDate(date: string, options: Intl.DateTimeFormatOptions, dateFormat?: DateFormat) {
-  const resolvedFormat = dateFormat ?? getDateTimePreferences().dateFormat;
-  if (resolvedFormat === 'auto') {
-    return new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' }).format(civilDate(date));
-  }
-  const prefs = { dateFormat: resolvedFormat };
-  if (options.dateStyle === 'full') return formatFullDate(date, prefs);
-  if (options.dateStyle === 'long') return formatLongDate(date, prefs);
-  if (options.dateStyle === 'medium') return formatMediumDate(date, prefs);
-  if (options.dateStyle === 'short') return formatNumericDate(date, prefs);
-  if (options.day && options.month) {
-    if (options.weekday && options.year) {
-      return formatFullDate(date, prefs, { weekday: options.weekday === 'short' ? 'short' : 'long' });
-    }
-    if (options.weekday) {
-      return formatWeekdayDate(date, prefs, {
-        weekday: options.weekday === 'short' ? 'short' : 'long',
-        month: options.month === 'short' ? 'short' : 'long',
-      });
-    }
-    if (options.year) {
-      if (options.month === 'long') return formatLongDate(date, prefs);
-      if (options.month === 'short') return formatShortDate(date, prefs, { includeYear: true });
-      return formatNumericDate(date, prefs);
-    }
-    return formatShortDate(date, prefs, { includeYear: false });
-  }
-  return new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' }).format(civilDate(date));
-}
-
-export function monthDays(date: string, weekStart: WeekStart) {
-  const first = date.slice(0, 8) + '01';
-  const last = civilDate(first);
-  last.setUTCMonth(last.getUTCMonth() + 1, 0);
-  const end = addDays(firstOfWeek(civilKey(last), weekStart), 6);
-  const days: string[] = [];
-  for (let day = firstOfWeek(first, weekStart); day <= end;) {
-    days.push(day);
-    if (day === end) break;
-    day = addDays(day, 1);
-  }
-  return days;
 }
 
 export function visibleDays(date: string, view: CalendarView, weekStart: WeekStart) {

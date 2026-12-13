@@ -39,9 +39,11 @@ export type ShortcutActionId =
   | 'nav.settings'
   | 'nav.admin'
   | 'notes.new'
+  | 'notes.trash'
   | 'drive.hiddenFiles'
   | 'drive.details'
   | 'drive.move'
+  | 'drive.trash'
   | 'email.reply'
   | 'email.replyAll'
   | 'email.forward'
@@ -77,8 +79,8 @@ export interface ShortcutDefinition<Id extends string = ShortcutActionId> {
   scope: ShortcutScope;
   description: string;
   binding: string;
-  /** Optional passive fallback binding when the default binding is browser-reserved. */
-  fallbackBinding?: string;
+  /** Optional passive fallback bindings when the default binding is browser-reserved or aliased. */
+  fallbackBindings?: readonly string[];
 }
 
 export function isSharedShortcutScope(scope: ShortcutScope): scope is SharedShortcutScope {
@@ -111,8 +113,8 @@ export function isScopeActive(scope: ShortcutScope, activePillar: PillarShortcut
 
 /**
  * Single-key mutations that trash or archive items immediately (Email Archive `e`,
- * Email Move to Trash `#`, Calendar Delete `Delete`). Blocked while the
- * non-modal `?` shortcut card is open so glancing at keys never triggers them.
+ * Email/Tasks Move to Trash `#`, Calendar/Drive/Notes Trash `Delete`). Blocked
+ * while the non-modal `?` shortcut card is open so glancing at keys never triggers them.
  */
 export const destructiveShortcutActions: ReadonlySet<ShortcutActionId> = new Set([
   'mail.archive',
@@ -120,6 +122,8 @@ export const destructiveShortcutActions: ReadonlySet<ShortcutActionId> = new Set
   'calendar.delete',
   'tasks.archive',
   'tasks.trash',
+  'drive.trash',
+  'notes.trash',
 ]);
 
 const pillarGroupTitles: Record<PillarShortcutScope, string> = {
@@ -196,13 +200,13 @@ export const shortcuts: readonly ShortcutDefinition[] = [
   { id: 'calendar.agenda', label: 'Agenda view', scope: 'Calendar', description: 'Show a chronological list', binding: 'a' },
   { id: 'calendar.delete', label: 'Delete event', scope: 'Calendar', description: 'Delete the selected event, with Undo (Backspace works too)', binding: 'delete' },
   { id: 'nav.contacts', label: 'Go to Contacts', scope: 'Navigation', description: 'Open Contacts', binding: 'alt+shift+k' },
-  { id: 'nav.tasks', label: 'Go to Tasks', scope: 'Navigation', description: 'Open Tasks', binding: 'alt+shift+t', fallbackBinding: 'alt+shift+o' },
+  { id: 'nav.tasks', label: 'Go to Tasks', scope: 'Navigation', description: 'Open Tasks', binding: 'alt+shift+t', fallbackBindings: ['alt+shift+o'] },
   { id: 'tasks.new', label: 'New task', scope: 'Tasks', description: 'Add a task to Inbox', binding: 'n' },
   { id: 'tasks.next', label: 'Next task', scope: 'Tasks', description: 'Select the next task on the Board or list', binding: 'j' },
   { id: 'tasks.previous', label: 'Previous task', scope: 'Tasks', description: 'Select the previous task on the Board or list', binding: 'k' },
   { id: 'tasks.complete', label: 'Check off', scope: 'Tasks', description: 'Check off or uncheck the selected task', binding: 'x' },
   { id: 'tasks.archive', label: 'Archive', scope: 'Tasks', description: 'Archive the selected tasks', binding: 'e' },
-  { id: 'tasks.trash', label: 'Move to Trash', scope: 'Tasks', description: 'Move the selected tasks to Trash (Delete works too)', binding: '#', fallbackBinding: 'delete' },
+  { id: 'tasks.trash', label: 'Move to Trash', scope: 'Tasks', description: 'Move the selected tasks to Trash (Delete and Backspace work too)', binding: '#', fallbackBindings: ['delete', 'backspace'] },
   { id: 'tasks.snooze', label: 'Snooze', scope: 'Tasks', description: 'Snooze the selected task', binding: 'b' },
   { id: 'tasks.waitingOn', label: 'Waiting on', scope: 'Tasks', description: 'Add a Waiting On blocker to the selected task', binding: 'w' },
   { id: 'contacts.next', label: 'Next contact', scope: 'Contacts', description: 'Open the next contact in the list', binding: 'arrowdown' },
@@ -212,16 +216,18 @@ export const shortcuts: readonly ShortcutDefinition[] = [
   { id: 'nav.settings', label: 'Go to User Settings', scope: 'Navigation', description: 'Open User Settings', binding: 'alt+shift+s' },
   { id: 'nav.admin', label: 'Go to Admin', scope: 'Navigation', description: 'Open Admin', binding: 'alt+shift+a' },
   { id: 'notes.new', label: 'New note', scope: 'Notes', description: 'Create a note in the selected folder', binding: 'n' },
+  { id: 'notes.trash', label: 'Move to Trash', scope: 'Notes', description: 'Move the selected notes to Trash (Backspace and ⌘⌫ work too)', binding: 'delete', fallbackBindings: ['backspace', 'meta+backspace'] },
   { id: 'drive.hiddenFiles', label: 'Toggle hidden files', scope: 'Drive', description: 'Show or hide dotfiles in Drive', binding: 'mod+.' },
   { id: 'drive.details', label: 'Toggle Details', scope: 'Drive', description: 'Show or hide the Drive item inspector', binding: 'i' },
   { id: 'drive.move', label: 'Move to folder', scope: 'Drive', description: 'Choose a folder to move the selected items to', binding: 'v' },
+  { id: 'drive.trash', label: 'Move to Trash', scope: 'Drive', description: 'Move the selected items to Trash (Backspace works too)', binding: 'delete', fallbackBindings: ['backspace'] },
   { id: 'email.reply', label: 'Reply', scope: 'Email', description: 'Reply to the open conversation', binding: 'r' },
   { id: 'email.replyAll', label: 'Reply all', scope: 'Email', description: 'Reply to everyone in the open conversation', binding: 'a' },
   { id: 'email.forward', label: 'Forward', scope: 'Email', description: 'Forward the open conversation’s newest message', binding: 'f' },
   { id: 'mail.next', label: 'Next message', scope: 'Email', description: 'Open the next message in the list', binding: 'j' },
   { id: 'mail.previous', label: 'Previous message', scope: 'Email', description: 'Open the previous message in the list', binding: 'k' },
   { id: 'mail.archive', label: 'Archive', scope: 'Email', description: 'Archive the open or checked messages', binding: 'e' },
-  { id: 'mail.trash', label: 'Move to Trash', scope: 'Email', description: 'Move the open or checked messages to Trash', binding: '#' },
+  { id: 'mail.trash', label: 'Move to Trash', scope: 'Email', description: 'Move the open or checked messages to Trash (Delete and Backspace work too)', binding: '#', fallbackBindings: ['delete', 'backspace'] },
   { id: 'mail.flag', label: 'Star', scope: 'Email', description: 'Star or unstar the open or checked messages', binding: 's' },
   { id: 'mail.toggleRead', label: 'Mark read or unread', scope: 'Email', description: 'Mark the open or checked messages read, or unread when they are all read', binding: 'u' },
   { id: 'mail.select', label: 'Select message', scope: 'Email', description: 'Check or uncheck the open message', binding: 'x' },
@@ -345,7 +351,7 @@ export function configuredShortcuts<Id extends string = ShortcutActionId>(
       return {
         ...definition,
         binding: normalized,
-        fallbackBinding: normalized === definition.binding ? definition.fallbackBinding : undefined,
+        fallbackBindings: normalized === definition.binding ? definition.fallbackBindings : undefined,
       };
     }
     return definition;
@@ -392,18 +398,20 @@ export function createShortcutMatcher<Id extends string = ShortcutActionId>(
     const strokes = parseBinding(binding);
     return strokes ? [{ id, first: strokes[0]!, second: strokes[1] }] : [];
   });
-  // Add passive fallback bindings (e.g. Alt+Shift+O for Go to Tasks) only when
-  // no primary active binding claims that key stroke.
-  for (const { id, scope, fallbackBinding } of definitions) {
-    if (!fallbackBinding || !isScopeActive(scope, activePillar)) continue;
-    const strokes = parseBinding(fallbackBinding);
-    if (!strokes) continue;
-    const claimed = bindings.some((b) =>
-      equivalentStroke(b.first, strokes[0]!) &&
-      ((!b.second && !strokes[1]) || (b.second !== undefined && strokes[1] !== undefined && equivalentStroke(b.second, strokes[1]))),
-    );
-    if (!claimed) {
-      bindings.push({ id, first: strokes[0]!, second: strokes[1] });
+  // Add passive fallback bindings (e.g. Alt+Shift+O for Go to Tasks, Delete/Backspace for Trash)
+  // only when no active binding already claims that key stroke (or conflicts as a chord prefix).
+  for (const { id, scope, fallbackBindings } of definitions) {
+    if (!fallbackBindings?.length || !isScopeActive(scope, activePillar)) continue;
+    for (const fallbackBinding of fallbackBindings) {
+      const strokes = parseBinding(fallbackBinding);
+      if (!strokes) continue;
+      const claimed = bindings.some((b) =>
+        equivalentStroke(b.first, strokes[0]!) &&
+        (!b.second || !strokes[1] || equivalentStroke(b.second, strokes[1])),
+      );
+      if (!claimed) {
+        bindings.push({ id, first: strokes[0]!, second: strokes[1] });
+      }
     }
   }
   let pending: { stroke: string; expiresAt: number } | undefined;

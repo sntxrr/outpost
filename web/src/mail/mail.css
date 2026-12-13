@@ -703,6 +703,7 @@
   /* Reading pane. */
   .mail-reading-pane {
     @apply flex min-h-0 min-w-0 flex-col;
+    outline: none;
   }
 
   .mail-reader {
@@ -750,6 +751,41 @@
   .mail-reader-body {
     @apply grid min-h-0 flex-1 content-start gap-5 overflow-y-auto p-5;
     overscroll-behavior: contain;
+  }
+
+  /* Single-message HTML view: keep headers, banners, and attachments at their
+     intrinsic height while the sandboxed HTML frame fills the exact remaining
+     height as the sole vertical scroll container. */
+  .mail-reader-body:is(
+    :has(> .mail-html-body > .mail-html-frame),
+    :has(> .mail-conversation > li:only-child > .mail-conversation-message[open] .mail-html-frame)
+  ):not(:has(.compose-sheet[data-view="inline"])) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mail-reader-body:is(
+    :has(> .mail-html-body > .mail-html-frame),
+    :has(> .mail-conversation > li:only-child > .mail-conversation-message[open] .mail-html-frame)
+  ):not(:has(.compose-sheet[data-view="inline"])) > :not(.mail-html-body):not(.mail-conversation) {
+    flex: none;
+  }
+
+  .mail-reader-body:has(> .mail-html-body > .mail-html-frame):not(:has(.compose-sheet[data-view="inline"])) > .mail-html-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+  }
+
+  .mail-reader-body:has(> .mail-html-body > .mail-html-frame):not(:has(.compose-sheet[data-view="inline"])) > .mail-html-body > .mail-remote-notice {
+    flex: none;
+  }
+
+  .mail-reader-body:has(> .mail-html-body > .mail-html-frame):not(:has(.compose-sheet[data-view="inline"])) > .mail-html-body > .mail-html-frame {
+    flex: 1 1 0;
+    min-block-size: min(6rem, 35cqb);
+    block-size: auto;
+    max-block-size: none;
   }
 
   .mail-message-header {
@@ -989,6 +1025,19 @@
       display: none;
     }
 
+    /* Lock the phone message screen to the viewport so .mail-reader-body or a
+       single HTML frame owns vertical scrolling with zero document overflow.
+       Matches the 3-row phone .workspace grid in styles.css (@media width < 768px). */
+    .workspace:has(.mail-surface[data-mail-screen="message"]) {
+      block-size: 100dvh;
+      grid-template-rows: auto minmax(0, 1fr) auto;
+    }
+
+    .workspace:has(.mail-surface[data-mail-screen="message"]) .workspace-main,
+    .workspace:has(.mail-surface[data-mail-screen="message"]) .pillar-frame[data-bar-layout="panes"] {
+      min-block-size: 0;
+    }
+
     /* The action bar meets the bottom edge, where the tab bar was. */
     .mail-surface[data-mail-screen="message"] {
       margin-block-end: 0;
@@ -1007,6 +1056,7 @@
 
     .mail-back-button {
       display: inline-flex;
+      flex: none;
       order: -1;
       align-self: flex-start;
       justify-content: center;

@@ -2,7 +2,7 @@ import { readdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, post, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -656,7 +656,8 @@ test.describe('Settings at desktop size', () => {
     ]);
     await expect(dateReminder).toHaveValue('none');
     await expect(dateReminder.locator('option')).toHaveText(['No reminder', 'On the day', 'The day before']);
-    await expect(dateReminderTime).toHaveValue('09:00');
+    await expect(dateReminderTime).toHaveAttribute('data-value', '09:00');
+    await expect(dateReminderTime).toHaveValue('9:00 AM');
 
     const waitPrefPatch = () => page.waitForResponse((response) =>
       response.url().endsWith('/api/v1/me/preferences') && response.request().method() === 'PATCH' && response.ok(),
@@ -677,15 +678,29 @@ test.describe('Settings at desktop size', () => {
     await patch;
 
     patch = waitPrefPatch();
-    await dateReminderTime.fill('08:30');
-    await dateReminderTime.blur();
+    await pickTime(dateReminderTime, '08:30');
     await patch;
+    await expect(dateReminderTime).toHaveValue('8:30 AM');
 
     await page.reload();
     await expect(autoArchive).toHaveValue('1m');
     await expect(timedReminder).toHaveValue('15m');
     await expect(dateReminder).toHaveValue('day_before');
+    await expect(dateReminderTime).toHaveAttribute('data-value', '08:30');
+    await expect(dateReminderTime).toHaveValue('8:30 AM');
+
+    // Switching time format to 24h updates the reminder TimeCombobox display value and persists picks in 24h format.
+    await setPreferences(context, origin, { calendar_time_format: '24h' });
+    await page.reload();
+    await expect(dateReminderTime).toHaveAttribute('data-value', '08:30');
     await expect(dateReminderTime).toHaveValue('08:30');
+    patch = waitPrefPatch();
+    await pickTime(dateReminderTime, '14:30');
+    await patch;
+    await expect(dateReminderTime).toHaveValue('14:30');
+    await page.reload();
+    await expect(dateReminderTime).toHaveAttribute('data-value', '14:30');
+    await expect(dateReminderTime).toHaveValue('14:30');
 
     // Ctrl+K locates Auto-archive finished tasks and focuses the select.
     await page.goto('/settings/profile');
@@ -1046,6 +1061,7 @@ test.describe('Settings at desktop size', () => {
     await setSurface('inset');
     await page.goto('/contacts');
     await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'inset');
     const inset = await readContactsSurfaceMetrics();
     expect(inset.surface).toBe('inset');
     expect(inset.wsMarginTop).toBeGreaterThanOrEqual(10);
@@ -1058,6 +1074,7 @@ test.describe('Settings at desktop size', () => {
     await setSurface('hybrid');
     await page.reload();
     await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'hybrid');
     const hybrid = await readContactsSurfaceMetrics();
     expect(hybrid.surface).toBe('hybrid');
     expect(hybrid.wsMarginTop).toBeGreaterThanOrEqual(10);
@@ -1072,6 +1089,7 @@ test.describe('Settings at desktop size', () => {
     await setSurface('flat');
     await page.reload();
     await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'flat');
     const flat = await readContactsSurfaceMetrics();
     expect(flat.surface).toBe('flat');
     expect(flat.wsMarginTop).toBe(0);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { notePreviewText } from './preview-text';
+import { notePreviewText, notePreviewTokens } from './preview-text';
 
 describe('notePreviewText', () => {
   it('extracts plain text from a paragraph after a leading title', () => {
@@ -94,5 +94,15 @@ describe('notePreviewText', () => {
     const long = 'a'.repeat(159) + '😀' + 'b'.repeat(20);
     const preview = notePreviewText(long);
     expect(preview).toBe('a'.repeat(159) + '…');
+  });
+
+  it('preserves canonical #tags as text in notePreviewText and as structured tag tokens in notePreviewTokens', () => {
+    const markdown = '# Plan\n\nShip #work/q2 and `#code` with [[#heading]] and #123.\n';
+    expect(notePreviewText(markdown, 'Plan')).toBe('Ship #work/q2 and #code with #heading and #123.');
+    expect(notePreviewTokens(markdown, 'Plan')).toEqual([
+      { kind: 'text', text: 'Ship ' },
+      { kind: 'tag', raw: '#work/q2', tag: 'work/q2' },
+      { kind: 'text', text: ' and #code with #heading and #123.' },
+    ]);
   });
 });

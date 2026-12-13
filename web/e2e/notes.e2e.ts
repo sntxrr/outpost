@@ -2378,4 +2378,164 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(rarePill).toBeVisible();
     await expect(rarePill).toHaveAttribute('aria-pressed', 'true');
   });
+
+  test('trashes focused and multi-selected notes with Backspace and Meta+Backspace while guarding Ctrl+Backspace, repeat holds, ? card, Recently deleted, and Scratchpad', async ({ page, context, origin, dataDir }) => {
+    const folder = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes', 'TrashKeys');
+    await mkdir(folder, { recursive: true });
+    for (const title of ['Alpha', 'Bravo', 'Charlie']) {
+      await writeFile(join(folder, `${title}.md`), `Body of ${title}\n`);
+    }
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    await page.goto('/notes');
+    const tree = page.getByRole('navigation', { name: 'Note Folders' });
+    await tree.getByRole('button', { name: 'TrashKeys', exact: true }).click();
+    const list = page.getByRole('navigation', { name: 'Notes list' });
+    await expect(list.getByRole('link')).toHaveCount(3);
+    const linkOf = (title: string) => list.getByRole('link', { name: new RegExp(`^${title}`) });
+    const toast = page.getByTestId('toast');
+
+    // Open Charlie so an editor pane is visible beside the list while testing list-scoped shortcuts.
+    await linkOf('Charlie').click();
+    await expect(page.getByTestId('note-path')).toHaveText('Notes/TrashKeys/Charlie.md');
+
+    // Repeated key-hold events (event.repeat) and Ctrl+Backspace never trash a focused note.
+    await linkOf('Alpha').focus();
+    await linkOf('Alpha').evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', code: 'Delete', repeat: true, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', repeat: true, bubbles: true, cancelable: true }));
+    });
+    await page.keyboard.press('Control+Backspace');
+    await expect(list.getByRole('link')).toHaveCount(3);
+    await expect(toast).toHaveCount(0);
+
+    // Row control (Pin button) and folder tree focus do not trigger notes.trash.
+    await list.getByRole('button', { name: 'Pin Alpha', exact: true }).focus();
+    await page.keyboard.press('Backspace');
+    await tree.getByRole('button', { name: 'TrashKeys', exact: true }).focus();
+    await page.keyboard.press('Delete');
+    await expect(list.getByRole('link')).toHaveCount(3);
+    await expect(toast).toHaveCount(0);
+
+    // Plain Backspace on a focused row trashes the note with Undo and moves focus to the next row.
+    await linkOf('Alpha').focus();
+    await page.keyboard.press('Backspace');
+    const alphaToast = toast.filter({ hasText: 'Moved “Alpha” to Trash' });
+    await expect(alphaToast).toBeVisible();
+    await expect(linkOf('Alpha')).toHaveCount(0);
+    await alphaToast.getByRole('button', { name: 'Undo' }).click();
+    await expect(linkOf('Alpha')).toBeVisible();
+    await expect(alphaToast).toHaveCount(0);
+
+    // macOS Meta+Backspace (⌘⌫) on a focused row trashes the note with Undo.
+    await linkOf('Alpha').focus();
+    await page.keyboard.press('Meta+Backspace');
+    await expect(alphaToast).toBeVisible();
+    await expect(linkOf('Alpha')).toHaveCount(0);
+    await alphaToast.getByRole('button', { name: 'Undo' }).click();
+    await expect(linkOf('Alpha')).toBeVisible();
+    await expect(alphaToast).toHaveCount(0);
+
+    // Multi-selection Backspace trashes all selected notes together with Undo.
+    await linkOf('Alpha').click();
+    await linkOf('Bravo').click({ modifiers: ['ControlOrMeta'] });
+    await expect(page.getByTestId('notes-bulk-bar').getByRole('status')).toHaveText('2 selected');
+    await linkOf('Alpha').focus();
+    await page.keyboard.press('Backspace');
+    const batchToast = toast.filter({ hasText: 'Moved 2 notes to Trash' });
+    await expect(batchToast).toBeVisible();
+    await expect(list.getByRole('link')).toHaveCount(1);
+    await batchToast.getByRole('button', { name: 'Undo' }).click();
+    await expect(list.getByRole('link')).toHaveCount(3);
+    await expect(batchToast).toHaveCount(0);
+
+    // While the ? shortcut card is open, Move to Trash shows once with Delete and Delete/Backspace/Meta+Backspace are blocked.
+    await linkOf('Alpha').focus();
+    await page.keyboard.press('?');
+    const card = page.getByTestId('shortcut-guide');
+    await expect(card).toBeVisible();
+    const trashRows = card.locator('.shortcut-card-row', { hasText: 'Move to Trash' });
+    await expect(trashRows).toHaveCount(1);
+    await expect(trashRows.locator('kbd')).toHaveText(['Delete']);
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Meta+Backspace');
+    await expect(card).toBeVisible();
+    await expect(list.getByRole('link')).toHaveCount(3);
+    await expect(toast).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+
+    // Inside the note title input and CodeMirror editor, Backspace/Delete/Meta+Backspace edit text and never trash.
+    await linkOf('Charlie').click();
+    const titleInput = page.getByTestId('note-title-input');
+    await titleInput.click();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Backspace');
+    await expect(titleInput).toHaveValue('Charli');
+    await titleInput.fill('Charlie');
+    await page.keyboard.press('Enter');
+    const editor = page.getByRole('textbox', { name: 'Note editor' });
+    await editor.click();
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Meta+Backspace');
+    await expect(list.getByRole('link')).toHaveCount(3);
+    await expect(toast).toHaveCount(0);
+
+    // Scratchpad view (including after Escape blurs CodeMirror) never trashes notes.
+    const trashRequests: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/drive/trash') {
+        trashRequests.push(req.url());
+      }
+    });
+
+    await page.goto('/notes?view=scratchpad');
+    const scratchPane = page.getByTestId('notes-scratchpad-pane');
+    const scratchContent = page.getByTestId('notes-scratchpad-editor').locator('.cm-content');
+    await expect(scratchContent).toBeVisible();
+    await scratchContent.click();
+    await page.keyboard.press('Escape');
+    await expect(scratchPane).toBeFocused();
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Meta+Backspace');
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    expect(trashRequests).toEqual([]);
+    await expect(toast).toHaveCount(0);
+
+    // Move Alpha to Trash so Recently deleted has a real row to focus during the no-op check.
+    await tree.getByRole('button', { name: 'TrashKeys', exact: true }).click();
+    await expect(linkOf('Alpha')).toBeVisible();
+    await linkOf('Alpha').focus();
+    await page.keyboard.press('Backspace');
+    await expect(alphaToast).toBeVisible();
+    await alphaToast.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(toast).toHaveCount(0);
+    trashRequests.length = 0;
+
+    // Recently deleted view treats Delete, Backspace, and Meta+Backspace on a focused deleted row as no-ops.
+    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' }).click();
+    const deletedList = page.getByTestId('notes-deleted-list');
+    const restoreAlpha = deletedList.getByRole('button', { name: 'Restore Alpha', exact: true });
+    await expect(restoreAlpha).toBeVisible();
+    await restoreAlpha.focus();
+    await expect(restoreAlpha).toBeFocused();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Meta+Backspace');
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    expect(trashRequests).toEqual([]);
+    await expect(restoreAlpha).toBeVisible();
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect(toast).toHaveCount(0);
+  });
 });

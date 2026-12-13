@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { resolveContextMenuEntries } from '../components/ui/context-menu-rules';
 import { buildMailRuleDraftFromMessage } from './rule-prefill';
 import { availableActions, mailMessageContextActions, type MailContextMenuActions } from './triage';
-import { movedNotice } from './undo';
+import { formatMailMoveToast, movedNotice } from './undo';
 
 function makeTarget(overrides: Partial<MailContextMenuActions> = {}): MailContextMenuActions {
   return {
@@ -173,6 +173,145 @@ describe('mailMessageContextActions', () => {
   it('formats the Move to Inbox Undo toast notice', () => {
     expect(movedNotice('move_to_inbox', 1, 'message')).toBe('Moved 1 message to Inbox');
     expect(movedNotice('move_to_inbox', 3, 'conversation')).toBe('Moved 3 conversations to Inbox');
+  });
+});
+
+describe('formatMailMoveToast', () => {
+  it('names a single moved message on Trash using straight single quotes and structured title parts', () => {
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [{ id: 'msg_1', messageID: 'msg_1', subject: '  Alder report  ' }],
+        [{ message_id: 'msg_1' }],
+      ),
+    ).toEqual({
+      message: "Moved 'Alder report' to Trash",
+      titleParts: { prefix: "Moved '", truncate: 'Alder report', suffix: "' to Trash" },
+    });
+  });
+
+  it('matches moved[0] back to its row in mixed selections instead of blindly reading rows[0]', () => {
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [
+          { id: 'msg_already_trashed', messageID: 'msg_already_trashed', subject: 'Already in Trash' },
+          { id: 'msg_moved', messageID: 'msg_moved', subject: 'Actually moved email' },
+        ],
+        [{ message_id: 'msg_moved' }],
+      ),
+    ).toEqual({
+      message: "Moved 'Actually moved email' to Trash",
+      titleParts: { prefix: "Moved '", truncate: 'Actually moved email', suffix: "' to Trash" },
+    });
+
+    // When moved[0] does not match any selected message row, fall back rather than picking rows[0].
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [
+          { id: 'msg_1', messageID: 'msg_1', subject: 'Wrong row' },
+          { id: 'msg_2', messageID: 'msg_2', subject: 'Other row' },
+        ],
+        [{ message_id: 'msg_unmatched' }],
+      ),
+    ).toEqual({
+      message: 'Moved 1 message to Trash',
+    });
+  });
+
+  it('names a single moved conversation on Trash even when moved[0] is an earlier message in the thread', () => {
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [{ id: 'thr_1', messageID: 'msg_latest', subject: 'Quarterly budget review' }],
+        [{ message_id: 'msg_latest' }, { message_id: 'msg_earlier' }],
+      ),
+    ).toEqual({
+      message: "Moved 'Quarterly budget review' to Trash",
+      titleParts: { prefix: "Moved '", truncate: 'Quarterly budget review', suffix: "' to Trash" },
+    });
+
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [{ id: 'thr_1', messageID: 'msg_latest', subject: 'Quarterly budget review' }],
+        [{ message_id: 'msg_earlier' }],
+      ),
+    ).toEqual({
+      message: "Moved 'Quarterly budget review' to Trash",
+      titleParts: { prefix: "Moved '", truncate: 'Quarterly budget review', suffix: "' to Trash" },
+    });
+  });
+
+  it('falls back to generic copy when a single trashed message or conversation is subjectless or whitespace-only', () => {
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [{ id: 'msg_1', messageID: 'msg_1', subject: '' }],
+        [{ message_id: 'msg_1' }],
+      ),
+    ).toEqual({ message: 'Moved 1 message to Trash' });
+
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [{ id: 'msg_1', messageID: 'msg_1', subject: '   \t\n  ' }],
+        [{ message_id: 'msg_1' }],
+      ),
+    ).toEqual({ message: 'Moved 1 message to Trash' });
+
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [{ id: 'thr_1', messageID: 'msg_1', subject: '   ' }],
+        [{ message_id: 'msg_1' }],
+      ),
+    ).toEqual({ message: 'Moved 1 conversation to Trash' });
+  });
+
+  it('uses Moved <N> messages/conversations to Trash for bulk Trash moves without structured truncation', () => {
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [
+          { id: 'msg_1', messageID: 'msg_1', subject: 'First' },
+          { id: 'msg_2', messageID: 'msg_2', subject: 'Second' },
+        ],
+        [{ message_id: 'msg_1' }, { message_id: 'msg_2' }],
+      ),
+    ).toEqual({ message: 'Moved 2 messages to Trash' });
+
+    expect(
+      formatMailMoveToast(
+        'trash',
+        [
+          { id: 'thr_1', messageID: 'msg_1', subject: 'Thread A' },
+          { id: 'thr_2', messageID: 'msg_2', subject: 'Thread B' },
+          { id: 'thr_3', messageID: 'msg_3', subject: 'Thread C' },
+        ],
+        [{ message_id: 'msg_1' }, { message_id: 'msg_2' }, { message_id: 'msg_3' }, { message_id: 'msg_4' }],
+      ),
+    ).toEqual({ message: 'Moved 3 conversations to Trash' });
+  });
+
+  it('leaves non-Trash move notices unchanged without structured title parts', () => {
+    expect(
+      formatMailMoveToast(
+        'archive',
+        [{ id: 'msg_1', messageID: 'msg_1', subject: 'Alder report' }],
+        [{ message_id: 'msg_1' }],
+      ),
+    ).toEqual({ message: 'Archived 1 message' });
+
+    expect(
+      formatMailMoveToast(
+        'move',
+        [{ id: 'msg_1', messageID: 'msg_1', subject: 'Alder report' }],
+        [{ message_id: 'msg_1' }],
+        'Projects',
+      ),
+    ).toEqual({ message: 'Moved 1 message to Projects' });
   });
 });
 

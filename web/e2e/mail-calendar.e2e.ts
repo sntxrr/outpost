@@ -7,6 +7,8 @@ import {
   connectSendingAccount,
   expect,
   hoursAgo,
+  pickDate,
+  pickTime,
   post,
   setPreferences,
   test,
@@ -162,8 +164,12 @@ test('adds an email to Calendar with a private Linked Email (not in Description/
   await expect(formLinkedEmail).toContainText('Re: Quarterly design review');
   await expect(formLinkedEmail).toContainText('Bob Sato');
 
-  const startValue = await dialog.getByLabel('Start', { exact: true }).inputValue();
-  const endValue = await dialog.getByLabel('End', { exact: true }).inputValue();
+  const startDate = await dialog.getByTestId('calendar-event-start-date').getAttribute('data-value');
+  const startTime = await dialog.getByTestId('calendar-event-start-time').getAttribute('data-value');
+  const endDate = await dialog.getByTestId('calendar-event-end-date').getAttribute('data-value');
+  const endTime = await dialog.getByTestId('calendar-event-end-time').getAttribute('data-value');
+  const startValue = `${startDate}T${startTime}`;
+  const endValue = `${endDate}T${endTime}`;
   const validRanges = [
     expectedNextWholeHour(beforeClick, 'America/New_York'),
     expectedNextWholeHour(afterOpen, 'America/New_York'),
@@ -497,11 +503,29 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   await expect(strip.getByLabel('Calendar', { exact: true })).toHaveValue(workCalendar.id);
   await expect(strip.getByLabel('Time zone', { exact: true })).toHaveAttribute('aria-description', 'America/New_York');
 
-  // Start -> End duration auto-shift (set a 90-minute slot, then shift Start).
-  await strip.getByLabel('Start', { exact: true }).fill('2027-02-10T10:00');
-  await strip.getByLabel('End', { exact: true }).fill('2027-02-10T11:30');
-  await strip.getByLabel('Start', { exact: true }).fill('2027-02-10T14:00');
-  await expect(strip.getByLabel('End', { exact: true })).toHaveValue('2027-02-10T15:30');
+  // Start -> End duration auto-shift (set a 90-minute slot, then shift Start), type-then-Tab validation, and non-zero seconds preservation.
+  await expect(strip.locator('input[type="datetime-local"]')).toHaveCount(0);
+  await pickDate(strip.getByTestId('compose-invite-start-date'), '2027-02-10');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '10:00');
+  await pickDate(strip.getByTestId('compose-invite-end-date'), '2027-02-10');
+  // Typing an End time before Start and tabbing away shows the inline ordering error; fixing it and tabbing away clears it.
+  const endTimeInput = strip.getByTestId('compose-invite-end-time');
+  await endTimeInput.click();
+  await endTimeInput.fill('9:00 AM');
+  await endTimeInput.press('Tab');
+  await expect(strip.getByRole('alert')).toContainText('The end time must be after the start time.');
+  await expect(endTimeInput).toHaveAttribute('aria-invalid', 'true');
+  await endTimeInput.click();
+  await endTimeInput.fill('11:30 AM');
+  await endTimeInput.press('Tab');
+  await expect(strip.getByRole('alert')).toHaveCount(0);
+  await expect(endTimeInput).toHaveAttribute('data-value', '11:30');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '14:00:15');
+  await expect(strip.getByTestId('compose-invite-start-time')).toHaveAttribute('data-value', '14:00:15');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '15:30:15');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '14:00');
+  await expect(strip.getByTestId('compose-invite-end-date')).toHaveAttribute('data-value', '2027-02-10');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '15:30');
 
   // Fill Location, Video meeting link, and Repeat.
   await strip.getByLabel('Location', { exact: true }).fill('Room 4B');
@@ -536,9 +560,16 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   await sheet.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(sheet.locator('.compose-status')).toContainText('To or Cc');
 
-  // Add To and Cc recipients.
+  // Add To and Cc recipients, and observe the autosave that persists the final subject + recipients.
   await addRecipient(sheet, 'Samira Chen <samira@studio.example>', 'To');
   await sheet.getByRole('button', { name: 'Cc', exact: true }).click();
+  const draftSaved = page.waitForResponse(async (res) => {
+    if (!/\/api\/v1\/mail\/drafts(?:\/[^/]+)?$/u.test(new URL(res.url()).pathname)) return false;
+    if (res.request().method() !== 'POST' && res.request().method() !== 'PUT') return false;
+    if (!res.ok()) return false;
+    const body = (await res.json().catch(() => null)) as { subject?: string; cc?: unknown[] } | null;
+    return body?.subject === 'Design kickoff' && Array.isArray(body.cc) && body.cc.length === 1;
+  });
   await addRecipient(sheet, 'Rowan Park <rowan@studio.example>', 'Cc');
 
   // Verify clean, visually distinct rendering across all 3 Surface styles in Light and Dark modes.
@@ -582,6 +613,7 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   }, originalAppearance);
 
   // Wait for autosave, reload the page, and reopen the draft from Drafts view.
+  await draftSaved;
   await expect(sheet.locator('.compose-status')).toHaveText('Saved');
   await page.reload();
   const unifiedNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Unified views' });
@@ -591,8 +623,10 @@ test('composes a Mail-first meeting invite with autosave across reload, pop-out,
   await expect(sheet).toBeVisible();
   await expect(strip).toBeVisible();
   await expect(strip.getByLabel('Calendar', { exact: true })).toHaveValue(workCalendar.id);
-  await expect(strip.getByLabel('Start', { exact: true })).toHaveValue('2027-02-10T14:00');
-  await expect(strip.getByLabel('End', { exact: true })).toHaveValue('2027-02-10T15:30');
+  await expect(strip.getByTestId('compose-invite-start-date')).toHaveAttribute('data-value', '2027-02-10');
+  await expect(strip.getByTestId('compose-invite-start-time')).toHaveAttribute('data-value', '14:00');
+  await expect(strip.getByTestId('compose-invite-end-date')).toHaveAttribute('data-value', '2027-02-10');
+  await expect(strip.getByTestId('compose-invite-end-time')).toHaveAttribute('data-value', '15:30');
   await expect(strip.getByLabel('Location', { exact: true })).toHaveValue('Room 4B');
   await expect(strip.getByLabel('Video meeting link', { exact: true })).toHaveValue('https://meet.google.com/abc-defg-hij');
   await expect(strip.getByRole('combobox', { name: 'Repeat', exact: true })).toHaveValue('weekly');
@@ -660,8 +694,10 @@ test('shows inline notice when no local writable calendar exists and surfaces sk
   await expect(strip).toBeVisible();
   await addRecipient(sheet, 'samira@studio.example', 'To');
   await sheet.getByLabel('Subject', { exact: true }).fill('Orphaned calendar invite');
-  await strip.getByLabel('Start', { exact: true }).fill('2027-03-01T10:00');
-  await strip.getByLabel('End', { exact: true }).fill('2027-03-01T11:00');
+  await pickDate(strip.getByTestId('compose-invite-start-date'), '2027-03-01');
+  await pickTime(strip.getByTestId('compose-invite-start-time'), '10:00');
+  await pickDate(strip.getByTestId('compose-invite-end-date'), '2027-03-01');
+  await pickTime(strip.getByTestId('compose-invite-end-time'), '11:00');
 
   // Queue the send (held in Undo Send window).
   await sheet.getByRole('button', { name: 'Send', exact: true }).click();
@@ -820,8 +856,10 @@ test('infers date/time, conferencing and fallback links, and labeled location on
 
   await expect(dialog.getByLabel('Event title')).toHaveValue('Architecture sync');
   await expect(dialog.getByLabel('All day')).not.toBeChecked();
-  expect((await dialog.getByLabel('Start', { exact: true }).inputValue()).slice(0, 16)).toBe('2026-12-15T07:00');
-  expect((await dialog.getByLabel('End', { exact: true }).inputValue()).slice(0, 16)).toBe('2026-12-15T08:30');
+  await expect(dialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2026-12-15');
+  await expect(dialog.getByTestId('calendar-event-start-time')).toHaveAttribute('data-value', '07:00');
+  await expect(dialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2026-12-15');
+  await expect(dialog.getByTestId('calendar-event-end-time')).toHaveAttribute('data-value', '08:30');
   await expect(dialog.getByLabel('Event time zone')).toHaveAttribute('aria-description', 'America/Los_Angeles');
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('https://us02web.zoom.us/j/81234567890');
   await expect(dialog.getByLabel('Location')).toHaveValue('Building 2, Room 305');
@@ -903,8 +941,8 @@ test('infers date/time, conferencing and fallback links, and labeled location on
   await expect(dialog).toBeVisible();
   await expect(dialog.getByTestId('calendar-inferred-hint')).toBeVisible();
   await expect(dialog.getByLabel('All day')).toBeChecked();
-  await expect(dialog.getByLabel('Start', { exact: true })).toHaveValue('2026-12-20');
-  await expect(dialog.getByLabel('End', { exact: true })).toHaveValue('2026-12-21');
+  await expect(dialog.getByTestId('calendar-event-start-date')).toHaveAttribute('data-value', '2026-12-20');
+  await expect(dialog.getByTestId('calendar-event-end-date')).toHaveAttribute('data-value', '2026-12-20');
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('https://events.example.com/2026-summit');
   await expect(dialog.getByLabel('Location')).toHaveValue('');
   await expect(dialog.getByLabel('Description')).toHaveValue('');
@@ -926,8 +964,8 @@ test('infers date/time, conferencing and fallback links, and labeled location on
   await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue('');
   await expect(dialog.getByLabel('Location')).toHaveValue('');
   await expect(dialog.getByLabel('Description')).toHaveValue('');
-  const plainStart = await dialog.getByLabel('Start', { exact: true }).inputValue();
-  const plainEnd = await dialog.getByLabel('End', { exact: true }).inputValue();
+  const plainStart = `${await dialog.getByTestId('calendar-event-start-date').getAttribute('data-value')}T${await dialog.getByTestId('calendar-event-start-time').getAttribute('data-value')}`;
+  const plainEnd = `${await dialog.getByTestId('calendar-event-end-date').getAttribute('data-value')}T${await dialog.getByTestId('calendar-event-end-time').getAttribute('data-value')}`;
   expect([
     expectedNextWholeHour(beforePlain, 'America/Los_Angeles'),
     expectedNextWholeHour(afterPlain, 'America/Los_Angeles'),

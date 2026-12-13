@@ -30,7 +30,7 @@ export interface UseContactDraftGuardOptions {
 
 export interface ContactDraftGuard {
   mode: 'new' | 'edit' | undefined;
-  setMode: Dispatch<SetStateAction<'new' | 'edit' | undefined>>;
+  setMode: (mode: 'new' | 'edit' | undefined, targetContactID?: string) => void;
   restoredDraft: ContactDraftSession | undefined;
   setRestoredDraft: Dispatch<SetStateAction<ContactDraftSession | undefined>>;
   seedInitial: ContactDraftInitial | undefined;
@@ -61,14 +61,44 @@ export function useContactDraftGuard({
   setBookID,
 }: UseContactDraftGuardOptions): ContactDraftGuard {
   const [formRevision, setFormRevision] = useState(0);
-  const [mode, setMode] = useState<'new' | 'edit' | undefined>(() => initialDraft?.mode);
+  const [mode, setModeState] = useState<'new' | 'edit' | undefined>(() => initialDraft?.mode);
+  const [editingContactID, setEditingContactID] = useState<string>(
+    () => (initialDraft?.mode === 'edit' ? initialDraft.contactID : ''),
+  );
   const [restoredDraft, setRestoredDraft] = useState<ContactDraftSession | undefined>(() => initialDraft);
   const [seedInitial, setSeedInitial] = useState<ContactDraftInitial | undefined>(undefined);
+  const [prevContactID, setPrevContactID] = useState(contactID);
+
+  // If the URL switches to a different Contact while this page stayed mounted
+  // across a fast Pillar round trip (for example, jumping via Unified Search
+  // before the other Pillar's lazy chunk committed), exit edit/new mode before
+  // ContactForm mounts for the new Contact and overwrites the preserved draft.
+  if (contactID !== prevContactID) {
+    setPrevContactID(contactID);
+    if (
+      contactID &&
+      (mode === 'new' || (mode === 'edit' && editingContactID && editingContactID !== contactID))
+    ) {
+      setModeState(undefined);
+      setEditingContactID('');
+      setRestoredDraft(undefined);
+      setSeedInitial(undefined);
+    }
+  }
+
+  const setMode = useCallback((nextMode: 'new' | 'edit' | undefined, targetContactID?: string) => {
+    setModeState(nextMode);
+    setEditingContactID(nextMode === 'edit' ? (targetContactID ?? contactID) : '');
+  }, [contactID]);
 
   // Leaving a form for another Contact or cancelling asks first; switching to
   // another Pillar preserves the draft in `useContactDraft` without blocking.
   const formDirtyRef = useRef(Boolean(initialDraft?.dirty));
   const [leaving, setLeaving] = useState<() => void>();
+
+  useEffect(() => {
+    if (!mode) formDirtyRef.current = false;
+  }, [mode]);
 
   const bumpFormRevision = useCallback(() => {
     setFormRevision((revision) => revision + 1);
@@ -106,7 +136,8 @@ export function useContactDraftGuard({
     if (mode && saved!.mode !== mode) return;
     setRestoredDraft(saved!);
     if (saved!.bookID) setBookID(saved!.bookID);
-    setMode(saved!.mode);
+    setModeState(saved!.mode);
+    setEditingContactID(saved!.mode === 'edit' ? saved!.contactID : '');
     formDirtyRef.current = saved!.dirty;
   }, [contactID, mode, restoredDraft, userID, setBookID]);
 
@@ -151,7 +182,8 @@ export function useContactDraftGuard({
         if (saved!.bookID) setBookID(saved!.bookID);
         if (saved!.mode === 'edit' && saved!.contactID) onSelectContact(saved!.contactID);
         else if (saved!.mode === 'new') onSelectContact('');
-        setMode(saved!.mode);
+        setModeState(saved!.mode);
+        setEditingContactID(saved!.mode === 'edit' ? saved!.contactID : '');
         formDirtyRef.current = saved!.dirty;
       }
     }
@@ -170,8 +202,12 @@ export function useContactDraftGuard({
     navBlocker.reset();
   }
 
+  const effectiveMode = mode === 'edit' && editingContactID && contactID && contactID !== editingContactID
+    ? undefined
+    : mode;
+
   const handleDraftChange = useCallback((fields: ContactDraftFields) => {
-    const targetMode = mode ?? restoredDraft?.mode;
+    const targetMode = effectiveMode ?? restoredDraft?.mode;
     if (!targetMode) return;
     const targetOriginal = targetMode === 'edit' ? (restoredDraft?.original ?? card) : undefined;
     const targetContactID = targetMode === 'edit' ? (restoredDraft?.contactID || contactID) : '';
@@ -196,10 +232,10 @@ export function useContactDraftGuard({
         fields,
       }));
     }
-  }, [activeBook, card, contactID, etag, mode, restoredDraft, userID]);
+  }, [activeBook, card, contactID, effectiveMode, etag, restoredDraft, userID]);
 
   return {
-    mode,
+    mode: effectiveMode,
     setMode,
     restoredDraft,
     setRestoredDraft,

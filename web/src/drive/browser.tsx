@@ -280,8 +280,25 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
 
   const listContainerRef = useRef<HTMLDivElement>(null);
 
+  function isDriveListFocusForTrash() {
+    const container = listContainerRef.current;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!container || !active || !container.contains(active)) return false;
+    if (document.querySelector('[role="menu"]')) return false;
+    const row = active.closest<HTMLElement>('[data-drive-item]');
+    const onList = active.matches('.drive-table-scroll, .drive-entry-list');
+    const onSelectedRow = Boolean(row && active.matches('.drive-item-name') && selected.has(row.dataset.driveItem ?? ''));
+    return onList || onSelectedRow;
+  }
+
   useShortcuts((action) => {
     if (inTrash || inShared || editingMarkdown) return;
+    if (action === 'drive.trash') {
+      if (!selectableList || !canDelete || busy || editing || selectedItems.length === 0 || !canMutateSelection) return;
+      if (!isDriveListFocusForTrash()) return;
+      void moveSelectionToTrash();
+      return;
+    }
     if (action === 'drive.move') {
       if (canDelete && canMutateSelection && !busy && !editing && (!searchActive || selectableSearch)) {
         setNotice('');
@@ -292,7 +309,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     if (searchActive) return;
     if (action === 'drive.details') toggleDetails();
     if (action === 'drive.hiddenFiles' && prefs.canSave) setHidden(!prefs.showHidden);
-  }, false, prefs.shortcuts);
+  }, Boolean(inTrash || inShared || editingMarkdown), prefs.shortcuts);
 
   useFixedKeys('Drive', (event, { opener }) => {
     if (inTrash || inShared || editingMarkdown || editing) return false;
@@ -420,8 +437,8 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
    * scroll area: never from a text field, a toolbar button or a menu. Arrows
    * move to the next row or card on screen and select it (Shift extends the
    * selection), `x` toggles the focused row, Space previews a file, Enter opens
-   * the focused item, and Ctrl+A selects everything. Delete moves the selection
-   * to Trash and F2 renames it; both need focus on a selected row or on the list.
+   * the focused item, and Ctrl+A selects everything. F2 renames the selected
+   * item (Delete/Backspace Trash flows through the `drive.trash` shortcut).
    */
   function onListKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
@@ -467,17 +484,11 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       if (rowItem.kind === 'file') setPreviewID(rowItem.id);
       return;
     }
-    if (event.key !== 'Delete' && event.key !== 'F2') return;
+    if (event.key !== 'F2') return;
     if (!onList && !(row && selected.has(row.dataset.driveItem ?? ''))) return;
-    if (event.key === 'F2') {
-      if (!canDelete || busy || !singleItem || !canMutateSelection) return;
-      event.preventDefault();
-      startRename(singleItem);
-      return;
-    }
-    if (!canDelete || busy || selectedItems.length === 0 || !canMutateSelection) return;
+    if (!canDelete || busy || !singleItem || !canMutateSelection) return;
     event.preventDefault();
-    void moveSelectionToTrash();
+    startRename(singleItem);
   }
 
   /** Escape in the results, with nothing selected, clears the search and returns focus to Workspace search. */
@@ -1116,6 +1127,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
   const settingsFooter = <SidebarSettingsLink to="/settings/storage" label="Drive settings" testID="drive-settings-link" />;
   const detailsShortcut = shortcutBinding('drive.details', prefs.shortcuts);
   const moveShortcut = shortcutBinding('drive.move', prefs.shortcuts);
+  const trashShortcut = shortcutBinding('drive.trash', prefs.shortcuts);
   const parentCrumb = crumbs.length > 1 ? crumbs.at(-2) : undefined;
   const backTo = phone && folder && !view && !searchActive ? { id: parentCrumb?.id, name: parentCrumb?.name ?? 'All files' } : undefined;
 
@@ -1138,7 +1150,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       {canShare && <IconButton icon={Link2} label="Share" disabled={busy} onClick={shareSelection} />}
       {canDelete && !searchActive && <IconButton icon={FolderInput} label="Move" aria-label="Move to…" shortcut={moveShortcut} disabled={busy || !canMutateSelection}
         onClick={() => open({ kind: 'move', items: selectedItems })} />}
-      {canDelete && !searchActive && <IconButton icon={Trash2} label="Move to Trash" tone="danger" disabled={busy || !canMutateSelection}
+      {canDelete && !searchActive && <IconButton icon={Trash2} label="Move to Trash" tone="danger" shortcut={trashShortcut} disabled={busy || !canMutateSelection}
         onClick={() => void moveSelectionToTrash()} />}
       <Menu side="bottom" finalFocus={nameEditorFocus} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More" />} />}>
         {singleItem && <MenuItem className="menu-item" onClick={() => openItem(singleItem)}>Open</MenuItem>}
@@ -1233,6 +1245,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     <PillarLayout
       pillar={drive}
       barLayout="single"
+      hideTopBar={phone && !showBrowserChrome}
       sidebar={phone ? undefined : viewsNav}
       sidebarFooter={phone ? undefined : settingsFooter}
       bar={driveBar}

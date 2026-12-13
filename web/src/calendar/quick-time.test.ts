@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { createCalendarClock } from './dates';
-import { durationLabel, endSuggestions, nextWholeHourRange, parseClockTime, wallTime } from './quick-time';
+import {
+  applyQuickStartChange,
+  durationLabel,
+  endSuggestions,
+  formatClockTimeValue,
+  formatNextDayMidnight,
+  nextWholeHourRange,
+  parseClockTime,
+  resolveQuickEndChange,
+  validateQuickTiming,
+  wallTime,
+} from './quick-time';
 
 describe('quick create times', () => {
   it('reads typed times', () => {
@@ -66,5 +77,60 @@ describe('quick create times', () => {
       start: '2027-03-16T14:00:00',
       end: '2027-03-16T15:00:00',
     });
+  });
+
+  it('tracks desired duration separately from midnight clamping across late-night Start moves', () => {
+    const desiredDuration = 60;
+    // 10:00 PM -> 11:00 PM (1 hr)
+    expect(applyQuickStartChange(22 * 60, desiredDuration)).toEqual({ start: 22 * 60, end: 23 * 60 });
+    // 11:30 PM -> clamped to 24:00 (30 min visible, desiredDuration stays 60)
+    expect(applyQuickStartChange(23 * 60 + 30, desiredDuration)).toEqual({ start: 23 * 60 + 30, end: 1440 });
+    // 11:45 PM -> clamped to 24:00 (15 min visible, desiredDuration stays 60)
+    expect(applyQuickStartChange(23 * 60 + 45, desiredDuration)).toEqual({ start: 23 * 60 + 45, end: 1440 });
+    // Moving back to 8:00 PM restores the full 1-hour duration (8:00 PM -> 9:00 PM)
+    expect(applyQuickStartChange(20 * 60, desiredDuration)).toEqual({ start: 20 * 60, end: 21 * 60 });
+    // Custom 90-minute duration also survives midnight clamping
+    expect(applyQuickStartChange(23 * 60, 90)).toEqual({ start: 23 * 60, end: 1440 });
+    expect(applyQuickStartChange(19 * 60, 90)).toEqual({ start: 19 * 60, end: 20 * 60 + 30 });
+    // 11:59 PM is accepted without silently clamping down to 11:45 PM
+    expect(applyQuickStartChange(23 * 60 + 59, 60)).toEqual({ start: 23 * 60 + 59, end: 1440 });
+  });
+
+  it('rejects 24:00 as a Start time and labels midnight End as (+1 day)', () => {
+    expect(applyQuickStartChange(1440, 60)).toBeUndefined();
+    expect(applyQuickStartChange(-15, 60)).toBeUndefined();
+    expect(parseClockTime('24:00', { allowMidnightEnd: false })).toBeUndefined();
+    expect(parseClockTime('12:00 AM (+1 day)', { allowMidnightEnd: false })).toBeUndefined();
+    expect(parseClockTime('24:00', { allowMidnightEnd: true })).toBe(1440);
+    expect(formatNextDayMidnight('12h')).toBe('12:00 AM (+1 day)');
+    expect(formatNextDayMidnight('24h')).toBe('00:00 (+1 day)');
+    expect(formatClockTimeValue('24:00', '12h', { allowMidnightEnd: true })).toBe('12:00 AM (+1 day)');
+    expect(formatClockTimeValue('24:00', '24h', { allowMidnightEnd: true })).toBe('00:00 (+1 day)');
+  });
+
+  it('resolves midnight End on late-night events and validates Start/End ordering', () => {
+    // Midnight (0) after a positive start maps to next-day midnight (1440).
+    expect(resolveQuickEndChange(0, 23 * 60)).toBe(1440);
+    // Midnight (0) when start is already 0 stays 0 so validation flags End <= Start.
+    expect(resolveQuickEndChange(0, 0)).toBe(0);
+    // Earlier End values are preserved rather than silently dropped so validation catches them.
+    expect(resolveQuickEndChange(9 * 60, 10 * 60)).toBe(9 * 60);
+
+    expect(validateQuickTiming({ start: 10 * 60, end: 11 * 60, allDay: false })).toBeUndefined();
+    expect(validateQuickTiming({ start: 23 * 60 + 30, end: 1440, allDay: false })).toBeUndefined();
+    expect(validateQuickTiming({ start: 10 * 60, end: 10 * 60, allDay: false })).toEqual({
+      field: 'end',
+      message: 'End time must be after start time.',
+    });
+    expect(validateQuickTiming({ start: 10 * 60, end: 9 * 60, allDay: false })).toEqual({
+      field: 'end',
+      message: 'End time must be after start time.',
+    });
+    expect(validateQuickTiming({ start: 1440, end: 1440, allDay: false })).toEqual({
+      field: 'start',
+      message: 'Start time must be before midnight.',
+    });
+    // All-day drafts ignore timed clock bounds.
+    expect(validateQuickTiming({ start: 10 * 60, end: 9 * 60, allDay: true })).toBeUndefined();
   });
 });

@@ -1,10 +1,11 @@
 import { completionStatus } from '@codemirror/autocomplete';
 import { syntaxTree } from '@codemirror/language';
-import { EditorSelection, EditorState as State, findClusterBreak, Prec, type ChangeSpec, type Transaction, type EditorState, type Range, type RangeSet } from '@codemirror/state';
+import { EditorSelection, EditorState as State, Facet, findClusterBreak, Prec, type ChangeSpec, type Transaction, type EditorState, type Range, type RangeSet } from '@codemirror/state';
 import { Decoration, EditorView, keymap, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { externalLinkWidgets, relativeLinkDecorations } from './external-links';
 import { pendingStart } from './format-commands';
 import { idleSourceDecorations, selectionTouches } from './idle-source';
+import { normalizeCanonicalTag } from './inline-tags';
 import { calloutPrefix, concealedLineMarkers, isCalloutHeaderQuoteMark, isInsideCodeBlock, lineQuoteDepth } from './line-markers';
 import { listPaste } from './list-paste';
 import { frontmatterEnd } from './obsidian-syntax';
@@ -25,6 +26,25 @@ import {
 } from './styled-widgets';
 
 type MarkdownNode = ReturnType<typeof syntaxTree>['topNode'];
+
+export interface StyledTagOptions {
+  /** Whether inline `#tag` nodes render as visual pills in Styled mode. Defaults to true. */
+  enabled: boolean;
+  /** Optional Notes tag-filter callback triggered by Cmd/Ctrl+Click on a styled `#tag` pill. */
+  onFilterTag?: (tag: string) => void;
+}
+
+export const styledTagOptions = Facet.define<Partial<StyledTagOptions>, StyledTagOptions>({
+  combine(values) {
+    let enabled = true;
+    let onFilterTag: ((tag: string) => void) | undefined;
+    for (const value of values) {
+      if (value.enabled !== undefined) enabled = value.enabled;
+      if (value.onFilterTag !== undefined) onFilterTag = value.onFilterTag;
+    }
+    return { enabled, onFilterTag };
+  },
+});
 
 const hiddenMark = Decoration.replace({});
 const inlineStyles = new Map<string, { decoration: Decoration; marker?: string }>(([
@@ -205,6 +225,13 @@ function hasListAncestor(node: MarkdownNode): boolean {
   return false;
 }
 
+function hasLinkOrImageAncestor(node: MarkdownNode): boolean {
+  for (let current = node.parent; current; current = current.parent) {
+    if (current.name === 'Link' || current.name === 'Image') return true;
+  }
+  return false;
+}
+
 /**
  * Computes cumulative visual indentation in `em` from all enclosing `ListItem`
  * ancestors within the current blockquote scope. Each level steps at least
@@ -245,6 +272,7 @@ function inlineDecorations(view: EditorView): StyledDecorations {
   const calloutLines = new Set<number>();
   const lastQuoteEndByLine = new Map<number, number>();
   const markdownStart = frontmatterEnd(state);
+  const tagOptions = state.facet(styledTagOptions);
 
   function conceal(from: number, to: number, inline: boolean, decoration: Decoration = hiddenMark) {
     if (from >= to) return;
@@ -325,6 +353,26 @@ function inlineDecorations(view: EditorView): StyledDecorations {
         lineStyles(from, to, codeLine);
         for (const quoteMark of node.getChildren('QuoteMark')) {
           concealQuoteMark(quoteMark);
+        }
+        return false;
+      }
+      if (name === 'ObsidianTag') {
+        if (tagOptions.enabled && !selectionTouches(state, from, to) && !hasLinkOrImageAncestor(node)) {
+          const raw = state.sliceDoc(from, to);
+          const tag = normalizeCanonicalTag(raw);
+          if (tag) {
+            const attributes: Record<string, string> = { 'data-tag': tag };
+            if (tagOptions.onFilterTag) {
+              attributes['data-filterable'] = 'true';
+              attributes.title = `Click to edit · ⌘/Ctrl+Click to filter by #${tag}`;
+            }
+            decorations.push(
+              Decoration.mark({
+                class: 'tag-pill cm-styled-tag',
+                attributes,
+              }).range(from, to),
+            );
+          }
         }
         return false;
       }
@@ -665,6 +713,36 @@ const caretAfterLineMarker = State.transactionFilter.of((transaction: Transactio
   return [transaction, { selection: EditorSelection.cursor(marker.end), sequential: true }];
 });
 
+function isTagFilterModifierClick(event: MouseEvent): boolean {
+  return event.button === 0 && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+}
+
+function closestStyledTag(target: EventTarget | null): HTMLElement | null {
+  const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  return el?.closest<HTMLElement>('.cm-styled-tag[data-tag]') ?? null;
+}
+
+const styledTagInteraction = EditorView.domEventHandlers({
+  mousedown(event, view) {
+    const { enabled, onFilterTag } = view.state.facet(styledTagOptions);
+    if (!enabled || !onFilterTag || !isTagFilterModifierClick(event)) return false;
+    if (!closestStyledTag(event.target)) return false;
+    // Keep selection outside the tag so CodeMirror does not unfold it before `click`.
+    event.preventDefault();
+    return true;
+  },
+  click(event, view) {
+    const { enabled, onFilterTag } = view.state.facet(styledTagOptions);
+    if (!enabled || !onFilterTag || !isTagFilterModifierClick(event)) return false;
+    const tag = closestStyledTag(event.target)?.dataset.tag;
+    if (!tag) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    onFilterTag(tag);
+    return true;
+  },
+});
+
 const inlinePreview = ViewPlugin.fromClass(class {
   value: StyledDecorations;
   constructor(view: EditorView) {
@@ -672,8 +750,12 @@ const inlinePreview = ViewPlugin.fromClass(class {
   }
 
   update(update: ViewUpdate) {
+    const prevTags = update.startState.facet(styledTagOptions);
+    const nextTags = update.state.facet(styledTagOptions);
     if (update.docChanged || update.selectionSet || update.viewportChanged
-        || syntaxTree(update.startState) !== syntaxTree(update.state)) {
+        || syntaxTree(update.startState) !== syntaxTree(update.state)
+        || prevTags.enabled !== nextTags.enabled
+        || Boolean(prevTags.onFilterTag) !== Boolean(nextTags.onFilterTag)) {
       this.value = inlineDecorations(update.view);
     }
   }
@@ -685,6 +767,7 @@ export const styledMarkdown = [
   externalLinkWidgets,
   relativeLinkDecorations,
   inlinePreview,
+  styledTagInteraction,
   caretAfterLineMarker,
   styledClipboard,
   listPaste,

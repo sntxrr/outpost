@@ -114,7 +114,7 @@ export function TaskTagEditor({
       {tags.length > 0 && (
         <div className="task-dialog-chips" data-testid="task-dialog-tags">
           {tags.map((tag) => (
-            <span key={tag} className="task-chip" data-testid={`task-dialog-tag-${tag}`}>
+            <span key={tag} className="tag-pill task-chip" data-testid={`task-dialog-tag-${tag}`}>
               <span>#{tag}</span>
               {!disabled && (
                 <button
@@ -474,7 +474,7 @@ export function TaskTagActionDialog({
             <span className="task-field-label">Adding</span>
             <div className="task-dialog-chips" data-testid="tasks-tag-dialog-adding">
               {addTags.map((tag) => (
-                <span key={tag} className="task-chip">
+                <span key={tag} className="tag-pill task-chip">
                   <span>#{tag}</span>
                   <button
                     type="button"
@@ -499,7 +499,7 @@ export function TaskTagActionDialog({
                 return (
                   <span
                     key={tag}
-                    className="task-chip"
+                    className="tag-pill task-chip"
                     data-removing={removing || undefined}
                   >
                     <span>#{tag}</span>

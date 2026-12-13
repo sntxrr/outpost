@@ -988,3 +988,197 @@ export function trackCSPViolations(page: Page): string[] {
   });
   return violations;
 }
+
+function assertValidCivilDate(isoDate: string): [number, number] {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  if (!match) {
+    throw new Error(`pickDate: expected YYYY-MM-DD civil date, got ${JSON.stringify(isoDate)}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utc = new Date(0);
+  utc.setUTCFullYear(year, month - 1, day);
+  if (
+    year < 1
+    || utc.getUTCFullYear() !== year
+    || utc.getUTCMonth() !== month - 1
+    || utc.getUTCDate() !== day
+  ) {
+    throw new Error(`pickDate: invalid calendar date ${JSON.stringify(isoDate)}`);
+  }
+  return [year, month];
+}
+
+/**
+ * Picks a civil `YYYY-MM-DD` date in a shared `DatePicker` (trigger button or
+ * `.date-picker` wrapper) or an already-mounted inline `MiniMonth`.
+ *
+ * Uses `data-date-picker-id` to bind to the exact popover opened by `locator`
+ * (avoiding collisions with sidebar or Workbench mini-calendars) and steps
+ * months via `data-month` without locale parsing or fixed sleeps.
+ */
+export async function pickDate(locator: Locator, isoDate: string): Promise<void> {
+  const [targetYear, targetM] = assertValidCivilDate(isoDate);
+  const targetMonth = isoDate.slice(0, 7);
+  const page = locator.page();
+
+  await expect(locator).toBeVisible();
+  const mode = await locator.evaluate((el) => {
+    if (el.classList.contains('calendar-mini')) return 'mini-self';
+    if (el.querySelector('.calendar-mini')) return 'mini-parent';
+    if (el.classList.contains('date-picker') && el.querySelector('button.date-picker-trigger')) return 'picker-wrapper';
+    return 'trigger';
+  });
+
+  let popover: Locator | null = null;
+  let miniMonth: Locator;
+
+  if (mode === 'mini-self') {
+    miniMonth = locator;
+  } else if (mode === 'mini-parent') {
+    miniMonth = locator.locator('.calendar-mini').first();
+  } else {
+    const trigger = mode === 'picker-wrapper'
+      ? locator.locator('button.date-picker-trigger').first()
+      : locator;
+    const pickerId = await trigger.getAttribute('data-date-picker-id');
+    if ((await trigger.getAttribute('aria-expanded')) !== 'true') {
+      await trigger.click();
+    }
+    if (pickerId) {
+      popover = page.locator(`[data-date-picker-popover="true"][data-date-picker-id=${JSON.stringify(pickerId)}]`);
+    } else {
+      const controlsId = await trigger.getAttribute('aria-controls');
+      popover = controlsId
+        ? page.locator(`[id=${JSON.stringify(controlsId)}]`)
+        : page.locator('.popover:has(.calendar-mini)').last();
+    }
+    miniMonth = popover.locator('.calendar-mini');
+    await expect(miniMonth).toBeVisible();
+  }
+
+  const dayButton = miniMonth.locator(`button[data-date="${isoDate}"]`);
+  if ((await dayButton.count()) === 0) {
+    const prevBtn = miniMonth.getByRole('button', { name: 'Previous month in date picker' });
+    const nextBtn = miniMonth.getByRole('button', { name: 'Next month in date picker' });
+    const maxSteps = 600;
+    for (let step = 0; step < maxSteps; step++) {
+      const currentMonth = await miniMonth.getAttribute('data-month');
+      if (!currentMonth || !/^\d{4}-\d{2}$/.test(currentMonth)) {
+        throw new Error(`pickDate: MiniMonth is missing valid data-month attribute (got ${JSON.stringify(currentMonth)})`);
+      }
+      if (currentMonth === targetMonth) break;
+      const [curYear, curM] = currentMonth.split('-').map(Number) as [number, number];
+      const diff = (targetYear - curYear) * 12 + (targetM - curM);
+      if (diff === 0) break;
+      const stepBtn = diff > 0 ? nextBtn : prevBtn;
+      await expect(stepBtn, `pickDate: cannot navigate from ${currentMonth} to ${targetMonth}`).toBeEnabled();
+      await stepBtn.click();
+      await expect(miniMonth).not.toHaveAttribute('data-month', currentMonth);
+    }
+    await expect(miniMonth).toHaveAttribute('data-month', targetMonth);
+  }
+
+  await expect(dayButton).toBeVisible();
+  await expect(dayButton).toBeEnabled();
+  await dayButton.click();
+
+  if (popover) {
+    await expect(popover).toBeHidden();
+  }
+}
+
+function assertValidClockTime(hhmm: string): { canonical: string; hours: number; minutes: number; seconds: number } {
+  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(hhmm.trim());
+  if (!match) {
+    throw new Error(`pickTime: expected HH:MM or HH:MM:SS clock time, got ${JSON.stringify(hhmm)}`);
+  }
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = match[3] ? Number(match[3]) : 0;
+  if (minutes > 59 || seconds > 59) {
+    throw new Error(`pickTime: invalid clock time ${JSON.stringify(hhmm)}`);
+  }
+  if (hours === 24) {
+    if (minutes !== 0 || seconds !== 0) {
+      throw new Error(`pickTime: invalid clock time ${JSON.stringify(hhmm)}`);
+    }
+    return { canonical: '24:00', hours: 24, minutes: 0, seconds: 0 };
+  }
+  if (hours > 23) {
+    throw new Error(`pickTime: invalid clock time ${JSON.stringify(hhmm)}`);
+  }
+  const base = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+  const canonical = seconds > 0 ? `${base}:${String(seconds).padStart(2, '0')}` : base;
+  return { canonical, hours, minutes, seconds };
+}
+
+function formatClockTimeForTyping(
+  parsed: { canonical: string; hours: number; minutes: number; seconds: number },
+  timeFormat: string | null,
+): string {
+  if (parsed.canonical === '24:00') return '24:00';
+  if (timeFormat !== '12h') return parsed.canonical;
+  const period = parsed.hours >= 12 ? 'PM' : 'AM';
+  const h12 = parsed.hours % 12 || 12;
+  const mm = String(parsed.minutes).padStart(2, '0');
+  const ss = parsed.seconds > 0 ? `:${String(parsed.seconds).padStart(2, '0')}` : '';
+  return `${h12}:${mm}${ss} ${period}`;
+}
+
+/**
+ * Picks a wall-clock `HH:MM` (or `HH:MM:SS` / `24:00`) time in a shared
+ * `TimeCombobox` (either the combobox `<input>` or its `.time-combobox` wrapper).
+ *
+ * Uses `data-time-combobox-id` to bind to the exact portaled popup opened by
+ * `locator`, clicking the matching `[data-time-value]` option when present or
+ * typing and committing via `Enter` for off-interval / non-zero-seconds values.
+ */
+export async function pickTime(locator: Locator, hhmm: string): Promise<void> {
+  const parsed = assertValidClockTime(hhmm);
+  const page = locator.page();
+
+  await expect(locator).toBeVisible();
+  const isWrapper = await locator.evaluate((el) =>
+    el.classList.contains('time-combobox') && Boolean(el.querySelector('input.time-combobox-input')),
+  );
+  const input = isWrapper ? locator.locator('input.time-combobox-input').first() : locator;
+  await expect(input).toBeVisible();
+  await expect(input).toBeEnabled();
+
+  const comboboxId = await input.getAttribute('data-time-combobox-id');
+  const timeFormat = await input.getAttribute('data-time-format');
+
+  if ((await input.getAttribute('aria-expanded')) !== 'true') {
+    await input.click();
+  }
+
+  const popup = comboboxId
+    ? page.locator(`[data-time-combobox-popup="true"][data-time-combobox-id=${JSON.stringify(comboboxId)}]`)
+    : page.locator('[data-time-combobox-popup="true"]').last();
+  await expect(popup).toBeVisible();
+
+  const exactOption = popup.locator(`[data-time-value=${JSON.stringify(parsed.canonical)}]`);
+  if ((await exactOption.count()) > 0) {
+    await exactOption.first().click();
+  } else {
+    await input.fill(formatClockTimeForTyping(parsed, timeFormat));
+    await input.press('Enter');
+    if ((await input.getAttribute('aria-invalid')) === 'true') {
+      const errorText = await input.evaluate((el) => {
+        const describedBy = el.getAttribute('aria-describedby') ?? '';
+        for (const id of describedBy.split(/\s+/)) {
+          if (!id) continue;
+          const node = document.getElementById(id);
+          if (node?.textContent?.trim()) return node.textContent.trim();
+        }
+        return 'validation failed';
+      });
+      throw new Error(`pickTime: field rejected ${JSON.stringify(hhmm)} (${errorText})`);
+    }
+  }
+
+  await expect(popup).toBeHidden();
+  await expect(input).toHaveAttribute('data-value', parsed.canonical);
+}

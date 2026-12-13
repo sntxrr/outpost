@@ -5,7 +5,7 @@ import { apiClient } from '../api/client';
 import { APIError, checkResponse, requireData } from '../api/result';
 import { ActionError, PasswordField, SubmitButton, submit, useAction, value } from '../account/controls';
 import { Standalone } from '../account/standalone';
-import { formatSize } from '../drive/views';
+import { formatSize } from '../drive/format-size';
 import { SharedFilePreview } from './file-preview';
 import { PublicFolderShare } from './folder';
 import './shares.css';

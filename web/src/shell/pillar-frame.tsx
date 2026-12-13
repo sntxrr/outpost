@@ -72,6 +72,12 @@ export interface PillarLayoutProps {
    * Omit (with no `bar`) for legacy `.workspace-heading` while other Pillars migrate.
    */
   barLayout?: 'single' | 'panes';
+  /**
+   * When true in `'single'` mode, omits the full-width top `<PillarBar>` strip
+   * (keeping a visually hidden `<h1>` for document outline) so a child view that
+   * renders its own header bar does not stack an empty strip above it.
+   */
+  hideTopBar?: boolean;
   children: ReactNode;
 }
 
@@ -82,6 +88,7 @@ export function PillarLayout({
   bar,
   selectionBar,
   barLayout,
+  hideTopBar = false,
   children,
 }: PillarLayoutProps) {
   const sidebarOpen = useShellState((s) => s.sidebarOpen);
@@ -131,32 +138,36 @@ export function PillarLayout({
         )}
 
         {mode === 'single' && (
-          <PillarBar selecting={Boolean(selectionBar)} className="pillar-bar-top">
-            {selectionBar ? (
-              <>
-                <h1 className="sr-only">{pillar.title}</h1>
-                {selectionBar}
-              </>
-            ) : (
-              <>
-                <div className="pillar-bar-lead">
-                  {hasSidebar && (
-                    <>
-                      <SidebarToggleButton
-                        label={toggleLabel}
-                        shortcut={toggleShortcut}
-                        open={sidebarOpen}
-                        onToggle={toggleSidebar}
-                      />
-                      <span className="heading-divider" aria-hidden="true" />
-                    </>
-                  )}
-                  <h1 className="pillar-bar-title">{pillar.title}</h1>
-                </div>
-                {bar}
-              </>
-            )}
-          </PillarBar>
+          hideTopBar ? (
+            <h1 className="sr-only">{pillar.title}</h1>
+          ) : (
+            <PillarBar selecting={Boolean(selectionBar)} className="pillar-bar-top">
+              {selectionBar ? (
+                <>
+                  <h1 className="sr-only">{pillar.title}</h1>
+                  {selectionBar}
+                </>
+              ) : (
+                <>
+                  <div className="pillar-bar-lead">
+                    {hasSidebar && (
+                      <>
+                        <SidebarToggleButton
+                          label={toggleLabel}
+                          shortcut={toggleShortcut}
+                          open={sidebarOpen}
+                          onToggle={toggleSidebar}
+                        />
+                        <span className="heading-divider" aria-hidden="true" />
+                      </>
+                    )}
+                    <h1 className="pillar-bar-title">{pillar.title}</h1>
+                  </div>
+                  {bar}
+                </>
+              )}
+            </PillarBar>
+          )
         )}
 
         <div className="pillar-panes" data-sidebar={sidebarVisible ? 'open' : 'closed'}>
@@ -343,6 +354,15 @@ export interface PillarViewOption<T extends string = string> {
   shortcut?: string;
 }
 
+export function resolvePillarViewSelection<T extends string>(
+  next: T,
+  current: T | undefined,
+  allowReselect = true,
+): T | null {
+  if (!allowReselect && current !== undefined && next === current) return null;
+  return next;
+}
+
 /**
  * Compact segmented view switcher for Pillar bars (e.g. Email reading layouts,
  * Calendar Day / Work Week / Week / Month, Drive List / Grid).
@@ -352,22 +372,30 @@ export function PillarViewSwitcher<T extends string>({
   options,
   value,
   onChange,
+  allowReselect = true,
   mode = 'text',
   disabled = false,
   className,
 }: {
   label: string;
   options: readonly PillarViewOption<T>[];
-  value: T;
+  value?: T;
   onChange: (next: T) => void;
+  /** When true, clicking an already-active option still invokes `onChange` (e.g. exiting an overlay view). */
+  allowReselect?: boolean;
   mode?: 'icons' | 'text';
   disabled?: boolean;
   className?: string;
 }) {
+  const handleSelect = (optionID: T) => {
+    const resolved = resolvePillarViewSelection(optionID, value, allowReselect);
+    if (resolved !== null) onChange(resolved);
+  };
+
   return (
     <div className={'pillar-view-switcher' + (className ? ' ' + className : '')} role="group" aria-label={label}>
       {options.map((option) => {
-        const active = value === option.id;
+        const active = value !== undefined && value === option.id;
         if (mode === 'icons' && option.icon) {
           return (
             <IconButton
@@ -379,7 +407,7 @@ export function PillarViewSwitcher<T extends string>({
               className="pillar-view-option"
               aria-pressed={active}
               disabled={disabled}
-              onClick={() => onChange(option.id)}
+              onClick={() => handleSelect(option.id)}
             />
           );
         }
@@ -391,7 +419,7 @@ export function PillarViewSwitcher<T extends string>({
               className="pillar-view-option"
               aria-pressed={active}
               disabled={disabled}
-              onClick={() => onChange(option.id)}
+              onClick={() => handleSelect(option.id)}
             >
               {Icon && <Icon size={16} strokeWidth={1.5} aria-hidden="true" />}
               <span>{option.label}</span>

@@ -15,6 +15,7 @@ import { PillarLayout, PillarViewSwitcher } from '../shell/pillar-frame';
 import { recordRecentItem } from '../shell/recent-items';
 import type { Pillar } from '../shell/pillars';
 import { ShellShortcutActions } from '../shell/shortcut-actions';
+import { useShellState } from '../shell/state';
 import { savePreferences } from '../settings/save-preferences';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { configuredShortcuts, shortcutBinding, type ShortcutActionId } from '../shortcuts/registry';
@@ -39,10 +40,10 @@ import {
   type CalendarEventDraftSession,
 } from './event-draft-store';
 import { changeEventTiming, getCalendarEvent, patchCalendarEvent } from './event-mutation';
-import type { GridCreateTime, GridTimeChange } from './event-timing';
+import { desktopNewEventRange, type GridCreateTime, type GridTimeChange } from './event-timing';
 import { CalendarColorChoice } from './color-choice';
-import { CalendarTrashView } from './calendar-trash-view';
-import { MiniMonth } from './mini-month';
+import { CalendarTrashView, shouldExitCalendarTrashOnEscape } from './calendar-trash-view';
+import { MiniMonth } from '../components/ui/mini-month';
 import { subscriptionsAttentionTarget, syncAttentionReason, syncConnectionNeedsAttention } from './sidebar-sync';
 import { AgendaList, calendarColor, CalendarScheduleContextMenu, MonthGrid, TimeGrid, type ScheduleEventActionOptions } from './schedule';
 import { QuickCreate, type CreateDraft } from './quick-create';
@@ -741,16 +742,35 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     setError('');
   }
 
-  // Closing the results clears ?q= while keeping the shown period.
+  // Closing the results clears ?q= while keeping the shown period and Trash state.
   const closeSearch = useCallback(() => {
-    if (search.q !== undefined) onNavigate({ view: search.view, date: search.date, event: search.event, occurrence: search.occurrence, occurrenceDate: search.occurrenceDate });
-  }, [onNavigate, search.view, search.date, search.q, search.event, search.occurrence, search.occurrenceDate]);
+    if (search.q !== undefined) onNavigate({ view: search.view, date: search.date, trash: search.trash, event: search.event, occurrence: search.occurrence, occurrenceDate: search.occurrenceDate });
+  }, [onNavigate, search.view, search.date, search.trash, search.q, search.event, search.occurrence, search.occurrenceDate]);
+
+  const exitTrash = useCallback(() => {
+    onNavigate({ view: search.view, date: search.date });
+  }, [onNavigate, search.view, search.date]);
+
+  const shortcutCardOpen = useShellState((s) => s.shortcutCardOpen);
+  const hasTrashEscapeOverlay = Boolean(
+    shortcutCardOpen ||
+    eventForm ||
+    calendarForm ||
+    openTaskRef ||
+    snoozeDialogTask ||
+    confirmReplaceDraftSeed ||
+    calendarsSheet ||
+    draft ||
+    searchOpen ||
+    search.event,
+  );
 
   // Escape closes an unavailable link first, then the search results.
   useEffect(() => {
     if (eventForm || calendarForm || openTaskRef || confirmReplaceDraftSeed || (!searchOpen && !search.event)) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector('[data-date-picker-popover="true"]:not([data-ending-style])')) return;
       event.preventDefault();
       if (search.event) closeLinkedEvent();
       else closeSearch();
@@ -758,6 +778,22 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
   }, [eventForm, calendarForm, openTaskRef, confirmReplaceDraftSeed, searchOpen, search.event, closeLinkedEvent, closeSearch]);
+
+  // Escape in Calendar Trash returns to the Calendar view when no overlay or text input owns the key.
+  useEffect(() => {
+    if (!search.trash || hasTrashEscapeOverlay) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (!shouldExitCalendarTrashOnEscape(event, {
+        inTrash: true,
+        shortcutCardOpen,
+        hasLocalOverlay: hasTrashEscapeOverlay,
+      })) return;
+      event.preventDefault();
+      exitTrash();
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [search.trash, shortcutCardOpen, hasTrashEscapeOverlay, exitTrash]);
 
   function closeForms() {
     setCalendarForm(undefined);
@@ -944,7 +980,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       } else if (narrow) {
         if (!draft) newOnPhone();
       } else {
-        openEvent('new');
+        openEvent('new', { createTime: desktopNewEventRange(new Date(), clock.wallClock, date, days, today) });
       }
     },
     newCalendar: (seed?: CreateActionSeed) => {
@@ -985,7 +1021,9 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     }
     if (pending || eventForm || calendarForm || openTaskRef || confirmReplaceDraftSeed) return;
     switch (action) {
-      case 'calendar.newEvent': if (canCreate) openEvent('new'); break;
+      case 'calendar.newEvent':
+        if (canCreate) openEvent('new', { createTime: desktopNewEventRange(new Date(), clock.wallClock, date, days, today) });
+        break;
       case 'calendar.today': goToDate(todayForView(today, view)); break;
       case 'calendar.previous': goToDate(stepDate(date, view, -1)); break;
       case 'calendar.next': goToDate(stepDate(date, view, 1)); break;
@@ -995,7 +1033,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       case 'calendar.agenda': goToView('agenda'); break;
       case 'calendar.delete': deleteSelectedKey.current(); break;
     }
-  }, [shellAction, pending, eventForm, calendarForm, openTaskRef, confirmReplaceDraftSeed, canCreate, openEvent, goToDate, goToView, today, date, view, narrow]);
+  }, [shellAction, pending, eventForm, calendarForm, openTaskRef, confirmReplaceDraftSeed, canCreate, openEvent, clock.wallClock, date, days, today, goToDate, goToView, view, narrow]);
   useShortcuts(onShortcut, false, shortcuts);
 
   async function save(action: () => Promise<void>, scope: 'editor' | 'calendar' | 'preferences' | 'grid' | 'response' = 'editor') {
@@ -1634,11 +1672,15 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
           type="button"
           className="calendar-trash-nav-btn"
           data-testid="calendar-trash-nav"
-          aria-current={search.trash ? 'page' : undefined}
+          aria-pressed={Boolean(search.trash)}
           disabled={pending}
           onClick={() => {
             setCalendarsSheet(false);
-            onNavigate({ view: search.view, date: search.date, trash: true });
+            if (search.trash) {
+              exitTrash();
+            } else {
+              onNavigate({ view: search.view, date: search.date, trash: true });
+            }
           }}
         >
           <Trash2 size={15} strokeWidth={1.75} aria-hidden="true" />
@@ -1668,7 +1710,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       )}
       <Menu side="bottom" align="end" trigger={<MenuTrigger className="secondary-button calendar-view-menu" aria-label={'View: ' + viewNames[view]}>
         {viewNames[view]}<ChevronDown size={16} strokeWidth={1.5} aria-hidden="true" /></MenuTrigger>}>
-        <MenuRadioGroup value={view} onValueChange={(next) => goToView(next as CalendarView)} aria-label="Calendar view">
+        <MenuRadioGroup value={search.trash ? '' : view} onValueChange={(next) => goToView(next as CalendarView)} aria-label="Calendar view">
           {phoneViews.map((option) => <MenuRadioItem key={option} value={option} className="menu-item" closeOnClick>
             <span className="menu-check"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>{viewNames[option]}
           </MenuRadioItem>)}
@@ -1702,7 +1744,8 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         label="Calendar view"
         mode="text"
         className="calendar-view-switcher"
-        value={view}
+        value={search.trash ? undefined : view}
+        allowReselect
         onChange={(next) => goToView(next)}
         options={desktopViews.map((option) => ({
           id: option,
@@ -1712,7 +1755,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       />
       <Menu side="bottom" align="end" trigger={<MenuTrigger className="secondary-button calendar-view-menu calendar-view-dropdown" aria-label={'View: ' + viewNames[view]}>
         {viewNames[view]}<ChevronDown size={16} strokeWidth={1.5} aria-hidden="true" /></MenuTrigger>}>
-        <MenuRadioGroup value={view} onValueChange={(next) => goToView(next as CalendarView)} aria-label="Calendar view">
+        <MenuRadioGroup value={search.trash ? '' : view} onValueChange={(next) => goToView(next as CalendarView)} aria-label="Calendar view">
           {desktopViews.map((option) => <MenuRadioItem key={option} value={option} className="menu-item" closeOnClick>
             <span className="menu-check"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>{viewNames[option]}
           </MenuRadioItem>)}
@@ -1805,6 +1848,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
               pendingRestore={restoreTrashMutation.isPending}
               pendingPermanentDelete={permanentDeleteTrashMutation.isPending}
               pendingEmptyTrash={emptyTrashMutation.isPending}
+              onBack={exitTrash}
               onRetry={() => { void trashQuery.refetch(); }}
               onRestore={(item) => { void restoreTrashMutation.mutate({ eventID: item.id }); }}
               onPermanentDelete={async (item) => { await permanentDeleteTrashMutation.mutateAsync(item.id); }}

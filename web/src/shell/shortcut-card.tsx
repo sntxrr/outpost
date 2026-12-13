@@ -39,11 +39,9 @@ const fixedShortcuts: Partial<Record<PillarShortcutScope, readonly FixedShortcut
     { label: 'Preview the focused file', binding: 'space' },
     { label: 'Select all', binding: 'mod+a' },
     { label: 'Rename', binding: 'f2' },
-    { label: 'Move to Trash', binding: 'delete' },
   ],
   Notes: [
     { label: 'Move between notes', keys: ['↑', '↓'] },
-    { label: 'Move to Trash', binding: 'delete' },
   ],
   Contacts: [
     { label: 'Open the focused contact', binding: 'enter' },

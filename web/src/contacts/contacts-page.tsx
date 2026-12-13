@@ -63,8 +63,31 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
       return next;
     });
   }, []);
+  // Trashed Contacts currently being restored, permanently deleted, or emptied.
+  // Disabling trashDetailQuery immediately prevents SSE or post-mutation
+  // invalidations from refetching /api/v1/contacts/trash/{id} -> 404 before
+  // the URL drops the selected Contact.
+  const [exitedTrashIDs, setExitedTrashIDs] = useState<ReadonlySet<string>>(() => new Set());
+  const markTrashExited = useCallback((ids: readonly string[], exited: boolean) => {
+    setExitedTrashIDs((current) => {
+      if (ids.every((id) => current.has(id) === exited)) return current;
+      const next = new Set(current);
+      for (const id of ids) {
+        if (exited) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
   useEffect(() => {
     setTrashedIDs((current) => {
+      if (current.size === 0) return current;
+      if (routeContactID && current.has(routeContactID)) {
+        return current.size === 1 ? current : new Set([routeContactID]);
+      }
+      return new Set();
+    });
+    setExitedTrashIDs((current) => {
       if (current.size === 0) return current;
       if (routeContactID && current.has(routeContactID)) {
         return current.size === 1 ? current : new Set([routeContactID]);
@@ -470,7 +493,7 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
     selection,
     listHandleRef,
     onNewContact: newContact,
-    onEditCard: () => { draft.clearDraft(); save.reset(); draft.setMode('edit'); },
+    onEditCard: () => draft.guard(() => { draft.clearDraft(); save.reset(); draft.setMode('edit', contactID); }),
     onSelectAll: selectAll,
     onEndSelection: endSelection,
     onResetMutations: resetBulkAndMerge,
@@ -495,7 +518,7 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
 
   const trashDetailQuery = useQuery({
     queryKey: [...contactsRoot, 'trash', 'detail', contactID],
-    enabled: showTrashPanes && Boolean(contactID),
+    enabled: showTrashPanes && Boolean(contactID) && !exitedTrashIDs.has(contactID),
     queryFn: async ({ signal }) => requireData(await apiClient.GET('/api/v1/contacts/trash/{id}', {
       params: { path: { id: contactID } },
       signal,
@@ -506,13 +529,18 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
     mutationFn: async (id: string) => requireData(await apiClient.POST('/api/v1/contacts/trash/{id}/restore', {
       params: { path: { id } },
     })),
+    onMutate: (id) => {
+      markTrashExited([id], true);
+    },
     onSuccess: async (restored) => {
       markTrashed([restored.id], false);
       if (contactID === restored.id) onSelectContact('');
+      queryClient.removeQueries({ queryKey: [...contactsRoot, 'trash', 'detail', restored.id] });
       await queryClient.invalidateQueries({ queryKey: contactsRoot });
       showToast({ message: `Restored ${restored.display_name || restored.first_name || 'contact'}` });
     },
-    onError: (failure) => {
+    onError: (failure, id) => {
+      markTrashExited([id], false);
       showToast({
         message: 'Could not restore contact',
         detail: failure instanceof Error ? failure.message : undefined,
@@ -528,6 +556,9 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
       }));
       return id;
     },
+    onMutate: (id) => {
+      markTrashExited([id], true);
+    },
     onSuccess: async (deletedID) => {
       if (contactID === deletedID) onSelectContact('');
       queryClient.removeQueries({ queryKey: [...contactsRoot, 'trash', 'detail', deletedID] });
@@ -537,7 +568,8 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
       ]);
       showToast({ message: 'Contact permanently deleted' });
     },
-    onError: (failure) => {
+    onError: (failure, id) => {
+      markTrashExited([id], false);
       showToast({
         message: 'Could not delete contact permanently',
         detail: failure instanceof Error ? failure.message : undefined,
@@ -548,15 +580,22 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
 
   const emptyTrashMutation = useMutation({
     mutationFn: async () => requireData(await apiClient.POST('/api/v1/contacts/trash/empty', {})),
+    onMutate: () => {
+      const previousContactID = showTrashPanes ? contactID : '';
+      if (previousContactID) markTrashExited([previousContactID], true);
+      return { previousContactID };
+    },
     onSuccess: async () => {
       onSelectContact('');
+      queryClient.removeQueries({ queryKey: [...contactsRoot, 'trash', 'detail'] });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: [...contactsRoot, 'trash'] }),
         queryClient.invalidateQueries({ queryKey: [...contactsRoot, 'search'] }),
       ]);
       showToast({ message: 'Contacts Trash emptied' });
     },
-    onError: (failure) => {
+    onError: (failure, _vars, ctx) => {
+      if (ctx?.previousContactID) markTrashExited([ctx.previousContactID], false);
       showToast({
         message: 'Could not empty Contacts Trash',
         detail: failure instanceof Error ? failure.message : undefined,
@@ -642,7 +681,10 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
               busy={busy || restoreTrashMutation.isPending || deleteTrashMutation.isPending}
               onRetry={() => { void trashListQuery.refetch(); }}
               onLoadMore={() => { void trashListQuery.fetchNextPage(); }}
-              onSelect={(id) => onSelectContact(id)}
+              onSelect={(id) => {
+                markTrashExited([id], false);
+                onSelectContact(id);
+              }}
               onOpenLists={() => setListsOpen(true)}
               onEmptyTrash={async () => { await emptyTrashMutation.mutateAsync(); }}
             />
@@ -690,7 +732,7 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
                 setBookID(activeBook);
                 if (id) markTrashed([id], false);
                 onSelectContact(id);
-                draft.setMode('edit');
+                draft.setMode('edit', id);
               })}
             />
           )}

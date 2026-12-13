@@ -111,7 +111,8 @@ export function NoteSearchResultList({ userID, params, folder, noteID, onChange,
             <button
               key={tag}
               type="button"
-              className="drive-chip notes-search-tag-chip"
+              className="tag-pill notes-search-tag-chip"
+              data-interactive=""
               aria-label={`Remove tag #${tag}`}
               onClick={() => {
                 const nextTags = activeTags.filter((item) => item !== tag);

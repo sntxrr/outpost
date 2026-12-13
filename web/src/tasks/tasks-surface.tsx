@@ -40,7 +40,7 @@ export function TasksToolbar({
       {activeTags.length > 0 && (
         <div className="tasks-tag-filter-chips" data-testid="tasks-tag-filter-chips">
           {activeTags.map((tag) => (
-            <span key={tag} className="task-chip tasks-tag-filter-chip" data-testid={`tasks-tag-chip-${tag}`}>
+            <span key={tag} className="tag-pill task-chip tasks-tag-filter-chip" data-testid={`tasks-tag-chip-${tag}`}>
               <span>#{tag}</span>
               <button
                 type="button"
@@ -196,7 +196,7 @@ export function TasksSurface({
   onChangeListPrefs: (next: ListPrefs) => void;
   onToggleListDoneOpen: () => void;
   onOpenTask: (task: Task) => void;
-  onToggleAdd: (columnID: string) => void;
+  onToggleAdd: (columnID: string, trigger?: HTMLElement | null) => void;
   onCloseAdd: () => void;
   onSubmitAdd: (columnID: string, payload: QuickAddSubmitPayload) => Promise<boolean>;
   onToggleDone: (task: Task, nextDone: boolean) => void;

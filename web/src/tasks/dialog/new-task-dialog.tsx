@@ -4,13 +4,16 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type MutableRefObject,
 } from 'react';
 import { preferencesQuery } from '../../api/queries';
+import { TimeCombobox } from '../../components/ui/time-combobox';
 import { showToast } from '../../components/ui/toast';
+import { normalizeTaskClockTime } from '../api/format';
 import { toTaskLinkInputs } from '../api/links';
 import { useCreateTask } from '../api/mutations';
 import { useTasksCalendarPrefs } from '../api/queries';
@@ -21,7 +24,6 @@ import {
   Field,
   selectValueToReminderInput,
   TaskDatePickerField,
-  TaskQuickTimeField,
   TaskReminderField,
   type TaskReminderDefaults,
 } from './fields';
@@ -49,6 +51,8 @@ export function NewTaskDialogBody({
   onClose: () => void;
 }) {
   const { weekStart, timeFormat } = useTasksCalendarPrefs(userID);
+  const dueTimeID = useId();
+  const dueTimeLabelID = useId();
   const { data: prefs } = useQuery(preferencesQuery(userID));
   const reminderDefaults: TaskReminderDefaults = {
     timed: prefs?.tasks_default_timed_reminder ?? 'at_time',
@@ -244,30 +248,54 @@ export function NewTaskDialogBody({
             placeholder="No due date"
             testID="task-dialog-due-date"
             clearTestID="task-dialog-due-date-clear"
-            portalContainer={dialogEl}
             onChange={(nextDate) => {
               if (!nextDate) {
+                stateRef.current.dueDate = '';
+                stateRef.current.dueTime = '';
+                stateRef.current.reminderOverride = null;
                 setDueDate('');
                 setDueTime('');
                 setReminderOverride(null);
               } else {
-                if (!dueDate) setReminderOverride(null);
+                if (!dueDate) {
+                  stateRef.current.reminderOverride = null;
+                  setReminderOverride(null);
+                }
+                stateRef.current.dueDate = nextDate;
                 setDueDate(nextDate);
               }
             }}
           />
-          <TaskQuickTimeField
-            label="Due time"
-            value={dueTime}
-            timeFormat={timeFormat}
-            disabled={!dueDate}
-            testID="task-dialog-due-time"
-            clearTestID="task-dialog-due-time-clear"
-            onChange={(nextTime) => {
-              if (Boolean(dueTime) !== Boolean(nextTime)) setReminderOverride(null);
-              setDueTime(nextTime);
-            }}
-          />
+          <div className="task-field">
+            <label id={dueTimeLabelID} className="task-field-label" htmlFor={dueTimeID}>
+              Due time
+            </label>
+            <TimeCombobox
+              key={`due-time-${Boolean(dueDate)}`}
+              id={dueTimeID}
+              label="Due time"
+              labelledBy={dueTimeLabelID}
+              value={dueTime}
+              timeFormat={timeFormat}
+              disabled={!dueDate}
+              allowClear
+              clearTestID="task-dialog-due-time-clear"
+              testID="task-dialog-due-time"
+              size="compact"
+              align="end"
+              placeholder={!dueDate ? 'Set a due date first' : timeFormat === '24h' ? 'Add time (e.g. 17:00)' : 'Add time (e.g. 5pm)'}
+              portalContainer={dialogEl}
+              onChange={(nextTime) => {
+                const hhmm = normalizeTaskClockTime(nextTime);
+                if (Boolean(dueTime) !== Boolean(hhmm)) {
+                  stateRef.current.reminderOverride = null;
+                  setReminderOverride(null);
+                }
+                stateRef.current.dueTime = hhmm;
+                setDueTime(hhmm);
+              }}
+            />
+          </div>
           <TaskReminderField
             hasDueDate={Boolean(dueDate)}
             hasDueTime={Boolean(dueDate && dueTime)}

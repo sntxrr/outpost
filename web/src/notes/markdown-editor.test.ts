@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { serializeEditorDoc } from './editor-buffer';
 import { transformListPaste } from './list-paste';
 import { expandStyledClipboardRange } from './styled-clipboard';
-import { exitEmptyBlockquote, unwrapLineMarker } from './styled-markdown';
+import { exitEmptyBlockquote, styledTagOptions, unwrapLineMarker } from './styled-markdown';
 import {
   completeStandaloneWikilink,
   createStandaloneMarkdownState,
@@ -214,5 +214,16 @@ describe('standalone Markdown editor cursor theme, list paste, and hanging inden
       expect(unwrapLineMarker({ state: quoteUnwrap, dispatch: (tr) => { quoteUnwrap = finishParse(tr.state); } })).toBe(true);
       expect(serializeEditorDoc(quoteUnwrap)).toBe('> Nested');
     }
+  });
+
+  it('enables styled #tag pills on scratchpad and workbench surfaces and disables them on task descriptions', () => {
+    const taskState = createStandaloneMarkdownState({ doc: 'Track #work today', surface: 'task' });
+    expect(taskState.facet(styledTagOptions).enabled).toBe(false);
+
+    const scratchpadState = createStandaloneMarkdownState({ doc: 'Track #work today', surface: 'scratchpad' });
+    expect(scratchpadState.facet(styledTagOptions).enabled).toBe(true);
+
+    const workbenchState = createStandaloneMarkdownState({ doc: 'Track #work today', surface: 'workbench' });
+    expect(workbenchState.facet(styledTagOptions).enabled).toBe(true);
   });
 });

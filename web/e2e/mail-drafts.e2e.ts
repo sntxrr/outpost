@@ -534,3 +534,79 @@ test('auto-loads older drafts on scroll without a Show more button, and recovers
   expect(new Set(ids).size).toBe(102);
   await expect(draftsView.getByRole('button', { name: /Paged draft 001/ })).toBeVisible();
 });
+
+test('Delete and Backspace in Mail Drafts discard once without double-firing or trashing Inbox mail', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await fakeMail.deliverMessage({
+    from: 'Rowan Park <rowan@grove.example>',
+    to: [fakeMail.username],
+    subject: 'Inbox message stays safe',
+    body: 'Draft discard keys must never trash this.',
+    headers: { 'Message-ID': '<drafts-safe-inbox@grove.example>' },
+    date: hoursAgo(1),
+  });
+  const account = await connectSendingAccount(context, origin, fakeMail);
+  await triggerSync(page, origin, account.id);
+
+  await createLocalDraft(page, origin, account.id, 'Draft key one');
+  await createLocalDraft(page, origin, account.id, 'Draft key two');
+  await createLocalDraft(page, origin, account.id, 'Draft key three');
+
+  await page.goto('/mail');
+  const listPane = page.getByTestId('mail-list-pane');
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Inbox message stays safe' })).toBeVisible();
+  await listPane.locator('.mail-message-row', { hasText: 'Inbox message stays safe' }).click();
+
+  const unifiedNav = page.getByRole('navigation', { name: 'Unified views' });
+  await unifiedNav.getByRole('button', { name: /^Drafts\b/u }).click();
+
+  const draftsView = page.getByTestId('mail-drafts-view');
+  const rows = draftsView.getByTestId('mail-draft-row');
+  await expect(rows).toHaveCount(3);
+
+  let discardRequests = 0;
+  let mailActionRequests = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().includes('/api/v1/mail/drafts/discard')) {
+      discardRequests += 1;
+    }
+    if (req.method() === 'POST' && req.url().includes('/api/v1/mail/messages/actions')) {
+      mailActionRequests += 1;
+    }
+  });
+
+  // One Delete keypress discards exactly one draft and never triggers mail.trash.
+  await page.keyboard.press('j');
+  await expect(rows.nth(0)).toHaveAttribute('data-selected', 'true');
+  await page.keyboard.press('Delete');
+  await expect(rows).toHaveCount(2);
+  await expect.poll(async () => (await fetchDraftsView(page, origin)).total_count).toBe(2);
+  expect(discardRequests).toBe(1);
+  expect(mailActionRequests).toBe(0);
+
+  // One Backspace keypress on the newly focused next draft discards exactly once and never triggers mail.trash.
+  await expect(rows.nth(0).getByRole('button')).toBeFocused();
+  await page.keyboard.press('Backspace');
+  await expect(rows).toHaveCount(1);
+  await expect.poll(async () => (await fetchDraftsView(page, origin)).total_count).toBe(1);
+  expect(discardRequests).toBe(2);
+  expect(mailActionRequests).toBe(0);
+
+  // Held/repeated Delete and Backspace key events are ignored.
+  await page.evaluate(() => {
+    for (const key of ['Delete', 'Backspace']) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, repeat: true, bubbles: true, cancelable: true }));
+    }
+  });
+  await expect(rows).toHaveCount(1);
+  expect(discardRequests).toBe(2);
+  expect(mailActionRequests).toBe(0);
+
+  // Inbox message remains completely untouched.
+  await unifiedNav.getByRole('button', { name: /^All Inboxes\b/u }).click();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Inbox message stays safe' })).toBeVisible();
+});
