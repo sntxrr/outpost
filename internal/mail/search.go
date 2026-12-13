@@ -32,10 +32,13 @@ const (
 
 // SearchParams is one page of a mail search.
 type SearchParams struct {
-	Query    string
-	Timezone string
-	Cursor   string
-	Limit    int
+	Query              string
+	Timezone           string
+	Cursor             string
+	Limit              int
+	QueryVector        []float32
+	QueryVectorIndexID int64
+	QueryVectorModel   string
 }
 
 // MailSearchHit is one message that matched a mail search.

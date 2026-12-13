@@ -53,16 +53,19 @@ type SearchResults struct {
 
 // SearchOptions configures a Workspace-scoped Drive search.
 type SearchOptions struct {
-	Query         string
-	Type          string
-	Ext           string
-	Folder        string
-	FolderID      string
-	InTrash       bool
-	IncludeHidden bool
-	Sort          string
-	Cursor        string
-	Limit         int
+	Query              string
+	Type               string
+	Ext                string
+	Folder             string
+	FolderID           string
+	InTrash            bool
+	IncludeHidden      bool
+	Sort               string
+	Cursor             string
+	Limit              int
+	QueryVector        []float32
+	QueryVectorIndexID int64
+	QueryVectorModel   string
 }
 
 type searchCursor struct {

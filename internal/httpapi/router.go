@@ -27,6 +27,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/dav"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
@@ -75,6 +76,7 @@ type Dependencies struct {
 	AdminStream     func() *adminstream.Hub
 	System          func() *system.Service
 	WebPush         func() *webpush.Service
+	Embeddings      func() *embeddings.Service
 	SystemCounters  *system.Counters
 	StaticFS        fs.FS
 	ProviderNetwork outbound.Network
