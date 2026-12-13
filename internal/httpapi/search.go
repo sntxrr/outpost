@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -15,12 +16,14 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
+	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/notemeta"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 )
 
 type workspaceSearchInput struct {
-	Query    string `query:"q" maxLength:"1024" doc:"Search query using each pillar's terms and filters. Start with mail:, drive:, notes:, calendar:, contacts:, or tasks: to search only that pillar, especially when using a pillar-specific filter. Typing a T- reference (such as T-12 or t-012) pins that Task first."`
+	Query    string `query:"q" maxLength:"1024" doc:"Search query using each pillar's terms and filters, including #tag / -#tag shorthand. Start with in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks, or mail:, drive:, notes:, calendar:, contacts:, tasks: to search only that pillar. Unscoped tag queries automatically scope to Notes, Tasks, and Drive. Typing a T- reference (such as T-12 or t-012) pins that Task first."`
 	Kinds    string `query:"kinds" maxLength:"128" required:"false" doc:"Optional comma-separated list of kinds to search: note, file, event, email, contact, task. When supplied, limit may be up to 10 per kind (or up to 20 when selecting a single kind)."`
 	Limit    int    `query:"limit" default:"5" minimum:"1" maximum:"20" doc:"Maximum number of results per pillar (default 5; max 5 without kinds, max 10 per kind with multiple kinds, max 20 for a single kind)."`
 	Timezone string `query:"timezone" maxLength:"128" required:"false" doc:"Optional browser IANA timezone fallback for date-sensitive Tasks filters when calendar_timezone is unset."`
@@ -42,7 +45,7 @@ type workspaceSearchOutput struct {
 
 func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 	op := accountOperation("searchWorkspace", http.MethodGet, "/api/v1/search", "Search Email, Drive, Notes, Calendar, Contacts and Tasks in the authenticated Workspace", "Search")
-	op.Description = "Returns relevance-ranked matches per available pillar with plain-text excerpts and highlight spans. Default limit is 5 per pillar (up to 10 per kind with kinds, or 20 for a single kind). Use a leading mail:, drive:, notes:, calendar:, contacts:, or tasks: prefix to select a pillar, or pass kinds (note,file,event,email,contact,task) to filter result types. Typing a T- reference pins that exact Task first. Paginate with the dedicated pillar search endpoint."
+	op.Description = "Returns relevance-ranked matches per available pillar with plain-text excerpts and highlight spans. Default limit is 5 per pillar (up to 10 per kind with kinds, or 20 for a single kind). Use a leading in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks token or mail:, drive:, notes:, calendar:, contacts:, tasks: prefix to select a pillar, or pass kinds (note,file,event,email,contact,task) to filter result types. Unscoped queries carrying #tag, -#tag, tag:, or -tag: filters automatically restrict fan-out to Notes, Tasks, and Drive. Typing a T- reference pins that exact Task first. Paginate with the dedicated pillar search endpoint."
 	op.Errors = []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusServiceUnavailable}
 	huma.Register(api, op, func(ctx context.Context, input *workspaceSearchInput) (*workspaceSearchOutput, error) {
 		principal, err := requirePrincipal(ctx)
@@ -73,6 +76,7 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 		if query == "" {
 			return out, nil
 		}
+		tagScoped := pillar == "" && len(selectedKinds) == 0 && queryHasTagFilter(query)
 
 		wantPillar := func(name string) bool {
 			if pillar != "" && pillar != name {
@@ -80,6 +84,9 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 			}
 			if len(selectedKinds) > 0 && !selectedKinds[name] {
 				return false
+			}
+			if tagScoped {
+				return name == "notes" || name == "tasks" || name == "drive"
 			}
 			return true
 		}
@@ -353,6 +360,24 @@ func searchTemporarilyUnavailable(err error) bool {
 
 func workspaceSearchQuery(raw string) (query, pillar string) {
 	query = strings.TrimSpace(raw)
+	if query == "" {
+		return "", ""
+	}
+	first, rest := cutFirstSpaceToken(query)
+	switch strings.ToLower(first) {
+	case "in:mail", "in:email":
+		return strings.TrimSpace(rest), "mail"
+	case "in:drive":
+		return strings.TrimSpace(rest), "drive"
+	case "in:notes":
+		return strings.TrimSpace(rest), "notes"
+	case "in:calendar":
+		return strings.TrimSpace(rest), "calendar"
+	case "in:contacts":
+		return strings.TrimSpace(rest), "contacts"
+	case "in:tasks":
+		return strings.TrimSpace(rest), "tasks"
+	}
 	if prefix, term, ok := strings.Cut(query, ":"); ok {
 		prefix = strings.ToLower(prefix)
 		switch prefix {
@@ -361,4 +386,37 @@ func workspaceSearchQuery(raw string) (query, pillar string) {
 		}
 	}
 	return query, ""
+}
+
+func cutFirstSpaceToken(s string) (first, rest string) {
+	if idx := strings.IndexFunc(s, unicode.IsSpace); idx >= 0 {
+		return s[:idx], s[idx:]
+	}
+	return s, ""
+}
+
+// queryHasTagFilter reports whether an unscoped Unified Search query carries at
+// least one positive or negative tag filter (#tag, -#tag, tag:, or -tag:).
+// Standalone Note property equalities ("status = done"), quoted strings
+// ("#tag"), numeric tokens (#828), and invalid shorthand (#foo!) return false
+// so they continue fanning out as plain text across all pillars.
+func queryHasTagFilter(raw string) bool {
+	if name, value, ok := strings.Cut(raw, " = "); ok {
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if name != "" && value != "" && !strings.ContainsRune(name, '"') {
+			return false
+		}
+	}
+	for _, lex := range fts.Lex(raw) {
+		if lex.Quoted {
+			continue
+		}
+		if _, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !(lex.Negated && shorthandNeg) {
+			return true
+		}
+		if key, value, _, ok := fts.SplitOperator(lex.Text); ok && key == "tag" && notemeta.NormalizeTag(value) != "" {
+			return true
+		}
+	}
+	return false
 }

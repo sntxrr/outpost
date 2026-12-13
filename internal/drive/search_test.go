@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 )
 
@@ -127,11 +128,11 @@ func TestParseSearchQueryTagsShorthandAndFreeText(t *testing.T) {
 	if !slices.Equal(parsed.excludeTags, []string{"archive", "old"}) {
 		t.Fatalf("excludeTags = %v, want [archive old]", parsed.excludeTags)
 	}
-	if got := extractDrivePositiveFreeText(`#Urgent tag:Work/Q2 -#Archive -tag:Old budget report`); got != "budget report" {
-		t.Fatalf("extractDrivePositiveFreeText() = %q, want %q", got, "budget report")
+	if got := embeddings.ExtractPositiveFreeText(`#Urgent tag:Work/Q2 -#Archive -tag:Old budget report`); got != "budget report" {
+		t.Fatalf("ExtractPositiveFreeText() = %q, want %q", got, "budget report")
 	}
-	if got := extractDrivePositiveFreeText(`from:alice tag:foo! #urgent annual money outlook`); got != "annual money outlook" {
-		t.Fatalf("extractDrivePositiveFreeText(operators + tag) = %q, want %q", got, "annual money outlook")
+	if got := embeddings.ExtractPositiveFreeText(`from:alice tag:foo! #urgent annual money outlook`); got != "annual money outlook" {
+		t.Fatalf("ExtractPositiveFreeText(operators + tag) = %q, want %q", got, "annual money outlook")
 	}
 	if !parsed.hasUserFilter {
 		t.Fatal("expected hasUserFilter=true")
@@ -145,7 +146,7 @@ func TestParseSearchQueryTagsShorthandAndFreeText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSearchQuery pureTag: %v", err)
 	}
-	if len(pureTag.positiveTerms) != 0 || extractDrivePositiveFreeText(`#urgent -#archived tag:finance`) != "" {
+	if len(pureTag.positiveTerms) != 0 || embeddings.ExtractPositiveFreeText(`#urgent -#archived tag:finance`) != "" {
 		t.Fatalf("pure tag query leaked free text: terms=%+v", pureTag.positiveTerms)
 	}
 	if !pureTag.hasUserFilter {
@@ -221,8 +222,8 @@ func TestParseSearchQueryTagsShorthandAndFreeText(t *testing.T) {
 					t.Fatalf("excludedTerms[%d] = %v, want %v", i, q.excludedTerms[i].Tokens, want)
 				}
 			}
-			if got := extractDrivePositiveFreeText(tc.query); got != tc.wantFreeText {
-				t.Fatalf("extractDrivePositiveFreeText(%q) = %q, want %q", tc.query, got, tc.wantFreeText)
+			if got := embeddings.ExtractPositiveFreeText(tc.query); got != tc.wantFreeText {
+				t.Fatalf("ExtractPositiveFreeText(%q) = %q, want %q", tc.query, got, tc.wantFreeText)
 			}
 		})
 	}

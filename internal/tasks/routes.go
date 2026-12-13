@@ -128,11 +128,12 @@ type taskRemindersPageOutput struct {
 }
 
 type searchTasksInput struct {
-	Query    string `query:"q" maxLength:"1024" doc:"Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash."`
-	ColumnID string `query:"column_id" maxLength:"64" required:"false" doc:"Optional Board Column ID (col_...) scoping search to that Column."`
-	Timezone string `query:"timezone" maxLength:"128" required:"false" doc:"Optional browser IANA timezone fallback when calendar_timezone is unset."`
-	Cursor   string `query:"cursor" maxLength:"512" required:"false" doc:"Opaque cursor from the previous page."`
-	Limit    int    `query:"limit" minimum:"1" maximum:"100" default:"25" doc:"Maximum results per page (default 25, max 100)."`
+	Query    string   `query:"q" maxLength:"1024" doc:"Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, #tag/-#tag shorthand, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash."`
+	Tag      []string `query:"tag,explode" maxItems:"20" required:"false" doc:"Repeatable tag filter with OR semantics; matches tasks carrying any specified tag or a nested descendant. Case-insensitive."`
+	ColumnID string   `query:"column_id" maxLength:"64" required:"false" doc:"Optional Board Column ID (col_...) scoping search to that Column."`
+	Timezone string   `query:"timezone" maxLength:"128" required:"false" doc:"Optional browser IANA timezone fallback when calendar_timezone is unset."`
+	Cursor   string   `query:"cursor" maxLength:"512" required:"false" doc:"Opaque cursor from the previous page."`
+	Limit    int      `query:"limit" minimum:"1" maximum:"100" default:"25" doc:"Maximum results per page (default 25, max 100)."`
 }
 
 type searchTasksOutput struct {
@@ -578,6 +579,7 @@ func RegisterRoutes(deps RouteDeps) {
 		}
 		results, err := svc.Search(ctx, principal.WorkspaceID, SearchParams{
 			Query:         in.Query,
+			Tags:          in.Tag,
 			ColumnID:      in.ColumnID,
 			Timezone:      in.Timezone,
 			Cursor:        in.Cursor,

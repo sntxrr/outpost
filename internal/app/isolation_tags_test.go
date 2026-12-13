@@ -157,9 +157,29 @@ func TestSharedTagsAndTaskTagsCrossWorkspaceIsolation(t *testing.T) {
 				t.Fatalf("GET /api/v1/tasks?tag=common for %s = %+v, want only %s", caller.name, page.Items, caller.wantTaskID)
 			}
 
-			unified := searchWorkspace(t, f, caller.cookie, caller.headers, url.Values{"q": {"tag:common"}})
-			if len(unified.Tasks) != 1 || unified.Tasks[0].ID != caller.wantTaskID {
-				t.Fatalf("unified tag:common tasks for %s = %+v, want only %s", caller.name, unified.Tasks, caller.wantTaskID)
+			for _, unifiedQ := range []string{"tag:common", "#common"} {
+				unified := searchWorkspace(t, f, caller.cookie, caller.headers, url.Values{"q": {unifiedQ}})
+				if len(unified.Tasks) != 1 || unified.Tasks[0].ID != caller.wantTaskID {
+					t.Fatalf("unified %q tasks for %s = %+v, want only %s", unifiedQ, caller.name, unified.Tasks, caller.wantTaskID)
+				}
+				if len(unified.Notes) != 1 || unified.Notes[0].ID != caller.wantNoteID {
+					t.Fatalf("unified %q notes for %s = %+v, want only %s", unifiedQ, caller.name, unified.Notes, caller.wantNoteID)
+				}
+				if len(unified.Drive) != 1 || unified.Drive[0].ID != caller.wantDriveID {
+					t.Fatalf("unified %q drive for %s = %+v, want only %s", unifiedQ, caller.name, unified.Drive, caller.wantDriveID)
+				}
+				for _, hitTags := range [][]string{unified.Tasks[0].Tags, unified.Notes[0].Tags, unified.Drive[0].Tags} {
+					if len(hitTags) == 0 {
+						t.Fatalf("unified %q missing structured tags[] for %s", unifiedQ, caller.name)
+					}
+					for _, tag := range hitTags {
+						for _, bad := range caller.forbiddenTags {
+							if tag == bad {
+								t.Fatalf("unified %q leaked foreign tag %q to %s", unifiedQ, bad, caller.name)
+							}
+						}
+					}
+				}
 			}
 
 			// 3b. GET /api/v1/notes/tags?sort=count only exposes caller's own Note tags and counts.

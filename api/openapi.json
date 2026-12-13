@@ -10912,6 +10912,13 @@
             "$ref": "#/components/schemas/HighlightedText",
             "description": "Plain-text excerpt and Unicode code point highlights."
           },
+          "tags": {
+            "description": "Normalized inline and YAML tags without a leading hash.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "title": {
             "type": "string"
           },
@@ -17902,6 +17909,13 @@
           "start_date": {
             "description": "Optional 'Show on Board from' date (YYYY-MM-DD).",
             "type": "string"
+          },
+          "tags": {
+            "description": "Normalized explicit tags attached to this Task (without leading #).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "task_number": {
             "description": "Workspace-scoped monotonic task number.",
@@ -55791,12 +55805,12 @@
         "operationId": "searchNotes",
         "parameters": [
           {
-            "description": "Prefix/accent-insensitive terms, quoted phrases, exclusions, folder: or tag: filters, or a standalone property equality such as status = draft.",
+            "description": "Prefix/accent-insensitive terms, quoted phrases, exclusions, #tag/-#tag shorthand, folder: or tag: filters, or a standalone property equality such as status = draft.",
             "explode": false,
             "in": "query",
             "name": "q",
             "schema": {
-              "description": "Prefix/accent-insensitive terms, quoted phrases, exclusions, folder: or tag: filters, or a standalone property equality such as status = draft.",
+              "description": "Prefix/accent-insensitive terms, quoted phrases, exclusions, #tag/-#tag shorthand, folder: or tag: filters, or a standalone property equality such as status = draft.",
               "maxLength": 1024,
               "type": "string"
             }
@@ -60745,16 +60759,16 @@
     },
     "/api/v1/search": {
       "get": {
-        "description": "Returns relevance-ranked matches per available pillar with plain-text excerpts and highlight spans. Default limit is 5 per pillar (up to 10 per kind with kinds, or 20 for a single kind). Use a leading mail:, drive:, notes:, calendar:, contacts:, or tasks: prefix to select a pillar, or pass kinds (note,file,event,email,contact,task) to filter result types. Typing a T- reference pins that exact Task first. Paginate with the dedicated pillar search endpoint.",
+        "description": "Returns relevance-ranked matches per available pillar with plain-text excerpts and highlight spans. Default limit is 5 per pillar (up to 10 per kind with kinds, or 20 for a single kind). Use a leading in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks token or mail:, drive:, notes:, calendar:, contacts:, tasks: prefix to select a pillar, or pass kinds (note,file,event,email,contact,task) to filter result types. Unscoped queries carrying #tag, -#tag, tag:, or -tag: filters automatically restrict fan-out to Notes, Tasks, and Drive. Typing a T- reference pins that exact Task first. Paginate with the dedicated pillar search endpoint.",
         "operationId": "searchWorkspace",
         "parameters": [
           {
-            "description": "Search query using each pillar's terms and filters. Start with mail:, drive:, notes:, calendar:, contacts:, or tasks: to search only that pillar, especially when using a pillar-specific filter. Typing a T- reference (such as T-12 or t-012) pins that Task first.",
+            "description": "Search query using each pillar's terms and filters, including #tag / -#tag shorthand. Start with in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks, or mail:, drive:, notes:, calendar:, contacts:, tasks: to search only that pillar. Unscoped tag queries automatically scope to Notes, Tasks, and Drive. Typing a T- reference (such as T-12 or t-012) pins that Task first.",
             "explode": false,
             "in": "query",
             "name": "q",
             "schema": {
-              "description": "Search query using each pillar's terms and filters. Start with mail:, drive:, notes:, calendar:, contacts:, or tasks: to search only that pillar, especially when using a pillar-specific filter. Typing a T- reference (such as T-12 or t-012) pins that Task first.",
+              "description": "Search query using each pillar's terms and filters, including #tag / -#tag shorthand. Start with in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks, or mail:, drive:, notes:, calendar:, contacts:, tasks: to search only that pillar. Unscoped tag queries automatically scope to Notes, Tasks, and Drive. Typing a T- reference (such as T-12 or t-012) pins that Task first.",
               "maxLength": 1024,
               "type": "string"
             }
@@ -68454,14 +68468,31 @@
         "operationId": "searchTasks",
         "parameters": [
           {
-            "description": "Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash.",
+            "description": "Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, #tag/-#tag shorthand, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash.",
             "explode": false,
             "in": "query",
             "name": "q",
             "schema": {
-              "description": "Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash.",
+              "description": "Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, #tag/-#tag shorthand, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash.",
               "maxLength": 1024,
               "type": "string"
+            }
+          },
+          {
+            "description": "Repeatable tag filter with OR semantics; matches tasks carrying any specified tag or a nested descendant. Case-insensitive.",
+            "explode": true,
+            "in": "query",
+            "name": "tag",
+            "schema": {
+              "description": "Repeatable tag filter with OR semantics; matches tasks carrying any specified tag or a nested descendant. Case-insensitive.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 20,
+              "type": [
+                "array",
+                "null"
+              ]
             }
           },
           {

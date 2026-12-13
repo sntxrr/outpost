@@ -4518,7 +4518,7 @@ export interface paths {
         };
         /**
          * Search Email, Drive, Notes, Calendar, Contacts and Tasks in the authenticated Workspace
-         * @description Returns relevance-ranked matches per available pillar with plain-text excerpts and highlight spans. Default limit is 5 per pillar (up to 10 per kind with kinds, or 20 for a single kind). Use a leading mail:, drive:, notes:, calendar:, contacts:, or tasks: prefix to select a pillar, or pass kinds (note,file,event,email,contact,task) to filter result types. Typing a T- reference pins that exact Task first. Paginate with the dedicated pillar search endpoint.
+         * @description Returns relevance-ranked matches per available pillar with plain-text excerpts and highlight spans. Default limit is 5 per pillar (up to 10 per kind with kinds, or 20 for a single kind). Use a leading in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks token or mail:, drive:, notes:, calendar:, contacts:, tasks: prefix to select a pillar, or pass kinds (note,file,event,email,contact,task) to filter result types. Unscoped queries carrying #tag, -#tag, tag:, or -tag: filters automatically restrict fan-out to Notes, Tasks, and Drive. Typing a T- reference pins that exact Task first. Paginate with the dedicated pillar search endpoint.
          */
         get: operations["searchWorkspace"];
         put?: never;
@@ -9374,6 +9374,8 @@ export interface components {
             path_highlight: components["schemas"]["HighlightedText"];
             /** @description Plain-text excerpt and Unicode code point highlights. */
             snippet?: components["schemas"]["HighlightedText"];
+            /** @description Normalized inline and YAML tags without a leading hash. */
+            tags?: string[];
             title: string;
             title_highlight: components["schemas"]["HighlightedText"];
         };
@@ -12020,6 +12022,8 @@ export interface components {
             return_date?: string;
             /** @description Optional 'Show on Board from' date (YYYY-MM-DD). */
             start_date?: string;
+            /** @description Normalized explicit tags attached to this Task (without leading #). */
+            tags?: string[];
             /**
              * Format: int64
              * @description Workspace-scoped monotonic task number.
@@ -37085,7 +37089,7 @@ export interface operations {
     searchNotes: {
         parameters: {
             query?: {
-                /** @description Prefix/accent-insensitive terms, quoted phrases, exclusions, folder: or tag: filters, or a standalone property equality such as status = draft. */
+                /** @description Prefix/accent-insensitive terms, quoted phrases, exclusions, #tag/-#tag shorthand, folder: or tag: filters, or a standalone property equality such as status = draft. */
                 q?: string;
                 /** @description Repeatable tag filter with OR semantics; matches notes carrying any specified tag or a nested descendant. Case-insensitive. */
                 tag?: string[] | null;
@@ -39922,7 +39926,7 @@ export interface operations {
     searchWorkspace: {
         parameters: {
             query?: {
-                /** @description Search query using each pillar's terms and filters. Start with mail:, drive:, notes:, calendar:, contacts:, or tasks: to search only that pillar, especially when using a pillar-specific filter. Typing a T- reference (such as T-12 or t-012) pins that Task first. */
+                /** @description Search query using each pillar's terms and filters, including #tag / -#tag shorthand. Start with in:mail (in:email), in:drive, in:notes, in:calendar, in:contacts, in:tasks, or mail:, drive:, notes:, calendar:, contacts:, tasks: to search only that pillar. Unscoped tag queries automatically scope to Notes, Tasks, and Drive. Typing a T- reference (such as T-12 or t-012) pins that Task first. */
                 q?: string;
                 /** @description Optional comma-separated list of kinds to search: note, file, event, email, contact, task. When supplied, limit may be up to 10 per kind (or up to 20 when selecting a single kind). */
                 kinds?: string;
@@ -45481,8 +45485,10 @@ export interface operations {
     searchTasks: {
         parameters: {
             query?: {
-                /** @description Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash. */
+                /** @description Search Tasks and Subtasks by T- reference, bare number, title, tags, plain-text description, and Waiting On text. Supports prefixes, quoted phrases, exclusions, #tag/-#tag shorthand, and operators tag:, column:, priority:, due: (today, tomorrow, overdue, week, none, or YYYY-MM-DD), before:, after:, is:open|done|blocked|recurring, in:archive, and in:trash. */
                 q?: string;
+                /** @description Repeatable tag filter with OR semantics; matches tasks carrying any specified tag or a nested descendant. Case-insensitive. */
+                tag?: string[] | null;
                 /** @description Optional Board Column ID (col_...) scoping search to that Column. */
                 column_id?: string;
                 /** @description Optional browser IANA timezone fallback when calendar_timezone is unset. */
