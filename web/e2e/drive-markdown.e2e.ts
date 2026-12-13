@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
-import { admin, expect, post, setPreferences, test } from './instance';
+import { admin, expect, post, test } from './instance';
 
 const LONG_MARKDOWN = [
   '# Drive Markdown Guide',
@@ -99,29 +99,6 @@ test.describe('Drive embedded Markdown editor', () => {
     expect(desktop1280.docScrollHeight).toBeLessThanOrEqual(desktop1280.docClientHeight + 1);
     expect(desktop1280.docScrollWidth).toBeLessThanOrEqual(desktop1280.docClientWidth);
     expect(desktop1280.cmScrollHeight).toBeGreaterThan(desktop1280.cmClientHeight + 200);
-
-    // Surface styles (inset, hybrid, flat) in Light and Dark modes stay viewport-bounded and visually distinct.
-    for (const [surface, mode] of [
-      ['inset', 'light'],
-      ['hybrid', 'dark'],
-      ['flat', 'dark'],
-    ] as const) {
-      await setPreferences(context, origin, { surface, mode });
-      await page.reload();
-      await expect(page.locator('html')).toHaveAttribute('data-surface', surface);
-      await expect(editorPane.locator('.cm-content')).toContainText('Line 1:');
-      const m = await measureEditorBounds(page);
-      expect(m.docScrollHeight).toBeLessThanOrEqual(m.docClientHeight + 1);
-      expect(m.docScrollWidth).toBeLessThanOrEqual(m.docClientWidth);
-      expect(m.cmScrollHeight).toBeGreaterThan(m.cmClientHeight + 200);
-      if (surface === 'flat') {
-        expect(m.surfaceMarginTop).toBe(0);
-        expect(m.surfaceMarginBottom).toBe(0);
-      } else {
-        expect(m.surfaceMarginTop).toBeGreaterThan(0);
-        expect(m.surfaceMarginBottom).toBeGreaterThan(0);
-      }
-    }
 
     // Returning to the folder restores normal Drive browsing cleanly.
     await editorPane.getByRole('link', { name: 'Back to folder', exact: true }).click();

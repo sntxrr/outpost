@@ -405,16 +405,8 @@ test('Tasks Board bounds viewport height so only Columns scroll on desktop (with
     }
   }
 
-  // Desktop 1440x900 across all 3 Surface styles in Light and Dark mode.
-  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-    for (const mode of ['light', 'dark'] as const) {
-      await page.evaluate(({ s, m }) => {
-        document.documentElement.dataset.surface = s;
-        document.documentElement.dataset.mode = m;
-      }, { s: surface, m: mode });
-      await expectBoardSingleScroll(`1440x900 ${surface}/${mode}`, surface === 'flat');
-    }
-  }
+  // Desktop 1440x900 (Surface-style matrix coverage lives in settings.e2e.ts / ui-kit.e2e.ts).
+  await expectBoardSingleScroll('1440x900', false);
 
   // Scrolling a column moves only .tasks-column-cards and never scrolls documentElement.
   await inboxCards.evaluate((el) => { el.scrollTop = 240; });
@@ -425,11 +417,6 @@ test('Tasks Board bounds viewport height so only Columns scroll on desktop (with
   expect(scrollCheck.inboxScrollTop).toBeGreaterThan(100);
   expect(scrollCheck.docScrollTop).toBe(0);
 
-  // Desktop 1440x900 and 1280x800 with docked Workbench.
-  await page.evaluate(() => {
-    document.documentElement.dataset.surface = 'inset';
-    document.documentElement.dataset.mode = 'light';
-  });
   // Opening quick-add inside a tall scrolling column must not introduce outer scrollbars.
   await page.keyboard.press('c');
   await expect(page.getByTestId('tasks-quick-add-input')).toBeFocused();

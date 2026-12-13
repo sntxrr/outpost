@@ -357,7 +357,7 @@ export interface PillarViewOption<T extends string = string> {
 export function resolvePillarViewSelection<T extends string>(
   next: T,
   current: T | undefined,
-  allowReselect = false,
+  allowReselect = true,
 ): T | null {
   if (!allowReselect && current !== undefined && next === current) return null;
   return next;
@@ -372,7 +372,7 @@ export function PillarViewSwitcher<T extends string>({
   options,
   value,
   onChange,
-  allowReselect = false,
+  allowReselect = true,
   mode = 'text',
   disabled = false,
   className,

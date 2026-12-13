@@ -105,20 +105,23 @@ export function Popover({
         : null) ??
     opener.current;
 
+  const findEnclosingDialog = (el: Element | null = resolveAnchorElement()): HTMLElement | null => {
+    const dialog = el?.closest('dialog:modal, .dialog');
+    return dialog instanceof HTMLElement ? dialog : null;
+  };
+
   // Locate any enclosing native modal <dialog> or Base UI .dialog during render
   // when opening so the very first portal mount lands inside the dialog (avoiding
   // a redundant mount into document.body where modal inertness blocks initialFocus
   // or triggers dialog outside-press traps).
   const currentDialogContainer = (() => {
     if (!isOpen || typeof document === 'undefined') return dialogContainer;
-    const dialog = resolveAnchorElement()?.closest('dialog:modal, .dialog');
-    return dialog instanceof HTMLElement ? dialog : dialogContainer;
+    return findEnclosingDialog() ?? dialogContainer;
   })();
 
   // Keep dialogContainer synced across anchor/open transitions (e.g. controlled open on first mount).
   useIsomorphicLayoutEffect(() => {
-    const dialog = resolveAnchorElement()?.closest('dialog:modal, .dialog');
-    setDialogContainer(dialog instanceof HTMLElement ? dialog : null);
+    setDialogContainer(findEnclosingDialog());
   }, [anchor, isOpen]);
 
   useIsomorphicLayoutEffect(() => {
@@ -127,7 +130,7 @@ export function Popover({
       return;
     }
     const resolvedAnchor = resolveAnchorElement();
-    const enclosingDialog = resolvedAnchor?.closest('dialog:modal, .dialog');
+    const enclosingDialog = findEnclosingDialog(resolvedAnchor);
     if (enclosingDialog && !enclosingDialog.contains(portalEl)) {
       // Wait for the portal to re-mount inside the dialog before promoting to top layer.
       setInTopLayer(false);

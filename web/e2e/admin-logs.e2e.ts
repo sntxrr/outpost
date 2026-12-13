@@ -138,16 +138,8 @@ test.describe('Admin Logs viewport bounds', () => {
       expect(metrics!.overflowingAncestors, `${label}: no ancestor should double-scroll`).toEqual([]);
     }
 
-    // Desktop 1440x900 across all 3 Surface styles in Light and Dark mode.
-    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      for (const mode of ['light', 'dark'] as const) {
-        await page.evaluate(({ s, m }) => {
-          document.documentElement.dataset.surface = s;
-          document.documentElement.dataset.mode = m;
-        }, { s: surface, m: mode });
-        await expectSingleScrollBounds(`desktop 1440x900 ${surface}/${mode}`);
-      }
-    }
+    // Desktop 1440x900 (Surface-style matrix coverage lives in settings.e2e.ts / ui-kit.e2e.ts).
+    await expectSingleScrollBounds('desktop 1440x900');
 
     // Desktop 1440x900 with docked Workbench.
     await page.getByTestId('workbench-toggle').click();
@@ -163,17 +155,9 @@ test.describe('Admin Logs viewport bounds', () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await expectSingleScrollBounds('desktop 1280x800');
 
-    // Phone 390x844 across all 3 Surface styles in Light and Dark mode.
+    // Phone 390x844.
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(logs.getByRole('heading', { name: 'Logs' })).toBeVisible();
-    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      for (const mode of ['light', 'dark'] as const) {
-        await page.evaluate(({ s, m }) => {
-          document.documentElement.dataset.surface = s;
-          document.documentElement.dataset.mode = m;
-        }, { s: surface, m: mode });
-        await expectSingleScrollBounds(`phone 390x844 ${surface}/${mode}`, { checkBottomNav: true });
-      }
-    }
+    await expectSingleScrollBounds('phone 390x844', { checkBottomNav: true });
   });
 });

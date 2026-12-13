@@ -36,7 +36,8 @@ describe('PillarViewSwitcher', () => {
     expect(html.match(/aria-pressed="false"/g)).toHaveLength(3);
   });
 
-  it('skips redundant re-selection by default and allows opt-in re-select exit', () => {
+  it('invokes onChange on re-selection by default and allows opting out', () => {
+    expect(resolvePillarViewSelection('week', 'week')).toBe('week');
     expect(resolvePillarViewSelection('week', 'week', false)).toBeNull();
     expect(resolvePillarViewSelection('day', 'week', false)).toBe('day');
     expect(resolvePillarViewSelection('week', undefined, false)).toBe('week');
