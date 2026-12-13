@@ -184,13 +184,14 @@ test('drags to create, move and resize Calendar events in 15-minute steps', asyn
   await page.getByTestId('toast').filter({ hasText: 'Event resized' }).getByRole('button', { name: 'Undo' }).click();
   await expect.poll(async () => (await readEvent(context, origin, standup.id)).end).toBe('2027-03-11T12:30:00');
   expect((await readEvent(context, origin, standup.id)).start).toBe('2027-03-11T11:30:00');
+  await expect(moved).toContainText('12:30 PM');
 
-  // A small, unsnapped nudge does not write anything.
+  // A small, unsnapped nudge does not write anything (6 min stays below the 7.5-min snap half-step while clearing the 4px drag threshold).
   await expect(moved).toHaveAttribute('data-draggable', 'true');
   const writes: string[] = [];
   page.on('request', (request) => { if (request.method() === 'PATCH') writes.push(request.url()); });
   const nudge = (await moved.boundingBox())!;
-  await dragBy(page, { x: nudge.x + nudge.width / 2, y: nudge.y + 10 }, { x: nudge.x + nudge.width / 2, y: nudge.y + 10 + 5 * minute });
+  await dragBy(page, { x: nudge.x + nudge.width / 2, y: nudge.y + 10 }, { x: nudge.x + nudge.width / 2, y: nudge.y + 10 + 6 * minute });
   await expect(page.locator(openOverlays)).toHaveCount(0);
   expect(writes).toEqual([]);
 
