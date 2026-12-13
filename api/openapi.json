@@ -1,109 +1,6 @@
 {
   "components": {
     "schemas": {
-      "AIBackfillStatus": {
-        "additionalProperties": false,
-        "properties": {
-          "completed_kinds": {
-            "description": "Item kinds finished in the current backfill run.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "current_kind": {
-            "description": "Item kind currently being scanned (note, drive, mail).",
-            "type": "string"
-          },
-          "embedded": {
-            "description": "Total items newly embedded so far.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "failed": {
-            "description": "Total items that failed and were requeued.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "index_id": {
-            "description": "Target embedding index generation ID.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "job_id": {
-            "description": "Opaque background job ID for embeddings.backfill.",
-            "type": "string"
-          },
-          "processed": {
-            "description": "Total items inspected so far.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "skipped": {
-            "description": "Total items skipped via content-hash reuse or ineligibility.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "status": {
-            "description": "Backfill lifecycle status (queued, running, completed, cancelled).",
-            "type": "string"
-          },
-          "total_eligible": {
-            "description": "Total eligible items across Notes, Drive, and Mail when known.",
-            "format": "int64",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "status",
-          "processed",
-          "embedded",
-          "skipped",
-          "failed"
-        ],
-        "type": "object"
-      },
-      "AIDownloadStatus": {
-        "additionalProperties": false,
-        "properties": {
-          "bytes_downloaded": {
-            "description": "Bytes downloaded so far.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "error": {
-            "description": "Redacted error summary when stage is failed.",
-            "type": "string"
-          },
-          "job_id": {
-            "description": "Opaque background job ID for maintenance.download_ai_model.",
-            "type": "string"
-          },
-          "model_id": {
-            "description": "Curated catalog model identifier.",
-            "type": "string"
-          },
-          "stage": {
-            "description": "Download stage (queued, downloading, verifying, ready, failed, cancelled).",
-            "type": "string"
-          },
-          "total_bytes": {
-            "description": "Expected total file size in bytes.",
-            "format": "int64",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "model_id",
-          "stage",
-          "bytes_downloaded",
-          "total_bytes"
-        ],
-        "type": "object"
-      },
       "AIEmbeddingsFieldMeta": {
         "additionalProperties": false,
         "properties": {
@@ -418,54 +315,6 @@
         ],
         "type": "object"
       },
-      "AIIndexSummary": {
-        "additionalProperties": false,
-        "properties": {
-          "approx_vector_bytes": {
-            "description": "Approximate stored float32 vector payload size in bytes.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "chunk_count": {
-            "description": "Total indexed chunks in this generation.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "dimensions": {
-            "description": "Vector dimensions (for example 768 or 384).",
-            "format": "int64",
-            "type": "integer"
-          },
-          "id": {
-            "description": "Embedding index generation ID.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "item_count": {
-            "description": "Total indexed items referencing this generation.",
-            "format": "int64",
-            "type": "integer"
-          },
-          "model": {
-            "description": "Embedding model name.",
-            "type": "string"
-          },
-          "status": {
-            "description": "Index lifecycle status (building, active, retiring).",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "model",
-          "dimensions",
-          "status",
-          "chunk_count",
-          "item_count",
-          "approx_vector_bytes"
-        ],
-        "type": "object"
-      },
       "AIModelDownloadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -594,61 +443,6 @@
           "dav_exposed",
           "photos_writable",
           "contact_count"
-        ],
-        "type": "object"
-      },
-      "AdminAIStatusEvent": {
-        "additionalProperties": false,
-        "properties": {
-          "active_index": {
-            "$ref": "#/components/schemas/AIIndexSummary",
-            "description": "Currently active embedding index metadata, if any."
-          },
-          "backfill": {
-            "$ref": "#/components/schemas/AIBackfillStatus",
-            "description": "Privacy-safe aggregate embeddings backfill progress, if active or just completed."
-          },
-          "building_index": {
-            "$ref": "#/components/schemas/AIIndexSummary",
-            "description": "In-progress building embedding index metadata during model switches, if any."
-          },
-          "download": {
-            "$ref": "#/components/schemas/AIDownloadStatus",
-            "description": "Curated model download progress, if a model download is active or finished."
-          },
-          "error": {
-            "description": "Redacted runtime status error when embeddings are degraded.",
-            "type": "string"
-          },
-          "error_code": {
-            "description": "Machine-readable status error code when embeddings are degraded.",
-            "type": "string"
-          },
-          "mode": {
-            "description": "Configured semantic search embeddings mode (disabled, built_in, external).",
-            "type": "string"
-          },
-          "model": {
-            "description": "Effective configured embedding model name.",
-            "type": "string"
-          },
-          "reason": {
-            "description": "Category of AI status update (helper, backfill, reconfigure, download).",
-            "type": "string"
-          },
-          "state": {
-            "description": "Live embeddings runtime state (off, starting, running, external, unhealthy, backoff, missing_binary, error).",
-            "type": "string"
-          },
-          "updated_at": {
-            "description": "Timestamp when this status snapshot was emitted.",
-            "format": "date-time",
-            "type": "string"
-          }
-        },
-        "required": [
-          "reason",
-          "updated_at"
         ],
         "type": "object"
       },
@@ -1120,9 +914,6 @@
           },
           {
             "$ref": "#/components/schemas/SystemReading"
-          },
-          {
-            "$ref": "#/components/schemas/AdminAIStatusEvent"
           },
           {
             "$ref": "#/components/schemas/AdminAuthExpiredEvent"

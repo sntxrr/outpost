@@ -8,7 +8,57 @@ import {
 } from '../realtime/events';
 
 export type AdminLogEntry = components['schemas']['LogEntry'];
-export type AdminAIStatusEvent = components['schemas']['AdminAIStatusEvent'];
+
+export interface AdminAIIndexSummary {
+  id: number;
+  model: string;
+  dimensions: number;
+  status: string;
+  chunk_count: number;
+  item_count: number;
+  approx_vector_bytes: number;
+}
+
+export interface AdminAIBackfillStatus {
+  job_id?: string;
+  status: string;
+  index_id?: number;
+  current_kind?: string;
+  completed_kinds?: string[] | null;
+  processed: number;
+  embedded: number;
+  skipped: number;
+  failed: number;
+  total_eligible?: number;
+}
+
+export interface AdminAIDownloadStatus {
+  job_id?: string;
+  model_id: string;
+  stage: string;
+  bytes_downloaded: number;
+  total_bytes: number;
+  error?: string;
+}
+
+/**
+ * Payload emitted on the `ai.status` Admin SSE event (`/api/v1/admin/events`).
+ * Mirrors `internal/adminstream.AIStatusEvent` (documented on the stream
+ * without expanding the v1.0.0 `AdminEventEnvelope` `oneOf`, matching `backup.updated`).
+ */
+export interface AdminAIStatusEvent {
+  reason: string;
+  mode?: string;
+  state?: string;
+  model?: string;
+  error?: string;
+  error_code?: string;
+  active_index?: AdminAIIndexSummary;
+  building_index?: AdminAIIndexSummary;
+  backfill?: AdminAIBackfillStatus;
+  download?: AdminAIDownloadStatus;
+  updated_at: string;
+}
 
 export type AdminEventStreamListener = EventStreamListener;
 

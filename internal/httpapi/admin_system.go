@@ -186,10 +186,12 @@ func registerAdminStreamOpenAPISchemas(api huma.API) {
 	logEntryRef := reg.Schema(reflect.TypeFor[logging.LogEntry](), true, "LogEntry")
 	overviewRef := reg.Schema(reflect.TypeFor[SystemOverview](), true, "SystemOverview")
 	readingRef := reg.Schema(reflect.TypeFor[SystemReading](), true, "SystemReading")
-	aiStatusRef := registerNamedSchema[adminstream.AIStatusEvent](reg, "AdminAIStatusEvent")
 	authExpiredRef := registerNamedSchema[adminstream.AdminAuthExpiredEvent](reg, "AdminAuthExpiredEvent")
 	problemRef := reg.Schema(reflect.TypeFor[Problem](), true, "Problem")
 
+	// Keep ai.status and backup.updated documented in the description without
+	// expanding the v1.0.0 AdminEventEnvelope oneOf so oasdiff stays
+	// backward-compatible for strict OpenAPI 1.x clients.
 	reg.Map()["AdminEventEnvelope"] = &huma.Schema{
 		Title:       "AdminEventEnvelope",
 		Description: "Union of JSON event data payloads emitted on GET /api/v1/admin/events (event: log.entry, system.overview, system.reading, job.updated, backup.updated, ai.status, auth.expired).",
@@ -197,7 +199,6 @@ func registerAdminStreamOpenAPISchemas(api huma.API) {
 			logEntryRef,
 			overviewRef,
 			readingRef,
-			aiStatusRef,
 			authExpiredRef,
 		},
 	}
