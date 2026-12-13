@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"mime"
 	"regexp"
@@ -30,9 +29,7 @@ const (
 )
 
 var (
-	htmlBlockNoiseRe = regexp.MustCompile(`(?is)<(script|style|head)[^>]*>.*?</(script|style|head)>`)
-	htmlTagRe        = regexp.MustCompile(`<[^>]+>`)
-	whitespaceRunRe  = regexp.MustCompile(`\s+`)
+	whitespaceRunRe = regexp.MustCompile(`\s+`)
 )
 
 // MailAddress represents a parsed email participant.
@@ -90,6 +87,13 @@ type ParsedMIME struct {
 // ParseMIME parses an RFC 5322 / MIME message using emersion/go-message.
 // Partial or slightly malformed MIME parts are tolerated so a single unusual
 // message never breaks mailbox sync.
+//
+// When a message has no non-empty text/plain part and has a text/html part,
+// TextBody is populated with normalized, paragraph-aware plain text extracted
+// from the HTML part (capped at maxSearchTextBodyBytes). This makes HTML-only
+// messages searchable by full body text in FTS5 and semantic search, and
+// intentionally lets Mail Rules ("body" conditions) match HTML-only messages
+// via TextBody as well.
 func ParseMIME(raw []byte) (ParsedMIME, error) {
 	var out ParsedMIME
 	if len(raw) == 0 {
@@ -109,7 +113,13 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 		mh := gomail.Header{Header: ent.Header}
 		populateMIMEHeaders(&out, mh)
 		bodyBytes, _ := io.ReadAll(io.LimitReader(ent.Body, maxMIMEPartBytes))
-		out.TextBody = normalizeTextBody(string(bodyBytes))
+		ct, _, _ := ent.Header.ContentType()
+		if strings.EqualFold(strings.TrimSpace(ct), "text/html") {
+			out.HasHTML = true
+			out.TextBody = extractHTMLTextBody(string(bodyBytes))
+		} else {
+			out.TextBody = normalizeTextBody(string(bodyBytes))
+		}
 		out.Snippet = makeSnippet(out.TextBody)
 		return out, nil
 	}
@@ -169,7 +179,7 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 			text := string(bodyBytes)
 			switch ct {
 			case "text/plain":
-				if out.TextBody == "" {
+				if strings.TrimSpace(out.TextBody) == "" {
 					out.TextBody = normalizeTextBody(text)
 				}
 			case "text/html":
@@ -178,7 +188,7 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 					htmlFallback = text
 				}
 			default:
-				if out.TextBody == "" {
+				if strings.TrimSpace(out.TextBody) == "" {
 					out.TextBody = normalizeTextBody(text)
 				}
 			}
@@ -204,10 +214,11 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 		}
 	}
 
+	if strings.TrimSpace(out.TextBody) == "" && htmlFallback != "" {
+		out.TextBody = extractHTMLTextBody(htmlFallback)
+	}
 	if out.TextBody != "" {
 		out.Snippet = makeSnippet(out.TextBody)
-	} else if htmlFallback != "" {
-		out.Snippet = makeSnippet(stripHTMLToText(htmlFallback))
 	}
 
 	return out, nil
@@ -424,12 +435,6 @@ func normalizeTextBody(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	return strings.TrimRight(s, "\n")
-}
-
-func stripHTMLToText(rawHTML string) string {
-	cleaned := htmlBlockNoiseRe.ReplaceAllString(rawHTML, " ")
-	cleaned = htmlTagRe.ReplaceAllString(cleaned, " ")
-	return html.UnescapeString(cleaned)
 }
 
 func makeSnippet(text string) string {

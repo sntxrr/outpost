@@ -508,6 +508,58 @@ type EligibleNote struct {
 	ContentVersion interface{} `json:"content_version"`
 }
 
+type EmbeddingChunk struct {
+	ChunkRowid  int64  `json:"chunk_rowid"`
+	IndexID     int64  `json:"index_id"`
+	WorkspaceID string `json:"workspace_id"`
+	ContentHash string `json:"content_hash"`
+	ChunkIndex  int64  `json:"chunk_index"`
+	ChunkHash   string `json:"chunk_hash"`
+	ExcerptText string `json:"excerpt_text"`
+	CreatedAt   string `json:"created_at"`
+}
+
+type EmbeddingDirtyItem struct {
+	WorkspaceID string `json:"workspace_id"`
+	ItemKind    string `json:"item_kind"`
+	ItemID      string `json:"item_id"`
+	DirtySeq    int64  `json:"dirty_seq"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type EmbeddingIndex struct {
+	ID              int64   `json:"id"`
+	Model           string  `json:"model"`
+	Dimensions      int64   `json:"dimensions"`
+	Quantization    string  `json:"quantization"`
+	VecTableName    string  `json:"vec_table_name"`
+	SimilarityFloor float64 `json:"similarity_floor"`
+	Status          string  `json:"status"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
+	ActivatedAt     string  `json:"activated_at"`
+}
+
+type EmbeddingItemRef struct {
+	IndexID       int64          `json:"index_id"`
+	WorkspaceID   string         `json:"workspace_id"`
+	ItemKind      string         `json:"item_kind"`
+	ItemID        string         `json:"item_id"`
+	ContentHash   string         `json:"content_hash"`
+	NoteItemID    sql.NullString `json:"note_item_id"`
+	DriveItemID   sql.NullString `json:"drive_item_id"`
+	MailMessageID sql.NullString `json:"mail_message_id"`
+	UpdatedAt     string         `json:"updated_at"`
+}
+
+type EmbeddingRuntimeState struct {
+	ID               int64  `json:"id"`
+	Enabled          int64  `json:"enabled"`
+	ActiveModel      string `json:"active_model"`
+	ActiveDimensions int64  `json:"active_dimensions"`
+	UpdatedAt        string `json:"updated_at"`
+}
+
 type EncryptionKey struct {
 	OwnerID    string `json:"owner_id"`
 	WrappedDek string `json:"wrapped_dek"`
@@ -832,6 +884,18 @@ type MailFt struct {
 type MailFtsEntry struct {
 	FtsRowid  int64  `json:"fts_rowid"`
 	MessageID string `json:"message_id"`
+}
+
+type MailHtmlTextBackfillState struct {
+	ID                      int64  `json:"id"`
+	Status                  string `json:"status"`
+	CursorReceivedAt        string `json:"cursor_received_at"`
+	CursorMessageID         string `json:"cursor_message_id"`
+	ScannedCount            int64  `json:"scanned_count"`
+	UpdatedCount            int64  `json:"updated_count"`
+	SkippedMissingBlobCount int64  `json:"skipped_missing_blob_count"`
+	SkippedEmptyTextCount   int64  `json:"skipped_empty_text_count"`
+	UpdatedAt               string `json:"updated_at"`
 }
 
 type MailIdentity struct {
