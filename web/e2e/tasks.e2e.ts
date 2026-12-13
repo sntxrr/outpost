@@ -337,3 +337,199 @@ test('Inline Card Subtasks (+N more, 2/7 done toggle, no internal scroll), paren
   await expect(inboxCol.getByTestId('task-subtasks-done-T-01')).toHaveText('2/7 done');
   await expect(rail.getByTestId('tasks-rail-count')).toHaveText('2');
 });
+
+test('Tasks Board bounds viewport height so only Columns scroll on desktop (with or without docked Workbench) while List keeps document scroll', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const colsRes = await context.request.get(origin + '/api/v1/tasks/columns');
+  await expect(colsRes).toBeOK();
+  const cols = (await colsRes.json() as { items: { id: string; name: string; role?: string }[] }).items;
+  const inboxCol = cols.find((c) => c.role === 'inbox')!;
+  const todoCol = cols.find((c) => c.name === 'To Do')!;
+
+  // Seed enough cards in two columns to overflow vertically at both 1440x900 and 1280x800.
+  for (let i = 1; i <= 16; i++) {
+    await post(context, origin, '/tasks', { title: `Inbox item ${i}`, column_id: inboxCol.id });
+    await post(context, origin, '/tasks', { title: `To Do item ${i}`, column_id: todoCol.id });
+  }
+
+  await page.goto('/tasks');
+  const inboxCards = page.getByTestId('tasks-column-inbox').locator('.tasks-column-cards');
+  const todoCards = page.getByTestId('tasks-column-to-do').locator('.tasks-column-cards');
+  await expect(inboxCards.locator('.task-card')).toHaveCount(16);
+  await expect(todoCards.locator('.task-card')).toHaveCount(16);
+
+  async function expectBoardSingleScroll(label: string, expectedFlat: boolean) {
+    const metrics = await page.evaluate(() => {
+      const doc = document.documentElement;
+      const surface = document.querySelector<HTMLElement>('[data-testid="tasks-surface"]');
+      const inbox = document.querySelector<HTMLElement>('[data-testid="tasks-column-inbox"] .tasks-column-cards');
+      const todo = document.querySelector<HTMLElement>('[data-testid="tasks-column-to-do"] .tasks-column-cards');
+      const pillarBar = document.querySelector<HTMLElement>('.pillar-bar-top');
+      if (!surface || !inbox || !todo || !pillarBar) return null;
+
+      const surfaceStyle = getComputedStyle(surface);
+      const inboxColRect = inbox.closest<HTMLElement>('.tasks-column')?.getBoundingClientRect();
+      const surfaceRect = surface.getBoundingClientRect();
+      return {
+        docOverflowY: doc.scrollHeight - doc.clientHeight,
+        surfaceOverflowY: surface.scrollHeight - surface.clientHeight,
+        inboxOverflowY: inbox.scrollHeight - inbox.clientHeight,
+        todoOverflowY: todo.scrollHeight - todo.clientHeight,
+        inboxOverflowStyle: getComputedStyle(inbox).overflowY,
+        inboxColBottom: inboxColRect?.bottom ?? 0,
+        surfaceBottom: surfaceRect.bottom,
+        viewportHeight: window.innerHeight,
+        surfaceMarginTop: parseFloat(surfaceStyle.marginTop),
+        surfaceMarginBottom: parseFloat(surfaceStyle.marginBottom),
+        pillarBarTop: pillarBar.getBoundingClientRect().top,
+      };
+    });
+
+    expect(metrics, `${label}: board elements should be mounted`).not.toBeNull();
+    expect(metrics!.docOverflowY, `${label}: document must not vertically overflow`).toBeLessThanOrEqual(1);
+    expect(metrics!.surfaceOverflowY, `${label}: .tasks-surface must not vertically overflow`).toBeLessThanOrEqual(1);
+    expect(metrics!.inboxOverflowStyle, `${label}: column cards should own vertical scroll`).toBe('auto');
+    expect(metrics!.inboxOverflowY, `${label}: Inbox column cards should scroll internally`).toBeGreaterThan(50);
+    expect(metrics!.todoOverflowY, `${label}: To Do column cards should scroll internally`).toBeGreaterThan(50);
+    expect(metrics!.inboxColBottom, `${label}: column must stay within viewport`).toBeLessThanOrEqual(metrics!.viewportHeight + 1);
+    expect(metrics!.surfaceBottom, `${label}: surface must stay within viewport`).toBeLessThanOrEqual(metrics!.viewportHeight + 1);
+    expect(metrics!.pillarBarTop, `${label}: pillar bar must stay visible below header`).toBeGreaterThanOrEqual(40);
+    if (expectedFlat) {
+      expect(metrics!.surfaceMarginTop, `${label}: flat surface has zero top margin`).toBe(0);
+      expect(metrics!.surfaceMarginBottom, `${label}: flat surface has zero bottom margin`).toBe(0);
+    } else {
+      expect(metrics!.surfaceMarginTop, `${label}: inset/hybrid surface keeps visible margin`).toBeGreaterThan(0);
+      expect(metrics!.surfaceMarginBottom, `${label}: inset/hybrid surface keeps visible margin`).toBeGreaterThan(0);
+    }
+  }
+
+  // Desktop 1440x900 across all 3 Surface styles in Light and Dark mode.
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(({ s, m }) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.mode = m;
+      }, { s: surface, m: mode });
+      await expectBoardSingleScroll(`1440x900 ${surface}/${mode}`, surface === 'flat');
+    }
+  }
+
+  // Scrolling a column moves only .tasks-column-cards and never scrolls documentElement.
+  await inboxCards.evaluate((el) => { el.scrollTop = 240; });
+  const scrollCheck = await page.evaluate(() => ({
+    docScrollTop: document.documentElement.scrollTop,
+    inboxScrollTop: document.querySelector<HTMLElement>('[data-testid="tasks-column-inbox"] .tasks-column-cards')?.scrollTop ?? 0,
+  }));
+  expect(scrollCheck.inboxScrollTop).toBeGreaterThan(100);
+  expect(scrollCheck.docScrollTop).toBe(0);
+
+  // Desktop 1440x900 and 1280x800 with docked Workbench.
+  await page.evaluate(() => {
+    document.documentElement.dataset.surface = 'inset';
+    document.documentElement.dataset.mode = 'light';
+  });
+  // Opening quick-add inside a tall scrolling column must not introduce outer scrollbars.
+  await page.keyboard.press('c');
+  await expect(page.getByTestId('tasks-quick-add-input')).toBeFocused();
+  await expectBoardSingleScroll('1440x900 quick-add open', false);
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('tasks-quick-add-input')).toHaveCount(0);
+
+  await page.getByTestId('workbench-toggle').click();
+  const drawer = page.getByTestId('workbench-drawer');
+  await expect(drawer).toBeVisible();
+  await page.getByTestId('workbench-pin').click();
+  await expect(drawer).toHaveAttribute('data-docked', 'true');
+  await expectBoardSingleScroll('1440x900 docked workbench', false);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect.poll(async () => page.evaluate(() => document.documentElement.clientHeight)).toBe(800);
+  await expectBoardSingleScroll('1280x800 docked workbench', false);
+
+  await page.getByTestId('workbench-close').click();
+  await expect(drawer).toBeHidden();
+  await expectBoardSingleScroll('1280x800 undocked', false);
+
+  // Switching to List view restores single document scrolling with no nested surface scroll.
+  await page.getByRole('radio', { name: 'List' }).click();
+  const list = page.getByTestId('tasks-list');
+  await expect(list).toBeVisible();
+  await expect(list.locator('.tasks-row')).toHaveCount(32);
+  const listMetrics = await page.evaluate(() => {
+    const doc = document.documentElement;
+    const s = document.querySelector<HTMLElement>('[data-testid="tasks-surface"]')!;
+    return {
+      docOverflowY: doc.scrollHeight - doc.clientHeight,
+      surfaceOverflowY: s.scrollHeight - s.clientHeight,
+    };
+  });
+  expect(listMetrics.docOverflowY).toBeGreaterThan(100);
+  expect(listMetrics.surfaceOverflowY).toBeLessThanOrEqual(1);
+});
+
+test('Tasks quick-add Escape restores focus to the focused Card or Column + button (falling back to Column + when disconnected)', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const colsRes = await context.request.get(origin + '/api/v1/tasks/columns');
+  await expect(colsRes).toBeOK();
+  const cols = (await colsRes.json() as { items: { id: string; name: string; role?: string }[] }).items;
+  const inboxCol = cols.find((c) => c.role === 'inbox')!;
+  const todoCol = cols.find((c) => c.name === 'To Do')!;
+
+  const t1 = (await post(context, origin, '/tasks', { title: 'Inbox keep', column_id: inboxCol.id })) as { id: string; ref: string };
+  const t2 = (await post(context, origin, '/tasks', { title: 'Inbox remove me', column_id: inboxCol.id })) as { id: string; ref: string };
+  const t3 = (await post(context, origin, '/tasks', { title: 'To Do anchor', column_id: todoCol.id })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const card1 = page.getByTestId(`task-card-${t1.ref}`);
+  const card2 = page.getByTestId(`task-card-${t2.ref}`);
+  const card3 = page.getByTestId(`task-card-${t3.ref}`);
+  await expect(card1).toBeVisible();
+  await expect(card2).toBeVisible();
+  await expect(card3).toBeVisible();
+
+  // 1. Focused Task Card -> `c` -> type -> Escape restores focus to that exact Card.
+  await card3.click();
+  await expect(card3).toBeFocused();
+  await page.keyboard.press('c');
+  const quickAdd = page.getByTestId('tasks-quick-add-input');
+  await expect(quickAdd).toBeVisible();
+  await expect(quickAdd).toBeFocused();
+  await quickAdd.fill('temp draft');
+  await quickAdd.press('Escape');
+  await expect(quickAdd).toHaveCount(0);
+  await expect(card3).toBeFocused();
+
+  // Card-relative keyboard navigation works immediately without re-clicking.
+  await page.keyboard.press('ArrowLeft');
+  await expect(card2).toBeFocused();
+
+  // 2. Column `+` button -> Escape restores focus to that Column's `+` button.
+  const todoAddBtn = page.getByTestId('tasks-column-to-do').getByRole('button', { name: 'Add a task to To Do' });
+  await todoAddBtn.click();
+  await expect(quickAdd).toBeFocused();
+  await quickAdd.fill('column draft');
+  await quickAdd.press('Escape');
+  await expect(quickAdd).toHaveCount(0);
+  await expect(todoAddBtn).toBeFocused();
+
+  // 3. Focused Card removed while quick-add is open -> Escape falls back to Inbox Column `+` button.
+  await card2.click();
+  await expect(card2).toBeFocused();
+  await page.keyboard.press('c');
+  await expect(quickAdd).toBeFocused();
+
+  const delRes = await context.request.delete(`${origin}/api/v1/tasks/${t2.id}`, {
+    headers: { Origin: origin },
+  });
+  await expect(delRes).toBeOK();
+  await expect(card2).toHaveCount(0);
+
+  await quickAdd.press('Escape');
+  await expect(quickAdd).toHaveCount(0);
+  const inboxAddBtn = page.getByTestId('tasks-column-inbox').getByRole('button', { name: 'Add a task to Inbox' });
+  await expect(inboxAddBtn).toBeFocused();
+});

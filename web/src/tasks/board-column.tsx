@@ -121,7 +121,7 @@ export function BoardColumn({
   onChangeRename: (val: string) => void;
   onCommitRename: (column: TaskColumn) => Promise<void>;
   onCancelRename: () => void;
-  onToggleAdd: (columnID: string) => void;
+  onToggleAdd: (columnID: string, trigger?: HTMLElement | null) => void;
   onCloseAdd: () => void;
   onSubmitAdd: (columnID: string, payload: QuickAddSubmitPayload) => Promise<boolean>;
   onOpen: (task: Task) => void;
@@ -333,7 +333,7 @@ export function BoardColumn({
           type="button"
           className="tasks-column-add"
           aria-label={`Add a task to ${column.name}`}
-          onClick={() => onToggleAdd(column.id)}
+          onClick={(event) => onToggleAdd(column.id, event.currentTarget)}
         >
           <Plus size={14} aria-hidden="true" />
         </button>

@@ -173,6 +173,82 @@ export function focusTaskElement(id: string): void {
   });
 }
 
+export interface QuickAddFocusElementLike {
+  readonly isConnected: boolean;
+  readonly tagName?: string;
+  hasAttribute?(name: string): boolean;
+  closest?(selector: string): unknown;
+  focus(options?: FocusOptions): void;
+}
+
+export interface QuickAddReturnTarget<TElement extends QuickAddFocusElementLike = HTMLElement> {
+  readonly element: TElement | null;
+  readonly columnID: string;
+}
+
+export interface QuickAddSurfaceLike<TElement extends QuickAddFocusElementLike = HTMLElement> {
+  querySelector<T extends TElement = TElement>(selector: string): T | null;
+}
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function isUsableQuickAddReturnElement<TElement extends QuickAddFocusElementLike>(
+  el: TElement | null | undefined,
+): el is TElement {
+  if (!el || !el.isConnected) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === 'BODY' || tag === 'HTML') return false;
+  if (el.hasAttribute?.('disabled') || el.hasAttribute?.('hidden')) return false;
+  if (el.closest?.('[hidden], [inert], .tasks-quick-add')) return false;
+  return true;
+}
+
+/**
+ * Records the active element (focused Task Card or Column `+` button) before
+ * opening Board quick-add, falling back to an explicit trigger button and
+ * ignoring `document.body`, `document.documentElement`, or elements inside
+ * `.tasks-quick-add`.
+ */
+export function captureQuickAddReturnTarget<TElement extends QuickAddFocusElementLike = HTMLElement>(
+  activeElement: TElement | null | undefined,
+  fallbackTrigger?: TElement | null,
+): TElement | null {
+  if (isUsableQuickAddReturnElement(activeElement)) return activeElement;
+  if (isUsableQuickAddReturnElement(fallbackTrigger)) return fallbackTrigger;
+  return null;
+}
+
+/**
+ * Resolves the element to focus when Board quick-add is dismissed via `Escape`:
+ * restores the previously focused Task Card or Column `+` button if still
+ * connected, otherwise falls back to the target Column's `+` button (or the
+ * first Column `+` button on the Board if that Column was removed).
+ */
+export function resolveQuickAddReturnTarget<TElement extends QuickAddFocusElementLike = HTMLElement>(
+  target: QuickAddReturnTarget<TElement> | null | undefined,
+  surface: QuickAddSurfaceLike<TElement> | null | undefined,
+): TElement | null {
+  if (!target) return null;
+  if (isUsableQuickAddReturnElement(target.element)) {
+    return target.element;
+  }
+  if (!surface) return null;
+
+  const columnSelector = target.columnID === 'inbox'
+    ? '[data-column-role="inbox"] .tasks-column-add'
+    : `[data-column-id="${escapeAttrValue(target.columnID)}"] .tasks-column-add`;
+  const columnAdd = surface.querySelector<TElement>(columnSelector);
+  if (isUsableQuickAddReturnElement(columnAdd)) return columnAdd;
+
+  const firstAdd = surface.querySelector<TElement>('.tasks-column-add');
+  return isUsableQuickAddReturnElement(firstAdd) ? firstAdd : null;
+}
+
 export interface UseTaskKeysOptions {
   groups: readonly (readonly Task[])[];
   activeID: string | null;

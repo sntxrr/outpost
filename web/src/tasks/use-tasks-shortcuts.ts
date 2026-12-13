@@ -37,8 +37,7 @@ export function useTasksShortcuts({
   quickAddInputRef,
   actionExtensions,
   onSetDraftColumnID,
-  onSetAddingColumnID,
-  onSetQuickAddSeed,
+  onOpenQuickAdd,
   onOpenTask,
   onDropMoveTask,
   onMoveTasks,
@@ -63,8 +62,7 @@ export function useTasksShortcuts({
   quickAddInputRef: React.RefObject<HTMLInputElement | null>;
   actionExtensions: TaskActionExtensions;
   onSetDraftColumnID: (columnID: string | null) => void;
-  onSetAddingColumnID: (columnID: string | null) => void;
-  onSetQuickAddSeed: (seed: string) => void;
+  onOpenQuickAdd: (columnID: string, options?: { seed?: string }) => void;
   onOpenTask: (task: Task) => void;
   onDropMoveTask: (
     task: Task,
@@ -98,15 +96,12 @@ export function useTasksShortcuts({
         void navigate({ to: '/tasks', search: { view: 'board' }, replace: true });
       }
       const targetID = inboxColumn?.id ?? 'inbox';
-      onSetAddingColumnID(targetID);
-      if (seed?.title) {
-        onSetQuickAddSeed(seed.title);
-      }
+      onOpenQuickAdd(targetID, seed?.title ? { seed: seed.title } : undefined);
       requestAnimationFrame(() => {
         quickAddInputRef.current?.focus();
       });
     },
-    [inboxColumn?.id, isPhone, navigate, onSetAddingColumnID, onSetDraftColumnID, onSetQuickAddSeed, quickAddInputRef, view],
+    [inboxColumn?.id, isPhone, navigate, onOpenQuickAdd, onSetDraftColumnID, quickAddInputRef, view],
   );
 
   // Story 7: `+ New` and global `c` inside Tasks focus quick-add at the top of Inbox.
