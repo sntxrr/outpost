@@ -16,8 +16,9 @@ import (
 // ReindexStats reports rebuilt item counts and any Workspaces skipped because
 // their storage was temporarily unavailable or still running its startup scan.
 type ReindexStats struct {
-	Items             int64
-	SkippedWorkspaces int64
+	Items               int64
+	SkippedWorkspaces   int64
+	SkippedWorkspaceIDs []string
 }
 
 func checkDriveReindexStop(ctx context.Context, shouldStop func() bool) error {
@@ -109,6 +110,7 @@ func (s *Service) ReindexDriveSearch(ctx context.Context, shouldStop func() bool
 		}
 		if !ok {
 			stats.SkippedWorkspaces++
+			stats.SkippedWorkspaceIDs = append(stats.SkippedWorkspaceIDs, workspaceID)
 			continue
 		}
 		n, err := s.reindexWorkspaceDriveSearch(ctx, workspaceID, shouldStop)
@@ -122,6 +124,37 @@ func (s *Service) ReindexDriveSearch(ctx context.Context, shouldStop func() bool
 		return stats, err
 	}
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if s.embeddingsTableEnabled {
+			rows, err := q.DB().QueryContext(ctx, `
+				SELECT DISTINCT workspace_id
+				FROM drive_fts_entries
+				WHERE NOT EXISTS (SELECT 1 FROM drive_workspaces AS w WHERE w.workspace_id = drive_fts_entries.workspace_id)
+			`)
+			if err != nil {
+				return err
+			}
+			var staleWS []string
+			for rows.Next() {
+				var wsID string
+				if err := rows.Scan(&wsID); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				staleWS = append(staleWS, wsID)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			for _, wsID := range staleWS {
+				if err := s.purgeWorkspaceDriveAndNoteEmbeddingsTx(ctx, q.DB(), wsID); err != nil {
+					return err
+				}
+			}
+		}
 		if _, err := q.DB().ExecContext(ctx, `
 DELETE FROM drive_fts_entries
 WHERE NOT EXISTS (SELECT 1 FROM drive_workspaces AS w WHERE w.workspace_id = drive_fts_entries.workspace_id)`); err != nil {
@@ -298,7 +331,9 @@ func (s *Service) reindexWorkspaceDriveSearch(ctx context.Context, workspaceID s
 		if err != nil {
 			return fmt.Errorf("drive search reindex: list orphans: %w", err)
 		}
+		orphanIDs := make([]string, 0, len(orphans))
 		for _, orphan := range orphans {
+			orphanIDs = append(orphanIDs, orphan.ItemID)
 			if _, err := q.DB().ExecContext(ctx, "DELETE FROM drive_fts WHERE rowid = ?", orphan.FtsRowid); err != nil {
 				return fmt.Errorf("drive search reindex: delete orphan FTS row: %w", err)
 			}
@@ -307,6 +342,11 @@ func (s *Service) reindexWorkspaceDriveSearch(ctx context.Context, workspaceID s
 				ItemID:      orphan.ItemID,
 			}); err != nil {
 				return fmt.Errorf("drive search reindex: delete orphan entry: %w", err)
+			}
+		}
+		if len(orphanIDs) > 0 {
+			if err := s.purgeDriveEmbeddingsTx(ctx, q.DB(), workspaceID, orphanIDs); err != nil {
+				return fmt.Errorf("drive search reindex: purge orphan drive embeddings: %w", err)
 			}
 		}
 		wsMatch := "ws_token : " + fts.WorkspaceToken(workspaceID)
@@ -496,6 +536,7 @@ func (s *Service) ReindexNotesSearch(ctx context.Context, shouldStop func() bool
 		}
 		if !ok {
 			stats.SkippedWorkspaces++
+			stats.SkippedWorkspaceIDs = append(stats.SkippedWorkspaceIDs, workspaceID)
 			continue
 		}
 		n, err := s.reindexWorkspaceNotesSearch(ctx, workspaceID, shouldStop)
@@ -608,7 +649,7 @@ WHERE workspace_id = ?
 			return err
 		}
 		wsMatch := "ws_token : " + fts.WorkspaceToken(workspaceID)
-		_, err := q.DB().ExecContext(ctx, `
+		if _, err := q.DB().ExecContext(ctx, `
 DELETE FROM notes_fts WHERE rowid IN (
     SELECT notes_fts.rowid FROM notes_fts
     WHERE notes_fts MATCH ?
@@ -616,8 +657,10 @@ DELETE FROM notes_fts WHERE rowid IN (
           SELECT 1 FROM notes_fts_entries AS e
           WHERE e.workspace_id = ? AND e.fts_rowid = notes_fts.rowid
       )
-)`, wsMatch, workspaceID)
-		return err
+)`, wsMatch, workspaceID); err != nil {
+			return err
+		}
+		return s.purgeIneligibleNoteEmbeddingsTx(ctx, q.DB(), workspaceID)
 	}); err != nil {
 		return indexed, fmt.Errorf("notes search reindex: sweep workspace orphans: %w", err)
 	}
@@ -668,15 +711,23 @@ func (s *Service) reindexLocalNotesBatch(ctx context.Context, workspaceID string
 	if len(updates) == 0 {
 		return 0, nil
 	}
+	var embeddingsDirty bool
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		for _, update := range updates {
-			if _, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true); err != nil {
+			_, dirty, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true)
+			if err != nil {
 				return err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 		}
 		return nil
 	}); err != nil {
 		return 0, fmt.Errorf("notes search reindex: commit local batch: %w", err)
+	}
+	if embeddingsDirty {
+		s.wakeEmbeddingsDirtyWorker(ctx)
 	}
 	return int64(len(updates)), nil
 }
@@ -718,20 +769,28 @@ func (s *Service) reindexS3NotesBatch(ctx context.Context, workspaceID string, t
 		return 0, err
 	}
 	var committed int64
+	var embeddingsDirty bool
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		ok, err := noteMetadataStorageCurrent(ctx, q, workspaceID, &target)
 		if err != nil || !ok {
 			return err
 		}
 		for _, update := range updates {
-			if _, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true); err != nil {
+			_, dirty, err := s.writeNoteMetadataTxWithForce(ctx, q, workspaceID, update.id, update.version, update.meta, true)
+			if err != nil {
 				return err
+			}
+			if dirty {
+				embeddingsDirty = true
 			}
 			committed++
 		}
 		return nil
 	}); err != nil {
 		return 0, fmt.Errorf("notes search reindex: commit S3 batch: %w", err)
+	}
+	if embeddingsDirty {
+		s.wakeEmbeddingsDirtyWorker(ctx)
 	}
 	return committed, nil
 }

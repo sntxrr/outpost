@@ -1067,3 +1067,111 @@ func TestJobsDeferAndRunNowByKind(t *testing.T) {
 		t.Fatalf("timed out waiting for j2 completion: %v", ctx.Err())
 	}
 }
+
+func TestRunContextRenewLease(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	fc := clock.NewFake(now)
+	store := openJobsStore(t, t.TempDir(), fc)
+	t.Cleanup(func() { _ = store.Close() })
+
+	mgr, err := jobs.NewManager(jobs.Options{
+		Store:                  store,
+		Clock:                  fc,
+		MaintenanceConcurrency: 1,
+		LeaseDuration:          30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = mgr.Shutdown(shutdownCtx)
+	})
+
+	started := make(chan string, 1)
+	advanceDone := make(chan struct{})
+	renewedOK := make(chan time.Time, 1)
+	cancelDone := make(chan struct{})
+	cancelErrCh := make(chan error, 1)
+
+	if err := mgr.Register("test.renew_lease", jobs.PoolMaintenance, func(hctx context.Context, rc jobs.RunContext) error {
+		started <- rc.Job.ID
+		<-advanceDone
+		if err := rc.RenewLease(hctx); err != nil {
+			return err
+		}
+		var rawExp string
+		if err := store.Reader().QueryRowContext(hctx, `SELECT lease_expires_at FROM jobs WHERE id = ?`, rc.Job.ID).Scan(&rawExp); err != nil {
+			return err
+		}
+		exp, err := time.Parse(time.RFC3339Nano, rawExp)
+		if err != nil {
+			return err
+		}
+		renewedOK <- exp
+
+		<-cancelDone
+		cancelErrCh <- rc.RenewLease(hctx)
+		return jobs.ErrJobCancelled
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	j, err := mgr.Enqueue(ctx, jobs.EnqueueInput{
+		WorkspaceID: "ws_1",
+		Pool:        jobs.PoolMaintenance,
+		Kind:        "test.renew_lease",
+		MaxAttempts: 2,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	select {
+	case id := <-started:
+		if id != j.ID {
+			t.Fatalf("started job id = %s, want %s", id, j.ID)
+		}
+	case <-ctx.Done():
+		t.Fatalf("waiting for job start: %v", ctx.Err())
+	}
+
+	// Advance clock by 20s and explicitly renew lease -> lease must extend to now+50s.
+	fc.Advance(20 * time.Second)
+	close(advanceDone)
+
+	select {
+	case exp := <-renewedOK:
+		wantExp := now.Add(50 * time.Second)
+		if !exp.Equal(wantExp) {
+			t.Fatalf("renewed lease_expires_at = %s, want %s", exp, wantExp)
+		}
+	case <-ctx.Done():
+		t.Fatalf("waiting for lease renewal: %v", ctx.Err())
+	}
+
+	// Request Admin cancellation -> next RenewLease must report ErrJobCancelled.
+	if err := store.WriteTx(ctx, func(txCtx context.Context, q *sqlcgen.Queries) error {
+		_, _, cerr := mgr.CancelJobTx(txCtx, q, j.ID)
+		return cerr
+	}); err != nil {
+		t.Fatalf("CancelJobTx: %v", err)
+	}
+	close(cancelDone)
+
+	select {
+	case rerr := <-cancelErrCh:
+		if !errors.Is(rerr, jobs.ErrJobCancelled) {
+			t.Fatalf("RenewLease after cancel = %v, want ErrJobCancelled", rerr)
+		}
+	case <-ctx.Done():
+		t.Fatalf("waiting for cancel renew result: %v", ctx.Err())
+	}
+}

@@ -86,7 +86,7 @@ func (q *Queries) FindMailMessageIDByMatch(ctx context.Context, arg FindMailMess
 
 const getMailAccountForSync = `-- name: GetMailAccountForSync :one
 SELECT
-    m.id, m.workspace_id, m.name, m.email, m.color, m.provider, m.protocol, m.auth_kind, m.imap_host, m.imap_port, m.imap_security, m.imap_username, m.smtp_host, m.smtp_port, m.smtp_security, m.smtp_username, m.credential_cipher, m.state, m.last_error, m.last_synced_at, m.version, m.created_at, m.updated_at, m.saves_sent_mail, m.tls_pinned_cert_pem, m.tls_pinned_cert_sha256, m.local_copy_window, m.include_in_all_inboxes, m.plain_text_default, m.smtp_max_message_bytes, m.pop3_retention, m.pop3_retention_days, m.pop3_delete_on_empty_trash, m.oauth_application_id, m.credential_generation, m.sort_position,
+    m.id, m.workspace_id, m.name, m.email, m.color, m.provider, m.protocol, m.auth_kind, m.imap_host, m.imap_port, m.imap_security, m.imap_username, m.smtp_host, m.smtp_port, m.smtp_security, m.smtp_username, m.credential_cipher, m.state, m.last_error, m.last_synced_at, m.version, m.created_at, m.updated_at, m.saves_sent_mail, m.tls_pinned_cert_pem, m.tls_pinned_cert_sha256, m.local_copy_window, m.include_in_all_inboxes, m.plain_text_default, m.smtp_max_message_bytes, m.pop3_retention, m.pop3_retention_days, m.pop3_delete_on_empty_trash, m.oauth_application_id, m.credential_generation, m.sort_position, m.search_all_mail, m.search_all_mail_generation,
     u.id AS user_id,
     u.status AS user_status,
     CAST(coalesce(s.poll_interval_minutes, 15) AS INTEGER) AS poll_interval_minutes,
@@ -105,47 +105,49 @@ type GetMailAccountForSyncParams struct {
 }
 
 type GetMailAccountForSyncRow struct {
-	ID                     string         `json:"id"`
-	WorkspaceID            string         `json:"workspace_id"`
-	Name                   string         `json:"name"`
-	Email                  string         `json:"email"`
-	Color                  string         `json:"color"`
-	Provider               string         `json:"provider"`
-	Protocol               string         `json:"protocol"`
-	AuthKind               string         `json:"auth_kind"`
-	ImapHost               string         `json:"imap_host"`
-	ImapPort               int64          `json:"imap_port"`
-	ImapSecurity           string         `json:"imap_security"`
-	ImapUsername           string         `json:"imap_username"`
-	SmtpHost               string         `json:"smtp_host"`
-	SmtpPort               int64          `json:"smtp_port"`
-	SmtpSecurity           string         `json:"smtp_security"`
-	SmtpUsername           string         `json:"smtp_username"`
-	CredentialCipher       string         `json:"credential_cipher"`
-	State                  string         `json:"state"`
-	LastError              string         `json:"last_error"`
-	LastSyncedAt           string         `json:"last_synced_at"`
-	Version                int64          `json:"version"`
-	CreatedAt              string         `json:"created_at"`
-	UpdatedAt              string         `json:"updated_at"`
-	SavesSentMail          bool           `json:"saves_sent_mail"`
-	TlsPinnedCertPem       string         `json:"tls_pinned_cert_pem"`
-	TlsPinnedCertSha256    string         `json:"tls_pinned_cert_sha256"`
-	LocalCopyWindow        string         `json:"local_copy_window"`
-	IncludeInAllInboxes    bool           `json:"include_in_all_inboxes"`
-	PlainTextDefault       bool           `json:"plain_text_default"`
-	SmtpMaxMessageBytes    int64          `json:"smtp_max_message_bytes"`
-	Pop3Retention          string         `json:"pop3_retention"`
-	Pop3RetentionDays      int64          `json:"pop3_retention_days"`
-	Pop3DeleteOnEmptyTrash bool           `json:"pop3_delete_on_empty_trash"`
-	OauthApplicationID     sql.NullString `json:"oauth_application_id"`
-	CredentialGeneration   int64          `json:"credential_generation"`
-	SortPosition           int64          `json:"sort_position"`
-	UserID                 string         `json:"user_id"`
-	UserStatus             string         `json:"user_status"`
-	PollIntervalMinutes    int64          `json:"poll_interval_minutes"`
-	LastAttemptAt          string         `json:"last_attempt_at"`
-	SyncJobID              sql.NullString `json:"sync_job_id"`
+	ID                      string         `json:"id"`
+	WorkspaceID             string         `json:"workspace_id"`
+	Name                    string         `json:"name"`
+	Email                   string         `json:"email"`
+	Color                   string         `json:"color"`
+	Provider                string         `json:"provider"`
+	Protocol                string         `json:"protocol"`
+	AuthKind                string         `json:"auth_kind"`
+	ImapHost                string         `json:"imap_host"`
+	ImapPort                int64          `json:"imap_port"`
+	ImapSecurity            string         `json:"imap_security"`
+	ImapUsername            string         `json:"imap_username"`
+	SmtpHost                string         `json:"smtp_host"`
+	SmtpPort                int64          `json:"smtp_port"`
+	SmtpSecurity            string         `json:"smtp_security"`
+	SmtpUsername            string         `json:"smtp_username"`
+	CredentialCipher        string         `json:"credential_cipher"`
+	State                   string         `json:"state"`
+	LastError               string         `json:"last_error"`
+	LastSyncedAt            string         `json:"last_synced_at"`
+	Version                 int64          `json:"version"`
+	CreatedAt               string         `json:"created_at"`
+	UpdatedAt               string         `json:"updated_at"`
+	SavesSentMail           bool           `json:"saves_sent_mail"`
+	TlsPinnedCertPem        string         `json:"tls_pinned_cert_pem"`
+	TlsPinnedCertSha256     string         `json:"tls_pinned_cert_sha256"`
+	LocalCopyWindow         string         `json:"local_copy_window"`
+	IncludeInAllInboxes     bool           `json:"include_in_all_inboxes"`
+	PlainTextDefault        bool           `json:"plain_text_default"`
+	SmtpMaxMessageBytes     int64          `json:"smtp_max_message_bytes"`
+	Pop3Retention           string         `json:"pop3_retention"`
+	Pop3RetentionDays       int64          `json:"pop3_retention_days"`
+	Pop3DeleteOnEmptyTrash  bool           `json:"pop3_delete_on_empty_trash"`
+	OauthApplicationID      sql.NullString `json:"oauth_application_id"`
+	CredentialGeneration    int64          `json:"credential_generation"`
+	SortPosition            int64          `json:"sort_position"`
+	SearchAllMail           int64          `json:"search_all_mail"`
+	SearchAllMailGeneration int64          `json:"search_all_mail_generation"`
+	UserID                  string         `json:"user_id"`
+	UserStatus              string         `json:"user_status"`
+	PollIntervalMinutes     int64          `json:"poll_interval_minutes"`
+	LastAttemptAt           string         `json:"last_attempt_at"`
+	SyncJobID               sql.NullString `json:"sync_job_id"`
 }
 
 func (q *Queries) GetMailAccountForSync(ctx context.Context, arg GetMailAccountForSyncParams) (GetMailAccountForSyncRow, error) {
@@ -188,6 +190,8 @@ func (q *Queries) GetMailAccountForSync(ctx context.Context, arg GetMailAccountF
 		&i.OauthApplicationID,
 		&i.CredentialGeneration,
 		&i.SortPosition,
+		&i.SearchAllMail,
+		&i.SearchAllMailGeneration,
 		&i.UserID,
 		&i.UserStatus,
 		&i.PollIntervalMinutes,
@@ -275,7 +279,7 @@ func (q *Queries) GetMailFolderByIMAPName(ctx context.Context, arg GetMailFolder
 }
 
 const getMailMessage = `-- name: GetMailMessage :one
-SELECT id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified
+SELECT id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text
 FROM mail_messages
 WHERE workspace_id = ?1 AND id = ?2
 `
@@ -338,6 +342,7 @@ func (q *Queries) GetMailMessage(ctx context.Context, arg GetMailMessageParams) 
 		&i.ListID,
 		&i.ListUnsubscribe,
 		&i.AuthSenderVerified,
+		&i.ArchivedText,
 	)
 	return i, err
 }
@@ -565,7 +570,7 @@ func (q *Queries) ListMailFolders(ctx context.Context, arg ListMailFoldersParams
 }
 
 const listMailMessages = `-- name: ListMailMessages :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -663,6 +668,7 @@ func (q *Queries) ListMailMessages(ctx context.Context, arg ListMailMessagesPara
 			&i.ListID,
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
+			&i.ArchivedText,
 		); err != nil {
 			return nil, err
 		}
@@ -861,7 +867,7 @@ SET is_read = ?1,
     version = version + 1,
     updated_at = ?3
 WHERE workspace_id = ?4 AND id = ?5
-RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified
+RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text
 `
 
 type UpdateMailMessageReadStateParams struct {
@@ -931,6 +937,7 @@ func (q *Queries) UpdateMailMessageReadState(ctx context.Context, arg UpdateMail
 		&i.ListID,
 		&i.ListUnsubscribe,
 		&i.AuthSenderVerified,
+		&i.ArchivedText,
 	)
 	return i, err
 }
@@ -1156,6 +1163,7 @@ ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     has_html = CASE WHEN excluded.body_fetched = 1 OR mail_messages.body_fetched = 0 THEN excluded.has_html ELSE mail_messages.has_html END,
     raw_blob_sha256 = CASE WHEN excluded.body_fetched = 1 OR mail_messages.body_fetched = 0 THEN excluded.raw_blob_sha256 ELSE mail_messages.raw_blob_sha256 END,
     body_fetched = max(excluded.body_fetched, mail_messages.body_fetched),
+    archived_text = CASE WHEN excluded.body_fetched = 1 THEN 0 ELSE mail_messages.archived_text END,
     auth_dmarc_pass = excluded.auth_dmarc_pass,
     auth_bimi_selector = excluded.auth_bimi_selector,
     auth_sender_verified = excluded.auth_sender_verified,
@@ -1163,7 +1171,7 @@ ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     list_unsubscribe = CASE WHEN excluded.list_unsubscribe <> '' THEN excluded.list_unsubscribe ELSE mail_messages.list_unsubscribe END,
     version = version + 1,
     updated_at = excluded.updated_at
-RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified
+RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text
 `
 
 type UpsertMailMessageParams struct {
@@ -1305,6 +1313,7 @@ func (q *Queries) UpsertMailMessage(ctx context.Context, arg UpsertMailMessagePa
 		&i.ListID,
 		&i.ListUnsubscribe,
 		&i.AuthSenderVerified,
+		&i.ArchivedText,
 	)
 	return i, err
 }

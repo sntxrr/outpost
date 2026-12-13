@@ -1,0 +1,154 @@
+@reference "../styles.css";
+
+@layer components.settings {
+  .mail-search-all {
+    @apply grid gap-2 rounded-md px-3 py-2;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .mail-search-all > .switch-row {
+    padding-block: 0.125rem;
+  }
+
+  .mail-search-all-progress {
+    @apply grid gap-1.5 pt-2;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-search-all-status-line {
+    @apply flex items-center gap-1.5 text-sm font-medium tabular-nums;
+    color: var(--text-primary);
+  }
+
+  .mail-search-all-status-line > svg {
+    @apply shrink-0;
+  }
+
+  .mail-search-all-progress[data-tone="ok"] .mail-search-all-status-line > svg {
+    color: var(--status-ok);
+  }
+
+  .mail-search-all-progress[data-tone="warn"] .mail-search-all-status-line > svg {
+    color: var(--status-warn);
+  }
+
+  .mail-search-all-detail {
+    @apply m-0 text-xs leading-relaxed;
+  }
+
+  /* Native <progress> styled per modern-web-guidance (determinate + indeterminate). */
+  .mail-search-all-bar {
+    --mail-search-all-bar-radius: 1e5px;
+    --mail-search-all-bar-fill: var(--accent);
+    --mail-search-all-indeterminate-size: 30%;
+    --mail-search-all-indeterminate-duration: 1.5s;
+    appearance: none;
+    display: block;
+    inline-size: 100%;
+    block-size: 0.375rem;
+    border: 0 solid;
+    border-radius: var(--mail-search-all-bar-radius);
+    background: var(--bg-active);
+    overflow: clip;
+    container-type: inline-size;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mail-search-all-bar {
+      --mail-search-all-indeterminate-duration: 10s;
+    }
+    .mail-search-all-bar::-webkit-progress-value {
+      transition: none;
+    }
+    .mail-search-all-bar::-moz-progress-bar {
+      transition: none;
+    }
+  }
+
+  .mail-search-all-progress[data-tone="warn"] .mail-search-all-bar {
+    --mail-search-all-bar-fill: var(--status-warn);
+  }
+
+  .mail-search-all-progress[data-tone="neutral"] .mail-search-all-bar {
+    --mail-search-all-bar-fill: var(--text-muted);
+  }
+
+  .mail-search-all-bar:indeterminate {
+    --mail-search-all-bar-animation: mail-search-all-indeterminate var(--mail-search-all-indeterminate-duration) infinite linear;
+  }
+
+  .mail-search-all-bar:dir(rtl):indeterminate {
+    --mail-search-all-bar-animation: mail-search-all-indeterminate var(--mail-search-all-indeterminate-duration) infinite linear reverse;
+  }
+
+  .mail-search-all-bar::-webkit-progress-bar {
+    background: transparent;
+  }
+
+  .mail-search-all-bar::-webkit-progress-value {
+    background: var(--mail-search-all-bar-fill);
+    border-radius: var(--mail-search-all-bar-radius);
+    transition: inline-size 0.3s;
+    animation: var(--mail-search-all-bar-animation, none);
+  }
+
+  .mail-search-all-bar::-moz-progress-bar {
+    background: var(--mail-search-all-bar-fill);
+    border-radius: var(--mail-search-all-bar-radius);
+    transition: inline-size 0.3s;
+    animation: var(--mail-search-all-bar-animation, none);
+  }
+
+  @media (forced-colors: active) {
+    .mail-search-all-bar {
+      appearance: auto;
+    }
+  }
+
+  @keyframes mail-search-all-indeterminate {
+    from, to {
+      inline-size: var(--mail-search-all-indeterminate-size);
+      margin-right: auto;
+    }
+    from { translate: -100%; }
+    to { translate: 100cqi; }
+  }
+
+  /* Turn-off confirmation modal dialog (native <dialog> with scroll containment). */
+  .mail-search-all-dialog:modal {
+    margin: auto;
+    inline-size: min(30rem, calc(100% - 2rem));
+    max-block-size: calc(100dvh - 2rem);
+    overflow: auto;
+    padding: 1rem;
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.75rem;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-overlay);
+    overscroll-behavior: contain;
+  }
+
+  .mail-search-all-dialog::backdrop {
+    background: var(--overlay-scrim);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .mail-search-all-dialog h1 {
+    @apply m-0 text-lg font-semibold;
+  }
+
+  .mail-search-all-dialog-body {
+    @apply grid gap-2 py-3 text-sm leading-relaxed;
+  }
+
+  .mail-search-all-dialog-body p {
+    @apply m-0;
+  }
+
+  .mail-search-all-dialog .account-actions {
+    @apply justify-end;
+  }
+}

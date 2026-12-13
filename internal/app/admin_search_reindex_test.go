@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -16,11 +17,13 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/search"
+	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
 const adminSearchReindexAPIPath = "/api/v1/admin/jobs/search-reindex"
@@ -530,4 +533,212 @@ INSERT INTO mail_drafts (
 	}); err != nil {
 		t.Fatalf("seed admin reindex mail: %v", err)
 	}
+}
+
+func TestAdminSearchReindexResetsAndReembedsSemanticPillars(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	const (
+		noteSecret  = "PRIVACY-NOTE-CANARY-8210"
+		driveSecret = "PRIVACY-DRIVE-CANARY-8211"
+		mailSecret  = "PRIVACY-MAIL-CANARY-8212"
+	)
+
+	embedHandler := newMailHybridEmbedHandler(
+		conceptVectorRule{contains: "semantic reindex target", vector: []float32{1, 0, 0, 0}},
+		conceptVectorRule{contains: "ripgrep", vector: []float32{1, 0, 0, 0}},
+	)
+	embedSrv := httptest.NewServer(embedHandler)
+	t.Cleanup(embedSrv.Close)
+
+	f := newIsolationFixture(t,
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_AI_EMBEDDINGS_URL":   embedSrv.URL,
+			"OUTPOST_AI_EMBEDDINGS_MODEL": "admin-reindex-semantic-model",
+		}),
+	)
+	active := waitAppNoteActiveIndex(t, f.ti)
+
+	// Seed Note, Drive file, and Mail message that only match "semantic reindex target" semantically.
+	note := createNoteHTTP(t, f, map[string]any{
+		"name":    "SemanticReindexNote.md",
+		"content": "Ripgrep note body " + noteSecret + "\n",
+	}, nil)
+	driveFile := successfulUpload(t, f, "", "semantic-reindex-file.txt",
+		[]byte("Ripgrep drive file body "+driveSecret), nil)
+	mailIDs := seedUnifiedSearchMailAccountAndMessages(t, f.ti, f.alice.WorkspaceID, "alice@example.test", []struct {
+		subject string
+		body    string
+	}{
+		{subject: "Fast search tool", body: "Ripgrep mail body " + mailSecret},
+	})
+	mailID := mailIDs[0]
+
+	waitAppItemEmbedded(t, f.ti, active.ID, f.alice.WorkspaceID, embeddings.ItemKindNote, note.ID)
+	waitAppItemEmbedded(t, f.ti, active.ID, f.alice.WorkspaceID, embeddings.ItemKindDrive, driveFile.ID)
+	waitAppItemEmbedded(t, f.ti, active.ID, f.alice.WorkspaceID, embeddings.ItemKindMail, mailID)
+
+	adminCtx, adminCancel := context.WithCancel(ctx)
+	defer adminCancel()
+	adminResp, adminReader := openSSEWithCookie(t, f.ti, adminCtx, adminEventsPath, f.adminCookie)
+	defer adminResp.Body.Close()
+
+	runReindexAndWait := func(pillar string, expectBackfill bool) (httpapi.AdminJob, string) {
+		t.Helper()
+		headers := sameOriginHeaders(f.ti)
+		headers["Idempotency-Key"] = uuid.NewString()
+		resp, body := doJSONReq(t, f.ti, http.MethodPost, adminSearchReindexAPIPath, map[string]any{
+			"pillar": pillar,
+		}, f.adminCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusAccepted, "")
+		queued := decodeIsolation[httpapi.AdminJob](t, body)
+
+		var rawEvents bytes.Buffer
+		var finalReindex httpapi.AdminJob
+		reindexDone := false
+		backfillDone := !expectBackfill
+		for !reindexDone || !backfillDone {
+			ev, err := readAdminSSEEvent(adminReader)
+			if err != nil {
+				t.Fatalf("read admin SSE during %s reindex: %v", pillar, err)
+			}
+			rawEvents.WriteString(ev.Raw)
+			if ev.Event != adminstream.EventJobUpdated {
+				continue
+			}
+			var payload httpapi.AdminJobUpdatedEvent
+			if err := json.Unmarshal([]byte(ev.Data), &payload); err != nil {
+				t.Fatalf("decode job.updated during %s reindex: %v", pillar, err)
+			}
+			if payload.Job.ID == queued.ID && payload.Job.Status == "succeeded" {
+				finalReindex = payload.Job
+				reindexDone = true
+			}
+			if expectBackfill && payload.Job.Kind == embeddings.JobKindBackfill && payload.Job.Status == "succeeded" {
+				backfillDone = true
+			}
+		}
+		return finalReindex, rawEvents.String()
+	}
+
+	readReindexProgress := func(jobID string) (search.ReindexProgress, string) {
+		t.Helper()
+		var raw string
+		if err := f.ti.DB.Reader().QueryRowContext(ctx, `SELECT COALESCE(progress_json, '') FROM jobs WHERE id = ?`, jobID).Scan(&raw); err != nil {
+			t.Fatalf("read progress_json for %s: %v", jobID, err)
+		}
+		var prog search.ReindexProgress
+		if err := json.Unmarshal([]byte(raw), &prog); err != nil {
+			t.Fatalf("decode progress_json for %s (%q): %v", jobID, raw, err)
+		}
+		return prog, raw
+	}
+
+	// 1. Reindex notes: clears Note vectors, re-enqueues embeddings.backfill, re-embeds Note,
+	// and never leaks Workspace content markers in SSE events, jobs API, progress_json, or audit logs.
+	beforeNoteCalls := embedHandler.callCount()
+	noteJob, noteSSE := runReindexAndWait("notes", true)
+	if embedHandler.callCount() <= beforeNoteCalls {
+		t.Fatalf("expected notes reindex backfill to call /v1/embeddings for reset Note")
+	}
+	noteProg, noteProgRaw := readReindexProgress(noteJob.ID)
+	if !noteProg.SemanticBackfillEnqueued || len(noteProg.CompletedPillars) != 1 || noteProg.CompletedPillars[0].SemanticVectorsCleared != 1 {
+		t.Fatalf("notes reindex progress = %+v, want semantic_vectors_cleared=1 and semantic_backfill_enqueued=true", noteProg)
+	}
+
+	// 2. Reindex drive and mail individually.
+	beforeDriveCalls := embedHandler.callCount()
+	driveJob, driveSSE := runReindexAndWait("drive", true)
+	if embedHandler.callCount() <= beforeDriveCalls {
+		t.Fatalf("expected drive reindex backfill to call /v1/embeddings for reset Drive file")
+	}
+	driveProg, driveProgRaw := readReindexProgress(driveJob.ID)
+	if !driveProg.SemanticBackfillEnqueued || len(driveProg.CompletedPillars) != 1 || driveProg.CompletedPillars[0].SemanticVectorsCleared != 1 {
+		t.Fatalf("drive reindex progress = %+v, want semantic_vectors_cleared=1 and semantic_backfill_enqueued=true", driveProg)
+	}
+
+	beforeMailCalls := embedHandler.callCount()
+	mailJob, mailSSE := runReindexAndWait("mail", true)
+	if embedHandler.callCount() <= beforeMailCalls {
+		t.Fatalf("expected mail reindex backfill to call /v1/embeddings for reset Mail message")
+	}
+	mailProg, mailProgRaw := readReindexProgress(mailJob.ID)
+	if !mailProg.SemanticBackfillEnqueued || len(mailProg.CompletedPillars) != 1 || mailProg.CompletedPillars[0].SemanticVectorsCleared != 1 {
+		t.Fatalf("mail reindex progress = %+v, want semantic_vectors_cleared=1 and semantic_backfill_enqueued=true", mailProg)
+	}
+
+	// 3. Reindex non-semantic pillar (calendar): must NOT clear vectors or enqueue backfill.
+	beforeCalCalls := embedHandler.callCount()
+	calJob, calSSE := runReindexAndWait("calendar", false)
+	if embedHandler.callCount() != beforeCalCalls {
+		t.Fatalf("calendar reindex unexpectedly triggered %d embed calls", embedHandler.callCount()-beforeCalCalls)
+	}
+	calProg, calProgRaw := readReindexProgress(calJob.ID)
+	if calProg.SemanticBackfillEnqueued {
+		t.Fatalf("calendar reindex unexpectedly set semantic_backfill_enqueued=true: %+v", calProg)
+	}
+
+	// 4. Reindex all: clears all three semantic pillars and re-embeds them so unified search hits all 3.
+	beforeAllCalls := embedHandler.callCount()
+	allJob, allSSE := runReindexAndWait("all", true)
+	if embedHandler.callCount() <= beforeAllCalls {
+		t.Fatalf("expected all reindex backfill to re-embed all three semantic pillars")
+	}
+	allProg, allProgRaw := readReindexProgress(allJob.ID)
+	if !allProg.SemanticBackfillEnqueued {
+		t.Fatalf("all reindex progress = %+v, want semantic_backfill_enqueued=true", allProg)
+	}
+
+	got := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"semantic reindex target"}})
+	if len(got.Notes) != 1 || got.Notes[0].ID != note.ID ||
+		len(got.Drive) != 1 || got.Drive[0].ID != driveFile.ID ||
+		len(got.Mail) != 1 || got.Mail[0].ID != mailID {
+		t.Fatalf("unified semantic search after all reindex = (notes=%+v, drive=%+v, mail=%+v), want all 3 hits", got.Notes, got.Drive, got.Mail)
+	}
+
+	// 5. Privacy check: none of Alice's private content markers ever appear in Admin SSE,
+	// Admin jobs responses, persisted progress_json, or Admin audit logs.
+	_, jobsRaw := doJSONReq(t, f.ti, http.MethodGet, adminJobsAPIPath+"?status=succeeded", nil, f.adminCookie, nil)
+	_, auditRaw := doJSONReq(t, f.ti, http.MethodGet, adminAuditLogAPIPath+"?action=admin.search_reindex_queued", nil, f.adminCookie, nil)
+	combinedAdminSurface := noteSSE + driveSSE + mailSSE + calSSE + allSSE +
+		noteProgRaw + driveProgRaw + mailProgRaw + calProgRaw + allProgRaw +
+		string(jobsRaw) + string(auditRaw)
+	for _, secret := range []string{noteSecret, driveSecret, mailSecret} {
+		if strings.Contains(combinedAdminSurface, secret) {
+			t.Fatalf("Admin search reindex surface leaked Workspace content marker %q", secret)
+		}
+	}
+
+	// 6. Cooperative cancellation mid-run during search.Reindex(PillarAll):
+	// stopping right after drive preserves notes and mail vectors untouched while
+	// clearing drive vectors and queueing backfill for the cleared scope.
+	stopAfterDrive := false
+	cancelRes, cancelErr := search.Reindex(ctx, search.ReindexOptions{
+		Store:      f.ti.DB,
+		Drive:      f.ti.Instance.Drive(),
+		Embeddings: f.ti.Embeddings,
+		Pillar:     search.PillarAll,
+		ShouldStop: func() bool { return stopAfterDrive },
+		OnProgress: func(_ context.Context, p search.ReindexProgress) error {
+			if len(p.CompletedPillars) == 1 && p.CompletedPillars[0].Pillar == search.PillarDrive {
+				stopAfterDrive = true
+			}
+			return nil
+		},
+	})
+	if !errors.Is(cancelErr, jobs.ErrJobCancelled) {
+		t.Fatalf("cancelled Reindex(all) err = %v, want jobs.ErrJobCancelled", cancelErr)
+	}
+	if !cancelRes.SemanticBackfillEnqueued {
+		t.Fatalf("cancelled Reindex(all) after clearing drive did not enqueue backfill: %+v", cancelRes)
+	}
+	if _, ok, err := f.ti.Embeddings.Store().GetItemRef(ctx, active.ID, f.alice.WorkspaceID, embeddings.ItemKindNote, note.ID); err != nil || !ok {
+		t.Fatalf("note vector ref should remain intact when cancelled after drive: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := f.ti.Embeddings.Store().GetItemRef(ctx, active.ID, f.alice.WorkspaceID, embeddings.ItemKindMail, mailID); err != nil || !ok {
+		t.Fatalf("mail vector ref should remain intact when cancelled after drive: ok=%v err=%v", ok, err)
+	}
+	// Wait for the enqueued backfill to restore drive's vector ref cleanly.
+	waitAppItemEmbedded(t, f.ti, active.ID, f.alice.WorkspaceID, embeddings.ItemKindDrive, driveFile.ID)
 }

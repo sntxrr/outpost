@@ -33,6 +33,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/system"
 	_ "github.com/tumbleweedlabs/outpost/internal/tasks"
 )
@@ -132,10 +133,12 @@ type Options struct {
 	// Access verifies effective permissions on path. Defaults to unix.Faccessat(..., AT_EACCESS).
 	Access func(path string, mode AccessMode) error
 
-	// LookPath resolves optional media CLI executables on PATH. Defaults to exec.LookPath.
+	// LookPath resolves optional media CLI executables and built-in AI helper
+	// binaries on PATH. Defaults to exec.LookPath.
 	LookPath system.LookPathFunc
 
-	// GOOS overrides runtime.GOOS for media tool capability detection.
+	// GOOS overrides runtime.GOOS for media tool and built-in AI helper
+	// capability detection.
 	GOOS string
 
 	// LoadX509KeyPair validates direct TLS cert/key pairs when configured.
@@ -144,6 +147,11 @@ type Options struct {
 
 	// S3HTTPClient optionally overrides the HTTP client used by default S3 backend probes.
 	S3HTTPClient *http.Client
+
+	// EmbeddingsNetwork supplies optional test DNS, dial, and root-CA hooks for
+	// external embeddings probes and remote-host detection while preserving
+	// Option B outbound destination enforcement.
+	EmbeddingsNetwork outbound.Network
 
 	// LatestBackup reads the newest backup archive from dataDir. Defaults to
 	// backup.Latest(dataDir, backup.KindScheduled, backup.KindManual).
@@ -287,10 +295,14 @@ func Run(ctx context.Context, opts Options) Report {
 	// 9. Optional media tools (warning only, never failure).
 	checks = append(checks, checkMediaTools(goos, lookPathFn))
 
-	// 10. Public URL and proxy/TLS consistency.
+	// 10. Semantic search embeddings readiness (disabled, built-in static checks,
+	// or external Option B outbound policy + remote privacy warning + live probe).
+	checks = append(checks, checkEmbeddings(ctx, cfg, store, schemaCurrent, goos, lookPathFn, statFn, accessFn, opts.EmbeddingsNetwork))
+
+	// 11. Public URL and proxy/TLS consistency.
 	checks = append(checks, checkPublicURLAndProxy(cfg, loadKeyPairFn, clk.Now()))
 
-	// 11. Age of newest backup against the schedule.
+	// 12. Age of newest backup against the schedule.
 	checks = append(checks, checkBackupFreshness(ctx, cfg, store, schemaCurrent, clk, latestBackupFn))
 
 	return buildReport(checks)

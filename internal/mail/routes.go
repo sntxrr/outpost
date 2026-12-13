@@ -139,6 +139,7 @@ type updateMailAccountInput struct {
 		// IncludeInAllInboxes is the "include in All Inboxes" setting.
 		IncludeInAllInboxes *bool `json:"include_in_all_inboxes,omitempty" doc:"Whether this account's Inbox shows in the All Inboxes view."`
 		PlainTextDefault    *bool `json:"plain_text_default,omitempty" doc:"Whether new messages from this account start in plain text."`
+		SearchAllMail       *bool `json:"search_all_mail,omitempty" doc:"Whether Outpost indexes plain text for older IMAP messages so full-text and semantic search find them without storing raw copies on disk. Rejected for POP3 accounts."`
 	}
 }
 
@@ -356,6 +357,7 @@ func RegisterRoutes(deps RouteDeps) {
 			LocalCopyWindow:  in.Body.LocalCopyWindow,
 			IncludeInAll:     in.Body.IncludeInAllInboxes,
 			PlainTextDefault: in.Body.PlainTextDefault,
+			SearchAllMail:    in.Body.SearchAllMail,
 			IfMatch:          in.IfMatch,
 		})
 		if err != nil {

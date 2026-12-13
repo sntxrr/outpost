@@ -19,6 +19,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/search"
 )
 
@@ -151,10 +152,28 @@ func runSearchReindex(cli cliContext, args []string) error {
 		defer driveSvc.Close()
 	}
 
+	var jobsMgr *jobs.Manager
+	embeddingsEnabled := cfg.AI.Embeddings.Enabled()
+	if embeddingsEnabled {
+		jobsMgr, err = jobs.NewManager(jobs.Options{
+			Store:  store,
+			Clock:  clk,
+			Logger: slog.New(slog.NewTextHandler(cli.stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		})
+		if err != nil {
+			return fmt.Errorf("init jobs queue for semantic backfill: %w", err)
+		}
+	} else if pillar == search.PillarAll || pillar == search.PillarDrive || pillar == search.PillarNotes || pillar == search.PillarMail {
+		warnIfUnconfiguredSemanticIndexPresent(ctx, store, cli.stderr)
+	}
+
 	res, err := search.Reindex(ctx, search.ReindexOptions{
-		Store:  store,
-		Drive:  driveSvc,
-		Pillar: pillar,
+		Store:             store,
+		Drive:             driveSvc,
+		EmbeddingsEnabled: embeddingsEnabled,
+		Jobs:              jobsMgr,
+		Clock:             clk,
+		Pillar:            pillar,
 	})
 	if err != nil {
 		return err
@@ -202,18 +221,45 @@ func writeSearchReindexOutput(w io.Writer, asJSON bool, res search.ReindexResult
 		return err
 	}
 	for _, p := range res.Pillars {
+		var suffix string
 		if p.SkippedWorkspaces > 0 {
-			if _, err := fmt.Fprintf(w, "  %s: %s (%d workspace(s) skipped: storage unavailable)\n", p.Pillar, pluralizeSearchItemCount(p.Items), p.SkippedWorkspaces); err != nil {
-				return err
-			}
-			continue
+			suffix = fmt.Sprintf(" (%d workspace(s) skipped: storage unavailable)", p.SkippedWorkspaces)
 		}
-		if _, err := fmt.Fprintf(w, "  %s: %s\n", p.Pillar, pluralizeSearchItemCount(p.Items)); err != nil {
+		if p.SemanticVectorsCleared > 0 {
+			suffix += fmt.Sprintf(" (cleared %d semantic vector ref(s))", p.SemanticVectorsCleared)
+		}
+		if _, err := fmt.Fprintf(w, "  %s: %s%s\n", p.Pillar, pluralizeSearchItemCount(p.Items), suffix); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(w, "Total: %s\n", pluralizeSearchItemCount(res.Total))
-	return err
+	if _, err := fmt.Fprintf(w, "Total: %s\n", pluralizeSearchItemCount(res.Total)); err != nil {
+		return err
+	}
+	if res.SemanticBackfillEnqueued {
+		if _, err := fmt.Fprintln(w, "Semantic search backfill queued (runs automatically when Outpost starts)."); err != nil {
+			return err
+		}
+	}
+	if res.SemanticResetSkippedReason != "" {
+		if _, err := fmt.Fprintf(w, "Semantic vector reset skipped (%s).\n", res.SemanticResetSkippedReason); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func warnIfUnconfiguredSemanticIndexPresent(ctx context.Context, store *db.Store, stderr io.Writer) {
+	var hasSemantic int
+	err := store.Reader().QueryRowContext(ctx, `
+		SELECT CASE
+			WHEN EXISTS (SELECT 1 FROM embedding_indexes WHERE status IN ('active', 'building'))
+			  OR EXISTS (SELECT 1 FROM embedding_runtime_state WHERE id = 1 AND enabled = 1)
+			THEN 1 ELSE 0
+		END
+	`).Scan(&hasSemantic)
+	if err == nil && hasSemantic == 1 {
+		fmt.Fprintln(stderr, "Warning: database contains semantic search indexes, but embeddings are not enabled in this command's config or environment; semantic vectors were left unchanged. Pass --config or OUTPOST_AI_EMBEDDINGS_* to reset semantic vectors too.")
+	}
 }
 
 func pluralizeSearchItemCount(n int64) string {

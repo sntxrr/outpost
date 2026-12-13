@@ -14,6 +14,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 )
@@ -162,26 +163,6 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 		var taskResults tasks.TaskSearchResults
 		var driveErr, noteErr, contactsErr, calendarErr, mailErr, taskErr error
 
-		if mailSvc != nil {
-			wg.Go(func() {
-				mailResults, mailErr = mailSvc.Search(ctx, principal.WorkspaceID, mail.SearchParams{Query: query, Limit: input.Limit})
-			})
-		}
-		if svc != nil && wantDrive {
-			driveLimit := input.Limit
-			if wantNotes {
-				// At most one Drive hit per returned Note can be removed.
-				driveLimit += input.Limit
-			}
-			wg.Go(func() {
-				driveResults, driveErr = svc.Search(ctx, principal.WorkspaceID, drive.SearchOptions{Query: query, Limit: driveLimit})
-			})
-		}
-		if svc != nil && wantNotes {
-			wg.Go(func() {
-				noteResults, noteErr = svc.SearchNotes(ctx, principal.WorkspaceID, drive.NoteSearchOptions{Query: query, Limit: input.Limit})
-			})
-		}
 		if contactsSvc != nil {
 			wg.Go(func() {
 				contactsResults, contactsErr = contactsSvc.Search(ctx, principal.WorkspaceID, contacts.SearchParams{
@@ -210,6 +191,68 @@ func registerWorkspaceSearch(api huma.API, deps Dependencies) {
 					Timezone:      taskTZ,
 					Limit:         input.Limit,
 					ScopedToTasks: scopedToTasks,
+				})
+			})
+		}
+
+		// Embed positive free-text queries (3+ chars) at most once per unified
+		// search request and pass the vector into Mail, Drive, and Notes search.
+		// Failures, timeouts, and sub-threshold queries set skipSemantic so
+		// downstream pillars fall back to FTS5 without retrying the endpoint.
+		var queryEmbed embeddings.QueryEmbedding
+		var skipSemantic bool
+		if deps.Embeddings != nil && (mailSvc != nil || (svc != nil && (wantDrive || wantNotes))) {
+			if embSvc := deps.Embeddings(); embSvc != nil {
+				if freeText := embeddings.ExtractPositiveFreeText(query); embeddings.HasMinSemanticQueryChars(freeText) {
+					if emb, ok := embSvc.EmbedQuery(ctx, freeText); ok {
+						queryEmbed = emb
+					} else {
+						skipSemantic = true
+					}
+				} else {
+					skipSemantic = true
+				}
+			}
+		}
+
+		if mailSvc != nil {
+			wg.Go(func() {
+				mailResults, mailErr = mailSvc.Search(ctx, principal.WorkspaceID, mail.SearchParams{
+					Query:              query,
+					Limit:              input.Limit,
+					QueryVector:        queryEmbed.Vector,
+					QueryVectorIndexID: queryEmbed.IndexID,
+					QueryVectorModel:   queryEmbed.Model,
+					SkipSemantic:       skipSemantic,
+				})
+			})
+		}
+		if svc != nil && wantDrive {
+			driveLimit := input.Limit
+			if wantNotes {
+				// At most one Drive hit per returned Note can be removed.
+				driveLimit += input.Limit
+			}
+			wg.Go(func() {
+				driveResults, driveErr = svc.Search(ctx, principal.WorkspaceID, drive.SearchOptions{
+					Query:              query,
+					Limit:              driveLimit,
+					QueryVector:        queryEmbed.Vector,
+					QueryVectorIndexID: queryEmbed.IndexID,
+					QueryVectorModel:   queryEmbed.Model,
+					SkipSemantic:       skipSemantic,
+				})
+			})
+		}
+		if svc != nil && wantNotes {
+			wg.Go(func() {
+				noteResults, noteErr = svc.SearchNotes(ctx, principal.WorkspaceID, drive.NoteSearchOptions{
+					Query:              query,
+					Limit:              input.Limit,
+					QueryVector:        queryEmbed.Vector,
+					QueryVectorIndexID: queryEmbed.IndexID,
+					QueryVectorModel:   queryEmbed.Model,
+					SkipSemantic:       skipSemantic,
 				})
 			})
 		}

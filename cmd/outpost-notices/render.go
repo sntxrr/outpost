@@ -39,11 +39,12 @@ type NoticeFile struct {
 
 // GoDep is a normalized third-party Go dependency.
 type GoDep struct {
-	Name        string
-	Version     string
-	License     string
-	LicenseText string
-	Notices     []NoticeFile
+	Name          string
+	Version       string
+	License       string
+	LicenseText   string
+	Notices       []NoticeFile
+	ExtraLicenses []NoticeFile
 }
 
 // RawNoticeFile is the JSON shape emitted by web/scripts/export-licenses.mjs.
@@ -231,12 +232,29 @@ func MergeGoReports(reports [][]RawGoEntry) ([]GoDep, error) {
 			return nil, fmt.Errorf("reading notices for %s: %w", item.name, err)
 		}
 
+		extraLicenses, extraSPDX, err := readAdjacentCompanionLicenses(filepath.Dir(item.licensePath))
+		if err != nil {
+			return nil, fmt.Errorf("reading companion licenses for %s: %w", item.name, err)
+		}
+		for _, spdx := range extraSPDX {
+			if licenseRequiresSourceDisclosure(spdx) {
+				return nil, fmt.Errorf("go dependency %s (%s) companion license uses %s, which requires source disclosure handling before shipping", item.name, item.version, spdx)
+			}
+			item.licenses[spdx] = struct{}{}
+		}
+		licenseNames = licenseNames[:0]
+		for name := range item.licenses {
+			licenseNames = append(licenseNames, name)
+		}
+		slices.Sort(licenseNames)
+
 		deps = append(deps, GoDep{
-			Name:        item.name,
-			Version:     item.version,
-			License:     strings.Join(licenseNames, ", "),
-			LicenseText: licenseText,
-			Notices:     notices,
+			Name:          item.name,
+			Version:       item.version,
+			License:       strings.Join(licenseNames, ", "),
+			LicenseText:   licenseText,
+			Notices:       notices,
+			ExtraLicenses: extraLicenses,
 		})
 	}
 
@@ -296,6 +314,52 @@ func readAdjacentNotices(dir string) ([]NoticeFile, error) {
 		})
 	}
 	return notices, nil
+}
+
+// companionLicenseFiles maps bundled companion license filenames shipped at a
+// Go module root alongside its primary LICENSE file to their SPDX identifier.
+// For example, modernc.org/sqlite bundles MIT-licensed sqlite-vec alongside its
+// BSD-3-Clause LICENSE as LICENSE-SQLITE_VEC.
+var companionLicenseFiles = map[string]string{
+	"LICENSE-SQLITE_VEC": "MIT",
+}
+
+func readAdjacentCompanionLicenses(dir string) ([]NoticeFile, []string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if _, ok := companionLicenseFiles[entry.Name()]; ok {
+			names = append(names, entry.Name())
+		}
+	}
+	slices.Sort(names)
+
+	var (
+		extras []NoticeFile
+		spdx   []string
+	)
+	for _, name := range names {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, nil, err
+		}
+		text := NormalizeText(string(data))
+		if strings.TrimSpace(text) == "" {
+			return nil, nil, fmt.Errorf("companion license file %s is empty", name)
+		}
+		extras = append(extras, NoticeFile{
+			FileName: name,
+			Text:     text,
+		})
+		spdx = append(spdx, companionLicenseFiles[name])
+	}
+	return extras, spdx, nil
 }
 
 // NormalizeWebPayload validates, deduplicates, and sorts web dependency and resource license records.
@@ -419,6 +483,7 @@ func Render(in Input) (OutputFiles, error) {
 	for i := range goDeps {
 		goDeps[i].LicenseText = NormalizeText(goDeps[i].LicenseText)
 		goDeps[i].Notices = normalizeNotices(goDeps[i].Notices)
+		goDeps[i].ExtraLicenses = normalizeNotices(goDeps[i].ExtraLicenses)
 	}
 
 	webDeps := slices.Clone(in.WebDeps)
@@ -545,6 +610,14 @@ func renderNotice(goDeps []GoDep, webDeps []WebDep, adapted []AdaptedNotice, too
 				text:     n.Text,
 			})
 		}
+		for _, extra := range dep.ExtraLicenses {
+			upstream = append(upstream, upstreamNotice{
+				name:     dep.Name,
+				version:  dep.Version,
+				fileName: extra.FileName,
+				text:     extra.Text,
+			})
+		}
 	}
 	for _, dep := range webDeps {
 		for _, n := range dep.Notices {
@@ -637,6 +710,10 @@ func renderGoLicenses(goDeps []GoDep, adapted []AdaptedNotice, toolchain *Toolch
 		fmt.Fprintf(&b, "License: %s\n", dep.License)
 		b.WriteString(separatorLine + "\n\n")
 		b.WriteString(dep.LicenseText + "\n")
+		for _, extra := range dep.ExtraLicenses {
+			fmt.Fprintf(&b, "\n--- %s ---\n\n", extra.FileName)
+			b.WriteString(extra.Text + "\n")
+		}
 	}
 	return b.String()
 }

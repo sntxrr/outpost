@@ -406,7 +406,7 @@ SET pop3_retention = ?1,
     version = version + 1,
     updated_at = ?4
 WHERE workspace_id = ?5 AND id = ?6 AND protocol = 'pop3'
-RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position
+RETURNING id, workspace_id, name, email, color, provider, protocol, auth_kind, imap_host, imap_port, imap_security, imap_username, smtp_host, smtp_port, smtp_security, smtp_username, credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at, saves_sent_mail, tls_pinned_cert_pem, tls_pinned_cert_sha256, local_copy_window, include_in_all_inboxes, plain_text_default, smtp_max_message_bytes, pop3_retention, pop3_retention_days, pop3_delete_on_empty_trash, oauth_application_id, credential_generation, sort_position, search_all_mail, search_all_mail_generation
 `
 
 type UpdateMailAccountPOP3RetentionParams struct {
@@ -465,6 +465,8 @@ func (q *Queries) UpdateMailAccountPOP3Retention(ctx context.Context, arg Update
 		&i.OauthApplicationID,
 		&i.CredentialGeneration,
 		&i.SortPosition,
+		&i.SearchAllMail,
+		&i.SearchAllMailGeneration,
 	)
 	return i, err
 }

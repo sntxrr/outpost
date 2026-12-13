@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -15,9 +16,11 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/search"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
+	"github.com/tumbleweedlabs/outpost/internal/testutil/apiclient"
 )
 
 func TestSearchReindexCLIUsageAndLockRefusal(t *testing.T) {
@@ -438,6 +441,163 @@ func TestSearchReindexCLIRebuildsAllPillarsOnStoppedInstance(t *testing.T) {
 	suggResp, suggBody := cliGetJSON(t, restarted, loginCookie, "/api/v1/mail/recipient-suggestions?q=correspondent5567")
 	if suggResp.StatusCode != http.StatusOK || !strings.Contains(string(suggBody), "correspondent5567@example.test") {
 		t.Fatalf("recipient suggest after reindex: status=%d body=%s", suggResp.StatusCode, suggBody)
+	}
+}
+
+func TestSearchReindexCLISemanticResetAndQueuedBackfill(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		type datum struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		resp := struct {
+			Data []datum `json:"data"`
+		}{Data: make([]datum, len(req.Input))}
+		for i, text := range req.Input {
+			lower := strings.ToLower(text)
+			vec := []float32{0, 0, 0, 1}
+			if strings.Contains(lower, "ripgrep") || strings.Contains(lower, "fast terminal tool") {
+				vec = []float32{1, 0, 0, 0}
+			}
+			resp.Data[i] = datum{Index: i, Embedding: vec}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(embedSrv.Close)
+
+	embEnv := map[string]string{
+		"OUTPOST_AI_EMBEDDINGS_URL":   embedSrv.URL,
+		"OUTPOST_AI_EMBEDDINGS_MODEL": "cli-semantic-reindex-model",
+	}
+
+	ti := testutil.NewTestInstance(t, testutil.WithDataDir(dataDir), testutil.WithEnv(embEnv))
+	adminCookie, workspaceID := setupCLISearchAdmin(t, ti)
+
+	// Wait for active index promotion.
+	var active embeddings.Index
+	apiclient.Eventually(t, 30*time.Second, "active embedding index", func() bool {
+		idx, ok, err := ti.Embeddings.ActiveIndex(ctx)
+		if err != nil || !ok {
+			return false
+		}
+		active = idx
+		return true
+	})
+
+	cliUploadDriveFile(t, ti, adminCookie, "cli-sem-drive.txt", "Ripgrep drive body for CLI semantic reindex.")
+	cliPostJSON(t, ti, adminCookie, "/api/v1/notes", map[string]any{
+		"name":    "CLISemNote.md",
+		"content": "Ripgrep note body for CLI semantic reindex.\n",
+	}, http.StatusCreated)
+	seedCLIMailSearchFixture(t, ti, workspaceID, "CLI Mail Subject", "Ripgrep mail body for CLI semantic reindex.", "CLIDraft", "cli-sem@example.test")
+	if err := ti.Embeddings.WakeDirtyWorker(ctx); err != nil {
+		t.Fatalf("WakeDirtyWorker: %v", err)
+	}
+
+	apiclient.Eventually(t, 30*time.Second, "all three semantic kinds embedded", func() bool {
+		var notes, drives, mails int64
+		_ = ti.DB.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'note'`, active.ID).Scan(&notes)
+		_ = ti.DB.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'drive'`, active.ID).Scan(&drives)
+		_ = ti.DB.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'mail'`, active.ID).Scan(&mails)
+		return notes == 1 && drives == 1 && mails == 1
+	})
+
+	// Stop the first Instance cleanly before running offline CLI reindex.
+	if hub := ti.Instance.SSE(); hub != nil {
+		hub.Shutdown()
+	}
+	if adminHub := ti.Instance.AdminStream(); adminHub != nil {
+		adminHub.Shutdown()
+	}
+	ti.Server.Close()
+	if err := ti.Instance.Close(); err != nil {
+		t.Fatalf("close first instance: %v", err)
+	}
+
+	// Running offline CLI reindex WITHOUT embeddings env/config warns that
+	// semantic vectors were left unchanged.
+	unconfiguredCLI := newTestCLIWithDir(t, dataDir)
+	warnRes := unconfiguredCLI.run("search", "reindex", "--pillar", "notes")
+	if warnRes.ExitCode != 0 || !strings.Contains(warnRes.Stderr, "semantic vectors were left unchanged") {
+		t.Fatalf("expected stderr warning when embeddings env omitted: exit=%d stdout=%q stderr=%q", warnRes.ExitCode, warnRes.Stdout, warnRes.Stderr)
+	}
+
+	// Run offline CLI reindex for notes only with embeddings configured.
+	cli := newTestCLIWithDir(t, dataDir)
+	cli.Env["OUTPOST_AI_EMBEDDINGS_URL"] = embedSrv.URL
+	cli.Env["OUTPOST_AI_EMBEDDINGS_MODEL"] = "cli-semantic-reindex-model"
+	res := cli.run("search", "reindex", "--pillar", "notes", "--json")
+	if res.ExitCode != 0 || res.Stderr != "" {
+		t.Fatalf("cli search reindex --pillar notes failed: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	var parsed search.ReindexResult
+	if err := json.Unmarshal([]byte(res.Stdout), &parsed); err != nil {
+		t.Fatalf("decode JSON output: %v\n%s", err, res.Stdout)
+	}
+	if !parsed.SemanticBackfillEnqueued || len(parsed.Pillars) != 1 || parsed.Pillars[0].SemanticVectorsCleared != 1 {
+		t.Fatalf("unexpected semantic CLI reindex result: %+v", parsed)
+	}
+
+	// Before restarting: note vector ref is cleared, drive & mail vector refs survive,
+	// and an embeddings.backfill job is durably queued in jobs.
+	{
+		store, err := db.Open(ctx, db.OpenOptions{DataDir: dataDir})
+		if err != nil {
+			t.Fatalf("db.Open check: %v", err)
+		}
+		var notes, drives, mails, queuedBackfills int64
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'note'`, active.ID).Scan(&notes)
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'drive'`, active.ID).Scan(&drives)
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'mail'`, active.ID).Scan(&mails)
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'queued'`, embeddings.JobKindBackfill).Scan(&queuedBackfills)
+		_ = store.Close()
+		if notes != 0 || drives != 1 || mails != 1 {
+			t.Fatalf("post-CLI-reindex refs = (notes=%d, drive=%d, mail=%d), want (0, 1, 1)", notes, drives, mails)
+		}
+		if queuedBackfills != 1 {
+			t.Fatalf("queued embeddings.backfill jobs = %d, want 1", queuedBackfills)
+		}
+	}
+
+	// Restart Outpost with embeddings enabled (advancing FakeClock past the
+	// CLI RealClock timestamp so the queued embeddings.backfill job is immediately due).
+	restarted := testutil.NewTestInstance(t,
+		testutil.WithDataDir(dataDir),
+		testutil.WithEnv(embEnv),
+		testutil.WithStartTime(time.Now().UTC().Add(time.Minute)),
+	)
+	loginCookie := cliLoginAdmin(t, restarted)
+	waitCLIDriveReady(t, restarted, loginCookie)
+
+	apiclient.Eventually(t, 30*time.Second, "note re-embedded by queued backfill after restart", func() bool {
+		var notes int64
+		_ = restarted.DB.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM embedding_item_refs WHERE index_id = ? AND item_kind = 'note'`, active.ID).Scan(&notes)
+		return notes == 1
+	})
+
+	resp, body := cliGetJSON(t, restarted, loginCookie, "/api/v1/search?q="+url.QueryEscape("fast terminal tool"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("semantic search after restart: status=%d body=%s", resp.StatusCode, body)
+	}
+	var searchOut map[string][]json.RawMessage
+	if err := json.Unmarshal(body, &searchOut); err != nil {
+		t.Fatalf("decode semantic search after restart: %v", err)
+	}
+	if len(searchOut["notes"]) != 1 || len(searchOut["drive"]) != 1 || len(searchOut["mail"]) != 1 {
+		t.Fatalf("expected semantic hits across notes, drive, and mail after restart, got %s", body)
 	}
 }
 

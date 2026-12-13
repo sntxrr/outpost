@@ -64,6 +64,10 @@ _Avoid_: Public link, guest share
 An external IMAP, POP, and/or SMTP mailbox configuration connected to a User's Workspace.
 _Avoid_: Inbox, email profile, account
 
+**Local-Copy Window**:
+The per-`Mail Account` timeframe (default 90 days) for which Outpost eagerly prefetches full IMAP message bodies into `cache/mail/` and SQLite. Messages outside this window keep headers locally and hydrate on demand unless the User enables full-history mail text search (`search_all_mail`), which indexes older plain text in SQLite without writing raw `.eml` blobs to `cache/mail/`.
+_Avoid_: Sync window, retention window, prefetch window
+
 **Sending Identity**:
 A From address, display name, optional Reply-To, and optional default Signatures (separate defaults for new messages and for replies & forwards) attached to a Mail Account for outgoing email.
 _Avoid_: Alias, sender profile, from-address
@@ -156,7 +160,7 @@ A Task nested one level beneath a parent Task, shown as a single checkbox line i
 _Avoid_: Checklist item, child card, sub-item
 
 **Tag**:
-A `#tag` label shared across a Workspace's Notes and Tasks and auto-completed everywhere to prevent near-duplicates. A Tag exists while any Note or Task uses it; there is no separate list to manage.
+A `#tag` label shared across a Workspace's Notes, Tasks, and Drive and auto-completed everywhere to prevent near-duplicates. A Tag exists while any Note, Task, or Drive item uses it; there is no separate list to manage.
 _Avoid_: Category, badge, keyword
 
 **Upcoming**:
@@ -186,3 +190,15 @@ _Avoid_: Write source, sync flag, echo flag
 **Provider Outbox** (`ProviderOutbox`):
 The transactional seam (`calendar.ProviderOutbox` / `contacts.ProviderOutbox`, implemented by `syncconn.Service`) that records outbound CalDAV, CardDAV, or Google push rows inside the same SQLite write transaction as the local Calendar or Contacts change. Keeping both in one transaction guarantees a local edit and its queued upstream push commit or roll back together.
 _Avoid_: Push hook, sync callback, event listener
+
+**Semantic Search**:
+Meaning-based search across Notes, Drive text/PDF files, and Email that blends `sqlite-vec` vector similarity with SQLite FTS5 keyword matches via weighted Reciprocal Rank Fusion (RRF), keeping exact-word and title/subject hits first and falling back silently to FTS5 whenever embeddings are disabled or unavailable.
+_Avoid_: AI search, neural search, vector-only search
+
+**Embedding Model**:
+The text-to-vector model that converts searchable chunks and queries into 32-bit float vectors (`float[768]` for the default EmbeddingGemma GGUF model), configured at boot time via `ai.embeddings.model_file` (built-in **AI Helper**) or `ai.embeddings.url` + `ai.embeddings.model` (external OpenAI-compatible `/v1/embeddings` API). Stored vector indexes are tagged by model name, dimensions, and quantization so changing models rebuilds cleanly without mixing incompatible vectors.
+_Avoid_: LLM, chat model, language model
+
+**AI Helper**:
+The optional long-running local `llama-server` subprocess supervised by Outpost in built-in embeddings mode (`ai.embeddings.model_file`). Bound strictly to `127.0.0.1` on an ephemeral port with a per-start random key passed via `--api-key-file`, lowered CPU priority (`nice -n 10`), and Linux memory/core-dump limits (`prlimit --as=4294967296 --core=0`); bundled in the official Docker image and optional on bare metal.
+_Avoid_: Sidecar, model server, inference daemon

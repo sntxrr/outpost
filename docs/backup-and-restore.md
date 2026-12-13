@@ -6,7 +6,7 @@ machine.
 
 | Part | What it holds | How to back it up |
 | ---- | ------------- | ----------------- |
-| **Database archive** | Users, settings, Calendars, Contacts, Tasks, Scratchpads, Mail Account settings, the Drive and Notes index, Share Links | `outpost backup` and the daily scheduled backup |
+| **Database archive** | Users, settings, Calendars, Contacts, Tasks, Scratchpads, Mail Account settings, the Drive and Notes index, semantic search vectors (when enabled), Share Links | `outpost backup` and the daily scheduled backup |
 | **Master Key** | The key that unlocks saved passwords, sign-in secrets and TOTP | Copy it once, and after each rotation, to somewhere separate from the other backups |
 | **Storage Backend and data directory files** | Drive and Notes files, downloaded mail, and the backup archives themselves | Your own file backup tool, or S3 bucket versioning |
 
@@ -21,8 +21,10 @@ on its own.
 > passwords, OIDC/SMTP secrets, TOTP secrets, and Share Link tokens inside it
 > stay encrypted under the Master Key, **but everything else in the database is
 > plaintext — including Users, Calendars, Contacts, Tasks, Scratchpads, audit
-> logs, and SQLite full-text search tables holding readable email bodies, Note
-> contents, and extracted Drive document text.** Encrypt every copy you send
+> logs, SQLite full-text search tables holding readable email bodies, Note
+> contents, and extracted Drive document text, and — when embeddings are
+> enabled — semantic search chunk excerpts (`embedding_chunks.excerpt_text`)
+> and vector tables (`vec0`).** Encrypt every copy you send
 > off the machine (for example with `restic`, with `Borg` using repository
 > encryption, or by encrypting the offsite backup before uploading to S3, a
 > NAS, or cloud storage) until optional built-in archive encryption

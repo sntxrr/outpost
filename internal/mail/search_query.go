@@ -55,6 +55,33 @@ func (q mailSearchQuery) hasText() bool {
 	return len(q.positive)+len(q.excluded) > 0
 }
 
+// hasPositiveFreeText reports whether the query contains at least one positive
+// free-text term (as opposed to sender/recipient operators like from:/to: or
+// purely relational/exclusion filters).
+func (q mailSearchQuery) hasPositiveFreeText() bool {
+	for _, term := range q.positive {
+		if term.Columns == mailTextColumns {
+			return true
+		}
+	}
+	return false
+}
+
+// operatorFTSConstraints returns the FTS-backed operator filters that must hold
+// on every semantic candidate: positive column-scoped operators (from:, to:)
+// and all negated text/operator exclusions (-word, -from:, -to:).
+func (q mailSearchQuery) operatorFTSConstraints() (positive, excluded []fts.ColumnTerm) {
+	for _, term := range q.positive {
+		if term.Columns != mailTextColumns {
+			positive = append(positive, term)
+		}
+	}
+	if len(q.excluded) > 0 {
+		excluded = append([]fts.ColumnTerm(nil), q.excluded...)
+	}
+	return positive, excluded
+}
+
 // conditions returns every relational condition, including the rule that
 // Trash and Spam stay out of results unless the query asks for a folder or
 // for in:anywhere. wsToken scopes the full-text lookup that narrows with:.
