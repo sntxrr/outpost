@@ -1,0 +1,256 @@
+@reference "../../styles.css";
+
+@layer components.ui {
+  .date-picker {
+    display: grid;
+    min-inline-size: 0;
+    gap: 0.25rem;
+  }
+
+  .date-picker-control {
+    display: flex;
+    align-items: center;
+    min-inline-size: 0;
+    gap: 0.25rem;
+  }
+
+  .date-picker-trigger {
+    @apply flex min-w-0 flex-1 items-center gap-2 rounded-md text-start text-sm;
+    min-block-size: 2.5rem;
+    padding-inline: 0.625rem;
+    padding-block: 0.375rem;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-hairline);
+    transition: border-color 0.12s, background-color 0.12s;
+  }
+
+  :where(.date-picker[data-size="compact"]) .date-picker-trigger {
+    @apply text-[0.8125rem];
+    min-block-size: var(--control-size);
+    gap: 0.4rem;
+    padding-inline: 0.5rem;
+    padding-block: 0.25rem;
+  }
+
+  .date-picker-trigger[data-empty="true"] {
+    color: var(--text-muted);
+  }
+
+  .date-picker-trigger:hover:not(:disabled):not([data-readonly="true"]):not([aria-invalid="true"]) {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .date-picker-trigger[aria-invalid="true"]:hover:not(:disabled):not([data-readonly="true"]) {
+    background: var(--bg-hover);
+  }
+
+  .date-picker-trigger:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
+  }
+
+  .date-picker-trigger:disabled,
+  .date-picker-trigger[data-readonly="true"] {
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    cursor: default;
+  }
+
+  .date-picker-trigger:disabled {
+    opacity: 0.72;
+  }
+
+  /* Surface style parity: Inset & Cards, Inset & Flat (hybrid), Flat Architectural */
+  :where(:root[data-surface="inset"]) .date-picker-trigger {
+    border-radius: 0.375rem;
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+  }
+
+  :where(:root[data-surface="inset"]) .popover.date-picker-popover {
+    border-radius: 0.5rem;
+  }
+
+  :where(:root[data-surface="hybrid"]) .date-picker-trigger {
+    border-radius: 0.375rem;
+    background: var(--bg-canvas);
+    border-color: var(--border-hairline);
+  }
+
+  :where(:root[data-surface="hybrid"]) .date-picker-trigger:hover:not(:disabled):not([data-readonly="true"]):not([aria-invalid="true"]) {
+    border-color: var(--border-strong);
+  }
+
+  :where(:root[data-surface="hybrid"]) .popover.date-picker-popover {
+    border-radius: 0.5rem;
+  }
+
+  :where(:root[data-surface="flat"]) .date-picker-trigger,
+  :where(:root[data-surface="flat"]) .date-picker-clear,
+  :where(:root[data-surface="flat"]) .date-picker-preset,
+  :where(:root[data-surface="flat"]) .date-picker-popover-clear {
+    border-radius: 0.25rem;
+  }
+
+  :where(:root[data-surface="flat"]) .date-picker-trigger {
+    background: var(--bg-canvas);
+    border-color: var(--border-strong);
+  }
+
+  :where(:root[data-surface="flat"]) .popover.date-picker-popover {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
+
+  /* Validation error border wins over size and surface resting borders. */
+  .date-picker-trigger[aria-invalid="true"] {
+    border-color: var(--status-err);
+  }
+
+  .date-picker-trigger[aria-invalid="true"]:focus-visible {
+    outline-color: var(--status-err);
+  }
+
+  .date-picker-icon {
+    flex: none;
+    color: var(--text-muted);
+  }
+
+  .date-picker-trigger:hover:not(:disabled):not([data-readonly="true"]) .date-picker-icon,
+  .date-picker-trigger[data-popup-open] .date-picker-icon {
+    color: var(--text-secondary);
+  }
+
+  .date-picker-value {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .date-picker-clear {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    inline-size: var(--control-size);
+    block-size: var(--control-size);
+    border-radius: 0.375rem;
+    color: var(--text-muted);
+  }
+
+  :where(.date-picker[data-size="compact"]) .date-picker-clear {
+    inline-size: 1.75rem;
+    block-size: 1.75rem;
+    border-radius: 0.3rem;
+  }
+
+  .date-picker-clear:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .date-picker-error {
+    margin: 0;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    color: var(--status-err);
+  }
+
+  .popover.date-picker-popover {
+    inline-size: min(17rem, calc(100vw - 1rem));
+    padding: 0.75rem;
+    gap: 0.5rem;
+  }
+
+  .date-picker-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    min-inline-size: 0;
+  }
+
+  .date-picker-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.375rem;
+  }
+
+  .date-picker-preset {
+    padding-inline: 0.5rem;
+    padding-block: 0.25rem;
+    font-size: 0.75rem;
+    min-block-size: 1.75rem;
+  }
+
+  .date-picker-preset[aria-pressed="true"] {
+    background: var(--selection-bg);
+    border-color: var(--selection-border);
+    color: var(--accent-text);
+  }
+
+  .date-picker-popover-clear {
+    justify-content: center;
+    inline-size: 100%;
+    margin-block-start: 0.125rem;
+    padding-block: 0.375rem;
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0.375rem;
+  }
+
+  .date-picker-popover-clear:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  @media (pointer: coarse) {
+    .date-picker-trigger {
+      min-block-size: var(--control-size);
+      font-size: max(1rem, 1em);
+    }
+
+    :where(.date-picker[data-size="compact"]) .date-picker-clear {
+      inline-size: var(--control-size);
+      block-size: var(--control-size);
+    }
+
+    .date-picker-preset {
+      min-block-size: 2.25rem;
+      padding-inline: 0.625rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .date-picker-trigger {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .date-picker-trigger {
+      border-color: ButtonBorder;
+    }
+
+    .date-picker-trigger:disabled,
+    .date-picker-trigger[data-readonly="true"] {
+      color: GrayText;
+      border-color: GrayText;
+      opacity: 1;
+    }
+
+    .date-picker-trigger[aria-invalid="true"] {
+      border-color: Mark;
+      outline: 1px solid Mark;
+    }
+
+    .date-picker-preset[aria-pressed="true"] {
+      border-color: Highlight;
+      color: Highlight;
+    }
+  }
+}

@@ -10,9 +10,8 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
 } from 'react';
-import '../calendar/mini-month.css';
 import { addDays, addMonths, type TimeFormat, type WeekStart } from '../calendar/dates';
-import { MiniMonth } from '../calendar/mini-month';
+import { MiniMonth } from '../components/ui/mini-month';
 import { parseClockTime, startSuggestions } from '../calendar/quick-time';
 import {
   formatWeekdayDate,
