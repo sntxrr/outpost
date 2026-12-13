@@ -7,6 +7,7 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -72,6 +73,7 @@ export const regularUser = { email: 'user@example.test', password: 'outpost smok
 
 export const test = base.extend<{
   origin: string; httpsProxy: boolean; dataDir: string; driveSeed: DriveSeed | null; preSeedAdmin: boolean;
+  extraEnv: Record<string, string> | null;
   driveArchiveMaxEntries: number | null; managedStorageSlug: string | null;
   driveMaxSimpleUploadBytes: number | null; driveTUSChunkBytes: number | null;
   fakeMailSMTPMaxMessageBytes: number | null; fakeMailSMTPAllowNoAuth: boolean; fakeMail: FakeMailServer;
@@ -82,6 +84,7 @@ export const test = base.extend<{
   oidcProvider: [false, { option: true }],
   driveSeed: [null, { option: true }],
   preSeedAdmin: [false, { option: true }],
+  extraEnv: [null, { option: true }],
   driveArchiveMaxEntries: [null, { option: true }],
   managedStorageSlug: [null, { option: true }],
   driveMaxSimpleUploadBytes: [null, { option: true }],
@@ -105,7 +108,7 @@ export const test = base.extend<{
       await provider.close();
     }
   },
-  origin: async ({ httpsProxy, dataDir, driveSeed, preSeedAdmin, driveArchiveMaxEntries, managedStorageSlug, driveMaxSimpleUploadBytes, driveTUSChunkBytes, idp }, use, testInfo) => {
+  origin: async ({ httpsProxy, dataDir, driveSeed, preSeedAdmin, extraEnv, driveArchiveMaxEntries, managedStorageSlug, driveMaxSimpleUploadBytes, driveTUSChunkBytes, idp }, use, testInfo) => {
     const proxy = httpsProxy ? await startHTTPSProxy(dataDir) : null;
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OUTPOST_')));
@@ -138,6 +141,7 @@ export const test = base.extend<{
           ...(managedStorageSlug ? { OUTPOST_WORKSPACE_LOCAL_ROOTS: JSON.stringify({ [managedStorageSlug]: '' }) } : {}),
           ...(driveMaxSimpleUploadBytes === null ? {} : { OUTPOST_DRIVE_MAX_SIMPLE_UPLOAD_BYTES: String(driveMaxSimpleUploadBytes) }),
           ...(driveTUSChunkBytes === null ? {} : { OUTPOST_DRIVE_TUS_CHUNK_BYTES: String(driveTUSChunkBytes) }),
+          ...(extraEnv ?? {}),
           // Go on Linux reads trusted roots from here, so the Instance trusts the fake provider.
           ...(idp ? { SSL_CERT_FILE: idp.certPath } : {}),
         },
@@ -680,6 +684,17 @@ export async function setPreferences(context: BrowserContext, origin: string, pr
     headers: { Origin: origin },
   });
   await expect(response).toBeOK();
+}
+
+/** Ages every session's step-up timestamp past the 15-minute window so sensitive actions prompt for re-authentication. */
+export function expireStepUp(dataDir: string) {
+  const database = new DatabaseSync(join(dataDir, 'outpost.db'));
+  try {
+    database.exec('PRAGMA busy_timeout = 5000');
+    database.prepare('UPDATE sessions SET step_up_at = ?').run(new Date(Date.now() - 16 * 60_000).toISOString());
+  } finally {
+    database.close();
+  }
 }
 
 /** An RFC 3339 time, to the second, the given number of hours ago. */
