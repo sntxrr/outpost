@@ -7,6 +7,7 @@
  * `internal/drive/search_query.go`, `internal/drive/notes_search.go`,
  * `internal/tasks/search_query.go`).
  */
+import { foldTagPrefix, normalizeCanonicalTag } from '../lib/tags';
 import type { SearchPillar } from './search-entries';
 
 export interface SearchLexeme {
@@ -62,6 +63,23 @@ export interface SearchMailAccount {
   email: string;
 }
 
+export interface SearchTagSuggestion {
+  path: string;
+  count: number;
+  note_count?: number;
+  task_count?: number;
+  drive_count?: number;
+}
+
+export interface ActiveTagQuery {
+  /** Raw prefix typed after `#` or `tag:` (empty string for bare `#`, `-#`, `tag:`, `-tag:`). */
+  prefix: string;
+  negated: boolean;
+  trigger: 'hash' | 'operator';
+  replaceStart: number;
+  replaceEnd: number;
+}
+
 export interface AppScopeSpec {
   pillar: SearchPillar;
   /** Canonical lowercase value after `in:`, e.g. `email`, `calendar`. */
@@ -112,6 +130,8 @@ export interface OperatorSuggestion {
   pillar: SearchPillar;
   /** When set, selecting this suggestion converts the token into a Pillar scope pill rather than keeping it as query text. */
   scopePillar?: SearchPillar;
+  /** True when this suggestion comes from live `#tag` / `tag:` autocomplete. */
+  isTag?: boolean;
 }
 
 export interface OperatorSuggestionsResult {
@@ -431,8 +451,8 @@ export const OPERATOR_SPECS: readonly OperatorKeySpec[] = [
     key: 'tag',
     description: 'Filter by #tag',
     placeholder: 'tag',
-    pillars: ['notes', 'tasks'],
-    negatablePillars: ['notes', 'tasks'],
+    pillars: ['notes', 'tasks', 'drive'],
+    negatablePillars: ['notes', 'tasks', 'drive'],
   },
   {
     key: 'column',
@@ -505,6 +525,7 @@ const STARTERS_BY_PILLAR: Partial<Record<SearchPillar, readonly {
     { label: 'type:markdown', insertText: 'type:markdown ', description: 'Markdown files', complete: true },
     { label: 'ext:', insertText: 'ext:', description: 'File extension (e.g. pdf, txt)', complete: false },
     { label: 'folder:', insertText: 'folder:', description: 'Folder path', complete: false },
+    { label: 'tag:', insertText: 'tag:', description: 'Filter by #tag', complete: false },
     { label: 'is:starred', insertText: 'is:starred ', description: 'Starred Drive items', complete: true },
     { label: 'include:hidden', insertText: 'include:hidden ', description: 'Include hidden dotfiles', complete: true },
     { label: 'in:trash', insertText: 'in:trash ', description: 'Search items in Trash', complete: true },
@@ -640,8 +661,32 @@ function normalizeFolderPath(raw: string): string {
     .join('/');
 }
 
+const TAG_PILLARS: readonly SearchPillar[] = ['notes', 'tasks', 'drive'];
+const ACTIVE_TAG_PREFIX_RE = /^[\p{L}\p{M}\p{N}_-]+(?:\/[\p{L}\p{M}\p{N}_-]*)*$/u;
+
 function classifyOperator(lex: SearchLexeme, options?: ParseOperatorOptions): ParsedOperator | null {
   if (lex.quoted) return null;
+
+  // Bare `#tag` / `-#tag` shorthand mirroring Go `notemeta.ParseSearchTagShorthand`.
+  if (lex.text.startsWith('#')) {
+    const body = lex.text.slice(1);
+    if (!body || body.startsWith('#') || body.trim() !== body) return null;
+    const normalized = normalizeCanonicalTag(body);
+    if (!normalized) return null;
+    return {
+      raw: lex.raw,
+      key: 'tag',
+      value: body,
+      canonicalValue: normalized,
+      quoted: false,
+      negated: lex.negated,
+      start: lex.start,
+      end: lex.end,
+      pillars: TAG_PILLARS,
+      exclusivePillar: undefined,
+    };
+  }
+
   const split = splitOperatorToken(lex.text);
   if (!split) return null;
 
@@ -759,8 +804,9 @@ function classifyOperator(lex: SearchLexeme, options?: ParseOperatorOptions): Pa
       return make(trimmed, ['mail', 'drive', 'notes']);
     }
     case 'tag': {
-      const tag = trimmed.replace(/^#+/, '').toLowerCase();
-      return tag ? make(tag, ['notes', 'tasks']) : null;
+      if (trimmed.startsWith('##')) return null;
+      const normalized = normalizeCanonicalTag(trimmed);
+      return normalized ? make(normalized, TAG_PILLARS) : null;
     }
     default:
       return null;
@@ -773,6 +819,9 @@ function classifyIncompleteKeyPillars(
   options?: ParseOperatorOptions,
 ): readonly SearchPillar[] | null {
   if (lex.quoted) return null;
+  if (lex.text === '#') {
+    return TAG_PILLARS;
+  }
   const colon = lex.text.indexOf(':');
   if (colon <= 0) return null;
   const key = lex.text.slice(0, colon).toLowerCase();
@@ -897,6 +946,60 @@ function pickPrimaryPillar(
 }
 
 /**
+ * Detects whether the active trailing token in `raw` is a live `#`, `-#`, `tag:`,
+ * or `-tag:` query eligible for async tag autocomplete from `GET /api/v1/tags`.
+ */
+export function getActiveTagQuery(
+  raw: string,
+  options: {
+    searchablePillars: readonly SearchPillar[];
+    scope?: SearchPillar;
+  },
+): ActiveTagQuery | null {
+  const { searchablePillars, scope } = options;
+  const enabledTagPillars = TAG_PILLARS.filter((p) => searchablePillars.includes(p));
+  if (enabledTagPillars.length === 0) return null;
+  if (scope && !enabledTagPillars.includes(scope)) return null;
+  if (raw.trim() === '' || /\s$/.test(raw)) return null;
+
+  const tokens = lexSearchTokens(raw);
+  const last = tokens.at(-1);
+  if (!last || last.quoted) return null;
+
+  const colon = last.text.indexOf(':');
+  if (colon > 0) {
+    const key = last.text.slice(0, colon).toLowerCase();
+    if (key !== 'tag') return null;
+    const rawVal = last.text.slice(colon + 1);
+    if (rawVal.includes('"') || rawVal.startsWith('##')) return null;
+    const prefix = rawVal.startsWith('#') ? rawVal.slice(1) : rawVal;
+    if (prefix !== '' && !ACTIVE_TAG_PREFIX_RE.test(prefix)) return null;
+    return {
+      prefix,
+      negated: last.negated,
+      trigger: 'operator',
+      replaceStart: last.start,
+      replaceEnd: last.end,
+    };
+  }
+
+  if (last.text.startsWith('#')) {
+    const body = last.text.slice(1);
+    if (body.startsWith('#')) return null;
+    if (body !== '' && !ACTIVE_TAG_PREFIX_RE.test(body)) return null;
+    return {
+      prefix: body,
+      negated: last.negated,
+      trigger: 'hash',
+      replaceStart: last.start,
+      replaceEnd: last.end,
+    };
+  }
+
+  return null;
+}
+
+/**
  * Returns inline operator autocomplete suggestions for the current input string.
  */
 export function getOperatorSuggestions(
@@ -906,9 +1009,11 @@ export function getOperatorSuggestions(
     scope?: SearchPillar;
     activePillar?: SearchPillar;
     mailAccounts?: readonly SearchMailAccount[];
+    tagSuggestions?: readonly SearchTagSuggestion[];
+    excludeTagKeys?: ReadonlySet<string>;
   },
 ): OperatorSuggestionsResult {
-  const { searchablePillars, scope, activePillar, mailAccounts } = options;
+  const { searchablePillars, scope, activePillar, mailAccounts, tagSuggestions, excludeTagKeys } = options;
   const enabledSet = new Set(searchablePillars);
 
   const pillarAllowed = (pillars: readonly SearchPillar[]) => {
@@ -945,6 +1050,64 @@ export function getOperatorSuggestions(
   // If the user just typed trailing whitespace, the previous token is finished.
   if (/\s$/.test(raw)) {
     return { mode: 'none', suggestions: [] };
+  }
+
+  // 1b. Live tag autocomplete for `#`, `-#`, `tag:`, `-tag:` backed by `GET /api/v1/tags`.
+  const activeTag = getActiveTagQuery(raw, { searchablePillars, scope });
+  if (activeTag) {
+    if (!tagSuggestions || tagSuggestions.length === 0) {
+      return { mode: 'none', suggestions: [] };
+    }
+    const foldedPrefix = foldTagPrefix(activeTag.prefix);
+    const prefixSign = activeTag.negated ? '-' : '';
+    const supportedTagPillars = TAG_PILLARS.filter((p) => enabledSet.has(p));
+    const primary = pickPrimaryPillar(supportedTagPillars, scope, activePillar);
+
+    const matched = tagSuggestions.filter((item) => {
+      const dedupeKey = `${prefixSign}tag:${item.path}`;
+      if (excludeTagKeys?.has(dedupeKey)) return false;
+      if (foldedPrefix === '') return true;
+      return item.path === foldedPrefix
+        || item.path.startsWith(foldedPrefix)
+        || item.path.includes(`/${foldedPrefix}`);
+    });
+
+    if (matched.length === 0) {
+      return { mode: 'none', suggestions: [] };
+    }
+
+    const toSuggestion = (item: SearchTagSuggestion): OperatorSuggestion => {
+      const token = `${prefixSign}#${item.path}`;
+      const countText = item.count === 1 ? '1 item' : `${item.count} items`;
+      return {
+        id: `op-tag-${token}`,
+        label: token,
+        description: activeTag.negated ? `Exclude tag · ${countText}` : `Tag · ${countText}`,
+        insertText: `${token} `,
+        replaceStart: activeTag.replaceStart,
+        replaceEnd: activeTag.replaceEnd,
+        complete: true,
+        pillar: primary,
+        isTag: true,
+      };
+    };
+
+    const hasExactMatch = foldedPrefix !== '' && matched.some((item) => item.path === foldedPrefix);
+    if (hasExactMatch) {
+      const longer = matched.filter((item) => item.path !== foldedPrefix);
+      if (longer.length === 0) {
+        return { mode: 'none', suggestions: [] };
+      }
+      return {
+        mode: 'key',
+        suggestions: longer.map(toSuggestion),
+      };
+    }
+
+    return {
+      mode: 'value',
+      suggestions: matched.map(toSuggestion),
+    };
   }
 
   const tokens = lexSearchTokens(raw);
@@ -1279,6 +1442,9 @@ export function canonicalizeFilterToken(op: ParsedOperator): string {
   if (op.key === 'has') {
     return op.negated ? '-has:attachments' : 'has:attachments';
   }
+  if (op.key === 'tag') {
+    return `${op.negated ? '-' : ''}#${op.canonicalValue}`;
+  }
   return op.raw;
 }
 
@@ -1445,6 +1611,9 @@ export function stripPillarExclusiveOperators(
 /** Formats any parsed operator as a unified lowercase no-space pill label (preserving non-ASCII casing). */
 export function formatOperatorChipLabel(op: ParsedOperator, _pillar?: SearchPillar): string {
   const prefix = op.negated ? '-' : '';
+  if (op.key === 'tag') {
+    return `${prefix}#${op.canonicalValue}`;
+  }
   const value = /^[\x00-\x7f]*$/.test(op.value) ? op.canonicalValue.toLowerCase() : op.value;
   const formatted = /\s/.test(value) ? `"${value}"` : value;
   return `${prefix}${op.key}:${formatted}`;

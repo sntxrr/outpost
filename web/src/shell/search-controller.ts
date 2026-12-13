@@ -24,6 +24,8 @@ import {
   buildFilterPills,
   extractOperatorTokens,
   filterOutPillarExclusiveTokens,
+  filterPillDedupeKey,
+  getActiveTagQuery,
   getOperatorSuggestions,
   matchLeadingAppScope,
   matchTrailingOperatorToken,
@@ -31,10 +33,12 @@ import {
   removeOperatorToken,
   stripPillarExclusiveOperators,
   toggleOperatorToken,
+  type ActiveTagQuery,
   type OperatorSuggestion,
   type ParsedOperator,
   type SearchFilterPill,
   type SearchMailAccount,
+  type SearchTagSuggestion,
 } from './search-operators';
 
 export const SEARCH_DEBOUNCE_MS = 180;
@@ -46,6 +50,7 @@ export interface SearchControllerEnvironment {
   capabilitiesLoaded: boolean;
   searchablePillars: readonly SearchPillar[];
   mailAccounts?: readonly SearchMailAccount[];
+  tagSuggestions?: readonly SearchTagSuggestion[];
   isPhoneViewport: () => boolean;
 }
 
@@ -106,6 +111,7 @@ export interface SearchControllerState {
   pillarUrlQuery: string;
   pillarResultsOpen: boolean;
   parsed: ParsedSearchQuery;
+  activeTagQuery: ActiveTagQuery | null;
   operatorSuggestions: { mode: 'none' | 'starter' | 'key' | 'value'; suggestions: OperatorSuggestion[] };
   bareOperatorOnly: boolean;
   incompleteValueOnly: boolean;
@@ -133,9 +139,44 @@ function composeSearchQuery(filters: readonly string[], search: string): string 
   return trimmed ? `${filters.join(' ')} ${trimmed}` : filters.join(' ');
 }
 
+function computeActiveTagQuery(
+  search: string,
+  filters: readonly string[],
+  parsed: ParsedSearchQuery,
+  env: SearchControllerEnvironment,
+): ActiveTagQuery | null {
+  if (parsed.commandsOnly || parsed.createMode || env.searchablePillars.length === 0) {
+    return null;
+  }
+  const leadingSpaces = filters.length === 0 ? search.length - parsed.term.length : 0;
+  const prefixOffset = filters.length === 0 && parsed.typedPillar ? leadingSpaces + parsed.typedPillar.length + 1 : 0;
+  const slice = prefixOffset > 0 ? search.slice(prefixOffset) : search;
+  const raw = getActiveTagQuery(slice, {
+    searchablePillars: env.searchablePillars,
+    scope: parsed.effectiveScope,
+  });
+  if (!raw) return null;
+  return prefixOffset > 0
+    ? { ...raw, replaceStart: raw.replaceStart + prefixOffset, replaceEnd: raw.replaceEnd + prefixOffset }
+    : raw;
+}
+
+function collectCommittedTagKeys(
+  filterPills: readonly SearchFilterPill[],
+): ReadonlySet<string> | undefined {
+  const keys = new Set<string>();
+  for (const pill of filterPills) {
+    if (pill.operator.key === 'tag') {
+      keys.add(filterPillDedupeKey(pill.operator));
+    }
+  }
+  return keys.size > 0 ? keys : undefined;
+}
+
 function computeOperatorSuggestions(
   search: string,
   filters: readonly string[],
+  filterPills: readonly SearchFilterPill[],
   parsed: ParsedSearchQuery,
   env: SearchControllerEnvironment,
 ): { mode: 'none' | 'starter' | 'key' | 'value'; suggestions: OperatorSuggestion[] } {
@@ -154,6 +195,8 @@ function computeOperatorSuggestions(
     scope: parsed.effectiveScope,
     activePillar: env.activePillar,
     mailAccounts: env.mailAccounts,
+    tagSuggestions: env.tagSuggestions,
+    excludeTagKeys: collectCommittedTagKeys(filterPills),
   });
   if (prefixOffset === 0 || raw.suggestions.length === 0) return raw;
   return {
@@ -191,7 +234,7 @@ export class SearchController {
   private listeners = new Set<() => void>();
 
   constructor(initialEnv: SearchControllerEnvironment, host: SearchControllerHost) {
-    this.env = initialEnv;
+    this.env = { ...initialEnv };
     this.host = host;
     const { pillarUrlQuery, pillarResultsOpen } = this.readPillarUrl(initialEnv);
     this.pillarUrlQuery = pillarUrlQuery;
@@ -240,7 +283,7 @@ export class SearchController {
     const { pillarUrlQuery, pillarResultsOpen } = this.readPillarUrl(nextEnv);
     const prev = this.lastSynced;
 
-    this.env = nextEnv;
+    this.env = { ...nextEnv };
     this.pillarUrlQuery = pillarUrlQuery;
     this.pillarResultsOpen = pillarResultsOpen;
 
@@ -303,6 +346,7 @@ export class SearchController {
       || prevEnv.capabilitiesLoaded !== nextEnv.capabilitiesLoaded
       || !sameStringList(prevEnv.searchablePillars, nextEnv.searchablePillars)
       || !sameMailAccounts(prevEnv.mailAccounts, nextEnv.mailAccounts)
+      || !sameTagSuggestions(prevEnv.tagSuggestions, nextEnv.tagSuggestions)
       || prevEnv.routeParams?.noteId !== nextEnv.routeParams?.noteId
       || this.snapshot.pillarUrlQuery !== pillarUrlQuery
       || this.snapshot.pillarResultsOpen !== pillarResultsOpen;
@@ -377,7 +421,13 @@ export class SearchController {
     const pillsChanged = nextScope !== this.core.scope || !sameStringList(nextFilters, this.core.filters);
     const fullQuery = composeSearchQuery(nextFilters, nextText);
     const nextParsed = parseSearchQuery(fullQuery, this.env.searchablePillars, nextScope, this.env.mailAccounts);
-    const nextSuggestions = computeOperatorSuggestions(nextText, nextFilters, nextParsed, this.env);
+    const nextFilterPills = buildFilterPills(nextFilters, this.env.searchablePillars, {
+      mailAccounts: this.env.mailAccounts,
+      scope: nextParsed.effectiveScope,
+      acceptAnyMailInAccount: nextParsed.effectiveScope === 'mail',
+    });
+    const nextActiveTagQuery = computeActiveTagQuery(nextText, nextFilters, nextParsed, this.env);
+    const nextSuggestions = computeOperatorSuggestions(nextText, nextFilters, nextFilterPills, nextParsed, this.env);
 
     const canLiveRefine = Boolean(
       this.env.activePillar
@@ -386,8 +436,10 @@ export class SearchController {
       && !nextParsed.createMode
       && nextParsed.effectiveScope === this.env.activePillar,
     );
+    const shouldOpenLiveTagAutocomplete = nextActiveTagQuery !== null
+      && (nextActiveTagQuery.prefix === '' || !/^\d+$/.test(nextActiveTagQuery.prefix));
     if (canLiveRefine && (!this.core.open || this.liveAutocomplete) && this.env.activePillar) {
-      if (nextSuggestions.mode === 'value') {
+      if (nextSuggestions.mode === 'value' || shouldOpenLiveTagAutocomplete) {
         this.liveAutocomplete = true;
         this.patchCore({ scope: nextScope, filters: nextFilters, search: nextText, open: true });
         this.commit();
@@ -979,11 +1031,12 @@ export class SearchController {
       scope: parsed.effectiveScope,
       acceptAnyMailInAccount: parsed.effectiveScope === 'mail',
     });
-    const operatorSuggestions = computeOperatorSuggestions(this.core.search, this.core.filters, parsed, this.env);
+    const activeTagQuery = computeActiveTagQuery(this.core.search, this.core.filters, parsed, this.env);
+    const operatorSuggestions = computeOperatorSuggestions(this.core.search, this.core.filters, filterPills, parsed, this.env);
     const bareOperatorOnly = !parsed.createMode
       && this.core.filters.length === 0
       && parsed.q !== ''
-      && /^-?[a-z]+:$/i.test(parsed.q);
+      && /^-?(?:[a-z]+:|#)$/i.test(parsed.q);
     const incompleteValueOnly = !parsed.createMode
       && this.core.filters.length === 0
       && parsed.q !== ''
@@ -1034,6 +1087,7 @@ export class SearchController {
       pillarUrlQuery: this.pillarUrlQuery,
       pillarResultsOpen: this.pillarResultsOpen,
       parsed,
+      activeTagQuery,
       operatorSuggestions,
       bareOperatorOnly,
       incompleteValueOnly,
@@ -1111,6 +1165,20 @@ function sameMailAccounts(
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i]!.id !== b[i]!.id || a[i]!.name !== b[i]!.name || a[i]!.email !== b[i]!.email) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameTagSuggestions(
+  a: readonly SearchTagSuggestion[] | undefined,
+  b: readonly SearchTagSuggestion[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.path !== b[i]!.path || a[i]!.count !== b[i]!.count) {
       return false;
     }
   }
