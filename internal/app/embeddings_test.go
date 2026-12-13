@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
@@ -566,4 +567,175 @@ func TestEmbeddingsStartupBackfillAndAdminJobsPrivacyHTTP(t *testing.T) {
 	if strings.Contains(raw, secretMarker) {
 		t.Fatalf("Admin Jobs leaked private Workspace marker %q: %s", secretMarker, raw)
 	}
+}
+
+func TestEmbeddingsStartupDBEncryptedAPIKeyHTTP(t *testing.T) {
+	t.Parallel()
+
+	const (
+		dbPlainKey    = "sk-app-startup-db-secret-998877"
+		jsonShapedKey = `{"version":1,"alg":"xchacha20poly1305","env_literal":true}`
+	)
+
+	newAuthEmbedServer := func(t *testing.T, wantAuth string) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var authedCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != wantAuth {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "unexpected authorization header")
+				return
+			}
+			var req struct {
+				Model string   `json:"model"`
+				Input []string `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			authedCalls.Add(1)
+			type datum struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			resp := struct {
+				Data []datum `json:"data"`
+			}{Data: make([]datum, len(req.Input))}
+			for i := range req.Input {
+				resp.Data[i] = datum{Index: i, Embedding: []float32{1, 2, 3, 4}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &authedCalls
+	}
+
+	seedEncryptedDB := func(t *testing.T, plainKey string, extra map[string]string) (string, string) {
+		t.Helper()
+		seed := testutil.NewTestInstance(t)
+		dataDir := seed.DataDir
+		var cipher string
+		if plainKey != "" {
+			var err error
+			cipher, err = seed.Crypto.EncryptForInstance(t.Context(), config.AIEmbeddingsAPIKeyRecordID, config.AIEmbeddingsAPIKeyKey, []byte(plainKey))
+			if err != nil {
+				t.Fatalf("EncryptForInstance: %v", err)
+			}
+			if err := seed.DB.SetOperationalSetting(t.Context(), config.AIEmbeddingsAPIKeyKey, cipher); err != nil {
+				t.Fatalf("SetOperationalSetting(api_key): %v", err)
+			}
+		}
+		for k, v := range extra {
+			if err := seed.DB.SetOperationalSetting(t.Context(), k, v); err != nil {
+				t.Fatalf("SetOperationalSetting(%s): %v", k, err)
+			}
+		}
+		seed.Server.Close()
+		if err := seed.Instance.Close(); err != nil {
+			t.Fatalf("close seed instance: %v", err)
+		}
+		return dataDir, cipher
+	}
+
+	t.Run("decrypts DB-sourced encrypted api_key at startup and uses plaintext Bearer token", func(t *testing.T) {
+		t.Parallel()
+		srv, calls := newAuthEmbedServer(t, "Bearer "+dbPlainKey)
+		dataDir, cipher := seedEncryptedDB(t, dbPlainKey, map[string]string{
+			config.AIEmbeddingsURLKey:   srv.URL,
+			config.AIEmbeddingsModelKey: "db-startup-model",
+		})
+
+		backfillOpt, waitBackfill := waitStartupBackfillOption(t)
+		ti := testutil.NewTestInstance(t,
+			testutil.WithDataDir(dataDir),
+			backfillOpt,
+		)
+		waitBackfill()
+
+		if calls.Load() == 0 {
+			t.Fatal("expected authenticated /v1/embeddings calls during startup backfill")
+		}
+		if got := ti.Instance.Config().AI.Embeddings.APIKey; got != cipher {
+			t.Fatalf("in-memory Config should keep encrypted ciphertext, got %q", got)
+		}
+		if logs := ti.Logs.String(); strings.Contains(logs, dbPlainKey) || strings.Contains(logs, cipher) {
+			t.Fatalf("startup logs leaked API key secret:\n%s", logs)
+		}
+	})
+
+	t.Run("never sends DB-stored api_key when env overrides ai.embeddings.url", func(t *testing.T) {
+		t.Parallel()
+		envSrv, calls := newAuthEmbedServer(t, "")
+		dataDir, _ := seedEncryptedDB(t, dbPlainKey, map[string]string{
+			config.AIEmbeddingsURLKey:   "https://db-only.example.test",
+			config.AIEmbeddingsModelKey: "db-model",
+		})
+
+		backfillOpt, waitBackfill := waitStartupBackfillOption(t)
+		_ = testutil.NewTestInstance(t,
+			testutil.WithDataDir(dataDir),
+			testutil.WithEnv(map[string]string{
+				"OUTPOST_AI_EMBEDDINGS_URL":   envSrv.URL,
+				"OUTPOST_AI_EMBEDDINGS_MODEL": "env-override-model",
+			}),
+			backfillOpt,
+		)
+		waitBackfill()
+
+		if calls.Load() == 0 {
+			t.Fatal("expected unauthenticated /v1/embeddings call against env-overridden URL")
+		}
+	})
+
+	t.Run("leaves env-sourced envelope-shaped api_key untouched", func(t *testing.T) {
+		t.Parallel()
+		srv, calls := newAuthEmbedServer(t, "Bearer "+jsonShapedKey)
+		backfillOpt, waitBackfill := waitStartupBackfillOption(t)
+		_ = testutil.NewTestInstance(t,
+			testutil.WithEnv(map[string]string{
+				"OUTPOST_AI_EMBEDDINGS_URL":     srv.URL,
+				"OUTPOST_AI_EMBEDDINGS_MODEL":   "env-literal-model",
+				"OUTPOST_AI_EMBEDDINGS_API_KEY": jsonShapedKey,
+			}),
+			backfillOpt,
+		)
+		waitBackfill()
+
+		if calls.Load() == 0 {
+			t.Fatal("expected /v1/embeddings call with literal env api_key")
+		}
+	})
+
+	t.Run("degrades gracefully to disabled embeddings when DB-sourced api_key ciphertext is corrupt", func(t *testing.T) {
+		t.Parallel()
+		var dials atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			dials.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		dataDir, _ := seedEncryptedDB(t, "", map[string]string{
+			config.AIEmbeddingsURLKey:    srv.URL,
+			config.AIEmbeddingsModelKey:  "corrupt-key-model",
+			config.AIEmbeddingsAPIKeyKey: "not-a-valid-envelope",
+		})
+
+		ti := testutil.NewTestInstance(t, testutil.WithDataDir(dataDir))
+		if ti.Embeddings.Enabled() {
+			t.Fatal("expected embeddings service to degrade to disabled when DB api_key cannot be decrypted")
+		}
+		rs, err := ti.Embeddings.Store().GetRuntimeState(t.Context())
+		if err != nil || rs.Enabled {
+			t.Fatalf("runtime state = (%+v, %v), want enabled=false", rs, err)
+		}
+		if dials.Load() != 0 {
+			t.Fatalf("endpoint dialed %d times on corrupt DB api_key, want 0", dials.Load())
+		}
+		if logs := ti.Logs.String(); !strings.Contains(logs, "failed to decrypt stored ai.embeddings.api_key") {
+			t.Fatalf("startup logs missing decrypt degradation error:\n%s", logs)
+		}
+	})
 }

@@ -26,6 +26,8 @@ type RecoveryResult struct {
 	OIDCClientSecret bool `json:"oidc_client_secret_removed"`
 	// SMTPPassword reports whether a stored outbound SMTP password was removed.
 	SMTPPassword bool `json:"smtp_password_removed,omitempty"`
+	// AIEmbeddingsAPIKey reports whether a stored external embeddings API key was removed.
+	AIEmbeddingsAPIKey bool `json:"ai_embeddings_api_key_removed,omitempty"`
 	// SyncOAuthClientSecrets counts provider OAuth application secrets removed.
 	SyncOAuthClientSecrets int64 `json:"sync_oauth_client_secrets_removed,omitempty"`
 	// MailAccounts counts Mail Accounts whose unreadable credentials were cleared.
@@ -76,6 +78,14 @@ func ResetUnreadableOffline(ctx context.Context, store *db.Store, ring *KeyRing)
 					return err
 				}
 				result.SMTPPassword = smtpRemoved > 0
+				if aiKeyRow, err := q.GetSetting(ctx, config.AIEmbeddingsAPIKeyKey); err == nil && aiKeyRow.Value != "" {
+					if err := q.DeleteSetting(ctx, config.AIEmbeddingsAPIKeyKey); err != nil {
+						return err
+					}
+					result.AIEmbeddingsAPIKey = true
+				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 				// An Admin enters provider OAuth client secrets again.
 				result.SyncOAuthClientSecrets, err = q.ClearSyncOAuthClientSecrets(ctx)
 				if err != nil {

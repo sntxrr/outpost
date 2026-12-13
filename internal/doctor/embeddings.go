@@ -16,6 +16,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/aihelper"
 	"github.com/tumbleweedlabs/outpost/internal/config"
+	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
@@ -30,6 +31,7 @@ func checkEmbeddings(
 	ctx context.Context,
 	cfg *config.Config,
 	store *db.Store,
+	cryptoSvc *crypto.Service,
 	schemaCurrent bool,
 	goos string,
 	lookPathFn system.LookPathFunc,
@@ -61,7 +63,7 @@ func checkEmbeddings(
 	case config.AIEmbeddingsBuiltIn:
 		return checkBuiltInEmbeddings(cfg, goos, lookPathFn, statFn, accessFn)
 	case config.AIEmbeddingsExternal:
-		return checkExternalEmbeddings(ctx, cfg, store, schemaCurrent, embeddingsNet)
+		return checkExternalEmbeddings(ctx, cfg, store, cryptoSvc, schemaCurrent, embeddingsNet)
 	default:
 		return Check{
 			ID:      id,
@@ -193,6 +195,7 @@ func checkExternalEmbeddings(
 	ctx context.Context,
 	cfg *config.Config,
 	store *db.Store,
+	cryptoSvc *crypto.Service,
 	schemaCurrent bool,
 	embeddingsNet outbound.Network,
 ) Check {
@@ -216,6 +219,30 @@ func checkExternalEmbeddings(
 			Status:  StatusFail,
 			Message: fmt.Sprintf("External embeddings URL %s is configured without %s", rawURL, config.AIEmbeddingsModelKey),
 			Fix:     "Set OUTPOST_AI_EMBEDDINGS_MODEL (or ai.embeddings.model in outpost.toml) to the model name served by the endpoint.",
+		}
+	}
+
+	var decrypt func(recordID, purpose, encodedEnvelope string) ([]byte, error)
+	if cryptoSvc != nil {
+		decrypt = func(recordID, purpose, encodedEnvelope string) ([]byte, error) {
+			return cryptoSvc.DecryptForInstance(ctx, recordID, purpose, encodedEnvelope)
+		}
+	}
+	apiKey, decErr := cfg.ResolveAIEmbeddingsAPIKey(decrypt)
+	if decErr != nil {
+		if errors.Is(decErr, config.ErrAIEmbeddingsCryptoUnavailable) {
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("Cannot decrypt %s stored in SQLite because the Master Key or database is unavailable", config.AIEmbeddingsAPIKeyKey),
+				Fix:     "Resolve the master_key and database_integrity failures first, or override OUTPOST_AI_EMBEDDINGS_API_KEY via environment or outpost.toml.",
+			}
+		}
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Failed to decrypt %s stored in SQLite: %s", config.AIEmbeddingsAPIKeyKey, oneLine(decErr.Error())),
+			Fix:     "Verify the Master Key matches the database (check master_key) or re-save the embeddings API key in Admin settings, then re-run 'outpost doctor'.",
 		}
 	}
 
@@ -254,7 +281,7 @@ func checkExternalEmbeddings(
 	client, err := embeddings.NewClient(embeddings.ClientOptions{
 		BaseURL:            rawURL,
 		Model:              model,
-		APIKey:             cfg.AI.Embeddings.APIKey,
+		APIKey:             apiKey,
 		InteractiveTimeout: embeddingsProbeTimeout,
 		LoadPrivateOrigins: loadOrigins,
 		Network:            embeddingsNet,
@@ -263,7 +290,7 @@ func checkExternalEmbeddings(
 		return Check{
 			ID:      id,
 			Status:  StatusFail,
-			Message: fmt.Sprintf("External embeddings client configuration is invalid: %s", sanitizeEmbeddingsError(err, cfg.AI.Embeddings.APIKey)),
+			Message: fmt.Sprintf("External embeddings client configuration is invalid: %s", sanitizeEmbeddingsError(err, apiKey)),
 			Fix:     "Check OUTPOST_AI_EMBEDDINGS_URL, OUTPOST_AI_EMBEDDINGS_MODEL, and OUTPOST_AI_EMBEDDINGS_API_KEY and re-run 'outpost doctor'.",
 		}
 	}
@@ -287,7 +314,7 @@ func checkExternalEmbeddings(
 			u,
 			client.EndpointURL(),
 			model,
-			cfg.AI.Embeddings.APIKey,
+			apiKey,
 			isLoopback,
 			approvedPrivateOrigin,
 			isRemotePublic,

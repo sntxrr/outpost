@@ -20,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
+	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/doctor"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
@@ -958,4 +960,286 @@ func TestEmbeddingsCheckExternalMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func encryptAIKeyInDB(t *testing.T, fix healthyFixture, plaintext string, extraSettings map[string]string) string {
+	t.Helper()
+	ctx := t.Context()
+	store, err := db.Open(ctx, db.OpenOptions{DataDir: fix.dataDir, Clock: clock.NewFake(fix.now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ring, err := crypto.LoadKeyRingWithAutoGenerate("", fix.keyFile, fix.dataDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cryptoSvc, err := crypto.NewService(store, ring, clock.NewFake(fix.now))
+	if err != nil {
+		ring.Zeroize()
+		t.Fatal(err)
+	}
+	defer cryptoSvc.Close()
+
+	var ciphertext string
+	if plaintext != "" {
+		ciphertext, err = cryptoSvc.EncryptForInstance(ctx, config.AIEmbeddingsAPIKeyRecordID, config.AIEmbeddingsAPIKeyKey, []byte(plaintext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetOperationalSetting(ctx, config.AIEmbeddingsAPIKeyKey, ciphertext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for k, v := range extraSettings {
+		if err := store.SetOperationalSetting(ctx, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ciphertext
+}
+
+func TestEmbeddingsCheckExternalDBEncryptedAPIKey(t *testing.T) {
+	t.Parallel()
+
+	const (
+		dbPlainKey   = "sk-db-encrypted-doctor-key-42"
+		jsonShapedKey = `{"version":1,"alg":"xchacha20poly1305","literal":"env-or-toml"}`
+	)
+
+	makeServer := func(t *testing.T, wantAuth string, gotAuth *atomic.Value) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			gotAuth.Store(auth)
+			if auth != wantAuth {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "unexpected authorization header")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"index": 0, "embedding": []float32{1, 0, 0}}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	baseEnv := func(fix healthyFixture) map[string]string {
+		return map[string]string{
+			"OUTPOST_DATA_DIR":        fix.dataDir,
+			"OUTPOST_MASTER_KEY_FILE": fix.keyFile,
+			"OUTPOST_PUBLIC_URL":      "https://outpost.example.test",
+			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+		}
+	}
+
+	t.Run("decrypts DB-sourced encrypted api_key before probing without leaking secrets", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		var gotAuth atomic.Value
+		srv := makeServer(t, "Bearer "+dbPlainKey, &gotAuth)
+
+		cipher := encryptAIKeyInDB(t, fix, dbPlainKey, map[string]string{
+			config.AIEmbeddingsURLKey:   srv.URL,
+			config.AIEmbeddingsModelKey: "db-embed-model",
+		})
+
+		opts := fix.baseOpts
+		opts.Config = nil
+		opts.ConfigInput = config.Input{Env: baseEnv(fix)}
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "embeddings")
+		if c.Status != doctor.StatusPass || !report.OK {
+			t.Fatalf("embeddings = %+v (report.OK=%v), want pass", c, report.OK)
+		}
+		if got := gotAuth.Load(); got != "Bearer "+dbPlainKey {
+			t.Fatalf("server Authorization = %v, want %q", got, "Bearer "+dbPlainKey)
+		}
+
+		var jsonBuf, textBuf bytes.Buffer
+		if err := report.WriteJSON(&jsonBuf); err != nil {
+			t.Fatal(err)
+		}
+		if err := report.WriteText(&textBuf); err != nil {
+			t.Fatal(err)
+		}
+		for _, leaked := range []string{dbPlainKey, cipher} {
+			if strings.Contains(jsonBuf.String(), leaked) || strings.Contains(textBuf.String(), leaked) {
+				t.Fatalf("doctor output leaked secret %q", leaked)
+			}
+		}
+	})
+
+	t.Run("never sends DB-stored api_key to env-overridden URL", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		var gotAuth atomic.Value
+		overrideSrv := makeServer(t, "", &gotAuth)
+
+		encryptAIKeyInDB(t, fix, dbPlainKey, map[string]string{
+			config.AIEmbeddingsURLKey:   "https://db-only.example.test",
+			config.AIEmbeddingsModelKey: "db-embed-model",
+		})
+
+		env := baseEnv(fix)
+		env["OUTPOST_AI_EMBEDDINGS_URL"] = overrideSrv.URL
+		env["OUTPOST_AI_EMBEDDINGS_MODEL"] = "env-embed-model"
+
+		opts := fix.baseOpts
+		opts.Config = nil
+		opts.ConfigInput = config.Input{Env: env}
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "embeddings")
+		if c.Status != doctor.StatusPass || !report.OK {
+			t.Fatalf("embeddings = %+v (report.OK=%v), want pass", c, report.OK)
+		}
+		if got := gotAuth.Load(); got != "" {
+			t.Fatalf("env-overridden URL received Authorization = %q, want empty (DB api_key must never be sent)", got)
+		}
+	})
+
+	t.Run("never sends DB-stored api_key to toml-overridden URL", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		var gotAuth atomic.Value
+		overrideSrv := makeServer(t, "", &gotAuth)
+
+		encryptAIKeyInDB(t, fix, dbPlainKey, map[string]string{
+			config.AIEmbeddingsURLKey:   "https://db-only.example.test",
+			config.AIEmbeddingsModelKey: "db-embed-model",
+		})
+
+		opts := fix.baseOpts
+		opts.Config = nil
+		opts.ConfigInput = config.Input{
+			Env: baseEnv(fix),
+			TOMLBytes: []byte(
+				"[ai.embeddings]\n" +
+					`url = "` + overrideSrv.URL + `"` + "\n" +
+					`model = "toml-embed-model"` + "\n",
+			),
+		}
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "embeddings")
+		if c.Status != doctor.StatusPass || !report.OK {
+			t.Fatalf("embeddings = %+v (report.OK=%v), want pass", c, report.OK)
+		}
+		if got := gotAuth.Load(); got != "" {
+			t.Fatalf("toml-overridden URL received Authorization = %q, want empty (DB api_key must never be sent)", got)
+		}
+	})
+
+	t.Run("leaves env and toml api_key untouched even when envelope-shaped", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"env", "toml"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				fix := newHealthyFixture(t)
+				var gotAuth atomic.Value
+				srv := makeServer(t, "Bearer "+jsonShapedKey, &gotAuth)
+
+				opts := fix.baseOpts
+				opts.Config = nil
+				if mode == "env" {
+					env := baseEnv(fix)
+					env["OUTPOST_AI_EMBEDDINGS_URL"] = srv.URL
+					env["OUTPOST_AI_EMBEDDINGS_MODEL"] = "literal-model"
+					env["OUTPOST_AI_EMBEDDINGS_API_KEY"] = jsonShapedKey
+					opts.ConfigInput = config.Input{Env: env}
+				} else {
+					opts.ConfigInput = config.Input{
+						Env: baseEnv(fix),
+						TOMLBytes: []byte(
+							"[ai.embeddings]\n" +
+								`url = "` + srv.URL + `"` + "\n" +
+								`model = "literal-model"` + "\n" +
+								`api_key = '` + jsonShapedKey + `'` + "\n",
+						),
+					}
+				}
+
+				report := doctor.Run(t.Context(), opts)
+				c := findCheck(t, report, "embeddings")
+				if c.Status != doctor.StatusPass || !report.OK {
+					t.Fatalf("embeddings = %+v (report.OK=%v), want pass", c, report.OK)
+				}
+				if got := gotAuth.Load(); got != "Bearer "+jsonShapedKey {
+					t.Fatalf("%s Authorization = %v, want %q", mode, got, "Bearer "+jsonShapedKey)
+				}
+			})
+		}
+	})
+
+	t.Run("corrupt DB api_key ciphertext fails check without dialing", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		var dials atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			dials.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		encryptAIKeyInDB(t, fix, "", map[string]string{
+			config.AIEmbeddingsURLKey:    srv.URL,
+			config.AIEmbeddingsModelKey:  "db-embed-model",
+			config.AIEmbeddingsAPIKeyKey: "not-a-valid-envelope",
+		})
+
+		opts := fix.baseOpts
+		opts.Config = nil
+		opts.ConfigInput = config.Input{Env: baseEnv(fix)}
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "embeddings")
+		if c.Status != doctor.StatusFail || report.OK {
+			t.Fatalf("embeddings = %+v (report.OK=%v), want fail", c, report.OK)
+		}
+		if !strings.Contains(c.Message, "Failed to decrypt") {
+			t.Errorf("message = %q, want decrypt failure", c.Message)
+		}
+		if dials.Load() != 0 {
+			t.Fatalf("endpoint dialed %d times on decrypt failure, want 0", dials.Load())
+		}
+	})
+
+	t.Run("missing Master Key fails DB api_key decryption without dialing", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		var dials atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			dials.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		encryptAIKeyInDB(t, fix, dbPlainKey, map[string]string{
+			config.AIEmbeddingsURLKey:   srv.URL,
+			config.AIEmbeddingsModelKey: "db-embed-model",
+		})
+
+		env := baseEnv(fix)
+		env["OUTPOST_MASTER_KEY_FILE"] = filepath.Join(t.TempDir(), "missing-master.key")
+		opts := fix.baseOpts
+		opts.Config = nil
+		opts.ConfigInput = config.Input{Env: env}
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "embeddings")
+		if c.Status != doctor.StatusFail || report.OK {
+			t.Fatalf("embeddings = %+v (report.OK=%v), want fail", c, report.OK)
+		}
+		if !strings.Contains(c.Message, "Cannot decrypt") {
+			t.Errorf("message = %q, want unavailable decrypt message", c.Message)
+		}
+		if dials.Load() != 0 {
+			t.Fatalf("endpoint dialed %d times when Master Key missing, want 0", dials.Load())
+		}
+	})
 }

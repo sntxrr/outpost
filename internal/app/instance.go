@@ -422,11 +422,24 @@ func (i *Instance) Start(ctx context.Context) error {
 	i.davHandler = davHandler
 	i.mu.Unlock()
 
+	embeddingsCfg, err := effectiveEmbeddingsConfig(ctx, cfg, cryptoSvc)
+	if err != nil {
+		// Never block Instance boot on a corrupt/unreadable DB embeddings API key:
+		// degrade gracefully to FTS5-only search so the Instance and Admin UI stay up.
+		i.logger.ErrorContext(ctx, "failed to decrypt stored ai.embeddings.api_key; starting with semantic search embeddings disabled (FTS5 keyword search remains available)",
+			"error", err,
+		)
+		embeddingsCfg = config.AIEmbeddingsSettings{}
+	}
+	embeddingsModelPath := ""
+	if embeddingsCfg.Mode() == config.AIEmbeddingsBuiltIn {
+		embeddingsModelPath = cfg.AIEmbeddingsModelPath()
+	}
 	embeddingsSvc, err := embeddings.NewService(embeddings.ServiceOptions{
 		DB:                 store,
 		Jobs:               jobsMgr,
-		Config:             cfg.AI.Embeddings,
-		ModelPath:          cfg.AIEmbeddingsModelPath(),
+		Config:             embeddingsCfg,
+		ModelPath:          embeddingsModelPath,
 		Clock:              i.clock,
 		Logger:             logging.WithSubsystem(i.logger, "embeddings"),
 		ProviderNetwork:    i.opts.ProviderNetwork,
@@ -550,6 +563,26 @@ func (i *Instance) resolveConfig(dbSettings map[string]string) (*config.Config, 
 	return config.Resolve(config.Input{
 		Env: i.opts.Env, TOMLPath: i.opts.TOMLPath, TOMLBytes: i.opts.TOMLBytes, DBSettings: dbSettings,
 	})
+}
+
+// effectiveEmbeddingsConfig returns a copy of cfg.AI.Embeddings with any
+// DB-sourced api_key decrypted under the Instance DEK, leaving env/TOML keys
+// untouched and never applying a DB-stored key when ai.embeddings.url is
+// overridden by env or outpost.toml.
+func effectiveEmbeddingsConfig(ctx context.Context, cfg *config.Config, cryptoSvc *crypto.Service) (config.AIEmbeddingsSettings, error) {
+	out := cfg.AI.Embeddings
+	var decrypt func(recordID, purpose, encodedEnvelope string) ([]byte, error)
+	if cryptoSvc != nil {
+		decrypt = func(recordID, purpose, encodedEnvelope string) ([]byte, error) {
+			return cryptoSvc.DecryptForInstance(ctx, recordID, purpose, encodedEnvelope)
+		}
+	}
+	apiKey, err := cfg.ResolveAIEmbeddingsAPIKey(decrypt)
+	if err != nil {
+		return config.AIEmbeddingsSettings{}, err
+	}
+	out.APIKey = apiKey
+	return out, nil
 }
 
 // IsReady reports whether the Instance database is open, migrated, and reachable.
