@@ -895,9 +895,15 @@ func TestDriveTagSearchShorthandCombinationSortingTrashAndBM25(t *testing.T) {
 	if inNotesPlain := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"roundtrip-only"}}); inNotesPlain.TotalCount != 0 {
 		t.Fatalf("Note Folder .md leaked into Drive drive_fts.tags plain search: %+v", inNotesPlain)
 	}
+	if inNotesNeg := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"gamma-runbook -#archived"}}); slices.Contains(hitIDs(inNotesNeg), fileMD.ID) {
+		t.Fatalf("Note Folder .md leaked into Drive negative-tag search: %+v", inNotesNeg)
+	}
 	driveTransfer(t, f, projects.ID, "move", []string{fileMD.ID})
 	if backOut := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"#roundtrip-only"}}); backOut.TotalCount != 1 || backOut.Items[0].ID != fileMD.ID {
 		t.Fatalf("expected fileMD after moving back out of Notes/, got %+v", backOut)
+	}
+	if backOutNeg := searchDrive(t, f.ti, f.aliceCookie, nil, url.Values{"q": {"gamma-runbook -#archived"}}); !slices.Contains(hitIDs(backOutNeg), fileMD.ID) {
+		t.Fatalf("expected standalone fileMD in Drive negative-tag search after leaving Notes/, got %+v", backOutNeg)
 	}
 
 	// 9. Trash lifecycle: trashing removes item from active #tag search, surfaces in in:trash #tag

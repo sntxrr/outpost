@@ -366,21 +366,86 @@ func TestTasksTagsCRUDFilterBulkAndCrossPillarSearch(t *testing.T) {
 	}, f.aliceCookie, sameOriginHeaders(f.ti))
 	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "validation_failed")
 
-	// 5. tasks_fts + Tasks search tag: / -tag: + cross-Pillar Unified Search tag: (Story 79).
-	// tag:work matches nested children work/q2 and work/ops, NOT network (even though network's description says "work/q2").
-	searchWork := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"q": {"tag:work"}})
-	gotSearchWork := taskHitRefs(searchWork)
-	slices.Sort(gotSearchWork)
-	wantSearchWork := []string{tWorkQ2.Ref, tSub.Ref}
-	slices.Sort(wantSearchWork)
-	if !slices.Equal(gotSearchWork, wantSearchWork) {
-		t.Fatalf("tasks search tag:work = %v, want %v", gotSearchWork, wantSearchWork)
+	// 5. tasks_fts + Tasks search tag:/-tag: and #tag/-#tag + sidebar OR + structured tags[] + cross-Pillar Unified Search.
+	// Both tag:work and #work match nested children work/q2 and work/ops, NOT network (even though network's description says "work/q2").
+	for _, q := range []string{"tag:work", "#Work"} {
+		searchWork := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"q": {q}})
+		gotSearchWork := taskHitRefs(searchWork)
+		slices.Sort(gotSearchWork)
+		wantSearchWork := []string{tWorkQ2.Ref, tSub.Ref}
+		slices.Sort(wantSearchWork)
+		if !slices.Equal(gotSearchWork, wantSearchWork) {
+			t.Fatalf("tasks search %q = %v, want %v", q, gotSearchWork, wantSearchWork)
+		}
+		for _, hit := range searchWork.Items {
+			switch hit.ID {
+			case tWorkQ2.ID:
+				if !slices.Equal(hit.Tags, []string{"sprint/42", "urgent", "work/q2"}) {
+					t.Fatalf("tWorkQ2 search hit tags = %v, want [sprint/42 urgent work/q2]", hit.Tags)
+				}
+			case tSub.ID:
+				if !slices.Equal(hit.Tags, []string{"work/ops"}) {
+					t.Fatalf("tSub search hit tags = %v, want [work/ops]", hit.Tags)
+				}
+			}
+		}
 	}
 
-	// -tag:work excludes work/* tasks.
-	searchSprintNotWork := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"q": {"tag:sprint -tag:work"}})
-	if len(searchSprintNotWork.Items) != 1 || searchSprintNotWork.Items[0].ID != tHome.ID {
-		t.Fatalf("tasks search tag:sprint -tag:work = %+v, want only %s", searchSprintNotWork.Items, tHome.ID)
+	// -#work and -tag:work exclude work/* tasks.
+	for _, q := range []string{"tag:sprint -tag:work", "#sprint -#work"} {
+		searchSprintNotWork := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"q": {q}})
+		if len(searchSprintNotWork.Items) != 1 || searchSprintNotWork.Items[0].ID != tHome.ID {
+			t.Fatalf("tasks search %q = %+v, want only %s", q, searchSprintNotWork.Items, tHome.ID)
+		}
+		if !slices.Equal(searchSprintNotWork.Items[0].Tags, []string{"home/plumbing", "sprint/42"}) {
+			t.Fatalf("tHome search hit tags = %v, want [home/plumbing sprint/42]", searchSprintNotWork.Items[0].Tags)
+		}
+	}
+
+	// Repeatable ?tag= (sidebar OR) combined with typed #tag (AND) and -#tag (NOT) mirrors Notes and Drive.
+	orTasks := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"tag": {"work", "home"}})
+	gotORTasks := taskHitRefs(orTasks)
+	slices.Sort(gotORTasks)
+	wantORTasks := []string{tWorkQ2.Ref, tHome.Ref, tSub.Ref}
+	slices.Sort(wantORTasks)
+	if !slices.Equal(gotORTasks, wantORTasks) {
+		t.Fatalf("tasks search ?tag=work&tag=home = %v, want %v", gotORTasks, wantORTasks)
+	}
+	comboTasks := searchTasksHTTP(t, f, f.aliceCookie, url.Values{
+		"tag": {"work", "home"},
+		"q":   {"#sprint -#home"},
+	})
+	if comboTasks.TotalCount != 1 || len(comboTasks.Items) != 1 || comboTasks.Items[0].ID != tWorkQ2.ID {
+		t.Fatalf("tasks search (work OR home) AND #sprint -#home = %+v, want only %s", comboTasks, tWorkQ2.ID)
+	}
+	// Cursor pagination with reordered/deduped repeatable ?tag= reuses cursor; mismatched tag set returns 422.
+	tagPage1 := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"tag": {"home", "work"}, "limit": {"1"}})
+	if tagPage1.TotalCount != 3 || len(tagPage1.Items) != 1 || tagPage1.NextCursor == nil {
+		t.Fatalf("tasks search ?tag= page 1 = %+v", tagPage1)
+	}
+	tagPage2 := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"tag": {"#WORK", "Home", "work"}, "limit": {"1"}, "cursor": {*tagPage1.NextCursor}})
+	if tagPage2.TotalCount != 3 || len(tagPage2.Items) != 1 || tagPage2.Items[0].ID == tagPage1.Items[0].ID {
+		t.Fatalf("tasks search ?tag= page 2 = %+v", tagPage2)
+	}
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksSearchPath+"?"+url.Values{
+		"tag": {"work"}, "limit": {"1"}, "cursor": {*tagPage1.NextCursor},
+	}.Encode(), nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+
+	// Plain-text fallbacks (#828, #foo!, "#work") never fail and do not pin task numbers.
+	tPlainHash := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title":       "Plain hash issue #828 and #foo!",
+		"description": `Literal "#work" text without explicit tags.`,
+	})
+	for _, plainQ := range []string{"#828", "#foo!", `"#work"`} {
+		plainRes := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"q": {plainQ}})
+		if len(plainRes.Items) == 0 || !slices.ContainsFunc(plainRes.Items, func(h tasks.TaskSearchHit) bool { return h.ID == tPlainHash.ID }) {
+			t.Fatalf("tasks search plain fallback %q = %+v, want %s", plainQ, plainRes, tPlainHash.ID)
+		}
+	}
+	plain828 := searchTasksHTTP(t, f, f.aliceCookie, url.Values{"q": {"#828"}})
+	if len(plain828.Items) != 1 || plain828.Items[0].ID != tPlainHash.ID || plain828.Items[0].Pinned || len(plain828.Items[0].Tags) != 0 {
+		t.Fatalf("tasks search #828 hit = %+v, want unpinned %s with empty tags", plain828.Items, tPlainHash.ID)
 	}
 
 	// Full-text query matches indexed tasks_fts.tags column (after bulk tag added sprint/42).
@@ -389,20 +454,30 @@ func TestTasksTagsCRUDFilterBulkAndCrossPillarSearch(t *testing.T) {
 		t.Fatalf("tasks FTS search 'plumbing' (tag only) = %+v, want %s", searchPlumbing.Items, tHome.ID)
 	}
 
-	// Cross-Pillar Unified Search: GET /api/v1/search?q=tag:work returns BOTH Notes and Tasks!
-	unified := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"tag:work"}})
-	if len(unified.Notes) != 1 || unified.Notes[0].ID != workNote.ID {
-		t.Fatalf("unified search tag:work Notes = %+v, want %s", unified.Notes, workNote.ID)
-	}
-	gotUnifiedTaskIDs := make([]string, len(unified.Tasks))
-	for i, hit := range unified.Tasks {
-		gotUnifiedTaskIDs[i] = hit.ID
-	}
-	slices.Sort(gotUnifiedTaskIDs)
-	wantUnifiedTaskIDs := []string{tWorkQ2.ID, tSub.ID}
-	slices.Sort(wantUnifiedTaskIDs)
-	if !slices.Equal(gotUnifiedTaskIDs, wantUnifiedTaskIDs) {
-		t.Fatalf("unified search tag:work Tasks = %v, want %v", gotUnifiedTaskIDs, wantUnifiedTaskIDs)
+	// Cross-Pillar Unified Search: GET /api/v1/search?q=tag:work and ?q=#work return Notes, Tasks, and Drive with structured tags[]!
+	workDrive := successfulUpload(t, f, "", "work-budget.pdf", []byte("%PDF-1.4\n"), nil).Item
+	setDriveItemTagsHTTP(t, f, f.aliceCookie, workDrive.ID, []string{"work/q2", "finance"}, false)
+	for _, q := range []string{"tag:work", "#work"} {
+		unified := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {q}})
+		if len(unified.Notes) != 1 || unified.Notes[0].ID != workNote.ID || !slices.Equal(unified.Notes[0].Tags, []string{"work/q2"}) {
+			t.Fatalf("unified search %q Notes = %+v, want %s with tags [work/q2]", q, unified.Notes, workNote.ID)
+		}
+		if len(unified.Drive) != 1 || unified.Drive[0].ID != workDrive.ID || !slices.Equal(unified.Drive[0].Tags, []string{"finance", "work/q2"}) {
+			t.Fatalf("unified search %q Drive = %+v, want %s with tags [finance work/q2]", q, unified.Drive, workDrive.ID)
+		}
+		gotUnifiedTaskIDs := make([]string, len(unified.Tasks))
+		for i, hit := range unified.Tasks {
+			gotUnifiedTaskIDs[i] = hit.ID
+			if len(hit.Tags) == 0 {
+				t.Fatalf("unified search %q Task %s missing structured tags[]", q, hit.ID)
+			}
+		}
+		slices.Sort(gotUnifiedTaskIDs)
+		wantUnifiedTaskIDs := []string{tWorkQ2.ID, tSub.ID}
+		slices.Sort(wantUnifiedTaskIDs)
+		if !slices.Equal(gotUnifiedTaskIDs, wantUnifiedTaskIDs) {
+			t.Fatalf("unified search %q Tasks = %v, want %v", q, gotUnifiedTaskIDs, wantUnifiedTaskIDs)
+		}
 	}
 
 	// PATCH with empty tags array clears all tags and removes task from tag: search and tasks_fts.

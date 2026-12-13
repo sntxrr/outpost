@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/notemeta"
 )
@@ -37,33 +36,6 @@ type parsedSearchQuery struct {
 	onlyHidden          bool
 	onlyStarred         bool
 	hasUserFilter       bool
-}
-
-// extractDrivePositiveFreeText extracts positive free-text terms for Drive
-// semantic query embedding by stripping valid unquoted #tag shorthand first
-// and then delegating operator, negation, and property-equality stripping to
-// embeddings.ExtractPositiveFreeText (until Unified Search migrates the shared
-// helper).
-func extractDrivePositiveFreeText(raw string) string {
-	trimmed := strings.TrimSpace(embeddings.SanitizeUTF8(raw))
-	if trimmed == "" {
-		return ""
-	}
-	kept := make([]string, 0, 8)
-	for _, lex := range fts.Lex(trimmed) {
-		if lex.Negated {
-			continue
-		}
-		if !lex.Quoted {
-			if _, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !shorthandNeg {
-				continue
-			}
-			kept = append(kept, lex.Text)
-			continue
-		}
-		kept = append(kept, `"`+lex.Text+`"`)
-	}
-	return embeddings.ExtractPositiveFreeText(strings.Join(kept, " "))
 }
 
 func parseDriveSearchTagFilters(values []string) ([]string, error) {

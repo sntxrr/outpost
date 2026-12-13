@@ -15,6 +15,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
+	"github.com/tumbleweedlabs/outpost/internal/notemeta"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
 )
 
@@ -44,6 +45,7 @@ type NoteSearchHit struct {
 	Title          string           `json:"title"`
 	Path           string           `json:"path"`
 	ModifiedAt     *time.Time       `json:"modified_at,omitempty"`
+	Tags           []string         `json:"tags,omitempty" nullable:"false" doc:"Normalized inline and YAML tags without a leading hash."`
 	TitleHighlight HighlightedText  `json:"title_highlight"`
 	PathHighlight  HighlightedText  `json:"path_highlight"`
 	Snippet        *HighlightedText `json:"snippet,omitempty" doc:"Plain-text excerpt and Unicode code point highlights."`
@@ -91,6 +93,14 @@ func parseNoteSearch(opts NoteSearchOptions) (parsedNoteSearch, error) {
 	}
 	for _, lex := range fts.Lex(opts.Query) {
 		if !lex.Quoted {
+			if tag, shorthandNeg, ok := notemeta.ParseSearchTagShorthand(lex.Text, false); ok && !(lex.Negated && shorthandNeg) {
+				if lex.Negated || shorthandNeg {
+					parsed.excludeTags = appendUnique(parsed.excludeTags, tag)
+				} else {
+					parsed.includeTags = appendUnique(parsed.includeTags, tag)
+				}
+				continue
+			}
 			key, value, filter := splitFilterOperator(lex.Text)
 			if filter && key == "folder" && applyFilterOperator(&parsed.parsedSearchQuery, key, value, lex.Negated) {
 				continue
@@ -290,7 +300,7 @@ func buildNoteSearchPageQuery(fromWhere string, baseArgs []any, hasText bool, so
 	// most 10%, with half the extra weight at a month old.
 	var query strings.Builder
 	query.WriteString(`WITH matched AS (
-	SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns, lower(note.name) AS sort_name,
+	SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns, note.tags AS note_tags, lower(note.name) AS sort_name,
 		CASE WHEN ?1 THEN bm25(notes_fts, 0, 0, 12, 6, 5, 4, 6, 2, 1) *
 			(1.0 + 0.1 / (1.0 + max(0.0, ?2 - note.modified_ns / 86400000000000.0) / 30.0))
 		ELSE 0.0 END AS rank_score,
@@ -307,7 +317,7 @@ func buildNoteSearchPageQuery(fromWhere string, baseArgs []any, hasText bool, so
 	}
 	query.WriteString(fromWhere)
 	query.WriteString(`)
-	SELECT item_id, note_folder_id, title, rel_path, modified_ns, sort_name, rank_score, hl_title, hl_path, hl_body, hl_headings, hl_aliases, hl_tags, hl_properties
+	SELECT item_id, note_folder_id, title, rel_path, modified_ns, note_tags, sort_name, rank_score, hl_title, hl_path, hl_body, hl_headings, hl_aliases, hl_tags, hl_properties
 	FROM matched `)
 	args := []any{hasText, rankDay, fts.HighlightStart, fts.HighlightEnd}
 	args = append(args, baseArgs...)
@@ -354,16 +364,28 @@ func queryNoteSearchRows(ctx context.Context, tx *sql.Tx, fromWhere string, base
 	hits := make([]noteSearchRow, 0, limit+1)
 	for rows.Next() {
 		var row noteSearchRow
-		var title, path, body, headings, aliases, tags, properties string
+		var noteTagsJSON, title, path, body, headings, aliases, tags, properties string
 		hit, pos := &row.hit, &row.position
-		if err := rows.Scan(&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &pos.modified, &pos.name, &pos.rank, &title, &path, &body, &headings, &aliases, &tags, &properties); err != nil {
+		if err := rows.Scan(&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &pos.modified, &noteTagsJSON, &pos.name, &pos.rank, &title, &path, &body, &headings, &aliases, &tags, &properties); err != nil {
 			return nil, fmt.Errorf("Notes search: scan row: %w", err)
 		}
 		pos.id = hit.ID
+		hit.Tags = unmarshalNoteTags(noteTagsJSON)
 		populateNoteHitHighlights(hit, pos.modified, title, path, body, headings, aliases, tags, properties)
 		hits = append(hits, row)
 	}
 	return hits, rows.Err()
+}
+
+func unmarshalNoteTags(raw string) []string {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(raw), &tags); err != nil || len(tags) == 0 {
+		return nil
+	}
+	return tags
 }
 
 func populateNoteHitHighlights(hit *NoteSearchHit, modifiedNs int64, title, path, body, headings, aliases, tags, properties string) {
@@ -740,7 +762,7 @@ func hydrateNoteFTSHits(
 		return nil, err
 	}
 	var b strings.Builder
-	b.WriteString(`SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns,
+	b.WriteString(`SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns, note.tags,
 	highlight(notes_fts, 2, ?, ?) AS hl_title,
 	highlight(notes_fts, 7, ?, ?) AS hl_path,
 	snippet(notes_fts, 8, ?, ?, '…', 24) AS hl_body,
@@ -771,16 +793,17 @@ func hydrateNoteFTSHits(
 	out := make(map[string]NoteSearchHit, len(itemIDs))
 	for rows.Next() {
 		var (
-			hit                                                    NoteSearchHit
-			modifiedNs                                             int64
-			title, path, body, headings, aliases, tags, properties string
+			hit                                                                  NoteSearchHit
+			modifiedNs                                                           int64
+			noteTagsJSON, title, path, body, headings, aliases, tags, properties string
 		)
 		if err := rows.Scan(
-			&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &modifiedNs,
+			&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &modifiedNs, &noteTagsJSON,
 			&title, &path, &body, &headings, &aliases, &tags, &properties,
 		); err != nil {
 			return nil, fmt.Errorf("Notes hybrid search: scan hydrated FTS hit: %w", err)
 		}
+		hit.Tags = unmarshalNoteTags(noteTagsJSON)
 		populateNoteHitHighlights(&hit, modifiedNs, title, path, body, headings, aliases, tags, properties)
 		out[hit.ID] = hit
 	}
@@ -799,7 +822,7 @@ func hydrateNoteSemanticHits(
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns
+		SELECT note.item_id, note.note_folder_id, note.title, note.rel_path, note.modified_ns, note.tags
 		FROM json_each(?) AS req
 		JOIN indexed_note_metadata AS note
 		  ON note.workspace_id = ? AND note.item_id = req.value
@@ -812,12 +835,14 @@ func hydrateNoteSemanticHits(
 	out := make(map[string]NoteSearchHit, len(itemIDs))
 	for rows.Next() {
 		var (
-			hit        NoteSearchHit
-			modifiedNs int64
+			hit          NoteSearchHit
+			modifiedNs   int64
+			noteTagsJSON string
 		)
-		if err := rows.Scan(&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &modifiedNs); err != nil {
+		if err := rows.Scan(&hit.ID, &hit.NoteFolderID, &hit.Title, &hit.Path, &modifiedNs, &noteTagsJSON); err != nil {
 			return nil, fmt.Errorf("Notes hybrid search: scan hydrated semantic hit: %w", err)
 		}
+		hit.Tags = unmarshalNoteTags(noteTagsJSON)
 		if modifiedNs != 0 {
 			modified := time.Unix(0, modifiedNs).UTC()
 			hit.ModifiedAt = &modified

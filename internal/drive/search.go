@@ -115,7 +115,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 		return results, err
 	}
 	fingerprint := searchCursorFingerprint(workspaceID, opts, parsed.anyTags, sortBy)
-	freeText := extractDrivePositiveFreeText(opts.Query)
+	freeText := embeddings.ExtractPositiveFreeText(opts.Query)
 	hybridEligible := sortBy == "relevance" &&
 		!parsed.inTrash &&
 		parsed.hasUserFilter &&
@@ -902,7 +902,7 @@ func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parse
 				b.WriteString(" AND 0")
 			}
 		} else {
-			if !parsed.inTrash && (len(parsed.anyTags) > 0 || len(parsed.includeTags) > 0) {
+			if !parsed.inTrash {
 				b.WriteString(" AND NOT " + driveNoteFolderMarkdownSQL)
 			}
 			if len(parsed.anyTags) > 0 {
@@ -930,11 +930,7 @@ func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parse
 				args = append(args, tag)
 			}
 			for _, tag := range parsed.excludeTags {
-				if parsed.inTrash {
-					b.WriteString(" AND NOT " + driveTagPredicate)
-				} else {
-					b.WriteString(" AND NOT (" + driveTagPredicate + " AND NOT " + driveNoteFolderMarkdownSQL + ")")
-				}
+				b.WriteString(" AND NOT " + driveTagPredicate)
 				args = append(args, tag)
 			}
 		}

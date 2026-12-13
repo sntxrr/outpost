@@ -366,25 +366,67 @@ func TestNotesSearchAndListMultiTagORAndTypedTagAND(t *testing.T) {
 		t.Fatalf("search OR tags = %+v, want [%s %s %s]", orRes, noteA.ID, noteB.ID, noteC.ID)
 	}
 
-	// Combining sidebar OR tag params with typed tag: inside q applies (work OR personal) AND urgent.
-	comboRes := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{
+	// Combining sidebar OR tag params with typed tag: or #tag inside q applies
+	// (work OR personal) AND urgent NOT archive identically.
+	for _, typedQ := range []string{"tag:urgent", "#Urgent"} {
+		comboRes := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{
+			"tag":  {"work", "personal"},
+			"q":    {typedQ},
+			"sort": {"name"},
+		})
+		if comboRes.TotalCount != 2 || !slices.Equal(hitIDs(comboRes), []string{noteA.ID, noteB.ID}) {
+			t.Fatalf("search OR tags + typed %q = %+v, want [%s %s]", typedQ, comboRes, noteA.ID, noteB.ID)
+		}
+		if !slices.Equal(comboRes.Items[0].Tags, []string{"urgent", "work/alpha"}) {
+			t.Fatalf("noteA search hit tags = %v, want [urgent work/alpha]", comboRes.Items[0].Tags)
+		}
+		if !slices.Equal(comboRes.Items[1].Tags, []string{"personal", "urgent"}) {
+			t.Fatalf("noteB search hit tags = %v, want [personal urgent]", comboRes.Items[1].Tags)
+		}
+	}
+	comboNot := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{
 		"tag":  {"work", "personal"},
-		"q":    {"tag:urgent"},
+		"q":    {"#urgent -#personal"},
 		"sort": {"name"},
 	})
-	if comboRes.TotalCount != 2 || !slices.Equal(hitIDs(comboRes), []string{noteA.ID, noteB.ID}) {
-		t.Fatalf("search OR tags + typed tag:urgent = %+v, want [%s %s]", comboRes, noteA.ID, noteB.ID)
+	if comboNot.TotalCount != 1 || !slices.Equal(hitIDs(comboNot), []string{noteA.ID}) {
+		t.Fatalf("search OR tags + #urgent -#personal = %+v, want [%s]", comboNot, noteA.ID)
 	}
 
-	// Typed tag:a tag:b inside q preserves AND semantics.
-	typedAnd := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{"q": {"tag:work tag:urgent"}})
-	if typedAnd.TotalCount != 1 || len(typedAnd.Items) != 1 || typedAnd.Items[0].ID != noteA.ID {
-		t.Fatalf("typed AND tag:work tag:urgent = %+v, want [%s]", typedAnd, noteA.ID)
+	// Typed #a #b and tag:a tag:b inside q both preserve AND semantics, and -#c excludes.
+	for _, andQ := range []string{"tag:work tag:urgent", "#work #urgent", "#Work/Alpha -#personal"} {
+		typedAnd := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{"q": {andQ}})
+		if typedAnd.TotalCount != 1 || len(typedAnd.Items) != 1 || typedAnd.Items[0].ID != noteA.ID {
+			t.Fatalf("typed AND %q = %+v, want [%s]", andQ, typedAnd, noteA.ID)
+		}
 	}
-	typedDisjoint := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{"q": {"tag:work tag:personal"}})
-	if typedDisjoint.TotalCount != 0 || len(typedDisjoint.Items) != 0 {
-		t.Fatalf("typed AND disjoint tags = %+v, want 0 hits", typedDisjoint)
+	for _, disjointQ := range []string{"tag:work tag:personal", "#work #personal"} {
+		typedDisjoint := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{"q": {disjointQ}})
+		if typedDisjoint.TotalCount != 0 || len(typedDisjoint.Items) != 0 {
+			t.Fatalf("typed AND disjoint %q = %+v, want 0 hits", disjointQ, typedDisjoint)
+		}
 	}
+
+	// Plain-text fallback: numeric #828, invalid #foo!, and quoted "#tag" stay
+	// plain text without triggering 422, while explicit invalid tag:foo! still 422s.
+	// Inline code keeps `#foo!` and `"#work"` out of Markdown tag extraction so
+	// plainNote carries zero tags and proves quoted "#work" searches plain text.
+	plainNote := createNoteHTTP(t, f, map[string]any{
+		"name":    "PlainLiteral.md",
+		"content": "Tracking issue #828 and syntax `#foo!` plus literal `\"#work\"` text.\n",
+	}, nil)
+	for _, plainQ := range []string{"#828", "#foo!", `"#work"`} {
+		plainRes := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{"q": {plainQ}})
+		if !slices.Contains(hitIDs(plainRes), plainNote.ID) {
+			t.Fatalf("plain-text fallback %q = %+v, want %s", plainQ, plainRes, plainNote.ID)
+		}
+	}
+	plainHit := searchNotesHTTP(t, f.TI, f.AliceCookie, nil, url.Values{"q": {"#828"}})
+	if len(plainHit.Items) != 1 || plainHit.Items[0].ID != plainNote.ID || len(plainHit.Items[0].Tags) != 0 {
+		t.Fatalf("untagged plainNote hit = %+v, want id %s with empty tags", plainHit.Items, plainNote.ID)
+	}
+	badExplicitResp, badExplicitBody := apiclient.DoJSON(t, f.TI, http.MethodGet, notesSearchPath+"?"+url.Values{"q": {"tag:foo!"}}.Encode(), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, badExplicitResp, badExplicitBody, http.StatusUnprocessableEntity, "invalid_note_tag")
 
 	// Search pagination cursor fingerprint uses the canonical sorted multi-tag slice:
 	// reversed tag order reuses the cursor cleanly, while a different tag set returns 422.
