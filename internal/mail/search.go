@@ -13,6 +13,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
@@ -64,6 +65,10 @@ type MailSearchResults struct {
 // Results rank by field-weighted BM25 with a gentle boost for recent mail.
 // A query with operators but no words lists the newest matches first.
 func (s *Service) Search(ctx context.Context, workspaceID string, params SearchParams) (MailSearchResults, error) {
+	return s.searchWithHybridFTSCap(ctx, workspaceID, params, hybridFTSCandidateLimit)
+}
+
+func (s *Service) searchWithHybridFTSCap(ctx context.Context, workspaceID string, params SearchParams, ftsCap int) (MailSearchResults, error) {
 	result := MailSearchResults{Page: pagination.Page[MailSearchHit]{Items: []MailSearchHit{}}}
 	raw := strings.TrimSpace(params.Query)
 	tz := params.Timezone
@@ -83,17 +88,37 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 	}
 	scope := fmt.Sprintf("%x:", sha256.Sum256([]byte(workspaceID+"\x00"+tz+"\x00"+raw)))
 	ref := s.clock.Now().UTC()
+	query := parseMailSearch(raw, loc)
+	freeText := embeddings.ExtractPositiveFreeText(raw)
+	hybridEligible := !query.empty() &&
+		query.hasPositiveFreeText() &&
+		embeddings.HasMinSemanticQueryChars(freeText) &&
+		len(fts.Tokenize(freeText)) > 0
+
 	var after *searchCursor
 	if params.Cursor != "" {
+		if embeddings.IsHybridCursor(params.Cursor) {
+			if !hybridEligible {
+				return result, ErrInvalidSearchCursor
+			}
+			return s.searchHybridWithCursor(ctx, workspaceID, raw, tz, query, freeText, params, limit, ftsCap)
+		}
 		c, err := decodeSearchCursor(params.Cursor, scope)
 		if err != nil {
 			return result, err
 		}
 		ref, after = c.ref, &c
 	}
-	query := parseMailSearch(raw, loc)
 	if query.empty() {
 		return result, nil
+	}
+
+	if after == nil && hybridEligible {
+		if hybridRes, used, err := s.tryHybridSearch(ctx, workspaceID, raw, tz, query, freeText, params, ref, limit, ftsCap); err != nil {
+			return result, err
+		} else if used {
+			return hybridRes, nil
+		}
 	}
 
 	built := buildMailSearchSQL(workspaceID, query, ref, after, limit)
@@ -178,35 +203,11 @@ type mailSearchSQL struct {
 	pageArgs       []any
 }
 
-func buildMailSearchSQL(workspaceID string, query mailSearchQuery, ref time.Time, after *searchCursor, limit int) mailSearchSQL {
-	var (
-		msgFrom, draftFrom           string
-		msgWhereArgs, draftWhereArgs []any
-	)
-	if query.hasText() {
-		msgFrom = `
-FROM mail_fts
-CROSS JOIN mail_fts_entries e ON e.fts_rowid = mail_fts.rowid
-CROSS JOIN mail_messages m ON m.id = e.message_id AND m.id = mail_fts.message_id
-CROSS JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
-CROSS JOIN mail_accounts a ON a.id = m.mail_account_id AND a.workspace_id = m.workspace_id`
-		draftFrom = `
-FROM mail_fts
-CROSS JOIN mail_draft_fts_entries de ON de.fts_rowid = -mail_fts.rowid
-CROSS JOIN mail_drafts d ON d.id = de.draft_id AND d.id = mail_fts.message_id
-CROSS JOIN mail_accounts a ON a.id = d.mail_account_id AND a.workspace_id = d.workspace_id`
-	} else {
-		msgFrom = `
-FROM mail_messages m
-JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
-JOIN mail_accounts a ON a.id = m.mail_account_id AND a.workspace_id = m.workspace_id`
-		draftFrom = `
-FROM mail_drafts d
-JOIN mail_accounts a ON a.id = d.mail_account_id AND a.workspace_id = d.workspace_id`
-	}
-	msgFrom += `
-WHERE m.workspace_id = ?
-  AND NOT (
+// mailDraftShadowExclusionSQL excludes synced IMAP messages in a Drafts folder
+// that are shadowed by an active local draft, pending outbox send, or pending
+// remote draft delete. Shared by FTS5 search and hybrid semantic candidate
+// filtering so both enforce identical draft-shadowing rules.
+const mailDraftShadowExclusionSQL = `NOT (
       f.role = 'drafts' AND (
           EXISTS (
               SELECT 1 FROM mail_drafts md
@@ -239,6 +240,34 @@ WHERE m.workspace_id = ?
           )
       )
   )`
+
+func buildMailSearchSQL(workspaceID string, query mailSearchQuery, ref time.Time, after *searchCursor, limit int) mailSearchSQL {
+	var (
+		msgFrom, draftFrom           string
+		msgWhereArgs, draftWhereArgs []any
+	)
+	if query.hasText() {
+		msgFrom = `
+FROM mail_fts
+CROSS JOIN mail_fts_entries e ON e.fts_rowid = mail_fts.rowid
+CROSS JOIN mail_messages m ON m.id = e.message_id AND m.id = mail_fts.message_id
+CROSS JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+CROSS JOIN mail_accounts a ON a.id = m.mail_account_id AND a.workspace_id = m.workspace_id`
+		draftFrom = `
+FROM mail_fts
+CROSS JOIN mail_draft_fts_entries de ON de.fts_rowid = -mail_fts.rowid
+CROSS JOIN mail_drafts d ON d.id = de.draft_id AND d.id = mail_fts.message_id
+CROSS JOIN mail_accounts a ON a.id = d.mail_account_id AND a.workspace_id = d.workspace_id`
+	} else {
+		msgFrom = `
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+JOIN mail_accounts a ON a.id = m.mail_account_id AND a.workspace_id = m.workspace_id`
+		draftFrom = `
+FROM mail_drafts d
+JOIN mail_accounts a ON a.id = d.mail_account_id AND a.workspace_id = d.workspace_id`
+	}
+	msgFrom += "\nWHERE m.workspace_id = ?\n  AND " + mailDraftShadowExclusionSQL
 	draftFrom += `
 LEFT JOIN mail_folders df ON df.id = (
     SELECT f2.id FROM mail_folders f2
