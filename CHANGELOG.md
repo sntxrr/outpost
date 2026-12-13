@@ -1,5 +1,38 @@
 # Changelog
 
+## v1.0.2-rc.1
+
+First release candidate for v1.0.2. Adds hybrid semantic search across Notes,
+Drive, and Mail, a live **Admin → Settings → AI** management screen with a
+curated 4-model downloader, Universal Workspace Tags with Drive tagging and
+`#tag` search pills, Contacts A–Z browsing and iOS CardDAV group fixes, and an
+app-wide UI/accessibility polish pass. See the
+[v1.0.2-rc.1 release notes](docs/releases/v1.0.2-rc.1.md) for full details and
+upgrade steps.
+
+- **Semantic Search & full-history Mail archive (#804):** hybrid FTS5 +
+  `sqlite-vec` vector search across Notes, Drive, and Mail with bundled
+  `llama-server` in Docker, external OpenAI-compatible `/v1/embeddings` support,
+  HTML-only mail text extraction, and optional `search_all_mail` IMAP history
+  backfill.
+- **Admin → Settings → AI (#857):** live runtime `ai.embeddings.*` settings
+  (`env > outpost.toml > SQLite`) with CPU thread cap and DEK-encrypted API
+  keys, curated 4-model SHA-256-verified GGUF downloader (EmbeddingGemma 300M,
+  Nomic Embed Text v1.5, BGE-small-en-v1.5, all-MiniLM-L6-v2), local `.gguf`
+  picker and safe deletion, live `ai.status` SSE progress, external endpoint
+  connection tester, and confirmation dialogs for model switching and vector
+  cleanup.
+- **Universal Workspace Tags & Drive tagging (#848):** explicit Drive item and
+  bulk tagging, shared nested TagBrowser (`/drive?tags=`), `#tag` search pills
+  with live autocomplete, `in:<app>` scoping, and result-row tag pills across
+  Notes, Drive, and Tasks.
+- **Contacts UX & iOS CardDAV groups (#679):** A–Z jump scrubber, scroll
+  auto-load, search reveal, opaque Contact UID normalization, and Apple Contacts
+  CardDAV group membership fixes.
+- **App-wide audit & polish (#828, #771, #805):** shared DatePicker and
+  TimeCombobox controls, Calendar all-day timezone fixes, scroll auto-load and
+  keyboard/focus fixes across Pillars, and security/CI hardening.
+
 ## v1.0.1
 
 Patch release adding Workbench pin-to-dock & visual polish on wide monitors,
