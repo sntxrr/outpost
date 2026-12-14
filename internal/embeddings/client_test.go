@@ -208,6 +208,59 @@ func TestClientSeparateInteractiveAndBatchTimeouts(t *testing.T) {
 		t.Fatalf("batch deadline %v outside [%v, %v]", observed[1], beforeBatch.Add(batchBudget), afterBatch.Add(batchBudget))
 	}
 
+	// Default Probe uses DefaultProbeTimeout (15s), distinct from InteractiveTimeout (2s)
+	// and BatchTimeout (60s).
+	beforeProbe := time.Now()
+	if dim, err := client.Probe(t.Context()); err != nil || dim != 2 {
+		t.Fatalf("Probe() = (%d, %v), want (2, nil)", dim, err)
+	}
+	afterProbe := time.Now()
+	if len(observed) != 3 {
+		t.Fatalf("observed %d requests, want 3", len(observed))
+	}
+	if observed[2].Before(beforeProbe.Add(embeddings.DefaultProbeTimeout)) || observed[2].After(afterProbe.Add(embeddings.DefaultProbeTimeout)) {
+		t.Fatalf("probe deadline %v outside [%v, %v]", observed[2], beforeProbe.Add(embeddings.DefaultProbeTimeout), afterProbe.Add(embeddings.DefaultProbeTimeout))
+	}
+	if client.InteractiveTimeoutForTest() != interactiveBudget ||
+		client.ProbeTimeoutForTest() != embeddings.DefaultProbeTimeout ||
+		client.BatchTimeoutForTest() != batchBudget {
+		t.Fatalf("client timeouts = (interactive=%v, probe=%v, batch=%v), want (%v, %v, %v)",
+			client.InteractiveTimeoutForTest(), client.ProbeTimeoutForTest(), client.BatchTimeoutForTest(),
+			interactiveBudget, embeddings.DefaultProbeTimeout, batchBudget)
+	}
+
+	// Explicit ProbeTimeout override is respected independently of InteractiveTimeout.
+	const customProbeBudget = 9 * time.Second
+	var customProbeDeadline time.Time
+	customClient, err := embeddings.NewClient(embeddings.ClientOptions{
+		BaseURL:            "https://api.openai.com/v1",
+		Model:              "text-embedding-3-small",
+		InteractiveTimeout: 500 * time.Millisecond,
+		ProbeTimeout:       customProbeBudget,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			dl, ok := req.Context().Deadline()
+			if !ok {
+				t.Fatal("custom probe request missing deadline")
+			}
+			customProbeDeadline = dl
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = rec.WriteString(`{"data":[{"index":0,"embedding":[0.5,0.5]}]}`)
+			return rec.Result(), nil
+		})},
+	})
+	if err != nil {
+		t.Fatalf("NewClient(custom probe) error = %v", err)
+	}
+	beforeCustomProbe := time.Now()
+	if dim, err := customClient.Probe(t.Context()); err != nil || dim != 2 {
+		t.Fatalf("customClient.Probe() = (%d, %v), want (2, nil)", dim, err)
+	}
+	afterCustomProbe := time.Now()
+	if customProbeDeadline.Before(beforeCustomProbe.Add(customProbeBudget)) || customProbeDeadline.After(afterCustomProbe.Add(customProbeBudget)) {
+		t.Fatalf("custom probe deadline %v outside [%v, %v]", customProbeDeadline, beforeCustomProbe.Add(customProbeBudget), afterCustomProbe.Add(customProbeBudget))
+	}
+
 	// Verify real cancellation when an interactive request blocks until its context deadline expires.
 	handlerCanceled := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -421,9 +474,12 @@ func TestClientModelAwareQueryAndDocumentFormatting(t *testing.T) {
 			wantDoc:   "Q3 budget notes",
 		},
 		{
-			name:      "explicit profile override wins over custom alias",
-			model:     "my-custom-alias",
-			profile:   func() *embeddings.ModelProfile { p := embeddings.ResolveModelProfile("nomic-embed-text-v1.5.Q8_0.gguf"); return &p }(),
+			name:  "explicit profile override wins over custom alias",
+			model: "my-custom-alias",
+			profile: func() *embeddings.ModelProfile {
+				p := embeddings.ResolveModelProfile("nomic-embed-text-v1.5.Q8_0.gguf")
+				return &p
+			}(),
 			wantQuery: "search_query: quarterly budget",
 			wantDoc:   "search_document: Q3 budget notes",
 		},

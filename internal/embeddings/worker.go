@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
@@ -63,6 +64,31 @@ func normalizeDocumentText(text string) string {
 	clean = strings.ReplaceAll(clean, "\r\n", "\n")
 	clean = strings.ReplaceAll(clean, "\r", "\n")
 	return strings.TrimSpace(clean)
+}
+
+// nextChunkBatchEnd returns the exclusive end index of the next chunk sub-batch
+// starting at start, enforcing maxChunks and (when maxChars > 0) a total rune
+// budget (including prefixChars per chunk for models with a document prefix)
+// while always allowing at least one chunk per request.
+func nextChunkBatchEnd(count int, textAt func(int) string, start, maxChunks, maxChars, prefixChars int) int {
+	if maxChunks <= 0 {
+		maxChunks = 1
+	}
+	limit := min(start+maxChunks, count)
+	if maxChars <= 0 {
+		return limit
+	}
+	totalChars := 0
+	end := start
+	for end < limit {
+		chunkChars := prefixChars + utf8.RuneCountInString(textAt(end))
+		if end > start && totalChars+chunkChars > maxChars {
+			break
+		}
+		totalChars += chunkChars
+		end++
+	}
+	return end
 }
 
 func isCancelled(ctx context.Context, rc jobs.RunContext) bool {
@@ -325,7 +351,9 @@ func (s *Service) processItemBatch(
 		}
 	}
 
-	for start := 0; start < len(slots); start += s.maxChunksPerRequest {
+	maxChunks, maxChars := s.requestBatchLimits(snap.mode)
+	prefixChars := utf8.RuneCountInString(snap.profile.DocumentPrefix)
+	for start := 0; start < len(slots); {
 		if !s.isGenerationCurrent(snap.generation) {
 			return outcome, errStaleGeneration
 		}
@@ -336,8 +364,9 @@ func (s *Service) processItemBatch(
 			return outcome, err
 		}
 
-		end := min(start+s.maxChunksPerRequest, len(slots))
+		end := nextChunkBatchEnd(len(slots), func(i int) string { return slots[i].text }, start, maxChunks, maxChars, prefixChars)
 		sub := slots[start:end]
+		start = end
 		texts := make([]string, len(sub))
 		for i, sl := range sub {
 			texts[i] = sl.text
