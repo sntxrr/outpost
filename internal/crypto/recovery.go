@@ -15,13 +15,20 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/id"
 )
 
-const recoveryGuidance = "if the original Master Key is permanently lost, stop Outpost and see 'outpost keys reset-unreadable --help'"
+const (
+	recoveryGuidance = "if the original Master Key is permanently lost, stop Outpost and see 'outpost keys reset-unreadable --help'"
+
+	// RecoveryMCPTokenRevokedAction is the per-Workspace audit_logs.action written
+	// when Master Key loss recovery revokes unreadable MCP Access Tokens.
+	RecoveryMCPTokenRevokedAction = "mcp.tokens_revoked_master_key_loss"
+)
 
 // RecoveryResult contains the redacted counts recorded for a successful reset.
 type RecoveryResult struct {
 	DEKs             int   `json:"deks"`
 	TOTP             int64 `json:"totp_enrollments"`
 	AppPasswords     int64 `json:"app_passwords"`
+	MCPTokens        int64 `json:"mcp_tokens"`
 	ShareLinkCopies  int64 `json:"share_link_copies_cleared,omitempty"`
 	OIDCClientSecret bool `json:"oidc_client_secret_removed"`
 	// SMTPPassword reports whether a stored outbound SMTP password was removed.
@@ -140,7 +147,11 @@ func ResetUnreadableOffline(ctx context.Context, store *db.Store, ring *KeyRing)
 		if err != nil {
 			return err
 		}
-		if result.DEKs == 0 && result.AppPasswords == 0 {
+		result.MCPTokens, err = resetMCPAccessTokens(ctx, q, availableKeyIDs, now)
+		if err != nil {
+			return err
+		}
+		if result.DEKs == 0 && result.AppPasswords == 0 && result.MCPTokens == 0 {
 			return nil
 		}
 		metadata, err := json.Marshal(result)
@@ -252,6 +263,49 @@ func resetAppPasswords(ctx context.Context, q *sqlcgen.Queries, availableKeyIDs 
 		if err := recordRecoveryAudit(ctx, q, sqlcgen.InsertAuditLogParams{
 			WorkspaceID: sql.NullString{String: workspaceID, Valid: true}, Action: "auth.app_passwords_revoked_master_key_loss",
 			TargetType: sql.NullString{String: "app_password", Valid: true}, MetadataJson: "{}", CreatedAt: now,
+		}); err != nil {
+			return 0, err
+		}
+	}
+	return count, nil
+}
+
+func resetMCPAccessTokens(ctx context.Context, q *sqlcgen.Queries, availableKeyIDs []string, now string) (int64, error) {
+	keyIDs, err := q.ListMCPAccessTokenKeyIDs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	workspaces := make(map[string]struct{})
+	for _, keyID := range keyIDs {
+		if slices.Contains(availableKeyIDs, keyID) {
+			continue
+		}
+		affected, err := q.ListMCPAccessTokenWorkspacesForMasterKey(ctx, keyID)
+		if err != nil {
+			return 0, err
+		}
+		n, err := q.DeleteMCPAccessTokensForMasterKey(ctx, keyID)
+		if err != nil {
+			return 0, err
+		}
+		count += n
+		for _, workspaceID := range affected {
+			workspaces[workspaceID] = struct{}{}
+		}
+	}
+	wsIDs := make([]string, 0, len(workspaces))
+	for workspaceID := range workspaces {
+		wsIDs = append(wsIDs, workspaceID)
+	}
+	slices.Sort(wsIDs)
+	for _, workspaceID := range wsIDs {
+		if err := recordRecoveryAudit(ctx, q, sqlcgen.InsertAuditLogParams{
+			WorkspaceID:  sql.NullString{String: workspaceID, Valid: true},
+			Action:       RecoveryMCPTokenRevokedAction,
+			TargetType:   sql.NullString{String: "mcp_access_token", Valid: true},
+			MetadataJson: "{}",
+			CreatedAt:    now,
 		}); err != nil {
 			return 0, err
 		}

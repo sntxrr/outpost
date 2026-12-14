@@ -61,6 +61,7 @@ var (
 // VersionConflictError carries the current server ETag for RFC 9457 412 responses.
 type VersionConflictError struct {
 	CurrentETag string
+	Resource    string
 }
 
 func (e *VersionConflictError) Error() string { return ErrVersionConflict.Error() }

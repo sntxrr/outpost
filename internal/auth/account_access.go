@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
@@ -16,15 +17,27 @@ var (
 )
 
 // AuthorizeMutation rechecks authorization in the same write transaction as the
-// mutation so a concurrent suspension, role change or session revocation wins
-// when it commits first.
+// mutation so a concurrent suspension, role change, MCP permission change, or
+// credential revocation wins when it commits first.
 func (s *Service) AuthorizeMutation(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal, admin, stepUp bool) error {
+	if p == nil {
+		return authctx.ErrUnauthenticated
+	}
 	row, err := q.GetUserWithWorkspaceByID(ctx, p.UserID)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (row.Status != "active" || row.WorkspaceID != p.WorkspaceID)) {
 		return authctx.ErrUnauthenticated
 	}
 	if err != nil {
 		return err
+	}
+	if p.AuthKind == authctx.AuthKindMCP {
+		if admin {
+			return ErrAdminRequired
+		}
+		if stepUp {
+			return ErrStepUpRequired
+		}
+		return s.checkMCPPrincipal(ctx, q, p)
 	}
 	if admin && (row.IsAdmin == 0 || !p.HasScope(ScopeAdmin)) {
 		return ErrAdminRequired
@@ -59,6 +72,9 @@ func (s *Service) AuthorizeMutation(ctx context.Context, q *sqlcgen.Queries, p *
 // SessionStillActive rechecks a session after an SSE subscriber registers,
 // covering revocation between HTTP authentication and stream registration.
 func (s *Service) SessionStillActive(ctx context.Context, p *authctx.Principal) bool {
+	if p == nil || p.AuthKind == authctx.AuthKindMCP {
+		return false
+	}
 	if p.AuthKind != authctx.AuthKindSession {
 		return s.checkOAuthPrincipal(ctx, s.store.Queries(), p) == nil
 	}
@@ -83,7 +99,8 @@ func (s *Service) AdminSessionStillActive(ctx context.Context, p *authctx.Princi
 
 func (s *Service) checkOAuthPrincipal(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal) error {
 	row, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: p.TokenID, Kind: "access"})
-	if err == nil && row.UserID == p.UserID && row.WorkspaceID == p.WorkspaceID &&
+	if err == nil && row.Purpose == "api" && strings.TrimSpace(row.Resource) == "" && !hasOAuthScope(row.Scopes, ScopeMCP) &&
+		row.UserID == p.UserID && row.WorkspaceID == p.WorkspaceID &&
 		row.FamilyID == p.OAuthFamilyID && row.ExpiresAt > db.FormatTime(s.clock.Now()) {
 		return nil
 	}

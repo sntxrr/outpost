@@ -23,6 +23,8 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/id"
 )
 
 func randomTestMasterKeyB64(t *testing.T) string {
@@ -95,6 +97,21 @@ func seedRotateInstance(t *testing.T, ctx context.Context, env map[string]string
 	inst.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create App Password: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Create an MCP Access Token so rotation observes/revokes it identically to App Passwords.
+	mcpKeyID, mcpMAC, err := inst.Crypto().Ring().MCPTokenHMAC([]byte("synthetic-mcp-rotate-secret"))
+	if err != nil {
+		t.Fatalf("MCPTokenHMAC: %v", err)
+	}
+	nowStr := db.FormatTime(inst.Clock().Now())
+	if _, err := inst.DB().WriteQueries().InsertMCPAccessToken(ctx, sqlcgen.InsertMCPAccessTokenParams{
+		ID: id.MustNew(id.PrefixMCPToken), UserID: user.ID, WorkspaceID: user.WorkspaceID,
+		Prefix: "abcdef0123456789abcdef01", SecretMac: mcpMAC, KeyID: mcpKeyID,
+		Label: "Hermes CLI", PermissionsJson: "{}", AllowedIdentityIdsJson: "[]",
+		CreatedAt: nowStr, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("insert MCP Access Token: %v", err)
 	}
 
 	// Encrypt an Instance-scoped secret (OIDC client secret).
@@ -248,6 +265,7 @@ func TestKeysRotateGeneratedFileModeEndToEnd(t *testing.T) {
 	for _, want := range []string{
 		`Re-wrapped 2 encryption keys from "k1" to Master Key "k2".`,
 		`Revoked 1 DAV App Password signed under retired Master Key ID(s) "k1"`,
+		`Revoked 1 MCP Access Token signed under retired Master Key ID(s) "k1"`,
 		keyPath,
 		`Before starting Outpost: back up ` + keyPath,
 	} {
@@ -290,25 +308,30 @@ func TestKeysRotateGeneratedFileModeEndToEnd(t *testing.T) {
 		t.Fatal("expected GeneratedBackupAvailable() = true after rotating generated key")
 	}
 
-	// Generated-file rotation revokes App Passwords signed under the retired key
-	// and records a User security activity entry.
+	// Generated-file rotation revokes App Passwords and MCP Access Tokens signed
+	// under the retired key and records User security activity entries for both.
 	appPasswords, err := inst.Auth().ListAppPasswords(ctx, seeded.adminUser.ID, "", 10)
 	if err != nil || len(appPasswords.Items) != 0 {
 		t.Fatalf("expected retired App Passwords to be revoked, got %d (err=%v)", len(appPasswords.Items), err)
+	}
+	mcpTokens, err := inst.DB().Queries().ListMCPAccessTokensForUser(ctx, seeded.adminUser.ID)
+	if err != nil || len(mcpTokens) != 0 {
+		t.Fatalf("expected retired MCP Access Tokens to be revoked, got %d (err=%v)", len(mcpTokens), err)
 	}
 	activity, err := inst.Auth().ListSecurityActivity(ctx, seeded.adminUser.WorkspaceID, "", 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundRevokedActivity := false
+	cliActions := make(map[string]bool)
 	for _, item := range activity.Items {
-		if item.ActorType == "cli" && item.Action == crypto.RotateAppPasswordRevokedAction {
-			foundRevokedActivity = true
-			break
+		if item.ActorType == "cli" {
+			cliActions[item.Action] = true
 		}
 	}
-	if !foundRevokedActivity {
-		t.Fatalf("missing %s event in User security activity", crypto.RotateAppPasswordRevokedAction)
+	for _, want := range []string{crypto.RotateAppPasswordRevokedAction, crypto.RotateMCPTokenRevokedAction} {
+		if !cliActions[want] {
+			t.Fatalf("missing %s event in User security activity", want)
+		}
 	}
 
 	// Audit entry recorded with cli as actor and redacted metadata.
@@ -327,7 +350,9 @@ func TestKeysRotateGeneratedFileModeEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(metadata), &parsed); err != nil {
 		t.Fatalf("unmarshal audit metadata: %v", err)
 	}
-	if parsed.NewKeyID != "k2" || parsed.DEKsRewrapped != 2 || parsed.AppPasswordsRevoked != 1 || len(parsed.AppPasswordOldKeyIDs) != 1 || parsed.AppPasswordOldKeyIDs[0] != "k1" {
+	if parsed.NewKeyID != "k2" || parsed.DEKsRewrapped != 2 ||
+		parsed.AppPasswordsRevoked != 1 || len(parsed.AppPasswordOldKeyIDs) != 1 || parsed.AppPasswordOldKeyIDs[0] != "k1" ||
+		parsed.MCPTokensRevoked != 1 || len(parsed.MCPTokenOldKeyIDs) != 1 || parsed.MCPTokenOldKeyIDs[0] != "k1" {
 		t.Fatalf("unexpected audit metadata: %+v", parsed)
 	}
 }
@@ -415,11 +440,15 @@ func TestKeysRotatePartialFailureTriggerLeavesOldKeyValid(t *testing.T) {
 			}
 		}
 
-		// Old key still works, App Passwords were not revoked, and no audit entry was written.
+		// Old key still works, App Passwords and MCP Access Tokens were not revoked, and no audit entry was written.
 		inst := startAndVerifyInstanceSecrets(t, ctx, cli.Env, seeded)
 		appPasswords, err := inst.Auth().ListAppPasswords(ctx, seeded.adminUser.ID, "", 10)
 		if err != nil || len(appPasswords.Items) != 1 {
 			t.Fatalf("aborted rotation should preserve existing App Passwords, got %d (err=%v)", len(appPasswords.Items), err)
+		}
+		mcpTokens, err := inst.DB().Queries().ListMCPAccessTokensForUser(ctx, seeded.adminUser.ID)
+		if err != nil || len(mcpTokens) != 1 {
+			t.Fatalf("aborted rotation should preserve existing MCP Access Tokens, got %d (err=%v)", len(mcpTokens), err)
 		}
 		var auditCount int
 		if err := inst.DB().Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = ?`, crypto.RotateAuditAction).Scan(&auditCount); err != nil {
@@ -459,6 +488,9 @@ func TestKeysRotateEnvironmentModeMultiKeyAndFlags(t *testing.T) {
 	}, "keys", "rotate")
 	if res.ExitCode != 0 || res.Stderr != "" {
 		t.Fatalf("multi-key env rotate: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if !strings.Contains(res.Stdout, `Note: existing MCP Access Tokens signed under old Master Key ID(s) "k1" will stop working once the old key is removed; affected Users must reissue them.`) {
+		t.Fatalf("multi-key env rotate missing MCP Access Token notice:\n%s", res.Stdout)
 	}
 	if !strings.Contains(res.Stdout, `Before starting Outpost: update OUTPOST_MASTER_KEY to contain only Master Key "k2" and remove the old key(s) ("k1").`) {
 		t.Fatalf("unexpected multi-key env instructions:\n%s", res.Stdout)

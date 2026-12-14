@@ -33,6 +33,11 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 	if err != nil {
 		return TransferResult{}, err
 	}
+	if m.enforceShareLinkWall {
+		if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, destPath, false); err != nil {
+			return TransferResult{}, err
+		}
+	}
 	dest, err := m.openFolder(destPath)
 	if err != nil {
 		return TransferResult{}, err
@@ -47,6 +52,16 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 		return TransferResult{}, err
 	}
 	defer closeTransferSources(plans)
+	if m.enforceShareLinkWall {
+		if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, destPath, false); err != nil {
+			return TransferResult{}, err
+		}
+		for _, plan := range plans {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", itemPath(destPath, plan.name), false); err != nil {
+				return TransferResult{}, err
+			}
+		}
+	}
 
 	stageName := s.copyStagePrefix() + uuid.NewString() + ".tmp"
 	if err := dest.Mkdir(stageName, 0o700); err != nil {
@@ -99,6 +114,16 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 			before := plans[i]
 			if item.row.RelPath != before.row.RelPath || !os.SameFile(item.info, before.info) {
 				return ErrSourceChanged
+			}
+		}
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, currentPath, false); err != nil {
+				return err
+			}
+			for _, plan := range latest {
+				if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", itemPath(currentPath, plan.name), false); err != nil {
+					return err
+				}
 			}
 		}
 		return m.publishCopies(ctx, staging, current, copies)

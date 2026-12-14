@@ -277,6 +277,18 @@ func writeRotateOutput(
 		}
 	}
 
+	if result.MCPTokensRevoked > 0 {
+		if _, err := fmt.Fprintf(w, "Revoked %s signed under retired Master Key ID(s) %s; affected Users must reissue them.\n",
+			pluralizeMCPTokenCount(result.MCPTokensRevoked), formatQuotedIDs(result.MCPTokenOldKeyIDs)); err != nil {
+			return err
+		}
+	} else if len(result.MCPTokenOldKeyIDs) > 0 {
+		if _, err := fmt.Fprintf(w, "Note: existing MCP Access Tokens signed under old Master Key ID(s) %s will stop working once the old key is removed; affected Users must reissue them.\n",
+			formatQuotedIDs(result.MCPTokenOldKeyIDs)); err != nil {
+			return err
+		}
+	}
+
 	switch mode {
 	case modeGeneratedFile:
 		if _, err := fmt.Fprintf(w, "Updated %s to Master Key %q (mode 0600).\n", currentRing.FilePath(), result.NewKeyID); err != nil {
@@ -338,6 +350,13 @@ func pluralizeAppPasswordCount(n int64) string {
 		return "1 DAV App Password"
 	}
 	return fmt.Sprintf("%d DAV App Passwords", n)
+}
+
+func pluralizeMCPTokenCount(n int64) string {
+	if n == 1 {
+		return "1 MCP Access Token"
+	}
+	return fmt.Sprintf("%d MCP Access Tokens", n)
 }
 
 func formatQuotedIDs(ids []string) string {

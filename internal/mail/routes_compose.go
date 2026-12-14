@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
+
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 )
 
 const (
@@ -133,6 +137,16 @@ type openRemoteMailDraftInput struct {
 
 type mailOutboxIDInput struct {
 	ID string `path:"id" doc:"Outbox entry identifier (obx_...)."`
+}
+
+type approveMailOutboxBody struct {
+	ETag string `json:"etag,omitempty" maxLength:"128" doc:"The Outbox entry's current ETag (alternative to sending If-Match)."`
+}
+
+type approveMailOutboxInput struct {
+	ID      string                 `path:"id" doc:"Outbox entry identifier (obx_...)."`
+	IfMatch string                 `header:"If-Match" required:"false" doc:"The Outbox entry's current ETag. Required (here or in body.etag) so a stale preview can never be approved."`
+	Body    *approveMailOutboxBody `required:"false"`
 }
 
 type mailDraftOutput struct {
@@ -385,6 +399,38 @@ func registerComposeRoutes(deps RouteDeps) {
 		return &mailOutboxOutput{ETag: o.ETag, CacheControl: privateNoStore, Body: o}, nil
 	})
 
+	approveOp := mailOperation(
+		"approveMailOutbox", http.MethodPost, mailOutboxPath+"/{id}/approve",
+		"Approve a pending_approval Outbox entry in an interactive browser session, refreshing Date and queuing SMTP delivery with the normal Undo Send delay",
+	)
+	approveOp.Security = httpx.SessionSecurity()
+	approveOp.Errors = append(approveOp.Errors, http.StatusPreconditionRequired)
+	huma.Register(deps.AuthedAPI, approveOp, func(ctx context.Context, in *approveMailOutboxInput) (*mailOutboxOutput, error) {
+		svc, principal, err := requireMailService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		if principal.AuthKind != authctx.AuthKindSession || principal.TokenID == "" {
+			return nil, newProblem(ctx, http.StatusForbidden, "session_required", "Approving a staged email requires an interactive browser session.")
+		}
+		ifMatch := strings.TrimSpace(in.IfMatch)
+		bodyETag := ""
+		if in.Body != nil {
+			bodyETag = strings.TrimSpace(in.Body.ETag)
+		}
+		if ifMatch != "" && bodyETag != "" && !strictETagMatches(ifMatch, strings.TrimPrefix(bodyETag, "W/")) {
+			return nil, newProblem(ctx, http.StatusUnprocessableEntity, "validation_failed", "If-Match header and etag body field do not match.")
+		}
+		if ifMatch == "" {
+			ifMatch = bodyETag
+		}
+		o, err := svc.ApproveOutbox(ctx, principal.WorkspaceID, principal.UserID, in.ID, ifMatch)
+		if err != nil {
+			return nil, mapComposeError(ctx, deps, err)
+		}
+		return &mailOutboxOutput{ETag: o.ETag, CacheControl: privateNoStore, Body: o}, nil
+	})
+
 	huma.Register(deps.AuthedAPI, mailOperation(
 		"sendMailOutboxNow", http.MethodPost, mailOutboxPath+"/{id}/send-now",
 		"Send an Outbox entry now: skip the rest of its Undo delay or its wait before the next retry, or try a failed entry again. A failed entry the mail server already took is not sent again: only its copy in Sent is saved. An entry already sending or sent is returned unchanged",
@@ -437,7 +483,11 @@ func mapComposeError(ctx context.Context, deps RouteDeps, err error) error {
 	var conflict *VersionConflictError
 	switch {
 	case errors.As(err, &conflict):
-		return newProblem(ctx, http.StatusPreconditionFailed, "version_conflict", "This draft was changed by another save. Reload it and try again.").
+		detail := "This draft was changed by another save. Reload it and try again."
+		if conflict.Resource == "outbox" {
+			detail = "This Outbox message changed. Reload it and try again."
+		}
+		return newProblem(ctx, http.StatusPreconditionFailed, "version_conflict", detail).
 			WithExtension("current_etag", conflict.CurrentETag)
 	case errors.Is(err, ErrDraftNotFound), errors.Is(err, ErrOutboxNotFound), errors.Is(err, ErrDraftAttachmentNotFound), errors.Is(err, ErrCalendarNotFound):
 		return newProblem(ctx, http.StatusNotFound, "not_found", err.Error())
@@ -449,7 +499,7 @@ func mapComposeError(ctx context.Context, deps RouteDeps, err error) error {
 		return newProblem(ctx, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 	case errors.Is(err, ErrMessageTooLarge):
 		return newProblem(ctx, http.StatusUnprocessableEntity, "message_too_large", err.Error())
-	case errors.Is(err, ErrIfMatchRequired):
+	case errors.Is(err, ErrIfMatchRequired), errors.Is(err, ErrOutboxIfMatchRequired):
 		return newProblem(ctx, http.StatusPreconditionRequired, "if_match_required", err.Error())
 	case errors.Is(err, ErrOutboxAlreadySent):
 		return newProblem(ctx, http.StatusConflict, "already_sent", err.Error())
@@ -457,6 +507,14 @@ func mapComposeError(ctx context.Context, deps RouteDeps, err error) error {
 		return newProblem(ctx, http.StatusConflict, "outbox_busy", err.Error())
 	case errors.Is(err, ErrOutboxCalendar):
 		return newProblem(ctx, http.StatusConflict, "calendar_message", err.Error())
+	case errors.Is(err, ErrOutboxNotPendingApproval):
+		return newProblem(ctx, http.StatusConflict, "outbox_not_pending_approval", err.Error())
+	case errors.Is(err, ErrOutboxPendingApproval):
+		return newProblem(ctx, http.StatusConflict, "outbox_pending_approval", err.Error())
+	case errors.Is(err, ErrOutboxApprovalLimitReached):
+		return newProblem(ctx, http.StatusTooManyRequests, "outbox_approval_limit_reached", err.Error())
+	case errors.Is(err, ErrIdentityNotAllowed):
+		return newProblem(ctx, http.StatusForbidden, "identity_not_allowed", err.Error())
 	case errors.Is(err, ErrFolderMessagesMoving), errors.Is(err, ErrMessageMoving):
 		return newProblem(ctx, http.StatusConflict, "mail_message_moving", err.Error())
 	case errors.As(err, &rejected):

@@ -91,6 +91,7 @@ func (i *Instance) startMail(
 	providerOAuthSvc *provideroauth.Service,
 	settingsSvc *settings.Service,
 	webpushSvc *webpush.Service,
+	authSvc *auth.Service,
 ) (*mail.Service, error) {
 	mailSvc, err := mail.NewService(mail.Options{
 		Config:             i.Config,
@@ -108,6 +109,7 @@ func (i *Instance) startMail(
 		CalendarInvites:    calendarInviteAdapter{calendarFn: i.Calendar},
 		CalendarAutoApply:  calendarInviteAdapter{calendarFn: i.Calendar},
 		RemoteImageTimeout: i.opts.MailRemoteImageTimeout,
+		AuthorizeMutation:  authSvc.AuthorizeMutation,
 		OnSyncActivity: func(items, errs int64) {
 			i.systemCounters.AddSyncItems(system.SyncPillarMail, items)
 			i.systemCounters.AddSyncErrors(errs)

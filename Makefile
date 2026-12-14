@@ -1,6 +1,10 @@
 OPENAPI := api/openapi.json
 BASE ?= origin/main
-GO_LICENSES := Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,MIT,MPL-2.0
+GO_LICENSES := Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,MIT,MIT-0,MPL-2.0
+# go-licenses v2's classifier does not recognize MIT-0 ("MIT No Attribution") in
+# github.com/segmentio/asm; cmd/outpost-notices verifies its verbatim MIT-0
+# LICENSE text directly during check-notices.
+GO_LICENSES_IGNORE := --ignore github.com/segmentio/asm
 
 .PHONY: generate-openapi check-openapi generate-config-docs check-config-docs oasdiff docs-screenshots
 
@@ -72,7 +76,7 @@ check-bundle:
 
 # Run after build-binary so Go can load the production embed.FS package.
 check-licenses:
-	CGO_ENABLED=0 GOFLAGS=-tags=webui go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) ./cmd/outpost
+	CGO_ENABLED=0 GOFLAGS=-tags=webui go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) $(GO_LICENSES_IGNORE) ./cmd/outpost
 	npm --prefix web run check:licenses
 
 .PHONY: generate-notices check-notices check-vulns

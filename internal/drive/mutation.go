@@ -63,20 +63,22 @@ func (s *Service) lockWorkspace(workspaceID string) func() {
 }
 
 type storageMutation struct {
-	backend            storageBackend
-	root               *os.Root
-	s3                 *s3StorageBackend
-	workspaceID        string
-	noteProjections    noteProjectionOptions
-	driveTagsEnabled   bool
-	queries            *sqlcgen.Queries
-	applied            []appliedMutation
-	createdFolderToken string
-	needsScan          bool
-	linkUpdates        []incomingLinkUpdate
-	linkResultItemID   string
-	linkReport         *moveLinkReport
-	finalize           func(context.Context, *sqlcgen.Queries, []Item) error
+	svc                  *Service
+	backend              storageBackend
+	root                 *os.Root
+	s3                   *s3StorageBackend
+	workspaceID          string
+	enforceShareLinkWall bool
+	noteProjections      noteProjectionOptions
+	driveTagsEnabled     bool
+	queries              *sqlcgen.Queries
+	applied              []appliedMutation
+	createdFolderToken   string
+	needsScan            bool
+	linkUpdates          []incomingLinkUpdate
+	linkResultItemID     string
+	linkReport           *moveLinkReport
+	finalize             func(context.Context, *sqlcgen.Queries, []Item) error
 }
 
 type appliedMutation struct {
@@ -115,10 +117,18 @@ func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*st
 	if err != nil {
 		var clean bool
 		var rollbackErr error
-		if m.s3 == nil {
+		if errors.Is(err, ErrActiveShareLinkBlocked) {
+			clean, rollbackErr = s.rollbackBlockedMutation(indexCtx, m)
+		} else if m.s3 == nil {
 			clean, rollbackErr = s.rollbackMoves(indexCtx, m)
 		}
-		s.logger.ErrorContext(indexCtx, "could not index committed Drive mutation", "workspace_id", workspaceID, "error", err)
+		if s.logger != nil {
+			if errors.Is(err, ErrActiveShareLinkBlocked) && clean {
+				s.logger.DebugContext(indexCtx, "rolled back Drive mutation blocked by active Share Link", "workspace_id", workspaceID)
+			} else {
+				s.logger.ErrorContext(indexCtx, "could not index committed Drive mutation", "workspace_id", workspaceID, "error", err)
+			}
+		}
 		if !clean {
 			return nil, errors.Join(ErrPartialMutation, applyErr, err, rollbackErr, s.recoverMutation(indexCtx, m))
 		}
@@ -127,7 +137,7 @@ func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*st
 	if m.linkReport != nil && len(m.linkUpdates) > 0 {
 		summary, rewritten, err := s.rewriteIncomingLinks(indexCtx, m)
 		m.linkReport.summary, m.linkReport.rewritten = summary, rewritten
-		if err != nil {
+		if err != nil && s.logger != nil {
 			s.logger.WarnContext(indexCtx, "could not resolve incoming links after a Drive move", "workspace_id", workspaceID, "error", err)
 		}
 	}
@@ -174,6 +184,11 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 	var changes []wsync.Change
 	var embeddingsDirty bool
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if m.enforceShareLinkWall {
+			if err := s.checkAppliedMutationShareLinkWallTx(ctx, q.DB(), m); err != nil {
+				return err
+			}
+		}
 		var err error
 		items, changes, embeddingsDirty, err = s.indexMutation(ctx, q, m)
 		if err != nil || m.finalize == nil {
@@ -243,7 +258,9 @@ func (s *Service) openMutation(ctx context.Context, q *sqlcgen.Queries, workspac
 		if err := s.RequireIdleS3StorageTx(ctx, q, workspaceID); err != nil {
 			return nil, err
 		}
-		return s.newS3Mutation(workspaceID, target, q), nil
+		m := s.newS3Mutation(workspaceID, target, q)
+		m.enforceShareLinkWall = HasShareLinkWriteWall(ctx)
+		return m, nil
 	}
 	root, err := s.openWorkspace(workspaceID, slug)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -253,17 +270,20 @@ func (s *Service) openMutation(ctx context.Context, q *sqlcgen.Queries, workspac
 		return nil, err
 	}
 	return &storageMutation{
-		backend:          newLocalStorageBackend(root, workspaceID, true),
-		root:             root,
-		workspaceID:      workspaceID,
-		driveTagsEnabled: s.driveTagsEnabled,
-		queries:          q,
+		svc:                  s,
+		backend:              newLocalStorageBackend(root, workspaceID, true),
+		root:                 root,
+		workspaceID:          workspaceID,
+		enforceShareLinkWall: HasShareLinkWriteWall(ctx),
+		driveTagsEnabled:     s.driveTagsEnabled,
+		queries:              q,
 	}, nil
 }
 
 func (s *Service) newS3Mutation(workspaceID string, target s3WorkspaceTarget, q *sqlcgen.Queries) *storageMutation {
 	remote := s.newS3WriteBackend(target)
 	return &storageMutation{
+		svc:              s,
 		backend:          remote,
 		s3:               remote,
 		workspaceID:      workspaceID,
@@ -283,7 +303,106 @@ func (m *storageMutation) close() {
 	}
 }
 
+func (s *Service) checkAppliedMutationShareLinkWallTx(ctx context.Context, dbtx sqlcgen.DBTX, m *storageMutation) error {
+	for _, op := range m.applied {
+		if op.trashTransition == trashMoving {
+			continue
+		}
+		if op.move != nil {
+			if err := s.checkShareLinkWriteWallTx(ctx, dbtx, m.workspaceID, op.move.ID, op.move.RelPath, op.move.Kind == "folder"); err != nil {
+				return err
+			}
+		}
+		if len(op.entries) > 0 {
+			if err := s.checkShareLinkWriteWallTx(ctx, dbtx, m.workspaceID, "", op.entries[0].relPath, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rollbackBlockedMutation undoes local moves and newly created single files
+// (local or S3) when commitMutation's WriteTx rejects an applied mutation under
+// the MCP active Share Link write wall. In-place overwrites (preserveIdentity),
+// multi-entry directory copies, and already-completed S3 moves cannot be
+// restored without keeping full prior-byte snapshots, so they report
+// clean=false and trigger a recovery scan while still returning
+// ErrActiveShareLinkBlocked.
+func (s *Service) rollbackBlockedMutation(ctx context.Context, m *storageMutation) (bool, error) {
+	clean := !m.needsScan
+	var rollbackErr error
+	for i := len(m.applied) - 1; i >= 0; i-- {
+		op := m.applied[i]
+		if op.move != nil {
+			if m.s3 != nil {
+				clean = false
+				continue
+			}
+			err := m.rollbackMove(*op.move, op.entries[0])
+			if err == nil && op.trashTransition != "" {
+				err = resetTrashMove(ctx, s.store.WriteQueries(), m.workspaceID, op.move.ID, op.trashTransition)
+			}
+			if err != nil {
+				clean = false
+				rollbackErr = errors.Join(rollbackErr, err)
+			}
+			continue
+		}
+		if len(op.entries) != 1 || op.entries[0].preserveIdentity {
+			clean = false
+			continue
+		}
+		entry := op.entries[0]
+		if m.s3 != nil {
+			if entry.isDir || entry.etag == "" || !s.s3Deletable(ctx, m.s3.target) {
+				clean = false
+				continue
+			}
+			if err := m.s3.client.deleteObject(ctx, m.s3.target.objectKey(entry.relPath), entry.etag); err != nil && !errors.Is(err, ErrNotFound) {
+				clean = false
+				rollbackErr = errors.Join(rollbackErr, err)
+			}
+			continue
+		}
+		if entry.info == nil || entry.info.IsDir() {
+			clean = false
+			continue
+		}
+		parent, err := m.openFolder(path.Dir(entry.relPath))
+		if err != nil {
+			clean = false
+			rollbackErr = errors.Join(rollbackErr, err)
+			continue
+		}
+		name := path.Base(entry.relPath)
+		live, statErr := parent.Lstat(name)
+		if statErr != nil || !os.SameFile(entry.info, live) {
+			_ = parent.Close()
+			clean = false
+			rollbackErr = errors.Join(rollbackErr, ErrUnsafePath, statErr)
+			continue
+		}
+		rmErr := errors.Join(parent.Remove(name), syncDirectory(parent))
+		_ = parent.Close()
+		if rmErr != nil {
+			clean = false
+			rollbackErr = errors.Join(rollbackErr, rmErr)
+		}
+	}
+	return clean, rollbackErr
+}
+
 func (m *storageMutation) commitStagedAt(ctx context.Context, staging *os.Root, stage, sibling, parentPath, name string, options FileCommitOptions) (string, error) {
+	if m.enforceShareLinkWall && m.svc != nil {
+		checkPath := itemPath(parentPath, name)
+		if options.KeepBoth && options.IfMatch == "" {
+			checkPath = parentPath
+		}
+		if err := m.svc.checkShareLinkWriteWallTx(ctx, m.queries.DB(), m.workspaceID, "", checkPath, false); err != nil {
+			return "", err
+		}
+	}
 	var projection *noteProjection
 	var driveContentTags *[]string
 	if m.backend.Kind() == StorageBackendS3 {

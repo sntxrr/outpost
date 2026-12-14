@@ -23,6 +23,9 @@ const (
 	// RotateAppPasswordRevokedAction is the per-Workspace audit_logs.action written
 	// when generated-file Master Key rotation revokes App Passwords tied to retired key IDs.
 	RotateAppPasswordRevokedAction = "auth.app_passwords_revoked_master_key_rotation"
+	// RotateMCPTokenRevokedAction is the per-Workspace audit_logs.action written
+	// when generated-file Master Key rotation revokes MCP Access Tokens tied to retired key IDs.
+	RotateMCPTokenRevokedAction = "mcp.tokens_revoked_master_key_rotation"
 
 	keyFileTempPrefix = ".master.key.tmp-"
 )
@@ -36,6 +39,8 @@ type RotateResult struct {
 	DEKsAlreadyCurrent   int      `json:"deks_already_current"`
 	AppPasswordsRevoked  int64    `json:"app_passwords_revoked,omitempty"`
 	AppPasswordOldKeyIDs []string `json:"app_password_old_key_ids,omitempty"`
+	MCPTokensRevoked     int64    `json:"mcp_tokens_revoked,omitempty"`
+	MCPTokenOldKeyIDs    []string `json:"mcp_token_old_key_ids,omitempty"`
 }
 
 // RotateMasterKeyOffline re-wraps every stored Instance and per-User DEK in
@@ -59,7 +64,7 @@ func RotateMasterKeyOffline(ctx context.Context, store *db.Store, currentRing, t
 	return rotateMasterKeyOffline(ctx, store, currentRing, targetRing, clk, false)
 }
 
-func rotateMasterKeyOffline(ctx context.Context, store *db.Store, currentRing, targetRing *KeyRing, clk clock.Clock, revokeOldAppPasswords bool) (RotateResult, error) {
+func rotateMasterKeyOffline(ctx context.Context, store *db.Store, currentRing, targetRing *KeyRing, clk clock.Clock, revokeRetiredHMACCredentials bool) (RotateResult, error) {
 	if store == nil {
 		return RotateResult{}, errors.New("crypto: db store is required")
 	}
@@ -157,56 +162,30 @@ func rotateMasterKeyOffline(ctx context.Context, store *db.Store, currentRing, t
 		}
 		slices.Sort(result.OldKeyIDs)
 
-		appKeyIDs, err := q.ListAppPasswordKeyIDs(ctx)
+		result.AppPasswordOldKeyIDs, result.AppPasswordsRevoked, err = rotateHMACCredentialsTx(
+			ctx, q, newKeyID, now, revokeRetiredHMACCredentials,
+			"app password", RotateAppPasswordRevokedAction, "app_password",
+			q.ListAppPasswordKeyIDs, q.ListAppPasswordWorkspacesForMasterKey, q.DeleteAppPasswordsForMasterKey,
+		)
 		if err != nil {
-			return fmt.Errorf("crypto: list app password key IDs: %w", err)
-		}
-		for _, id := range appKeyIDs {
-			if id != newKeyID {
-				result.AppPasswordOldKeyIDs = append(result.AppPasswordOldKeyIDs, id)
-			}
-		}
-		slices.Sort(result.AppPasswordOldKeyIDs)
-
-		if revokeOldAppPasswords && len(result.AppPasswordOldKeyIDs) > 0 {
-			workspaces := make(map[string]struct{})
-			for _, oldKeyID := range result.AppPasswordOldKeyIDs {
-				affected, err := q.ListAppPasswordWorkspacesForMasterKey(ctx, oldKeyID)
-				if err != nil {
-					return fmt.Errorf("crypto: list app password workspaces for key %q: %w", oldKeyID, err)
-				}
-				n, err := q.DeleteAppPasswordsForMasterKey(ctx, oldKeyID)
-				if err != nil {
-					return fmt.Errorf("crypto: revoke app passwords for key %q: %w", oldKeyID, err)
-				}
-				result.AppPasswordsRevoked += n
-				for _, wsID := range affected {
-					workspaces[wsID] = struct{}{}
-				}
-			}
-			wsIDs := make([]string, 0, len(workspaces))
-			for wsID := range workspaces {
-				wsIDs = append(wsIDs, wsID)
-			}
-			slices.Sort(wsIDs)
-			for _, wsID := range wsIDs {
-				if err := recordRecoveryAudit(ctx, q, sqlcgen.InsertAuditLogParams{
-					WorkspaceID:  sql.NullString{String: wsID, Valid: true},
-					Action:       RotateAppPasswordRevokedAction,
-					TargetType:   sql.NullString{String: "app_password", Valid: true},
-					MetadataJson: "{}",
-					CreatedAt:    now,
-				}); err != nil {
-					return err
-				}
-			}
+			return err
 		}
 
-		// Record the rotation audit entry whenever DEKs changed, App Passwords were
-		// revoked, or the database had no DEKs yet (so empty-DB rotations are
-		// audited consistently across modes). Repeat idempotent multi-key runs
-		// where all existing DEKs are already current do not duplicate entries.
-		if result.DEKsRewrapped == 0 && result.AppPasswordsRevoked == 0 && len(rows) > 0 {
+		result.MCPTokenOldKeyIDs, result.MCPTokensRevoked, err = rotateHMACCredentialsTx(
+			ctx, q, newKeyID, now, revokeRetiredHMACCredentials,
+			"MCP access token", RotateMCPTokenRevokedAction, "mcp_access_token",
+			q.ListMCPAccessTokenKeyIDs, q.ListMCPAccessTokenWorkspacesForMasterKey, q.DeleteMCPAccessTokensForMasterKey,
+		)
+		if err != nil {
+			return err
+		}
+
+		// Record the rotation audit entry whenever DEKs changed, HMAC-signed
+		// credentials were revoked, or the database had no DEKs yet (so
+		// empty-DB rotations are audited consistently across modes). Repeat
+		// idempotent multi-key runs where all existing DEKs are already current
+		// do not duplicate entries.
+		if result.DEKsRewrapped == 0 && result.AppPasswordsRevoked == 0 && result.MCPTokensRevoked == 0 && len(rows) > 0 {
 			return nil
 		}
 
@@ -227,17 +206,78 @@ func rotateMasterKeyOffline(ctx context.Context, store *db.Store, currentRing, t
 	return result, nil
 }
 
+func rotateHMACCredentialsTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	newKeyID, now string,
+	revoke bool,
+	label, auditAction, targetType string,
+	listKeyIDs func(context.Context) ([]string, error),
+	listWorkspaces func(context.Context, string) ([]string, error),
+	deleteForKey func(context.Context, string) (int64, error),
+) ([]string, int64, error) {
+	keyIDs, err := listKeyIDs(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("crypto: list %s key IDs: %w", label, err)
+	}
+	var oldKeyIDs []string
+	for _, keyID := range keyIDs {
+		if keyID != newKeyID {
+			oldKeyIDs = append(oldKeyIDs, keyID)
+		}
+	}
+	slices.Sort(oldKeyIDs)
+
+	if !revoke || len(oldKeyIDs) == 0 {
+		return oldKeyIDs, 0, nil
+	}
+
+	var revoked int64
+	workspaces := make(map[string]struct{})
+	for _, oldKeyID := range oldKeyIDs {
+		affected, err := listWorkspaces(ctx, oldKeyID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("crypto: list %s workspaces for key %q: %w", label, oldKeyID, err)
+		}
+		n, err := deleteForKey(ctx, oldKeyID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("crypto: revoke %ss for key %q: %w", label, oldKeyID, err)
+		}
+		revoked += n
+		for _, wsID := range affected {
+			workspaces[wsID] = struct{}{}
+		}
+	}
+	wsIDs := make([]string, 0, len(workspaces))
+	for wsID := range workspaces {
+		wsIDs = append(wsIDs, wsID)
+	}
+	slices.Sort(wsIDs)
+	for _, wsID := range wsIDs {
+		if err := recordRecoveryAudit(ctx, q, sqlcgen.InsertAuditLogParams{
+			WorkspaceID:  sql.NullString{String: wsID, Valid: true},
+			Action:       auditAction,
+			TargetType:   sql.NullString{String: targetType, Valid: true},
+			MetadataJson: "{}",
+			CreatedAt:    now,
+		}); err != nil {
+			return nil, 0, err
+		}
+	}
+	return oldKeyIDs, revoked, nil
+}
+
 // RotateGeneratedKeyFileOffline rotates an Outpost-managed Master Key file
 // (<data_dir>/master.key) using a crash-safe three-step sequence:
 //
 //  1. Atomically replace keyPath with a combined ring containing the new key
 //     first and the existing key(s) second (mode 0600, fsynced).
-//  2. Re-wrap every DEK, revoke App Passwords tied to retired key IDs, and
-//     write the audit entries in one SQLite transaction. If the transaction
-//     fails, keyPath is restored to its original contents only after verifying
-//     that every stored DEK still unwraps under the old ring; if the commit
-//     outcome is ambiguous, the staged combined ring is kept on disk so
-//     Outpost can still start.
+//  2. Re-wrap every DEK, revoke App Passwords and MCP Access Tokens tied to
+//     retired key IDs, and write the audit entries in one SQLite transaction. If
+//     the transaction fails, keyPath is restored to its original contents only
+//     after verifying that every stored DEK still unwraps under the old ring; if
+//     the commit outcome is ambiguous, the staged combined ring is kept on disk
+//     so Outpost can still start.
 //  3. Atomically replace keyPath with only the new key (mode 0600, fsynced).
 //
 // If interrupted at any point (including a power cut), keyPath and the database
@@ -335,8 +375,8 @@ func RotateGeneratedKeyFileOffline(ctx context.Context, store *db.Store, current
 		return RotateResult{}, err
 	}
 
-	// Step 2: atomically re-wrap all DEKs, revoke retired App Passwords, and
-	// write the audit entries in SQLite.
+	// Step 2: atomically re-wrap all DEKs, revoke retired App Passwords and MCP
+	// Access Tokens, and write the audit entries in SQLite.
 	result, err := rotateMasterKeyOffline(ctx, store, currentRing, targetRing, clk, true)
 	if err != nil {
 		// Only restore the old-only key file if we can prove every stored DEK

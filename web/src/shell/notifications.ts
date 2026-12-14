@@ -23,6 +23,7 @@ import {
   type TaskReminderEntry,
 } from '../tasks/reminder-toasts';
 import { mailAccountsKey, type MailAccount } from '../mail/accounts-query';
+import { useOutbox, type OutboxEntry } from '../mail/outbox/outbox-query';
 import { reconnectHash } from '../settings/mail-reconnect-hash';
 import { useStorageUsage } from '../settings/storage-queries';
 import { syncConnectionsKey, syncConnectionStatus } from '../settings/sync-queries';
@@ -31,10 +32,11 @@ type StorageUsage = components['schemas']['StorageUsage'];
 type InstanceStorageUsage = components['schemas']['InstanceStorageUsage'];
 type SyncConnection = components['schemas']['SyncConnectionResource'];
 
-export type NotificationGroupId = 'calendar' | 'tasks' | 'sync' | 'storage' | 'admin';
+export type NotificationGroupId = 'mail' | 'calendar' | 'tasks' | 'sync' | 'storage' | 'admin';
 export type NotificationTone = 'info' | 'warn' | 'error';
 
 export type NotificationDestination =
+  | { to: '/mail'; search: { view: 'outbox' } }
   | { to: '/calendar'; search: { date: string; view: 'agenda'; event: string; occurrence?: string } }
   | { to: '/tasks/$taskRef'; params: { taskRef: string } }
   | { to: '/settings/mail/$accountId'; params: { accountId: string }; hash?: string }
@@ -87,12 +89,70 @@ export interface NotificationGroup {
 }
 
 const groupOrder: readonly { id: NotificationGroupId; label: string }[] = [
+  { id: 'mail', label: 'Mail approvals' },
   { id: 'calendar', label: 'Calendar reminders' },
   { id: 'tasks', label: 'Tasks' },
   { id: 'sync', label: 'Sync errors' },
   { id: 'storage', label: 'Storage' },
   { id: 'admin', label: 'Admin' },
 ];
+
+function summarizeOutboxRecipients(entry: Pick<OutboxEntry, 'to' | 'cc' | 'bcc' | 'recipients'>): string {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const add = (addr: string | undefined) => {
+    const trimmed = addr?.trim() ?? '';
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.push(trimmed);
+  };
+  for (const list of [entry.to, entry.cc, entry.bcc]) {
+    for (const item of list ?? []) add(item.address);
+  }
+  for (const raw of entry.recipients ?? []) add(raw);
+  if (ordered.length === 0) return '';
+  if (ordered.length === 1) return `To ${ordered[0]}`;
+  return `To ${ordered[0]} +${ordered.length - 1} more`;
+}
+
+export function buildMailApprovalNotifications(entries?: readonly OutboxEntry[]): NotificationItem[] {
+  if (!entries?.length) return [];
+  const items: NotificationItem[] = [];
+  for (const entry of entries) {
+    if (entry.status !== 'pending_approval') continue;
+    const sourceLabel = entry.mcp_source_label?.trim()
+      || (entry.mcp_source_kind === 'token'
+        ? 'MCP Access Token'
+        : entry.mcp_source_kind === 'connection'
+          ? 'AI assistant'
+          : '');
+    const sourcePart = sourceLabel
+      ? `Queued by ${sourceLabel}${entry.mcp_source_revoked ? ' (revoked)' : ''}`
+      : 'Waiting for approval';
+    const recipientsPart = summarizeOutboxRecipients(entry);
+    const firstTimeCount = entry.first_time_recipients?.filter((r) => r.trim()).length ?? 0;
+    const hasFirstTime = Boolean(entry.has_first_time_recipients) || firstTimeCount > 0;
+    const parts = [sourcePart];
+    if (recipientsPart) parts.push(recipientsPart);
+    if (hasFirstTime) {
+      parts.push(firstTimeCount > 1 ? `${firstTimeCount} first-time recipients` : 'First-time recipient');
+    }
+    items.push({
+      id: `mail-approval:${entry.id}`,
+      revision: `${entry.etag || entry.updated_at}:${entry.mcp_source_revoked ? 'revoked' : 'active'}`,
+      group: 'mail',
+      tone: 'warn',
+      title: entry.subject?.trim() || '(no subject)',
+      detail: parts.join(' · '),
+      actionLabel: 'Review in Outbox',
+      destination: { to: '/mail', search: { view: 'outbox' } },
+      testID: `notification-mail-approval-${entry.id}`,
+    });
+  }
+  return items;
+}
 
 export function buildWorkspaceStorageNotifications(usage?: StorageUsage): NotificationItem[] {
   if (!usage || (usage.status !== 'warning' && usage.status !== 'exceeded')) return [];
@@ -582,6 +642,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const workspaceStorage = useStorageUsage(userID);
   const adminStorage = useInstanceUsage(userID, isAdmin);
   const mailAccounts = useOptionalMailAccounts(userID, Boolean(capabilities?.features.mail));
+  const mailOutbox = useOutbox(userID, Boolean(capabilities?.features.mail));
   const syncConnections = useOptionalSyncConnections(
     userID,
     Boolean(capabilities?.features.calendar || capabilities?.features.contacts),
@@ -592,6 +653,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const dismissed = useDismissedNotifications(userID);
 
   const allItems = useMemo(() => [
+    ...buildMailApprovalNotifications(mailOutbox.data),
     ...buildCalendarReminderNotifications(calendarReminders),
     ...buildTaskReminderNotifications(taskReminders),
     ...buildTaskNoticeNotifications(taskNotices.notices),
@@ -601,6 +663,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     ...(isAdmin ? buildAdminStorageNotifications(adminStorage.data) : []),
     ...(isAdmin ? buildAdminSystemNotifications(instance.data) : []),
   ], [
+    mailOutbox.data,
     calendarReminders,
     taskReminders,
     taskNotices.notices,
@@ -618,6 +681,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     if (isAdmin && adminStorage.isSuccess) prefixes.push('storage:admin');
     if (isAdmin && instance.isSuccess) prefixes.push('admin:insecure-http');
     if (mailAccounts.isSuccess) prefixes.push('mail:');
+    if (mailOutbox.isSuccess) prefixes.push('mail-approval:');
     if (syncConnections.isSuccess) prefixes.push('sync:');
     return prefixes;
   }, [
@@ -627,6 +691,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     adminStorage.isSuccess,
     instance.isSuccess,
     mailAccounts.isSuccess,
+    mailOutbox.isSuccess,
     syncConnections.isSuccess,
   ]);
 

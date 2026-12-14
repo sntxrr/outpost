@@ -191,7 +191,7 @@ SELECT id, workspace_id, actor_type, actor_id, action,
     target_type, target_id, client_ip, metadata_json, created_at
 FROM audit_logs
 WHERE workspace_id = ?
-  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%')
+  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%' OR action LIKE 'mcp.%')
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
@@ -200,7 +200,7 @@ SELECT id, workspace_id, actor_type, actor_id, action,
     target_type, target_id, client_ip, metadata_json, created_at
 FROM audit_logs
 WHERE workspace_id = ?
-  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%')
+  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%' OR action LIKE 'mcp.%')
   AND (created_at < ? OR (created_at = ? AND id < ?))
 ORDER BY created_at DESC, id DESC
 LIMIT ?;

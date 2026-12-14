@@ -265,6 +265,9 @@ func (s *Service) DeleteContactGroup(ctx context.Context, p *authctx.Principal, 
 	if err := origin.Validate(); err != nil {
 		return err
 	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpForbidden("Contact Group deletion is not allowed")
+	}
 	return s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
 		current, err := GetContactGroupTx(ctx, q, workspace, groupID)
 		if err != nil {
@@ -487,6 +490,9 @@ func (s *Service) DeleteContactGroupTx(ctx context.Context, q *sqlcgen.Queries, 
 	if err := origin.Validate(); err != nil {
 		return err
 	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpForbidden("Contact Group deletion is not allowed")
+	}
 	if !origin.AllowsReadOnlyAddressBook() {
 		if err := WritableAddressBookTx(ctx, q, row.WorkspaceID, row.AddressBookID); err != nil {
 			return err
@@ -515,6 +521,9 @@ func (s *Service) DeleteContactGroupTx(ctx context.Context, q *sqlcgen.Queries, 
 func (s *Service) DeleteContactGroupByIDTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, groupID string) error {
 	if err := origin.Validate(); err != nil {
 		return err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpForbidden("Contact Group deletion is not allowed")
 	}
 	group, err := q.GetContactGroup(ctx, sqlcgen.GetContactGroupParams{
 		WorkspaceID: workspaceID,

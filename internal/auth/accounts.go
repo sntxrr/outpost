@@ -306,7 +306,7 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 	var user User
 	var suspended bool
 	var adminRevoked bool
-	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, true, true); err != nil {
 			return err
 		}
@@ -351,6 +351,18 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 				return err
 			}
 			if err := revokeAccountCredentials(ctx, q, user.ID, user.WorkspaceID, now); err != nil {
+				return err
+			}
+			if err := q.SetUserMCPEnabled(ctx, sqlcgen.SetUserMCPEnabledParams{
+				McpEnabled: 0,
+				UpdatedAt:  now,
+				ID:         user.ID,
+			}); err != nil {
+				return err
+			}
+			// Every pending_approval Outbox row is MCP-staged; delete all of
+			// them atomically inside the suspend transaction.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM mail_outbox WHERE workspace_id = ? AND status = 'pending_approval'`, user.WorkspaceID); err != nil {
 				return err
 			}
 		}
@@ -462,6 +474,12 @@ func protectLastAdmin(ctx context.Context, q *sqlcgen.Queries, row userRecord) e
 	return err
 }
 
+// revokeAccountCredentials revokes all active sessions, App Passwords, OAuth
+// families (API and MCP), MCP Access Tokens, and pending MCP approvals/codes
+// for userID. Shared by User suspension and password/TOTP recovery links so
+// compromised-account recovery never leaves static MCP tokens active while
+// preserving users.mcp_enabled on recovery (suspension resets mcp_enabled
+// explicitly in its own branch).
 func revokeAccountCredentials(ctx context.Context, q *sqlcgen.Queries, userID, workspaceID, now string) error {
 	if err := q.RevokeUserSessions(ctx, sqlcgen.RevokeUserSessionsParams{UserID: userID, RevokedAt: nullStr(now)}); err != nil {
 		return err
@@ -472,6 +490,15 @@ func revokeAccountCredentials(ctx context.Context, q *sqlcgen.Queries, userID, w
 		if err := revoke(ctx, userID); err != nil {
 			return err
 		}
+	}
+	if _, err := q.DeleteUserMCPAccessTokens(ctx, userID); err != nil {
+		return err
+	}
+	if _, err := q.DeleteUserPendingMCPApprovals(ctx, userID); err != nil {
+		return err
+	}
+	if _, err := q.DeleteUserPendingMCPCodes(ctx, userID); err != nil {
+		return err
 	}
 	if err := deletePushSubscriptionsForUserTx(ctx, q, userID); err != nil {
 		return err

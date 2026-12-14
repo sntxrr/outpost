@@ -1,0 +1,178 @@
+@reference "../styles.css";
+
+@layer components.mcp {
+  .mcp-matrix {
+    @apply grid min-w-0 gap-3;
+  }
+
+  .mcp-matrix-toolbar {
+    @apply flex flex-wrap items-center gap-2.5;
+  }
+
+  .mcp-matrix-toolbar-hint {
+    @apply text-xs;
+    color: var(--text-secondary);
+  }
+
+  .mcp-matrix-wrap {
+    @apply min-w-0 overflow-x-auto rounded-lg;
+    max-inline-size: 100%;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .mcp-matrix-wrap,
+  :root[data-surface="flat"] .mcp-matrix-wrap {
+    background: var(--bg-subtle);
+  }
+
+  .mcp-matrix-table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+  }
+
+  .mcp-matrix-table th,
+  .mcp-matrix-table td {
+    padding: 0.5rem 0.625rem;
+    border-block-end: 1px solid var(--border-hairline);
+    vertical-align: middle;
+  }
+
+  .mcp-matrix-table tbody tr:last-child th,
+  .mcp-matrix-table tbody tr:last-child td {
+    border-block-end: 0;
+  }
+
+  .mcp-matrix-table thead th {
+    @apply text-xs font-semibold;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  :root[data-surface="hybrid"] .mcp-matrix-table thead th,
+  :root[data-surface="flat"] .mcp-matrix-table thead th {
+    background: var(--bg-canvas);
+  }
+
+  .mcp-matrix-table thead th.mcp-matrix-app-col {
+    text-align: start;
+    padding-inline-start: 0.75rem;
+  }
+
+  .mcp-matrix-col-head {
+    @apply inline-flex items-center justify-center gap-1;
+  }
+
+  .mcp-matrix-app-name {
+    @apply font-medium;
+    color: var(--text-primary);
+    text-align: start;
+    padding-inline-start: 0.75rem;
+    white-space: nowrap;
+  }
+
+  .mcp-matrix-cell {
+    text-align: center;
+    min-inline-size: 4rem;
+  }
+
+  .mcp-matrix-cell[data-disabled-by-admin="true"] {
+    background: color-mix(in oklab, var(--bg-subtle) 70%, transparent);
+    color: var(--text-muted);
+  }
+
+  .mcp-matrix-cell[data-muted-grant="true"] {
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-canvas));
+  }
+
+  .mcp-matrix-cell[data-locked="true"] {
+    background: color-mix(in oklab, var(--bg-subtle) 65%, transparent);
+  }
+
+  .mcp-matrix-check {
+    @apply inline-flex cursor-pointer items-center justify-center gap-1 rounded;
+    min-inline-size: 2rem;
+    min-block-size: 2rem;
+  }
+
+  .mcp-matrix-check:has(input:disabled) {
+    @apply cursor-not-allowed opacity-65;
+  }
+
+  .mcp-matrix-check input,
+  .mcp-matrix-disabled-cell input {
+    @apply m-0 size-4 shrink-0;
+    accent-color: var(--accent);
+  }
+
+  .mcp-matrix-disabled-cell {
+    @apply inline-flex flex-col items-center justify-center gap-0.5;
+  }
+
+  .mcp-matrix-disabled-cell input {
+    @apply cursor-not-allowed opacity-55;
+  }
+
+  .mcp-matrix-disabled-label {
+    @apply text-[0.6875rem] leading-tight font-medium;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .mcp-matrix-cell[data-muted-grant="true"] .mcp-matrix-disabled-label {
+    color: var(--status-warn);
+  }
+
+  .mcp-matrix-lock-icon {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mcp-matrix-na {
+    color: var(--text-muted);
+    user-select: none;
+  }
+
+  .mcp-muted-summary {
+    @apply m-0 text-xs;
+    color: var(--text-secondary);
+  }
+
+  .mcp-warning-banner {
+    @apply flex items-start gap-2.5 rounded-lg p-3 text-sm leading-relaxed;
+    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-canvas));
+    border: 1px solid color-mix(in oklab, var(--status-warn) 45%, var(--border-hairline));
+    color: var(--text-primary);
+  }
+
+  .mcp-warning-banner > svg {
+    @apply mt-0.5 shrink-0;
+    color: var(--status-warn);
+  }
+
+  .mcp-warning-banner-body {
+    @apply grid min-w-0 flex-1 gap-1;
+    overflow-wrap: anywhere;
+  }
+
+  .mcp-warning-banner-body p {
+    @apply m-0;
+  }
+
+  @media (pointer: coarse) {
+    .mcp-matrix-check {
+      min-inline-size: 2.75rem;
+      min-block-size: 2.75rem;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .mcp-matrix-wrap,
+    .mcp-warning-banner {
+      border: 1px solid CanvasText;
+    }
+  }
+}

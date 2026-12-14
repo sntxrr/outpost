@@ -499,7 +499,25 @@ type InsertUserParams struct {
 	UpdatedAt    string         `json:"updated_at"`
 }
 
-func (q *Queries) InsertUser(ctx context.Context, arg InsertUserParams) (User, error) {
+type InsertUserRow struct {
+	ID                         string         `json:"id"`
+	Email                      string         `json:"email"`
+	Username                   string         `json:"username"`
+	DisplayName                string         `json:"display_name"`
+	PasswordHash               sql.NullString `json:"password_hash"`
+	IsAdmin                    int64          `json:"is_admin"`
+	Status                     string         `json:"status"`
+	StorageSlug                string         `json:"storage_slug"`
+	TotpEnabled                int64          `json:"totp_enabled"`
+	TotpSecretEncrypted        sql.NullString `json:"totp_secret_encrypted"`
+	TotpPendingSecretEncrypted sql.NullString `json:"totp_pending_secret_encrypted"`
+	TotpLastUsedStep           sql.NullInt64  `json:"totp_last_used_step"`
+	CreatedAt                  string         `json:"created_at"`
+	UpdatedAt                  string         `json:"updated_at"`
+	AuthGeneration             int64          `json:"auth_generation"`
+}
+
+func (q *Queries) InsertUser(ctx context.Context, arg InsertUserParams) (InsertUserRow, error) {
 	row := q.db.QueryRowContext(ctx, insertUser,
 		arg.ID,
 		arg.Email,
@@ -512,7 +530,7 @@ func (q *Queries) InsertUser(ctx context.Context, arg InsertUserParams) (User, e
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
-	var i User
+	var i InsertUserRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
@@ -746,7 +764,7 @@ SELECT id, workspace_id, actor_type, actor_id, action,
     target_type, target_id, client_ip, metadata_json, created_at
 FROM audit_logs
 WHERE workspace_id = ?
-  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%')
+  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%' OR action LIKE 'mcp.%')
   AND (created_at < ? OR (created_at = ? AND id < ?))
 ORDER BY created_at DESC, id DESC
 LIMIT ?
@@ -805,7 +823,7 @@ SELECT id, workspace_id, actor_type, actor_id, action,
     target_type, target_id, client_ip, metadata_json, created_at
 FROM audit_logs
 WHERE workspace_id = ?
-  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%')
+  AND (action LIKE 'auth.%' OR action LIKE 'app_password.%' OR action LIKE 'share.%' OR action LIKE 'mcp.%')
 ORDER BY created_at DESC, id DESC
 LIMIT ?
 `

@@ -194,8 +194,21 @@ describe('static runtime import boundaries', () => {
       /^tasks\/dialog\//,
       /^tasks\/tasks\.css$/,
       /^calendar\/calendar\.css$/,
+      /^mail\/mail\.css$/,
+      /^mail\/mail-page\.tsx$/,
+      /^mail\/outbox\/outbox\.css$/,
+      /^mail\/outbox\/outbox-nav\.css$/,
+      /^mail\/outbox\/outbox-view\.tsx$/,
+      /^mail\/outbox\/outbox-nav\.tsx$/,
+      /^mail\/outbox\/outbox\.ts$/,
     ];
-    for (const entry of ['shell/workspace.tsx', 'workbench/workbench-store.ts', 'workbench/workbench-stub.tsx']) {
+    for (const entry of [
+      'shell/workspace.tsx',
+      'shell/notifications.ts',
+      'shell/header-notifications.tsx',
+      'workbench/workbench-store.ts',
+      'workbench/workbench-stub.tsx',
+    ]) {
       const { local, external } = collectGraph(entry);
       expect(local.filter((f) => forbiddenForShell.some((p) => p.test(f))), `${entry} imports lazy Workbench/Pillar modules`).toEqual([]);
       expect(
@@ -203,6 +216,12 @@ describe('static runtime import boundaries', () => {
         `${entry} imports heavy vendor libraries`,
       ).toEqual([]);
     }
+
+    const outboxQuery = collectGraph('mail/outbox/outbox-query.ts');
+    expect(
+      outboxQuery.local.filter((f) => f !== 'mail/outbox/outbox-query.ts' && (f.startsWith('mail/') || f.endsWith('.css'))),
+      'mail/outbox/outbox-query.ts must stay free of Mail UI, Compose, and CSS imports',
+    ).toEqual([]);
 
     const drawer = collectGraph('workbench/workbench-drawer.tsx');
     expect(drawer.local.filter((f) => /^notes\/(markdown-editor\.tsx|notes\.css)$/.test(f))).toEqual([]);
@@ -393,5 +412,18 @@ describe('static runtime import boundaries', () => {
     const tasksSearchParams = collectGraph('tasks/search-params.ts');
     expect(tasksSearchParams.local).toEqual(['tasks/search-params.ts']);
     expect(tasksSearchParams.external).toEqual([]);
+  });
+
+  it('keeps shared MCP permission helpers pure and matrix free of Admin/Settings/App imports', () => {
+    const mcpPerms = collectGraph('mcp/permissions.ts');
+    expect(mcpPerms.local).toEqual(['mcp/permissions.ts']);
+    expect(mcpPerms.external).toEqual([]);
+
+    const mcpMatrix = collectGraph('mcp/permission-matrix.tsx');
+    const forbiddenForMCP = /^(?:admin|calendar|contacts|drive|mail|notes|settings|tasks|workbench)\//;
+    expect(
+      mcpMatrix.local.filter((f) => forbiddenForMCP.test(f)),
+      'mcp/permission-matrix.tsx must stay free of Admin/Settings/App imports',
+    ).toEqual([]);
   });
 });

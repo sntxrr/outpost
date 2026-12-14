@@ -202,6 +202,84 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ai/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get AI assistants (MCP) settings, ceiling, allowlists, active counts, and diagnostics */
+        get: operations["getAdminAIMCP"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update AI assistants (MCP) settings, ceiling, and allowlists */
+        patch: operations["patchAdminAIMCP"];
+        trace?: never;
+    };
+    "/api/v1/admin/ai/mcp/access-tokens/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Turn off MCP Access Tokens and revoke all active tokens
+         * @description Disables static MCP Access Tokens on the Instance and revokes all active MCP Access Tokens while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_access_tokens_disable_confirmation_required with live counts when confirm is false.
+         */
+        post: operations["disableAdminAIMCPAccessTokens"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ai/mcp/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Turn off Instance MCP and purge all MCP credentials
+         * @description Turns Instance MCP off and hard-deletes all MCP Connections, MCP Access Tokens, pending MCP OAuth approvals/codes, dynamically registered MCP clients, and User MCP opt-ins while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_disable_confirmation_required with live counts when confirm is false, and 409 managed_by_config when [mcp] enabled is locked by environment or outpost.toml.
+         */
+        post: operations["disableAdminAIMCP"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ai/mcp/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Purge all Instance MCP credentials and pending OAuth state
+         * @description Explicitly hard-deletes all MCP Connections, MCP Access Tokens, pending MCP OAuth approvals/codes, dynamically registered MCP clients, and User MCP opt-ins while preserving already-queued pending_approval Mail Outbox rows. Also works when OUTPOST_MCP_ENABLED=false is locked by config to tear down hidden credentials; returns 409 managed_by_config when [mcp] enabled is locked to true.
+         */
+        post: operations["purgeAdminAIMCP"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/ai/models/download": {
         parameters: {
             query?: never;
@@ -3256,6 +3334,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/outbox/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve a pending_approval Outbox entry in an interactive browser session, refreshing Date and queuing SMTP delivery with the normal Undo Send delay */
+        post: operations["approveMailOutbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/outbox/{id}/send-now": {
         parameters: {
             query?: never;
@@ -3719,6 +3814,127 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Workspace AI assistants (MCP) status, ceiling, and connected credentials */
+        get: operations["getMyMCP"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Enable or disable Workspace AI assistants (MCP)
+         * @description Enables MCP for the authenticated User's Workspace (requires Instance MCP enabled — 403 mcp_disabled otherwise — and fresh Step-up Re-authentication — 403 step_up_required otherwise) or irreversibly disables MCP and revokes all MCP Connections, MCP Access Tokens, and pending MCP approvals/codes when confirm_disable is true (returning 409 mcp_disable_confirmation_required with active counts when false).
+         */
+        patch: operations["patchMyMCP"];
+        trace?: never;
+    };
+    "/api/v1/me/mcp/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List OAuth MCP Connections */
+        get: operations["listMyMCPConnections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/mcp/connections/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an OAuth MCP Connection */
+        delete: operations["revokeMyMCPConnection"];
+        options?: never;
+        head?: never;
+        /**
+         * Update or rename an OAuth MCP Connection
+         * @description Updates live permissions (preserving muted Disabled-by-Admin cells), Sending Identity allowlist, and/or display name on an OAuth MCP Connection. Changes apply on the next /mcp request.
+         */
+        patch: operations["updateMyMCPConnection"];
+        trace?: never;
+    };
+    "/api/v1/me/mcp/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Turn off Workspace AI assistants (MCP) and revoke all MCP credentials
+         * @description Irreversibly turns off MCP for the authenticated User's Workspace and revokes all MCP Connections, MCP Access Tokens, and pending MCP approvals/codes while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_disable_confirmation_required with live counts when confirm is false.
+         */
+        post: operations["disableMyMCP"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/mcp/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List MCP Access Tokens */
+        get: operations["listMyMCPTokens"];
+        put?: never;
+        /**
+         * Create a copy-once MCP Access Token
+         * @description Creates a /mcp-only op_mcp_... Bearer token gated by Step-up Re-authentication. Permissions default to all-unchecked; expiry defaults to 90d (presets: 30d, 90d, 365d, none). The raw secret is returned once and never stored in plaintext.
+         */
+        post: operations["createMyMCPToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/mcp/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an MCP Access Token */
+        delete: operations["revokeMyMCPToken"];
+        options?: never;
+        head?: never;
+        /**
+         * Update or rename an MCP Access Token
+         * @description Updates live permissions (preserving muted Disabled-by-Admin cells), Sending Identity allowlist, and/or label on an MCP Access Token. Changes apply on the next /mcp request.
+         */
+        patch: operations["updateMyMCPToken"];
         trace?: never;
     };
     "/api/v1/me/oidc": {
@@ -4289,11 +4505,59 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Authorize a first-party public client */
+        /** Authorize a first-party or MCP public client */
         get: operations["oauthAuthorize"];
         put?: never;
-        /** Approve or deny the authorization request in the browser */
-        post: operations["oauthApprove"];
+        /**
+         * Approve or deny an OAuth consent request (deprecated; replaced by POST /api/v1/oauth/consent/{id})
+         * @deprecated
+         */
+        post: operations["oauthAuthorizeDecision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/oauth/consent/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect a pending OAuth consent request
+         * @description Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.
+         */
+        get: operations["getOAuthConsent"];
+        put?: never;
+        /**
+         * Approve or cancel a pending OAuth consent request
+         * @description Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.
+         */
+        post: operations["submitOAuthConsent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Save draft MCP consent selections across Step-up round-trips
+         * @description Updates selected MCP permissions, optional Sending Identity allowlist, and display name on a pending 10-minute MCP OAuth approval without consuming it so User selections survive an OIDC Step-up redirect.
+         */
+        patch: operations["updateOAuthConsentDraft"];
+        trace?: never;
+    };
+    "/api/v1/oauth/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dynamically register a public PKCE MCP client (RFC 7591, allowlisted) */
+        post: operations["oauthRegister"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6300,6 +6564,10 @@ export interface components {
             /** @enum {string} */
             scope: "dav";
         };
+        ApproveMailOutboxBody: {
+            /** @description The Outbox entry's current ETag (alternative to sending If-Match). */
+            etag?: string;
+        };
         ArchiveDoneResult: {
             /**
              * Format: int64
@@ -6726,6 +6994,8 @@ export interface components {
             current_password: string;
             /** @description New password (minimum 8 characters). */
             new_password: string;
+            /** @description When true, revokes all active OAuth MCP Connections for this User. */
+            revoke_mcp_connections?: boolean;
             /** @description When true, revokes all other active web sessions for this User. */
             revoke_other_sessions?: boolean;
         };
@@ -7232,6 +7502,38 @@ export interface components {
             /** @description Optional Storage Backend override for the invited User. Requires recent Step-up Re-authentication when assigning local or S3 storage. Omit or use backend "default" for the Instance default. */
             storage?: components["schemas"]["StorageAssignment"];
         };
+        CreateMCPAccessTokenInput: {
+            allowed_identity_ids?: string[] | null;
+            /**
+             * @default 90d
+             * @enum {string}
+             */
+            expiry: "30d" | "90d" | "365d" | "none";
+            label: string;
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
+        CreateMCPTokenOutputBody: {
+            allowed_identity_ids: string[];
+            /** Format: date-time */
+            created_at: string;
+            effective_permissions: components["schemas"]["MCPPermissions"];
+            etag: string;
+            expired: boolean;
+            /** Format: date-time */
+            expires_at?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "token";
+            label: string;
+            /** Format: date-time */
+            last_used_at?: string;
+            muted_by_admin: boolean;
+            permissions: components["schemas"]["MCPPermissions"];
+            /** @description Copy-once op_mcp_... Bearer secret for /mcp. */
+            token: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
         CreateMailAccountInputBody: {
             /** @description Display color as #rrggbb. */
             color?: string;
@@ -7515,6 +7817,10 @@ export interface components {
             /** @description Exclusive source wall time, empty when no timed end is projected. */
             wall_end?: string;
             wall_start: string;
+        };
+        DisableUserMCPInputBody: {
+            /** @description Must be true to irreversibly revoke all MCP Connections, MCP Access Tokens, and pending MCP approvals/codes. Omit or pass false to inspect live counts. */
+            confirm?: boolean;
         };
         DiscardMailDraftsBody: {
             /** @description Optional Mail Account (mac_...) scoping all=true. */
@@ -8264,6 +8570,12 @@ export interface components {
             /** @description Active (non-archived, non-trashed) Tasks linked to the target item in the authenticated Workspace. */
             items: components["schemas"]["TaskResource"][] | null;
         };
+        ListMCPConnectionsOutputBody: {
+            items: components["schemas"]["MCPConnectionRepresentation"][];
+        };
+        ListMCPTokensOutputBody: {
+            items: components["schemas"]["MCPAccessTokenRepresentation"][];
+        };
         ListMailFoldersOutputBody: {
             items: components["schemas"]["MailFolderResource"][] | null;
         };
@@ -8392,6 +8704,281 @@ export interface components {
             addresses?: string[] | null;
             /** @description Optional Mail Message identifiers (msg_...) to evaluate for verified BIMI brand logos when no Outpost Contact photo matches. */
             message_ids?: string[] | null;
+        };
+        MCPAccessTokenRepresentation: {
+            allowed_identity_ids: string[];
+            /** Format: date-time */
+            created_at: string;
+            effective_permissions: components["schemas"]["MCPPermissions"];
+            etag: string;
+            expired: boolean;
+            /** Format: date-time */
+            expires_at?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "token";
+            label: string;
+            /** Format: date-time */
+            last_used_at?: string;
+            muted_by_admin: boolean;
+            permissions: components["schemas"]["MCPPermissions"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        MCPAccessTokenResource: {
+            allowed_identity_ids: string[];
+            /** Format: date-time */
+            created_at: string;
+            effective_permissions: components["schemas"]["MCPPermissions"];
+            expired: boolean;
+            /** Format: date-time */
+            expires_at?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "token";
+            label: string;
+            /** Format: date-time */
+            last_used_at?: string;
+            muted_by_admin: boolean;
+            permissions: components["schemas"]["MCPPermissions"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        MCPActiveCounts: {
+            /**
+             * Format: int64
+             * @description Active MCP Access Tokens across all Users on the Instance.
+             */
+            active_access_tokens: number;
+            /**
+             * Format: int64
+             * @description Active OAuth MCP Connections across all Users on the Instance.
+             */
+            active_connections: number;
+            /**
+             * Format: int64
+             * @description Distinct Users with MCP enabled or at least one active MCP Connection or MCP Access Token.
+             */
+            affected_users: number;
+            /**
+             * Format: int64
+             * @description Users who currently have MCP enabled on their Workspace.
+             */
+            enabled_users: number;
+        };
+        MCPAdminPatch: {
+            /** @description Enable or disable static MCP Access Tokens. Turning off requires confirm_disable_access_tokens=true (or POST /api/v1/admin/ai/mcp/access-tokens/disable). */
+            access_tokens_enabled?: boolean;
+            /** @description Updated 6-App x Tier Instance permission ceiling. */
+            ceiling?: components["schemas"]["MCPPermissions"];
+            /** @description Replacement CIMD metadata allowlist (normalized HTTPS hosts/origins or exact metadata URLs). */
+            cimd_allowlist?: string[];
+            /**
+             * @description CIMD onboarding mode (off or allowlisted).
+             * @enum {string}
+             */
+            cimd_mode?: "off" | "allowlisted";
+            /** @description Must be true when setting enabled=false to confirm hard-deleting all MCP credentials and pending approvals/codes. */
+            confirm_disable?: boolean;
+            /** @description Must be true when setting access_tokens_enabled=false to confirm revoking all active MCP Access Tokens. */
+            confirm_disable_access_tokens?: boolean;
+            /**
+             * @description DCR onboarding mode (off or allowlisted).
+             * @enum {string}
+             */
+            dcr_mode?: "off" | "allowlisted";
+            /** @description Turn Instance MCP on or off. Turning off requires confirm_disable=true (or POST /api/v1/admin/ai/mcp/disable). */
+            enabled?: boolean;
+            /** @description Optional Instance max_tier cap (empty string clears cap, or none, read, write, delete, send). */
+            max_tier?: string;
+            /** @description Replacement Allowed web apps HTTPS redirect-host allowlist. */
+            redirect_host_allowlist?: string[];
+            /** @description Restore the CIMD metadata allowlist to Outpost's seeded defaults. */
+            restore_default_cimd_allowlist?: boolean;
+            /** @description Restore the Allowed web apps redirect-host allowlist to Outpost's seeded defaults. */
+            restore_default_redirect_host_allowlist?: boolean;
+        };
+        MCPAdminResource: {
+            /** @description Whether static MCP Access Tokens (op_mcp_...) are permitted while MCP is on (default true). */
+            access_tokens_enabled: boolean;
+            /** @description Effective Instance-wide 6-App x Tier permission ceiling after applying [mcp] allow_mail_send and [mcp] max_tier locks. */
+            ceiling: components["schemas"]["MCPPermissions"];
+            /** @description True when every App and tier in the effective ceiling is off. */
+            ceiling_empty: boolean;
+            /** @description Editable CIMD metadata allowlist (normalized HTTPS origins or exact metadata URLs). */
+            cimd_allowlist: string[] | null;
+            /**
+             * @description Client ID Metadata Documents onboarding mode (default allowlisted).
+             * @enum {string}
+             */
+            cimd_mode: "off" | "allowlisted";
+            /** @description Live active MCP Connection, MCP Access Token, and affected User counts. */
+            counts: components["schemas"]["MCPActiveCounts"];
+            /** @description Whether SQLite currently stores mcp.enabled=true (differs from enabled when overridden by OUTPOST_MCP_ENABLED or outpost.toml). */
+            db_enabled: boolean;
+            /**
+             * @description Dynamic Client Registration onboarding mode (default off).
+             * @enum {string}
+             */
+            dcr_mode: "off" | "allowlisted";
+            /** @description Seeded default CIMD metadata allowlist used by restore defaults. */
+            default_cimd_allowlist: string[] | null;
+            /** @description Seeded default Allowed web apps redirect-host allowlist used by restore defaults. */
+            default_redirect_host_allowlist: string[] | null;
+            /** @description Effective Instance-wide MCP enabled state. */
+            enabled: boolean;
+            /** @description True when OUTPOST_PUBLIC_URL uses https:// without direct TLS or configured OUTPOST_TRUSTED_PROXIES. */
+            https_proxy_warning: boolean;
+            /** @description Plain-English reverse-proxy HTTPS diagnostic message when https_proxy_warning is true. */
+            https_proxy_warning_message?: string;
+            /** @description True when CIMD or DCR is enabled; loopback redirects (127.0.0.1, [::1], localhost) are allowed automatically. */
+            loopback_redirects_allowed: boolean;
+            /** @description Field names currently locked by OUTPOST_MCP_* environment variables or outpost.toml. */
+            managed_fields: string[] | null;
+            /** @description Effective [mcp] max_tier cap (empty for no cap, or none, read, write, delete, send). */
+            max_tier: string;
+            /** @description Per-field configuration provenance and Managed-by-config lock state for [mcp] settings. */
+            provenance: components["schemas"]["MCPConfigProvenance"];
+            /** @description Editable Allowed web apps HTTPS redirect-host allowlist. */
+            redirect_host_allowlist: string[] | null;
+        };
+        MCPAppPermissions: {
+            delete: boolean;
+            read: boolean;
+            write: boolean;
+        };
+        MCPConfigProvenance: {
+            allow_mail_send: components["schemas"]["MCPFieldProvenance"];
+            enabled: components["schemas"]["MCPFieldProvenance"];
+            max_tier: components["schemas"]["MCPFieldProvenance"];
+        };
+        MCPConfirmRequest: {
+            /** @description Must be true to execute the destructive revocation and deletion. Omit or pass false to inspect live counts. */
+            confirm?: boolean;
+        };
+        MCPConnectionRepresentation: {
+            allowed_identity_ids: string[];
+            client_id: string;
+            client_name: string;
+            /** Format: date-time */
+            created_at: string;
+            display_name: string;
+            effective_permissions: components["schemas"]["MCPPermissions"];
+            etag: string;
+            expired: boolean;
+            id: string;
+            /** Format: date-time */
+            idle_expires_at: string;
+            /** @enum {string} */
+            kind: "connection";
+            /** Format: date-time */
+            last_used_at?: string;
+            /** Format: date-time */
+            max_expires_at: string;
+            metadata_origin: string;
+            muted_by_admin: boolean;
+            permissions: components["schemas"]["MCPPermissions"];
+            redirect_host: string;
+            redirect_uri: string;
+            /** @enum {string} */
+            registration_type: "builtin" | "cimd" | "dcr";
+            /** Format: date-time */
+            updated_at: string;
+        };
+        MCPConnectionResource: {
+            allowed_identity_ids: string[];
+            client_id: string;
+            client_name: string;
+            /** Format: date-time */
+            created_at: string;
+            display_name: string;
+            effective_permissions: components["schemas"]["MCPPermissions"];
+            expired: boolean;
+            id: string;
+            /** Format: date-time */
+            idle_expires_at: string;
+            /** @enum {string} */
+            kind: "connection";
+            /** Format: date-time */
+            last_used_at?: string;
+            /** Format: date-time */
+            max_expires_at: string;
+            metadata_origin: string;
+            muted_by_admin: boolean;
+            permissions: components["schemas"]["MCPPermissions"];
+            redirect_host: string;
+            redirect_uri: string;
+            /** @enum {string} */
+            registration_type: "builtin" | "cimd" | "dcr";
+            /** Format: date-time */
+            updated_at: string;
+        };
+        MCPDisableAccessTokensResponse: {
+            /**
+             * Format: int64
+             * @description Number of MCP Access Tokens revoked and deleted.
+             */
+            revoked_access_tokens: number;
+            /** @description Updated Admin MCP settings with access_tokens_enabled=false. */
+            settings: components["schemas"]["MCPAdminResource"];
+        };
+        MCPDisableResponse: {
+            /** @description Counts of MCP credentials and pending OAuth state hard-deleted by this operation. */
+            purged: components["schemas"]["MCPPurgeSummary"];
+            /** @description Updated Admin MCP settings after disable/purge. */
+            settings: components["schemas"]["MCPAdminResource"];
+        };
+        MCPFieldProvenance: {
+            locked: boolean;
+            managed_by_config: boolean;
+            source: string;
+        };
+        MCPMailPermissions: {
+            delete: boolean;
+            read: boolean;
+            send: boolean;
+            write: boolean;
+        };
+        MCPPermissions: {
+            calendar: components["schemas"]["MCPAppPermissions"];
+            contacts: components["schemas"]["MCPAppPermissions"];
+            drive: components["schemas"]["MCPAppPermissions"];
+            mail: components["schemas"]["MCPMailPermissions"];
+            notes: components["schemas"]["MCPAppPermissions"];
+            tasks: components["schemas"]["MCPAppPermissions"];
+        };
+        MCPPurgeSummary: {
+            /**
+             * Format: int64
+             * @description Number of distinct Users affected by the teardown.
+             */
+            affected_users: number;
+            /**
+             * Format: int64
+             * @description Number of pending MCP OAuth consent approvals deleted.
+             */
+            pending_approvals_cleared: number;
+            /**
+             * Format: int64
+             * @description Number of unexchanged MCP OAuth authorization codes deleted.
+             */
+            pending_codes_cleared: number;
+            /**
+             * Format: int64
+             * @description Number of MCP Access Tokens revoked and deleted.
+             */
+            revoked_access_tokens: number;
+            /**
+             * Format: int64
+             * @description Number of MCP Connections revoked and deleted.
+             */
+            revoked_connections: number;
+        };
+        MCPSendingIdentity: {
+            display_name: string;
+            email: string;
+            id: string;
+            is_primary: boolean;
         };
         MailAccountOrderResponse: {
             /** @description Connected Mail Accounts in their saved display order. */
@@ -9111,13 +9698,28 @@ export interface components {
             /** @description OAuth applications an Admin set up for Gmail and Microsoft 365 sign-in. */
             items: components["schemas"]["OAuthApplicationChoice"][] | null;
         };
+        MailOutboxAttachment: {
+            content_type: string;
+            filename: string;
+            inline?: boolean;
+            /** Format: int64 */
+            size_bytes: number;
+        };
         MailOutboxListOutputBody: {
             items: components["schemas"]["MailOutboxResource"][] | null;
         };
         MailOutboxResource: {
             account_id: string;
+            /** @description Attachment metadata (filename, content type, size, inline) for the outgoing message. */
+            attachments?: components["schemas"]["MailOutboxAttachment"][] | null;
             /** Format: int64 */
             attempts: number;
+            /** @description Bcc recipients of the outgoing message. */
+            bcc?: components["schemas"]["MailAddress"][] | null;
+            /** @description Sanitized HTML body preview of the outgoing message, when present. */
+            body_html?: string;
+            /** @description Plain-text body preview of the outgoing message. */
+            body_text?: string;
             /** @description True for a Calendar invitation, update, cancellation or reply. It has no draft, so it can't go back to one. */
             calendar?: boolean;
             /**
@@ -9125,18 +9727,41 @@ export interface components {
              * @enum {string}
              */
             calendar_event_state: "none" | "pending" | "created" | "skipped";
+            /** @description Cc recipients of the outgoing message. */
+            cc?: components["schemas"]["MailAddress"][] | null;
             created_at: string;
             deliver_at: string;
             /** @description The draft this message was sent from. The draft itself is gone. */
             draft_id: string;
             etag: string;
+            /** @description Lowercased recipient addresses not yet seen in mail_correspondents for this Workspace. */
+            first_time_recipients?: string[] | null;
+            /** @description Resolved From address and display name for the outgoing message. */
+            from?: components["schemas"]["MailAddress"];
+            /** @description True when one or more recipients have never been corresponded with in this Workspace. */
+            has_first_time_recipients?: boolean;
             /** @description Outbox entry identifier (obx_...). */
             id: string;
             last_error?: string;
+            /** @description Opaque identifier of the MCP connection or token that staged this message. */
+            mcp_source_id?: string;
+            /**
+             * @description When staged via MCP, whether the credential was an OAuth connection or an MCP Access Token.
+             * @enum {string}
+             */
+            mcp_source_kind?: "" | "connection" | "token";
+            /** @description Snapshotted display name of the MCP connection or token that staged this message. */
+            mcp_source_label?: string;
+            /** @description True when the MCP connection or token that staged this message has since been revoked or deleted. */
+            mcp_source_revoked?: boolean;
             /** @description The Message-ID header, without angle brackets. */
             message_id: string;
+            /** @description True when the outgoing message is text/plain only. */
+            plain_text?: boolean;
             /** @description Every address the message goes to, Bcc included. */
             recipients: string[] | null;
+            /** @description Reply-To addresses on the outgoing message, when set. */
+            reply_to?: components["schemas"]["MailAddress"][] | null;
             /** @description True while this message is waiting in Scheduled for its deliver_at time. */
             scheduled?: boolean;
             /**
@@ -9148,9 +9773,14 @@ export interface components {
             smtp_accepted_at?: string;
             /** @description Short plain-text preview of the message body. */
             snippet?: string;
-            /** @enum {string} */
+            /**
+             * @description Outbox status (queued, sending, sent, failed, or pending_approval for MCP-staged messages awaiting browser approval).
+             * @enum {string}
+             */
             status: "queued" | "sending" | "sent" | "failed";
             subject: string;
+            /** @description To recipients of the outgoing message. */
+            to?: components["schemas"]["MailAddress"][] | null;
             updated_at: string;
         };
         MailRemoteImageSenderResource: {
@@ -9767,6 +10397,87 @@ export interface components {
              * @enum {string}
              */
             provider: "gmail" | "microsoft365";
+        };
+        OAuthConsentDecisionInput: {
+            /** @description Optional Mail Sending Identity allowlist for Mail: Send (empty means any Sending Identity). */
+            allowed_identity_ids?: string[];
+            /**
+             * @description User decision: allow grants access; deny cancels and redirects with access_denied.
+             * @enum {string}
+             */
+            decision: "allow" | "deny";
+            /** @description Optional display name override for the created MCP Connection. */
+            display_name?: string;
+            /** @description Initial 6-App x Tier MCP permission matrix (MCP approvals only). Defaults to the saved draft. */
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
+        OAuthConsentDecisionResult: {
+            redirect_to: string;
+        };
+        OAuthConsentDraftPatch: {
+            allowed_identity_ids?: string[];
+            display_name?: string;
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
+        OAuthConsentResource: {
+            admin_ceiling: components["schemas"]["MCPPermissions"];
+            admin_ceiling_empty: boolean;
+            allowed_identity_ids: string[];
+            client_id: string;
+            client_name: string;
+            /** @enum {string} */
+            client_name_source: "builtin" | "publisher_supplied" | "self_reported";
+            client_uri?: string;
+            display_name?: string;
+            /** Format: date-time */
+            expires_at: string;
+            instance_mcp_enabled: boolean;
+            logo_uri?: string;
+            metadata_origin?: string;
+            /** @enum {string} */
+            purpose: "api" | "mcp";
+            redirect_host: string;
+            redirect_loopback: boolean;
+            redirect_uri: string;
+            /** @enum {string} */
+            refusal_reason?: "instance_mcp_disabled" | "client_not_allowed" | "user_mcp_disabled" | "admin_ceiling_empty";
+            /** @enum {string} */
+            registration_type: "builtin" | "cimd" | "dcr";
+            requires_step_up: boolean;
+            scopes: components["schemas"]["OAuthConsentScope"][];
+            selected_permissions: components["schemas"]["MCPPermissions"];
+            sending_identities: components["schemas"]["MCPSendingIdentity"][];
+            step_up_satisfied: boolean;
+            user_mcp_enabled: boolean;
+            verified_origin: boolean;
+        };
+        OAuthConsentScope: {
+            label: string;
+            scope: string;
+        };
+        OAuthDCRRegistrationRequest: {
+            client_name?: string;
+            client_uri?: string;
+            grant_types?: string[] | null;
+            logo_uri?: string;
+            redirect_uris: string[] | null;
+            response_types?: string[] | null;
+            scope?: string;
+            token_endpoint_auth_method?: string;
+            token_endpoint_auth_methods_supported?: string[] | null;
+        };
+        OAuthDCRRegistrationResponse: {
+            client_id: string;
+            /** Format: int64 */
+            client_id_issued_at: number;
+            client_name?: string;
+            client_uri?: string;
+            grant_types: string[] | null;
+            logo_uri?: string;
+            redirect_uris: string[] | null;
+            response_types: string[] | null;
+            scope: string;
+            token_endpoint_auth_method: string;
         };
         OAuthMeta: {
             /** @description OAuth 2.0 PKCE authorization endpoint. */
@@ -12610,6 +13321,16 @@ export interface components {
             /** @description Updated Column name. */
             name?: string;
         };
+        UpdateMCPAccessTokenInput: {
+            allowed_identity_ids?: string[];
+            label?: string;
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
+        UpdateMCPConnectionInput: {
+            allowed_identity_ids?: string[];
+            display_name?: string;
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
         UpdateMailAccountInputBody: {
             /** @description Updated display color as #rrggbb. */
             color?: string;
@@ -12728,6 +13449,68 @@ export interface components {
             title?: string;
             /** @description Whole-list replacement of Waiting On blockers; omit to leave unchanged, pass an empty array to clear. */
             waiting_on?: components["schemas"]["TaskWaitingOnInput"][] | null;
+        };
+        UserMCPCredential: {
+            allowed_identity_ids: string[];
+            client_id?: string;
+            client_name?: string;
+            /** Format: date-time */
+            created_at: string;
+            effective_permissions: components["schemas"]["MCPPermissions"];
+            expired: boolean;
+            /** Format: date-time */
+            expires_at?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "connection" | "token";
+            /** Format: date-time */
+            last_used_at?: string;
+            metadata_origin?: string;
+            muted_by_admin: boolean;
+            name: string;
+            permissions: components["schemas"]["MCPPermissions"];
+            /** Format: date-time */
+            reconnect_by?: string;
+            redirect_host?: string;
+            /** @enum {string} */
+            registration_type?: "builtin" | "cimd" | "dcr";
+            /** Format: date-time */
+            updated_at: string;
+        };
+        UserMCPDisableResponse: {
+            mcp: components["schemas"]["UserMCPResource"];
+            revoked: components["schemas"]["UserMCPRevokeSummary"];
+        };
+        UserMCPPatch: {
+            confirm_disable?: boolean;
+            enabled?: boolean;
+        };
+        UserMCPResource: {
+            access_tokens: components["schemas"]["MCPAccessTokenResource"][];
+            access_tokens_enabled: boolean;
+            /** Format: int64 */
+            active_access_tokens: number;
+            /** Format: int64 */
+            active_connections: number;
+            admin_ceiling: components["schemas"]["MCPPermissions"];
+            admin_ceiling_empty: boolean;
+            connections: components["schemas"]["MCPConnectionResource"][];
+            enabled: boolean;
+            endpoint_url: string;
+            instance_enabled: boolean;
+            items: components["schemas"]["UserMCPCredential"][];
+            revoked?: components["schemas"]["UserMCPRevokeSummary"];
+            sending_identities: components["schemas"]["MCPSendingIdentity"][];
+        };
+        UserMCPRevokeSummary: {
+            /** Format: int64 */
+            pending_approvals_cleared: number;
+            /** Format: int64 */
+            pending_codes_cleared: number;
+            /** Format: int64 */
+            revoked_access_tokens: number;
+            /** Format: int64 */
+            revoked_connections: number;
         };
         UserProfileResponse: {
             /**
@@ -14335,6 +15118,289 @@ export interface operations {
             };
             /** @description Too Many Requests */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAdminResource"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPAdminPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAdminResource"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableAdminAIMCPAccessTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDisableAccessTokensResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDisableResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    purgeAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDisableResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33193,6 +34259,138 @@ export interface operations {
             };
         };
     };
+    approveMailOutbox: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The Outbox entry's current ETag. Required (here or in body.etag) so a stale preview can never be approved. */
+                "If-Match"?: string;
+            };
+            path: {
+                /** @description Outbox entry identifier (obx_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ApproveMailOutboxBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailOutboxResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     sendMailOutboxNow: {
         parameters: {
             query?: never;
@@ -36536,6 +37734,549 @@ export interface operations {
             };
         };
     };
+    getMyMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserMCPResource"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchMyMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserMCPPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserMCPResource"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMyMCPConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListMCPConnectionsOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeMyMCPConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateMyMCPConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed MCP Connection identifier (mcc_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMCPConnectionInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPConnectionRepresentation"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableMyMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DisableUserMCPInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserMCPDisableResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMyMCPTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListMCPTokensOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createMyMCPToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMCPAccessTokenInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateMCPTokenOutputBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeMyMCPToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateMyMCPToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed MCP Access Token identifier (mct_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMCPAccessTokenInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAccessTokenRepresentation"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listOIDCIdentities: {
         parameters: {
             query?: never;
@@ -38676,16 +40417,18 @@ export interface operations {
             query: {
                 /** @description Must be code. */
                 response_type: string;
-                /** @description Registered first-party public client ID. */
+                /** @description Registered client ID or allowlisted CIMD metadata URL. */
                 client_id: string;
-                /** @description Registered callback URI. */
+                /** @description Registered or allowlisted callback URI. */
                 redirect_uri: string;
                 /** @description Unpadded base64url SHA-256 digest of the code verifier. */
                 code_challenge: string;
                 /** @description Must be S256. */
                 code_challenge_method: string;
-                /** @description Space-separated scopes. Defaults to workspace:read. */
+                /** @description Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients. */
                 scope?: string;
+                /** @description RFC 8707 canonical MCP resource URL for MCP clients. */
+                resource?: string;
                 /** @description Client-generated value echoed in the redirect. */
                 state?: string;
             };
@@ -38695,7 +40438,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Browser approval form */
+            /** @description Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -38714,6 +40457,17 @@ export interface operations {
             };
             /** @description OAuth protocol error */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38747,7 +40501,7 @@ export interface operations {
             };
         };
     };
-    oauthApprove: {
+    oauthAuthorizeDecision: {
         parameters: {
             query?: never;
             header?: never;
@@ -38764,7 +40518,7 @@ export interface operations {
         };
         responses: {
             /** @description Browser redirect */
-            303: {
+            302: {
                 headers: {
                     Location?: string;
                     [name: string]: unknown;
@@ -38798,6 +40552,333 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description OAuth protocol error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+        };
+    };
+    getOAuthConsent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Pragma?: string;
+                    "Referrer-Policy"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthConsentResource"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    submitOAuthConsent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthConsentDecisionInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Pragma?: string;
+                    "Referrer-Policy"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthConsentDecisionResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateOAuthConsentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthConsentDraftPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Pragma?: string;
+                    "Referrer-Policy"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthConsentResource"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    oauthRegister: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthDCRRegistrationRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered public MCP client */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthDCRRegistrationResponse"];
+                };
+            };
+            /** @description OAuth protocol error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description Request rejected */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description OAuth protocol error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
                 };
             };
             /** @description OAuth protocol error */

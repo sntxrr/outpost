@@ -161,6 +161,7 @@ type listFilterContext struct {
 	dueFrom                    string
 	dueTo                      string
 	hasDueRange                bool
+	openOnly                   bool
 	filterTags                 []string
 	matchingTagTaskIDs         map[string]struct{}
 	parentsWithMatchingSubtask map[string]bool
@@ -242,6 +243,7 @@ func (s *Service) ListTasks(ctx context.Context, workspaceID string, params List
 			dueFrom:                    query.dueFrom,
 			dueTo:                      query.dueTo,
 			hasDueRange:                query.hasDueRange,
+			openOnly:                   params.OpenOnly,
 			filterTags:                 query.filterTags,
 			matchingTagTaskIDs:         matchingTagTaskIDs,
 			parentsWithMatchingSubtask: parentsWithMatchingSubtask,
@@ -450,6 +452,12 @@ func filterListTaskRows(rows []sqlcgen.Task, fc listFilterContext) []sqlcgen.Tas
 			_, selfMatch := fc.matchingTagTaskIDs[r.ID]
 			subMatch := fc.view == "board" && fc.filterParentID == "" && fc.parentsWithMatchingSubtask[r.ID]
 			if !selfMatch && !subMatch {
+				continue
+			}
+		}
+		if fc.openOnly {
+			_, parentReturned := isSubtaskOfReturnedParent(r, fc.returnedParents)
+			if !IsTaskEffectivelyOpen(r, fc.today) && !parentReturned {
 				continue
 			}
 		}

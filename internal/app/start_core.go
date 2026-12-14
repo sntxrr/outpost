@@ -82,9 +82,10 @@ func (i *Instance) startCoreServices(
 		Config:         i.Config,
 		ReloadConfig:   i.ReloadConfig,
 		ApplyConfig:    i.applyConfig,
-		SettingsLock:   settingsSvc,
-		OIDCHTTPClient: i.oidcHTTPClient,
-		Logger:         logging.WithSubsystem(i.logger, "auth"),
+		SettingsLock:    settingsSvc,
+		OIDCHTTPClient:  i.oidcHTTPClient,
+		ProviderNetwork: i.opts.ProviderNetwork,
+		Logger:          logging.WithSubsystem(i.logger, "auth"),
 		Argon2Params: auth.Argon2Params{
 			Memory:      i.argon2.Memory,
 			Iterations:  i.argon2.Iterations,

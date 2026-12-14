@@ -16,6 +16,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
@@ -65,6 +66,14 @@ type Options struct {
 	// mail). Delivery is post-commit so a notification error never rolls back
 	// saved mail.
 	OnNewMail func(ctx context.Context, arrivals []NewMailArrival)
+	// CheckMCPSourceRevoked resolves live revoked/deleted status for MCP
+	// credentials snapshotted on mail_outbox rows. Optional until MCP tables
+	// are wired.
+	CheckMCPSourceRevoked MCPSourceRevocationChecker
+	// AuthorizeMutation re-verifies MCP Principals inside SQLite write
+	// transactions so mid-request revocations or ceiling changes cannot race
+	// Mail writes, deletes, or Outbox staging.
+	AuthorizeMutation func(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal, requireAdmin, requireStepUp bool) error
 }
 
 // NewMailArrival describes one newly arrived, unread message saved to an
@@ -99,9 +108,11 @@ type Service struct {
 	remoteImageTimeout time.Duration
 	// imageSlots caps how many proxied images the Instance holds in memory
 	// at once, across every reader.
-	imageSlots     chan struct{}
-	onSyncActivity func(items, errs int64)
-	onNewMail      func(ctx context.Context, arrivals []NewMailArrival)
+	imageSlots            chan struct{}
+	onSyncActivity        func(items, errs int64)
+	onNewMail             func(ctx context.Context, arrivals []NewMailArrival)
+	checkMCPSourceRevoked MCPSourceRevocationChecker
+	authorizeMutation     func(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal, requireAdmin, requireStepUp bool) error
 
 	mu           sync.Mutex
 	closed       bool
@@ -208,25 +219,27 @@ func NewService(opts Options) (*Service, error) {
 		}
 	}
 	s := &Service{
-		config:             opts.Config,
-		store:              opts.Store,
-		crypto:             opts.Crypto,
-		clock:              clk,
-		logger:             logger,
-		syncSvc:            opts.Sync,
-		jobs:               opts.Jobs,
-		sse:                opts.SSE,
-		drive:              opts.Drive,
-		shares:             opts.Shares,
-		embeddings:         opts.Embeddings,
-		providerOAuth:      providerOAuthSvc,
-		providerNetwork:    opts.ProviderNetwork,
-		calendarInvites:    opts.CalendarInvites,
-		calendarAutoApply:  opts.CalendarAutoApply,
-		remoteImageTimeout: opts.RemoteImageTimeout,
-		imageSlots:         make(chan struct{}, remoteImageSlots),
-		onSyncActivity:     opts.OnSyncActivity,
-		onNewMail:          opts.OnNewMail,
+		config:                opts.Config,
+		store:                 opts.Store,
+		crypto:                opts.Crypto,
+		clock:                 clk,
+		logger:                logger,
+		syncSvc:               opts.Sync,
+		jobs:                  opts.Jobs,
+		sse:                   opts.SSE,
+		drive:                 opts.Drive,
+		shares:                opts.Shares,
+		embeddings:            opts.Embeddings,
+		providerOAuth:         providerOAuthSvc,
+		providerNetwork:       opts.ProviderNetwork,
+		calendarInvites:       opts.CalendarInvites,
+		calendarAutoApply:     opts.CalendarAutoApply,
+		remoteImageTimeout:    opts.RemoteImageTimeout,
+		imageSlots:            make(chan struct{}, remoteImageSlots),
+		onSyncActivity:        opts.OnSyncActivity,
+		onNewMail:             opts.OnNewMail,
+		checkMCPSourceRevoked: opts.CheckMCPSourceRevoked,
+		authorizeMutation:     opts.AuthorizeMutation,
 		bimiResolver: bimi.NewResolver(bimi.Config{
 			DNS: bimiDNS,
 			Fetcher: bimi.HTTPFetcher{

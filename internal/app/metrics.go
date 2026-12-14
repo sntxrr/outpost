@@ -23,6 +23,42 @@ func (i *Instance) newMetricsHandler() (http.Handler, error) {
 			}
 			return mgr.QueueCounts(ctx)
 		},
+		MCPSnapshot: func() metrics.MCPSnapshot {
+			if i.mcpMetrics == nil {
+				return metrics.MCPSnapshot{}
+			}
+			snap := i.mcpMetrics.Snapshot()
+			reqs := make([]metrics.MCPRequestCount, len(snap.Requests))
+			for idx, s := range snap.Requests {
+				reqs[idx] = metrics.MCPRequestCount{
+					Method:  s.Method,
+					Outcome: s.Outcome,
+					Count:   s.Count,
+				}
+			}
+			tools := make([]metrics.MCPToolCallCount, len(snap.ToolCalls))
+			for idx, s := range snap.ToolCalls {
+				tools[idx] = metrics.MCPToolCallCount{
+					App:     s.App,
+					Tier:    s.Tier,
+					Outcome: s.Outcome,
+					Count:   s.Count,
+				}
+			}
+			return metrics.MCPSnapshot{
+				Requests:  reqs,
+				ToolCalls: tools,
+			}
+		},
+		MCPPendingApprovals: func(ctx context.Context) (int64, error) {
+			store := i.DB()
+			if store == nil {
+				return 0, nil
+			}
+			var count int64
+			err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_outbox WHERE status = 'pending_approval'`).Scan(&count)
+			return count, err
+		},
 		Logger: logging.WithSubsystem(i.logger, "metrics"),
 	})
 }

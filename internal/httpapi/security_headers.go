@@ -54,7 +54,7 @@ func (w *htmlSecurityHeadersWriter) WriteHeader(statusCode int) {
 	}
 	w.wroteHeader = true
 	if w.shouldApply(statusCode, nil) {
-		applyHTMLSecurityHeaders(w.Header())
+		applyHTMLSecurityHeaders(w.Header(), w.requestPath)
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
@@ -63,7 +63,7 @@ func (w *htmlSecurityHeadersWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		w.wroteHeader = true
 		if w.shouldApply(http.StatusOK, b) {
-			applyHTMLSecurityHeaders(w.Header())
+			applyHTMLSecurityHeaders(w.Header(), w.requestPath)
 		}
 	}
 	return w.ResponseWriter.Write(b)
@@ -103,6 +103,7 @@ func isHTMLShellPath(rawPath string) bool {
 	p := path.Clean("/" + rawPath)
 	if p == "/api" || strings.HasPrefix(p, "/api/") ||
 		p == "/dav" || strings.HasPrefix(p, "/dav/") ||
+		isMCPSPAExcludedPath(p) ||
 		strings.HasPrefix(p, "/assets/") {
 		return false
 	}
@@ -110,7 +111,12 @@ func isHTMLShellPath(rawPath string) bool {
 	return ext == "" || ext == ".html" || ext == ".htm"
 }
 
-func applyHTMLSecurityHeaders(h http.Header) {
+func isOAuthConsentPath(rawPath string) bool {
+	p := path.Clean("/" + rawPath)
+	return p == "/oauth/consent" || strings.HasPrefix(p, "/oauth/consent/")
+}
+
+func applyHTMLSecurityHeaders(h http.Header, requestPath string) {
 	if h.Get("Content-Security-Policy") == "" {
 		h.Set("Content-Security-Policy", HTMLEnforcedCSP)
 	}
@@ -122,5 +128,9 @@ func applyHTMLSecurityHeaders(h http.Header) {
 	}
 	if h.Get("Referrer-Policy") == "" {
 		h.Set("Referrer-Policy", "same-origin")
+	}
+	if isOAuthConsentPath(requestPath) {
+		h.Set("Cache-Control", "no-store")
+		h.Set("Pragma", "no-cache")
 	}
 }

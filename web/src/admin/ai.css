@@ -519,6 +519,186 @@
     background: var(--bg-elevated);
   }
 
+  /* AI assistants (MCP) card elements inside .admin-ai-card. */
+  .admin-mcp-off-wrap,
+  .admin-mcp-body {
+    @apply grid min-w-0 gap-5;
+  }
+
+  .admin-mcp-setup-intro {
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="hybrid"] .admin-mcp-setup-intro,
+  :root[data-surface="flat"] .admin-mcp-setup-intro {
+    background: var(--bg-subtle);
+  }
+
+  .admin-mcp-setup-intro code,
+  .admin-mcp-body code {
+    @apply rounded px-1 py-0.5 font-mono text-xs;
+    background: var(--bg-code);
+    color: var(--text-primary);
+  }
+
+  .admin-mcp-locked-off {
+    @apply grid min-w-0 justify-items-start gap-2.5;
+  }
+
+  .admin-mcp-body .admin-status-card {
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="hybrid"] .admin-mcp-body .admin-status-card,
+  :root[data-surface="flat"] .admin-mcp-body .admin-status-card {
+    background: var(--bg-subtle);
+  }
+
+  .admin-mcp-notice-actions {
+    @apply mt-1 flex flex-wrap items-center gap-2.5;
+  }
+
+  .admin-mcp-lock-banner {
+    @apply grid min-w-0 gap-2 rounded-lg p-3 text-xs;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  :root[data-surface="hybrid"] .admin-mcp-lock-banner,
+  :root[data-surface="flat"] .admin-mcp-lock-banner {
+    background: var(--bg-subtle);
+  }
+
+  .admin-mcp-lock-item,
+  .admin-mcp-lock-list {
+    @apply flex flex-wrap items-center gap-2 text-xs;
+    color: var(--text-secondary);
+  }
+
+  .admin-mcp-toggle-panel {
+    @apply grid min-w-0 gap-2 pt-4;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .admin-mcp-toggle-row {
+    @apply flex items-start justify-between gap-4;
+  }
+
+  .admin-mcp-toggle-copy {
+    @apply grid min-w-0 flex-1 gap-0.5;
+  }
+
+  .admin-mcp-toggle-copy h3 {
+    @apply text-sm font-semibold;
+  }
+
+  .admin-mcp-toggle-copy p {
+    @apply m-0 text-xs leading-relaxed;
+    color: var(--text-secondary);
+  }
+
+  .admin-mcp-toggle-meta {
+    @apply font-medium tabular-nums;
+    color: var(--text-primary);
+  }
+
+  .admin-mcp-advanced {
+    @apply grid min-w-0 gap-4 rounded-lg p-3.5;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-mcp-advanced,
+  :root[data-surface="flat"] .admin-mcp-advanced {
+    background: var(--bg-subtle);
+  }
+
+  .admin-mcp-advanced > summary {
+    @apply cursor-pointer text-sm font-semibold;
+    color: var(--text-primary);
+  }
+
+  .admin-mcp-advanced[open] > summary {
+    @apply pb-2;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  .admin-mcp-advanced-body {
+    @apply grid min-w-0 gap-4;
+  }
+
+  .admin-mcp-mode-selectors {
+    @apply grid min-w-0 gap-3.5;
+    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  }
+
+  .admin-mcp-allowlist {
+    @apply grid min-w-0 gap-2.5 pt-3;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .admin-mcp-allowlist-head {
+    @apply flex flex-wrap items-start justify-between gap-2;
+  }
+
+  .admin-mcp-allowlist-head h4 {
+    @apply text-sm font-semibold;
+  }
+
+  .admin-mcp-allowlist-head .admin-quiet-button {
+    @apply gap-1.5 text-xs;
+  }
+
+  .admin-mcp-allowlist-items {
+    @apply grid min-w-0 gap-1.5;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .admin-mcp-allowlist-item {
+    @apply flex min-w-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="hybrid"] .admin-mcp-allowlist-item,
+  :root[data-surface="flat"] .admin-mcp-allowlist-item {
+    background: var(--bg-canvas);
+  }
+
+  .admin-mcp-allowlist-item code {
+    @apply min-w-0 flex-1 bg-transparent p-0 font-mono text-xs;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-mcp-remove-btn {
+    color: var(--text-secondary);
+  }
+
+  .admin-mcp-remove-btn:hover {
+    color: var(--status-err);
+  }
+
+  .admin-mcp-allowlist-empty {
+    @apply m-0 rounded-md px-3 py-2 text-xs;
+    background: var(--bg-subtle);
+    border: 1px dashed var(--border-strong);
+    color: var(--text-secondary);
+  }
+
+  .admin-mcp-allowlist-add {
+    @apply flex min-w-0 flex-wrap items-stretch gap-2;
+  }
+
+  .admin-mcp-allowlist-add input {
+    @apply min-h-9 min-w-0 flex-1 rounded-md px-2.5 text-sm;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+  }
+
   @container (inline-size < 30rem) {
     .admin-ai-catalog-row {
       flex-direction: column;
@@ -533,6 +713,10 @@
       flex-direction: column;
       align-items: stretch;
     }
+
+    .admin-mcp-allowlist-add {
+      flex-direction: column;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -546,7 +730,9 @@
     .admin-ai-card,
     .admin-ai-status,
     .admin-ai-catalog-item,
-    .admin-ai-installed-item {
+    .admin-ai-installed-item,
+    .admin-mcp-advanced,
+    .admin-mcp-allowlist-item {
       border: 1px solid CanvasText;
     }
   }

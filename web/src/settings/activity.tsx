@@ -40,13 +40,31 @@ const labels: Record<string, string> = {
   'auth.oidc_linked': 'Linked a sign-in provider',
   'auth.oidc_unlinked': 'Unlinked a sign-in provider',
   'auth.oidc_provisioned': 'Signed up through a sign-in provider',
+  'mcp.enabled': 'Turned on AI assistants (MCP)',
+  'mcp.disabled': 'Turned off AI assistants (MCP)',
+  'mcp.client_registered': 'Registered an AI assistant client',
+  'mcp.connection_created': 'Connected an AI assistant',
+  'mcp.connection_updated': 'Changed AI assistant permissions',
+  'mcp.connection_renamed': 'Renamed an AI assistant connection',
+  'mcp.connection_revoked': 'Revoked an AI assistant connection',
+  'mcp.token_created': 'Created an MCP access token',
+  'mcp.token_updated': 'Changed MCP access token permissions',
+  'mcp.token_renamed': 'Renamed an MCP access token',
+  'mcp.token_revoked': 'Revoked an MCP access token',
+  'mcp.tokens_revoked_master_key_loss': 'MCP access tokens revoked after Master Key recovery',
+  'mcp.tokens_revoked_master_key_rotation': 'MCP access tokens revoked after a Master Key change',
+  'mcp.auth_rate_limited': 'Too many AI assistant sign-in attempts',
+  'mcp.outbox_queued': 'AI assistant staged an email for approval',
+  'mcp.outbox_approved': 'Approved an AI-staged email',
+  'mcp.outbox_edited': 'Opened an AI-staged email as a draft',
+  'mcp.outbox_discarded': 'Discarded an AI-staged email',
 };
 
 /** What a security event means, in words: "Changed password". */
 export function activityLabel(action: string) {
   const known = labels[action];
   if (known) return known;
-  const words = action.replace(/^(auth|admin)\./u, '').replace(/[_.]/gu, ' ');
+  const words = action.replace(/^(auth|admin|mcp)\./u, '').replace(/[_.]/gu, ' ');
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 

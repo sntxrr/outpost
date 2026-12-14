@@ -178,9 +178,10 @@ type listSecurityActivityOutput struct {
 }
 
 type changePasswordRequestBody struct {
-	CurrentPassword     string `json:"current_password" doc:"Current User password."`
-	NewPassword         string `json:"new_password" doc:"New password (minimum 8 characters)."`
-	RevokeOtherSessions bool   `json:"revoke_other_sessions,omitempty" doc:"When true, revokes all other active web sessions for this User."`
+	CurrentPassword      string `json:"current_password" doc:"Current User password."`
+	NewPassword          string `json:"new_password" doc:"New password (minimum 8 characters)."`
+	RevokeOtherSessions  bool   `json:"revoke_other_sessions,omitempty" doc:"When true, revokes all other active web sessions for this User."`
+	RevokeMCPConnections bool   `json:"revoke_mcp_connections,omitempty" doc:"When true, revokes all active OAuth MCP Connections for this User."`
 }
 
 type changePasswordInput struct {
@@ -591,13 +592,14 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		principal, _ := authctx.FromContext(ctx)
 		ci := ClientInfoFromContext(ctx)
 		if err := svc.ChangePassword(ctx, auth.ChangePasswordInput{
-			UserID:              principal.UserID,
-			WorkspaceID:         principal.WorkspaceID,
-			SessionID:           principal.TokenID,
-			CurrentPassword:     input.Body.CurrentPassword,
-			NewPassword:         input.Body.NewPassword,
-			RevokeOtherSessions: input.Body.RevokeOtherSessions,
-			ClientIP:            ci.IP,
+			UserID:               principal.UserID,
+			WorkspaceID:          principal.WorkspaceID,
+			SessionID:            principal.TokenID,
+			CurrentPassword:      input.Body.CurrentPassword,
+			NewPassword:          input.Body.NewPassword,
+			RevokeOtherSessions:  input.Body.RevokeOtherSessions,
+			RevokeMCPConnections: input.Body.RevokeMCPConnections,
+			ClientIP:             ci.IP,
 		}); err != nil {
 			return nil, mapAuthError(ctx, deps.Logger, err)
 		}
@@ -879,8 +881,29 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		return p
 	}
 
+	var userMCPDisableErr *auth.UserMCPDisableConfirmationError
 	var p *Problem
 	switch {
+	case errors.As(err, &userMCPDisableErr):
+		p = NewProblem(http.StatusConflict, "mcp_disable_confirmation_required", userMCPDisableErr.Error()).
+			WithExtension("active_connections", userMCPDisableErr.ActiveConnections).
+			WithExtension("active_access_tokens", userMCPDisableErr.ActiveAccessTokens)
+	case errors.Is(err, auth.ErrMCPDisabled):
+		p = NewProblem(http.StatusForbidden, "mcp_disabled", err.Error())
+	case errors.Is(err, auth.ErrMCPUserDisabled):
+		p = NewProblem(http.StatusForbidden, "mcp_user_disabled", err.Error())
+	case errors.Is(err, auth.ErrMCPAccessTokensDisabled):
+		p = NewProblem(http.StatusForbidden, "mcp_access_tokens_disabled", err.Error())
+	case errors.Is(err, auth.ErrMCPPermissionDenied):
+		p = NewProblem(http.StatusForbidden, "mcp_permission_denied", err.Error())
+	case errors.Is(err, auth.ErrMCPAdminCeilingEmpty):
+		p = NewProblem(http.StatusForbidden, "mcp_admin_ceiling_empty", err.Error())
+	case errors.Is(err, auth.ErrMCPNoPermissionsSelected):
+		p = NewProblem(http.StatusUnprocessableEntity, "mcp_no_permissions_selected", err.Error())
+	case errors.Is(err, auth.ErrOAuthClient):
+		p = NewProblem(http.StatusBadRequest, "invalid_client", err.Error())
+	case errors.Is(err, auth.ErrOAuthRedirect):
+		p = NewProblem(http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 	case errors.Is(err, authctx.ErrUnauthenticated):
 		p = NewProblem(http.StatusUnauthorized, "unauthenticated", err.Error())
 	case errors.Is(err, auth.ErrAdminRequired):
@@ -971,6 +994,9 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 	var modelSwitchErr *settings.ModelSwitchConfirmationError
 	var licenseErr *settings.LicenseAcceptanceError
 	var downloadBusy *embeddings.ModelDownloadInProgressError
+	var mcpDisableErr *settings.MCPDisableConfirmationError
+	var mcpPurgeErr *settings.MCPPurgeConfirmationError
+	var mcpTokensDisableErr *settings.MCPAccessTokensDisableConfirmationError
 	switch {
 	case errors.Is(err, settings.ErrIfMatchRequired):
 		p = NewProblem(http.StatusPreconditionRequired, "precondition_required", err.Error())
@@ -983,6 +1009,22 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 		p = NewProblem(http.StatusConflict, "model_switch_confirmation_required", modelSwitchErr.Error()).
 			WithExtension("current_model", modelSwitchErr.CurrentModel).
 			WithExtension("target_model", modelSwitchErr.TargetModel)
+	case errors.As(err, &mcpDisableErr):
+		p = NewProblem(http.StatusConflict, "mcp_disable_confirmation_required", mcpDisableErr.Error()).
+			WithExtension("active_connections", mcpDisableErr.Counts.ActiveConnections).
+			WithExtension("active_access_tokens", mcpDisableErr.Counts.ActiveAccessTokens).
+			WithExtension("enabled_users", mcpDisableErr.Counts.EnabledUsers).
+			WithExtension("affected_users", mcpDisableErr.Counts.AffectedUsers)
+	case errors.As(err, &mcpPurgeErr):
+		p = NewProblem(http.StatusConflict, "mcp_purge_confirmation_required", mcpPurgeErr.Error()).
+			WithExtension("active_connections", mcpPurgeErr.Counts.ActiveConnections).
+			WithExtension("active_access_tokens", mcpPurgeErr.Counts.ActiveAccessTokens).
+			WithExtension("enabled_users", mcpPurgeErr.Counts.EnabledUsers).
+			WithExtension("affected_users", mcpPurgeErr.Counts.AffectedUsers)
+	case errors.As(err, &mcpTokensDisableErr):
+		p = NewProblem(http.StatusConflict, "mcp_access_tokens_disable_confirmation_required", mcpTokensDisableErr.Error()).
+			WithExtension("active_access_tokens", mcpTokensDisableErr.ActiveAccessTokens).
+			WithExtension("affected_users", mcpTokensDisableErr.AffectedUsers)
 	case errors.As(err, &licenseErr):
 		p = NewProblem(http.StatusBadRequest, "license_acceptance_required", licenseErr.Error()).
 			WithExtension("model_id", licenseErr.ModelID).

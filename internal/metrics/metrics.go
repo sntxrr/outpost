@@ -17,15 +17,38 @@ import (
 
 const scrapeReadTimeout = 5 * time.Second
 
+// MCPRequestCount is one closed-enum sample for outpost_mcp_requests_total.
+type MCPRequestCount struct {
+	Method  string
+	Outcome string
+	Count   uint64
+}
+
+// MCPToolCallCount is one closed-enum sample for outpost_mcp_tool_calls_total.
+type MCPToolCallCount struct {
+	App     string
+	Tier    string
+	Outcome string
+	Count   uint64
+}
+
+// MCPSnapshot is a point-in-time read of closed-enum in-memory MCP counters.
+type MCPSnapshot struct {
+	Requests  []MCPRequestCount
+	ToolCalls []MCPToolCallCount
+}
+
 // Options supplies read-only runtime seams to the Prometheus metrics exporter.
 // Every metric exported is strictly Instance-level and aggregate — never keyed
 // by User, Workspace, client address, email address, or URL path parameter.
 type Options struct {
-	Version     string
-	IsReady     func(context.Context) bool
-	Sampler     func() *system.Sampler
-	QueueCounts func(context.Context) ([]jobs.QueueCounts, error)
-	Logger      *slog.Logger
+	Version             string
+	IsReady             func(context.Context) bool
+	Sampler             func() *system.Sampler
+	QueueCounts         func(context.Context) ([]jobs.QueueCounts, error)
+	MCPSnapshot         func() MCPSnapshot
+	MCPPendingApprovals func(context.Context) (int64, error)
+	Logger              *slog.Logger
 }
 
 // NewHandler constructs a standalone HTTP handler that serves Prometheus
@@ -63,11 +86,13 @@ func NewHandler(opts Options) (http.Handler, error) {
 }
 
 type collector struct {
-	version     string
-	isReady     func(context.Context) bool
-	sampler     func() *system.Sampler
-	queueCounts func(context.Context) ([]jobs.QueueCounts, error)
-	logger      *slog.Logger
+	version             string
+	isReady             func(context.Context) bool
+	sampler             func() *system.Sampler
+	queueCounts         func(context.Context) ([]jobs.QueueCounts, error)
+	mcpSnapshot         func() MCPSnapshot
+	mcpPendingApprovals func(context.Context) (int64, error)
+	logger              *slog.Logger
 
 	buildInfo            *prometheus.Desc
 	ready                *prometheus.Desc
@@ -88,15 +113,20 @@ type collector struct {
 	localStorageFree     *prometheus.Desc
 	localStorageTotal    *prometheus.Desc
 	jobQueueJobs         *prometheus.Desc
+	mcpRequestsTotal     *prometheus.Desc
+	mcpToolCallsTotal    *prometheus.Desc
+	mcpPendingApprovalsD *prometheus.Desc
 }
 
 func newCollector(opts Options) *collector {
 	return &collector{
-		version:     opts.Version,
-		isReady:     opts.IsReady,
-		sampler:     opts.Sampler,
-		queueCounts: opts.QueueCounts,
-		logger:      opts.Logger,
+		version:             opts.Version,
+		isReady:             opts.IsReady,
+		sampler:             opts.Sampler,
+		queueCounts:         opts.QueueCounts,
+		mcpSnapshot:         opts.MCPSnapshot,
+		mcpPendingApprovals: opts.MCPPendingApprovals,
+		logger:              opts.Logger,
 
 		buildInfo: prometheus.NewDesc(
 			"outpost_build_info",
@@ -212,6 +242,24 @@ func newCollector(opts Options) *collector {
 			[]string{"queue", "state"},
 			nil,
 		),
+		mcpRequestsTotal: prometheus.NewDesc(
+			"outpost_mcp_requests_total",
+			"Total /mcp requests handled by MCP method and outcome since Instance start-up.",
+			[]string{"method", "outcome"},
+			nil,
+		),
+		mcpToolCallsTotal: prometheus.NewDesc(
+			"outpost_mcp_tool_calls_total",
+			"Total /mcp tool calls handled by App, permission tier, and outcome since Instance start-up.",
+			[]string{"app", "tier", "outcome"},
+			nil,
+		),
+		mcpPendingApprovalsD: prometheus.NewDesc(
+			"outpost_mcp_pending_approvals",
+			"Number of Mail Outbox messages currently waiting for human approval across the Instance.",
+			nil,
+			nil,
+		),
 	}
 }
 
@@ -235,6 +283,9 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.localStorageFree
 	ch <- c.localStorageTotal
 	ch <- c.jobQueueJobs
+	ch <- c.mcpRequestsTotal
+	ch <- c.mcpToolCallsTotal
+	ch <- c.mcpPendingApprovalsD
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
@@ -282,6 +333,27 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 					ch <- prometheus.MustNewConstMetric(c.localStorageAvail, prometheus.GaugeValue, 0)
 				}
 			}
+		}
+	}
+
+	if c.mcpSnapshot != nil {
+		snap := c.mcpSnapshot()
+		for _, sample := range snap.Requests {
+			ch <- prometheus.MustNewConstMetric(c.mcpRequestsTotal, prometheus.CounterValue, float64(sample.Count), sample.Method, sample.Outcome)
+		}
+		for _, sample := range snap.ToolCalls {
+			ch <- prometheus.MustNewConstMetric(c.mcpToolCallsTotal, prometheus.CounterValue, float64(sample.Count), sample.App, sample.Tier, sample.Outcome)
+		}
+	}
+
+	if c.mcpPendingApprovals != nil {
+		pending, err := c.mcpPendingApprovals(ctx)
+		if err != nil {
+			if c.logger != nil {
+				c.logger.WarnContext(ctx, "prometheus scrape failed to read MCP pending approvals count", "error", err)
+			}
+		} else {
+			ch <- prometheus.MustNewConstMetric(c.mcpPendingApprovalsD, prometheus.GaugeValue, float64(pending))
 		}
 	}
 
