@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
@@ -23,6 +24,7 @@ import (
 
 const (
 	OAuthAuthorizePath            = "/api/v1/oauth/authorize"
+	OAuthConsentPath              = "/api/v1/oauth/consent"
 	OAuthTokenPath                = "/api/v1/oauth/token"
 	OAuthRevokePath               = "/api/v1/oauth/revoke"
 	OAuthRegisterPath             = "/api/v1/oauth/register"
@@ -37,7 +39,7 @@ const (
 
 	accessLifetime         = 15 * time.Minute
 	codeLifetime           = 5 * time.Minute
-	mcpApprovalLifetime    = 10 * time.Minute
+	oauthApprovalLifetime  = 10 * time.Minute
 	mcpRefreshIdleLifetime = 30 * 24 * time.Hour
 	mcpRefreshMaxLifetime  = 90 * 24 * time.Hour
 	refreshGrace           = 20 * time.Second
@@ -55,6 +57,7 @@ var (
 type OAuthAuthorization struct {
 	ClientID, RedirectURI, Challenge, Scopes, State string
 	Purpose, Resource                               string
+	CIMDMetadataJSON                                string
 	PermissionsJSON, AllowedIdentityIDsJSON         string
 	DisplayName                                     string
 }
@@ -362,18 +365,18 @@ func (s *Service) BeginOAuthApproval(ctx context.Context, p *authctx.Principal, 
 			State:                   input.State,
 			Purpose:                 "mcp",
 			Resource:                input.Resource,
-			CimdMetadataJson:        "",
+			CimdMetadataJson:        input.CIMDMetadataJSON,
 			SelectedPermissionsJson: permsJSON,
 			AllowedIdentityIdsJson:  identitiesJSON,
 			DisplayName:             input.DisplayName,
-			ExpiresAt:               db.FormatTime(s.clock.Now().Add(mcpApprovalLifetime)),
+			ExpiresAt:               db.FormatTime(s.clock.Now().Add(oauthApprovalLifetime)),
 		})
 		return raw, err
 	}
 	err = s.store.WriteQueries().InsertOAuthApproval(ctx, sqlcgen.InsertOAuthApprovalParams{
 		ApprovalHash: hashOpaqueToken("oauth.approval", raw), ClientID: input.ClientID, SessionID: p.TokenID,
 		RedirectUri: input.RedirectURI, Challenge: input.Challenge, Scopes: input.Scopes, State: input.State,
-		ExpiresAt: db.FormatTime(s.clock.Now().Add(codeLifetime)),
+		ExpiresAt: db.FormatTime(s.clock.Now().Add(oauthApprovalLifetime)),
 	})
 	return raw, err
 }
@@ -439,6 +442,43 @@ func (s *Service) FinishOAuthApproval(ctx context.Context, p *authctx.Principal,
 				denialErr = ErrMCPUserDisabled
 				return nil
 			}
+			if policy.ceiling.IsAllZero() {
+				denialErr = ErrMCPAdminCeilingEmpty
+				return nil
+			}
+			if err := reverifyMCPApprovalPolicyTx(ctx, q, approval, policy); err != nil {
+				if errors.Is(err, ErrOAuthClient) || errors.Is(err, ErrOAuthRedirect) {
+					denialErr = ErrMCPDisabled
+					return nil
+				}
+				return err
+			}
+			selectedPerms, perr := config.ParseMCPPermissions(approval.SelectedPermissionsJson)
+			if perr != nil {
+				selectedPerms = MCPPermissions{}
+			}
+			grantedPerms := selectedPerms.Intersect(policy.ceiling)
+			// Refuse zero-permission connections for dynamically onboarded
+			// CIMD/DCR clients submitted through the legacy HTML form so it
+			// cannot persist clients or create empty connections.
+			isDynamicMCP := strings.TrimSpace(approval.CimdMetadataJson) != ""
+			if !isDynamicMCP {
+				if row, cerr := q.GetOAuthClient(ctx, approval.ClientID); cerr == nil && row.RegistrationType != "builtin" {
+					isDynamicMCP = true
+				}
+			}
+			if isDynamicMCP && grantedPerms.IsAllZero() {
+				denialErr = ErrMCPNoPermissionsSelected
+				return nil
+			}
+			nowStr := db.FormatTime(now.UTC())
+			if err := persistApprovedMCPClientTx(ctx, q, approval, nowStr); err != nil {
+				if errors.Is(err, ErrOAuthClient) || errors.Is(err, ErrOAuthRedirect) {
+					denialErr = ErrMCPDisabled
+					return nil
+				}
+				return err
+			}
 			result.Code, err = generateOpaqueToken(32)
 			if err != nil {
 				return err
@@ -452,7 +492,7 @@ func (s *Service) FinishOAuthApproval(ctx context.Context, p *authctx.Principal,
 				Scopes:                 ScopeMCP,
 				Purpose:                "mcp",
 				Resource:               approval.Resource,
-				PermissionsJson:        approval.SelectedPermissionsJson,
+				PermissionsJson:        config.MarshalMCPPermissions(grantedPerms),
 				AllowedIdentityIdsJson: approval.AllowedIdentityIdsJson,
 				DisplayName:            approval.DisplayName,
 				ExpiresAt:              db.FormatTime(now.Add(codeLifetime)),

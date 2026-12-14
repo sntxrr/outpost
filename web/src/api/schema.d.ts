@@ -4505,11 +4505,56 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Authorize a first-party public client */
+        /** Authorize a first-party or MCP public client */
         get: operations["oauthAuthorize"];
         put?: never;
         /** Approve or deny the authorization request in the browser */
         post: operations["oauthApprove"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/oauth/consent/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect a pending OAuth consent request
+         * @description Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.
+         */
+        get: operations["getOAuthConsent"];
+        put?: never;
+        /**
+         * Approve or cancel a pending OAuth consent request
+         * @description Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.
+         */
+        post: operations["submitOAuthConsent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Save draft MCP consent selections across Step-up round-trips
+         * @description Updates selected MCP permissions, optional Sending Identity allowlist, and display name on a pending 10-minute MCP OAuth approval without consuming it so User selections survive an OIDC Step-up redirect.
+         */
+        patch: operations["updateOAuthConsentDraft"];
+        trace?: never;
+    };
+    "/api/v1/oauth/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dynamically register a public PKCE MCP client (RFC 7591, allowlisted) */
+        post: operations["oauthRegister"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10346,6 +10391,87 @@ export interface components {
              * @enum {string}
              */
             provider: "gmail" | "microsoft365";
+        };
+        OAuthConsentDecisionInput: {
+            /** @description Optional Mail Sending Identity allowlist for Mail: Send (empty means any Sending Identity). */
+            allowed_identity_ids?: string[];
+            /**
+             * @description User decision: allow grants access; deny cancels and redirects with access_denied.
+             * @enum {string}
+             */
+            decision: "allow" | "deny";
+            /** @description Optional display name override for the created MCP Connection. */
+            display_name?: string;
+            /** @description Initial 6-App x Tier MCP permission matrix (MCP approvals only). Defaults to the saved draft. */
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
+        OAuthConsentDecisionResult: {
+            redirect_to: string;
+        };
+        OAuthConsentDraftPatch: {
+            allowed_identity_ids?: string[];
+            display_name?: string;
+            permissions?: components["schemas"]["MCPPermissions"];
+        };
+        OAuthConsentResource: {
+            admin_ceiling: components["schemas"]["MCPPermissions"];
+            admin_ceiling_empty: boolean;
+            allowed_identity_ids: string[];
+            client_id: string;
+            client_name: string;
+            /** @enum {string} */
+            client_name_source: "builtin" | "publisher_supplied" | "self_reported";
+            client_uri?: string;
+            display_name?: string;
+            /** Format: date-time */
+            expires_at: string;
+            instance_mcp_enabled: boolean;
+            logo_uri?: string;
+            metadata_origin?: string;
+            /** @enum {string} */
+            purpose: "api" | "mcp";
+            redirect_host: string;
+            redirect_loopback: boolean;
+            redirect_uri: string;
+            /** @enum {string} */
+            refusal_reason?: "instance_mcp_disabled" | "client_not_allowed" | "user_mcp_disabled" | "admin_ceiling_empty";
+            /** @enum {string} */
+            registration_type: "builtin" | "cimd" | "dcr";
+            requires_step_up: boolean;
+            scopes: components["schemas"]["OAuthConsentScope"][];
+            selected_permissions: components["schemas"]["MCPPermissions"];
+            sending_identities: components["schemas"]["MCPSendingIdentity"][];
+            step_up_satisfied: boolean;
+            user_mcp_enabled: boolean;
+            verified_origin: boolean;
+        };
+        OAuthConsentScope: {
+            label: string;
+            scope: string;
+        };
+        OAuthDCRRegistrationRequest: {
+            client_name?: string;
+            client_uri?: string;
+            grant_types?: string[] | null;
+            logo_uri?: string;
+            redirect_uris: string[] | null;
+            response_types?: string[] | null;
+            scope?: string;
+            token_endpoint_auth_method?: string;
+            token_endpoint_auth_methods_supported?: string[] | null;
+        };
+        OAuthDCRRegistrationResponse: {
+            client_id: string;
+            /** Format: int64 */
+            client_id_issued_at: number;
+            client_name?: string;
+            client_uri?: string;
+            grant_types: string[] | null;
+            logo_uri?: string;
+            redirect_uris: string[] | null;
+            response_types: string[] | null;
+            scope: string;
+            token_endpoint_auth_method: string;
         };
         OAuthMeta: {
             /** @description OAuth 2.0 PKCE authorization endpoint. */
@@ -40285,16 +40411,18 @@ export interface operations {
             query: {
                 /** @description Must be code. */
                 response_type: string;
-                /** @description Registered first-party public client ID. */
+                /** @description Registered client ID or allowlisted CIMD metadata URL. */
                 client_id: string;
-                /** @description Registered callback URI. */
+                /** @description Registered or allowlisted callback URI. */
                 redirect_uri: string;
                 /** @description Unpadded base64url SHA-256 digest of the code verifier. */
                 code_challenge: string;
                 /** @description Must be S256. */
                 code_challenge_method: string;
-                /** @description Space-separated scopes. Defaults to workspace:read. */
+                /** @description Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients. */
                 scope?: string;
+                /** @description RFC 8707 canonical MCP resource URL for MCP clients. */
+                resource?: string;
                 /** @description Client-generated value echoed in the redirect. */
                 state?: string;
             };
@@ -40323,6 +40451,17 @@ export interface operations {
             };
             /** @description OAuth protocol error */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40407,6 +40546,333 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description OAuth protocol error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+        };
+    };
+    getOAuthConsent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Pragma?: string;
+                    "Referrer-Policy"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthConsentResource"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    submitOAuthConsent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthConsentDecisionInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Pragma?: string;
+                    "Referrer-Policy"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthConsentDecisionResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateOAuthConsentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthConsentDraftPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Pragma?: string;
+                    "Referrer-Policy"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthConsentResource"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    oauthRegister: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthDCRRegistrationRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered public MCP client */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthDCRRegistrationResponse"];
+                };
+            };
+            /** @description OAuth protocol error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
+                };
+            };
+            /** @description Request rejected */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description OAuth protocol error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    };
                 };
             };
             /** @description OAuth protocol error */

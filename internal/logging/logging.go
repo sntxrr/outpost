@@ -161,8 +161,8 @@ func requestRoute(r *http.Request) string {
 	}
 }
 
-// Share Link URLs are bearer credentials. Keep route names in access logs
-// without recording the token that authorized a public visit.
+// Share Link URLs and OAuth consent approval paths carry single-use or bearer
+// tokens. Keep route names in access logs without recording the raw token.
 func requestLogPath(path string) string {
 	for _, prefix := range []string{"/s/", "/api/v1/public/shares/"} {
 		suffix, share := strings.CutPrefix(path, prefix)
@@ -176,6 +176,9 @@ func requestLogPath(path string) string {
 		default:
 			return prefix + RedactedValue
 		}
+	}
+	if suffix, ok := strings.CutPrefix(path, "/api/v1/oauth/consent/"); ok && suffix != "" {
+		return "/api/v1/oauth/consent/" + RedactedValue
 	}
 	return path
 }

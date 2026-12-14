@@ -27,6 +27,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -208,6 +209,9 @@ type Options struct {
 	OnAdminRevoked         func(workspaceID string)
 	OnWorkspaceChange      func(wsync.Change)
 	OIDCHTTPClient         *http.Client
+	ProviderNetwork        outbound.Network
+	CIMDFetcher            *outbound.CIMDFetcher
+	CIMDFetchRateLimit     IPRateLimitConfig
 }
 
 // User represents a public-safe view of an Outpost User.
@@ -256,6 +260,9 @@ type Service struct {
 	resetRequestLimiter  *PasswordResetRateLimiter
 	resetRedeemLimiter   *IPRateLimiter
 	mcpAuthLimiter       *MCPAuthFailureRateLimiter
+	cimdFetchLimiter     *IPRateLimiter
+	dcrLimiter           *MCPDCRRateLimiter
+	cimdFetcher          *outbound.CIMDFetcher
 	mcpLastTouchMu       sync.Mutex
 	mcpLastTouch         map[string]time.Time
 	onSessionRevoked     func(sessionID string)
@@ -302,6 +309,20 @@ func NewService(opts Options) (*Service, error) {
 		settingsLock = &localSettingsLocker{}
 	}
 	params := opts.Argon2Params.withDefaults()
+	cimdFetcher := opts.CIMDFetcher
+	if cimdFetcher == nil {
+		cimdFetcher = outbound.NewCIMDFetcher(outbound.CIMDFetcherOptions{
+			Network: opts.ProviderNetwork,
+			Now:     clk.Now,
+		})
+	}
+	cimdLimitCfg := opts.CIMDFetchRateLimit
+	if cimdLimitCfg.MaxIPAttempts <= 0 {
+		cimdLimitCfg.MaxIPAttempts = MCPCIMDFetchIPLimit
+	}
+	if cimdLimitCfg.Window <= 0 {
+		cimdLimitCfg.Window = MCPCIMDFetchIPWindow
+	}
 
 	svc := &Service{
 		store:               opts.Store,
@@ -319,6 +340,9 @@ func NewService(opts Options) (*Service, error) {
 		resetRequestLimiter: NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
 		resetRedeemLimiter:  NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
 		mcpAuthLimiter:      NewMCPAuthFailureRateLimiter(clk),
+		cimdFetchLimiter:    NewIPRateLimiter(clk, cimdLimitCfg),
+		dcrLimiter:          NewMCPDCRRateLimiter(clk),
+		cimdFetcher:         cimdFetcher,
 		mcpLastTouch:        make(map[string]time.Time),
 		onSessionRevoked:    opts.OnSessionRevoked,
 		onWorkspaceRevoked:  opts.OnWorkspaceRevoked,
@@ -451,9 +475,12 @@ func (s *Service) ListSecurityActivity(ctx context.Context, workspaceID, rawCurs
 	})
 }
 
-// PruneExpiredAuthState removes expired sessions, MFA challenges, and reset links.
+// PruneExpiredAuthState removes expired sessions, MFA challenges, reset links,
+// OAuth state, and stale dynamically registered MCP clients (unapproved >24h,
+// idle zero-grant >90d).
 func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
-	nowStr := db.FormatTime(s.clock.Now())
+	now := s.clock.Now().UTC()
+	nowStr := db.FormatTime(now)
 	var total int64
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		n1, err := q.DeleteExpiredOrRevokedSessions(ctx, sqlcgen.DeleteExpiredOrRevokedSessionsParams{
@@ -481,12 +508,21 @@ func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
 			}
 			total += n
 		}
-		n, err := q.ClearOAuthRetryEnvelopes(ctx, nullStr(db.FormatTime(s.clock.Now().Add(-refreshGrace))))
+		nUnapprovedDCR, err := q.DeleteUnapprovedDCRClientsBefore(ctx, db.FormatTime(now.Add(-dcrUnapprovedRetention)))
+		if err != nil {
+			return err
+		}
+		nIdleDCR, err := q.DeleteIdleDCRClientsBefore(ctx, nullStr(db.FormatTime(now.Add(-dcrIdleRetention))))
+		if err != nil {
+			return err
+		}
+		total += nUnapprovedDCR + nIdleDCR
+		n, err := q.ClearOAuthRetryEnvelopes(ctx, nullStr(db.FormatTime(now.Add(-refreshGrace))))
 		if err != nil {
 			return err
 		}
 		total += n
-		nInviteStorage, err := q.DeleteExpiredInviteStorageAssignments(ctx, db.FormatTime(s.clock.Now().Add(-inviteStoragePruneGrace)))
+		nInviteStorage, err := q.DeleteExpiredInviteStorageAssignments(ctx, db.FormatTime(now.Add(-inviteStoragePruneGrace)))
 		total += nInviteStorage
 		return err
 	})

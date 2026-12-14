@@ -23,6 +23,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/outbound"
 )
 
 const (
@@ -39,8 +40,15 @@ const (
 	MCPTokenExpiryNone = "none"
 
 	// Operational instance_settings keys shared with internal/settings.
-	mcpAccessTokensEnabledSettingKey = "mcp.access_tokens_enabled"
-	mcpCeilingSettingKey             = "mcp.ceiling"
+	mcpAccessTokensEnabledSettingKey   = "mcp.access_tokens_enabled"
+	mcpCeilingSettingKey               = "mcp.ceiling"
+	mcpCIMDModeSettingKey              = "mcp.cimd_mode"
+	mcpDCRModeSettingKey               = "mcp.dcr_mode"
+	mcpCIMDAllowlistSettingKey         = "mcp.cimd_allowlist"
+	mcpRedirectHostAllowlistSettingKey = "mcp.redirect_host_allowlist"
+
+	mcpRegistrationModeOff         = "off"
+	mcpRegistrationModeAllowlisted = "allowlisted"
 
 	// Audit action codes for User/runtime MCP events. Exported so downstream
 	// OAuth/DCR/MCP packages reuse the exact canonical strings.
@@ -78,6 +86,23 @@ var (
 	// ErrMCPPermissionDenied signals that the live Admin ceiling ∩ credential
 	// permissions do not grant the required (app, tier).
 	ErrMCPPermissionDenied = errors.New("MCP permission denied")
+	// ErrMCPAdminCeilingEmpty signals that the Instance Admin ceiling currently
+	// has every App and tier disabled, so no MCP Connection can be approved.
+	ErrMCPAdminCeilingEmpty = errors.New("no MCP permissions are currently enabled on this Instance")
+	// ErrMCPNoPermissionsSelected signals that the User tried to approve an MCP
+	// Connection with zero effective permissions selected.
+	ErrMCPNoPermissionsSelected = errors.New("select at least one permitted MCP capability before allowing access")
+	// ErrDCRDisabled signals that Instance MCP or DCR onboarding is off.
+	ErrDCRDisabled = errors.New("dynamic client registration is not available")
+	// ErrDCRInvalidRedirectURI signals a DCR redirect_uri disallowed by the
+	// Instance redirect-host allowlist / loopback policy.
+	ErrDCRInvalidRedirectURI = errors.New("redirect URI is not permitted by the Instance allowlist")
+	// ErrDCRInvalidMetadata signals malformed or unsupported RFC 7591 client
+	// metadata (e.g. non-public auth method or unsupported grant/scope).
+	ErrDCRInvalidMetadata = errors.New("invalid client registration metadata")
+	// ErrDCRClientCapReached signals the Instance cap of 100 active DCR clients
+	// has been reached.
+	ErrDCRClientCapReached = errors.New("Instance limit of 100 active dynamically registered MCP clients reached")
 )
 
 type mcpUserDisabledError struct{}
@@ -289,13 +314,19 @@ func ParseMCPAccessToken(raw string) (prefix string, secret []byte, ok bool) {
 }
 
 type liveMCPPolicy struct {
-	enabled             bool
-	accessTokensEnabled bool
-	ceiling             MCPPermissions
+	enabled                  bool
+	accessTokensEnabled      bool
+	ceiling                  MCPPermissions
+	cimdMode                 string
+	dcrMode                  string
+	cimdAllowlist            []string
+	redirectHostAllowlist    []string
+	loopbackRedirectsAllowed bool
 }
 
-// loadMCPPolicyTx reads live Instance MCP enablement, access-token toggle, and
-// Admin ceiling inside the caller's read or write transaction q.
+// loadMCPPolicyTx reads live Instance MCP enablement, access-token toggle,
+// Admin ceiling, and CIMD/DCR onboarding modes & allowlists inside the caller's
+// read or write transaction q.
 func loadMCPPolicyTx(ctx context.Context, q *sqlcgen.Queries, cfg *config.Config) (liveMCPPolicy, error) {
 	var mcpCfg config.MCPSettings
 	var prov config.MCPConfigProvenance
@@ -305,8 +336,12 @@ func loadMCPPolicyTx(ctx context.Context, q *sqlcgen.Queries, cfg *config.Config
 	}
 
 	out := liveMCPPolicy{
-		enabled:             mcpCfg.Enabled,
-		accessTokensEnabled: true,
+		enabled:               mcpCfg.Enabled,
+		accessTokensEnabled:   true,
+		cimdMode:              mcpRegistrationModeAllowlisted,
+		dcrMode:               mcpRegistrationModeOff,
+		cimdAllowlist:         outbound.DefaultCIMDMetadataAllowlist(),
+		redirectHostAllowlist: outbound.DefaultRedirectHostAllowlist(),
 	}
 
 	if !prov.Enabled.Locked {
@@ -335,6 +370,54 @@ func loadMCPPolicyTx(ctx context.Context, q *sqlcgen.Queries, cfg *config.Config
 		return liveMCPPolicy{}, err
 	}
 	out.ceiling = storedCeiling.ApplyConfig(mcpCfg, prov)
+
+	if row, err := q.GetSetting(ctx, mcpCIMDModeSettingKey); err == nil {
+		switch strings.ToLower(strings.TrimSpace(row.Value)) {
+		case mcpRegistrationModeOff:
+			out.cimdMode = mcpRegistrationModeOff
+		case mcpRegistrationModeAllowlisted:
+			out.cimdMode = mcpRegistrationModeAllowlisted
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return liveMCPPolicy{}, err
+	}
+
+	if row, err := q.GetSetting(ctx, mcpDCRModeSettingKey); err == nil {
+		switch strings.ToLower(strings.TrimSpace(row.Value)) {
+		case mcpRegistrationModeOff:
+			out.dcrMode = mcpRegistrationModeOff
+		case mcpRegistrationModeAllowlisted:
+			out.dcrMode = mcpRegistrationModeAllowlisted
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return liveMCPPolicy{}, err
+	}
+
+	if row, err := q.GetSetting(ctx, mcpCIMDAllowlistSettingKey); err == nil {
+		var list []string
+		if json.Unmarshal([]byte(row.Value), &list) == nil {
+			if list == nil {
+				list = []string{}
+			}
+			out.cimdAllowlist = list
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return liveMCPPolicy{}, err
+	}
+
+	if row, err := q.GetSetting(ctx, mcpRedirectHostAllowlistSettingKey); err == nil {
+		var list []string
+		if json.Unmarshal([]byte(row.Value), &list) == nil {
+			if list == nil {
+				list = []string{}
+			}
+			out.redirectHostAllowlist = list
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return liveMCPPolicy{}, err
+	}
+
+	out.loopbackRedirectsAllowed = out.cimdMode != mcpRegistrationModeOff || out.dcrMode != mcpRegistrationModeOff
 	return out, nil
 }
 
