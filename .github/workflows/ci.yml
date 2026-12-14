@@ -161,13 +161,13 @@ jobs:
   # slices; changing the count means changing both lines below and EXPECTED in
   # all-contract.
   e2e:
-    name: e2e (${{ matrix.slice }}/6)
+    name: e2e (${{ matrix.slice }}/10)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4, 5, 6]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -188,7 +188,7 @@ jobs:
       # explicitly to 2 for 4-vCPU ubuntu-latest runners (matching
       # playwright.config.ts's default on 4 CPUs); raise if moving to larger
       # runners.
-      - run: make ci-e2e SHARD=${{ matrix.slice }}/6
+      - run: make ci-e2e SHARD=${{ matrix.slice }}/10
         env:
           PLAYWRIGHT_WORKERS: 2
       - name: Upload browser diagnostics
@@ -215,9 +215,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
           PATTERN: '^(contract-checks$|e2e )'
-          # contract-checks and the six e2e slices. Change it when the e2e
+          # contract-checks and the ten e2e slices. Change it when the e2e
           # matrix gains or loses a slice.
-          EXPECTED: 7
+          EXPECTED: 11
         run: |
           echo "contract-checks, e2e: $RESULTS"
           for result in $RESULTS; do

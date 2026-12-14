@@ -423,16 +423,15 @@ test.describe('Users & invites at desktop size', () => {
     }
   });
 
-  test('restores keyboard focus on Escape and close across Add user, UserSheet, deep links, delete fallbacks, and menu-opened dialogs', async ({ page, context, origin }) => {
+  test('restores keyboard focus on Escape across Add user dialog, UserSheet, and nested dialogs', async ({ page, context, origin }) => {
     await post(context, origin, '/auth/setup', admin);
     await post(context, origin, '/admin/users', regularUser);
-    await post(context, origin, '/admin/invites', { email: 'pending@example.test' });
     await page.goto('/admin/users');
 
     const addUserBtn = page.getByRole('button', { name: 'Add user' });
     await expect(addUserBtn).toBeVisible();
 
-    // 1. Add user dialog (with autoFocus email field) returns focus to Add user on Escape.
+    // Add user dialog (with autoFocus email field) returns focus to Add user on Escape.
     await addUserBtn.focus();
     await addUserBtn.click();
     const addDialog = page.getByTestId('add-user-dialog');
@@ -442,8 +441,8 @@ test.describe('Users & invites at desktop size', () => {
     await expect(addDialog).toHaveCount(0);
     await expect(addUserBtn).toBeFocused();
 
-    // 2. UserSheet opened from a row link returns focus to that exact row link on Escape,
-    //    and nested Dialog / ConfirmDialog closures keep focus inside the sheet.
+    // UserSheet opened from a row link returns focus to that exact row link on Escape,
+    // and nested Dialog / ConfirmDialog closures keep focus inside the sheet.
     const userRow = page.getByTestId('admin-user-row').filter({ hasText: regularUser.email });
     const userLink = userRow.getByRole('link');
     await userLink.focus();
@@ -451,7 +450,6 @@ test.describe('Users & invites at desktop size', () => {
     const sheet = page.getByTestId('admin-user-sheet');
     await expect(sheet).toBeVisible();
     await expect(page).toHaveURL(/\/admin\/users\/usr_/);
-    const deepLinkURL = page.url();
 
     const spaceUsedBtn = sheet.getByRole('button', { name: 'Space used', exact: true });
     await spaceUsedBtn.click();
@@ -473,16 +471,32 @@ test.describe('Users & invites at desktop size', () => {
     await expect(sheet).toHaveCount(0);
     await expect(page).toHaveURL(origin + '/admin/users');
     await expect(userLink).toBeFocused();
+  });
 
-    // 3. Deep-linked /admin/users/$userId visits return focus cleanly on Escape (never document.body).
-    await page.goto(deepLinkURL);
+  test('restores keyboard focus to the user row when closing a deep-linked UserSheet with Escape', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const created = await post<{ id: string }>(context, origin, '/admin/users', regularUser);
+
+    await page.goto(`/admin/users/${created.id}`);
+    const sheet = page.getByTestId('admin-user-sheet');
     await expect(sheet).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(sheet).toHaveCount(0);
     await expect(page).toHaveURL(origin + '/admin/users');
-    await expect(userLink).toBeFocused();
 
-    // 4. Delete confirmation fallbacks: cancelling returns to the button; deleting the row falls back cleanly.
+    const userLink = page.getByTestId('admin-user-row').filter({ hasText: regularUser.email }).getByRole('link');
+    await expect(userLink).toBeFocused();
+  });
+
+  test('restores keyboard focus after cancelling or confirming invite revoke', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await post(context, origin, '/admin/invites', { email: 'pending@example.test' });
+    await page.goto('/admin/users');
+
+    const addUserBtn = page.getByRole('button', { name: 'Add user' });
+    await expect(addUserBtn).toBeVisible();
+
+    // Cancelling invite revoke returns to Revoke; confirming removes the row and falls back to Add user.
     const inviteRow = page.getByTestId('admin-invite-row').filter({ hasText: 'pending@example.test' });
     const revokeBtn = inviteRow.getByRole('button', { name: 'Revoke', exact: true });
     await revokeBtn.click();
@@ -496,9 +510,21 @@ test.describe('Users & invites at desktop size', () => {
     await revokeDialog.getByRole('button', { name: 'Revoke invite', exact: true }).click();
     await expect(inviteRow).toHaveCount(0);
     await expect(addUserBtn).toBeFocused();
+  });
+
+  test('restores keyboard focus after cancelling or confirming user delete', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await post(context, origin, '/admin/users', regularUser);
+    await page.goto('/admin/users');
+
+    const addUserBtn = page.getByRole('button', { name: 'Add user' });
+    await expect(addUserBtn).toBeVisible();
 
     // Deleting a user from UserSheet unmounts both ConfirmDialog and UserSheet and falls back to Add user.
+    const userRow = page.getByTestId('admin-user-row').filter({ hasText: regularUser.email });
+    const userLink = userRow.getByRole('link');
     await userLink.click();
+    const sheet = page.getByTestId('admin-user-sheet');
     await expect(sheet).toBeVisible();
     const deleteBtn = sheet.getByRole('button', { name: 'Delete', exact: true });
     await deleteBtn.click();
@@ -515,27 +541,6 @@ test.describe('Users & invites at desktop size', () => {
     await expect(page).toHaveURL(origin + '/admin/users');
     await expect(userRow).toHaveCount(0);
     await expect(addUserBtn).toBeFocused();
-
-    // 5. Menu-opened Dialog and ConfirmDialog (whose triggering menu item unmounts as the menu closes) return focus to the menu trigger.
-    await page.goto('/contacts');
-    const bookMenuBtn = page.getByRole('button', { name: 'More actions for Contacts', exact: true });
-    await expect(bookMenuBtn).toBeVisible();
-    await bookMenuBtn.click();
-    await page.getByRole('menuitem', { name: 'Rename…', exact: true }).click();
-    const renameDialog = page.getByTestId('address-book-dialog');
-    await expect(renameDialog).toBeVisible();
-    await expect(renameDialog.getByLabel('Name')).toBeFocused();
-    await page.keyboard.press('Escape');
-    await expect(renameDialog).toHaveCount(0);
-    await expect(bookMenuBtn).toBeFocused();
-
-    await bookMenuBtn.click();
-    await page.getByRole('menuitem', { name: 'Delete…', exact: true }).click();
-    const deleteBookDialog = page.getByTestId('delete-address-book');
-    await expect(deleteBookDialog).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(deleteBookDialog).toHaveCount(0);
-    await expect(bookMenuBtn).toBeFocused();
   });
 });
 

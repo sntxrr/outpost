@@ -121,7 +121,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests test-check-new-tests test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -185,6 +185,11 @@ test-interop:
 # no test changed.
 check-new-tests:
 	scripts/check-new-tests $(BASE)
+
+# Lighter repeat check for Go tests and Chromium scenarios added or changed
+# since BASE: -count=3 and --repeat-each=2 without scripts/under-load.
+check-new-tests-fast:
+	scripts/check-new-tests --fast $(BASE)
 
 # Lints scripts/check-new-tests and scripts/under-load and runs them against
 # throwaway repositories.
