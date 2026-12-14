@@ -179,9 +179,12 @@ func startApprovalFromAuthorize(t *testing.T, ti *testutil.TestInstance, session
 		req.Header.Set(k, v)
 	}
 	resp, body := oauthBrowserRequest(t, ti, req)
-	match := oauthApprovalInput.FindSubmatch(body)
-	if len(match) == 2 {
-		return string(match[1]), resp, body
+	if resp.StatusCode == http.StatusFound {
+		if loc, err := resp.Location(); err == nil && loc.Path == "/oauth/consent" {
+			if approval := loc.Query().Get("approval"); approval != "" {
+				return approval, resp, body
+			}
+		}
 	}
 	return "", resp, body
 }
@@ -328,8 +331,8 @@ func TestMCPCIMDOnboardingAllowlistsLoopbackAndConsentPersistence(t *testing.T) 
 	//   loopback [::1] succeeds automatically, while https://pi.dev/cb is rejected.
 	piLoopApproval, piLoopResp, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 		mcpOAuthAuthorizeQuery(piID, "http://[::1]:54321/pi/cb", auth.ScopeMCP, canonicalResource, "st-pi-loop"), nil)
-	if piLoopResp.StatusCode != http.StatusOK || piLoopApproval == "" {
-		t.Fatalf("pi.dev loopback authorize status = %d approval=%q, want 200", piLoopResp.StatusCode, piLoopApproval)
+	if piLoopResp.StatusCode != http.StatusFound || piLoopApproval == "" {
+		t.Fatalf("pi.dev loopback authorize status = %d approval=%q, want 302", piLoopResp.StatusCode, piLoopApproval)
 	}
 	resp, body = doJSONReq(t, f.ti, http.MethodGet, auth.OAuthConsentPath+"/"+piLoopApproval, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
@@ -346,29 +349,29 @@ func TestMCPCIMDOnboardingAllowlistsLoopbackAndConsentPersistence(t *testing.T) 
 	// - Hermes exact metadata URL + localhost loopback succeeds.
 	hermesApproval, hermesResp, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 		mcpOAuthAuthorizeQuery(hermesID, "http://localhost:54322/hermes/cb", auth.ScopeMCP, canonicalResource, "st-hermes"), nil)
-	if hermesResp.StatusCode != http.StatusOK || hermesApproval == "" {
-		t.Fatalf("Hermes exact URL authorize = %d, want 200", hermesResp.StatusCode)
+	if hermesResp.StatusCode != http.StatusFound || hermesApproval == "" {
+		t.Fatalf("Hermes exact URL authorize = %d, want 302", hermesResp.StatusCode)
 	}
 
 	// - Antigravity CIMD (antigravity.google) redirecting to allowlisted antigravity.google.com succeeds.
 	agApproval, agResp, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 		mcpOAuthAuthorizeQuery(antigravityID, "https://antigravity.google.com/oauth/cb", auth.ScopeMCP, canonicalResource, "st-ag"), nil)
-	if agResp.StatusCode != http.StatusOK || agApproval == "" {
-		t.Fatalf("Antigravity cross-host allowlisted redirect = %d, want 200", agResp.StatusCode)
+	if agResp.StatusCode != http.StatusFound || agApproval == "" {
+		t.Fatalf("Antigravity cross-host allowlisted redirect = %d, want 302", agResp.StatusCode)
 	}
 
 	// - ChatGPT SEP-3149 plural token_endpoint_auth_methods_supported succeeds.
 	chatgptApproval, chatgptResp, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 		mcpOAuthAuthorizeQuery(chatgptID, chatgptRedirect, auth.ScopeMCP, canonicalResource, "st-gpt"), nil)
-	if chatgptResp.StatusCode != http.StatusOK || chatgptApproval == "" {
-		t.Fatalf("ChatGPT SEP-3149 authorize = %d, want 200", chatgptResp.StatusCode)
+	if chatgptResp.StatusCode != http.StatusFound || chatgptApproval == "" {
+		t.Fatalf("ChatGPT SEP-3149 authorize = %d, want 302", chatgptResp.StatusCode)
 	}
 
 	// 5. CIMD metadata is snapshotted onto oauth_approvals and NEVER written to oauth_clients before Allow.
 	claudeApproval1, claudeResp1, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 		mcpOAuthAuthorizeQuery(claudeID, claudeHTTPSRedirect, auth.ScopeMCP, canonicalResource, "st-c1"), nil)
-	if claudeResp1.StatusCode != http.StatusOK || claudeApproval1 == "" {
-		t.Fatalf("Claude v1 authorize = %d, want 200", claudeResp1.StatusCode)
+	if claudeResp1.StatusCode != http.StatusFound || claudeApproval1 == "" {
+		t.Fatalf("Claude v1 authorize = %d, want 302", claudeResp1.StatusCode)
 	}
 	if _, err := f.ti.DB.Queries().GetOAuthClient(t.Context(), claudeID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected Claude CIMD client NOT persisted before Allow, got err=%v", err)
@@ -534,8 +537,8 @@ func TestMCPCIMDOnboardingAllowlistsLoopbackAndConsentPersistence(t *testing.T) 
 	for i := range auth.MCPCIMDFetchIPLimit {
 		_, r, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 			mcpOAuthAuthorizeQuery(claudeID, claudeHTTPSRedirect, auth.ScopeMCP, canonicalResource, "st-rl-"+strconv.Itoa(i)), rlIPHeaders)
-		if r.StatusCode != http.StatusOK {
-			t.Fatalf("CIMD request %d/%d status = %d, want 200", i+1, auth.MCPCIMDFetchIPLimit, r.StatusCode)
+		if r.StatusCode != http.StatusFound {
+			t.Fatalf("CIMD request %d/%d status = %d, want 302", i+1, auth.MCPCIMDFetchIPLimit, r.StatusCode)
 		}
 	}
 	hitsAtCap := cimd.hitCount(claudeID)
@@ -553,18 +556,20 @@ func TestMCPCIMDOnboardingAllowlistsLoopbackAndConsentPersistence(t *testing.T) 
 	f.ti.Clock.Advance(auth.MCPCIMDFetchIPWindow + time.Second)
 	_, recoveredResp, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
 		mcpOAuthAuthorizeQuery(claudeID, claudeHTTPSRedirect, auth.ScopeMCP, canonicalResource, "st-rl-ok"), rlIPHeaders)
-	if recoveredResp.StatusCode != http.StatusOK {
-		t.Fatalf("CIMD request after rate-limit window status = %d, want 200", recoveredResp.StatusCode)
+	if recoveredResp.StatusCode != http.StatusFound {
+		t.Fatalf("CIMD request after rate-limit window status = %d, want 302", recoveredResp.StatusCode)
 	}
 
-	// Legacy HTML POST with zero permissions on a CIMD client refuses access_denied and never persists oauth_clients.
-	hermesLegacyForm := oauthApproval(t, f.ti, f.aliceCookie, auth.OAuthAuthorizePath+"?"+mcpOAuthAuthorizeQuery(hermesID, "http://localhost:54329/hermes/cb", auth.ScopeMCP, canonicalResource, "st-hermes-legacy").Encode())
-	legacyResp, _ := oauthBrowserSubmit(t, f.ti, auth.OAuthAuthorizePath, f.aliceCookie, hermesLegacyForm, f.ti.URL)
-	if legacyResp.StatusCode != http.StatusSeeOther || redirectValues(t, legacyResp).Get("error") != "access_denied" {
-		t.Fatalf("legacy HTML zero-permission CIMD Allow = (%d, %q), want 303 access_denied", legacyResp.StatusCode, legacyResp.Header.Get("Location"))
-	}
+	// Zero-permission JSON consent Allow on a CIMD client refuses with 422 and never persists oauth_clients.
+	hermesZeroApproval, _, _ := startApprovalFromAuthorize(t, f.ti, f.aliceCookie,
+		mcpOAuthAuthorizeQuery(hermesID, "http://localhost:54329/hermes/cb", auth.ScopeMCP, canonicalResource, "st-hermes-zero"), nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, auth.OAuthConsentPath+"/"+hermesZeroApproval, map[string]any{
+		"decision":    "allow",
+		"permissions": settings.MCPPermissions{},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "mcp_no_permissions_selected")
 	if _, err := f.ti.DB.Queries().GetOAuthClient(t.Context(), hermesID); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("expected Hermes CIMD client NOT persisted after refused legacy Allow, got err=%v", err)
+		t.Fatalf("expected Hermes CIMD client NOT persisted after refused zero-permission Allow, got err=%v", err)
 	}
 
 	// If Admin turns CIMD off mid-consent, GET consent reports refusal_reason=client_not_allowed.

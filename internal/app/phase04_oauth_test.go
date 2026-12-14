@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -126,12 +125,22 @@ func redirectValues(t *testing.T, resp *http.Response) url.Values {
 
 func oauthCode(t *testing.T, ti *testutil.TestInstance, session *http.Cookie, scopes string) url.Values {
 	t.Helper()
-	form := oauthApproval(t, ti, session, "/api/v1/oauth/authorize?"+oauthAuthorization(scopes).Encode())
-	resp, body := oauthBrowserSubmit(t, ti, "/api/v1/oauth/authorize", session, form, ti.URL)
-	if resp.StatusCode != http.StatusSeeOther {
+	approval := oauthApproval(t, ti, session, "/api/v1/oauth/authorize?"+oauthAuthorization(scopes).Encode())
+	resp, body := doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+approval.Get("approval"), map[string]any{
+		"decision": "allow",
+	}, session, sameOriginHeaders(ti))
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("approve status %d: %s", resp.StatusCode, body)
 	}
-	query := redirectValues(t, resp)
+	var decision auth.OAuthConsentDecisionResult
+	if err := json.Unmarshal(body, &decision); err != nil {
+		t.Fatalf("decode consent decision: %v (%s)", err, body)
+	}
+	dest, err := url.Parse(decision.RedirectTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := dest.Query()
 	if query.Get("state") != "client-state" || query.Get("code") == "" {
 		t.Fatalf("missing authorization result, OAuth error %q", query.Get("error"))
 	}
@@ -141,17 +150,15 @@ func oauthCode(t *testing.T, ti *testutil.TestInstance, session *http.Cookie, sc
 	}
 }
 
-var oauthApprovalInput = regexp.MustCompile(`name="approval" value="([A-Za-z0-9_-]{43})"`)
-
 func oauthApproval(t *testing.T, ti *testutil.TestInstance, session *http.Cookie, path string) url.Values {
 	t.Helper()
-	resp, body := oauthNavigate(t, ti, path, session)
-	match := oauthApprovalInput.FindSubmatch(body)
-	if resp.StatusCode != http.StatusOK || len(match) != 2 || resp.Header.Get("Location") != "" ||
-		resp.Header.Get("X-Frame-Options") != "DENY" {
-		t.Fatalf("authorization should show approval instead of issuing a code, got status %d", resp.StatusCode)
+	resp, _ := oauthNavigate(t, ti, path, session)
+	dest, err := resp.Location()
+	if resp.StatusCode != http.StatusFound || err != nil || dest.Path != "/oauth/consent" ||
+		dest.Query().Get("approval") == "" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("authorization should redirect to /oauth/consent instead of issuing a code, got status %d Location %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
-	return url.Values{"approval": {string(match[1])}, "decision": {"allow"}}
+	return url.Values{"approval": {dest.Query().Get("approval")}, "decision": {"allow"}}
 }
 
 func oauthPost(t *testing.T, ti *testutil.TestInstance, endpoint string, form url.Values) (int, oauthTestTokens) {
@@ -364,25 +371,47 @@ func TestOAuthConsentRequiresSameOriginAndConsumesApproval(t *testing.T) {
 	const endpoint = "/api/v1/oauth/authorize"
 	path := endpoint + "?" + oauthAuthorization("workspace:read").Encode()
 	form := oauthApproval(t, ti, session, path)
-	resp, body := oauthBrowserSubmit(t, ti, endpoint, session, form, "https://other.example.test")
-	assertAccountStatus(t, resp, body, http.StatusForbidden, "csrf_failed")
-	form.Set("decision", "deny")
-	resp, body = oauthBrowserSubmit(t, ti, endpoint, session, form, ti.URL)
-	assertAccountStatus(t, resp, body, http.StatusSeeOther, "")
-	if q := redirectValues(t, resp); q.Get("error") != "access_denied" || q.Get("code") != "" {
-		t.Fatal("denied approval returned an unexpected redirect")
-	}
-	form.Set("decision", "allow")
-	resp, body = oauthBrowserSubmit(t, ti, endpoint, session, form, ti.URL)
-	assertAccountStatus(t, resp, body, http.StatusBadRequest, "")
+	approvalID := form.Get("approval")
 
-	ti.Clock.Advance(15 * time.Minute)
-	form = oauthApproval(t, ti, session, endpoint+"?"+oauthAuthorization("workspace:read admin").Encode())
-	resp, body = oauthBrowserSubmit(t, ti, endpoint, session, form, ti.URL)
-	assertAccountStatus(t, resp, body, http.StatusSeeOther, "")
-	if q := redirectValues(t, resp); q.Get("error") != "access_denied" || q.Get("code") != "" {
-		t.Fatal("Admin approval accepted a stale session")
+	// Legacy HTML form POST route has been removed.
+	legacyResp, _ := oauthBrowserSubmit(t, ti, endpoint, session, form, ti.URL)
+	if legacyResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("legacy POST /api/v1/oauth/authorize status = %d, want 405", legacyResp.StatusCode)
 	}
+
+	// Cross-origin POST to JSON consent API is rejected by CSRF protection.
+	resp, body := doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+approvalID, map[string]any{
+		"decision": "allow",
+	}, session, map[string]string{"Origin": "https://other.example.test"})
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "csrf_failed")
+
+	// Deny consumes approval and returns access_denied redirect URL.
+	resp, body = doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+approvalID, map[string]any{
+		"decision": "deny",
+	}, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	var decision auth.OAuthConsentDecisionResult
+	if err := json.Unmarshal(body, &decision); err != nil {
+		t.Fatalf("decode deny decision: %v (%s)", err, body)
+	}
+	dest, err := url.Parse(decision.RedirectTo)
+	if err != nil || dest.Query().Get("error") != "access_denied" || dest.Query().Get("code") != "" {
+		t.Fatalf("denied approval returned an unexpected redirect: %q", decision.RedirectTo)
+	}
+
+	// Replaying consumed approval returns 404 not_found.
+	resp, body = doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+approvalID, map[string]any{
+		"decision": "allow",
+	}, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+
+	// Admin scope requires fresh Step-up Re-authentication.
+	ti.Clock.Advance(15 * time.Minute)
+	adminApproval := oauthApproval(t, ti, session, endpoint+"?"+oauthAuthorization("workspace:read admin").Encode()).Get("approval")
+	resp, body = doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+adminApproval, map[string]any{
+		"decision": "allow",
+	}, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
 }
 
 func TestOAuthAuthorizationResumesAfterPasswordAndTOTP(t *testing.T) {

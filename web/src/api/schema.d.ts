@@ -4508,8 +4508,7 @@ export interface paths {
         /** Authorize a first-party or MCP public client */
         get: operations["oauthAuthorize"];
         put?: never;
-        /** Approve or deny the authorization request in the browser */
-        post: operations["oauthApprove"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -40432,15 +40431,6 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Browser approval form */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
-                };
-            };
             /** @description Browser redirect */
             302: {
                 headers: {
@@ -40469,83 +40459,6 @@ export interface operations {
                     "application/json": {
                         error: string;
                     };
-                };
-            };
-            /** @description OAuth protocol error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: string;
-                    };
-                };
-            };
-            /** @description OAuth protocol error */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: string;
-                    };
-                };
-            };
-        };
-    };
-    oauthApprove: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/x-www-form-urlencoded": {
-                    approval: string;
-                    decision: string;
-                };
-            };
-        };
-        responses: {
-            /** @description Browser redirect */
-            303: {
-                headers: {
-                    Location?: string;
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OAuth protocol error */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: string;
-                    };
-                };
-            };
-            /** @description Request rejected */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Request rejected */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description OAuth protocol error */
