@@ -115,7 +115,7 @@ func TestS3IncomingLinkUpdatesUseConditionalWrite(t *testing.T) {
 	const bucket = "note-link-updates"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Notes/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	vault := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
 	headers := apiclient.SameOriginHeaders(f.TI)
@@ -151,7 +151,7 @@ func TestS3AttachmentRenameRewritesExternallyEditedNote(t *testing.T) {
 	const bucket = "note-external-edit"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Notes/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	waitDriveWatch(t, f.TI, f.AliceCookie, "polling", "ready", time.Time{})
 	notes := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
@@ -244,7 +244,7 @@ func TestS3InlineNoteRenameUpdatesSelfReference(t *testing.T) {
 	const bucket = "note-self-reference"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Notes/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	vault := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
 	headers := apiclient.SameOriginHeaders(f.TI)
@@ -271,7 +271,7 @@ func TestS3PartialMoveUpdatesLinksToPublishedItems(t *testing.T) {
 	const bucket = "notes-partial-move"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Notes/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	vault := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
 	headers := apiclient.SameOriginHeaders(f.TI)

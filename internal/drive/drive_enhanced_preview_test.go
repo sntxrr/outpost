@@ -250,7 +250,7 @@ func TestDriveS3VideoPosterAndMetadataReadBoundedPinnedRanges(t *testing.T) {
 		}
 		return transport.RoundTrip(req)
 	})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(client))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(client))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, "poster", "ws")
 	item := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "scene.webm")
 	s3.ResetStats()

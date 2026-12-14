@@ -121,7 +121,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -142,27 +142,32 @@ ci-go: ci-go-vet
 	go test $(GO_RACE_FLAGS) -json -timeout=60m ./...
 
 # GitHub runs the Go suite as several jobs side by side
-# (.github/workflows/ci.yml): the vets, internal/app in slices, and every
-# other package. Together they cover what ci-go covers.
+# (.github/workflows/ci.yml): the vets, internal/app in slices, internal/drive
+# in slices, and every other package. Together they cover what ci-go covers.
 ci-go-vet:
 	go vet ./...
 	go vet -tags=interop $(INTEROP_PACKAGES)
 
-# The package slow enough to need slicing.
+# Packages slow enough to need slicing.
 GO_SLICED_PACKAGE = ./internal/app/
+GO_DRIVE_PACKAGE = ./internal/drive/
 
-# Extra flags appended to ci-go-app and ci-go-rest (for example
+# Extra flags appended to ci-go-app, ci-go-drive, and ci-go-rest (for example
 # GO_TEST_EXTRA='-shuffle=on -count=2' in nightly-flake.yml).
 GO_TEST_EXTRA ?=
 
-# Every package except the sliced one. With SHARD=2/4, runs one slice of the
+# Every package except the sliced ones. With SHARD=2/4, runs one slice of the
 # remaining packages; without SHARD, runs all of them.
 ci-go-rest:
-	scripts/go-test-shard --packages --exclude /internal/app $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
+	scripts/go-test-shard --packages --exclude /internal/app --exclude /internal/drive $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
 
 # One slice of internal/app: make ci-go-app SHARD=2/4.
 ci-go-app:
 	scripts/go-test-shard $(GO_SLICED_PACKAGE) $(SHARD) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
+
+# One slice of internal/drive: make ci-go-drive SHARD=1/2.
+ci-go-drive:
+	scripts/go-test-shard $(GO_DRIVE_PACKAGE) $(SHARD) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
 
 # Lints scripts/go-test-shard and checks that its slices cover a package
 # exactly once.

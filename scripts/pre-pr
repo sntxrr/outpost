@@ -152,7 +152,7 @@ while IFS= read -r file; do
 done <<<"$changed_files_list"
 
 if ((go_mod_changed)); then
-    warn "go.mod/go.sum changed; blast-radius selection does not expand third-party dependency graphs (run 'make ci-go-rest' if bumping shared dependencies)."
+    warn "go.mod/go.sum changed; blast-radius selection does not expand third-party dependency graphs (run 'make ci-go' if bumping shared dependencies)."
 fi
 
 go_pkgs=()

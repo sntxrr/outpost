@@ -15,6 +15,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
@@ -28,17 +29,10 @@ func TestDriveServiceHandlesPreMigrationSchemaWithoutDriveTagsTables(t *testing.
 	t.Parallel()
 	ctx := t.Context()
 	dataDir := t.TempDir()
-	store, err := db.Open(ctx, db.OpenOptions{
+	store := dbtest.Open(t, db.OpenOptions{
 		DataDir:      dataDir,
 		MigrationsFS: testutil.MigrationsBefore(t, "drive_tags"),
 	})
-	if err != nil {
-		t.Fatalf("db.Open pre-migration: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("store.Migrate pre-migration: %v", err)
-	}
 
 	clk := clock.NewFake(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
 	cfg := &config.Config{DataDir: dataDir, StorageBackend: drive.StorageBackendLocal, DriveTrashRetentionDays: 30}
@@ -95,18 +89,16 @@ func TestDriveFTSTagsUpgradePreservesBodyAndBackfillsStandaloneMarkdown(t *testi
 
 	// 1. Open and migrate up to right before drive_fts_tags (so drive_tags exists,
 	//    but drive_fts still has the 7-column pre-upgrade schema).
+	preMigrations := testutil.MigrationsBefore(t, "drive_fts_tags")
+	dbtest.SeedMigratedDBForFS(t, dataDir, preMigrations)
 	preStore, err := db.Open(ctx, db.OpenOptions{
 		DataDir:      dataDir,
-		MigrationsFS: testutil.MigrationsBefore(t, "drive_fts_tags"),
+		MigrationsFS: preMigrations,
 		Logger:       logger,
 		Clock:        clk,
 	})
 	if err != nil {
 		t.Fatalf("db.Open pre-drive_fts_tags: %v", err)
-	}
-	if err := preStore.Migrate(ctx); err != nil {
-		_ = preStore.Close()
-		t.Fatalf("preStore.Migrate: %v", err)
 	}
 
 	cfg := &config.Config{DataDir: dataDir, StorageBackend: drive.StorageBackendLocal, DriveTrashRetentionDays: 30}

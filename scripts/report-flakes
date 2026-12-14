@@ -1464,6 +1464,8 @@ def main() -> int:
             lower_path = go_path.lower()
             if "go-app" in lower_path:
                 note_suite_failure("go-app")
+            elif "go-drive" in lower_path:
+                note_suite_failure("go-drive")
             elif "go-rest" in lower_path:
                 note_suite_failure("go-rest")
         for it in res["items"]:
@@ -1472,6 +1474,8 @@ def main() -> int:
             lower_path = go_path.lower()
             if "go-app" in lower_path:
                 note_suite_failure("go-app")
+            elif "go-drive" in lower_path:
+                note_suite_failure("go-drive")
             elif "go-rest" in lower_path:
                 note_suite_failure("go-rest")
 

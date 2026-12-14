@@ -22,6 +22,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
@@ -695,14 +696,12 @@ func phaseZeroDriveAccount(t *testing.T, dir string) (auth.User, string) {
 	t.Helper()
 	migrations := testutil.MigrationsBefore(t, "local_drive")
 	ctx := t.Context()
+	dbtest.SeedMigratedDBForFS(t, dir, migrations)
 	store, err := db.Open(ctx, db.OpenOptions{DataDir: dir, MigrationsFS: migrations})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
 	ring, err := crypto.LoadKeyRingWithAutoGenerate("", "", dir, true)
 	if err != nil {
 		t.Fatal(err)
