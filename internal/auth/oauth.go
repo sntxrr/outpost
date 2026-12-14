@@ -387,12 +387,12 @@ func oauthScopeSubset(requested, granted string) bool {
 }
 
 func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.Principal, error) {
-	if !ValidOpaqueToken(raw) {
+	if strings.HasPrefix(raw, MCPAccessTokenScheme) || !ValidOpaqueToken(raw) {
 		return nil, authctx.ErrUnauthenticated
 	}
 	hash := hashOpaqueToken("oauth.access", raw)
 	row, err := s.store.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: hash, Kind: "access"})
-	if err != nil || row.Purpose != "api" {
+	if err != nil || row.Purpose != "api" || strings.TrimSpace(row.Resource) != "" || hasOAuthScope(row.Scopes, ScopeMCP) {
 		return nil, authctx.ErrUnauthenticated
 	}
 	expires, err := parseTimestamp(row.ExpiresAt)

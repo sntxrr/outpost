@@ -1030,32 +1030,40 @@ func (s *Service) enrichOutboxResourcesTx(ctx context.Context, q *sqlcgen.Querie
 		}
 	}
 
-	// 2. Live MCP credential revocation resolution (wired by User MCP ticket).
-	if checker := s.mcpSourceRevocationChecker(); checker != nil {
-		seenRef := make(map[MCPSourceRef]struct{})
-		refs := make([]MCPSourceRef, 0)
-		for _, item := range items {
-			if item.MCPSourceKind == "" || item.MCPSourceID == "" {
+	// 2. Live MCP credential revocation resolution. Uses an explicit custom
+	// checker when configured (e.g., tests) and defaults to querying
+	// mcp_connections / mcp_access_tokens inside the active transaction q.
+	seenRef := make(map[MCPSourceRef]struct{})
+	refs := make([]MCPSourceRef, 0)
+	for _, item := range items {
+		if item.MCPSourceKind == "" || item.MCPSourceID == "" {
+			continue
+		}
+		ref := MCPSourceRef{Kind: item.MCPSourceKind, ID: item.MCPSourceID}
+		if _, ok := seenRef[ref]; !ok {
+			seenRef[ref] = struct{}{}
+			refs = append(refs, ref)
+		}
+	}
+	if len(refs) > 0 {
+		var (
+			revoked map[MCPSourceRef]bool
+			err     error
+		)
+		if checker := s.mcpSourceRevocationChecker(); checker != nil {
+			revoked, err = checker(ctx, workspaceID, refs)
+		} else {
+			revoked, err = checkMCPSourceRevokedTx(ctx, q, workspaceID, refs)
+		}
+		if err != nil {
+			return err
+		}
+		for i := range items {
+			if items[i].MCPSourceKind == "" || items[i].MCPSourceID == "" {
 				continue
 			}
-			ref := MCPSourceRef{Kind: item.MCPSourceKind, ID: item.MCPSourceID}
-			if _, ok := seenRef[ref]; !ok {
-				seenRef[ref] = struct{}{}
-				refs = append(refs, ref)
-			}
-		}
-		if len(refs) > 0 {
-			revoked, err := checker(ctx, workspaceID, refs)
-			if err != nil {
-				return err
-			}
-			for i := range items {
-				if items[i].MCPSourceKind == "" || items[i].MCPSourceID == "" {
-					continue
-				}
-				if revoked[MCPSourceRef{Kind: items[i].MCPSourceKind, ID: items[i].MCPSourceID}] {
-					items[i].MCPSourceRevoked = true
-				}
+			if revoked[MCPSourceRef{Kind: items[i].MCPSourceKind, ID: items[i].MCPSourceID}] {
+				items[i].MCPSourceRevoked = true
 			}
 		}
 	}

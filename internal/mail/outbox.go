@@ -656,3 +656,38 @@ func outboxFailureDetail(row sqlcgen.MailOutbox, cause error) string {
 	}
 	return base
 }
+
+// checkMCPSourceRevokedTx resolves live revocation status for snapshotted MCP
+// credentials referenced by pending_approval Mail Outbox rows inside the
+// caller's read or write transaction q. A credential is reported revoked when
+// its backing mcp_connections or mcp_access_tokens row no longer exists.
+func checkMCPSourceRevokedTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, refs []MCPSourceRef) (map[MCPSourceRef]bool, error) {
+	out := make(map[MCPSourceRef]bool, len(refs))
+	for _, ref := range refs {
+		switch ref.Kind {
+		case MCPSourceKindConnection:
+			_, err := q.GetMCPConnectionByWorkspaceAndID(ctx, sqlcgen.GetMCPConnectionByWorkspaceAndIDParams{
+				WorkspaceID: workspaceID,
+				ID:          ref.ID,
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				out[ref] = true
+			} else if err != nil {
+				return nil, err
+			}
+		case MCPSourceKindToken:
+			_, err := q.GetMCPAccessTokenByWorkspaceAndID(ctx, sqlcgen.GetMCPAccessTokenByWorkspaceAndIDParams{
+				WorkspaceID: workspaceID,
+				ID:          ref.ID,
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				out[ref] = true
+			} else if err != nil {
+				return nil, err
+			}
+		default:
+			out[ref] = true
+		}
+	}
+	return out, nil
+}

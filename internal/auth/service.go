@@ -255,6 +255,9 @@ type Service struct {
 	limiter              *LoginRateLimiter
 	resetRequestLimiter  *PasswordResetRateLimiter
 	resetRedeemLimiter   *IPRateLimiter
+	mcpAuthLimiter       *MCPAuthFailureRateLimiter
+	mcpLastTouchMu       sync.Mutex
+	mcpLastTouch         map[string]time.Time
 	onSessionRevoked     func(sessionID string)
 	onWorkspaceRevoked   func(workspaceID string)
 	onAdminRevoked       func(workspaceID string)
@@ -315,6 +318,8 @@ func NewService(opts Options) (*Service, error) {
 		limiter:             NewLoginRateLimiter(clk, opts.RateLimit),
 		resetRequestLimiter: NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
 		resetRedeemLimiter:  NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
+		mcpAuthLimiter:      NewMCPAuthFailureRateLimiter(clk),
+		mcpLastTouch:        make(map[string]time.Time),
 		onSessionRevoked:    opts.OnSessionRevoked,
 		onWorkspaceRevoked:  opts.OnWorkspaceRevoked,
 		onAdminRevoked:      opts.OnAdminRevoked,
@@ -362,11 +367,23 @@ func (s *Service) Clock() clock.Clock {
 	return s.clock
 }
 
-// Authenticate accepts either an explicit OAuth Bearer credential or a web session.
+// Authenticate accepts credentials strictly isolated by request surface:
+//   - /mcp (and /mcp/*) accepts only MCP Access Tokens (op_mcp_...) or MCP
+//     OAuth 2.1 Bearer access tokens, rejecting sessions, Basic Auth, DAV App
+//     Passwords, and REST/DAV OAuth tokens.
+//   - All other surfaces (/api/v1/* including /api/v1/auth/logout, /dav/*)
+//     accept only web sessions or REST/DAV OAuth Bearer tokens, rejecting MCP
+//     Access Tokens and MCP OAuth tokens (mcp scope, MCP resource, or purpose='mcp').
 func (s *Service) Authenticate(ctx context.Context, r *http.Request) (*authctx.Principal, error) {
+	if isMCPSurfaceRequest(r) {
+		return s.authenticateMCP(ctx, r)
+	}
 	if values := r.Header.Values("Authorization"); len(values) != 0 {
 		fields := strings.Fields(values[0])
 		if len(values) != 1 || len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+			return nil, authctx.ErrUnauthenticated
+		}
+		if strings.HasPrefix(fields[1], MCPAccessTokenScheme) {
 			return nil, authctx.ErrUnauthenticated
 		}
 		return s.authenticateOAuth(ctx, fields[1])
