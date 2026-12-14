@@ -115,15 +115,20 @@ test('Jobs screen shows live queue counts, retries a failed job via keyboard, of
   await expect(list.getByRole('rowheader', { name: 'mail.sync' })).toHaveCount(0);
 
   // The queued count on Maintenance shows exactly that many jobs. They are
-  // Outpost's own recurring checks, which come back on their own, so none offers Cancel.
+  // Outpost's own recurring checks (maintenance.* and webpush.* reminders),
+  // which come back on their own, so none offers Cancel.
   const maintenanceQueued = queues.getByRole('button', { name: /queued in Maintenance$/ });
-  const queuedCount = Number((await maintenanceQueued.textContent())?.match(/\d+/)?.[0]);
-  expect(queuedCount).toBeGreaterThan(0);
   await maintenanceQueued.click();
   await expect(maintenanceQueued).toHaveAttribute('aria-pressed', 'true');
   await expect(ioFailed).toHaveAttribute('aria-pressed', 'false');
-  await expect(list.locator('tbody tr')).toHaveCount(queuedCount);
-  await expect(list.getByRole('rowheader').first()).toHaveAccessibleName(/^[A-Z][a-z].* maintenance\.\S+$/);
+  await expect(list.getByLabel('State', { exact: true })).toHaveValue('queued');
+  await expect(list.getByLabel('Queue', { exact: true })).toHaveValue('maintenance');
+  await expect.poll(async () => {
+    const queuedCount = Number((await maintenanceQueued.textContent())?.match(/\d+/)?.[0]);
+    const rowCount = await list.getByRole('rowheader').count();
+    return queuedCount > 0 && rowCount === queuedCount;
+  }).toBe(true);
+  await expect(list.getByRole('rowheader').first()).toHaveAccessibleName(/^[A-Z][a-z].* (?:maintenance|webpush)\.\S+$/);
   await expect(list.getByRole('button', { name: /^Cancel / })).toHaveCount(0);
 
   // Narrow viewport (< 768px) stays free of horizontal overflow.
