@@ -432,7 +432,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     'notes.fromTemplate': () => notesCreateRef.current.fromTemplate(),
   }), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     useCreateRegistry.getState().setPillarAvailability('notes', {
       'notes.newNote': { disabled: !canWrite || !noteTargetParent || createNote.isPending || indexing },
       'notes.newFolder': { disabled: !canWrite || !folderTargetParent || indexing },
