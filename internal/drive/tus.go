@@ -242,6 +242,15 @@ func (s *Service) preflightTUSUpload(ctx context.Context, workspaceID, parentID,
 	if err != nil {
 		return err
 	}
+	if m.enforceShareLinkWall {
+		checkPath := itemPath(parentPath, name)
+		if ifMatch == "" && collision == "keep_both" {
+			checkPath = parentPath
+		}
+		if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", checkPath, false); err != nil {
+			return err
+		}
+	}
 	if err := m.backend.RequireFolder(ctx, parentPath); err != nil {
 		return err
 	}

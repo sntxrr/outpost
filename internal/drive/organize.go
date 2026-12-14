@@ -36,6 +36,11 @@ func (m *storageMutation) createFolder(ctx context.Context, parentID, rawName st
 	if err != nil {
 		return nil, err
 	}
+	if m.enforceShareLinkWall && m.svc != nil {
+		if err := m.svc.checkShareLinkWriteWallTx(ctx, m.queries.DB(), m.workspaceID, "", itemPath(parentPath, name), false); err != nil {
+			return nil, err
+		}
+	}
 	res, err := m.backend.CreateFolder(ctx, parentPath, name, reuseExisting)
 	if res.Created != nil {
 		m.createdFolderToken = res.DeleteToken
@@ -61,6 +66,7 @@ func (s *Service) Rename(ctx context.Context, workspaceID, itemID, rawName strin
 	}
 	jobID, err := s.queueS3Mutation(ctx, workspaceID, s3MutationRequest{
 		Action: S3Rename, ItemIDs: []string{itemID}, Name: rawName, UpdateLinks: updateLinks,
+		EnforceShareLinkWall: HasShareLinkWriteWall(ctx),
 	})
 	if err != nil {
 		return MutationOutcome[RenameResult]{}, err
@@ -88,6 +94,14 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 			return ErrProtectedNotes
 		}
 		parentPath := path.Dir(row.RelPath)
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, row.ID, row.RelPath, row.Kind == "folder"); err != nil {
+				return err
+			}
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", itemPath(parentPath, name), false); err != nil {
+				return err
+			}
+		}
 		parent, err := m.openFolder(parentPath)
 		if err != nil {
 			return err
@@ -147,6 +161,7 @@ func (s *Service) Transfer(ctx context.Context, workspaceID, folderID string, id
 	}
 	jobID, err := s.queueS3Mutation(ctx, workspaceID, s3MutationRequest{
 		Action: action, ItemIDs: ids, DestinationID: folderID, UpdateLinks: updateLinks,
+		EnforceShareLinkWall: HasShareLinkWriteWall(ctx),
 	})
 	if err != nil {
 		return MutationOutcome[TransferResult]{}, err
@@ -171,6 +186,11 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 		if err != nil {
 			return err
 		}
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, destPath, false); err != nil {
+				return err
+			}
+		}
 		dest, err := m.openFolder(destPath)
 		if err != nil {
 			return err
@@ -181,6 +201,19 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 			return err
 		}
 		defer closeTransferSources(plans)
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, destPath, false); err != nil {
+				return err
+			}
+			for _, plan := range plans {
+				if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, plan.row.ID, plan.row.RelPath, plan.row.Kind == "folder"); err != nil {
+					return err
+				}
+				if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", itemPath(destPath, plan.name), false); err != nil {
+					return err
+				}
+			}
+		}
 		if updateLinks {
 			m.linkReport = &links
 			for _, plan := range plans {

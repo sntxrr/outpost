@@ -35,6 +35,7 @@ type parsedSearchQuery struct {
 	includeHidden       bool
 	onlyHidden          bool
 	onlyStarred         bool
+	excludeNoteFolders  bool
 	hasUserFilter       bool
 }
 
@@ -67,6 +68,7 @@ func parseDriveSearchTagFilters(values []string) ([]string, error) {
 
 func parseSearchQuery(opts SearchOptions) (parsedSearchQuery, error) {
 	var parsed parsedSearchQuery
+	parsed.excludeNoteFolders = opts.ExcludeNoteFolders
 
 	anyTags, err := parseDriveSearchTagFilters(opts.Tags)
 	if err != nil {
@@ -325,7 +327,7 @@ func buildDriveFTSMatchForSchema(wsToken string, parsed parsedSearchQuery, ftsTa
 }
 
 func searchCursorFingerprint(workspaceID string, opts SearchOptions, anyTags []string, sort string) string {
-	parts := make([]string, 0, 10+len(anyTags))
+	parts := make([]string, 0, 11+len(anyTags))
 	parts = append(parts,
 		workspaceID,
 		opts.Query,
@@ -335,6 +337,7 @@ func searchCursorFingerprint(workspaceID string, opts SearchOptions, anyTags []s
 		opts.FolderID,
 		boolString(opts.InTrash),
 		boolString(opts.IncludeHidden),
+		boolString(opts.ExcludeNoteFolders),
 		sort,
 		strconv.Itoa(len(anyTags)),
 	)
