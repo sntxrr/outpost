@@ -4,18 +4,15 @@
   /* The Outbox view fills the work surface in place of the list and reader. */
   .outbox-pane {
     @apply flex min-h-0 min-w-0 flex-1 flex-col;
+    container-type: inline-size;
+    --outbox-warn-bg: color-mix(in oklab, var(--status-warn) 13%, var(--bg-canvas));
+    --outbox-warn-border: color-mix(in oklab, var(--status-warn) 34%, transparent);
+    --outbox-err-bg: color-mix(in oklab, var(--status-err) 10%, var(--bg-canvas));
+    --outbox-err-border: color-mix(in oklab, var(--status-err) 34%, transparent);
   }
 
-  .outbox-scroll {
-    @apply flex-1 overflow-y-auto;
-    overscroll-behavior: contain;
-  }
-
-  .outbox-list {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
+  .outbox-scroll { @apply flex-1 overflow-y-auto; overscroll-behavior: contain; }
+  .outbox-list { margin: 0; padding: 0; list-style: none; }
 
   .outbox-row {
     @apply grid gap-2 px-3.5 py-3;
@@ -23,47 +20,156 @@
     border-block-end: 1px solid var(--border-hairline);
   }
 
-  .outbox-row-main { @apply grid min-w-0 gap-0.5; }
+  .outbox-row-approval { grid-template-columns: minmax(0, 1fr); }
 
-  .outbox-row-subject {
-    @apply truncate text-sm font-semibold;
+  .outbox-approval-card {
+    @apply grid min-w-0 gap-3 rounded-lg p-3.5;
+    max-inline-size: 56rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+  }
+
+  :root[data-surface="inset"] .outbox-approval-card {
+    background: color-mix(in oklab, var(--bg-elevated) 78%, var(--bg-subtle));
+    box-shadow: var(--shadow-sheet);
+  }
+
+  :root[data-surface="flat"] .outbox-approval-card {
+    border-color: var(--border-strong);
+    background: var(--bg-chrome);
+  }
+
+  :root[data-surface="flat"] :is(.outbox-approval-card, .outbox-warning-banner, .outbox-body, .outbox-attachment-chip) {
+    border-radius: 0.25rem;
+  }
+
+  .outbox-approval-header { @apply flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1; }
+
+  .outbox-approval-badge {
+    @apply inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold;
+    background: var(--outbox-warn-bg);
+    color: var(--status-warn);
+    border: 1px solid var(--outbox-warn-border);
+    line-height: 1.25;
+  }
+
+  .outbox-source { @apply min-w-0 text-xs font-medium; color: var(--text-secondary); overflow-wrap: anywhere; }
+  .outbox-source-revoked { @apply font-semibold; color: var(--status-warn); }
+  .outbox-approval-subject { @apply m-0 min-w-0 text-base font-semibold; color: var(--text-primary); overflow-wrap: anywhere; }
+
+  .outbox-warning-banner {
+    @apply flex items-start gap-2 rounded-md px-3 py-2 text-xs;
+    background: var(--outbox-warn-bg);
+    border: 1px solid var(--outbox-warn-border);
     color: var(--text-primary);
   }
 
-  .outbox-row-to {
-    @apply truncate text-xs;
-    color: var(--text-secondary);
+  .outbox-warning-banner > svg,
+  .outbox-row-error > svg { @apply mt-0.5 shrink-0; }
+
+  .outbox-warning-banner > svg,
+  .outbox-warning-text > strong { color: var(--status-warn); }
+
+  .outbox-warning-text { @apply grid min-w-0 gap-0.5 leading-snug; overflow-wrap: anywhere; }
+  .outbox-warning-text > strong { @apply font-semibold; }
+
+  .outbox-envelope { @apply m-0 grid gap-1 text-xs; }
+  .outbox-envelope-row {
+    @apply grid min-w-0 items-baseline gap-x-2 gap-y-0.5;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+  }
+  .outbox-envelope-row > dt { @apply font-medium; color: var(--text-muted); }
+  .outbox-envelope-row > dd { @apply m-0 min-w-0; color: var(--text-primary); overflow-wrap: anywhere; }
+
+  .outbox-body {
+    @apply min-w-0 rounded-md px-3 py-2.5;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    max-block-size: 18rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
-  .outbox-row-state {
-    @apply flex items-start gap-1.5 text-xs;
-    color: var(--text-muted);
+  .outbox-body-text {
+    @apply m-0 text-sm leading-relaxed;
+    font-family: inherit;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
+  .outbox-body-empty { @apply m-0 text-xs italic; color: var(--text-muted); }
+
+  .outbox-attachments { @apply grid min-w-0 gap-1.5; }
+  .outbox-attachments-heading { @apply flex items-center gap-1.5 text-xs font-medium; color: var(--text-secondary); }
+  .outbox-attachment-list { @apply m-0 flex flex-wrap gap-1.5 p-0; list-style: none; }
+
+  .outbox-attachment-chip {
+    @apply inline-flex max-w-full flex-wrap items-baseline gap-x-1.5 gap-y-0.5 rounded-md px-2.5 py-1 text-xs;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+  }
+
+  .outbox-attachment-name { @apply font-medium; overflow-wrap: anywhere; }
+  .outbox-attachment-meta { color: var(--text-muted); overflow-wrap: anywhere; }
+
+  .outbox-row-error {
+    @apply flex items-start gap-1.5 rounded-md px-2.5 py-2 text-xs;
+    background: var(--outbox-err-bg);
+    border: 1px solid var(--outbox-err-border);
+    color: var(--status-err);
+  }
+
+  .outbox-row-main { @apply grid min-w-0 gap-0.5; }
+  .outbox-row-subject { @apply truncate text-sm font-semibold; color: var(--text-primary); }
+  .outbox-row-to { @apply truncate text-xs; color: var(--text-secondary); }
+  .outbox-row-state { @apply flex items-start gap-1.5 text-xs; color: var(--text-muted); }
   .outbox-row-state svg { @apply mt-px shrink-0; }
-
   .outbox-row[data-status="failed"] .outbox-row-state { color: var(--status-err); }
 
-  .outbox-row-actions {
-    @apply flex flex-wrap items-start justify-end gap-1.5;
+  .outbox-row-actions { @apply flex flex-wrap items-start justify-end gap-1.5; }
+  .outbox-approval-actions { @apply justify-start gap-2 pt-0.5; }
+  .outbox-row-actions :is(.primary-button, .secondary-button) {
+    @apply px-2.5 text-xs;
+    min-block-size: var(--control-size);
+  }
+  .outbox-row-actions .outbox-action-btn {
+    @apply inline-flex items-center gap-1.5 px-3 text-xs;
+    min-block-size: var(--control-size);
   }
 
-  .outbox-row-actions .secondary-button { @apply min-h-8 px-2.5 text-xs; }
+  .outbox-discard-btn { color: var(--status-err); }
+  .outbox-discard-btn:hover:not(:disabled) {
+    background: var(--outbox-err-bg);
+    border-color: var(--outbox-err-border);
+  }
 
   /* Below the actions on narrow screens, so the text keeps its width. */
   @container (max-width: 34rem) {
-    .outbox-row { grid-template-columns: minmax(0, 1fr); }
+    .outbox-row,
+    .outbox-envelope-row { grid-template-columns: minmax(0, 1fr); }
     .outbox-row-actions { justify-content: flex-start; }
   }
-
-  .outbox-pane { container-type: inline-size; }
-
-  .outbox-nav-item[data-failed] svg,
-  .outbox-nav-item[data-failed] .mail-nav-count { color: var(--status-err); }
 
   @media (prefers-reduced-motion: no-preference) {
     .outbox-spin { animation: outbox-spin 1s linear infinite; }
   }
-
   @keyframes outbox-spin { to { rotate: 360deg; } }
+
+  @media (forced-colors: active) {
+    :is(.outbox-approval-card, .outbox-warning-banner, .outbox-body, .outbox-attachment-chip, .outbox-row-error) {
+      border: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+      box-shadow: none;
+    }
+    .outbox-approval-badge {
+      border: 1px solid Highlight;
+      background: Canvas;
+      color: CanvasText;
+    }
+    :is(.outbox-source-revoked, .outbox-warning-text > strong, .outbox-warning-banner > svg) { color: CanvasText; }
+    .outbox-discard-btn { color: ButtonText; }
+  }
 }

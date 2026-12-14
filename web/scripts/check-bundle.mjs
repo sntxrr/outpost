@@ -141,6 +141,7 @@ export const SHELL_ALLOWED_SRC_IMPORTS = new Set([
   'src/mail/accounts-query.ts',
   'src/mail/compose/store.ts',
   'src/mail/live-mail.tsx',
+  'src/mail/outbox/outbox-query.ts',
   'src/mail/search-adapter.ts',
   'src/mail/shell-slots.tsx',
   'src/mail/unified-nav.tsx',

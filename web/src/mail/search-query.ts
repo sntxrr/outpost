@@ -18,25 +18,31 @@ export async function searchMailRequest(query: SearchQuery, signal: AbortSignal)
 export type MailPhoneScreen = 'mailboxes' | 'message';
 
 /**
- * Reads the Email search (?q=), a message to open (?message=) and the phone
- * screen (?view=) from the address bar.
+ * Supported values for `/mail?view=...`: phone sub-screens plus direct
+ * deep-linking to Mail Outbox (`/mail?view=outbox`).
+ */
+export type MailRouteView = MailPhoneScreen | 'outbox';
+
+/**
+ * Reads the Email search (?q=), a message to open (?message=) and the view
+ * (?view=) from the address bar.
  */
 export function validateMailSearch({ q, message, view, sort }: Record<string, unknown>): {
   q?: string;
   message?: string;
-  view?: MailPhoneScreen;
+  view?: MailRouteView;
   sort?: 'newest';
 } {
   const query = typeof q === 'number' && Number.isSafeInteger(q) ? String(q) : q;
   const validated: {
     q?: string;
     message?: string;
-    view?: MailPhoneScreen;
+    view?: MailRouteView;
     sort?: 'newest';
   } = {
     q: typeof query === 'string' && query ? query.slice(0, 1024) : undefined,
     message: typeof message === 'string' && messageIDPattern.test(message) ? message : undefined,
-    view: view === 'mailboxes' || view === 'message' ? view : undefined,
+    view: view === 'mailboxes' || view === 'message' || view === 'outbox' ? view : undefined,
   };
   if (sort === 'newest') validated.sort = 'newest';
   return validated;

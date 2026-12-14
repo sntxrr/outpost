@@ -7,7 +7,7 @@
  */
 import { Tooltip } from '@base-ui/react/tooltip';
 import { Link } from '@tanstack/react-router';
-import { Bell, CalendarClock, ChevronRight, HardDrive, RefreshCwOff, ShieldAlert, SquareCheckBig, X } from 'lucide-react';
+import { Bell, CalendarClock, ChevronRight, HardDrive, RefreshCwOff, Send, ShieldAlert, SquareCheckBig, X } from 'lucide-react';
 import { useState, type ComponentPropsWithRef } from 'react';
 import { Popover } from '../components/ui/popover';
 import { shellNavigationProps } from './chrome';
@@ -23,6 +23,8 @@ import './header-notifications.css';
 
 function GroupIcon({ group }: { group: NotificationGroupId }) {
   switch (group) {
+    case 'mail':
+      return <Send size={15} strokeWidth={1.6} aria-hidden="true" />;
     case 'calendar':
       return <CalendarClock size={15} strokeWidth={1.6} aria-hidden="true" />;
     case 'tasks':
@@ -116,6 +118,13 @@ function NotificationRow({
 
   let link;
   switch (item.destination.to) {
+    case '/mail':
+      link = (
+        <Link to="/mail" search={item.destination.search} className="notifications-item-link" onClick={handleLinkClick}>
+          {content}
+        </Link>
+      );
+      break;
     case '/calendar':
       link = (
         <Link to="/calendar" search={item.destination.search} className="notifications-item-link" onClick={handleLinkClick}>

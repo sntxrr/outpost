@@ -1,0 +1,23 @@
+@reference "../../styles.css";
+
+@layer components.mail {
+  .outbox-nav-item[data-failed] svg,
+  .outbox-nav-item[data-failed] .mail-nav-count { color: var(--status-err); }
+
+  .outbox-nav-item[data-pending-approval]:not([data-failed]) svg { color: var(--status-warn); }
+  .outbox-nav-item[data-pending-approval]:not([data-failed]) .mail-nav-count {
+    @apply rounded-full px-1.5 font-semibold;
+    background: color-mix(in oklab, var(--status-warn) 16%, transparent);
+    border: 1px solid color-mix(in oklab, var(--status-warn) 34%, transparent);
+    color: var(--status-warn);
+    line-height: 1.35;
+  }
+
+  @media (forced-colors: active) {
+    .outbox-nav-item[data-pending-approval]:not([data-failed]) .mail-nav-count {
+      border: 1px solid Highlight;
+      background: Canvas;
+      color: CanvasText;
+    }
+  }
+}
