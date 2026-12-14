@@ -259,10 +259,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		Tags:        []string{"Discovery"},
 	}, func(ctx context.Context, _ *struct{}) (*metaOutput, error) {
 		cur := deps.Config()
-		baseURL := ""
-		if cur != nil {
-			baseURL = cur.PublicURL
-		}
+		baseURL := canonicalPublicURL(cur)
 		initialized := false
 		if deps.IsInitialized != nil {
 			initialized = deps.IsInitialized(ctx)

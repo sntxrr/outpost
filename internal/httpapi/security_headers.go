@@ -103,6 +103,7 @@ func isHTMLShellPath(rawPath string) bool {
 	p := path.Clean("/" + rawPath)
 	if p == "/api" || strings.HasPrefix(p, "/api/") ||
 		p == "/dav" || strings.HasPrefix(p, "/dav/") ||
+		isMCPSPAExcludedPath(p) ||
 		strings.HasPrefix(p, "/assets/") {
 		return false
 	}

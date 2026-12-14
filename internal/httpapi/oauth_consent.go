@@ -50,15 +50,25 @@ var oauthPermissionLabels = map[string]string{
 	auth.ScopeAdmin:  "Act on your behalf as an Instance Admin",
 	"dav":            "Access your calendars and contacts through DAV",
 	"offline_access": "Keep access after you close the browser",
+	auth.ScopeMCP:    "Access your Workspace through MCP",
 }
 
-func writeOAuthConsent(w http.ResponseWriter, approval, clientID, scopes string) {
+func writeOAuthConsent(w http.ResponseWriter, approval string, client auth.OAuthClientInfo, scopes string) {
+	clientLabel := strings.TrimSpace(client.ClientName)
+	if clientLabel == "" {
+		clientLabel = oauthClientLabels[client.ID]
+	}
+	if clientLabel == "" {
+		clientLabel = client.ID
+	}
 	fields := struct {
 		Action, Approval, Client string
 		Permissions              []string
-	}{Action: auth.OAuthAuthorizePath, Approval: approval, Client: oauthClientLabels[clientID]}
+	}{Action: auth.OAuthAuthorizePath, Approval: approval, Client: clientLabel}
 	for _, scope := range strings.Fields(scopes) {
-		fields.Permissions = append(fields.Permissions, oauthPermissionLabels[scope])
+		if label := oauthPermissionLabels[scope]; label != "" {
+			fields.Permissions = append(fields.Permissions, label)
+		}
 	}
 
 	var page bytes.Buffer
