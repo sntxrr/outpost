@@ -217,6 +217,36 @@ async function waitForSubjects(
     .toBe(true);
 }
 
+async function openMailWithConfig(
+  page: Page,
+  context: Parameters<typeof setPreferences>[0],
+  origin: string,
+  {
+    viewport,
+    preferences,
+  }: {
+    viewport?: { width: number; height: number };
+    preferences?: Record<string, unknown>;
+  },
+) {
+  // Unload the active Mail document before changing preferences or viewport.
+  // Otherwise, SSE preference updates (for example toggling
+  // `mail_conversation_grouping` while a phone message view `?view=message` is
+  // open, which closes the reader and calls `router.history.back()`) or
+  // responsive phone-screen history transitions can run concurrently with
+  // Chromium's cross-document reload and cancel it.
+  if (page.url() !== 'about:blank') {
+    await page.goto('about:blank');
+  }
+  if (preferences) {
+    await setPreferences(context, origin, preferences);
+  }
+  if (viewport) {
+    await page.setViewportSize(viewport);
+  }
+  await page.goto('/mail');
+}
+
 async function expectSingleHTMLScrollBounds(page: Page) {
   const readingPane = page.getByTestId('mail-reading-pane');
   const frameEl = readingPane.getByTestId('mail-html-frame');
@@ -466,8 +496,7 @@ test('sizes single-message HTML reading frame to remaining height with zero doub
   await waitForSubjects(context, origin, account.id, ['Long Q2 HTML Newsletter', 'HTML With Attachments']);
 
   // Desktop right_split (1440x900) with Master Key and remote-images banners visible.
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/mail');
+  await openMailWithConfig(page, context, origin, { viewport: { width: 1440, height: 900 } });
   await expect(page.getByTestId('master-key-notice')).toBeVisible();
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Long Q2 HTML Newsletter/ }).click();
   await expect(page.getByTestId('mail-remote-notice')).toBeVisible();
@@ -478,27 +507,31 @@ test('sizes single-message HTML reading frame to remaining height with zero doub
   await expectSingleHTMLScrollBounds(page);
 
   // Desktop bottom_split (1440x900).
-  await setPreferences(context, origin, { mail_layout: 'bottom_split' });
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    viewport: { width: 1440, height: 900 },
+    preferences: { mail_layout: 'bottom_split' },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Long Q2 HTML Newsletter/ }).click();
   await expectSingleHTMLScrollBounds(page);
 
   // Desktop full pane (`list` layout, 1440x900).
-  await setPreferences(context, origin, { mail_layout: 'list' });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    preferences: { mail_layout: 'list' },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Long Q2 HTML Newsletter/ }).click();
   await expectSingleHTMLScrollBounds(page);
 
   // Flat single-message view (`mail_conversation_grouping: false`, desktop right_split).
-  await setPreferences(context, origin, { mail_layout: 'right_split', mail_conversation_grouping: false });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    preferences: { mail_layout: 'right_split', mail_conversation_grouping: false },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Long Q2 HTML Newsletter/ }).click();
   await expectSingleHTMLScrollBounds(page);
 
   // Phone 390x844 (flat single-message view with Master Key + remote-images banners).
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    viewport: { width: 390, height: 844 },
+  });
   await expect(page.getByTestId('master-key-notice')).toBeVisible();
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Long Q2 HTML Newsletter/ }).click();
   await expect(page.getByTestId('mail-remote-notice')).toBeVisible();
@@ -507,8 +540,9 @@ test('sizes single-message HTML reading frame to remaining height with zero doub
   expect(phoneBarBox.y + phoneBarBox.height).toBeLessThanOrEqual(845);
 
   // Phone 390x844 (1-message conversation view with Master Key + remote-images banners).
-  await setPreferences(context, origin, { mail_conversation_grouping: true });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    preferences: { mail_conversation_grouping: true },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Long Q2 HTML Newsletter/ }).click();
   await expect(page.getByTestId('mail-remote-notice')).toBeVisible();
   await expectSingleHTMLScrollBounds(page);
@@ -517,13 +551,14 @@ test('sizes single-message HTML reading frame to remaining height with zero doub
   // remote-images notice, and 6 attachments: the HTML frame must keep a
   // readable floor height instead of collapsing to a thin line, while the
   // outer document never scrolls.
-  await setPreferences(context, origin, { mail_layout: 'list', mail_conversation_grouping: true });
   for (const viewport of [
     { width: 1024, height: 480 },
     { width: 390, height: 844 },
   ]) {
-    await page.setViewportSize(viewport);
-    await page.reload();
+    await openMailWithConfig(page, context, origin, {
+      viewport,
+      preferences: { mail_layout: 'list', mail_conversation_grouping: true },
+    });
     await page.getByTestId('mail-list-pane').getByRole('button', { name: /HTML With Attachments/ }).click();
     await expect(page.getByTestId('mail-attachments')).toBeVisible();
     await expect
@@ -644,28 +679,30 @@ test('bounds multi-message HTML conversation frames cleanly with one reading-pan
   }
 
   // Desktop right_split (1440x900).
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/mail');
+  await openMailWithConfig(page, context, origin, { viewport: { width: 1440, height: 900 } });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /HTML Thread Bounds/ }).click();
   await expectMultiConversationBounds();
 
   // Desktop bottom_split (1280x800).
-  await setPreferences(context, origin, { mail_layout: 'bottom_split' });
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    viewport: { width: 1280, height: 800 },
+    preferences: { mail_layout: 'bottom_split' },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /HTML Thread Bounds/ }).click();
   await expectMultiConversationBounds();
 
   // Desktop full pane (`list`, 1440x900).
-  await setPreferences(context, origin, { mail_layout: 'list' });
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    viewport: { width: 1440, height: 900 },
+    preferences: { mail_layout: 'list' },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /HTML Thread Bounds/ }).click();
   await expectMultiConversationBounds();
 
   // Phone 390x844.
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.reload();
+  await openMailWithConfig(page, context, origin, {
+    viewport: { width: 390, height: 844 },
+  });
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /HTML Thread Bounds/ }).click();
   await expectMultiConversationBounds();
 });
