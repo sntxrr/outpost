@@ -737,6 +737,163 @@ func (s *Service) checkMCPPrincipal(ctx context.Context, q *sqlcgen.Queries, p *
 	return nil
 }
 
+// MCPGrant carries the live effective permissions (Admin ceiling ∩ credential
+// permissions) and Sending Identity allowlist resolved for an authenticated
+// AuthKindMCP Principal on a single /mcp request.
+type MCPGrant struct {
+	AdminCeiling       MCPPermissions
+	CredentialPerms    MCPPermissions
+	Effective          MCPPermissions
+	AllowedIdentityIDs []string
+	CredentialLabel    string
+}
+
+// IsMCPInstanceEnabled reports whether Instance-wide MCP is currently enabled
+// according to live runtime config (including OUTPOST_MCP_ENABLED locks) and
+// SQLite instance_settings.
+func (s *Service) IsMCPInstanceEnabled(ctx context.Context) (bool, error) {
+	cfg := s.cfgFn()
+	if cfg == nil || !cfg.MCP.Enabled {
+		return false, nil
+	}
+	var enabled bool
+	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		policy, err := loadMCPPolicyTx(ctx, q, cfg)
+		if err != nil {
+			return err
+		}
+		enabled = policy.enabled
+		return nil
+	})
+	return enabled, err
+}
+
+// ResolveMCPGrant resolves the live Admin ceiling ∩ credential permissions,
+// Sending Identity allowlist, and credential display label for an authenticated
+// AuthKindMCP Principal.
+func (s *Service) ResolveMCPGrant(ctx context.Context, p *authctx.Principal) (MCPGrant, error) {
+	if p == nil || p.AuthKind != authctx.AuthKindMCP {
+		return MCPGrant{}, authctx.ErrUnauthenticated
+	}
+	cfg := s.cfgFn()
+	if cfg == nil || !cfg.MCP.Enabled {
+		return MCPGrant{}, ErrMCPDisabled
+	}
+
+	var out MCPGrant
+	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		policy, err := loadMCPPolicyTx(ctx, q, cfg)
+		if err != nil {
+			return err
+		}
+		if !policy.enabled {
+			return ErrMCPDisabled
+		}
+
+		userEnabled, err := q.GetUserMCPEnabled(ctx, p.UserID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return authctx.ErrUnauthenticated
+		}
+		if err != nil {
+			return err
+		}
+		if userEnabled == 0 {
+			return ErrMCPUserDisabled
+		}
+
+		nowStr := db.FormatTime(s.clock.Now().UTC())
+		var (
+			credPerms  MCPPermissions
+			allowedIDs []string
+			label      string
+		)
+
+		switch p.MCPCredentialKind {
+		case authctx.MCPCredentialConnection:
+			if p.TokenID == "" || p.OAuthFamilyID == "" || p.MCPCredentialID == "" {
+				return authctx.ErrUnauthenticated
+			}
+			tokRow, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: p.TokenID, Kind: "access"})
+			if errors.Is(err, sql.ErrNoRows) {
+				return authctx.ErrUnauthenticated
+			}
+			if err != nil {
+				return err
+			}
+			if tokRow.Purpose != "mcp" || !isStrictlyMCPScopes(tokRow.Scopes) ||
+				tokRow.UserID != p.UserID || tokRow.WorkspaceID != p.WorkspaceID ||
+				tokRow.FamilyID != p.OAuthFamilyID ||
+				tokRow.ExpiresAt <= nowStr || tokRow.IdleExpiresAt <= nowStr || tokRow.AbsoluteExpiresAt <= nowStr {
+				return authctx.ErrUnauthenticated
+			}
+			if tokRow.Resource != CanonicalMCPResourceURL(cfg.PublicURL) {
+				return authctx.ErrUnauthenticated
+			}
+			conn, err := q.GetMCPConnectionByID(ctx, sqlcgen.GetMCPConnectionByIDParams{
+				ID:     p.MCPCredentialID,
+				UserID: p.UserID,
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				return authctx.ErrUnauthenticated
+			}
+			if err != nil {
+				return err
+			}
+			if conn.WorkspaceID != p.WorkspaceID || conn.OauthFamilyID != p.OAuthFamilyID || conn.MaxExpiresAt <= nowStr {
+				return authctx.ErrUnauthenticated
+			}
+			parsed, err := config.ParseMCPPermissions(conn.PermissionsJson)
+			if err != nil {
+				return ErrMCPPermissionDenied
+			}
+			credPerms = parsed
+			allowedIDs = parseStringSliceJSON(conn.AllowedIdentityIdsJson)
+			label = conn.DisplayName
+
+		case authctx.MCPCredentialToken:
+			if !policy.accessTokensEnabled || p.MCPCredentialID == "" {
+				return authctx.ErrUnauthenticated
+			}
+			tok, err := q.GetMCPAccessTokenByID(ctx, sqlcgen.GetMCPAccessTokenByIDParams{
+				ID:     p.MCPCredentialID,
+				UserID: p.UserID,
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				return authctx.ErrUnauthenticated
+			}
+			if err != nil {
+				return err
+			}
+			if tok.WorkspaceID != p.WorkspaceID {
+				return authctx.ErrUnauthenticated
+			}
+			if tok.ExpiresAt.Valid && tok.ExpiresAt.String != "" && tok.ExpiresAt.String <= nowStr {
+				return authctx.ErrUnauthenticated
+			}
+			parsed, err := config.ParseMCPPermissions(tok.PermissionsJson)
+			if err != nil {
+				return ErrMCPPermissionDenied
+			}
+			credPerms = parsed
+			allowedIDs = parseStringSliceJSON(tok.AllowedIdentityIdsJson)
+			label = tok.Label
+
+		default:
+			return authctx.ErrUnauthenticated
+		}
+
+		out = MCPGrant{
+			AdminCeiling:       policy.ceiling,
+			CredentialPerms:    credPerms,
+			Effective:          policy.ceiling.Intersect(credPerms),
+			AllowedIdentityIDs: allowedIDs,
+			CredentialLabel:    label,
+		}
+		return nil
+	})
+	return out, err
+}
+
 // GetUserMCP returns the authenticated User's MCP opt-in status, live Admin
 // ceiling, unified list of MCP Connections and MCP Access Tokens, and Sending
 // Identities available for Mail: Send allowlists.

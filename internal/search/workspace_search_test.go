@@ -619,6 +619,26 @@ func TestWorkspaceSearchAllowedAppsTagsDedupAndCursorPagination(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("exclude_note_folders_prevents_notes_leak_into_drive_only_search", func(t *testing.T) {
+		res, err := ws.Search(ctx, wsID, search.WorkspaceSearchParams{
+			Query:              "zephyr",
+			AllowedApps:        []search.App{search.AppDrive},
+			Limit:              20,
+			ExcludeNoteFolders: true,
+		})
+		if err != nil {
+			t.Fatalf("Drive-only ExcludeNoteFolders search: %v", err)
+		}
+		if len(res.Notes) != 0 || len(res.Drive) != len(driveIDs) {
+			t.Fatalf("ExcludeNoteFolders Drive-only = (notes=%d, drive=%d), want (0, %d)", len(res.Notes), len(res.Drive), len(driveIDs))
+		}
+		for _, h := range res.Drive {
+			if slices.Contains(noteIDs, h.ID) {
+				t.Fatalf("ExcludeNoteFolders leaked Note %s into Drive results", h.ID)
+			}
+		}
+	})
 }
 
 func TestWorkspaceSearchHybridSemanticAndSingleEmbed(t *testing.T) {

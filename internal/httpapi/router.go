@@ -33,6 +33,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
+	"github.com/tumbleweedlabs/outpost/internal/mcp"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
@@ -78,6 +79,7 @@ type Dependencies struct {
 	WebPush         func() *webpush.Service
 	Embeddings      func() *embeddings.Service
 	SystemCounters  *system.Counters
+	MCPMetrics      *mcp.Metrics
 	StaticFS        fs.FS
 	ProviderNetwork outbound.Network
 }
@@ -225,6 +227,27 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	// metrics listener, never on the main port. Explicit 404 prevents SPA fallback.
 	root.HandleFunc("/metrics", http.NotFound)
 	root.HandleFunc("/metrics/*", http.NotFound)
+
+	// Built-in stateless Streamable HTTP MCP server at exact /mcp.
+	// Trailing-slash /mcp/ and subpaths /mcp/* fall through to SPAHandler's
+	// explicit MCP exclusion and return a true 404 without redirects.
+	mcpHandler := mcp.NewHandler(mcp.Dependencies{
+		Config:     deps.Config,
+		Logger:     deps.Logger,
+		Clock:      deps.Clock,
+		Auth:       deps.Auth,
+		Settings:   deps.Settings,
+		Store:      deps.Store,
+		Mail:       deps.Mail,
+		Drive:      deps.Drive,
+		Calendar:   deps.Calendar,
+		Contacts:   deps.Contacts,
+		Tasks:      deps.Tasks,
+		Shares:     deps.Shares,
+		Embeddings: deps.Embeddings,
+		Metrics:    deps.MCPMetrics,
+	})
+	root.Handle("/mcp", mcpHandler)
 
 	humaCfg := huma.DefaultConfig("Outpost API", version.ServerVersion)
 	humaCfg.OpenAPI.OpenAPI = "3.1.0"
