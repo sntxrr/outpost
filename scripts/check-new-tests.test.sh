@@ -271,14 +271,23 @@ test_names_changed_test_that_did_not_run() {
     out=$("$script" main 2>&1)
     assert_contains "$out" "PASS  ./pkg  TestElsewhere TestHere"
     assert_contains "$out" "      did not run on $(go env GOOS): TestElsewhere  (check build constraints)"
+
+    out=$("$script" --fast main 2>&1)
+    assert_contains "$out" "PASS  ./pkg  TestElsewhere TestHere  (-race -count=3 -shuffle=on)"
+    assert_contains "$out" "      did not run on $(go env GOOS): TestElsewhere  (check build constraints)"
 }
 
-# Puts stand-ins for make and npm first on PATH. The npm one appends CI's
-# value and its arguments to $t/npm.calls, and fails a run made with CI set
-# when $t/fail-loaded exists.
+# Puts stand-ins for make and npm first on PATH. The make one logs its
+# arguments to $t/make.calls; the npm one appends CI's value and its
+# arguments to $t/npm.calls, and fails a run made with CI set when
+# $t/fail-loaded exists.
 stub_browser_tools() {
     mkdir -p "$t/bin"
-    printf '#!/bin/sh\nexit 0\n' >"$t/bin/make"
+    cat >"$t/bin/make" <<EOF2
+#!/bin/sh
+echo "\$*" >>"$t/make.calls"
+exit 0
+EOF2
     cat >"$t/bin/npm" <<EOF2
 #!/bin/sh
 echo "CI=\${CI:-} \$*" >>"$t/npm.calls"
@@ -341,6 +350,137 @@ test_unknown_ref() {
     assert_contains "$out" "unknown ref: no-such-ref"
 }
 
+test_fast_mode_go_and_e2e() {
+    new_repo
+    # Counts executions and fails if loaded_go_run constrains GOMAXPROCS to 2.
+    cat >pkg/fast_test.go <<'EOF2'
+package pkg
+
+import (
+	"os"
+	"runtime"
+	"testing"
+)
+
+func TestFastMode(t *testing.T) {
+	if runtime.GOMAXPROCS(0) == 2 {
+		t.Fatal("loaded_go_run should not run under --fast")
+	}
+	f, err := os.OpenFile(os.Getenv("FAST_COUNT_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("run\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+EOF2
+    echo "test('more', () => {});" >>web/e2e/smoke.e2e.ts
+    commit fast
+    stub_browser_tools
+
+    out=$(FAST_COUNT_FILE="$t/go.runs" CI='' GOMAXPROCS=3 PATH="$t/bin:$PATH" "$script" --fast main 2>&1)
+    assert_eq "$(wc -l <"$t/go.runs" | tr -d ' ')" "3"
+    assert_eq "$(cat "$t/make.calls")" "build-binary"
+    assert_eq "$(cat "$t/npm.calls")" "CI= --prefix web run test:e2e -- --repeat-each=2 e2e/smoke.e2e.ts"
+    assert_contains "$out" "go test -race -count=3 -shuffle=on -run '^("
+    assert_contains "$out" "PASS  ./pkg  TestFastMode  (-race -count=3 -shuffle=on)"
+    assert_contains "$out" "PASS  web/e2e/smoke.e2e.ts  (--repeat-each=2)"
+    assert_contains "$out" "Result: PASS (2 of 2 runs passed)"
+    if [[ $out == *"under load"* ]]; then
+        fail "expected --fast to skip under-load pass; got: $out"
+    fi
+
+    # A failing Go test under --fast reports -count=3 in its reproduce command.
+    cat >pkg/fail_fast_test.go <<'EOF2'
+package pkg
+
+import "testing"
+
+func TestFastFails(t *testing.T) {
+	t.Fatal("boom")
+}
+EOF2
+    if out=$(FAST_COUNT_FILE="$t/go.runs" CI='' GOMAXPROCS=3 PATH="$t/bin:$PATH" "$script" --fast --no-build main 2>&1); then
+        fail "expected failing Go test under --fast to fail; got: $out"
+    fi
+    assert_contains "$out" "FAIL  ./pkg  TestFastFails TestFastMode"
+    assert_contains "$out" "      failed: TestFastFails"
+    assert_contains "$out" "reproduce: go test -race -count=3 -shuffle="
+}
+
+test_no_build_skips_make() {
+    new_repo
+    echo "test('more', () => {});" >>web/e2e/smoke.e2e.ts
+    commit e2e
+    stub_browser_tools
+
+    out=$(CI='' PATH="$t/bin:$PATH" "$script" --no-build main 2>&1)
+    if [[ -e $t/make.calls ]]; then
+        fail "expected --no-build to skip make; got calls: $(cat "$t/make.calls")"
+    fi
+    assert_eq "$(cat "$t/npm.calls")" "CI= --prefix web run test:e2e -- --repeat-each=3 e2e/smoke.e2e.ts
+CI=1 --prefix web run test:e2e -- --repeat-each=3 e2e/smoke.e2e.ts"
+    assert_contains "$out" "PASS  web/e2e/smoke.e2e.ts  (--repeat-each=3, existing binary, and under load with CI's timeouts)"
+    assert_contains "$out" "Result: PASS (1 of 1 runs passed)"
+
+    rm -f "$t/npm.calls"
+    out=$(CI='' PATH="$t/bin:$PATH" "$script" --fast --no-build main 2>&1)
+    if [[ -e $t/make.calls ]]; then
+        fail "expected --fast --no-build to skip make; got calls: $(cat "$t/make.calls")"
+    fi
+    assert_eq "$(cat "$t/npm.calls")" "CI= --prefix web run test:e2e -- --repeat-each=2 e2e/smoke.e2e.ts"
+    assert_contains "$out" "PASS  web/e2e/smoke.e2e.ts  (--repeat-each=2, existing binary)"
+    assert_contains "$out" "Result: PASS (1 of 1 runs passed)"
+}
+
+test_mixed_flag_order_and_usage() {
+    new_repo
+    edit 's/t.Fatal("two")/t.Fatal("2")/' pkg/a_test.go
+    echo "test('more', () => {});" >>web/e2e/smoke.e2e.ts
+    commit both
+    stub_browser_tools
+
+    # Reversed flag order: --no-build before --fast.
+    out=$(CI='' PATH="$t/bin:$PATH" "$script" --no-build --fast main 2>&1)
+    if [[ -e $t/make.calls ]]; then
+        fail "expected --no-build --fast to skip make; got calls: $(cat "$t/make.calls")"
+    fi
+    assert_eq "$(cat "$t/npm.calls")" "CI= --prefix web run test:e2e -- --repeat-each=2 e2e/smoke.e2e.ts"
+    assert_contains "$out" "PASS  ./pkg  TestTwo  (-race -count=3 -shuffle=on)"
+    assert_contains "$out" "PASS  web/e2e/smoke.e2e.ts  (--repeat-each=2, existing binary)"
+    assert_contains "$out" "Result: PASS (2 of 2 runs passed)"
+
+    # --list mixed with --fast and --no-build in any order prints the list and runs nothing.
+    rm -f "$t/npm.calls" "$t/make.calls"
+    expected_list="go ./pkg TestTwo
+e2e web/e2e/smoke.e2e.ts"
+    assert_eq "$(PATH="$t/bin:$PATH" "$script" --fast --list --no-build main)" "$expected_list"
+    assert_eq "$(PATH="$t/bin:$PATH" "$script" --no-build --list --fast main)" "$expected_list"
+    assert_eq "$(PATH="$t/bin:$PATH" "$script" --list --no-build --fast main)" "$expected_list"
+    if [[ -e $t/make.calls || -e $t/npm.calls ]]; then
+        fail "expected --list with other flags not to invoke make or npm"
+    fi
+
+    # End-of-options separator works and unknown refs still report unknown ref.
+    assert_eq "$("$script" --list -- main)" "$expected_list"
+    if out=$("$script" -- no-such-ref 2>&1); then
+        fail "expected failure for unknown ref after --; got: $out"
+    fi
+    assert_contains "$out" "unknown ref: no-such-ref"
+
+    # Unknown flag, missing base ref, and flags after base ref fail with usage (exit 2).
+    local status
+    for bad in "--bogus main" "--fast" "main --fast" "--fast main extra"; do
+        status=0
+        # shellcheck disable=SC2086 # intentional word splitting of test argv cases
+        out=$("$script" $bad 2>&1) || status=$?
+        assert_eq "$status" "2"
+        assert_contains "$out" "Usage: scripts/check-new-tests [--list] [--fast] [--no-build] <base-ref>"
+    done
+}
+
 lint
 run test_nothing_changed
 run test_lists_only_changed_test
@@ -357,6 +497,9 @@ run test_reruns_changed_e2e_under_load
 run test_under_load_runs_command_and_stops
 run test_reports_test_that_cannot_run_here
 run test_unknown_ref
+run test_fast_mode_go_and_e2e
+run test_no_build_skips_make
+run test_mixed_flag_order_and_usage
 wait_all
 
 if ((failures > 0)); then

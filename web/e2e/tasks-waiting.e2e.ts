@@ -21,7 +21,7 @@ async function createContact(
   return created;
 }
 
-test('Waiting On blockers: all 4 kinds, cycle error, sunken waiting surface, w shortcut & right-click picker, and is:blocked search', async ({ page, context, origin }) => {
+test('Waiting On right-click picker adds Task and Contact blockers and styles sunken --waiting-surface in light and dark mode', async ({ page, context, origin }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await post(context, origin, '/auth/setup', admin);
 
@@ -44,7 +44,7 @@ test('Waiting On blockers: all 4 kinds, cycle error, sunken waiting surface, w s
   await expect(blockerCard).toBeVisible();
   await expect(unblockedCard).toBeVisible();
 
-  // Story 44 & 50: right-click "Waiting on…" opens the modal picker and adds a Task blocker + Tag blocker.
+  // Story 44 & 50: right-click "Waiting on…" opens the modal picker and adds a Task blocker + Contact blocker.
   await targetCard.click({ button: 'right' });
   const menu = page.locator('.tasks-context-menu');
   await expect(menu).toBeVisible();
@@ -107,20 +107,63 @@ test('Waiting On blockers: all 4 kinds, cycle error, sunken waiting surface, w s
   await page.evaluate(() => {
     delete document.documentElement.dataset.mode;
   });
+});
 
-  // Story 44: pressing `w` on a selected Card opens the Waiting On picker; test cycle error feedback (Story 52)!
+test('Waiting On w shortcut opens picker on selected Card and reports dependency cycle error', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const blocker = (await post(context, origin, '/tasks', {
+    title: 'Finalize vendor MSA',
+  })) as { id: string; ref: string };
+  const target = (await post(context, origin, '/tasks', {
+    title: 'Kick off procurement',
+    waiting_on: [{ kind: 'task', target_id: blocker.id }],
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const blockerCard = page.getByTestId(`task-card-${blocker.ref}`);
+  await expect(blockerCard).toBeVisible();
+
+  // Story 44 & 52: pressing `w` on a selected Card opens the Waiting On picker and shows cycle error feedback.
   await blockerCard.click();
   await expect(blockerCard).toHaveAttribute('data-selected', 'true');
   await page.keyboard.press('w');
+
+  const modal = page.getByTestId('tasks-waiting-dialog');
   await expect(modal).toBeVisible();
+  const modalInput = modal.getByTestId('task-waiting-input');
+  await expect(modalInput).toBeFocused();
+
   await modal.getByTestId('task-waiting-tab-task').click();
-  await modal.getByTestId('task-waiting-input').fill(target.ref);
+  await modalInput.fill(target.ref);
   const cycleOpt = modal.getByTestId(`task-waiting-option-task-${target.ref}`);
   await expect(cycleOpt).toBeVisible();
   await cycleOpt.click();
   await expect(modal.getByTestId('task-waiting-error')).toContainText('dependency cycle');
   await page.keyboard.press('Escape');
   await expect(modal).toBeHidden();
+});
+
+test('Waiting On inline Task dialog editor keeps picker open across saves for Tag and Text blockers and shows +2 overflow', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const dana = await createContact(context, origin, 'Dana', 'Rivera', 'dana@example.test');
+  const blocker = (await post(context, origin, '/tasks', {
+    title: 'Finalize vendor MSA',
+  })) as { id: string; ref: string };
+  const target = (await post(context, origin, '/tasks', {
+    title: 'Kick off procurement',
+    waiting_on: [
+      { kind: 'task', target_id: blocker.id },
+      { kind: 'contact', target_id: dana.id },
+    ],
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  const targetCard = page.getByTestId(`task-card-${target.ref}`);
+  await expect(targetCard).toBeVisible();
 
   // Open target in Task dialog and add Tag + free-text blockers (all 4 kinds + `+2` overflow on Card!).
   await targetCard.dblclick();
@@ -132,9 +175,54 @@ test('Waiting On blockers: all 4 kinds, cycle error, sunken waiting surface, w s
   await dialogWaitingInput.fill('#finance');
   const tagOpt = dialog.getByTestId('task-waiting-option-tag-finance');
   await expect(tagOpt).toBeVisible();
-  await tagOpt.click();
+
+  // Hold the first PATCH with an event-driven gate so we deterministically verify
+  // the inline picker stays focused and open while a save is in flight (no blur/unmount).
+  let releasePatch!: () => void;
+  const patchGate = new Promise<void>((done) => {
+    releasePatch = done;
+  });
+  let notifyPatchStarted!: () => void;
+  const patchStarted = new Promise<void>((resolve) => {
+    notifyPatchStarted = resolve;
+  });
+  let notifyPatchResumed!: () => void;
+  const patchResumed = new Promise<void>((resolve) => {
+    notifyPatchResumed = resolve;
+  });
+  let intercepted = false;
+  const patchURL = `**/api/v1/tasks/${target.id}*`;
+  await page.route(patchURL, async (route) => {
+    if (intercepted || route.request().method() !== 'PATCH') {
+      await route.continue();
+      return;
+    }
+    intercepted = true;
+    notifyPatchStarted();
+    await patchGate;
+    await route.continue();
+    notifyPatchResumed();
+  });
+
+  try {
+    await tagOpt.click();
+    await patchStarted;
+    // Wait until React commits `saving = true` (existing remove buttons disable while saving).
+    await expect(dialog.getByTestId(`task-waiting-remove-task-${blocker.ref}`)).toBeDisabled();
+    await expect(dialogWaitingInput).not.toBeDisabled();
+    await expect(dialogWaitingInput).toHaveAttribute('aria-busy', 'true');
+    await expect(dialogWaitingInput).toBeFocused();
+    await expect(dialog.getByTestId('task-waiting-tab-text')).toBeVisible();
+  } finally {
+    releasePatch();
+    if (intercepted) {
+      await patchResumed;
+    }
+    await page.unroute(patchURL);
+  }
   await expect(dialog.getByTestId('task-waiting-chip-tag-finance')).toBeVisible();
 
+  // The inline picker stays open across saves so kind tabs remain immediately clickable.
   await dialog.getByTestId('task-waiting-tab-text').click();
   await dialogWaitingInput.fill('Signed purchase order');
   await dialogWaitingInput.press('Enter');
@@ -144,6 +232,29 @@ test('Waiting On blockers: all 4 kinds, cycle error, sunken waiting surface, w s
   await dialog.getByTestId('task-dialog-close').click();
   await expect(dialog).toBeHidden();
   await expect(page.getByTestId(`task-waiting-${target.ref}`)).toContainText('+2');
+
+  // Pressing `/` right after closing the dialog must keep focus in header search
+  // rather than letting the dialog's queued task-card focus-return steal it back.
+  await page.keyboard.press('/');
+  await expect(page.getByRole('combobox', { name: /search/i })).toBeFocused();
+  await page.keyboard.press('Escape');
+});
+
+test('Tasks search / supports is:blocked and full-text matching Waiting On text', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const blocked = (await post(context, origin, '/tasks', {
+    title: 'Kick off procurement',
+    waiting_on: [{ kind: 'text', target_id: 'Signed purchase order', label: 'Signed purchase order' }],
+  })) as { id: string; ref: string };
+  const unblocked = (await post(context, origin, '/tasks', {
+    title: 'Tidy workspace',
+  })) as { id: string; ref: string };
+
+  await page.goto('/tasks');
+  await expect(page.getByTestId(`task-card-${blocked.ref}`)).toBeVisible();
+  await expect(page.getByTestId(`task-card-${unblocked.ref}`)).toBeVisible();
 
   // Story 77 & 79: Tasks search `/` supports `is:blocked` and full-text matching Waiting On text.
   await page.keyboard.press('/');
