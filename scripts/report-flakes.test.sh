@@ -1021,6 +1021,176 @@ EOF
     assert_eq "$create_calls" "2"
 }
 
+# 15. Playwright --repeat-each repeats distributed across shards aggregate into failed/N.
+test_playwright_cross_shard_repeat_aggregation() {
+    init_case
+    mkdir -p "$t/dl/flake-e2e-3" "$t/dl/flake-e2e-7" "$t/dl/flake-e2e-10"
+
+    # Shard 3: FlakyTest fails (1/3), MixedTest has 1 pass + 1 fail on same shard,
+    # BrokenTest fails (1/3), CleanTest passes.
+    cat >"$t/dl/flake-e2e-3/e2e-3.playwright.json" <<'EOF'
+{
+  "suites": [
+    {
+      "title": "tasks-reminders.e2e.ts",
+      "file": "tasks-reminders.e2e.ts",
+      "specs": [
+        {
+          "title": "flaky across shards",
+          "ok": false,
+          "tests": [{"status": "unexpected", "results": [{"status": "failed", "error": {"message": "dialog timeout"}}]}]
+        },
+        {
+          "title": "mixed same shard and cross shard",
+          "ok": false,
+          "tests": [
+            {"status": "expected", "results": [{"status": "passed"}]},
+            {"status": "unexpected", "results": [{"status": "failed", "error": {"message": "second repeat failed"}}]}
+          ]
+        },
+        {
+          "title": "broken on every shard",
+          "ok": false,
+          "tests": [{"status": "unexpected", "results": [{"status": "failed", "error": {"message": "hard crash"}}]}]
+        },
+        {
+          "title": "always passes",
+          "ok": true,
+          "tests": [{"status": "expected", "results": [{"status": "passed"}]}]
+        }
+      ]
+    }
+  ]
+}
+EOF
+    cat >"$t/dl/flake-e2e-3/status.json" <<'EOF'
+{"suite":"e2e","shard":"3/10","status":"failure","exit_code":1,"report":"e2e-3.playwright.json","kind":"playwright"}
+EOF
+
+    # Shard 7: FlakyTest passes, MixedTest passes (now 1/3 total), BrokenTest fails (2/3).
+    cat >"$t/dl/flake-e2e-7/e2e-7.playwright.json" <<'EOF'
+{
+  "suites": [
+    {
+      "title": "tasks-reminders.e2e.ts",
+      "file": "tasks-reminders.e2e.ts",
+      "specs": [
+        {
+          "title": "flaky across shards",
+          "ok": true,
+          "tests": [{"status": "expected", "results": [{"status": "passed"}]}]
+        },
+        {
+          "title": "mixed same shard and cross shard",
+          "ok": true,
+          "tests": [{"status": "expected", "results": [{"status": "passed"}]}]
+        },
+        {
+          "title": "broken on every shard",
+          "ok": false,
+          "tests": [{"status": "unexpected", "results": [{"status": "failed", "error": {"message": "hard crash"}}]}]
+        }
+      ]
+    }
+  ]
+}
+EOF
+    cat >"$t/dl/flake-e2e-7/status.json" <<'EOF'
+{"suite":"e2e","shard":"7/10","status":"failure","exit_code":1,"report":"e2e-7.playwright.json","kind":"playwright"}
+EOF
+
+    # Shard 10: FlakyTest passes, BrokenTest fails (3/3).
+    cat >"$t/dl/flake-e2e-10/e2e-10.playwright.json" <<'EOF'
+{
+  "suites": [
+    {
+      "title": "tasks-reminders.e2e.ts",
+      "file": "tasks-reminders.e2e.ts",
+      "specs": [
+        {
+          "title": "flaky across shards",
+          "ok": true,
+          "tests": [{"status": "expected", "results": [{"status": "passed"}]}]
+        },
+        {
+          "title": "broken on every shard",
+          "ok": false,
+          "tests": [{"status": "unexpected", "results": [{"status": "failed", "error": {"message": "hard crash"}}]}]
+        }
+      ]
+    }
+  ]
+}
+EOF
+    cat >"$t/dl/flake-e2e-10/status.json" <<'EOF'
+{"suite":"e2e","shard":"10/10","status":"failure","exit_code":1,"report":"e2e-10.playwright.json","kind":"playwright"}
+EOF
+
+    # Standalone --playwright-json (no status.json) with a passing repeat for
+    # a test that failed in another standalone report.
+    cat >"$t/standalone-fail.playwright.json" <<'EOF'
+{
+  "suites": [
+    {
+      "title": "mail-html.e2e.ts",
+      "file": "mail-html.e2e.ts",
+      "specs": [
+        {
+          "title": "standalone cross file flake",
+          "ok": false,
+          "tests": [{"status": "unexpected", "results": [{"status": "failed", "error": {"message": "reload timeout"}}]}]
+        }
+      ]
+    }
+  ]
+}
+EOF
+    cat >"$t/standalone-pass.playwright.json" <<'EOF'
+{
+  "suites": [
+    {
+      "title": "mail-html.e2e.ts",
+      "file": "mail-html.e2e.ts",
+      "specs": [
+        {
+          "title": "standalone cross file flake",
+          "ok": true,
+          "tests": [{"status": "expected", "results": [{"status": "passed"}]}]
+        }
+      ]
+    }
+  ]
+}
+EOF
+
+    run_report --run-id 1104 --artifacts-dir "$t/dl" \
+        --playwright-json "$t/standalone-fail.playwright.json" \
+        --playwright-json "$t/standalone-pass.playwright.json" >/dev/null
+    assert_eq "$(py_eval 'len(issues)')" "4"
+
+    flaky_body=$(py_eval 'by_title["Flaky test: web/e2e/tasks-reminders.e2e.ts › flaky across shards"]["body"]')
+    assert_contains "$flaky_body" "Intermittent flake (failed 1/3 repeats)"
+    assert_contains "$flaky_body" "1/3 failed"
+    # Passing shards (7/10, 10/10) should not clutter the failing shard list.
+    assert_contains "$flaky_body" "\`e2e 3/10\`"
+    assert_not_contains "$flaky_body" 'e2e 7/10'
+    assert_not_contains "$flaky_body" 'e2e 10/10'
+
+    mixed_body=$(py_eval 'by_title["Flaky test: web/e2e/tasks-reminders.e2e.ts › mixed same shard and cross shard"]["body"]')
+    assert_contains "$mixed_body" "Intermittent flake (failed 1/3 repeats)"
+    assert_contains "$mixed_body" "1/3 failed"
+    assert_contains "$mixed_body" "\`e2e 3/10\`"
+    assert_not_contains "$mixed_body" 'e2e 7/10'
+
+    broken_body=$(py_eval 'by_title["Flaky test: web/e2e/tasks-reminders.e2e.ts › broken on every shard"]["body"]')
+    assert_contains "$broken_body" "Likely real regression on \`main\` (failed 3/3 repeats)"
+    assert_contains "$broken_body" "3/3 failed"
+
+    standalone_body=$(py_eval 'by_title["Flaky test: web/e2e/mail-html.e2e.ts › standalone cross file flake"]["body"]')
+    assert_contains "$standalone_body" "Intermittent flake (failed 1/2 repeats)"
+    assert_contains "$standalone_body" "1/2 failed"
+}
+
 run_case() {
     current=$1
     local rc=0
@@ -1028,10 +1198,6 @@ run_case() {
     set +e
     (
         set -euo pipefail
-
-# Isolate tests from GitHub Actions runner env vars (e.g. GITHUB_REPOSITORY
-# would otherwise populate --repo in the no-repo --dry-run test).
-unset GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_SHA GITHUB_SERVER_URL
         "$1"
     )
     rc=$?
@@ -1059,6 +1225,7 @@ run_case test_artifacts_dir_no_double_parse
 run_case test_go_parallel_timeout_and_panic_blame
 run_case test_playwright_interrupted_global_error_and_corrupt_go_log
 run_case test_gh_write_failure_exits_nonzero
+run_case test_playwright_cross_shard_repeat_aggregation
 
 if ((failures > 0)); then
     printf '%d test(s) failed\n' "$failures" >&2

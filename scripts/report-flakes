@@ -1013,18 +1013,18 @@ def parse_playwright_json(path: str, shard_label: str, infra_key_hint: str = "")
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             raw = fh.read()
     except OSError as exc:
-        return {"items": [], "parse_error": f"could not read Playwright report: {exc}", "had_interrupted": False}
+        return {"items": [], "passes": {}, "parse_error": f"could not read Playwright report: {exc}", "had_interrupted": False}
 
     if not raw.strip():
-        return {"items": [], "parse_error": "Playwright JSON report is empty", "had_interrupted": False}
+        return {"items": [], "passes": {}, "parse_error": "Playwright JSON report is empty", "had_interrupted": False}
 
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        return {"items": [], "parse_error": f"malformed Playwright JSON report: {exc}", "had_interrupted": False}
+        return {"items": [], "passes": {}, "parse_error": f"malformed Playwright JSON report: {exc}", "had_interrupted": False}
 
     if not isinstance(data, dict):
-        return {"items": [], "parse_error": "Playwright JSON report root is not an object", "had_interrupted": False}
+        return {"items": [], "passes": {}, "parse_error": "Playwright JSON report root is not an object", "had_interrupted": False}
 
     stats_by_key: OrderedDict[str, dict] = OrderedDict()
     had_interrupted = False
@@ -1130,6 +1130,13 @@ def parse_playwright_json(path: str, shard_label: str, infra_key_hint: str = "")
         walk_suite(top_suite, "", [])
 
     items = [entry for entry in stats_by_key.values() if entry["failed"] > 0]
+    # Track passing run counts per canonical key so Playwright --repeat-each=N
+    # repeats distributed across different shards still aggregate into failed/N.
+    passes = {
+        key: entry["runs"]
+        for key, entry in stats_by_key.items()
+        if entry["failed"] == 0 and entry["runs"] > 0
+    }
 
     # Top-level Playwright errors (e.g. globalSetup or config crash).
     top_errors = [e for e in (data.get("errors") or []) if isinstance(e, dict)]
@@ -1152,7 +1159,7 @@ def parse_playwright_json(path: str, shard_label: str, infra_key_hint: str = "")
             }
         )
 
-    return {"items": items, "parse_error": "", "had_interrupted": had_interrupted}
+    return {"items": items, "passes": passes, "parse_error": "", "had_interrupted": had_interrupted}
 
 
 def infer_report_kind(suite: str, path: str) -> str:
@@ -1289,6 +1296,7 @@ def main() -> int:
     discovered_pw = dedup_paths(discovered_pw)
 
     by_key: OrderedDict[str, dict] = OrderedDict()
+    pw_pass_counts: dict[str, int] = {}
     consumed_reports: set[str] = set()
     suites_with_failures: set[str] = set()
     reported_shards: dict[str, set[str]] = {}
@@ -1371,6 +1379,8 @@ def main() -> int:
             if report_kind == "playwright":
                 res = parse_playwright_json(report_path, shard_label, shard_infra_key)
                 parsed_items = res["items"]
+                for pass_key, pass_runs in res["passes"].items():
+                    pw_pass_counts[pass_key] = pw_pass_counts.get(pass_key, 0) + pass_runs
                 if res["parse_error"]:
                     report_problem = res["parse_error"]
                 elif res["had_interrupted"] and not parsed_items:
@@ -1472,6 +1482,8 @@ def main() -> int:
         consumed_reports.add(os.path.realpath(pw_path))
         base = os.path.basename(pw_path)
         res = parse_playwright_json(pw_path, "", f"infra/e2e/{base}")
+        for pass_key, pass_runs in res["passes"].items():
+            pw_pass_counts[pass_key] = pw_pass_counts.get(pass_key, 0) + pass_runs
         if res["parse_error"]:
             merge_item(
                 by_key,
@@ -1561,6 +1573,16 @@ def main() -> int:
                     "output": "",
                 },
             )
+
+    # Fold passing Playwright runs from other shards into matching failing keys
+    # so --shard=n/M --repeat-each=K reports accurate failed/K counts.
+    for item in by_key.values():
+        if item["kind"] != "playwright":
+            continue
+        extra_passes = pw_pass_counts.get(item["key"], 0)
+        if extra_passes > 0:
+            item["runs"] += extra_passes
+            item["saw_pass"] = True
 
     failures = list(by_key.values())
 
