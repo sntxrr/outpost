@@ -110,6 +110,7 @@ function protection(user: User, adminID: string, users: User[]) {
 }
 
 export function Users({ userID, openUserID }: { userID: string; openUserID?: string }) {
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const users = useUsers(userID);
   const invites = useInvites(userID);
@@ -122,6 +123,16 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
   const [adding, setAdding] = useState(false);
   // Kept here: the invite it replaced leaves the table while the link shows.
   const [link, setLink] = useState<CreatedInvite>();
+  // Kept here: revoking removes the invite row during refresh(), so the dialog
+  // must outlive InviteRow and fall back to Add user once the row is gone.
+  // `revokedRef` guards against TanStack Query committing the row removal after
+  // `close()` runs, when a DOM-only lookup would still find the doomed button.
+  const [revoking, setRevoking] = useState<Invite>();
+  const revokedRef = useRef(false);
+  const startRevoke = (invite: Invite) => {
+    revokedRef.current = false;
+    setRevoking(invite);
+  };
   const allUsers = users.data ?? [];
   const shownUsers = allUsers.filter((user) => matches(deferredQuery, user.display_name, user.username, user.email));
   const openInvites = (invites.data ?? []).filter((invite) => invite.status === 'pending' || invite.status === 'expired');
@@ -185,7 +196,7 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
               {shownInvites.map((invite) => (
                 <InviteRow key={invite.id} invite={invite} adminID={userID}
                   smtpConfigured={smtp.configured} smtpLoaded={smtp.loaded} smtpPending={smtp.pending}
-                  fallbackFocus={addUserRef} showLink={setLink} />
+                  showLink={setLink} onRevoke={startRevoke} />
               ))}
             </tbody>
           </table>
@@ -200,6 +211,27 @@ export function Users({ userID, openUserID }: { userID: string; openUserID?: str
           <InviteLink invite={link} onNavigate={() => setLink(undefined)} />
           <button type="button" className="secondary-button" onClick={() => setLink(undefined)}>Done</button>
         </Dialog>
+      )}
+      {revoking && (
+        <ConfirmDialog
+          key={revoking.id}
+          title={'Revoke the invite for ' + revoking.email + '?'}
+          confirmLabel="Revoke invite"
+          destructive
+          message="The link stops working. You can send a new invite later."
+          finalFocus={() => {
+            if (revokedRef.current) return addUserRef.current;
+            return sectionRef.current?.querySelector<HTMLElement>(`button[data-invite-revoke="${CSS.escape(revoking.id)}"]`)
+              ?? addUserRef.current;
+          }}
+          onConfirm={async () => {
+            checkResponse(await apiClient.DELETE('/api/v1/admin/invites/{id}', { params: { path: { id: revoking.id } } }));
+            revokedRef.current = true;
+            await queryClient.invalidateQueries({ queryKey: ['admin', 'invites', userID] });
+            showToast({ message: 'Invite revoked' });
+          }}
+          close={() => setRevoking(undefined)}
+        />
       )}
       {adding && (
         <AddUserDialog adminID={userID} smtpConfigured={smtp.configured} smtpLoaded={smtp.loaded} smtpPending={smtp.pending}
@@ -249,15 +281,13 @@ function UserRow({ user, isSelf, storage }: { user: User; isSelf: boolean; stora
   );
 }
 
-function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, fallbackFocus, showLink }: {
+function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, showLink, onRevoke }: {
   invite: Invite; adminID: string; smtpConfigured: boolean; smtpLoaded: boolean; smtpPending: boolean;
-  fallbackFocus: RefObject<HTMLButtonElement | null>;
   showLink: (link: CreatedInvite) => void;
+  onRevoke: (invite: Invite) => void;
 }) {
   const queryClient = useQueryClient();
   const stepUp = useStepUp();
-  const [revoking, setRevoking] = useState(false);
-  const revokeButtonRef = useRef<HTMLButtonElement>(null);
   const renew = useAction();
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['admin', 'invites', adminID] });
   const storageSummary = formatInviteStorage(invite.storage);
@@ -292,21 +322,10 @@ function InviteRow({ invite, adminID, smtpConfigured, smtpLoaded, smtpPending, f
             };
             return hasCustomStorage ? stepUp(runRenew) : runRenew();
           })}>{renew.pending ? 'Working…' : 'New link'}</button>
-        <button ref={revokeButtonRef} type="button" className="secondary-button" onClick={() => setRevoking(true)}>
+        <button type="button" className="secondary-button" data-invite-revoke={invite.id} onClick={() => onRevoke(invite)}>
           {invite.status === 'pending' ? 'Revoke' : 'Remove'}
         </button>
         <ActionError error={renew.error} />
-        {revoking && (
-          <ConfirmDialog title={'Revoke the invite for ' + invite.email + '?'} confirmLabel="Revoke invite" destructive
-            message="The link stops working. You can send a new invite later."
-            finalFocus={() => (revokeButtonRef.current?.isConnected ? revokeButtonRef.current : fallbackFocus.current)}
-            onConfirm={async () => {
-              checkResponse(await apiClient.DELETE('/api/v1/admin/invites/{id}', { params: { path: { id: invite.id } } }));
-              await refresh();
-              showToast({ message: 'Invite revoked' });
-            }}
-            close={() => setRevoking(false)} />
-        )}
       </td>
     </tr>
   );
