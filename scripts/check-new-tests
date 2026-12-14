@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Stress the tests this branch adds or changes, so a flaky test is caught
 # locally instead of in the PR's CI run. Run it with
-# `make check-new-tests BASE=origin/main`.
+# `make check-new-tests BASE=origin/main` (or `make check-new-tests-fast`
+# for a quicker repeat pass without `scripts/under-load`).
 set -euo pipefail
 
-readonly go_count=5
-readonly e2e_repeat=3
+readonly default_go_count=5
+readonly default_e2e_repeat=3
+readonly fast_go_count=3
+readonly fast_e2e_repeat=2
 # Match Makefile's GO_RACE_FLAGS so pre-handoff stress runs share the Go race
 # build cache and skip checkptr overhead only on third-party ccgo SQLite.
 readonly go_race_flags=(-race '-gcflags=modernc.org/...=-d=checkptr=0')
@@ -23,7 +26,7 @@ die() {
 
 usage() {
     cat >&2 <<'EOF'
-Usage: scripts/check-new-tests [--list] <base-ref>
+Usage: scripts/check-new-tests [--list] [--fast] [--no-build] <base-ref>
 
 Compares the working tree, including uncommitted and untracked files, with
 its merge base with <base-ref>. Runs each top-level Go test added or changed
@@ -33,19 +36,45 @@ and each changed web/e2e/*.e2e.ts file with --repeat-each=3. What passes
 runs once more on a busy processor, as on a small shared CI machine: four
 copies of the Go tests side by side with GOMAXPROCS=2 each, and the
 Chromium file with CI's timeouts, both under scripts/under-load. Then it
-prints a summary to paste into the handoff. --list prints what would run
-and exits.
+prints a summary to paste into the handoff.
+
+Options:
+  --list      Print what would run and exit.
+  --fast      Run Go tests with -count=3 and Chromium files with
+              --repeat-each=2, skipping the scripts/under-load pass.
+  --no-build  Skip `make build-binary` before running Chromium files
+              (reuses the existing binary; build it first).
 EOF
     exit 2
 }
 
 list=0
-if [[ ${1:-} == --list ]]; then
-    list=1
+fast=0
+no_build=0
+while (($# > 0)); do
+    case "$1" in
+        --list) list=1 ;;
+        --fast) fast=1 ;;
+        --no-build) no_build=1 ;;
+        --)
+            shift
+            break
+            ;;
+        -*) usage ;;
+        *) break ;;
+    esac
     shift
-fi
+done
 (($# == 1)) || usage
 base=$1
+
+go_count=$default_go_count
+e2e_repeat=$default_e2e_repeat
+if ((fast)); then
+    go_count=$fast_go_count
+    e2e_repeat=$fast_e2e_repeat
+fi
+readonly go_count e2e_repeat
 cd "$(git rev-parse --show-toplevel)"
 git rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "unknown ref: $base"
 merge_base=$(git merge-base "$base" HEAD) || die "no merge base between $base and HEAD"
@@ -242,6 +271,18 @@ for dir in "${go_dirs[@]}"; do
             # Build constraints, such as a _windows_test.go file, left nothing to run here.
             empty=$((empty + 1))
             summary+=("NONE  ./$dir  $names  (no test ran on $(go env GOOS); check build constraints)")
+        elif ((fast)); then
+            summary+=("PASS  ./$dir  $names  (-race -count=$go_count -shuffle=on)")
+            fast_missing=""
+            if listed=$(go test "${go_race_flags[@]}" -list "$pattern" "./$dir" 2>/dev/null); then
+                for name in $names; do
+                    printf '%s\n' "$listed" | grep -Fxq -- "$name" || fast_missing+="$name "
+                done
+                fast_missing=${fast_missing% }
+                if [[ -n $fast_missing ]]; then
+                    summary+=("      did not run on $(go env GOOS): $fast_missing  (check build constraints)")
+                fi
+            fi
         elif loaded_go_run "$dir" "$pattern" "$names"; then
             summary+=("PASS  ./$dir  $names  ($loaded_note)")
             if [[ -n $loaded_missing ]]; then
@@ -266,33 +307,51 @@ for dir in "${go_dirs[@]}"; do
 done
 
 if ((${#e2e_files[@]} > 0)); then
-    printf '\n=== make build-binary (Chromium scenarios run against the production binary)\n'
-    if ! make build-binary; then
-        failed=$((failed + 1))
-        summary+=("FAIL  make build-binary, so no Chromium scenario ran")
-    else
+    build_ok=1
+    if ((!no_build)); then
+        printf '\n=== make build-binary (Chromium scenarios run against the production binary)\n'
+        if ! make build-binary; then
+            build_ok=0
+            failed=$((failed + 1))
+            summary+=("FAIL  make build-binary, so no Chromium scenario ran")
+        fi
+    fi
+    if ((build_ok)); then
+        e2e_detail="--repeat-each=$e2e_repeat"
+        if ((no_build)); then
+            e2e_detail+=", existing binary"
+        fi
         for file in "${e2e_files[@]}"; do
             printf '\n=== playwright test --repeat-each=%s %s\n' "$e2e_repeat" "$file"
             if npm --prefix web run test:e2e -- --repeat-each="$e2e_repeat" "$file"; then
-                printf '\n=== under load: CI=1 playwright test --repeat-each=%s %s, every core busy\n' "$e2e_repeat" "$file"
-                if CI=1 "$under_load" npm --prefix web run test:e2e -- --repeat-each="$e2e_repeat" "$file"; then
-                    summary+=("PASS  web/$file  (--repeat-each=$e2e_repeat, and under load with CI's timeouts)")
+                if ((fast)); then
+                    summary+=("PASS  web/$file  ($e2e_detail)")
                 else
-                    failed=$((failed + 1))
-                    summary+=("FAIL  web/$file  (under load; passed on an idle machine)")
-                    summary+=("      reproduce: CI=1 scripts/under-load npm --prefix web run test:e2e -- --repeat-each=$e2e_repeat $file")
+                    printf '\n=== under load: CI=1 playwright test --repeat-each=%s %s, every core busy\n' "$e2e_repeat" "$file"
+                    if CI=1 "$under_load" npm --prefix web run test:e2e -- --repeat-each="$e2e_repeat" "$file"; then
+                        summary+=("PASS  web/$file  ($e2e_detail, and under load with CI's timeouts)")
+                    else
+                        failed=$((failed + 1))
+                        summary+=("FAIL  web/$file  (under load; passed on an idle machine)")
+                        summary+=("      reproduce: CI=1 scripts/under-load npm --prefix web run test:e2e -- --repeat-each=$e2e_repeat $file")
+                    fi
                 fi
             else
                 failed=$((failed + 1))
-                summary+=("FAIL  web/$file  (--repeat-each=$e2e_repeat)")
+                summary+=("FAIL  web/$file  ($e2e_detail)")
             fi
         done
     fi
 fi
 
 total=$((${#go_dirs[@]} + ${#e2e_files[@]}))
-printf '\ncheck-new-tests against %s (%s): Go tests run with -race -count=%s -shuffle=on, and what passes runs again on a busy processor\n' \
-    "$base" "$(git rev-parse --short "$merge_base")" "$go_count"
+if ((fast)); then
+    printf '\ncheck-new-tests (--fast) against %s (%s): Go tests run with -race -count=%s -shuffle=on, Chromium files with --repeat-each=%s\n' \
+        "$base" "$(git rev-parse --short "$merge_base")" "$go_count" "$e2e_repeat"
+else
+    printf '\ncheck-new-tests against %s (%s): Go tests run with -race -count=%s -shuffle=on, and what passes runs again on a busy processor\n' \
+        "$base" "$(git rev-parse --short "$merge_base")" "$go_count"
+fi
 printf '  %s\n' "${summary[@]}"
 if ((failed > 0)); then
     printf 'Result: FAIL (%s of %s runs failed)\n' "$failed" "$total"
