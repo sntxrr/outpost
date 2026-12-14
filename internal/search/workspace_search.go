@@ -191,6 +191,12 @@ type WorkspaceSearchParams struct {
 	// date-sensitive Tasks filters when calendar_timezone is unset. Unknown
 	// timezones are ignored gracefully so other Apps are unaffected.
 	Timezone string
+
+	// ExcludeNoteFolders excludes Note Folder items (Notes/ and descendants)
+	// from Drive search at the SQL level before ranking, LIMIT, and cursors.
+	// MCP callers set this to true so Drive: Read never leaks Notes when
+	// Notes: Read is disabled.
+	ExcludeNoteFolders bool
 }
 
 // WorkspaceSearchResults holds grouped relevance-ranked hits across all queried
@@ -257,54 +263,25 @@ func (s *WorkspaceSearch) Search(ctx context.Context, workspaceID string, params
 		return out, nil
 	}
 
-	query, queryApp := ParseWorkspaceQuery(params.Query)
+	query, _ := ParseWorkspaceQuery(params.Query)
 	if query == "" {
 		return out, nil
 	}
-	tagScoped := queryApp == "" && len(selectedSet) == 0 && QueryHasTagFilter(query)
 
-	wantApp := func(a App) bool {
-		if !allowedSet[a] {
-			return false
-		}
-		if queryApp != "" && queryApp != a {
-			return false
-		}
-		if len(selectedSet) > 0 && !selectedSet[a] {
-			return false
-		}
-		if tagScoped {
-			return a == AppNotes || a == AppTasks || a == AppDrive
-		}
-		return true
-	}
-
-	wantMail := wantApp(AppMail)
-	wantDrive := wantApp(AppDrive)
-	wantNotes := wantApp(AppNotes)
-	wantContacts := wantApp(AppContacts)
-	wantCalendar := wantApp(AppCalendar)
-	wantTasks := wantApp(AppTasks)
-
-	var wantedApps []App
-	for _, entry := range []struct {
-		app  App
-		want bool
-	}{
-		{AppMail, wantMail},
-		{AppDrive, wantDrive},
-		{AppNotes, wantNotes},
-		{AppContacts, wantContacts},
-		{AppCalendar, wantCalendar},
-		{AppTasks, wantTasks},
-	} {
-		if entry.want {
-			wantedApps = append(wantedApps, entry.app)
-		}
-	}
+	wantedApps := ResolveTargetApps(params.Query, params.AllowedApps, params.Apps)
 	if len(wantedApps) == 0 {
 		return out, nil
 	}
+	wantSet := make(map[App]bool, len(wantedApps))
+	for _, a := range wantedApps {
+		wantSet[a] = true
+	}
+	wantMail := wantSet[AppMail]
+	wantDrive := wantSet[AppDrive]
+	wantNotes := wantSet[AppNotes]
+	wantContacts := wantSet[AppContacts]
+	wantCalendar := wantSet[AppCalendar]
+	wantTasks := wantSet[AppTasks]
 
 	var singleApp App
 	if len(wantedApps) == 1 {
@@ -468,7 +445,7 @@ func (s *WorkspaceSearch) Search(ctx context.Context, workspaceID string, params
 	}
 	if driveSvc != nil && wantDrive {
 		driveLimit := limit
-		if wantNotes {
+		if wantNotes && !params.ExcludeNoteFolders {
 			// At most one Drive hit per returned Note can be removed.
 			driveLimit += limit
 		}
@@ -477,6 +454,7 @@ func (s *WorkspaceSearch) Search(ctx context.Context, workspaceID string, params
 				Query:              query,
 				Cursor:             cursor,
 				Limit:              driveLimit,
+				ExcludeNoteFolders: params.ExcludeNoteFolders,
 				QueryVector:        queryEmbed.Vector,
 				QueryVectorIndexID: queryEmbed.IndexID,
 				QueryVectorModel:   queryEmbed.Model,
@@ -559,6 +537,50 @@ func (s *WorkspaceSearch) Search(ctx context.Context, workspaceID string, params
 
 func driveTemporarilyUnavailable(err error) bool {
 	return errors.Is(err, drive.ErrUnavailable) || errors.Is(err, drive.ErrIndexing)
+}
+
+// ResolveTargetApps returns the ordered set of Workspace Apps that Search will
+// query for rawQuery given allowedApps and optional selectedApps, applying the
+// same leading App prefix and unscoped #tag narrowing rules as WorkspaceSearch.
+func ResolveTargetApps(rawQuery string, allowedApps, selectedApps []App) []App {
+	allowedSet := make(map[App]bool, len(allowedApps))
+	for _, a := range allowedApps {
+		if isValidApp(a) {
+			allowedSet[a] = true
+		}
+	}
+	if len(allowedSet) == 0 {
+		return nil
+	}
+	selectedSet := make(map[App]bool, len(selectedApps))
+	for _, a := range selectedApps {
+		if isValidApp(a) {
+			selectedSet[a] = true
+		}
+	}
+	query, queryApp := ParseWorkspaceQuery(rawQuery)
+	if query == "" {
+		return nil
+	}
+	tagScoped := queryApp == "" && len(selectedSet) == 0 && QueryHasTagFilter(query)
+
+	var out []App
+	for _, a := range AllApps() {
+		if !allowedSet[a] {
+			continue
+		}
+		if queryApp != "" && queryApp != a {
+			continue
+		}
+		if len(selectedSet) > 0 && !selectedSet[a] {
+			continue
+		}
+		if tagScoped && a != AppNotes && a != AppTasks && a != AppDrive {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // ParseWorkspaceQuery strips an optional leading App scope token

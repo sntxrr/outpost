@@ -33,6 +33,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
+	"github.com/tumbleweedlabs/outpost/internal/mcp"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
 	"github.com/tumbleweedlabs/outpost/internal/search"
@@ -134,6 +135,7 @@ type Instance struct {
 	oidcHTTPClient *http.Client
 	argon2         Argon2Params
 	systemCounters *system.Counters
+	mcpMetrics     *mcp.Metrics
 	router         *httpapi.Router
 	metricsHandler http.Handler
 
@@ -202,6 +204,7 @@ func New(opts Options) (*Instance, error) {
 	}
 
 	systemCounters := system.NewCounters()
+	mcpMetrics := mcp.NewMetrics()
 	inst := &Instance{
 		opts:           opts,
 		logger:         logger,
@@ -210,6 +213,7 @@ func New(opts Options) (*Instance, error) {
 		oidcHTTPClient: oidcClient,
 		argon2:         argon2,
 		systemCounters: systemCounters,
+		mcpMetrics:     mcpMetrics,
 	}
 	inst.cfg.Store(initialCfg)
 
@@ -255,6 +259,7 @@ func New(opts Options) (*Instance, error) {
 		WebPush:         inst.WebPush,
 		Embeddings:      inst.Embeddings,
 		SystemCounters:  systemCounters,
+		MCPMetrics:      mcpMetrics,
 		StaticFS:        opts.StaticFS,
 		ProviderNetwork: opts.ProviderNetwork,
 	})

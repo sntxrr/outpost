@@ -36,6 +36,9 @@ func TestLoggerRedactsSensitiveKeysAndValues(t *testing.T) {
 		"dav_val", "op_dav_abc_def",
 		"mcp_val", "op_mcp_0123456789abcdef01234567_supersecretvalue",
 		"mcp_err", errors.New("rejected credential op_mcp_fedcba9876543210fedcba98_errsecret"),
+		"credential_type", "token",
+		"credential_id", "mkt_01960000000070008000000000000001",
+		"credential", "raw-credential-secret",
 		"user_id", "usr_safe",
 		slog.Group("oidc",
 			"issuer", "https://idp.example.com",
@@ -60,6 +63,7 @@ func TestLoggerRedactsSensitiveKeysAndValues(t *testing.T) {
 		"op_mcp_fedcba9876543210fedcba98_errsecret",
 		"op_mcp_111122223333444455556666_groupsecret",
 		"nested-secret",
+		"raw-credential-secret",
 	} {
 		if strings.Contains(raw, leaked) {
 			t.Fatalf("log output leaked sensitive value %q: %s", leaked, raw)
@@ -72,6 +76,15 @@ func TestLoggerRedactsSensitiveKeysAndValues(t *testing.T) {
 	}
 	if parsed["user_id"] != "usr_safe" {
 		t.Fatalf("expected non-sensitive field user_id to survive, got %v", parsed["user_id"])
+	}
+	if parsed["credential_type"] != "token" {
+		t.Fatalf("expected credential_type=token to survive, got %v", parsed["credential_type"])
+	}
+	if parsed["credential_id"] != "mkt_01960000000070008000000000000001" {
+		t.Fatalf("expected opaque credential_id to survive, got %v", parsed["credential_id"])
+	}
+	if parsed["credential"] != logging.RedactedValue {
+		t.Fatalf("expected credential=%q, got %v", logging.RedactedValue, parsed["credential"])
 	}
 	if parsed["password"] != logging.RedactedValue {
 		t.Fatalf("expected password=%q, got %v", logging.RedactedValue, parsed["password"])

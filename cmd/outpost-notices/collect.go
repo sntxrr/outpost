@@ -188,7 +188,73 @@ func collectGoDeps(root string) ([]GoDep, error) {
 			return nil, err
 		}
 	}
+	if err := resolveKnownUnclassifiedGoLicenses(root, reports); err != nil {
+		return nil, err
+	}
 	return MergeGoReports(reports)
+}
+
+// knownUnclassifiedGoLicense maps Go module paths whose LICENSE file uses an
+// OSI-approved permissive license that google/go-licenses/v2 fails to classify
+// (such as MIT-0 "MIT No Attribution") to the expected SPDX identifier and
+// required verbatim header prefix verified from the module's LICENSE file.
+type knownUnclassifiedGoLicense struct {
+	modulePath     string
+	spdx           string
+	requiredPrefix string
+}
+
+var knownUnclassifiedGoLicenses = []knownUnclassifiedGoLicense{
+	{
+		modulePath:     "github.com/segmentio/asm",
+		spdx:           "MIT-0",
+		requiredPrefix: "MIT No Attribution",
+	},
+}
+
+func resolveKnownUnclassifiedGoLicenses(root string, reports [][]RawGoEntry) error {
+	cache := make(map[string]string)
+	for _, report := range reports {
+		for i := range report {
+			entry := &report[i]
+			if entry.LicensePath != "" && entry.LicensePath != "Unknown" &&
+				entry.LicenseName != "" && entry.LicenseName != "Unknown" {
+				continue
+			}
+			for _, spec := range knownUnclassifiedGoLicenses {
+				if entry.Name != spec.modulePath && !strings.HasPrefix(entry.Name, spec.modulePath+"/") {
+					continue
+				}
+				licPath, ok := cache[spec.modulePath]
+				if !ok {
+					cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", spec.modulePath)
+					cmd.Dir = root
+					out, err := cmd.Output()
+					if err != nil {
+						return fmt.Errorf("resolving module dir for %s: %w", spec.modulePath, err)
+					}
+					modDir := strings.TrimSpace(string(out))
+					if modDir == "" {
+						return fmt.Errorf("empty module dir for %s", spec.modulePath)
+					}
+					licPath = filepath.Join(modDir, "LICENSE")
+					data, err := os.ReadFile(licPath)
+					if err != nil {
+						return fmt.Errorf("reading %s LICENSE: %w", spec.modulePath, err)
+					}
+					if !strings.HasPrefix(strings.TrimSpace(NormalizeText(string(data))), spec.requiredPrefix) {
+						return fmt.Errorf("%s LICENSE does not start with expected %q header", spec.modulePath, spec.requiredPrefix)
+					}
+					cache[spec.modulePath] = licPath
+				}
+				entry.Name = spec.modulePath
+				entry.LicensePath = licPath
+				entry.LicenseName = spec.spdx
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func collectWebDeps(root string) ([]WebDep, []WebResourceLicense, error) {

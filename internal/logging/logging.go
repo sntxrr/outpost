@@ -236,6 +236,12 @@ func isSensitiveKey(key string) bool {
 	if norm == "" {
 		return false
 	}
+	// Opaque MCP credential metadata fields carry only the credential kind
+	// ("connection"/"token") and opaque row ID ("mcn_..."/"mkt_..."), never
+	// secrets; their values still pass through sanitizeValue.
+	if norm == "credential_type" || norm == "credential_id" {
+		return false
+	}
 	for _, sub := range sensitiveKeySubstrings {
 		if strings.Contains(norm, sub) {
 			return true

@@ -351,3 +351,60 @@ func TestHandlerBeforeStartNilDependencies(t *testing.T) {
 		t.Errorf("outpost_ready = %v, want 0", got)
 	}
 }
+
+func TestHandlerExportsClosedEnumMCPMetricsAndPassesPromlint(t *testing.T) {
+	t.Parallel()
+
+	h, err := metrics.NewHandler(metrics.Options{
+		Version: "1.0.0-test",
+		IsReady: func(context.Context) bool { return true },
+		MCPSnapshot: func() metrics.MCPSnapshot {
+			return metrics.MCPSnapshot{
+				Requests: []metrics.MCPRequestCount{
+					{Method: "initialize", Outcome: "ok", Count: 2},
+					{Method: "tools/call", Outcome: "denied", Count: 1},
+				},
+				ToolCalls: []metrics.MCPToolCallCount{
+					{App: "cross_app", Tier: "read", Outcome: "ok", Count: 4},
+					{App: "notes", Tier: "write", Outcome: "denied", Count: 1},
+				},
+			}
+		},
+		MCPPendingApprovals: func(context.Context) (int64, error) { return 3, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.Bytes()
+
+	problems, err := promlint.New(bytes.NewReader(body)).Lint()
+	if err != nil {
+		t.Fatalf("promlint: %v", err)
+	}
+	if len(problems) > 0 {
+		t.Fatalf("promlint reported problems: %+v", problems)
+	}
+
+	families := parseMetrics(t, body)
+	if got := metricValue(t, families, "outpost_mcp_requests_total", map[string]string{"method": "initialize", "outcome": "ok"}); got != 2 {
+		t.Errorf("outpost_mcp_requests_total{initialize,ok} = %v, want 2", got)
+	}
+	if got := metricValue(t, families, "outpost_mcp_requests_total", map[string]string{"method": "tools/call", "outcome": "denied"}); got != 1 {
+		t.Errorf("outpost_mcp_requests_total{tools/call,denied} = %v, want 1", got)
+	}
+	if got := metricValue(t, families, "outpost_mcp_tool_calls_total", map[string]string{"app": "cross_app", "tier": "read", "outcome": "ok"}); got != 4 {
+		t.Errorf("outpost_mcp_tool_calls_total{cross_app,read,ok} = %v, want 4", got)
+	}
+	if got := metricValue(t, families, "outpost_mcp_tool_calls_total", map[string]string{"app": "notes", "tier": "write", "outcome": "denied"}); got != 1 {
+		t.Errorf("outpost_mcp_tool_calls_total{notes,write,denied} = %v, want 1", got)
+	}
+	if got := metricValue(t, families, "outpost_mcp_pending_approvals", nil); got != 3 {
+		t.Errorf("outpost_mcp_pending_approvals = %v, want 3", got)
+	}
+}
