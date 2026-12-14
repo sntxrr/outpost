@@ -34,25 +34,27 @@ const (
 )
 
 type s3MutationRequest struct {
-	Action        S3Action
-	ItemIDs       []string
-	DestinationID string
-	Name          string
-	UpdateLinks   bool
+	Action               S3Action
+	ItemIDs              []string
+	DestinationID        string
+	Name                 string
+	UpdateLinks          bool
+	EnforceShareLinkWall bool
 }
 
 type s3MutationPayload struct {
-	Binding        string
-	Action         S3Action
-	Name           string
-	Plans          []s3MutationPlan
-	Prepared       bool
-	CleanupPending bool
-	Automatic      bool
-	Next           int
-	Progress       S3JobProgress
-	UpdateLinks    bool                 `json:",omitempty"`
-	LinkUpdates    []incomingLinkUpdate `json:",omitempty"`
+	Binding              string
+	Action               S3Action
+	Name                 string
+	Plans                []s3MutationPlan
+	Prepared             bool
+	CleanupPending       bool
+	Automatic            bool
+	Next                 int
+	Progress             S3JobProgress
+	UpdateLinks          bool                 `json:",omitempty"`
+	LinkUpdates          []incomingLinkUpdate `json:",omitempty"`
+	EnforceShareLinkWall bool                 `json:",omitempty"`
 }
 
 type s3MutationPlan struct {
@@ -176,18 +178,22 @@ func (s *Service) queueS3Mutation(ctx context.Context, workspaceID string, req s
 		return "", ErrReadOnly
 	}
 	m := s.newS3Mutation(workspaceID, target, s.store.Queries())
+	m.enforceShareLinkWall = req.EnforceShareLinkWall
 	plans, err := s.planS3Mutation(ctx, m, req)
 	if err != nil {
 		return "", err
 	}
-	return s.enqueueS3Mutation(ctx, workspaceID, target, req.Action, plans, false, req.UpdateLinks)
+	return s.enqueueS3Mutation(ctx, workspaceID, target, req.Action, plans, false, req.UpdateLinks, req.EnforceShareLinkWall)
 }
 
-func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, target s3WorkspaceTarget, action S3Action, plans []s3MutationPlan, automatic, updateLinks bool) (string, error) {
+func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, target s3WorkspaceTarget, action S3Action, plans []s3MutationPlan, automatic, updateLinks, enforceShareLinkWall bool) (string, error) {
 	if s.jobs == nil {
 		return "", ErrUnavailable
 	}
-	payload := s3MutationPayload{Binding: target.bindingKey(), Action: action, Plans: plans, Automatic: automatic, UpdateLinks: updateLinks}
+	payload := s3MutationPayload{
+		Binding: target.bindingKey(), Action: action, Plans: plans, Automatic: automatic,
+		UpdateLinks: updateLinks, EnforceShareLinkWall: enforceShareLinkWall,
+	}
 	if len(plans) != 0 {
 		payload.Name = plans[0].Name
 		if len(plans) > 1 {
@@ -208,6 +214,11 @@ func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, tar
 		}
 		if err := s.RequireIdleS3StorageTx(ctx, q, workspaceID); err != nil {
 			return err
+		}
+		if enforceShareLinkWall {
+			if err := s.checkS3PlansShareLinkWallTx(ctx, q.DB(), workspaceID, action, plans); err != nil {
+				return err
+			}
 		}
 		var err error
 		job, err = s.jobs.EnqueueTx(ctx, q, jobs.EnqueueInput{
@@ -235,6 +246,11 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 			return nil, err
 		}
 		plans := s3PurgePlans([]sqlcgen.DriveTrashItem{row})
+		if req.EnforceShareLinkWall {
+			if err := s.checkS3PlansShareLinkWallTx(ctx, m.queries.DB(), m.workspaceID, req.Action, plans); err != nil {
+				return nil, err
+			}
+		}
 		return plans, nil
 	}
 
@@ -244,6 +260,11 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 		dest, err = m.folderPath(ctx, req.DestinationID)
 		if err != nil {
 			return nil, err
+		}
+		if req.EnforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), m.workspaceID, req.DestinationID, dest, false); err != nil {
+				return nil, err
+			}
 		}
 		if err := m.backend.RequireFolder(ctx, dest); err != nil {
 			return nil, err
@@ -312,6 +333,11 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 	for _, plan := range plans {
 		if underSkippedPath(path.Dir(plan.Source), paths) {
 			return nil, ErrInvalidSelection
+		}
+	}
+	if req.EnforceShareLinkWall {
+		if err := s.checkS3PlansShareLinkWallTx(ctx, m.queries.DB(), m.workspaceID, req.Action, plans); err != nil {
+			return nil, err
 		}
 	}
 	return plans, nil
@@ -419,7 +445,7 @@ func (s *Service) queueS3Retention(ctx context.Context, workspaceID string, targ
 		if slices.Contains(failed, row.ItemID) {
 			continue
 		}
-		_, err := s.enqueueS3Mutation(ctx, workspaceID, target, S3Purge, s3PurgePlans([]sqlcgen.DriveTrashItem{row}), true, false)
+		_, err := s.enqueueS3Mutation(ctx, workspaceID, target, S3Purge, s3PurgePlans([]sqlcgen.DriveTrashItem{row}), true, false, false)
 		if errors.Is(err, ErrStorageBusy) {
 			return nil // A user action took the slot before retention.
 		}

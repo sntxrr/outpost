@@ -216,6 +216,25 @@ func TestDriveSearchFTSQueryPlans(t *testing.T) {
 			opts:   SearchOptions{Query: "is:starred", InTrash: true},
 			sortBy: "name",
 		},
+		{
+			name:   "normal_text_exclude_note_folders",
+			opts:   SearchOptions{Query: "quarterly report", ExcludeNoteFolders: true},
+			sortBy: "relevance",
+			after:  cursor,
+		},
+		{
+			name:           "tag_and_text_exclude_note_folders",
+			opts:           SearchOptions{Tags: []string{"finance"}, Query: "report #urgent", ExcludeNoteFolders: true},
+			sortBy:         "relevance",
+			after:          cursor,
+			expectTagPaths: true,
+		},
+		{
+			name:   "trash_text_exclude_note_folders",
+			opts:   SearchOptions{Query: "quarterly report", InTrash: true, ExcludeNoteFolders: true},
+			sortBy: "relevance",
+			after:  cursor,
+		},
 	}
 
 	for _, tc := range cases {

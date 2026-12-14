@@ -271,6 +271,11 @@ func (source noteLinkContext) rewrittenLinkPath(ctx context.Context, ref notemet
 }
 
 func (s *Service) publishLinkSource(ctx context.Context, m *storageMutation, row sqlcgen.DriveItem, version string, patches map[[2]int]notePathPatch, counts LinkUpdateSummary, checkpoint linkUpdateCheckpoint) (*rewrittenLinkSource, error) {
+	if m.enforceShareLinkWall {
+		if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), m.workspaceID, row.ID, row.RelPath, false); err != nil {
+			return nil, err
+		}
+	}
 	doc, err := m.readIndexedNote(ctx, row, nil)
 	if err != nil {
 		return nil, err
@@ -305,7 +310,8 @@ func (s *Service) publishLinkSource(ctx context.Context, m *storageMutation, row
 	}
 
 	write := &storageMutation{
-		backend: m.backend, root: m.root, s3: m.s3, queries: m.queries, workspaceID: m.workspaceID, noteProjections: s.noteProjectionOptions(),
+		svc: s, backend: m.backend, root: m.root, s3: m.s3, queries: m.queries, workspaceID: m.workspaceID,
+		enforceShareLinkWall: m.enforceShareLinkWall, noteProjections: s.noteProjectionOptions(),
 	}
 	var etag string
 	if write.s3 != nil {
@@ -373,7 +379,10 @@ func (s *Service) collectS3LinkUpdates(ctx context.Context, workspaceID string, 
 func (s *Service) rewriteS3JobLinks(ctx context.Context, job jobs.Job, remote *s3StorageBackend, payload *s3MutationPayload, partial bool) error {
 	unlock := s.lockWorkspace(job.WorkspaceID)
 	defer unlock()
-	m := &storageMutation{backend: remote, workspaceID: job.WorkspaceID, queries: s.store.Queries(), s3: remote}
+	m := &storageMutation{
+		svc: s, backend: remote, workspaceID: job.WorkspaceID, queries: s.store.Queries(), s3: remote,
+		enforceShareLinkWall: payload.EnforceShareLinkWall,
+	}
 	var retained []incomingLinkUpdate
 	upcoming := payload.LinkUpdates
 	for len(upcoming) > 0 {
