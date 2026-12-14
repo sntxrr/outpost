@@ -125,7 +125,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests test-check-new-tests test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -155,14 +155,18 @@ ci-go-vet:
 # The package slow enough to need slicing.
 GO_SLICED_PACKAGE = ./internal/app/
 
+# Extra flags appended to ci-go-app and ci-go-rest (for example
+# GO_TEST_EXTRA='-shuffle=on -count=2' in nightly-flake.yml).
+GO_TEST_EXTRA ?=
+
 # Every package except the sliced one. With SHARD=2/4, runs one slice of the
 # remaining packages; without SHARD, runs all of them.
 ci-go-rest:
-	scripts/go-test-shard --packages --exclude /internal/app $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m
+	scripts/go-test-shard --packages --exclude /internal/app $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
 
 # One slice of internal/app: make ci-go-app SHARD=2/4.
 ci-go-app:
-	scripts/go-test-shard $(GO_SLICED_PACKAGE) $(SHARD) $(GO_RACE_FLAGS) -json -timeout=30m
+	scripts/go-test-shard $(GO_SLICED_PACKAGE) $(SHARD) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
 
 # Lints scripts/go-test-shard and checks that its slices cover a package
 # exactly once.
@@ -190,10 +194,29 @@ test-interop:
 check-new-tests:
 	scripts/check-new-tests $(BASE)
 
+# Lighter repeat check for Go tests and Chromium scenarios added or changed
+# since BASE: -count=3 and --repeat-each=2 without scripts/under-load.
+check-new-tests-fast:
+	scripts/check-new-tests --fast $(BASE)
+
 # Lints scripts/check-new-tests and scripts/under-load and runs them against
 # throwaway repositories.
 test-check-new-tests:
 	scripts/check-new-tests.test.sh
+
+# Runs the local blast-radius pre-PR gate against BASE: vet, contract checks,
+# oasdiff, affected Go packages + direct reverse-dependents, affected Chromium
+# scenarios, and fast repeat tests on newly added or edited tests.
+pre-pr:
+	scripts/pre-pr "$(BASE)"
+
+# Lints scripts/pre-pr and runs it against throwaway repositories.
+test-pre-pr:
+	scripts/pre-pr.test.sh
+
+# Lints scripts/report-flakes and runs it against fixture logs and a mocked gh CLI.
+test-report-flakes:
+	scripts/report-flakes.test.sh
 
 # Runs the whole Go suite and every Chromium scenario once while every
 # processor core is kept busy (scripts/under-load), with few cores for each
@@ -284,7 +307,7 @@ ci-contract-checks:
 	$(MAKE) -j$(CONTRACT_JOBS) check-interop-scripts \
 		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
-		test-check-binary test-check-new-tests
+		test-check-binary test-check-new-tests test-pre-pr test-report-flakes
 	$(MAKE) check-openapi
 	$(MAKE) check-config-docs
 	npm --prefix web test

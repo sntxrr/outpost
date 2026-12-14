@@ -1,0 +1,1815 @@
+#!/usr/bin/env bash
+# Parses nightly Go (-json) and Playwright (--reporter=line,json) test reports
+# plus per-shard status metadata, then opens or updates deduplicated
+# "Flaky test: <key>" GitHub issues with strict per-run idempotency.
+#
+# Run with `scripts/report-flakes --help` for full CLI and artifact details.
+set -euo pipefail
+# Bash disables errexit inside $(...) unless inherit_errexit is on (bash 4.4+).
+shopt -s inherit_errexit 2>/dev/null || true
+
+die() {
+    printf 'report-flakes: %s\n' "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf 'report-flakes: warning: %s\n' "$*" >&2
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: scripts/report-flakes [options]
+
+Parses Go `-json` logs, Playwright JSON reports (`--reporter=line,json`), and
+per-shard status metadata to open or update deduplicated `Flaky test: <key>`
+GitHub issues (labeled `bug` and `needs-triage`).
+
+Input options (all repeatable):
+  --artifacts-dir <dir>       Scan directory recursively for shard status files
+                              (`status.json`, `*.status.json`), Go `-json` logs
+                              (`go-*.json`, `*.go.json`, `*.go-test.json`,
+                              `go-test.json`, `*.jsonl`), and Playwright JSON
+                              reports (`playwright*.json`, `e2e-*.json`,
+                              `*.playwright.json`).
+  --go-log <file>             Parse a Go `go test -json` log file directly.
+  --playwright-json <file>    Parse a Playwright JSON report file directly.
+  --shard-status <file>       Read a per-shard status JSON file directly.
+  --job-result <suite>=<res>  Record a CI job outcome (e.g. `e2e=failure`,
+                              `go-app=cancelled`) so a failed/cancelled job
+                              with no uploaded failure reports still emits an
+                              infrastructure failure item.
+  --expect-shards <suite>=<n> Expect shards `1/<n>`..`<n>/<n>` to report status
+                              for `<suite>`; any missing shard emits a
+                              slice-failure item.
+
+Run & GitHub options:
+  --run-id <id>               Workflow run ID for idempotency markers
+                              `<!-- flake-run:<run_id>:<key> -->`
+                              (default: $GITHUB_RUN_ID).
+  --run-url <url>             Workflow run URL (default: built from
+                              GITHUB_SERVER_URL/GITHUB_REPOSITORY/GITHUB_RUN_ID).
+  --repo <owner/name>         GitHub repository (default: $GITHUB_REPOSITORY;
+                              required unless --dry-run is set).
+  --sha <commit>              Commit SHA under test (default: $GITHUB_SHA).
+  --go-module <path>          Go module prefix trimmed from package import paths
+                              (default: read from go.mod; pass "" to disable).
+  --max-individual <n>        Maximum distinct failures filed individually
+                              before collapsing into one mass-failure summary
+                              issue (default: 10).
+  --dry-run                   Print planned issue/comment actions without
+                              creating or commenting on GitHub issues.
+  -h, --help                  Show this help text and exit.
+
+Shard status JSON format (`status.json` / `*.status.json`):
+  {
+    "suite": "e2e",
+    "shard": "3/10",
+    "status": "failure",
+    "exit_code": 1,
+    "report": "e2e-3.playwright.json",
+    "kind": "playwright",
+    "reason": "optional setup/timeout detail"
+  }
+EOF
+}
+
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+
+artifacts_dirs=()
+go_logs=()
+playwright_jsons=()
+shard_statuses=()
+job_results=()
+expect_shards=()
+
+run_id="${GITHUB_RUN_ID:-}"
+run_url=""
+repo="${GITHUB_REPOSITORY:-}"
+sha="${GITHUB_SHA:-}"
+go_module=""
+go_module_set=0
+max_individual=10
+dry_run=0
+
+require_arg() {
+    local opt=$1 count=$2
+    if ((count < 2)); then
+        printf 'report-flakes: %s requires a value\n' "$opt" >&2
+        usage
+        exit 2
+    fi
+}
+
+while (($# > 0)); do
+    case "$1" in
+        --artifacts-dir)
+            require_arg "$1" "$#"
+            artifacts_dirs+=("$2")
+            shift 2
+            ;;
+        --artifacts-dir=*)
+            artifacts_dirs+=("${1#--artifacts-dir=}")
+            shift
+            ;;
+        --go-log)
+            require_arg "$1" "$#"
+            go_logs+=("$2")
+            shift 2
+            ;;
+        --go-log=*)
+            go_logs+=("${1#--go-log=}")
+            shift
+            ;;
+        --playwright-json)
+            require_arg "$1" "$#"
+            playwright_jsons+=("$2")
+            shift 2
+            ;;
+        --playwright-json=*)
+            playwright_jsons+=("${1#--playwright-json=}")
+            shift
+            ;;
+        --shard-status)
+            require_arg "$1" "$#"
+            shard_statuses+=("$2")
+            shift 2
+            ;;
+        --shard-status=*)
+            shard_statuses+=("${1#--shard-status=}")
+            shift
+            ;;
+        --job-result)
+            require_arg "$1" "$#"
+            job_results+=("$2")
+            shift 2
+            ;;
+        --job-result=*)
+            job_results+=("${1#--job-result=}")
+            shift
+            ;;
+        --expect-shards)
+            require_arg "$1" "$#"
+            expect_shards+=("$2")
+            shift 2
+            ;;
+        --expect-shards=*)
+            expect_shards+=("${1#--expect-shards=}")
+            shift
+            ;;
+        --run-id)
+            require_arg "$1" "$#"
+            run_id=$2
+            shift 2
+            ;;
+        --run-id=*)
+            run_id=${1#--run-id=}
+            shift
+            ;;
+        --run-url)
+            require_arg "$1" "$#"
+            run_url=$2
+            shift 2
+            ;;
+        --run-url=*)
+            run_url=${1#--run-url=}
+            shift
+            ;;
+        --repo)
+            require_arg "$1" "$#"
+            repo=$2
+            shift 2
+            ;;
+        --repo=*)
+            repo=${1#--repo=}
+            shift
+            ;;
+        --sha)
+            require_arg "$1" "$#"
+            sha=$2
+            shift 2
+            ;;
+        --sha=*)
+            sha=${1#--sha=}
+            shift
+            ;;
+        --go-module)
+            require_arg "$1" "$#"
+            go_module=$2
+            go_module_set=1
+            shift 2
+            ;;
+        --go-module=*)
+            go_module=${1#--go-module=}
+            go_module_set=1
+            shift
+            ;;
+        --max-individual)
+            require_arg "$1" "$#"
+            max_individual=$2
+            shift 2
+            ;;
+        --max-individual=*)
+            max_individual=${1#--max-individual=}
+            shift
+            ;;
+        --dry-run)
+            dry_run=1
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            printf 'report-flakes: unknown option: %s\n' "$1" >&2
+            usage
+            exit 2
+            ;;
+        *)
+            printf 'report-flakes: unexpected positional argument: %s\n' "$1" >&2
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+if (($# > 0)); then
+    printf 'report-flakes: unexpected positional argument: %s\n' "$1" >&2
+    usage
+    exit 2
+fi
+
+if [[ -z $run_id ]]; then
+    die "--run-id (or GITHUB_RUN_ID) is required"
+fi
+if [[ $run_id =~ [[:space:]] ]] || [[ $run_id == *"-->"* ]] || [[ $run_id == *":"* ]]; then
+    die "invalid --run-id '$run_id' (must not contain whitespace, ':', or '-->')"
+fi
+
+if ! [[ $max_individual =~ ^[1-9][0-9]*$ ]]; then
+    die "--max-individual must be a positive integer, got '$max_individual'"
+fi
+
+if [[ -z $run_url && -n ${GITHUB_SERVER_URL:-} && -n $repo && -n $run_id ]]; then
+    run_url="${GITHUB_SERVER_URL%/}/${repo}/actions/runs/${run_id}"
+fi
+
+if ((dry_run == 0)) && [[ -z $repo ]]; then
+    die "--repo (or GITHUB_REPOSITORY) is required unless --dry-run is set"
+fi
+
+if [[ -n $repo ]] && ! [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+    die "invalid --repo '$repo' (expected owner/name)"
+fi
+
+if ((${#artifacts_dirs[@]} == 0 && ${#go_logs[@]} == 0 && ${#playwright_jsons[@]} == 0 && ${#shard_statuses[@]} == 0 && ${#job_results[@]} == 0 && ${#expect_shards[@]} == 0)); then
+    die "at least one input (--artifacts-dir, --go-log, --playwright-json, --shard-status, --job-result, or --expect-shards) is required"
+fi
+
+if ((${#artifacts_dirs[@]} > 0)); then
+    for d in "${artifacts_dirs[@]}"; do
+        [[ -d $d ]] || die "artifacts directory not found: $d"
+    done
+fi
+if ((${#go_logs[@]} > 0)); then
+    for f in "${go_logs[@]}"; do
+        [[ -f $f ]] || die "Go log file not found: $f"
+    done
+fi
+if ((${#playwright_jsons[@]} > 0)); then
+    for f in "${playwright_jsons[@]}"; do
+        [[ -f $f ]] || die "Playwright JSON file not found: $f"
+    done
+fi
+if ((${#shard_statuses[@]} > 0)); then
+    for f in "${shard_statuses[@]}"; do
+        [[ -f $f ]] || die "shard status file not found: $f"
+    done
+fi
+
+if ((go_module_set == 0)); then
+    script_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+    gomod_path=""
+    if [[ -f go.mod ]]; then
+        gomod_path="go.mod"
+    elif [[ -f "$script_root/go.mod" ]]; then
+        gomod_path="$script_root/go.mod"
+    fi
+    if [[ -n $gomod_path ]]; then
+        go_module=$(awk '/^[[:space:]]*module[[:space:]]+/ { gsub(/"/, "", $2); print $2; exit }' "$gomod_path")
+    fi
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/report-flakes.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+
+# Phase 1: Parse Go logs, Playwright JSON reports, and shard/job status into a
+# normalized plan JSON file.
+py_args=(
+    --out "$tmp/plan.json"
+    --run-id "$run_id"
+    --run-url "$run_url"
+    --sha "$sha"
+    --go-module "$go_module"
+    --max-individual "$max_individual"
+)
+if ((${#artifacts_dirs[@]} > 0)); then
+    for d in "${artifacts_dirs[@]}"; do py_args+=(--artifacts-dir "$d"); done
+fi
+if ((${#go_logs[@]} > 0)); then
+    for f in "${go_logs[@]}"; do py_args+=(--go-log "$f"); done
+fi
+if ((${#playwright_jsons[@]} > 0)); then
+    for f in "${playwright_jsons[@]}"; do py_args+=(--playwright-json "$f"); done
+fi
+if ((${#shard_statuses[@]} > 0)); then
+    for f in "${shard_statuses[@]}"; do py_args+=(--shard-status "$f"); done
+fi
+if ((${#job_results[@]} > 0)); then
+    for j in "${job_results[@]}"; do py_args+=(--job-result "$j"); done
+fi
+if ((${#expect_shards[@]} > 0)); then
+    for e in "${expect_shards[@]}"; do py_args+=(--expect-shards "$e"); done
+fi
+
+python3 -I - "${py_args[@]}" <<'PY'
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import OrderedDict
+
+TITLE_PREFIX = "Flaky test: "
+MAX_TITLE_LEN = 256
+MAX_OUTPUT_LINES = 250
+MAX_OUTPUT_CHARS = 32000
+MAX_MASS_ROWS = 150
+MASS_KEY = "nightly-mass-failure"
+MASS_TITLE = "Flaky test: nightly mass failure"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+SEED_RE = re.compile(r"^-test\.shuffle\s+(\d+)\s*$")
+LINE_COL_SUFFIX_RE = re.compile(r":\d+(?::\d+)?$")
+TIMEOUT_HEADER_RE = re.compile(r"^panic:\s+test timed out\b")
+TIMEOUT_TEST_LINE_RE = re.compile(r"^\s+(\S+)\s+\([^)]+\)\s*$")
+CRASH_OUTPUT_RE = re.compile(r"(?:^|\n)(?:panic:|fatal error:)", re.MULTILINE)
+
+FAILED_STATUSES = {
+    "failure",
+    "failed",
+    "error",
+    "timeout",
+    "timed_out",
+    "timedout",
+    "cancelled",
+    "canceled",
+}
+SUCCESS_STATUSES = {"success", "passed", "ok", "skipped"}
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def tail_output(text: str) -> tuple[str, bool]:
+    text = strip_ansi(text)
+    if not text:
+        return "", False
+    cut = False
+    lines = text.splitlines(keepends=True)
+    if len(lines) > MAX_OUTPUT_LINES:
+        lines = lines[-MAX_OUTPUT_LINES:]
+        cut = True
+    out = "".join(lines)
+    if len(out) > MAX_OUTPUT_CHARS:
+        out = out[-MAX_OUTPUT_CHARS:]
+        nl = out.find("\n")
+        if nl >= 0:
+            out = out[nl + 1 :]
+        cut = True
+    return out.rstrip("\n"), cut
+
+
+def code_fence(text: str) -> str:
+    longest = 0
+    run = 0
+    for ch in text:
+        if ch == "`":
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 0
+    return "`" * max(3, longest + 1)
+
+
+def sanitize_marker_key(key: str) -> str:
+    return key.replace("-->", "--\\>")
+
+
+def make_marker(run_id: str, key: str) -> str:
+    return f"<!-- flake-run:{run_id}:{sanitize_marker_key(key)} -->"
+
+
+def make_title(key: str) -> str:
+    raw = TITLE_PREFIX + key
+    if len(raw) <= MAX_TITLE_LEN:
+        return raw
+    return raw[: MAX_TITLE_LEN - 1] + "…"
+
+
+def short_go_pkg(pkg: str, go_module: str) -> str:
+    if not go_module:
+        return pkg
+    if pkg == go_module:
+        return "."
+    prefix = go_module.rstrip("/") + "/"
+    if pkg.startswith(prefix):
+        return pkg[len(prefix) :]
+    return pkg
+
+
+def go_test_pattern(short_pkg: str, full_pkg: str) -> str:
+    if short_pkg == full_pkg:
+        return full_pkg
+    if short_pkg == ".":
+        return "."
+    return "./" + short_pkg.lstrip("./")
+
+
+def normalize_e2e_file(raw_file: str) -> str:
+    p = raw_file.replace("\\", "/").strip()
+    p = LINE_COL_SUFFIX_RE.sub("", p)
+    marker = "/web/e2e/"
+    idx = p.find(marker)
+    if idx != -1:
+        return p[idx + 1 :]
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
+    if p.startswith("web/e2e/"):
+        return p
+    if p.startswith("e2e/"):
+        return "web/" + p
+    return "web/e2e/" + p
+
+
+def is_file_title(title: str, raw_file: str) -> bool:
+    if not raw_file:
+        return False
+    norm_t = title.replace("\\", "/").strip()
+    while norm_t.startswith("./"):
+        norm_t = norm_t[2:]
+    norm_f = raw_file.replace("\\", "/").strip()
+    while norm_f.startswith("./"):
+        norm_f = norm_f[2:]
+    return (
+        norm_t == norm_f
+        or norm_t == os.path.basename(norm_f)
+        or norm_t == normalize_e2e_file(norm_f)
+    )
+
+
+def leaf_subtests(subtests: set[str]) -> list[str]:
+    ordered = sorted(subtests)
+    leaves = []
+    for sub in ordered:
+        prefix = sub + "/"
+        if any(other.startswith(prefix) for other in ordered):
+            continue
+        leaves.append(sub)
+    return leaves
+
+
+def classify_failure(item: dict) -> tuple[str, str]:
+    kind = item["kind"]
+    failed = item["failed"]
+    runs = item["runs"]
+    saw_pass = item.get("saw_pass", False)
+    crashed = item.get("crashed", False)
+    if kind == "infra":
+        return "infra", "Shard/slice failure (no test report)"
+    if kind == "go-package":
+        return "package", "Package-level failure (panic, timeout, or build error)"
+    if runs >= 2 and failed >= runs and not saw_pass:
+        return "regression", f"Likely real regression on `main` (failed {failed}/{runs} repeats)"
+    if crashed and not saw_pass:
+        return (
+            "regression",
+            f"Likely real regression on `main` (aborted package via panic/timeout on run {failed}/{max(runs, 1)})",
+        )
+    if runs >= 2 and (failed < runs or saw_pass):
+        return "flake", f"Intermittent flake (failed {failed}/{runs} repeats)"
+    if saw_pass:
+        return "flake", "Intermittent flake (passed on retry)"
+    return "single_run", f"Failed {failed}/{max(runs, 1)} run"
+
+
+def format_item_details(item: dict, *, run_id: str, run_url: str, sha: str, is_comment: bool) -> str:
+    classification, class_label = classify_failure(item)
+    lines: list[str] = []
+
+    if is_comment:
+        if classification == "regression":
+            if item.get("crashed") and item["runs"] < 2:
+                lines.append(
+                    "Aborted the test binary via panic/timeout again in nightly run — **likely real regression on `main`**."
+                )
+            else:
+                lines.append(
+                    f"Failed all {item['failed']}/{item['runs']} repeats again in nightly run — **likely real regression on `main`**."
+                )
+        elif classification == "infra":
+            lines.append("Shard/slice failed again in nightly run without a test report.")
+        elif classification == "package":
+            lines.append("Package failed again outside any individual test in nightly run.")
+        else:
+            lines.append("Failed again in nightly run.")
+        lines.append("")
+    else:
+        if classification == "regression":
+            if item.get("crashed") and item["runs"] < 2:
+                lines.append(
+                    "> **Likely real regression on `main`:** Aborted the test binary via panic/timeout before remaining repeats could finish."
+                )
+            else:
+                lines.append(
+                    f"> **Likely real regression on `main`:** Failed all {item['failed']}/{item['runs']} repeats (not an intermittent flake)."
+                )
+            lines.append("")
+
+    suite_label = {
+        "go-test": "Go",
+        "go-package": "Go (package-level)",
+        "playwright": "Playwright E2E",
+        "infra": "Infrastructure / Shard",
+    }.get(item["kind"], item["kind"])
+
+    lines.append(f"- **Key:** `{item['key']}`")
+    lines.append(f"- **Suite:** {suite_label}")
+    lines.append(f"- **Classification:** {class_label}")
+
+    if item["kind"] in ("go-test", "playwright") and item["runs"] > 0:
+        lines.append(f"- **Repeat result:** {item['failed']}/{item['runs']} failed")
+    if item.get("subtests"):
+        sub_list = ", ".join(f"`{s}`" for s in item["subtests"])
+        lines.append(f"- **Failing subtests:** {sub_list}")
+    if item.get("seeds"):
+        seed_list = ", ".join(f"`{s}`" for s in item["seeds"])
+        lines.append(f"- **Shuffle seed:** {seed_list}")
+    if item.get("shards"):
+        shard_list = ", ".join(f"`{s}`" for s in item["shards"])
+        lines.append(f"- **Shard:** {shard_list}")
+    if item.get("reason"):
+        lines.append(f"- **Reason:** {item['reason']}")
+    if sha:
+        lines.append(f"- **Commit:** `{sha}`")
+    if run_url:
+        lines.append(f"- **Run:** {run_url}")
+
+    if item["kind"] == "go-test":
+        pat = go_test_pattern(item["short_pkg"], item["full_pkg"])
+        seed = item["seeds"][0] if item.get("seeds") else "on"
+        test_name = item["test"]
+        lines.append(
+            f"- **Reproduce:** `go test -race -count=20 -shuffle={seed} -run '^{test_name}$' {pat}`"
+        )
+    elif item["kind"] == "go-package":
+        pat = go_test_pattern(item["short_pkg"], item["full_pkg"])
+        seed = item["seeds"][0] if item.get("seeds") else "on"
+        lines.append(f"- **Reproduce:** `go test -race -count=2 -shuffle={seed} {pat}`")
+    elif item["kind"] == "playwright" and item.get("spec_file"):
+        spec_arg = item["spec_file"]
+        if spec_arg.startswith("web/"):
+            spec_arg = spec_arg[len("web/") :]
+        lines.append(
+            f"- **Reproduce:** `npm --prefix web run test:e2e -- --repeat-each=3 --retries=0 {spec_arg}`"
+        )
+
+    raw_out = item.get("output", "")
+    out, cut = tail_output(raw_out)
+    if out:
+        summary = "Failure output (last lines)" if cut else "Failure output"
+        fence = code_fence(out)
+        lines.append("")
+        lines.append(f"<details><summary>{summary}</summary>")
+        lines.append("")
+        lines.append(f"{fence}text")
+        lines.append(out)
+        lines.append(fence)
+        lines.append("")
+        lines.append("</details>")
+
+    lines.append("")
+    lines.append(make_marker(run_id, item["key"]))
+    return "\n".join(lines) + "\n"
+
+
+def format_mass_failure_body(
+    items: list[dict], *, max_individual: int, run_id: str, run_url: str, sha: str, is_comment: bool
+) -> str:
+    regressions = 0
+    flakes = 0
+    other = 0
+    for it in items:
+        cls, _ = classify_failure(it)
+        if cls == "regression":
+            regressions += 1
+        elif cls == "flake":
+            flakes += 1
+        else:
+            other += 1
+
+    lines: list[str] = []
+    if is_comment:
+        lines.append(
+            f"Nightly run hit **{len(items)} distinct failures** (threshold: {max_individual}), so individual issues were suppressed."
+        )
+    else:
+        lines.append(
+            f"> **Mass-failure spam guard triggered:** {len(items)} distinct failures occurred in a single run (threshold: {max_individual}). Filing one summary issue instead of {len(items)} individual issues."
+        )
+    lines.append("")
+    lines.append(f"- **Total distinct failures:** {len(items)}")
+    lines.append(f"- **Likely real regressions (`N/N`):** {regressions}")
+    lines.append(f"- **Intermittent flakes (`k/N`):** {flakes}")
+    if other:
+        lines.append(f"- **Package / single-run / shard failures:** {other}")
+    if sha:
+        lines.append(f"- **Commit:** `{sha}`")
+    if run_url:
+        lines.append(f"- **Run:** {run_url}")
+    lines.append("")
+    lines.append("| Key | Suite | Result | Classification | Details |")
+    lines.append("| --- | --- | --- | --- | --- |")
+
+    for it in items[:MAX_MASS_ROWS]:
+        cls, _ = classify_failure(it)
+        key_esc = it["key"].replace("|", "\\|")
+        suite_short = {
+            "go-test": "Go",
+            "go-package": "Go pkg",
+            "playwright": "E2E",
+            "infra": "Infra",
+        }.get(it["kind"], it["kind"])
+        if it["kind"] in ("go-test", "playwright") and it["runs"] > 0:
+            res = f"{it['failed']}/{it['runs']}"
+        else:
+            res = "failed"
+        cls_short = {
+            "regression": "Likely regression",
+            "flake": "Intermittent flake",
+            "package": "Package failure",
+            "infra": "Shard failure",
+            "single_run": "1/1 failure",
+        }.get(cls, cls)
+        details_parts = []
+        if it.get("seeds"):
+            details_parts.append("seed=" + ",".join(it["seeds"]))
+        if it.get("subtests"):
+            details_parts.append("subtests=" + ",".join(it["subtests"][:3]))
+        if it.get("shards"):
+            details_parts.append("shard=" + ",".join(it["shards"][:2]))
+        if it.get("reason"):
+            details_parts.append(it["reason"])
+        details = "; ".join(details_parts).replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| `{key_esc}` | {suite_short} | {res} | {cls_short} | {details} |")
+
+    if len(items) > MAX_MASS_ROWS:
+        lines.append("")
+        lines.append(
+            f"... and {len(items) - MAX_MASS_ROWS} additional failures not listed here; inspect the workflow artifacts."
+        )
+
+    lines.append("")
+    lines.append(make_marker(run_id, MASS_KEY))
+    return "\n".join(lines) + "\n"
+
+
+def extract_timeout_running_tests(text: str) -> list[str]:
+    """Parse Go's `panic: test timed out ... running tests:` block into top-level test names."""
+    lines = text.splitlines()
+    found: list[str] = []
+    seen: set[str] = set()
+    i = 0
+    while i < len(lines):
+        if TIMEOUT_HEADER_RE.match(lines[i].strip()):
+            j = i + 1
+            while j < len(lines) and lines[j].strip() != "running tests:":
+                if lines[j].strip().startswith("goroutine "):
+                    break
+                j += 1
+            if j < len(lines) and lines[j].strip() == "running tests:":
+                j += 1
+                while j < len(lines):
+                    raw = lines[j]
+                    if not raw.strip():
+                        break
+                    m = TIMEOUT_TEST_LINE_RE.match(raw)
+                    if not m:
+                        break
+                    top = m.group(1).split("/", 1)[0]
+                    if top and top not in seen:
+                        seen.add(top)
+                        found.append(top)
+                    j += 1
+            i = j
+        else:
+            i += 1
+    return found
+
+
+def parse_go_log(path: str, go_module: str, shard_label: str, shard_failed: bool) -> dict:
+    """Parse a single Go `-json` log file independently."""
+    started_pkgs: set[str] = set()
+    finished_pkgs: set[str] = set()
+    active: dict[str, set[str]] = {}
+    paused: dict[str, set[str]] = {}
+    runs: dict[tuple[str, str], int] = {}
+    failed: dict[tuple[str, str], int] = {}
+    saw_pass: dict[tuple[str, str], bool] = {}
+    crashed_tests: dict[tuple[str, str], bool] = {}
+    current_out: dict[tuple[str, str], list[str]] = {}
+    first_fail_out: dict[tuple[str, str], str] = {}
+    failing_subtests: dict[tuple[str, str], set[str]] = {}
+    pkg_out: dict[str, list[str]] = {}
+    build_out: dict[str, list[str]] = {}
+    seeds: dict[str, str] = {}
+    blamed_pkgs: set[str] = set()
+    pkg_panicked_test: set[str] = set()
+    pkg_failures_order: list[str] = []
+    build_failed_pkgs: list[str] = []
+    test_order: list[tuple[str, str]] = []
+    raw_non_json: list[str] = []
+    json_events = 0
+
+    def record_test_fail(
+        pkg: str, top: str, *, extra_pkg_out: bool = False, extra_text: str = "", crashed: bool = False
+    ) -> None:
+        k = (pkg, top)
+        out_text = "".join(current_out.get(k, []))
+        if extra_text and extra_text not in out_text:
+            out_text = (out_text + "\n" + extra_text).strip()
+        if extra_pkg_out:
+            p_text = "".join(pkg_out.get(pkg, []))
+            if p_text and p_text not in out_text:
+                out_text = (out_text + "\n" + p_text).strip()
+        if k not in failed:
+            test_order.append(k)
+            failed[k] = 0
+            first_fail_out[k] = out_text
+        failed[k] += 1
+        if crashed or bool(CRASH_OUTPUT_RE.search(out_text)):
+            crashed_tests[k] = True
+        blamed_pkgs.add(pkg)
+
+    def record_pkg_fail(pkg: str) -> None:
+        if pkg not in blamed_pkgs:
+            blamed_pkgs.add(pkg)
+            pkg_failures_order.append(pkg)
+
+    def resolve_pkg_abort(pkg: str) -> None:
+        act = active.pop(pkg, set())
+        pau = paused.pop(pkg, set())
+
+        # Check package output and in-flight test outputs for Go's timeout list.
+        timeout_sources: list[str] = ["".join(pkg_out.get(pkg, []))]
+        for name in sorted(act | pau):
+            timeout_sources.append("".join(current_out.get((pkg, name), [])))
+        timeout_blob = "\n".join(s for s in timeout_sources if s)
+        timeout_tests = extract_timeout_running_tests(timeout_blob)
+        if timeout_tests:
+            for name in timeout_tests:
+                record_test_fail(
+                    pkg,
+                    name,
+                    extra_pkg_out=True,
+                    extra_text=timeout_blob if not current_out.get((pkg, name)) else "",
+                    crashed=True,
+                )
+            return
+
+        # If a test already emitted its own fail event after panicking, do not
+        # blame innocent parallel tests that happened to be running or paused.
+        if pkg in pkg_panicked_test:
+            return
+
+        # Otherwise blame only actively running (non-paused) tests.
+        if act:
+            for name in sorted(act):
+                record_test_fail(pkg, name, extra_pkg_out=True, crashed=True)
+            return
+
+        record_pkg_fail(pkg)
+
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                ev = json.loads(stripped)
+            except json.JSONDecodeError:
+                raw_non_json.append(line)
+                continue
+            if not isinstance(ev, dict):
+                raw_non_json.append(line)
+                continue
+
+            json_events += 1
+            action = ev.get("Action") or ""
+            pkg = ev.get("Package") or ""
+            test_name = ev.get("Test") or ""
+            output = ev.get("Output") or ""
+
+            if action == "build-output":
+                imp = (ev.get("ImportPath") or "").split(" ", 1)[0]
+                if imp:
+                    build_out.setdefault(imp, []).append(output)
+                continue
+
+            if action == "build-fail":
+                imp = (ev.get("ImportPath") or "").split(" ", 1)[0]
+                if imp and imp not in build_failed_pkgs:
+                    build_failed_pkgs.append(imp)
+                continue
+
+            if not pkg:
+                continue
+
+            top = test_name.split("/", 1)[0] if test_name else ""
+            is_top = bool(test_name) and test_name == top
+            k = (pkg, top)
+
+            if action == "start":
+                started_pkgs.add(pkg)
+            elif action == "output":
+                if not test_name:
+                    m = SEED_RE.match(output.strip())
+                    if m:
+                        seeds[pkg] = m.group(1)
+                    pkg_out.setdefault(pkg, []).append(output)
+                else:
+                    current_out.setdefault(k, []).append(output)
+            elif action == "run":
+                started_pkgs.add(pkg)
+                if is_top:
+                    runs[k] = runs.get(k, 0) + 1
+                    current_out[k] = []
+                    paused.get(pkg, set()).discard(top)
+                    active.setdefault(pkg, set()).add(top)
+            elif action == "pause":
+                if is_top:
+                    active.get(pkg, set()).discard(top)
+                    paused.setdefault(pkg, set()).add(top)
+            elif action == "cont":
+                if is_top:
+                    paused.get(pkg, set()).discard(top)
+                    active.setdefault(pkg, set()).add(top)
+            elif action in ("pass", "skip"):
+                if is_top:
+                    active.get(pkg, set()).discard(top)
+                    paused.get(pkg, set()).discard(top)
+                    if action == "pass":
+                        saw_pass[k] = True
+                elif not test_name:
+                    finished_pkgs.add(pkg)
+                    active.pop(pkg, None)
+                    paused.pop(pkg, None)
+            elif action == "fail":
+                if is_top:
+                    active.get(pkg, set()).discard(top)
+                    paused.get(pkg, set()).discard(top)
+                    out_snapshot = "".join(current_out.get(k, []))
+                    is_crash = bool(CRASH_OUTPUT_RE.search(out_snapshot))
+                    if is_crash:
+                        pkg_panicked_test.add(pkg)
+                    record_test_fail(pkg, top, crashed=is_crash)
+                elif test_name:
+                    sub = test_name.split("/", 1)[1]
+                    failing_subtests.setdefault(k, set()).add(sub)
+                else:
+                    finished_pkgs.add(pkg)
+                    failed_build = (ev.get("FailedBuild") or "").split(" ", 1)[0]
+                    if failed_build and not pkg_out.get(pkg) and build_out.get(failed_build):
+                        pkg_out.setdefault(pkg, []).extend(build_out[failed_build])
+                    resolve_pkg_abort(pkg)
+
+    # Handle build-fail packages that did not emit a separate package fail event.
+    for imp in build_failed_pkgs:
+        if imp not in blamed_pkgs:
+            if not pkg_out.get(imp) and build_out.get(imp):
+                pkg_out.setdefault(imp, []).extend(build_out[imp])
+            record_pkg_fail(imp)
+
+    # Handle packages that started and never emitted pass/fail/skip (e.g. SIGKILL / truncated log).
+    for pkg in sorted(started_pkgs - finished_pkgs):
+        act = active.get(pkg, set())
+        p_text = "".join(pkg_out.get(pkg, []))
+        if act or shard_failed or "panic:" in p_text or "DATA RACE" in p_text or "FAIL\t" in p_text:
+            resolve_pkg_abort(pkg)
+
+    items: list[dict] = []
+    # Package-level failures first so they are never hidden behind test noise.
+    for pkg in pkg_failures_order:
+        sp = short_go_pkg(pkg, go_module)
+        out_text = "".join(pkg_out.get(pkg, [])) or "".join(build_out.get(pkg, []))
+        items.append(
+            {
+                "kind": "go-package",
+                "key": f"{sp} (package)",
+                "full_pkg": pkg,
+                "short_pkg": sp,
+                "test": "",
+                "failed": 1,
+                "runs": 1,
+                "saw_pass": False,
+                "crashed": True,
+                "seeds": [seeds[pkg]] if pkg in seeds else [],
+                "subtests": [],
+                "shards": [shard_label] if shard_label else [],
+                "output": out_text,
+            }
+        )
+
+    for k in test_order:
+        pkg, top = k
+        sp = short_go_pkg(pkg, go_module)
+        total_runs = max(runs.get(k, 0), failed[k])
+        items.append(
+            {
+                "kind": "go-test",
+                "key": f"{sp}.{top}",
+                "full_pkg": pkg,
+                "short_pkg": sp,
+                "test": top,
+                "failed": failed[k],
+                "runs": total_runs,
+                "saw_pass": saw_pass.get(k, False),
+                "crashed": crashed_tests.get(k, False),
+                "seeds": [seeds[pkg]] if pkg in seeds else [],
+                "subtests": leaf_subtests(failing_subtests.get(k, set())),
+                "shards": [shard_label] if shard_label else [],
+                "output": first_fail_out.get(k, ""),
+            }
+        )
+
+    return {
+        "items": items,
+        "json_events": json_events,
+        "raw_non_json": "".join(raw_non_json),
+    }
+
+
+def extract_pw_error(result: dict) -> str:
+    parts: list[str] = []
+    errors = result.get("errors")
+    if isinstance(errors, list) and errors:
+        for err in errors:
+            if not isinstance(err, dict):
+                continue
+            chunk = err.get("stack") or err.get("message") or ""
+            snippet = err.get("snippet") or ""
+            if chunk:
+                parts.append(chunk)
+            if snippet and snippet not in chunk:
+                parts.append(snippet)
+    elif isinstance(result.get("error"), dict):
+        err = result["error"]
+        chunk = err.get("stack") or err.get("message") or ""
+        snippet = err.get("snippet") or ""
+        if chunk:
+            parts.append(chunk)
+        if snippet and snippet not in chunk:
+            parts.append(snippet)
+
+    status = result.get("status")
+    if not parts and status:
+        parts.append(f"Test ended with status: {status}")
+
+    stderr_chunks = []
+    for entry in result.get("stderr") or []:
+        if isinstance(entry, dict) and entry.get("text"):
+            stderr_chunks.append(entry["text"])
+        elif isinstance(entry, str):
+            stderr_chunks.append(entry)
+    if stderr_chunks:
+        parts.append("--- stderr ---\n" + "".join(stderr_chunks))
+
+    return "\n".join(p for p in parts if p)
+
+
+def parse_playwright_json(path: str, shard_label: str, infra_key_hint: str = "") -> dict:
+    """Parse a Playwright `--reporter=line,json` report."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return {"items": [], "parse_error": f"could not read Playwright report: {exc}", "had_interrupted": False}
+
+    if not raw.strip():
+        return {"items": [], "parse_error": "Playwright JSON report is empty", "had_interrupted": False}
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return {"items": [], "parse_error": f"malformed Playwright JSON report: {exc}", "had_interrupted": False}
+
+    if not isinstance(data, dict):
+        return {"items": [], "parse_error": "Playwright JSON report root is not an object", "had_interrupted": False}
+
+    stats_by_key: OrderedDict[str, dict] = OrderedDict()
+    had_interrupted = False
+
+    def walk_suite(suite: dict, inherited_file: str, describes: list[str]) -> None:
+        nonlocal had_interrupted
+        if not isinstance(suite, dict):
+            return
+        raw_file = suite.get("file") or inherited_file or ""
+        title = (suite.get("title") or "").strip()
+        next_describes = list(describes)
+        if title and raw_file and not is_file_title(title, raw_file):
+            next_describes.append(title)
+
+        for spec in suite.get("specs") or []:
+            if not isinstance(spec, dict):
+                continue
+            spec_file = spec.get("file") or raw_file
+            spec_title = (spec.get("title") or "").strip()
+            if not spec_title:
+                continue
+            norm_file = normalize_e2e_file(spec_file) if spec_file else "web/e2e/unknown"
+            key_parts = [norm_file] + next_describes + [spec_title]
+            key = " › ".join(key_parts)
+
+            entry = stats_by_key.get(key)
+            if entry is None:
+                entry = {
+                    "kind": "playwright",
+                    "key": key,
+                    "spec_file": norm_file,
+                    "failed": 0,
+                    "runs": 0,
+                    "saw_pass": False,
+                    "shards": [shard_label] if shard_label else [],
+                    "output": "",
+                }
+                stats_by_key[key] = entry
+
+            tests = spec.get("tests") or []
+            if not tests and spec.get("ok") is False:
+                entry["runs"] += 1
+                entry["failed"] += 1
+                continue
+
+            for test in tests:
+                if not isinstance(test, dict):
+                    continue
+                t_status = (test.get("status") or "").strip()
+                results = [r for r in (test.get("results") or []) if isinstance(r, dict)]
+
+                if t_status == "skipped" or (
+                    results and all(r.get("status") == "skipped" for r in results)
+                ):
+                    continue
+
+                # Interrupted results happen when the shard is cancelled or hits
+                # global timeout; do not blame innocent in-flight tests as flakes.
+                real_fail_results = [
+                    r for r in results if r.get("status") in ("failed", "timedOut")
+                ]
+                interrupted_results = [r for r in results if r.get("status") == "interrupted"]
+                if interrupted_results and not real_fail_results:
+                    had_interrupted = True
+                    continue
+
+                if t_status == "expected":
+                    entry["runs"] += 1
+                    entry["saw_pass"] = True
+                elif t_status == "flaky":
+                    entry["runs"] += 1
+                    entry["failed"] += 1
+                    entry["saw_pass"] = True
+                    if not entry["output"] and real_fail_results:
+                        entry["output"] = extract_pw_error(real_fail_results[0])
+                elif t_status == "unexpected":
+                    entry["runs"] += 1
+                    entry["failed"] += 1
+                    if not entry["output"]:
+                        if real_fail_results:
+                            entry["output"] = extract_pw_error(real_fail_results[0])
+                        elif results:
+                            entry["output"] = extract_pw_error(results[-1])
+                else:
+                    # Fallback when test.status is absent in synthetic/minimal JSON.
+                    if results:
+                        entry["runs"] += 1
+                        passed_results = [r for r in results if r.get("status") == "passed"]
+                        if passed_results:
+                            entry["saw_pass"] = True
+                        if real_fail_results:
+                            entry["failed"] += 1
+                            if not entry["output"]:
+                                entry["output"] = extract_pw_error(real_fail_results[0])
+                    elif spec.get("ok") is False:
+                        entry["runs"] += 1
+                        entry["failed"] += 1
+
+        for child in suite.get("suites") or []:
+            walk_suite(child, raw_file, next_describes)
+
+    for top_suite in data.get("suites") or []:
+        walk_suite(top_suite, "", [])
+
+    items = [entry for entry in stats_by_key.values() if entry["failed"] > 0]
+
+    # Top-level Playwright errors (e.g. globalSetup or config crash).
+    top_errors = [e for e in (data.get("errors") or []) if isinstance(e, dict)]
+    if top_errors:
+        err_chunks = []
+        for err in top_errors:
+            chunk = err.get("stack") or err.get("message") or json.dumps(err)
+            err_chunks.append(chunk)
+        infra_key = infra_key_hint or "infra/e2e/global-error"
+        items.append(
+            {
+                "kind": "infra",
+                "key": infra_key,
+                "failed": 1,
+                "runs": 1,
+                "saw_pass": False,
+                "shards": [shard_label] if shard_label else [],
+                "reason": "Playwright top-level/global error",
+                "output": "\n\n".join(err_chunks),
+            }
+        )
+
+    return {"items": items, "parse_error": "", "had_interrupted": had_interrupted}
+
+
+def infer_report_kind(suite: str, path: str) -> str:
+    s = suite.lower()
+    base = os.path.basename(path).lower()
+    if s.startswith("go") or base.endswith(".jsonl") or base.endswith(".go.json") or base.endswith(".go-test.json") or base == "go-test.json" or base.startswith("go-"):
+        return "go"
+    if s.startswith("e2e") or "playwright" in s or "playwright" in base or base.startswith("e2e-"):
+        return "playwright"
+    return "go"
+
+
+def classify_artifact_file(path: str) -> str:
+    base = os.path.basename(path).lower()
+    if base == "status.json" or base.endswith(".status.json"):
+        return "status"
+    if (
+        base == "go-test.json"
+        or base.endswith(".go.json")
+        or base.endswith(".go-test.json")
+        or base.endswith(".jsonl")
+        or (base.startswith("go-") and base.endswith(".json"))
+    ):
+        return "go"
+    if (
+        base == "playwright.json"
+        or base == "playwright-report.json"
+        or base.endswith(".playwright.json")
+        or (base.startswith("playwright") and base.endswith(".json"))
+        or (base.startswith("e2e-") and base.endswith(".json"))
+    ):
+        return "playwright"
+    return ""
+
+
+def merge_item(by_key: OrderedDict[str, dict], item: dict) -> None:
+    key = item["key"]
+    existing = by_key.get(key)
+    if existing is None:
+        by_key[key] = dict(item)
+        return
+    existing["failed"] += item["failed"]
+    existing["runs"] += item["runs"]
+    existing["saw_pass"] = existing.get("saw_pass", False) or item.get("saw_pass", False)
+    existing["crashed"] = existing.get("crashed", False) or item.get("crashed", False)
+    for field in ("seeds", "subtests", "shards"):
+        if field in item:
+            cur = existing.setdefault(field, [])
+            for val in item[field]:
+                if val and val not in cur:
+                    cur.append(val)
+    if not existing.get("output") and item.get("output"):
+        existing["output"] = item["output"]
+    if not existing.get("reason") and item.get("reason"):
+        existing["reason"] = item["reason"]
+
+
+def parse_exit_code(val) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r"-?[0-9]+", s):
+            return int(s)
+    return None
+
+
+def shard_failed_from_status(data: dict) -> tuple[bool, str]:
+    status_raw = str(data.get("status", "")).strip()
+    status_low = status_raw.lower()
+    exit_code = parse_exit_code(data.get("exit_code"))
+    has_bad_exit = exit_code is not None and exit_code != 0
+
+    if status_low in FAILED_STATUSES:
+        detail = f"status={status_raw}"
+        if has_bad_exit:
+            detail += f", exit_code={exit_code}"
+        return True, detail
+    if has_bad_exit:
+        return True, f"exit_code={exit_code}"
+    if status_low and status_low not in SUCCESS_STATUSES:
+        return True, f"status={status_raw}"
+    return False, ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--run-id", required=True)
+    ap.add_argument("--run-url", default="")
+    ap.add_argument("--sha", default="")
+    ap.add_argument("--go-module", default="")
+    ap.add_argument("--max-individual", type=int, default=10)
+    ap.add_argument("--artifacts-dir", action="append", default=[])
+    ap.add_argument("--go-log", action="append", default=[])
+    ap.add_argument("--playwright-json", action="append", default=[])
+    ap.add_argument("--shard-status", action="append", default=[])
+    ap.add_argument("--job-result", action="append", default=[])
+    ap.add_argument("--expect-shards", action="append", default=[])
+    args = ap.parse_args()
+
+    discovered_status: list[str] = list(args.shard_status)
+    discovered_go: list[str] = list(args.go_log)
+    discovered_pw: list[str] = list(args.playwright_json)
+
+    for root_dir in args.artifacts_dir:
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                full = os.path.join(dirpath, fname)
+                kind = classify_artifact_file(full)
+                if kind == "status":
+                    discovered_status.append(full)
+                elif kind == "go":
+                    discovered_go.append(full)
+                elif kind == "playwright":
+                    discovered_pw.append(full)
+
+    # Deduplicate input paths by realpath while preserving order.
+    def dedup_paths(paths: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for p in paths:
+            rp = os.path.realpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                out.append(p)
+        return out
+
+    discovered_status = dedup_paths(discovered_status)
+    discovered_go = dedup_paths(discovered_go)
+    discovered_pw = dedup_paths(discovered_pw)
+
+    by_key: OrderedDict[str, dict] = OrderedDict()
+    consumed_reports: set[str] = set()
+    suites_with_failures: set[str] = set()
+    reported_shards: dict[str, set[str]] = {}
+
+    def note_suite_failure(suite_name: str) -> None:
+        if suite_name:
+            suites_with_failures.add(suite_name.lower())
+
+    # 1. Process shard status files first so reports are tied to their shard.
+    for status_path in discovered_status:
+        parent_dir = os.path.dirname(status_path) or "."
+        parent_name = os.path.basename(os.path.abspath(parent_dir))
+        try:
+            with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
+                sdata = json.load(fh)
+            if not isinstance(sdata, dict):
+                raise ValueError("status JSON root is not an object")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            key = f"infra/{parent_name}/status"
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": key,
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [parent_name],
+                    "reason": f"Malformed shard status file ({os.path.basename(status_path)}): {exc}",
+                    "output": "",
+                },
+            )
+            continue
+
+        suite = str(sdata.get("suite") or parent_name).strip()
+        shard = str(sdata.get("shard") or "").strip()
+        shard_label = f"{suite} {shard}".strip() if shard else suite
+        if shard:
+            reported_shards.setdefault(suite.lower(), set()).add(shard)
+
+        is_failed, status_detail = shard_failed_from_status(sdata)
+        custom_reason = str(sdata.get("reason") or "").strip()
+
+        report_field = str(sdata.get("report") or "").strip()
+        report_path = ""
+        report_explicit = False
+        if report_field:
+            report_explicit = True
+            report_path = (
+                report_field
+                if os.path.isabs(report_field)
+                else os.path.join(parent_dir, report_field)
+            )
+        else:
+            # Look for a single sibling report file in the same shard directory.
+            siblings = []
+            try:
+                for fname in sorted(os.listdir(parent_dir)):
+                    cand = os.path.join(parent_dir, fname)
+                    if os.path.isfile(cand) and classify_artifact_file(cand) in ("go", "playwright"):
+                        siblings.append(cand)
+            except OSError:
+                siblings = []
+            if len(siblings) == 1:
+                report_path = siblings[0]
+
+        report_kind = str(sdata.get("kind") or "").strip().lower()
+        if not report_kind and report_path:
+            report_kind = infer_report_kind(suite, report_path)
+        elif not report_kind:
+            report_kind = infer_report_kind(suite, "")
+
+        parsed_items: list[dict] = []
+        report_problem = ""
+        raw_fallback = ""
+        shard_infra_key = f"infra/{suite}/{shard}" if shard else f"infra/{suite}"
+
+        if report_path and os.path.isfile(report_path):
+            consumed_reports.add(os.path.realpath(report_path))
+            if report_kind == "playwright":
+                res = parse_playwright_json(report_path, shard_label, shard_infra_key)
+                parsed_items = res["items"]
+                if res["parse_error"]:
+                    report_problem = res["parse_error"]
+                elif res["had_interrupted"] and not parsed_items:
+                    report_problem = "Playwright tests were interrupted (shard timeout or cancellation)"
+            else:
+                res = parse_go_log(report_path, args.go_module, shard_label, is_failed)
+                parsed_items = res["items"]
+                raw_fallback = res["raw_non_json"]
+                if res["json_events"] == 0:
+                    report_problem = "Go log contained no JSON test events"
+        elif report_explicit and is_failed:
+            report_problem = f"expected report file '{report_field}' was not produced"
+        elif is_failed:
+            report_problem = "no test report file was produced"
+
+        for it in parsed_items:
+            merge_item(by_key, it)
+            note_suite_failure(suite)
+            if it["kind"] in ("go-test", "go-package"):
+                note_suite_failure("go")
+            elif it["kind"] == "playwright":
+                note_suite_failure("e2e")
+
+        if is_failed and not parsed_items:
+            note_suite_failure(suite)
+            key = shard_infra_key
+            reason_parts = [p for p in (custom_reason, status_detail, report_problem) if p]
+            if not report_problem and report_path:
+                reason_parts.append("report recorded zero failing tests")
+            out_text = str(sdata.get("output") or "") or raw_fallback
+            log_field = str(sdata.get("log") or "").strip()
+            if not out_text and log_field:
+                log_path = (
+                    log_field if os.path.isabs(log_field) else os.path.join(parent_dir, log_field)
+                )
+                if os.path.isfile(log_path):
+                    try:
+                        with open(log_path, "r", encoding="utf-8", errors="replace") as lfh:
+                            out_text = lfh.read()
+                    except OSError:
+                        pass
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": key,
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [shard_label],
+                    "reason": "; ".join(reason_parts) or "Shard failed without a test report",
+                    "output": out_text,
+                },
+            )
+        elif not is_failed and report_problem and report_explicit:
+            # Passing shard explicitly pointed at a corrupt report; warn but don't fail unless unreadable.
+            pass
+
+    # 2. Process remaining standalone Go logs not already consumed via shard status.
+    for go_path in discovered_go:
+        if os.path.realpath(go_path) in consumed_reports:
+            continue
+        consumed_reports.add(os.path.realpath(go_path))
+        res = parse_go_log(go_path, args.go_module, "", False)
+        if res["json_events"] == 0:
+            base = os.path.basename(go_path)
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": f"infra/go/{base}",
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [base],
+                    "reason": "Go log contained no JSON test events",
+                    "output": res["raw_non_json"],
+                },
+            )
+            note_suite_failure("go")
+            lower_path = go_path.lower()
+            if "go-app" in lower_path:
+                note_suite_failure("go-app")
+            elif "go-rest" in lower_path:
+                note_suite_failure("go-rest")
+        for it in res["items"]:
+            merge_item(by_key, it)
+            note_suite_failure("go")
+            lower_path = go_path.lower()
+            if "go-app" in lower_path:
+                note_suite_failure("go-app")
+            elif "go-rest" in lower_path:
+                note_suite_failure("go-rest")
+
+    # 3. Process remaining standalone Playwright JSON reports not already consumed.
+    for pw_path in discovered_pw:
+        if os.path.realpath(pw_path) in consumed_reports:
+            continue
+        consumed_reports.add(os.path.realpath(pw_path))
+        base = os.path.basename(pw_path)
+        res = parse_playwright_json(pw_path, "", f"infra/e2e/{base}")
+        if res["parse_error"]:
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": f"infra/e2e/{base}",
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [base],
+                    "reason": res["parse_error"],
+                    "output": "",
+                },
+            )
+            note_suite_failure("e2e")
+        elif res["had_interrupted"] and not res["items"]:
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": f"infra/e2e/{base}",
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [base],
+                    "reason": "Playwright tests were interrupted (shard timeout or cancellation)",
+                    "output": "",
+                },
+            )
+            note_suite_failure("e2e")
+        for it in res["items"]:
+            merge_item(by_key, it)
+            note_suite_failure("e2e")
+
+    # 4. Check --expect-shards <suite>=<count> for shards that never uploaded status.
+    for spec in args.expect_shards:
+        if "=" not in spec:
+            print(f"report-flakes: invalid --expect-shards '{spec}' (expected suite=count)", file=sys.stderr)
+            return 2
+        suite, count_str = spec.split("=", 1)
+        suite = suite.strip()
+        try:
+            total = int(count_str.strip())
+            if total < 1:
+                raise ValueError
+        except ValueError:
+            print(f"report-flakes: invalid --expect-shards count in '{spec}'", file=sys.stderr)
+            return 2
+        seen = reported_shards.get(suite.lower(), set())
+        for idx in range(1, total + 1):
+            shard_id = f"{idx}/{total}"
+            if shard_id not in seen and str(idx) not in seen:
+                note_suite_failure(suite)
+                merge_item(
+                    by_key,
+                    {
+                        "kind": "infra",
+                        "key": f"infra/{suite}/{shard_id}",
+                        "failed": 1,
+                        "runs": 1,
+                        "saw_pass": False,
+                        "shards": [f"{suite} {shard_id}"],
+                        "reason": f"Expected shard {shard_id} for {suite} did not upload a status or test report (setup failure, timeout, or cancellation)",
+                        "output": "",
+                    },
+                )
+
+    # 5. Check --job-result <suite>=<result> for failed/cancelled jobs with no recorded failures.
+    for entry in args.job_result:
+        if "=" not in entry:
+            print(f"report-flakes: invalid --job-result '{entry}' (expected suite=result)", file=sys.stderr)
+            return 2
+        suite, result = entry.split("=", 1)
+        suite = suite.strip()
+        result_low = result.strip().lower()
+        if result_low in FAILED_STATUSES and suite.lower() not in suites_with_failures:
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": f"infra/{suite}",
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [suite],
+                    "reason": f"Job `{suite}` ended with `{result.strip()}` and produced no test or shard failure reports",
+                    "output": "",
+                },
+            )
+
+    failures = list(by_key.values())
+
+    if not failures:
+        plan = {"mode": "none", "total_failures": 0, "items": []}
+    elif len(failures) > args.max_individual:
+        plan = {
+            "mode": "mass_failure",
+            "total_failures": len(failures),
+            "items": [
+                {
+                    "key": MASS_KEY,
+                    "title": MASS_TITLE,
+                    "match_prefix": MASS_TITLE,
+                    "marker": make_marker(args.run_id, MASS_KEY),
+                    "classification": "mass_failure",
+                    "summary": f"mass failure ({len(failures)} distinct failures > {args.max_individual})",
+                    "create_body": format_mass_failure_body(
+                        failures,
+                        max_individual=args.max_individual,
+                        run_id=args.run_id,
+                        run_url=args.run_url,
+                        sha=args.sha,
+                        is_comment=False,
+                    ),
+                    "comment_body": format_mass_failure_body(
+                        failures,
+                        max_individual=args.max_individual,
+                        run_id=args.run_id,
+                        run_url=args.run_url,
+                        sha=args.sha,
+                        is_comment=True,
+                    ),
+                }
+            ],
+        }
+    else:
+        planned_items = []
+        for it in failures:
+            cls, _ = classify_failure(it)
+            title = make_title(it["key"])
+            if it["kind"] in ("go-test", "playwright") and it["runs"] > 0:
+                ratio = f"{it['failed']}/{it['runs']}"
+                summary = f"{cls}, {ratio}"
+            elif cls == "package":
+                summary = "package-level"
+            else:
+                summary = cls
+            planned_items.append(
+                {
+                    "key": it["key"],
+                    "title": title,
+                    "match_prefix": title,
+                    "marker": make_marker(args.run_id, it["key"]),
+                    "classification": cls,
+                    "summary": summary,
+                    "create_body": format_item_details(
+                        it, run_id=args.run_id, run_url=args.run_url, sha=args.sha, is_comment=False
+                    ),
+                    "comment_body": format_item_details(
+                        it, run_id=args.run_id, run_url=args.run_url, sha=args.sha, is_comment=True
+                    ),
+                }
+            )
+        plan = {
+            "mode": "individual",
+            "total_failures": len(failures),
+            "items": planned_items,
+        }
+
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, ensure_ascii=False, indent=2)
+    return 0
+
+
+sys.exit(main())
+PY
+
+plan_mode=$(python3 -I - "$tmp/plan.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    print(json.load(fh)["mode"])
+PY
+)
+
+if [[ $plan_mode == "none" ]]; then
+    printf 'report-flakes: no test or shard failures detected.\n'
+    exit 0
+fi
+
+# Phase 2: Fetch open bug issues for exact-prefix deduplication.
+open_issues_json="$tmp/open-issues.json"
+if [[ -n $repo ]]; then
+    command -v gh >/dev/null 2>&1 || die "gh CLI is required"
+    gh issue list --repo "$repo" --state open --label bug --json number,title --limit 200 >"$open_issues_json" ||
+        die "failed to list open issues for $repo"
+else
+    # --dry-run without --repo: skip GitHub API lookup cleanly.
+    printf '[]\n' >"$open_issues_json"
+    warn "--repo not set in --dry-run mode; skipping open-issue deduplication lookup"
+fi
+
+# Phase 3: Match each planned item against open issues via exact-prefix match
+# and materialize per-item files so bash can call `gh` with --body-file safely.
+items_dir="$tmp/items"
+mkdir -p "$items_dir"
+
+python3 -I - "$tmp/plan.json" "$open_issues_json" "$items_dir" <<'PY'
+import json
+import os
+import sys
+
+plan_path, open_path, items_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+
+with open(plan_path, "r", encoding="utf-8") as fh:
+    plan = json.load(fh)
+with open(open_path, "r", encoding="utf-8") as fh:
+    open_issues = json.load(fh)
+
+if not isinstance(open_issues, list):
+    print("report-flakes: unexpected output from gh issue list (expected JSON array)", file=sys.stderr)
+    sys.exit(1)
+
+if len(open_issues) >= 200:
+    print(
+        "report-flakes: warning: gh issue list returned 200 open bug issues (limit reached); older open issues may not be checked",
+        file=sys.stderr,
+    )
+
+BOUNDARY_SUFFIXES = (" — ",)
+
+
+def match_open_issue(prefix: str) -> str:
+    exact_matches = []
+    prefix_matches = []
+    for issue in open_issues:
+        if not isinstance(issue, dict):
+            continue
+        title = issue.get("title")
+        number = issue.get("number")
+        if not isinstance(title, str) or not isinstance(number, int):
+            continue
+        if title == prefix:
+            exact_matches.append(number)
+        elif title.startswith(prefix):
+            rest = title[len(prefix) :]
+            if rest.startswith(BOUNDARY_SUFFIXES):
+                prefix_matches.append(number)
+    if exact_matches:
+        return str(min(exact_matches))
+    if prefix_matches:
+        return str(min(prefix_matches))
+    return ""
+
+
+for idx, item in enumerate(plan["items"]):
+    d = os.path.join(items_dir, f"{idx:04d}")
+    os.makedirs(d, exist_ok=True)
+    matched = match_open_issue(item["match_prefix"])
+    for fname, content in (
+        ("title.txt", item["title"]),
+        ("marker.txt", item["marker"]),
+        ("summary.txt", item["summary"]),
+        ("matched_number.txt", matched),
+        ("create_body.md", item["create_body"]),
+        ("comment_body.md", item["comment_body"]),
+    ):
+        with open(os.path.join(d, fname), "w", encoding="utf-8") as out_fh:
+            out_fh.write(content)
+PY
+
+# Phase 4: Check idempotency markers on matched open issues and create/comment.
+failed_actions=0
+for item_dir in "$items_dir"/*; do
+    [[ -d $item_dir ]] || continue
+    title=$(cat "$item_dir/title.txt")
+    marker=$(cat "$item_dir/marker.txt")
+    summary=$(cat "$item_dir/summary.txt")
+    matched_number=$(cat "$item_dir/matched_number.txt")
+
+    if [[ -n $matched_number ]]; then
+        issue_json="$item_dir/issue.json"
+        if ! gh issue view "$matched_number" --repo "$repo" --json body,comments >"$issue_json"; then
+            warn "failed to view issue #$matched_number ($title); skipping"
+            failed_actions=1
+            continue
+        fi
+
+        already_present=$(python3 -I - "$issue_json" "$item_dir/marker.txt" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    issue = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    marker = fh.read()
+
+found = False
+if isinstance(issue, dict):
+    body = issue.get("body") or ""
+    if isinstance(body, str) and marker in body:
+        found = True
+    else:
+        for comment in issue.get("comments") or []:
+            if isinstance(comment, dict):
+                cbody = comment.get("body") or ""
+                if isinstance(cbody, str) and marker in cbody:
+                    found = True
+                    break
+print("1" if found else "0")
+PY
+        )
+
+        if [[ $already_present == "1" ]]; then
+            if ((dry_run)); then
+                printf '[dry-run] skip #%s: %s (%s; marker already present for run %s)\n' \
+                    "$matched_number" "$title" "$summary" "$run_id"
+            else
+                printf 'skip #%s: %s (%s; marker already present for run %s)\n' \
+                    "$matched_number" "$title" "$summary" "$run_id"
+            fi
+            continue
+        fi
+
+        if ((dry_run)); then
+            printf '[dry-run] comment #%s: %s (%s)\n' "$matched_number" "$title" "$summary"
+            printf '  marker: %s\n' "$marker"
+            sed 's/^/  | /' "$item_dir/comment_body.md"
+        else
+            if gh issue comment "$matched_number" --repo "$repo" --body-file "$item_dir/comment_body.md" >/dev/null; then
+                printf 'commented #%s: %s (%s)\n' "$matched_number" "$title" "$summary"
+            else
+                warn "failed to comment on #$matched_number ($title)"
+                failed_actions=1
+            fi
+        fi
+    else
+        if ((dry_run)); then
+            printf '[dry-run] create: %s (%s)\n' "$title" "$summary"
+            printf '  labels: bug, needs-triage\n'
+            printf '  marker: %s\n' "$marker"
+            sed 's/^/  | /' "$item_dir/create_body.md"
+        else
+            if created_url=$(gh issue create --repo "$repo" --title "$title" --label bug --label needs-triage --body-file "$item_dir/create_body.md"); then
+                printf 'created: %s (%s) %s\n' "$title" "$summary" "$created_url"
+            else
+                warn "failed to create issue '$title'"
+                failed_actions=1
+            fi
+        fi
+    fi
+done
+
+exit "$failed_actions"

@@ -508,7 +508,7 @@ test.describe('contextual ? shortcuts card', () => {
     await expect(card).toHaveCount(0);
 
     // On Calendar, the card shows only Calendar + Global/Navigation; safe view switching fires and closes it.
-    await expect(page.getByRole('button', { name: 'Today', exact: true })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Calendar period' }).getByRole('button', { name: 'Today', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'New event', exact: true })).toBeEnabled();
     await page.keyboard.press('?');
     await expect(card).toBeVisible();
@@ -715,7 +715,7 @@ test.describe('contextual ? shortcuts card', () => {
       await expect(renameField).toHaveCount(0);
     });
 
-    test('customizing drive.trash and notes.trash replaces default fallbacks and stays blocked by the ? card', async ({ page, context, origin }) => {
+    test('customizing drive.trash replaces default fallbacks and stays blocked by the ? card', async ({ page, context, origin }) => {
       await runOn(page, 'Linux x86_64');
       await page.setViewportSize({ width: 1440, height: 900 });
       await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
@@ -725,22 +725,20 @@ test.describe('contextual ? shortcuts card', () => {
       await expect(settings).toBeVisible();
 
       const driveTrashBtn = keysButton(page, 'Drive', 'Move to Trash');
-      const notesTrashBtn = keysButton(page, 'Notes', 'Move to Trash');
       await expect(driveTrashBtn).toHaveAccessibleName(/, now Delete$/);
-      await expect(notesTrashBtn).toHaveAccessibleName(/, now Delete$/);
 
-      // Rebind both drive.trash and notes.trash to `#`.
+      // Rebind drive.trash to `#`.
       await driveTrashBtn.click();
       await page.keyboard.press('#');
       await page.keyboard.press('Enter');
       await expect(driveTrashBtn).toHaveAccessibleName(/, now #$/);
 
-      await notesTrashBtn.click();
-      await page.keyboard.press('#');
-      await page.keyboard.press('Enter');
-      await expect(notesTrashBtn).toHaveAccessibleName(/, now #$/);
+      // In Drive, default Delete/Backspace no longer trash, custom `#` is blocked by ?, and `#` trashes when ? is closed.
+      let trashRequests = 0;
+      page.on('request', (req) => {
+        if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/drive/trash') trashRequests++;
+      });
 
-      // In Drive, default Delete and Backspace no longer trash; custom `#` trashes only when ? is closed.
       await page.goto('/drive');
       await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
       await page.getByRole('table', { name: 'Files list' }).getByRole('link', { name: 'Reports', exact: true }).click();
@@ -750,66 +748,118 @@ test.describe('contextual ? shortcuts card', () => {
       await reports.getByRole('row').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) }).getByRole('cell').nth(1).click();
       await budgetLink.focus();
 
-      await page.keyboard.press('Delete');
-      await page.keyboard.press('Backspace');
-      await expect(budgetLink).toBeVisible();
-      await expect(page.getByTestId('toast')).toHaveCount(0);
-
-      await page.keyboard.press('?');
+      // Confirm custom shortcut preferences loaded before testing default fallbacks.
       const card = page.getByTestId('shortcut-guide');
+      await page.keyboard.press('?');
       await expect(card).toBeVisible();
       await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' }).locator('kbd')).toHaveText(['#']);
-      await page.keyboard.press('#');
-      await expect(card).toBeVisible();
-      await expect(budgetLink).toBeVisible();
-      await expect(page.getByTestId('toast')).toHaveCount(0);
       await page.keyboard.press('Escape');
       await expect(card).toHaveCount(0);
 
       await budgetLink.focus();
-      await page.keyboard.press('#');
-      const driveToast = page.getByTestId('toast').filter({ hasText: 'Budget [draft].txt moved to Trash' });
-      await expect(driveToast).toBeVisible();
-      await expect(budgetLink).toHaveCount(0);
-      await driveToast.getByRole('button', { name: 'Undo' }).click();
-      await expect(budgetLink).toBeVisible();
-
-      // In Notes, default Delete/Backspace/Meta+Backspace no longer trash; custom `#` trashes and is blocked by ?.
-      await page.goto('/notes');
-      const newNoteButton = page.getByRole('button', { name: 'New note', exact: true }).first();
-      await expect(newNoteButton).toBeEnabled();
-      await page.keyboard.press('n');
-      const titleInput = page.getByTestId('note-title-input');
-      await expect(titleInput).toBeVisible();
-      await titleInput.fill('Custom Trash Note');
-      await titleInput.press('Enter');
-      const list = page.getByRole('navigation', { name: 'Notes list' });
-      const noteLink = list.getByRole('link', { name: /^Custom Trash Note/ });
-      await expect(noteLink).toBeVisible();
-      await noteLink.focus();
-
+      await expect(budgetLink).toBeFocused();
       await page.keyboard.press('Delete');
       await page.keyboard.press('Backspace');
-      await page.keyboard.press('Meta+Backspace');
-      await expect(noteLink).toBeVisible();
+      await expect(budgetLink).toBeVisible();
       await expect(page.getByTestId('toast')).toHaveCount(0);
 
       await page.keyboard.press('?');
       await expect(card).toBeVisible();
-      await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' })).toHaveCount(1);
       await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' }).locator('kbd')).toHaveText(['#']);
       await page.keyboard.press('#');
       await expect(card).toBeVisible();
-      await expect(noteLink).toBeVisible();
+      await expect(budgetLink).toBeVisible();
       await expect(page.getByTestId('toast')).toHaveCount(0);
       await page.keyboard.press('Escape');
       await expect(card).toHaveCount(0);
+      expect(trashRequests).toBe(0);
 
-      await noteLink.focus();
+      await budgetLink.focus();
+      await expect(budgetLink).toBeFocused();
       await page.keyboard.press('#');
-      await expect(page.getByTestId('toast').filter({ hasText: 'Moved “Custom Trash Note” to Trash' })).toBeVisible();
-      await expect(noteLink).toHaveCount(0);
+      const driveToast = page.getByTestId('toast').filter({ hasText: 'Budget [draft].txt moved to Trash' });
+      await expect(driveToast).toBeVisible();
+      await expect(budgetLink).toHaveCount(0);
+      expect(trashRequests).toBe(1);
+      await driveToast.getByRole('button', { name: 'Undo' }).click();
+      await expect(budgetLink).toBeVisible();
     });
+  });
+
+  test('customizing notes.trash replaces default fallbacks and stays blocked by the ? card', async ({ page, context, origin }) => {
+    await runOn(page, 'Linux x86_64');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await post(context, origin, '/auth/setup', admin);
+
+    await page.goto('/settings/shortcuts');
+    const settings = page.getByTestId('shortcut-settings');
+    await expect(settings).toBeVisible();
+
+    const notesTrashBtn = keysButton(page, 'Notes', 'Move to Trash');
+    await expect(notesTrashBtn).toHaveAccessibleName(/, now Delete$/);
+
+    // Rebind notes.trash to `#`.
+    await notesTrashBtn.click();
+    await page.keyboard.press('#');
+    await page.keyboard.press('Enter');
+    await expect(notesTrashBtn).toHaveAccessibleName(/, now #$/);
+
+    let trashRequests = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/drive/trash') trashRequests++;
+    });
+
+    // Wait for NotesPage itself (not the shell header's + New note button) to finish loading
+    // folders and write capabilities before pressing `n`.
+    await page.goto('/notes');
+    const list = page.getByRole('navigation', { name: 'Notes list' });
+    await expect(list).toBeVisible();
+    const emptyNewNoteButton = page.getByRole('main').getByRole('button', { name: 'New note', exact: true });
+    await expect(emptyNewNoteButton).toBeEnabled();
+    await page.keyboard.press('n');
+    const titleInput = page.getByTestId('note-title-input');
+    await expect(titleInput).toBeVisible();
+    await titleInput.fill('Custom Trash Note');
+    await titleInput.press('Enter');
+    const noteLink = list.getByRole('link', { name: /^Custom Trash Note/ });
+    await expect(noteLink).toBeVisible();
+    await noteLink.focus();
+
+    // Confirm custom shortcut preferences loaded before testing default fallbacks.
+    const card = page.getByTestId('shortcut-guide');
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' })).toHaveCount(1);
+    await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' }).locator('kbd')).toHaveText(['#']);
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+
+    await noteLink.focus();
+    await expect(noteLink).toBeFocused();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Meta+Backspace');
+    await expect(noteLink).toBeVisible();
+    await expect(page.getByTestId('toast')).toHaveCount(0);
+
+    await page.keyboard.press('?');
+    await expect(card).toBeVisible();
+    await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' })).toHaveCount(1);
+    await expect(card.locator('.shortcut-card-row', { hasText: 'Move to Trash' }).locator('kbd')).toHaveText(['#']);
+    await page.keyboard.press('#');
+    await expect(card).toBeVisible();
+    await expect(noteLink).toBeVisible();
+    await expect(page.getByTestId('toast')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    expect(trashRequests).toBe(0);
+
+    await noteLink.focus();
+    await expect(noteLink).toBeFocused();
+    await page.keyboard.press('#');
+    await expect(page.getByTestId('toast').filter({ hasText: 'Moved “Custom Trash Note” to Trash' })).toBeVisible();
+    await expect(noteLink).toHaveCount(0);
+    expect(trashRequests).toBe(1);
   });
 
   test('on phones (< 768px), Keyboard shortcuts opens cleanly from the User menu', async ({ page, context, origin }) => {

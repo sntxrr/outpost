@@ -62,15 +62,21 @@ Common targets:
 - `make check-bundle` — verify frontend bundle size budgets and import boundaries against `web/build` (run after `make build` / `make build-binary`)
 - `make check-vulns` — scan Go and production web dependencies for vulnerabilities
 - `make check-deploy` / `make check-packaging` — validate `deploy/` manifests, systemd units, release binary, and Docker smoke tests
-- `make check-new-tests BASE=origin/main` — stress newly added or changed Go tests (`-race -count=5 -shuffle=on`) and Playwright specs (`--repeat-each=3`), then rerun under CPU load (`scripts/under-load`)
+- `make pre-pr BASE=origin/main` — blast-radius local gate run once before opening a PR: prints its plan up front, runs `ci-go-vet`, `ci-contract-checks`, `oasdiff` (requiring a local `v1.0.0` tag), changed Go packages plus direct reverse-dependents, affected + cross-pillar Playwright specs, and `scripts/check-new-tests --fast --no-build`, then reports all failures together (`scripts/pre-pr --list` previews the plan without running it)
+- `make check-new-tests-fast BASE=origin/main` — lighter repeat check (`scripts/check-new-tests --fast`) running changed Go tests (`-race -count=3 -shuffle=on`) and Playwright specs (`--repeat-each=2`) without CPU saturation; add `--no-build` to reuse an existing binary
+- `make check-new-tests BASE=origin/main` — full stress check for newly added or changed Go tests (`-race -count=5 -shuffle=on`) and Playwright specs (`--repeat-each=3`), then rerun under CPU load (`scripts/under-load`), useful when reproducing a suspected flake
 - `make test-loaded` — run the full Go suite and all Playwright scenarios once under CPU load
 - `make test-smoke` — build the embedded binary and run Chromium end-to-end tests against fresh temporary Instances (fails if Chromium requests any external HTTP origin; traces and logs saved to `web/test-results/` on failure)
 - `make lint-workflows` — lint `.github/workflows/` with `actionlint`
-- Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`
+- Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`, `make test-pre-pr`, `make test-report-flakes`
 
 ### Required checks
 
-Pull requests merge into `main` only when GitHub Actions checks (`all-go` and `all-contract` in `.github/workflows/ci.yml`) pass.
+Pull requests merge into `main` only when GitHub Actions checks (`all-go` and `all-contract` in `.github/workflows/ci.yml`) pass. `all-go` aggregates `go-vet`, 4 `go-app` slices, and 4 `go-rest` slices; `all-contract` aggregates `contract-checks` and 10 `e2e` slices (`PLAYWRIGHT_WORKERS: 2`, `retries: 1`).
+
+### Nightly flake hunting
+
+`.github/workflows/nightly-flake.yml` runs once nightly on `main` (`09:00 UTC`) and on manual `workflow_dispatch` (with optional `go_count` and `e2e_repeat` inputs). It runs 4 `go-app` and 4 `go-rest` shards with `-race -shuffle=on -count=2` alongside 10 `e2e` shards (`PLAYWRIGHT_WORKERS: 2`, `--repeat-each=3`, `--retries=0`, `PW_TRACE=1`), then feeds all JSON reports and per-shard status files into `scripts/report-flakes`. On `refs/heads/main`, `report-flakes` opens or comments on deduplicated `Flaky test: <key>` issues (flagging `N/N` failures as likely regressions and collapsing >10 failures into a single summary issue); on any other ref it runs with `--dry-run`.
 
 ### Notices, seeding, and the load gate
 

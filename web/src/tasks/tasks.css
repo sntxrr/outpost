@@ -396,6 +396,10 @@
     outline-offset: -1px;
   }
 
+  .task-tag-input[aria-busy="true"] {
+    opacity: 0.65;
+  }
+
   /* ------------------------------------------------------------ Waiting On line & picker */
   .task-waiting {
     display: flex;
