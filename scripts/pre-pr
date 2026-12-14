@@ -1,0 +1,582 @@
+#!/usr/bin/env bash
+# Local blast-radius pre-PR gate run once per spec or fixes branch before
+# opening a PR. Computes affected Go packages (including direct reverse
+# dependents via .Imports, .TestImports, and .XTestImports) and affected
+# Playwright E2E specs against <base-ref>, prints the plan up front, runs
+# every selected step without aborting early, and prints one combined summary.
+#
+# Run with `make pre-pr` (or `scripts/pre-pr --list [base-ref]` for dry-run).
+set -euo pipefail
+
+readonly default_base="origin/main"
+readonly lock_tag="v1.0.0"
+# Match Makefile's GO_RACE_FLAGS so pre-PR checks share the Go race build cache
+# and skip checkptr overhead only on third-party ccgo SQLite.
+readonly go_race_flags=(-race '-gcflags=modernc.org/...=-d=checkptr=0')
+readonly app_contract_pattern='^(TestOpenAPIWorkspaceIDIsolation|TestAdminContentPrivacy|TestOpenAPIAdminAccess)$'
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+die() {
+    printf 'pre-pr: %s\n' "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf 'WARNING: %s\n' "$*" >&2
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: scripts/pre-pr [--list] [<base-ref>]
+
+Runs the local blast-radius pre-PR gate comparing the working tree (including
+uncommitted and untracked files) against its merge base with <base-ref>
+(default: origin/main):
+  1. make ci-go-vet
+  2. make ci-contract-checks
+  3. make oasdiff BASE=<base-ref> (requires local tag refs/tags/v1.0.0)
+  4. go test (affected packages + direct reverse-dependents, excluding ./internal/app;
+     always includes ./internal/db/... when internal/db/migrations/ changed)
+  5. go test ./internal/app cross-cutting contract tests (if ./internal/app affected)
+  6. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
+  7. scripts/check-new-tests --fast --no-build <base-ref>
+
+Options:
+  --list      Print the planned steps and targets, then exit without running.
+  -h, --help  Show this help text and exit.
+EOF
+}
+
+list=0
+while (($# > 0)); do
+    case "$1" in
+        --list)
+            list=1
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            printf 'pre-pr: unknown option: %s\n' "$1" >&2
+            usage
+            exit 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if (($# > 1)); then
+    printf 'pre-pr: unexpected extra arguments\n' >&2
+    usage
+    exit 2
+fi
+
+base="${1:-$default_base}"
+
+repo_root=$(git rev-parse --show-toplevel) || die "not inside a git repository"
+cd -- "$repo_root"
+
+git rev-parse --verify --quiet "${base}^{commit}" >/dev/null || die "unknown ref: $base"
+merge_base=$(git merge-base "$base" HEAD) || die "no merge base between $base and HEAD"
+short_merge_base=$(git rev-parse --short "$merge_base")
+
+if [[ -x "$repo_root/scripts/check-new-tests" ]]; then
+    check_new_tests="$repo_root/scripts/check-new-tests"
+else
+    check_new_tests="$script_dir/check-new-tests"
+fi
+
+# Pre-flight ancestor warning(s).
+if ! git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+    warn "$base is not an ancestor of HEAD; merge $base into this branch before opening a PR."
+fi
+if [[ $base != "origin/main" ]] && git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null; then
+    if ! git merge-base --is-ancestor "origin/main" HEAD 2>/dev/null; then
+        warn "origin/main is not an ancestor of HEAD; merge origin/main into this branch before opening a PR."
+    fi
+fi
+
+has_v1_tag=0
+if git rev-parse --verify --quiet "refs/tags/${lock_tag}^{commit}" >/dev/null; then
+    has_v1_tag=1
+else
+    warn "refs/tags/${lock_tag} is missing locally; oasdiff step will fail (run 'git fetch --tags')."
+fi
+
+# Collect all changed files since merge-base (tracked additions, modifications,
+# deletions, renames split into old+new paths, plus untracked non-ignored files).
+changed_files_list=$(
+    {
+        git diff --name-only --no-renames "$merge_base"
+        git ls-files --others --exclude-standard
+    } | LC_ALL=C sort -u
+)
+
+# -----------------------------------------------------------------------------
+# 1. Compute affected Go packages and direct reverse-dependents.
+# -----------------------------------------------------------------------------
+migrations_changed=0
+go_mod_changed=0
+has_go_candidates=0
+has_changed_e2e_files=0
+
+while IFS= read -r file; do
+    [[ -n $file ]] || continue
+    case "$file" in
+        internal/db/migrations/*)
+            migrations_changed=1
+            ;;
+        go.mod | go.sum)
+            go_mod_changed=1
+            ;;
+        *.go | */testdata/* | testdata/* | internal/mail/bimi/roots.pem)
+            has_go_candidates=1
+            ;;
+    esac
+    case "$file" in
+        web/e2e/*.e2e.ts)
+            if [[ -f $file ]]; then
+                has_changed_e2e_files=1
+            fi
+            ;;
+    esac
+done <<<"$changed_files_list"
+
+if ((go_mod_changed)); then
+    warn "go.mod/go.sum changed; blast-radius selection does not expand third-party dependency graphs (run 'make ci-go-rest' if bumping shared dependencies)."
+fi
+
+go_pkgs=()
+app_selected=0
+
+if ((has_go_candidates)) && [[ -f go.mod ]]; then
+    module_path=$(go list -m) || die "could not determine Go module path"
+    pkg_graph=$(go list -e -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...) || die "could not list Go packages"
+
+    tmp_graph=$(mktemp "${TMPDIR:-/tmp}/pre-pr-graph.XXXXXX")
+    tmp_changed=$(mktemp "${TMPDIR:-/tmp}/pre-pr-changed.XXXXXX")
+    trap 'rm -f -- "$tmp_graph" "$tmp_changed"' EXIT
+    printf '%s\n' "$pkg_graph" >"$tmp_graph"
+    printf '%s\n' "$changed_files_list" >"$tmp_changed"
+
+    # Production .go files (including test-helper packages like internal/testutil
+    # that other packages import in _test.go) and embedded package assets fan out
+    # to direct reverse-dependents. Package-local *_test.go and testdata/ files
+    # are never compiled into importers, so they select only their own package.
+    selected_go_list=$(awk -v mod="$module_path" '
+        NR == FNR {
+            if ($0 == "" || NF == 0) next
+            ip = $1
+            if (ip == mod) {
+                rel = "."
+            } else if (index(ip, mod "/") == 1) {
+                rel = "./" substr(ip, length(mod) + 2)
+            } else {
+                next
+            }
+            known_rel[rel] = ip
+            ip_to_rel[ip] = rel
+            pkg_count++
+            pkg_ip[pkg_count] = ip
+            pkg_line[pkg_count] = $0
+            next
+        }
+        {
+            f = $0
+            if (f == "") next
+            dir = ""
+            pkg_only = 0
+            if (index(f, "testdata/") == 1) {
+                dir = "."
+                pkg_only = 1
+            } else if (index(f, "/testdata/") > 0) {
+                prefix = f
+                sub(/\/testdata\/.*$/, "", prefix)
+                dir = "./" prefix
+                pkg_only = 1
+            } else if (f ~ /_test\.go$/) {
+                if (index(f, "/") == 0) {
+                    dir = "."
+                } else {
+                    prefix = f
+                    sub(/\/[^\/]*$/, "", prefix)
+                    dir = "./" prefix
+                }
+                pkg_only = 1
+            } else if (f ~ /\.go$/ || f == "internal/mail/bimi/roots.pem") {
+                if (index(f, "/") == 0) {
+                    dir = "."
+                } else {
+                    prefix = f
+                    sub(/\/[^\/]*$/, "", prefix)
+                    dir = "./" prefix
+                }
+            }
+            if (dir != "" && (dir in known_rel)) {
+                if (pkg_only) {
+                    pkg_only_ip[known_rel[dir]] = 1
+                } else {
+                    prod_changed_ip[known_rel[dir]] = 1
+                }
+            }
+        }
+        END {
+            for (k = 1; k <= pkg_count; k++) {
+                ip = pkg_ip[k]
+                if ((ip in prod_changed_ip) || (ip in pkg_only_ip)) {
+                    selected[ip_to_rel[ip]] = 1
+                    continue
+                }
+                n = split(pkg_line[k], deps)
+                for (i = 2; i <= n; i++) {
+                    if (deps[i] in prod_changed_ip) {
+                        selected[ip_to_rel[ip]] = 1
+                        break
+                    }
+                }
+            }
+            for (rel in selected) {
+                print rel
+            }
+        }
+    ' "$tmp_graph" "$tmp_changed" | LC_ALL=C sort -u)
+
+    rm -f -- "$tmp_graph" "$tmp_changed"
+    trap - EXIT
+
+    while IFS= read -r rel; do
+        [[ -n $rel ]] || continue
+        if [[ $rel == "./internal/app" ]]; then
+            app_selected=1
+        elif ((migrations_changed)) && [[ $rel == "./internal/db" || $rel == ./internal/db/* ]]; then
+            # Covered by ./internal/db/... below.
+            continue
+        else
+            go_pkgs+=("$rel")
+        fi
+    done <<<"$selected_go_list"
+fi
+
+if ((migrations_changed)); then
+    go_pkgs+=("./internal/db/...")
+    sorted_go_pkgs=()
+    while IFS= read -r rel; do
+        [[ -n $rel ]] || continue
+        sorted_go_pkgs+=("$rel")
+    done < <(printf '%s\n' "${go_pkgs[@]}" | LC_ALL=C sort -u)
+    go_pkgs=("${sorted_go_pkgs[@]}")
+fi
+
+# -----------------------------------------------------------------------------
+# 2. Compute affected Playwright E2E specs.
+# -----------------------------------------------------------------------------
+e2e_all=0
+raw_e2e_specs=()
+unknown_web_areas=()
+has_web_cross_pillar=0
+
+add_e2e_patterns() {
+    local had_nullglob=0 pat match
+    shopt -q nullglob && had_nullglob=1
+    shopt -s nullglob
+    for pat in "$@"; do
+        # shellcheck disable=SC2231 # intentional glob expansion of known web/e2e patterns
+        for match in web/e2e/$pat; do
+            [[ -f $match ]] || continue
+            raw_e2e_specs+=("${match#web/}")
+        done
+    done
+    ((had_nullglob)) || shopt -u nullglob
+}
+
+add_cross_pillar_e2e() {
+    add_e2e_patterns \
+        'drafts.e2e.ts' \
+        'unified-search.e2e.ts' \
+        'shell-rail.e2e.ts' \
+        'workspace-header.e2e.ts' \
+        'universal-create.e2e.ts' \
+        'pillar-switcher.e2e.ts'
+}
+
+add_shared_fallback_e2e() {
+    add_e2e_patterns \
+        'ui-kit.e2e.ts' \
+        'shortcuts.e2e.ts' \
+        'notifications.e2e.ts'
+}
+
+while IFS= read -r file; do
+    [[ -n $file ]] || continue
+    case "$file" in
+        web/e2e/instance.ts | web/e2e/global-setup.ts | web/e2e/fake-oidc.ts | web/playwright.config.ts | web/package*.json)
+            e2e_all=1
+            ;;
+        web/e2e/s3-fixture.ts)
+            add_e2e_patterns 'admin-users.e2e.ts' 'storage.e2e.ts'
+            ;;
+        web/vite.config.ts | web/index.html | web/tsconfig.json | web/public/*)
+            has_web_cross_pillar=1
+            add_shared_fallback_e2e
+            add_e2e_patterns 'settings.e2e.ts'
+            ;;
+        web/src/*)
+            has_web_cross_pillar=1
+            rest=${file#web/src/}
+            if [[ $rest != */* ]]; then
+                # Top-level file under web/src/ (e.g. main.tsx, styles.css).
+                add_shared_fallback_e2e
+                if [[ $rest == "styles.css" ]]; then
+                    add_e2e_patterns 'settings.e2e.ts'
+                fi
+            else
+                area=${rest%%/*}
+                subpath=${rest#*/}
+                case "$area" in
+                    contacts)
+                        add_e2e_patterns 'contacts*.e2e.ts' 'carddav.e2e.ts' 'mail-contacts.e2e.ts'
+                        ;;
+                    calendar)
+                        add_e2e_patterns 'calendar*.e2e.ts' 'birthdays.e2e.ts' 'caldav*.e2e.ts' 'google-calendar.e2e.ts' 'tasks-calendar.e2e.ts' 'mail-calendar.e2e.ts'
+                        ;;
+                    drive)
+                        add_e2e_patterns 'drive*.e2e.ts' 'mail-drive*.e2e.ts' 'storage.e2e.ts'
+                        ;;
+                    mail)
+                        add_e2e_patterns 'mail*.e2e.ts'
+                        ;;
+                    notes)
+                        add_e2e_patterns 'note*.e2e.ts'
+                        ;;
+                    tasks)
+                        add_e2e_patterns 'tasks*.e2e.ts'
+                        ;;
+                    admin)
+                        add_e2e_patterns 'admin-*.e2e.ts' 'storage.e2e.ts'
+                        ;;
+                    account)
+                        add_e2e_patterns 'account.e2e.ts' 'settings.e2e.ts' 'profile.e2e.ts' 'security.e2e.ts' 'password-fields.e2e.ts' 'master-key-download.e2e.ts'
+                        ;;
+                    settings)
+                        add_e2e_patterns 'account.e2e.ts' 'settings.e2e.ts' 'profile.e2e.ts' 'security.e2e.ts' 'password-fields.e2e.ts' 'master-key-download.e2e.ts'
+                        case "$subpath" in
+                            mail*) add_e2e_patterns 'mail*.e2e.ts' ;;
+                            storage*) add_e2e_patterns 'storage.e2e.ts' ;;
+                            notifications*) add_e2e_patterns 'notifications.e2e.ts' ;;
+                            calendar* | date-time*) add_e2e_patterns 'calendar*.e2e.ts' ;;
+                            notes*) add_e2e_patterns 'note*.e2e.ts' ;;
+                            tasks*) add_e2e_patterns 'tasks*.e2e.ts' ;;
+                            shortcuts*) add_e2e_patterns 'shortcuts.e2e.ts' ;;
+                            sync-*) add_e2e_patterns 'caldav*.e2e.ts' 'carddav.e2e.ts' 'google-calendar.e2e.ts' ;;
+                        esac
+                        ;;
+                    shares)
+                        add_e2e_patterns 'share*.e2e.ts'
+                        ;;
+                    workbench)
+                        add_e2e_patterns 'workbench*.e2e.ts'
+                        ;;
+                    notifications)
+                        add_e2e_patterns 'notifications.e2e.ts'
+                        ;;
+                    components)
+                        add_e2e_patterns 'ui-kit.e2e.ts'
+                        ;;
+                    shortcuts)
+                        add_e2e_patterns 'shortcuts.e2e.ts'
+                        ;;
+                    appearance)
+                        add_shared_fallback_e2e
+                        add_e2e_patterns 'settings.e2e.ts'
+                        ;;
+                    shell | lib | realtime | routing | api)
+                        add_shared_fallback_e2e
+                        ;;
+                    *)
+                        add_shared_fallback_e2e
+                        unknown_web_areas+=("$area")
+                        ;;
+                esac
+            fi
+            ;;
+    esac
+done <<<"$changed_files_list"
+
+if ((has_web_cross_pillar && !e2e_all)); then
+    add_cross_pillar_e2e
+fi
+
+if ((${#unknown_web_areas[@]} > 0)); then
+    while IFS= read -r area; do
+        [[ -n $area ]] || continue
+        warn "unmapped web/src/$area/ directory; falling back to cross-pillar + shared E2E specs (update scripts/pre-pr)."
+    done < <(printf '%s\n' "${unknown_web_areas[@]}" | LC_ALL=C sort -u)
+fi
+
+e2e_specs=()
+if ((!e2e_all && ${#raw_e2e_specs[@]} > 0)); then
+    while IFS= read -r spec; do
+        [[ -n $spec ]] || continue
+        e2e_specs+=("$spec")
+    done < <(printf '%s\n' "${raw_e2e_specs[@]}" | LC_ALL=C sort -u)
+fi
+
+# -----------------------------------------------------------------------------
+# 3. Print planned steps up front.
+# -----------------------------------------------------------------------------
+printf 'pre-pr plan against %s (%s):\n' "$base" "$short_merge_base"
+printf '  [vet]        make ci-go-vet\n'
+printf '  [contract]   make ci-contract-checks\n'
+if ((has_v1_tag)); then
+    printf '  [oasdiff]    make oasdiff BASE=%s (requires refs/tags/%s)\n' "$base" "$lock_tag"
+else
+    printf '  [oasdiff]    make oasdiff BASE=%s (WILL FAIL: missing refs/tags/%s)\n' "$base" "$lock_tag"
+fi
+if ((${#go_pkgs[@]} > 0)); then
+    printf '  [go-test]    go test %s %s\n' "${go_race_flags[*]}" "${go_pkgs[*]}"
+else
+    printf '  [go-test]    (skip: no affected Go packages)\n'
+fi
+if ((app_selected)); then
+    printf "  [go-app]     go test %s -run '%s' ./internal/app\n" "${go_race_flags[*]}" "$app_contract_pattern"
+else
+    printf '  [go-app]     (skip: ./internal/app not affected)\n'
+fi
+if ((e2e_all)); then
+    printf '  [e2e]        npm --prefix web run test:e2e (all specs)\n'
+elif ((${#e2e_specs[@]} > 0)); then
+    printf '  [e2e]        npm --prefix web run test:e2e -- %s\n' "${e2e_specs[*]}"
+else
+    printf '  [e2e]        (skip: no affected E2E specs)\n'
+fi
+printf '  [new-tests]  scripts/check-new-tests --fast --no-build %s\n' "$base"
+
+if ((list)); then
+    exit 0
+fi
+
+# -----------------------------------------------------------------------------
+# 4. Execute every selected step without aborting early.
+# -----------------------------------------------------------------------------
+summary=()
+failed=0
+total=0
+
+record_pass() {
+    total=$((total + 1))
+    summary+=("PASS  $1")
+}
+
+record_fail() {
+    total=$((total + 1))
+    failed=$((failed + 1))
+    summary+=("FAIL  $1")
+}
+
+printf '\n=== [vet] make ci-go-vet\n'
+if make ci-go-vet; then
+    record_pass "ci-go-vet"
+else
+    record_fail "ci-go-vet"
+fi
+
+contract_ok=0
+printf '\n=== [contract] make ci-contract-checks\n'
+if make ci-contract-checks; then
+    contract_ok=1
+    record_pass "ci-contract-checks"
+else
+    record_fail "ci-contract-checks"
+fi
+
+printf '\n=== [oasdiff] make oasdiff BASE=%s\n' "$base"
+if ((!has_v1_tag)); then
+    printf 'pre-pr: refs/tags/%s does not exist locally (run '\''git fetch --tags'\''); refusing to run oasdiff in advisory mode\n' "$lock_tag" >&2
+    record_fail "oasdiff  (missing local tag refs/tags/${lock_tag}; run 'git fetch --tags')"
+elif make oasdiff "BASE=$base"; then
+    record_pass "oasdiff"
+else
+    record_fail "oasdiff"
+fi
+
+if ((${#go_pkgs[@]} > 0)); then
+    printf '\n=== [go-test] go test %s %s\n' "${go_race_flags[*]}" "${go_pkgs[*]}"
+    if go test "${go_race_flags[@]}" "${go_pkgs[@]}"; then
+        record_pass "go-test  (${#go_pkgs[@]} package(s))"
+    else
+        record_fail "go-test  (${#go_pkgs[@]} package(s))"
+    fi
+fi
+
+if ((app_selected)); then
+    printf "\n=== [go-app] go test %s -run '%s' ./internal/app\n" "${go_race_flags[*]}" "$app_contract_pattern"
+    if go test "${go_race_flags[@]}" -run "$app_contract_pattern" ./internal/app; then
+        record_pass "go-app  (OpenAPI/admin contract tests)"
+    else
+        record_fail "go-app  (OpenAPI/admin contract tests)"
+    fi
+fi
+
+# Reuse the binary built by ci-contract-checks whenever it passed. If
+# ci-contract-checks failed before reaching build-binary, build once before
+# running E2E / check-new-tests so Chromium scenarios never test a missing or
+# stale binary.
+e2e_binary_ready=1
+if ((!contract_ok)) && ((e2e_all || ${#e2e_specs[@]} > 0 || has_changed_e2e_files)); then
+    printf '\n=== [e2e-build] make build-binary (ci-contract-checks failed; building binary for E2E)\n'
+    if ! make build-binary; then
+        e2e_binary_ready=0
+    fi
+fi
+
+if ((e2e_all)); then
+    printf '\n=== [e2e] npm --prefix web run test:e2e (all specs)\n'
+    if ((!e2e_binary_ready)); then
+        printf 'pre-pr: skipping E2E because fallback make build-binary failed\n' >&2
+        record_fail "e2e  (all specs; make build-binary failed)"
+    elif npm --prefix web run test:e2e; then
+        record_pass "e2e  (all specs)"
+    else
+        record_fail "e2e  (all specs)"
+    fi
+elif ((${#e2e_specs[@]} > 0)); then
+    printf '\n=== [e2e] npm --prefix web run test:e2e -- %s\n' "${e2e_specs[*]}"
+    if ((!e2e_binary_ready)); then
+        printf 'pre-pr: skipping E2E because fallback make build-binary failed\n' >&2
+        record_fail "e2e  (${#e2e_specs[@]} spec(s); make build-binary failed)"
+    elif npm --prefix web run test:e2e -- "${e2e_specs[@]}"; then
+        record_pass "e2e  (${#e2e_specs[@]} spec(s))"
+    else
+        record_fail "e2e  (${#e2e_specs[@]} spec(s))"
+    fi
+fi
+
+printf '\n=== [new-tests] scripts/check-new-tests --fast --no-build %s\n' "$base"
+if ((!e2e_binary_ready && has_changed_e2e_files)); then
+    printf 'pre-pr: skipping check-new-tests because fallback make build-binary failed for changed E2E files\n' >&2
+    record_fail "check-new-tests (--fast --no-build; make build-binary failed)"
+elif "$check_new_tests" --fast --no-build "$base"; then
+    record_pass "check-new-tests (--fast --no-build)"
+else
+    record_fail "check-new-tests (--fast --no-build)"
+fi
+
+# -----------------------------------------------------------------------------
+# 5. Combined pass/fail summary.
+# -----------------------------------------------------------------------------
+printf '\npre-pr summary against %s (%s):\n' "$base" "$short_merge_base"
+printf '  %s\n' "${summary[@]}"
+if ((failed > 0)); then
+    printf 'Result: FAIL (%d of %d steps failed)\n' "$failed" "$total"
+    exit 1
+fi
+printf 'Result: PASS (%d of %d steps passed)\n' "$total" "$total"

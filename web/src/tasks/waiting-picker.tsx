@@ -212,6 +212,7 @@ export function TaskWaitingOnEditor({
   const [open, setOpen] = useState(autoOpen);
   const [activeIndex, setActiveIndex] = useState(0);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -453,7 +454,8 @@ export function TaskWaitingOnEditor({
 
   const addBlocker = useCallback(
     async (opt: WaitingOption) => {
-      if (disabled || saving) return;
+      if (disabled || savingRef.current) return;
+      savingRef.current = true;
       setSaving(true);
       setErrorMsg(null);
       const current = toTaskWaitingOnInputs(blockers);
@@ -465,19 +467,20 @@ export function TaskWaitingOnEditor({
         await onSaveWaitingOn([...current, nextItem]);
         setQuery('');
         setActiveIndex(0);
-        requestAnimationFrame(() => inputRef.current?.focus());
       } catch (err) {
         setErrorMsg(formatWaitingError(err));
       } finally {
+        savingRef.current = false;
         setSaving(false);
       }
     },
-    [blockers, disabled, inputRef, onSaveWaitingOn, saving],
+    [blockers, disabled, onSaveWaitingOn],
   );
 
   const removeBlocker = useCallback(
     async (target: TaskWaitingOn) => {
-      if (disabled || saving) return;
+      if (disabled || savingRef.current) return;
+      savingRef.current = true;
       setSaving(true);
       setErrorMsg(null);
       const remaining = blockers.filter(
@@ -488,15 +491,17 @@ export function TaskWaitingOnEditor({
       } catch (err) {
         setErrorMsg(formatWaitingError(err));
       } finally {
+        savingRef.current = false;
         setSaving(false);
       }
     },
-    [blockers, disabled, onSaveWaitingOn, saving],
+    [blockers, disabled, onSaveWaitingOn],
   );
 
   const dismissBlocker = useCallback(
     async (target: TaskWaitingOn) => {
-      if (disabled || saving) return;
+      if (disabled || savingRef.current) return;
+      savingRef.current = true;
       setSaving(true);
       setErrorMsg(null);
       try {
@@ -504,10 +509,11 @@ export function TaskWaitingOnEditor({
       } catch (err) {
         setErrorMsg(formatWaitingError(err));
       } finally {
+        savingRef.current = false;
         setSaving(false);
       }
     },
-    [disabled, onDismissDeletedBlocker, saving],
+    [disabled, onDismissDeletedBlocker],
   );
 
   const popupVisible = open && !disabled && (options.length > 0 || strippedQuery.length > 0);
@@ -589,7 +595,8 @@ export function TaskWaitingOnEditor({
               type="text"
               className="task-tag-input"
               value={query}
-              disabled={saving}
+              readOnly={saving}
+              aria-busy={saving || undefined}
               placeholder={
                 tab === 'task'
                   ? 'Search tasks by title or T- number…'
@@ -617,6 +624,7 @@ export function TaskWaitingOnEditor({
                 if (!autoOpen) setOpen(false);
               }}
               onChange={(event) => {
+                if (savingRef.current) return;
                 setQuery(event.target.value);
                 setOpen(true);
                 setErrorMsg(null);

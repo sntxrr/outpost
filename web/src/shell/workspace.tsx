@@ -132,9 +132,10 @@ function WorkspaceChrome({ user }: { user: User }) {
     }
   }, [currentPillar, focusHeaderSearch, navigate, path, setSidebarOpen, sidebarOpen, toggleRail, toggleShortcutCard, user.is_admin]);
   const shellShortcuts = useMemo(() => shortcuts.filter(({ scope }) => isSharedShortcutScope(scope)), [shortcuts]);
-  // Calendar shares one matcher with the shell so chords like G D take
-  // precedence over a single D when the prefix is active.
-  useShortcuts(onAction, currentPillar?.path === '/calendar', shellShortcuts);
+  // Stay registered on /calendar too so Global/Navigation shortcuts never go
+  // dead while LazyCalendarPage loads; globalCoordinator merges Calendar's
+  // higher-order registration into the same matcher once mounted.
+  useShortcuts(onAction, false, shellShortcuts);
 
   const signOutForm = useRef<HTMLFormElement>(null);
   const signOut = useMutation({

@@ -167,6 +167,7 @@ export function resolveTaskReorderCommand(
 /** Focuses a task Card or row inside `.tasks-surface` and scrolls it cleanly into view. */
 export function focusTaskElement(id: string): void {
   requestAnimationFrame(() => {
+    if (isTaskKeyBlockedTarget(document.activeElement) || isTaskKeyOverlayOpen()) return;
     const el = document.querySelector<HTMLElement>(`.tasks-surface [data-task-id="${CSS.escape(id)}"]`);
     el?.focus({ preventScroll: true });
     el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
