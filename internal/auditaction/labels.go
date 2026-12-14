@@ -104,10 +104,22 @@ var labels = map[string]string{
 	"cli.search_reindex":             "Rebuilt search from the command line",
 
 	// AI assistants (MCP).
+	"mcp.auth_rate_limited":                  "Too many AI assistant sign-in attempts",
+	"mcp.client_registered":                  "Registered an AI assistant client",
+	"mcp.connection_created":                 "Connected an AI assistant",
+	"mcp.connection_renamed":                 "Renamed an AI assistant connection",
+	"mcp.connection_revoked":                 "Revoked an AI assistant connection",
+	"mcp.connection_updated":                 "Changed AI assistant permissions",
+	"mcp.disabled":                           "Turned off AI assistants (MCP)",
+	"mcp.enabled":                            "Turned on AI assistants (MCP)",
 	"mcp.outbox_approved":                    "Approved an AI-staged email",
 	"mcp.outbox_discarded":                   "Discarded an AI-staged email",
 	"mcp.outbox_edited":                      "Opened an AI-staged email as a draft",
 	"mcp.outbox_queued":                      "AI assistant staged an email for approval",
+	"mcp.token_created":                      "Created an MCP access token",
+	"mcp.token_renamed":                      "Renamed an MCP access token",
+	"mcp.token_revoked":                      "Revoked an MCP access token",
+	"mcp.token_updated":                      "Changed MCP access token permissions",
 	"mcp.tokens_revoked_master_key_loss":     "MCP access tokens revoked after master key recovery",
 	"mcp.tokens_revoked_master_key_rotation": "MCP access tokens revoked after a master key change",
 

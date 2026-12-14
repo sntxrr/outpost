@@ -25,6 +25,12 @@ func authenticateRequest(r *http.Request, authFn func() authctx.Authenticator, c
 
 	principal, err := authenticator.Authenticate(r.Context(), r)
 	if err == nil && principal != nil && principal.WorkspaceID != "" {
+		if principal.AuthKind == authctx.AuthKindMCP {
+			p := NewProblem(http.StatusUnauthorized, "unauthenticated", "authentication required")
+			p.RequestID = logging.RequestIDFromContext(r.Context())
+			p.WithHeader("WWW-Authenticate", `Bearer error="invalid_token"`)
+			return nil, p
+		}
 		if principal.AuthKind == authctx.AuthKindSession {
 			if csrfProb := verifyCookieCSRF(r, cfgFn); csrfProb != nil {
 				return nil, csrfProb

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode"
@@ -162,4 +163,235 @@ func (s *MCPSettings) validate() error {
 		return fmt.Errorf("config %s %q must be empty or one of none, read, write, delete, send", MCPMaxTierKey, s.MaxTier)
 	}
 	return nil
+}
+
+// MCPAppPermissions holds Read, Write, and Delete permissions for one App.
+type MCPAppPermissions struct {
+	Read   bool `json:"read"`
+	Write  bool `json:"write"`
+	Delete bool `json:"delete"`
+}
+
+// MCPMailPermissions holds Read, Write, Delete, and Send permissions for Email.
+type MCPMailPermissions struct {
+	Read   bool `json:"read"`
+	Write  bool `json:"write"`
+	Delete bool `json:"delete"`
+	Send   bool `json:"send"`
+}
+
+// MCPPermissions is the 6-App × Tier permission matrix shared by the Instance
+// Admin ceiling and per-connection/token grants.
+type MCPPermissions struct {
+	Mail     MCPMailPermissions `json:"mail"`
+	Drive    MCPAppPermissions  `json:"drive"`
+	Notes    MCPAppPermissions  `json:"notes"`
+	Calendar MCPAppPermissions  `json:"calendar"`
+	Contacts MCPAppPermissions  `json:"contacts"`
+	Tasks    MCPAppPermissions  `json:"tasks"`
+}
+
+// ReadOnlyMCPPermissions returns an MCPPermissions matrix granting Read across
+// all six Apps with Write, Delete, and Send disabled.
+func ReadOnlyMCPPermissions() MCPPermissions {
+	return MCPPermissions{
+		Mail:     MCPMailPermissions{Read: true},
+		Drive:    MCPAppPermissions{Read: true},
+		Notes:    MCPAppPermissions{Read: true},
+		Calendar: MCPAppPermissions{Read: true},
+		Contacts: MCPAppPermissions{Read: true},
+		Tasks:    MCPAppPermissions{Read: true},
+	}
+}
+
+// IsAllZero reports whether every permission cell across all six Apps is false.
+func (p MCPPermissions) IsAllZero() bool {
+	return p == (MCPPermissions{})
+}
+
+// Allows reports whether the given (app, tier) cell is enabled.
+func (p MCPPermissions) Allows(app, tier string) bool {
+	a := strings.ToLower(strings.TrimSpace(app))
+	t := strings.ToLower(strings.TrimSpace(tier))
+	switch a {
+	case "mail", "email":
+		switch t {
+		case MCPTierRead:
+			return p.Mail.Read
+		case MCPTierWrite:
+			return p.Mail.Write
+		case MCPTierDelete:
+			return p.Mail.Delete
+		case MCPTierSend:
+			return p.Mail.Send
+		}
+	case "drive":
+		return allowsMCPAppTier(p.Drive, t)
+	case "notes":
+		return allowsMCPAppTier(p.Notes, t)
+	case "calendar":
+		return allowsMCPAppTier(p.Calendar, t)
+	case "contacts":
+		return allowsMCPAppTier(p.Contacts, t)
+	case "tasks":
+		return allowsMCPAppTier(p.Tasks, t)
+	}
+	return false
+}
+
+func allowsMCPAppTier(a MCPAppPermissions, tier string) bool {
+	switch tier {
+	case MCPTierRead:
+		return a.Read
+	case MCPTierWrite:
+		return a.Write
+	case MCPTierDelete:
+		return a.Delete
+	default:
+		return false
+	}
+}
+
+// Intersect returns the element-wise intersection (p ∩ other) of two permission
+// matrices, used to compute effective permissions (Admin ceiling ∩ connection).
+func (p MCPPermissions) Intersect(other MCPPermissions) MCPPermissions {
+	return MCPPermissions{
+		Mail: MCPMailPermissions{
+			Read:   p.Mail.Read && other.Mail.Read,
+			Write:  p.Mail.Write && other.Mail.Write,
+			Delete: p.Mail.Delete && other.Mail.Delete,
+			Send:   p.Mail.Send && other.Mail.Send,
+		},
+		Drive: MCPAppPermissions{
+			Read:   p.Drive.Read && other.Drive.Read,
+			Write:  p.Drive.Write && other.Drive.Write,
+			Delete: p.Drive.Delete && other.Drive.Delete,
+		},
+		Notes: MCPAppPermissions{
+			Read:   p.Notes.Read && other.Notes.Read,
+			Write:  p.Notes.Write && other.Notes.Write,
+			Delete: p.Notes.Delete && other.Notes.Delete,
+		},
+		Calendar: MCPAppPermissions{
+			Read:   p.Calendar.Read && other.Calendar.Read,
+			Write:  p.Calendar.Write && other.Calendar.Write,
+			Delete: p.Calendar.Delete && other.Calendar.Delete,
+		},
+		Contacts: MCPAppPermissions{
+			Read:   p.Contacts.Read && other.Contacts.Read,
+			Write:  p.Contacts.Write && other.Contacts.Write,
+			Delete: p.Contacts.Delete && other.Contacts.Delete,
+		},
+		Tasks: MCPAppPermissions{
+			Read:   p.Tasks.Read && other.Tasks.Read,
+			Write:  p.Tasks.Write && other.Tasks.Write,
+			Delete: p.Tasks.Delete && other.Tasks.Delete,
+		},
+	}
+}
+
+// HasMutedCells reports whether p has at least one granted cell that is
+// currently disabled in adminCeiling.
+func (p MCPPermissions) HasMutedCells(adminCeiling MCPPermissions) bool {
+	return p != p.Intersect(adminCeiling)
+}
+
+// MergePreservingAdminMuted updates stored permissions with requested values
+// for cells permitted by adminCeiling while preserving existing stored values
+// for cells currently muted ("Disabled by Admin") in adminCeiling.
+func (p MCPPermissions) MergePreservingAdminMuted(requested, adminCeiling MCPPermissions) MCPPermissions {
+	mergeApp := func(cur, req, ceil MCPAppPermissions) MCPAppPermissions {
+		out := cur
+		if ceil.Read {
+			out.Read = req.Read
+		}
+		if ceil.Write {
+			out.Write = req.Write
+		}
+		if ceil.Delete {
+			out.Delete = req.Delete
+		}
+		return out
+	}
+	out := MCPPermissions{
+		Mail:     p.Mail,
+		Drive:    mergeApp(p.Drive, requested.Drive, adminCeiling.Drive),
+		Notes:    mergeApp(p.Notes, requested.Notes, adminCeiling.Notes),
+		Calendar: mergeApp(p.Calendar, requested.Calendar, adminCeiling.Calendar),
+		Contacts: mergeApp(p.Contacts, requested.Contacts, adminCeiling.Contacts),
+		Tasks:    mergeApp(p.Tasks, requested.Tasks, adminCeiling.Tasks),
+	}
+	if adminCeiling.Mail.Read {
+		out.Mail.Read = requested.Mail.Read
+	}
+	if adminCeiling.Mail.Write {
+		out.Mail.Write = requested.Mail.Write
+	}
+	if adminCeiling.Mail.Delete {
+		out.Mail.Delete = requested.Mail.Delete
+	}
+	if adminCeiling.Mail.Send {
+		out.Mail.Send = requested.Mail.Send
+	}
+	return out
+}
+
+// ApplyConfig applies [mcp] allow_mail_send and [mcp] max_tier constraints to p
+// and returns the effective Admin ceiling.
+func (p MCPPermissions) ApplyConfig(mcpCfg MCPSettings, prov MCPConfigProvenance) MCPPermissions {
+	out := p
+	if prov.AllowMailSend.Locked {
+		out.Mail.Send = mcpCfg.AllowMailSend
+	}
+	if !mcpCfg.AllowsTier(MCPTierRead) {
+		out.Mail.Read = false
+		out.Drive.Read = false
+		out.Notes.Read = false
+		out.Calendar.Read = false
+		out.Contacts.Read = false
+		out.Tasks.Read = false
+	}
+	if !mcpCfg.AllowsTier(MCPTierWrite) {
+		out.Mail.Write = false
+		out.Drive.Write = false
+		out.Notes.Write = false
+		out.Calendar.Write = false
+		out.Contacts.Write = false
+		out.Tasks.Write = false
+	}
+	if !mcpCfg.AllowsTier(MCPTierDelete) {
+		out.Mail.Delete = false
+		out.Drive.Delete = false
+		out.Notes.Delete = false
+		out.Calendar.Delete = false
+		out.Contacts.Delete = false
+		out.Tasks.Delete = false
+	}
+	if !mcpCfg.AllowsTier(MCPTierSend) {
+		out.Mail.Send = false
+	}
+	return out
+}
+
+// ParseMCPPermissions decodes a JSON-encoded MCPPermissions value. Empty or
+// whitespace-only input returns the all-zero matrix.
+func ParseMCPPermissions(raw string) (MCPPermissions, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return MCPPermissions{}, nil
+	}
+	var p MCPPermissions
+	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		return MCPPermissions{}, err
+	}
+	return p, nil
+}
+
+// MarshalMCPPermissions encodes p into canonical JSON for SQLite storage.
+func MarshalMCPPermissions(p MCPPermissions) string {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }

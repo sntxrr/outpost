@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -107,7 +108,7 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 		}
 	})
 
-	root.Post(auth.OAuthTokenPath, oauthFormHandler(deps, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
+	root.Post(auth.OAuthTokenPath, oauthFormHandler(deps, true, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
 		clientID := form.Get("client_id")
 		switch form.Get("grant_type") {
 		case "authorization_code":
@@ -127,7 +128,7 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 		}
 	}))
 
-	root.Post(auth.OAuthRevokePath, oauthFormHandler(deps, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
+	root.Post(auth.OAuthRevokePath, oauthFormHandler(deps, false, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
 		if form.Get("token") == "" {
 			return nil, oauthRequestError("invalid_request")
 		}
@@ -146,7 +147,7 @@ type oauthRequestError string
 
 func (e oauthRequestError) Error() string { return string(e) }
 
-func oauthFormHandler(deps Dependencies, handle func(context.Context, *auth.Service, url.Values) (any, error)) http.HandlerFunc {
+func oauthFormHandler(deps Dependencies, rateLimitAuthFailures bool, handle func(context.Context, *auth.Service, url.Values) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
 		svc := routeAuthService(deps)
@@ -154,17 +155,38 @@ func oauthFormHandler(deps Dependencies, handle func(context.Context, *auth.Serv
 			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
 			return
 		}
+		clientIP := ClientInfoFromContext(r.Context()).IP
+		if rateLimitAuthFailures {
+			if err := svc.CheckMCPAuthRateLimit(r.Context(), clientIP, "oauth_token"); err != nil {
+				var rlErr *auth.RateLimitedError
+				if errors.As(err, &rlErr) {
+					secs := int(rlErr.RetryAfter.Seconds())
+					if secs < 1 {
+						secs = 1
+					}
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+					writeOAuthError(w, http.StatusTooManyRequests, "rate_limited")
+					return
+				}
+			}
+		}
 		form := oauthPostedForm(w, r)
 		if form == nil {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
 		if r.Header.Get("Authorization") != "" || form.Has("client_secret") || !svc.OAuthClientRegistered(r.Context(), form.Get("client_id")) {
+			if rateLimitAuthFailures {
+				svc.RecordMCPAuthFailure(clientIP)
+			}
 			writeOAuthError(w, http.StatusBadRequest, "invalid_client")
 			return
 		}
 		body, err := handle(r.Context(), svc, form)
 		if err != nil {
+			if rateLimitAuthFailures && (errors.Is(err, auth.ErrOAuthGrant) || errors.Is(err, auth.ErrOAuthClient)) {
+				svc.RecordMCPAuthFailure(clientIP)
+			}
 			status, code := oauthError(err)
 			writeOAuthError(w, status, code)
 			return

@@ -341,6 +341,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerShares(authedAPI, deps)
 	registerPublicShares(root, api, deps)
 	registerAppPasswords(authedAPI, deps)
+	registerUserMCP(authedAPI, stepUpAPI, deps)
 	registerDAVSetup(authedAPI, deps)
 	registerPublicAccountRoutes(api, deps)
 	adminAPI := huma.NewGroup(authedAPI)

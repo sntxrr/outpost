@@ -160,13 +160,14 @@ func VerifyPassword(password, encoded string) (bool, error) {
 
 // ChangePasswordInput holds inputs for changing an authenticated User's password.
 type ChangePasswordInput struct {
-	UserID              string
-	WorkspaceID         string
-	SessionID           string
-	CurrentPassword     string
-	NewPassword         string
-	RevokeOtherSessions bool
-	ClientIP            string
+	UserID               string
+	WorkspaceID          string
+	SessionID            string
+	CurrentPassword      string
+	NewPassword          string
+	RevokeOtherSessions  bool
+	RevokeMCPConnections bool
+	ClientIP             string
 }
 
 func (s *Service) getDummyHash() string {
@@ -202,7 +203,7 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	}
 
 	nowStr := db.FormatTime(s.clock.Now())
-	var revokedIDs, revokedFamilies []string
+	var revokedIDs, revokedFamilies, revokedMCPFamilies []string
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := requireCurrentCredentials(ctx, q, in.UserID, uRow.AuthGeneration); err != nil {
 			return err
@@ -257,6 +258,24 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			}
 		}
 
+		if in.RevokeMCPConnections {
+			var merr error
+			revokedMCPFamilies, merr = q.DeleteUserMCPOAuthFamilies(ctx, in.UserID)
+			if merr != nil {
+				return merr
+			}
+			if _, merr = q.DeleteUserPendingMCPApprovals(ctx, in.UserID); merr != nil {
+				return merr
+			}
+			if _, merr = q.DeleteUserPendingMCPCodes(ctx, in.UserID); merr != nil {
+				return merr
+			}
+		}
+
+		meta := map[string]any{"revoked_other_sessions": len(revokedIDs)}
+		if in.RevokeMCPConnections {
+			meta["revoked_mcp_connections"] = len(revokedMCPFamilies)
+		}
 		return insertAuditLog(ctx, q, nowStr, auditEntry{
 			WorkspaceID: in.WorkspaceID,
 			ActorType:   "user",
@@ -265,7 +284,7 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			TargetType:  "user",
 			TargetID:    in.UserID,
 			ClientIP:    in.ClientIP,
-			Metadata:    map[string]any{"revoked_other_sessions": len(revokedIDs)},
+			Metadata:    meta,
 		})
 	})
 	if err != nil {
@@ -276,6 +295,9 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 		s.disconnectCredential(sid)
 	}
 	for _, family := range revokedFamilies {
+		s.disconnectCredential(family)
+	}
+	for _, family := range revokedMCPFamilies {
 		s.disconnectCredential(family)
 	}
 	return nil

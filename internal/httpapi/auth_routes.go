@@ -178,9 +178,10 @@ type listSecurityActivityOutput struct {
 }
 
 type changePasswordRequestBody struct {
-	CurrentPassword     string `json:"current_password" doc:"Current User password."`
-	NewPassword         string `json:"new_password" doc:"New password (minimum 8 characters)."`
-	RevokeOtherSessions bool   `json:"revoke_other_sessions,omitempty" doc:"When true, revokes all other active web sessions for this User."`
+	CurrentPassword      string `json:"current_password" doc:"Current User password."`
+	NewPassword          string `json:"new_password" doc:"New password (minimum 8 characters)."`
+	RevokeOtherSessions  bool   `json:"revoke_other_sessions,omitempty" doc:"When true, revokes all other active web sessions for this User."`
+	RevokeMCPConnections bool   `json:"revoke_mcp_connections,omitempty" doc:"When true, revokes all active OAuth MCP Connections for this User."`
 }
 
 type changePasswordInput struct {
@@ -591,13 +592,14 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		principal, _ := authctx.FromContext(ctx)
 		ci := ClientInfoFromContext(ctx)
 		if err := svc.ChangePassword(ctx, auth.ChangePasswordInput{
-			UserID:              principal.UserID,
-			WorkspaceID:         principal.WorkspaceID,
-			SessionID:           principal.TokenID,
-			CurrentPassword:     input.Body.CurrentPassword,
-			NewPassword:         input.Body.NewPassword,
-			RevokeOtherSessions: input.Body.RevokeOtherSessions,
-			ClientIP:            ci.IP,
+			UserID:               principal.UserID,
+			WorkspaceID:          principal.WorkspaceID,
+			SessionID:            principal.TokenID,
+			CurrentPassword:      input.Body.CurrentPassword,
+			NewPassword:          input.Body.NewPassword,
+			RevokeOtherSessions:  input.Body.RevokeOtherSessions,
+			RevokeMCPConnections: input.Body.RevokeMCPConnections,
+			ClientIP:             ci.IP,
 		}); err != nil {
 			return nil, mapAuthError(ctx, deps.Logger, err)
 		}
@@ -879,8 +881,21 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		return p
 	}
 
+	var userMCPDisableErr *auth.UserMCPDisableConfirmationError
 	var p *Problem
 	switch {
+	case errors.As(err, &userMCPDisableErr):
+		p = NewProblem(http.StatusConflict, "mcp_disable_confirmation_required", userMCPDisableErr.Error()).
+			WithExtension("active_connections", userMCPDisableErr.ActiveConnections).
+			WithExtension("active_access_tokens", userMCPDisableErr.ActiveAccessTokens)
+	case errors.Is(err, auth.ErrMCPDisabled):
+		p = NewProblem(http.StatusForbidden, "mcp_disabled", err.Error())
+	case errors.Is(err, auth.ErrMCPUserDisabled):
+		p = NewProblem(http.StatusForbidden, "mcp_user_disabled", err.Error())
+	case errors.Is(err, auth.ErrMCPAccessTokensDisabled):
+		p = NewProblem(http.StatusForbidden, "mcp_access_tokens_disabled", err.Error())
+	case errors.Is(err, auth.ErrMCPPermissionDenied):
+		p = NewProblem(http.StatusForbidden, "mcp_permission_denied", err.Error())
 	case errors.Is(err, authctx.ErrUnauthenticated):
 		p = NewProblem(http.StatusUnauthorized, "unauthenticated", err.Error())
 	case errors.Is(err, auth.ErrAdminRequired):
