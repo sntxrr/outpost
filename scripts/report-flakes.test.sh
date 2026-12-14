@@ -6,6 +6,10 @@
 # spam cap are verified with no network access. Run with `make test-report-flakes`.
 set -euo pipefail
 
+# Isolate tests from GitHub Actions runner env vars (e.g. GITHUB_REPOSITORY
+# would otherwise populate --repo in the no-repo --dry-run test).
+unset GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_SHA GITHUB_SERVER_URL
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 script="$root/scripts/report-flakes"
 
@@ -1024,6 +1028,10 @@ run_case() {
     set +e
     (
         set -euo pipefail
+
+# Isolate tests from GitHub Actions runner env vars (e.g. GITHUB_REPOSITORY
+# would otherwise populate --repo in the no-repo --dry-run test).
+unset GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_SHA GITHUB_SERVER_URL
         "$1"
     )
     rc=$?
