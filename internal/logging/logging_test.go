@@ -133,4 +133,20 @@ func TestRequestIDMiddlewareAttachesHeaderContextAndLogs(t *testing.T) {
 	if strings.Contains(buf.String(), "should-not-appear") {
 		t.Fatalf("query string leaked into request log: %s", buf.String())
 	}
+
+	// OAuth consent approval path tokens are redacted in request logs.
+	buf.Reset()
+	consentReq := httptest.NewRequest(http.MethodGet, "/api/v1/oauth/consent/secret-approval-token-value", nil)
+	consentRec := httptest.NewRecorder()
+	h.ServeHTTP(consentRec, consentReq)
+	if strings.Contains(buf.String(), "secret-approval-token-value") {
+		t.Fatalf("OAuth consent approval token leaked into request log: %s", buf.String())
+	}
+	var consentLog map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &consentLog); err != nil {
+		t.Fatalf("invalid consent JSON log: %v (%s)", err, buf.String())
+	}
+	if consentLog["path"] != "/api/v1/oauth/consent/"+logging.RedactedValue {
+		t.Fatalf("logged consent path = %v, want /api/v1/oauth/consent/%s", consentLog["path"], logging.RedactedValue)
+	}
 }

@@ -2,21 +2,25 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 )
 
-func registerOAuthRoutes(root chi.Router, deps Dependencies) {
+func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies) {
 	registerOAuthDiscoveryRoutes(root, deps)
+	registerOAuthConsentRoutes(authedAPI, deps)
 
 	root.Get(auth.OAuthAuthorizePath, func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
@@ -31,17 +35,44 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 			return
 		}
 		clientID, redirect := query.Get("client_id"), query.Get("redirect_uri")
-		if err := svc.CheckOAuthRedirect(r.Context(), clientID, redirect); err != nil {
-			status, code := oauthError(err)
-			writeOAuthError(w, status, code)
+		if clientID == "" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client")
 			return
 		}
-		client, err := svc.LookupOAuthClient(r.Context(), clientID)
+		if redirect == "" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+
+		// Require an authenticated browser session BEFORE performing any
+		// client resolution or outbound CIMD metadata fetch.
+		p, err := svc.AuthenticateSession(r.Context(), r)
 		if err != nil {
+			next := auth.OAuthAuthorizePath + "?" + query.Encode()
+			http.Redirect(w, r, "/login?"+url.Values{"next": {next}}.Encode(), http.StatusFound)
+			return
+		}
+		reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
+
+		clientIP := ClientInfoFromContext(r.Context()).IP
+		resolved, err := svc.ResolveOAuthAuthorizeClient(r.Context(), clientID, redirect, clientIP)
+		if err != nil {
+			var rlErr *auth.RateLimitedError
+			if errors.As(err, &rlErr) {
+				secs := int(rlErr.RetryAfter.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				writeOAuthError(w, http.StatusTooManyRequests, "rate_limited")
+				return
+			}
 			status, code := oauthError(err)
 			writeOAuthError(w, status, code)
 			return
 		}
+		client := resolved.Client
+
 		issuer := canonicalPublicURL(deps.Config())
 		state := query.Get("state")
 		switch query.Get("response_type") {
@@ -69,22 +100,16 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 			return
 		}
 
-		p, err := svc.AuthenticateSession(r.Context(), r)
-		if err != nil {
-			next := auth.OAuthAuthorizePath + "?" + query.Encode()
-			http.Redirect(w, r, "/login?"+url.Values{"next": {next}}.Encode(), http.StatusFound)
-			return
-		}
-		reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
 		approval, err := svc.BeginOAuthApproval(r.Context(), p, auth.OAuthAuthorization{
-			ClientID:    clientID,
-			RedirectURI: redirect,
-			Challenge:   challenge,
-			Scopes:      scopes,
-			State:       state,
-			Purpose:     client.Purpose,
-			Resource:    resource,
-			DisplayName: client.ClientName,
+			ClientID:         clientID,
+			RedirectURI:      redirect,
+			Challenge:        challenge,
+			Scopes:           scopes,
+			State:            state,
+			Purpose:          client.Purpose,
+			Resource:         resource,
+			CIMDMetadataJSON: resolved.CIMDMetadataJSON,
+			DisplayName:      client.ClientName,
 		})
 		if err != nil {
 			oauthRedirect(w, r, issuer, redirect, state, "error", "server_error")
@@ -125,7 +150,8 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 		case errors.Is(err, auth.ErrOAuthGrant):
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
 		case errors.Is(err, auth.ErrStepUpRequired), errors.Is(err, auth.ErrAdminRequired), errors.Is(err, authctx.ErrUnauthenticated),
-			errors.Is(err, auth.ErrMCPDisabled), errors.Is(err, auth.ErrMCPUserDisabled):
+			errors.Is(err, auth.ErrMCPDisabled), errors.Is(err, auth.ErrMCPUserDisabled),
+			errors.Is(err, auth.ErrMCPAdminCeilingEmpty), errors.Is(err, auth.ErrMCPNoPermissionsSelected):
 			oauthRedirect(w, r, issuer, result.RedirectURI, result.State, "error", "access_denied")
 		case err != nil:
 			writeOAuthError(w, http.StatusInternalServerError, "server_error")
@@ -163,6 +189,74 @@ func registerOAuthRoutes(root chi.Router, deps Dependencies) {
 		}
 		return nil, svc.RevokeOAuthToken(ctx, form.Get("client_id"), form.Get("token"))
 	}))
+
+	root.Post(auth.OAuthRegisterPath, func(w http.ResponseWriter, r *http.Request) {
+		authFlowNoStore(w)
+		svc := routeAuthService(deps)
+		if svc == nil {
+			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
+			return
+		}
+		enabled, err := svc.IsDCREnabled(r.Context())
+		if err != nil {
+			writeOAuthError(w, http.StatusInternalServerError, "server_error")
+			return
+		}
+		if !enabled {
+			WriteProblem(w, r, NewProblem(http.StatusNotFound, "not_found", "dynamic client registration is not available"))
+			return
+		}
+		if !checkWellKnownOrigin(r, deps.Config) {
+			writeOAuthError(w, http.StatusForbidden, "access_denied")
+			return
+		}
+
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || (mediaType != "application/json" && !(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))) {
+			writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_client_metadata", "Content-Type must be application/json")
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		var req auth.DCRRegistrationRequest
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&req); err != nil {
+			writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_client_metadata", "malformed JSON request body")
+			return
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_client_metadata", "unexpected trailing JSON data")
+			return
+		}
+
+		clientIP := ClientInfoFromContext(r.Context()).IP
+		resp, err := svc.RegisterDCRClient(r.Context(), req, clientIP)
+		if err != nil {
+			var rlErr *auth.RateLimitedError
+			switch {
+			case errors.Is(err, auth.ErrDCRDisabled):
+				WriteProblem(w, r, NewProblem(http.StatusNotFound, "not_found", "dynamic client registration is not available"))
+			case errors.As(err, &rlErr):
+				secs := int(rlErr.RetryAfter.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				writeOAuthErrorDescription(w, http.StatusTooManyRequests, "rate_limited", rlErr.Error())
+			case errors.Is(err, auth.ErrDCRClientCapReached):
+				writeOAuthErrorDescription(w, http.StatusTooManyRequests, "too_many_clients", err.Error())
+			case errors.Is(err, auth.ErrDCRInvalidRedirectURI):
+				writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
+			case errors.Is(err, auth.ErrDCRInvalidMetadata):
+				writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
+			default:
+				writeOAuthError(w, http.StatusInternalServerError, "server_error")
+			}
+			return
+		}
+		writeJSON(w, http.StatusCreated, resp)
+	})
 }
 
 func routeAuthService(deps Dependencies) *auth.Service {

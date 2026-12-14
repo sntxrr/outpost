@@ -311,7 +311,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	stepUpAPI := huma.NewGroup(authedAPI)
 	stepUpAPI.UseMiddleware(humaStepUpMiddleware(api, deps.Clock))
 
-	registerOAuthRoutes(root, deps)
+	registerOAuthRoutes(root, authedAPI, deps)
 	registerAuthRoutes(api, authedAPI, stepUpAPI, deps)
 	registerPreferences(authedAPI, deps)
 	registerProfile(authedAPI, deps)

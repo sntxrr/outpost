@@ -56,7 +56,7 @@ func seedRegisteredMCPOAuthClient(t *testing.T, ti *testutil.TestInstance, clien
 			RedirectUri:      redirectURIs[0],
 			Loopback:         loopback,
 			RedirectUrisJson: string(urisJSON),
-			RegistrationType: "cimd",
+			RegistrationType: "builtin",
 			ClientName:       clientName,
 			MetadataOrigin:   "https://assistant.example.test",
 			GrantTypesJson:   grantsJSON,

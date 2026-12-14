@@ -12860,6 +12860,343 @@
         ],
         "type": "object"
       },
+      "OAuthConsentDecisionInput": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_identity_ids": {
+            "description": "Optional Mail Sending Identity allowlist for Mail: Send (empty means any Sending Identity).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "decision": {
+            "description": "User decision: allow grants access; deny cancels and redirects with access_denied.",
+            "enum": [
+              "allow",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Optional display name override for the created MCP Connection.",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/MCPPermissions",
+            "description": "Initial 6-App x Tier MCP permission matrix (MCP approvals only). Defaults to the saved draft."
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      },
+      "OAuthConsentDecisionResult": {
+        "additionalProperties": false,
+        "properties": {
+          "redirect_to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "redirect_to"
+        ],
+        "type": "object"
+      },
+      "OAuthConsentDraftPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_identity_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "display_name": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/MCPPermissions"
+          }
+        },
+        "type": "object"
+      },
+      "OAuthConsentResource": {
+        "additionalProperties": false,
+        "properties": {
+          "admin_ceiling": {
+            "$ref": "#/components/schemas/MCPPermissions"
+          },
+          "admin_ceiling_empty": {
+            "type": "boolean"
+          },
+          "allowed_identity_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "client_name": {
+            "type": "string"
+          },
+          "client_name_source": {
+            "enum": [
+              "builtin",
+              "publisher_supplied",
+              "self_reported"
+            ],
+            "type": "string"
+          },
+          "client_uri": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "instance_mcp_enabled": {
+            "type": "boolean"
+          },
+          "logo_uri": {
+            "type": "string"
+          },
+          "metadata_origin": {
+            "type": "string"
+          },
+          "purpose": {
+            "enum": [
+              "api",
+              "mcp"
+            ],
+            "type": "string"
+          },
+          "redirect_host": {
+            "type": "string"
+          },
+          "redirect_loopback": {
+            "type": "boolean"
+          },
+          "redirect_uri": {
+            "type": "string"
+          },
+          "refusal_reason": {
+            "enum": [
+              "instance_mcp_disabled",
+              "client_not_allowed",
+              "user_mcp_disabled",
+              "admin_ceiling_empty"
+            ],
+            "type": "string"
+          },
+          "registration_type": {
+            "enum": [
+              "builtin",
+              "cimd",
+              "dcr"
+            ],
+            "type": "string"
+          },
+          "requires_step_up": {
+            "type": "boolean"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/OAuthConsentScope"
+            },
+            "type": "array"
+          },
+          "selected_permissions": {
+            "$ref": "#/components/schemas/MCPPermissions"
+          },
+          "sending_identities": {
+            "items": {
+              "$ref": "#/components/schemas/MCPSendingIdentity"
+            },
+            "type": "array"
+          },
+          "step_up_satisfied": {
+            "type": "boolean"
+          },
+          "user_mcp_enabled": {
+            "type": "boolean"
+          },
+          "verified_origin": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "purpose",
+          "client_id",
+          "client_name",
+          "client_name_source",
+          "registration_type",
+          "verified_origin",
+          "redirect_uri",
+          "redirect_host",
+          "redirect_loopback",
+          "scopes",
+          "requires_step_up",
+          "step_up_satisfied",
+          "expires_at",
+          "instance_mcp_enabled",
+          "user_mcp_enabled",
+          "admin_ceiling",
+          "admin_ceiling_empty",
+          "selected_permissions",
+          "allowed_identity_ids",
+          "sending_identities"
+        ],
+        "type": "object"
+      },
+      "OAuthConsentScope": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "label"
+        ],
+        "type": "object"
+      },
+      "OAuthDCRRegistrationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "client_name": {
+            "type": "string"
+          },
+          "client_uri": {
+            "type": "string"
+          },
+          "grant_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "logo_uri": {
+            "type": "string"
+          },
+          "redirect_uris": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "response_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "token_endpoint_auth_method": {
+            "type": "string"
+          },
+          "token_endpoint_auth_methods_supported": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "redirect_uris"
+        ],
+        "type": "object"
+      },
+      "OAuthDCRRegistrationResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_id_issued_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "client_name": {
+            "type": "string"
+          },
+          "client_uri": {
+            "type": "string"
+          },
+          "grant_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "logo_uri": {
+            "type": "string"
+          },
+          "redirect_uris": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "response_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "token_endpoint_auth_method": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "client_id_issued_at",
+          "redirect_uris",
+          "grant_types",
+          "response_types",
+          "scope",
+          "token_endpoint_auth_method"
+        ],
+        "type": "object"
+      },
       "OAuthMeta": {
         "additionalProperties": false,
         "properties": {
@@ -61278,7 +61615,7 @@
             }
           },
           {
-            "description": "Registered first-party public client ID.",
+            "description": "Registered client ID or allowlisted CIMD metadata URL.",
             "in": "query",
             "name": "client_id",
             "required": true,
@@ -61287,7 +61624,7 @@
             }
           },
           {
-            "description": "Registered callback URI.",
+            "description": "Registered or allowlisted callback URI.",
             "in": "query",
             "name": "redirect_uri",
             "required": true,
@@ -61314,9 +61651,17 @@
             }
           },
           {
-            "description": "Space-separated scopes. Defaults to workspace:read.",
+            "description": "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.",
             "in": "query",
             "name": "scope",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC 8707 canonical MCP resource URL for MCP clients.",
+            "in": "query",
+            "name": "resource",
             "schema": {
               "type": "string"
             }
@@ -61352,6 +61697,24 @@
             }
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "429": {
             "content": {
               "application/json": {
                 "schema": {
@@ -61406,7 +61769,7 @@
             "description": "OAuth protocol error"
           }
         },
-        "summary": "Authorize a first-party public client",
+        "summary": "Authorize a first-party or MCP public client",
         "tags": [
           "OAuth"
         ]
@@ -61530,6 +61893,501 @@
           }
         ],
         "summary": "Approve or deny the authorization request in the browser",
+        "tags": [
+          "OAuth"
+        ]
+      }
+    },
+    "/api/v1/oauth/consent/{id}": {
+      "get": {
+        "description": "Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.",
+        "operationId": "getOAuthConsent",
+        "parameters": [
+          {
+            "description": "Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthConsentResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Inspect a pending OAuth consent request",
+        "tags": [
+          "OAuth"
+        ]
+      },
+      "patch": {
+        "description": "Updates selected MCP permissions, optional Sending Identity allowlist, and display name on a pending 10-minute MCP OAuth approval without consuming it so User selections survive an OIDC Step-up redirect.",
+        "operationId": "updateOAuthConsentDraft",
+        "parameters": [
+          {
+            "description": "Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize.",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OAuthConsentDraftPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthConsentResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Save draft MCP consent selections across Step-up round-trips",
+        "tags": [
+          "OAuth"
+        ]
+      },
+      "post": {
+        "description": "Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.",
+        "operationId": "submitOAuthConsent",
+        "parameters": [
+          {
+            "description": "Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Opaque single-use OAuth approval token issued by GET /api/v1/oauth/authorize.",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OAuthConsentDecisionInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthConsentDecisionResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Approve or cancel a pending OAuth consent request",
+        "tags": [
+          "OAuth"
+        ]
+      }
+    },
+    "/api/v1/oauth/register": {
+      "post": {
+        "operationId": "oauthRegister",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OAuthDCRRegistrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthDCRRegistrationResponse"
+                }
+              }
+            },
+            "description": "Registered public MCP client"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request rejected"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          }
+        },
+        "security": [],
+        "summary": "Dynamically register a public PKCE MCP client (RFC 7591, allowlisted)",
         "tags": [
           "OAuth"
         ]

@@ -896,6 +896,14 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		p = NewProblem(http.StatusForbidden, "mcp_access_tokens_disabled", err.Error())
 	case errors.Is(err, auth.ErrMCPPermissionDenied):
 		p = NewProblem(http.StatusForbidden, "mcp_permission_denied", err.Error())
+	case errors.Is(err, auth.ErrMCPAdminCeilingEmpty):
+		p = NewProblem(http.StatusForbidden, "mcp_admin_ceiling_empty", err.Error())
+	case errors.Is(err, auth.ErrMCPNoPermissionsSelected):
+		p = NewProblem(http.StatusUnprocessableEntity, "mcp_no_permissions_selected", err.Error())
+	case errors.Is(err, auth.ErrOAuthClient):
+		p = NewProblem(http.StatusBadRequest, "invalid_client", err.Error())
+	case errors.Is(err, auth.ErrOAuthRedirect):
+		p = NewProblem(http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 	case errors.Is(err, authctx.ErrUnauthenticated):
 		p = NewProblem(http.StatusUnauthorized, "unauthenticated", err.Error())
 	case errors.Is(err, auth.ErrAdminRequired):

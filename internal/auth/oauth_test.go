@@ -1,6 +1,12 @@
 package auth
 
-import "testing"
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/tumbleweedlabs/outpost/internal/clock"
+)
 
 func TestNormalizeOAuthScopesForPurpose(t *testing.T) {
 	t.Parallel()
@@ -147,5 +153,121 @@ func TestClientAllowsRefreshGrant(t *testing.T) {
 		if got := clientAllowsRefreshGrant(tc.raw); got != tc.want {
 			t.Fatalf("clientAllowsRefreshGrant(%q) = %v, want %v", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestMCPDCRRateLimiterBurstAndHourlyCap(t *testing.T) {
+	t.Parallel()
+
+	clk := clock.NewFake(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	limiter := NewMCPDCRRateLimiter(clk)
+
+	// Immediate burst of 3 succeeds; 4th is rejected with a 6-minute Retry-After.
+	for i := range 3 {
+		ok, retry := limiter.Allow("198.51.100.10")
+		if !ok || retry != 0 {
+			t.Fatalf("burst request %d = (%v, %v), want (true, 0)", i+1, ok, retry)
+		}
+	}
+	ok, retry := limiter.Allow("198.51.100.10")
+	if ok || retry != 6*time.Minute {
+		t.Fatalf("4th burst request = (%v, %v), want (false, 6m)", ok, retry)
+	}
+
+	// Independent IP is unaffected.
+	if okOther, _ := limiter.Allow("198.51.100.11"); !okOther {
+		t.Fatal("independent IP was unexpectedly rate-limited")
+	}
+
+	// Refill 1 token every 6 minutes for 7 more requests -> 10 total in the hour.
+	for i := range 7 {
+		clk.Advance(6 * time.Minute)
+		if ok, retry := limiter.Allow("198.51.100.10"); !ok || retry != 0 {
+			t.Fatalf("sustained request %d = (%v, %v), want (true, 0)", i+4, ok, retry)
+		}
+	}
+
+	// 6 minutes later a token has refilled, but the 10/hour sliding window blocks the 11th.
+	clk.Advance(6 * time.Minute) // now at +48m
+	ok, retry = limiter.Allow("198.51.100.10")
+	if ok || retry != 12*time.Minute {
+		t.Fatalf("11th request within 1h = (%v, %v), want (false, 12m)", ok, retry)
+	}
+
+	// Once the initial burst ages past 1 hour (+60m), registrations resume.
+	clk.Advance(12 * time.Minute)
+	if ok, retry := limiter.Allow("198.51.100.10"); !ok || retry != 0 {
+		t.Fatalf("post-window request = (%v, %v), want (true, 0)", ok, retry)
+	}
+}
+
+func TestValidateDCRMetadataSyntax(t *testing.T) {
+	t.Parallel()
+
+	// Valid public client using default grants/response_types and SEP-3149 plural array.
+	got, err := validateDCRMetadataSyntax(DCRRegistrationRequest{
+		ClientName:                        "Local CLI Agent",
+		ClientURI:                         "https://agent.example.com",
+		LogoURI:                           "https://agent.example.com/logo.png",
+		RedirectURIs:                      []string{"http://127.0.0.1/cb", "http://127.0.0.1/cb"},
+		TokenEndpointAuthMethodsSupported: []string{"none"},
+		Scope:                             "mcp",
+	})
+	if err != nil {
+		t.Fatalf("valid DCR metadata failed: %v", err)
+	}
+	if len(got.redirectURIs) != 1 || len(got.grantTypes) != 2 {
+		t.Fatalf("unexpected normalized DCR metadata: %+v", got)
+	}
+
+	cases := []struct {
+		name    string
+		req     DCRRegistrationRequest
+		wantErr error
+	}{
+		{
+			name:    "empty redirect_uris",
+			req:     DCRRegistrationRequest{},
+			wantErr: ErrDCRInvalidRedirectURI,
+		},
+		{
+			name:    "confidential auth method rejected",
+			req:     DCRRegistrationRequest{RedirectURIs: []string{"http://127.0.0.1/cb"}, TokenEndpointAuthMethod: "client_secret_basic"},
+			wantErr: ErrDCRInvalidMetadata,
+		},
+		{
+			name:    "sep-3149 without none rejected",
+			req:     DCRRegistrationRequest{RedirectURIs: []string{"http://127.0.0.1/cb"}, TokenEndpointAuthMethodsSupported: []string{"client_secret_post"}},
+			wantErr: ErrDCRInvalidMetadata,
+		},
+		{
+			name:    "client_credentials grant rejected",
+			req:     DCRRegistrationRequest{RedirectURIs: []string{"http://127.0.0.1/cb"}, GrantTypes: []string{"authorization_code", "client_credentials"}},
+			wantErr: ErrDCRInvalidMetadata,
+		},
+		{
+			name:    "non-mcp scope rejected",
+			req:     DCRRegistrationRequest{RedirectURIs: []string{"http://127.0.0.1/cb"}, Scope: "workspace:read"},
+			wantErr: ErrDCRInvalidMetadata,
+		},
+		{
+			name:    "javascript logo_uri rejected",
+			req:     DCRRegistrationRequest{RedirectURIs: []string{"http://127.0.0.1/cb"}, LogoURI: "javascript:alert(1)"},
+			wantErr: ErrDCRInvalidMetadata,
+		},
+		{
+			name:    "control character in client_name rejected",
+			req:     DCRRegistrationRequest{RedirectURIs: []string{"http://127.0.0.1/cb"}, ClientName: "Bad\nName"},
+			wantErr: ErrDCRInvalidMetadata,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := validateDCRMetadataSyntax(tc.req); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validateDCRMetadataSyntax(%s) err = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
 	}
 }
