@@ -414,6 +414,11 @@ test('opens phone new-task dialog when + New task is clicked before lazy TasksPa
   await page.setViewportSize({ width: 390, height: 844 });
   await post(context, origin, '/auth/setup', admin);
 
+  // Boot the Workspace shell first so requireUser + LazyWorkspace are already mounted
+  // and holding tasks-page-*.js only suspends TasksRoute (not the root OpeningPending fallback).
+  await page.goto('/settings');
+  await expect(page.getByTestId('workspace-shell')).toBeVisible();
+
   let releaseTasksChunk!: () => void;
   const tasksChunkGate = new Promise<void>((resolve) => {
     releaseTasksChunk = resolve;
@@ -426,19 +431,28 @@ test('opens phone new-task dialog when + New task is clicked before lazy TasksPa
     await route.continue();
   });
 
-  try {
-    await page.goto('/tasks', { waitUntil: 'domcontentloaded' });
-    await expect(page.getByTestId('workspace-pending')).toBeVisible();
-    await page.getByTestId('header-new-primary').click();
-  } finally {
-    releaseTasksChunk();
-  }
+  const tasksChunkResponse = page.waitForResponse((res) => /\/assets\/tasks-page-.*\.js(\?|$)/.test(res.url()));
 
   try {
+    try {
+      await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Tasks' }).click();
+      await expect(page).toHaveURL(/\/tasks/);
+      await expect(page.getByTestId('workspace-pending')).toBeVisible();
+      const newTaskBtn = page.getByTestId('header-new-primary');
+      await expect(newTaskBtn).toHaveAttribute('aria-label', 'New task');
+      await newTaskBtn.click();
+    } finally {
+      releaseTasksChunk();
+    }
+
     expect(interceptedTasksChunk).toBe(true);
+    await tasksChunkResponse;
     await expect(page.getByTestId('task-dialog')).toBeVisible();
     await expect(page.getByTestId('task-dialog-title')).toBeVisible();
   } finally {
+    if (interceptedTasksChunk) {
+      await tasksChunkResponse.catch(() => undefined);
+    }
     await page.unroute('**/assets/tasks-page-*.js');
   }
 });
