@@ -2111,3 +2111,29 @@ test('follows selected contact from universal search and cold deep links across 
   await page.getByRole('button', { name: 'Back to Contacts', exact: true }).click();
   await expect(list.getByRole('button', { name: 'Target Zebra', exact: true })).toBeInViewport();
 });
+
+test('returns keyboard focus to the Address Book menu trigger after dismissing Rename and Delete dialogs', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/contacts');
+
+  // Menu-opened Dialog and ConfirmDialog (whose triggering menu item unmounts as the menu closes) return focus to the menu trigger.
+  const bookMenuBtn = page.getByRole('button', { name: 'More actions for Contacts', exact: true });
+  await expect(bookMenuBtn).toBeVisible();
+  await bookMenuBtn.click();
+  await page.getByRole('menuitem', { name: 'Rename…', exact: true }).click();
+  const renameDialog = page.getByTestId('address-book-dialog');
+  await expect(renameDialog).toBeVisible();
+  await expect(renameDialog.getByLabel('Name')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(renameDialog).toHaveCount(0);
+  await expect(bookMenuBtn).toBeFocused();
+
+  await bookMenuBtn.click();
+  await page.getByRole('menuitem', { name: 'Delete…', exact: true }).click();
+  const deleteBookDialog = page.getByTestId('delete-address-book');
+  await expect(deleteBookDialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(deleteBookDialog).toHaveCount(0);
+  await expect(bookMenuBtn).toBeFocused();
+});
