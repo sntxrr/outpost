@@ -1,0 +1,454 @@
+name: Nightly Flake Hunt
+
+# Stresses the full Go and Playwright E2E suites once a night on main (and on
+# manual workflow_dispatch) using free GitHub-hosted runners, with Go test
+# shuffling/repeats and Playwright repeats with retries disabled and failure
+# traces enabled. Each shard writes a status.json alongside its structured test
+# report so setup, build, timeout, and cancellation failures are never silently
+# dropped. The final report-flakes job feeds all shard artifacts into
+# scripts/report-flakes, using --dry-run whenever github.ref != refs/heads/main.
+on:
+  schedule:
+    # 09:00 UTC nightly (01:00 PST / 02:00 PDT).
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      go_count:
+        description: 'Go test repeat count (-count)'
+        required: false
+        default: '2'
+        type: string
+      e2e_repeat:
+        description: 'Playwright repeat count (--repeat-each)'
+        required: false
+        default: '3'
+        type: string
+
+# Never cancel an active nightly run mid-flight, or cancelled shards would look
+# like infrastructure failures in report-flakes.
+concurrency:
+  group: nightly-flake-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # internal/app in 4 slices with -shuffle=on and -count=<go_count>.
+  # Changing the slice count means updating matrix.slice, SHARD, and
+  # --expect-shards go-app=... in report-flakes.
+  go-app:
+    name: go-app (${{ matrix.slice }}/4)
+    runs-on: ubuntu-latest
+    # Ten minutes past the slice's 30m go test timeout so setup, build, and Go
+    # timeout stacks finish before the job is cancelled.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4]
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          GO_COUNT: ${{ inputs.go_count || '2' }}
+        run: |
+          if [[ ! $GO_COUNT =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid go_count '$GO_COUNT': must be a positive integer" >&2
+            exit 2
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run Go app shard
+        id: test
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/flake-artifacts
+          SLICE: ${{ matrix.slice }}
+          GO_COUNT: ${{ inputs.go_count || '2' }}
+        run: |
+          set -o pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          fifo_dir=$(mktemp -d "${RUNNER_TEMP}/go-app-${SLICE}-fifo.XXXXXX")
+          trap 'rm -rf -- "$fifo_dir"' EXIT
+          stderr_fifo="${fifo_dir}/stderr"
+          mkfifo "$stderr_fifo"
+          tee "${ARTIFACT_DIR}/go-app-${SLICE}.stderr.log" <"$stderr_fifo" >&2 &
+          tee_pid=$!
+          status=0
+          make -s ci-go-app SHARD="${SLICE}/4" GO_TEST_EXTRA="-shuffle=on -count=${GO_COUNT}" \
+            2>"$stderr_fifo" \
+            | tee "${ARTIFACT_DIR}/go-app-${SLICE}.go-test.json" \
+            || status=$?
+          wait "$tee_pid" || true
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Write shard status
+        if: ${{ always() }}
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/flake-artifacts
+          SUITE: go-app
+          SHARD: ${{ matrix.slice }}/4
+          REPORT_FILE: go-app-${{ matrix.slice }}.go-test.json
+          LOG_FILE: go-app-${{ matrix.slice }}.stderr.log
+          REPORT_KIND: go
+          JOB_STATUS: ${{ job.status }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          TEST_EXIT_CODE: ${{ steps.test.outputs.exit_code }}
+        run: |
+          mkdir -p "$ARTIFACT_DIR"
+          python3 -I - <<'PY'
+          import json
+          import os
+
+          artifact_dir = os.environ["ARTIFACT_DIR"]
+          job_status = os.environ.get("JOB_STATUS", "").strip()
+          validate_outcome = os.environ.get("VALIDATE_OUTCOME", "").strip()
+          test_outcome = os.environ.get("TEST_OUTCOME", "").strip()
+          exit_code_raw = os.environ.get("TEST_EXIT_CODE", "").strip()
+
+          exit_code = int(exit_code_raw) if exit_code_raw.lstrip("-").isdigit() else None
+
+          if test_outcome in ("success", "failure", "cancelled"):
+              status = test_outcome
+          elif job_status in ("failure", "cancelled"):
+              status = job_status
+          else:
+              status = test_outcome or job_status or "failure"
+
+          reason = ""
+          if validate_outcome == "failure":
+              reason = "Invalid workflow_dispatch input"
+          elif status == "cancelled":
+              reason = "Shard was cancelled or hit job timeout"
+          elif test_outcome == "skipped" and status != "success":
+              reason = "Setup failed before Go tests ran"
+
+          payload = {
+              "suite": os.environ["SUITE"],
+              "shard": os.environ["SHARD"],
+              "status": status,
+              "exit_code": exit_code,
+              "report": os.environ["REPORT_FILE"],
+              "log": os.environ["LOG_FILE"],
+              "kind": os.environ["REPORT_KIND"],
+          }
+          if reason:
+              payload["reason"] = reason
+
+          with open(os.path.join(artifact_dir, "status.json"), "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2)
+              fh.write("\n")
+          PY
+      - name: Upload shard artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flake-go-app-${{ matrix.slice }}
+          path: ${{ runner.temp }}/flake-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Every Go package except internal/app, dealt out round-robin across 4 slices.
+  # Changing the slice count means updating matrix.slice, SHARD, and
+  # --expect-shards go-rest=... in report-flakes.
+  go-rest:
+    name: go-rest (${{ matrix.slice }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4]
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          GO_COUNT: ${{ inputs.go_count || '2' }}
+        run: |
+          if [[ ! $GO_COUNT =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid go_count '$GO_COUNT': must be a positive integer" >&2
+            exit 2
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run Go rest shard
+        id: test
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/flake-artifacts
+          SLICE: ${{ matrix.slice }}
+          GO_COUNT: ${{ inputs.go_count || '2' }}
+        run: |
+          set -o pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          fifo_dir=$(mktemp -d "${RUNNER_TEMP}/go-rest-${SLICE}-fifo.XXXXXX")
+          trap 'rm -rf -- "$fifo_dir"' EXIT
+          stderr_fifo="${fifo_dir}/stderr"
+          mkfifo "$stderr_fifo"
+          tee "${ARTIFACT_DIR}/go-rest-${SLICE}.stderr.log" <"$stderr_fifo" >&2 &
+          tee_pid=$!
+          status=0
+          make -s ci-go-rest SHARD="${SLICE}/4" GO_TEST_EXTRA="-shuffle=on -count=${GO_COUNT}" \
+            2>"$stderr_fifo" \
+            | tee "${ARTIFACT_DIR}/go-rest-${SLICE}.go-test.json" \
+            || status=$?
+          wait "$tee_pid" || true
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Write shard status
+        if: ${{ always() }}
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/flake-artifacts
+          SUITE: go-rest
+          SHARD: ${{ matrix.slice }}/4
+          REPORT_FILE: go-rest-${{ matrix.slice }}.go-test.json
+          LOG_FILE: go-rest-${{ matrix.slice }}.stderr.log
+          REPORT_KIND: go
+          JOB_STATUS: ${{ job.status }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          TEST_EXIT_CODE: ${{ steps.test.outputs.exit_code }}
+        run: |
+          mkdir -p "$ARTIFACT_DIR"
+          python3 -I - <<'PY'
+          import json
+          import os
+
+          artifact_dir = os.environ["ARTIFACT_DIR"]
+          job_status = os.environ.get("JOB_STATUS", "").strip()
+          validate_outcome = os.environ.get("VALIDATE_OUTCOME", "").strip()
+          test_outcome = os.environ.get("TEST_OUTCOME", "").strip()
+          exit_code_raw = os.environ.get("TEST_EXIT_CODE", "").strip()
+
+          exit_code = int(exit_code_raw) if exit_code_raw.lstrip("-").isdigit() else None
+
+          if test_outcome in ("success", "failure", "cancelled"):
+              status = test_outcome
+          elif job_status in ("failure", "cancelled"):
+              status = job_status
+          else:
+              status = test_outcome or job_status or "failure"
+
+          reason = ""
+          if validate_outcome == "failure":
+              reason = "Invalid workflow_dispatch input"
+          elif status == "cancelled":
+              reason = "Shard was cancelled or hit job timeout"
+          elif test_outcome == "skipped" and status != "success":
+              reason = "Setup failed before Go tests ran"
+
+          payload = {
+              "suite": os.environ["SUITE"],
+              "shard": os.environ["SHARD"],
+              "status": status,
+              "exit_code": exit_code,
+              "report": os.environ["REPORT_FILE"],
+              "log": os.environ["LOG_FILE"],
+              "kind": os.environ["REPORT_KIND"],
+          }
+          if reason:
+              payload["reason"] = reason
+
+          with open(os.path.join(artifact_dir, "status.json"), "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2)
+              fh.write("\n")
+          PY
+      - name: Upload shard artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flake-go-rest-${{ matrix.slice }}
+          path: ${{ runner.temp }}/flake-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Chromium E2E scenarios in 10 slices, repeated with retries disabled and
+  # failure traces enabled. Changing the slice count means updating
+  # matrix.slice, --shard, and --expect-shards e2e=... in report-flakes.
+  e2e:
+    name: e2e (${{ matrix.slice }}/10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          E2E_REPEAT: ${{ inputs.e2e_repeat || '3' }}
+        run: |
+          if [[ ! $E2E_REPEAT =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid e2e_repeat '$E2E_REPEAT': must be a positive integer" >&2
+            exit 2
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+      # --with-deps installs Chromium's system libraries with apt.
+      - run: make preflight-setup PLAYWRIGHT_INSTALL_FLAGS=--with-deps
+      - run: make build-binary
+      # Each worker runs both Chromium and an outpost serve process. Pinned
+      # explicitly to 2 for 4-vCPU ubuntu-latest runners (matching ci.yml).
+      # PW_TRACE=1 switches playwright.config.ts to retain-on-failure so traces
+      # are still captured with --retries=0.
+      - name: Run Playwright E2E shard
+        id: test
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/flake-artifacts
+          SLICE: ${{ matrix.slice }}
+          E2E_REPEAT: ${{ inputs.e2e_repeat || '3' }}
+          PLAYWRIGHT_WORKERS: 2
+          PW_TRACE: 1
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/flake-artifacts/e2e-${{ matrix.slice }}.playwright.json
+        run: |
+          mkdir -p "$ARTIFACT_DIR"
+          status=0
+          npm --prefix web run test:e2e -- \
+            "--shard=${SLICE}/10" \
+            "--repeat-each=${E2E_REPEAT}" \
+            --retries=0 \
+            --reporter=line,json \
+            || status=$?
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Write shard status
+        if: ${{ always() }}
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/flake-artifacts
+          SUITE: e2e
+          SHARD: ${{ matrix.slice }}/10
+          REPORT_FILE: e2e-${{ matrix.slice }}.playwright.json
+          REPORT_KIND: playwright
+          JOB_STATUS: ${{ job.status }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          TEST_EXIT_CODE: ${{ steps.test.outputs.exit_code }}
+        run: |
+          mkdir -p "$ARTIFACT_DIR"
+          python3 -I - <<'PY'
+          import json
+          import os
+
+          artifact_dir = os.environ["ARTIFACT_DIR"]
+          job_status = os.environ.get("JOB_STATUS", "").strip()
+          validate_outcome = os.environ.get("VALIDATE_OUTCOME", "").strip()
+          test_outcome = os.environ.get("TEST_OUTCOME", "").strip()
+          exit_code_raw = os.environ.get("TEST_EXIT_CODE", "").strip()
+
+          exit_code = int(exit_code_raw) if exit_code_raw.lstrip("-").isdigit() else None
+
+          if test_outcome in ("success", "failure", "cancelled"):
+              status = test_outcome
+          elif job_status in ("failure", "cancelled"):
+              status = job_status
+          else:
+              status = test_outcome or job_status or "failure"
+
+          reason = ""
+          if validate_outcome == "failure":
+              reason = "Invalid workflow_dispatch input"
+          elif status == "cancelled":
+              reason = "Shard was cancelled or hit job timeout"
+          elif test_outcome == "skipped" and status != "success":
+              reason = "Setup or build failed before Playwright tests ran"
+
+          payload = {
+              "suite": os.environ["SUITE"],
+              "shard": os.environ["SHARD"],
+              "status": status,
+              "exit_code": exit_code,
+              "report": os.environ["REPORT_FILE"],
+              "kind": os.environ["REPORT_KIND"],
+          }
+          if reason:
+              payload["reason"] = reason
+
+          with open(os.path.join(artifact_dir, "status.json"), "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2)
+              fh.write("\n")
+          PY
+      - name: Upload shard artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flake-e2e-${{ matrix.slice }}
+          path: ${{ runner.temp }}/flake-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload browser diagnostics and traces
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-e2e-diagnostics-${{ matrix.slice }}
+          path: web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Aggregates every shard report and status file into deduplicated
+  # "Flaky test: <key>" issues. Runs in --dry-run mode off main so branch
+  # workflow_dispatch tests never create or comment on real issues.
+  report-flakes:
+    name: report-flakes
+    if: ${{ always() }}
+    needs: [go-app, go-rest, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: flake-*
+          path: ${{ runner.temp }}/flake-artifacts
+          merge-multiple: false
+      - name: Report nightly flakes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS_DIR: ${{ runner.temp }}/flake-artifacts
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          GO_APP_RESULT: ${{ needs.go-app.result }}
+          GO_REST_RESULT: ${{ needs.go-rest.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          args=(
+            --artifacts-dir "$ARTIFACTS_DIR"
+            --repo "$REPO"
+            --run-id "$RUN_ID"
+            --run-url "$RUN_URL"
+            --sha "$SHA"
+            --job-result "go-app=${GO_APP_RESULT}"
+            --job-result "go-rest=${GO_REST_RESULT}"
+            --job-result "e2e=${E2E_RESULT}"
+            --expect-shards "go-app=4"
+            --expect-shards "go-rest=4"
+            --expect-shards "e2e=10"
+          )
+          if [[ $REF != "refs/heads/main" ]]; then
+            args+=(--dry-run)
+          fi
+          scripts/report-flakes "${args[@]}"
