@@ -1,9 +1,10 @@
 import { AppPasswords } from './app-passwords';
+import { UserMCPSection } from './connected-apps-mcp';
 
 export function ConnectedApps({ userID }: { userID: string }) {
   return (
     <>
-      {/* Conditional AI assistants (MCP) section slots above App passwords. */}
+      <UserMCPSection userID={userID} />
       <AppPasswords userID={userID} />
     </>
   );
