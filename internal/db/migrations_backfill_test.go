@@ -1066,6 +1066,126 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	_ = s.Close()
 
+	// -------------------------------------------------------------------------
+	// 30. mcp_core: adds users.mcp_enabled, extends oauth_clients (multi-URI +
+	//     immutable purpose + CIMD/DCR metadata), rebuilds oauth_approvals (no
+	//     client FK + CIMD snapshot & selected permissions) and oauth_families
+	//     (purpose + nullable session_id, preserving oauth_tokens FK cascade),
+	//     and creates mcp_connections and mcp_access_tokens.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("mcp_core")
+	const (
+		mcpPreSessionID = "ses_01950000-0000-7000-8000-000000000030"
+		mcpPreFamilyID  = "oaf_pre_mcp_core_1"
+		mcpFuture       = "2027-01-01T12:00:00.000000Z"
+	)
+	mustExec(s, `INSERT INTO sessions (id, user_id, workspace_id, token_hash, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, 'ses-hash-mcp-30', ?, ?, ?, ?)`, mcpPreSessionID, userID, wsID, now, now, mcpFuture, mcpFuture)
+	mustExec(s, `INSERT INTO oauth_approvals (approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state, expires_at)
+		VALUES ('appr-pre-30', 'outpost-desktop', ?, 'http://127.0.0.1:4321/oauth/callback', 'chal-30', 'workspace:read', 'st-30', ?)`, mcpPreSessionID, mcpFuture)
+	mustExec(s, `INSERT INTO oauth_auth_codes (code_hash, client_id, session_id, redirect_uri, challenge, scopes, expires_at)
+		VALUES ('code-pre-30', 'outpost-desktop', ?, 'http://127.0.0.1:4321/oauth/callback', 'chal-30', 'workspace:read', ?)`, mcpPreSessionID, mcpFuture)
+	mustExec(s, `INSERT INTO oauth_families (id, client_id, user_id, session_id, idle_expires_at, absolute_expires_at)
+		VALUES (?, 'outpost-desktop', ?, ?, ?, ?)`, mcpPreFamilyID, userID, mcpPreSessionID, mcpFuture, mcpFuture)
+	mustExec(s, `INSERT INTO oauth_tokens (token_hash, family_id, kind, scopes, expires_at)
+		VALUES ('tok-pre-30', ?, 'access', 'workspace:read', ?)`, mcpPreFamilyID, mcpFuture)
+	_ = s.Close()
+
+	s = migrateThrough("mcp_core")
+
+	// Existing users default to mcp_enabled = 0.
+	var mcpEnabled int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT mcp_enabled FROM users WHERE id = ?`, userID).Scan(&mcpEnabled); err != nil || mcpEnabled != 0 {
+		t.Fatalf("mcp_core existing user mcp_enabled = (%d, %v), want 0", mcpEnabled, err)
+	}
+
+	// Built-in oauth_clients backfilled redirect_uris_json, purpose='api', registration_type='builtin'.
+	var desktopURIs, desktopPurpose, desktopRegType string
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT redirect_uris_json, purpose, registration_type FROM oauth_clients WHERE id = 'outpost-desktop'`,
+	).Scan(&desktopURIs, &desktopPurpose, &desktopRegType); err != nil {
+		t.Fatalf("mcp_core oauth_clients backfill query: %v", err)
+	}
+	if desktopURIs != `["http://127.0.0.1/oauth/callback"]` || desktopPurpose != "api" || desktopRegType != "builtin" {
+		t.Fatalf("mcp_core outpost-desktop = (%q, %q, %q)", desktopURIs, desktopPurpose, desktopRegType)
+	}
+
+	// oauth_clients.purpose is immutable via trigger.
+	if _, err := s.Writer().ExecContext(ctx, `UPDATE oauth_clients SET purpose = 'mcp' WHERE id = 'outpost-desktop'`); err == nil {
+		t.Fatal("mcp_core allowed mutating oauth_clients.purpose; expected trigger abort")
+	}
+
+	// Pre-existing oauth_approvals, oauth_auth_codes, oauth_families, and oauth_tokens survived intact.
+	var apprPurpose, codePurpose, famPurpose, famSession string
+	if err := s.Reader().QueryRowContext(ctx, `SELECT purpose FROM oauth_approvals WHERE approval_hash = 'appr-pre-30'`).Scan(&apprPurpose); err != nil || apprPurpose != "api" {
+		t.Fatalf("mcp_core preserved approval purpose = (%q, %v), want api", apprPurpose, err)
+	}
+	if err := s.Reader().QueryRowContext(ctx, `SELECT purpose FROM oauth_auth_codes WHERE code_hash = 'code-pre-30'`).Scan(&codePurpose); err != nil || codePurpose != "api" {
+		t.Fatalf("mcp_core preserved code purpose = (%q, %v), want api", codePurpose, err)
+	}
+	if err := s.Reader().QueryRowContext(ctx, `SELECT purpose, session_id FROM oauth_families WHERE id = ?`, mcpPreFamilyID).Scan(&famPurpose, &famSession); err != nil || famPurpose != "api" || famSession != mcpPreSessionID {
+		t.Fatalf("mcp_core preserved family = (%q, %q, %v)", famPurpose, famSession, err)
+	}
+	var tokCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE token_hash = 'tok-pre-30'`).Scan(&tokCount); err != nil || tokCount != 1 {
+		t.Fatalf("mcp_core preserved token count = (%d, %v), want 1", tokCount, err)
+	}
+
+	// Unapproved CIMD client can snapshot metadata onto oauth_approvals before persisting to oauth_clients.
+	const cimdClientID = "https://claude.ai/oauth/client-metadata.json"
+	mustExec(s, `INSERT INTO oauth_approvals (
+		approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state,
+		purpose, resource, cimd_metadata_json, selected_permissions_json, allowed_identity_ids_json, display_name, expires_at
+	) VALUES (
+		'appr-cimd-30', ?, ?, 'https://claude.ai/api/mcp/auth_callback', 'chal-cimd', 'mcp', 'st-cimd',
+		'mcp', 'https://outpost.example/mcp', '{"client_name":"Claude"}', '{"notes":{"read":true}}', '[]', 'Claude', ?
+	)`, cimdClientID, mcpPreSessionID, mcpFuture)
+
+	// Persist multi-URI CIMD client on Allow, create session-decoupled MCP family (session_id IS NULL),
+	// link mcp_connections and oauth_tokens, and prove deleting oauth_families cascades to both.
+	mustExec(s, `INSERT INTO oauth_clients (
+		id, redirect_uri, loopback, redirect_uris_json, purpose, registration_type,
+		client_name, metadata_origin, grant_types_json, created_at, approved_at
+	) VALUES (
+		?, 'https://claude.ai/api/mcp/auth_callback', 0,
+		'["https://claude.ai/api/mcp/auth_callback","https://claude.ai/alt"]',
+		'mcp', 'cimd', 'Claude', 'https://claude.ai', '["authorization_code","refresh_token"]', ?, ?
+	)`, cimdClientID, now, now)
+	const mcpFamID = "oaf_mcp_30"
+	const mcpConnID = "mcc_01950000-0000-7000-8000-000000000030"
+	mustExec(s, `INSERT INTO oauth_families (id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, NULL, 'mcp', 'https://outpost.example/mcp', ?, ?)`, mcpFamID, cimdClientID, userID, mcpFuture, mcpFuture)
+	mustExec(s, `INSERT INTO oauth_tokens (token_hash, family_id, kind, scopes, expires_at)
+		VALUES ('tok-mcp-30', ?, 'access', 'mcp', ?)`, mcpFamID, mcpFuture)
+	mustExec(s, `INSERT INTO mcp_connections (
+		id, user_id, workspace_id, oauth_family_id, client_id, display_name, redirect_uri,
+		permissions_json, allowed_identity_ids_json, created_at, updated_at, max_expires_at
+	) VALUES (?, ?, ?, ?, ?, 'Claude', 'https://claude.ai/api/mcp/auth_callback', '{"notes":{"read":true}}', '[]', ?, ?, ?)`,
+		mcpConnID, userID, wsID, mcpFamID, cimdClientID, now, now, mcpFuture)
+
+	// Deleting the MCP family must cascade both oauth_tokens and mcp_connections.
+	mustExec(s, `DELETE FROM oauth_families WHERE id = ?`, mcpFamID)
+	var remainingMCPTok, remainingMCPConn int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mcpFamID).Scan(&remainingMCPTok); err != nil || remainingMCPTok != 0 {
+		t.Fatalf("mcp_core oauth_tokens cascade count = (%d, %v), want 0", remainingMCPTok, err)
+	}
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_connections WHERE id = ?`, mcpConnID).Scan(&remainingMCPConn); err != nil || remainingMCPConn != 0 {
+		t.Fatalf("mcp_core mcp_connections cascade count = (%d, %v), want 0", remainingMCPConn, err)
+	}
+
+	// Verify mcp_access_tokens insert and nullable expires_at.
+	const mcpTokenID = "mct_01950000-0000-7000-8000-000000000030"
+	mustExec(s, `INSERT INTO mcp_access_tokens (
+		id, user_id, workspace_id, prefix, secret_mac, key_id, label,
+		permissions_json, allowed_identity_ids_json, expires_at, created_at, updated_at
+	) VALUES (?, ?, ?, '0123456789abcdef01234567', X'DEADBEEF', 'k1', 'Hermes', '{"notes":{"read":true}}', '[]', NULL, ?, ?)`,
+		mcpTokenID, userID, wsID, now, now)
+	var tokLabel string
+	if err := s.Reader().QueryRowContext(ctx, `SELECT label FROM mcp_access_tokens WHERE id = ?`, mcpTokenID).Scan(&tokLabel); err != nil || tokLabel != "Hermes" {
+		t.Fatalf("mcp_core mcp_access_tokens label = (%q, %v), want Hermes", tokLabel, err)
+	}
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {

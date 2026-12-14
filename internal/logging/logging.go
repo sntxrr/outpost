@@ -260,7 +260,8 @@ func isSensitiveString(s string) bool {
 	lower := strings.ToLower(strings.TrimSpace(s))
 	return strings.HasPrefix(lower, "bearer ") ||
 		strings.HasPrefix(lower, "basic ") ||
-		strings.Contains(s, "op_dav_")
+		strings.Contains(s, "op_dav_") ||
+		strings.Contains(s, "op_mcp_")
 }
 
 func redactAttr(a slog.Attr, parentSensitive bool) slog.Attr {

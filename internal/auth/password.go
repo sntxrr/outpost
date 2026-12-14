@@ -240,7 +240,7 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			}
 			revokedIDs = ids
 			revokedFamilies, lerr = q.DeleteOtherOAuthFamiliesForUser(ctx, sqlcgen.DeleteOtherOAuthFamiliesForUserParams{
-				UserID: in.UserID, SessionID: in.SessionID,
+				UserID: in.UserID, SessionID: nullStr(in.SessionID),
 			})
 			if lerr != nil {
 				return lerr

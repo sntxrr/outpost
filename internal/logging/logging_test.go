@@ -3,6 +3,7 @@ package logging_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,10 +34,15 @@ func TestLoggerRedactsSensitiveKeysAndValues(t *testing.T) {
 		"client_secret", "oidc-secret-val",
 		"header_val", "Bearer leaked-bearer-token",
 		"dav_val", "op_dav_abc_def",
+		"mcp_val", "op_mcp_0123456789abcdef01234567_supersecretvalue",
+		"mcp_err", errors.New("rejected credential op_mcp_fedcba9876543210fedcba98_errsecret"),
 		"user_id", "usr_safe",
 		slog.Group("oidc",
 			"issuer", "https://idp.example.com",
 			"client_secret", "nested-secret",
+		),
+		slog.Group("mcp",
+			"raw_hint", "prefix op_mcp_111122223333444455556666_groupsecret suffix",
 		),
 	)
 
@@ -50,6 +56,9 @@ func TestLoggerRedactsSensitiveKeysAndValues(t *testing.T) {
 		"oidc-secret-val",
 		"leaked-bearer-token",
 		"op_dav_abc_def",
+		"op_mcp_0123456789abcdef01234567_supersecretvalue",
+		"op_mcp_fedcba9876543210fedcba98_errsecret",
+		"op_mcp_111122223333444455556666_groupsecret",
 		"nested-secret",
 	} {
 		if strings.Contains(raw, leaked) {
@@ -66,6 +75,16 @@ func TestLoggerRedactsSensitiveKeysAndValues(t *testing.T) {
 	}
 	if parsed["password"] != logging.RedactedValue {
 		t.Fatalf("expected password=%q, got %v", logging.RedactedValue, parsed["password"])
+	}
+	if parsed["mcp_val"] != logging.RedactedValue {
+		t.Fatalf("expected mcp_val=%q, got %v", logging.RedactedValue, parsed["mcp_val"])
+	}
+	if parsed["mcp_err"] != logging.RedactedValue {
+		t.Fatalf("expected mcp_err=%q, got %v", logging.RedactedValue, parsed["mcp_err"])
+	}
+	mcpMap, ok := parsed["mcp"].(map[string]any)
+	if !ok || mcpMap["raw_hint"] != logging.RedactedValue {
+		t.Fatalf("unexpected mcp group: %#v", parsed["mcp"])
 	}
 	oidcMap, ok := parsed["oidc"].(map[string]any)
 	if !ok {

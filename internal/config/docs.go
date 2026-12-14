@@ -27,6 +27,7 @@ var canonicalDocsSections = []docsSection{
 	{prefix: "smtp", title: "Outbound SMTP"},
 	{prefix: "backup", title: "Backups"},
 	{prefix: "ai", title: "AI & Semantic Search"},
+	{prefix: "mcp", title: "AI Assistants (MCP)"},
 	{prefix: "metrics", title: "Prometheus Metrics"},
 	{prefix: "log", title: "Logging"},
 	{prefix: "sync", title: "Sync"},

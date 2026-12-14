@@ -99,10 +99,12 @@ var labels = map[string]string{
 	"cli.search_reindex":             "Rebuilt search from the command line",
 
 	// AI assistants (MCP).
-	"mcp.outbox_approved":  "Approved an AI-staged email",
-	"mcp.outbox_discarded": "Discarded an AI-staged email",
-	"mcp.outbox_edited":    "Opened an AI-staged email as a draft",
-	"mcp.outbox_queued":    "AI assistant staged an email for approval",
+	"mcp.outbox_approved":                    "Approved an AI-staged email",
+	"mcp.outbox_discarded":                   "Discarded an AI-staged email",
+	"mcp.outbox_edited":                      "Opened an AI-staged email as a draft",
+	"mcp.outbox_queued":                      "AI assistant staged an email for approval",
+	"mcp.tokens_revoked_master_key_loss":     "MCP access tokens revoked after master key recovery",
+	"mcp.tokens_revoked_master_key_rotation": "MCP access tokens revoked after a master key change",
 
 	// Share links.
 	"share.created": "Made a share link",

@@ -180,7 +180,7 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 			return rerr
 		}
 		var err error
-		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: sessionID, UserID: userID})
+		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: nullStr(sessionID), UserID: userID})
 		if err != nil {
 			return err
 		}
@@ -278,7 +278,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 			return ErrNotFound
 		}
 		var err error
-		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: sessionID, UserID: userID})
+		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: nullStr(sessionID), UserID: userID})
 		if err != nil {
 			return err
 		}

@@ -711,7 +711,7 @@ func userRecordFromByIdentifierRow(r sqlcgen.GetUserWithWorkspaceByIdentifierRow
 	}
 }
 
-func userFromInsertRow(r sqlcgen.User, workspaceID string) User {
+func userFromInsertRow(r sqlcgen.InsertUserRow, workspaceID string) User {
 	createdAt, _ := parseTimestamp(r.CreatedAt)
 	updatedAt, _ := parseTimestamp(r.UpdatedAt)
 	return User{
