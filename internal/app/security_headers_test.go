@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
+	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
 func assertSingleHeaderValue(t *testing.T, h http.Header, name, want string) {
@@ -34,7 +36,10 @@ func assertAppHTMLSecurityHeaders(t *testing.T, h http.Header, wantReferrer stri
 func TestHTMLSecurityHeadersAcrossSPAAndShareLinksAndUntouchedRoutes(t *testing.T) {
 	t.Parallel()
 
-	f := newSingleUserFixture(t)
+	spaFS := fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><html><body><div id=\"root\"></div></body></html>")},
+	}
+	f := newSingleUserFixture(t, testutil.WithStaticFS(spaFS))
 	createOrdinaryDriveFolders(t, f)
 	filesFolder := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Files")
 
@@ -78,15 +83,27 @@ func TestHTMLSecurityHeadersAcrossSPAAndShareLinksAndUntouchedRoutes(t *testing.
 		assertAppHTMLSecurityHeaders(t, resp.Header, "no-referrer")
 	}
 
-	// 2. OAuth consent page preserves its existing stricter CSP and does not get Report-Only CSP or duplicates.
-	consentResp, _ := oauthNavigate(t, f.ti, "/api/v1/oauth/authorize?"+oauthAuthorization("workspace:read").Encode(), f.aliceCookie)
-	if consentResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET OAuth consent status = %d, want 200", consentResp.StatusCode)
+	// 2. GET /api/v1/oauth/authorize redirects to React /oauth/consent?approval=... with no-store,
+	// and /oauth/consent preserves clickjacking and no-store cache headers.
+	authzResp, _ := oauthNavigate(t, f.ti, "/api/v1/oauth/authorize?"+oauthAuthorization("workspace:read").Encode(), f.aliceCookie)
+	if authzResp.StatusCode != http.StatusFound {
+		t.Fatalf("GET /api/v1/oauth/authorize status = %d, want 302", authzResp.StatusCode)
 	}
-	assertSingleHeaderValue(t, consentResp.Header, "Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-	assertSingleHeaderValue(t, consentResp.Header, "Content-Security-Policy-Report-Only", "")
-	assertSingleHeaderValue(t, consentResp.Header, "X-Frame-Options", "DENY")
-	assertSingleHeaderValue(t, consentResp.Header, "Referrer-Policy", "same-origin")
+	consentLoc, err := authzResp.Location()
+	if err != nil || consentLoc.Path != "/oauth/consent" || consentLoc.Query().Get("approval") == "" {
+		t.Fatalf("GET /api/v1/oauth/authorize Location = %q (err=%v), want /oauth/consent?approval=...", authzResp.Header.Get("Location"), err)
+	}
+	assertSingleHeaderValue(t, authzResp.Header, "Cache-Control", "no-store")
+	assertSingleHeaderValue(t, authzResp.Header, "Pragma", "no-cache")
+	assertSingleHeaderValue(t, authzResp.Header, "Referrer-Policy", "no-referrer")
+
+	consentResp, _ := oauthNavigate(t, f.ti, consentLoc.RequestURI(), f.aliceCookie)
+	if consentResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", consentLoc.RequestURI(), consentResp.StatusCode)
+	}
+	assertAppHTMLSecurityHeaders(t, consentResp.Header, "same-origin")
+	assertSingleHeaderValue(t, consentResp.Header, "Cache-Control", "no-store")
+	assertSingleHeaderValue(t, consentResp.Header, "Pragma", "no-cache")
 
 	// 3. Public Share Link JSON API remains untouched by HTML security headers middleware.
 	pubAPIResp, _ := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/public/shares/"+openToken, nil, nil, nil)

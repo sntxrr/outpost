@@ -92,13 +92,20 @@ func authorizeMCPOAuthCode(t *testing.T, ti *testutil.TestInstance, session *htt
 	t.Helper()
 	q := mcpOAuthAuthorizeQuery(clientID, redirectURI, scope, resource, state)
 	form := oauthApproval(t, ti, session, auth.OAuthAuthorizePath+"?"+q.Encode())
-	resp, body := oauthBrowserSubmit(t, ti, auth.OAuthAuthorizePath, session, form, origin)
-	if resp.StatusCode != http.StatusSeeOther {
+	resp, body := doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+form.Get("approval"), map[string]any{
+		"decision":    "allow",
+		"permissions": settings.ReadOnlyMCPPermissions(),
+	}, session, map[string]string{"Origin": origin})
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("MCP OAuth approve status %d: %s", resp.StatusCode, body)
 	}
-	dest, err := resp.Location()
+	var decision auth.OAuthConsentDecisionResult
+	if err := json.Unmarshal(body, &decision); err != nil {
+		t.Fatalf("MCP OAuth approve decode: %v (%s)", err, body)
+	}
+	dest, err := url.Parse(decision.RedirectTo)
 	if err != nil {
-		t.Fatalf("MCP OAuth approve Location: %v", err)
+		t.Fatalf("MCP OAuth approve RedirectTo: %v", err)
 	}
 	code := dest.Query().Get("code")
 	if code == "" {
@@ -738,7 +745,10 @@ func TestMCPOAuthSessionDecouplingAcrossLogoutAndRevokeSession(t *testing.T) {
 	if remainingSession1Approvals != 0 || remainingSession1Unexchanged != 0 {
 		t.Fatalf("after Logout: pending approvals=%d, unexchanged codes=%d; want 0, 0", remainingSession1Approvals, remainingSession1Unexchanged)
 	}
-	resp, _ = oauthBrowserSubmit(t, f.ti, auth.OAuthAuthorizePath, session1, pendingApprovalForm1, f.ti.URL)
+	resp, _ = doJSONReq(t, f.ti, http.MethodPost, auth.OAuthConsentPath+"/"+pendingApprovalForm1.Get("approval"), map[string]any{
+		"decision":    "allow",
+		"permissions": settings.ReadOnlyMCPPermissions(),
+	}, session1, headers)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("approving pending MCP approval after logout status = %d, want 401", resp.StatusCode)
 	}
@@ -832,7 +842,8 @@ func TestMCPOAuthSessionDecouplingAcrossLogoutAndRevokeSession(t *testing.T) {
 		t.Fatalf("after RevokeSession: pending approvals=%d, unexchanged codes=%d for session2; want 0, 0", remainingApprovals, remainingUnexchanged)
 	}
 
-	// Refused MCP approval (when User MCP is off) redirects access_denied with iss and consumes the approval row.
+	// Refused MCP approval (when User MCP is off) returns 403 mcp_user_disabled without consuming the approval row,
+	// allowing the User to cancel and return access_denied.
 	stepUpAccount(t, f.ti, session3, isolationPassword)
 	refusedForm := oauthApproval(t, f.ti, session3, auth.OAuthAuthorizePath+"?"+mcpOAuthAuthorizeQuery(clientID, redirectURI, "mcp", canonicalResource, "s3-refuse").Encode())
 	if err := f.ti.DB.WriteQueries().SetUserMCPEnabled(t.Context(), sqlcgen.SetUserMCPEnabledParams{
@@ -842,11 +853,20 @@ func TestMCPOAuthSessionDecouplingAcrossLogoutAndRevokeSession(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	refusedResp, _ := oauthBrowserSubmit(t, f.ti, auth.OAuthAuthorizePath, session3, refusedForm, f.ti.URL)
-	if refusedResp.StatusCode != http.StatusSeeOther || redirectValues(t, refusedResp).Get("error") != "access_denied" {
-		t.Fatalf("MCP approval while User MCP off = (%d, %q), want 303 access_denied", refusedResp.StatusCode, refusedResp.Header.Get("Location"))
+	refusedResp, refusedBody := doJSONReq(t, f.ti, http.MethodPost, auth.OAuthConsentPath+"/"+refusedForm.Get("approval"), map[string]any{
+		"decision":    "allow",
+		"permissions": settings.ReadOnlyMCPPermissions(),
+	}, session3, headers)
+	assertAccountStatus(t, refusedResp, refusedBody, http.StatusForbidden, "mcp_user_disabled")
+	// Canceling consumes the approval and returns access_denied.
+	denyResp, denyBody := doJSONReq(t, f.ti, http.MethodPost, auth.OAuthConsentPath+"/"+refusedForm.Get("approval"), map[string]any{
+		"decision": "deny",
+	}, session3, headers)
+	assertAccountStatus(t, denyResp, denyBody, http.StatusOK, "")
+	if u, err := url.Parse(decodeIsolation[auth.OAuthConsentDecisionResult](t, denyBody).RedirectTo); err != nil || u.Query().Get("error") != "access_denied" {
+		t.Fatalf("MCP cancel redirect = %s, want access_denied", denyBody)
 	}
-	// Re-enabling User MCP and re-submitting the already-refused approval must fail (400 invalid_request).
+	// Re-enabling User MCP and re-submitting the consumed approval must fail (404 not_found).
 	if err := f.ti.DB.WriteQueries().SetUserMCPEnabled(t.Context(), sqlcgen.SetUserMCPEnabledParams{
 		McpEnabled: 1,
 		UpdatedAt:  db.FormatTime(f.ti.Clock.Now().UTC()),
@@ -854,10 +874,11 @@ func TestMCPOAuthSessionDecouplingAcrossLogoutAndRevokeSession(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	replayRefusedResp, _ := oauthBrowserSubmit(t, f.ti, auth.OAuthAuthorizePath, session3, refusedForm, f.ti.URL)
-	if replayRefusedResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("replaying refused MCP approval = %d, want 400", replayRefusedResp.StatusCode)
-	}
+	replayRefusedResp, replayRefusedBody := doJSONReq(t, f.ti, http.MethodPost, auth.OAuthConsentPath+"/"+refusedForm.Get("approval"), map[string]any{
+		"decision":    "allow",
+		"permissions": settings.ReadOnlyMCPPermissions(),
+	}, session3, headers)
+	assertAccountStatus(t, replayRefusedResp, replayRefusedBody, http.StatusNotFound, "not_found")
 
 	// Active MCP Connection from session2 SURVIVES RevokeSession up to its 90-day deadline!
 	f.ti.Clock.Advance(29 * 24 * time.Hour)

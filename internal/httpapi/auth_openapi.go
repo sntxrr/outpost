@@ -45,16 +45,8 @@ func registerAuthProtocolOperations(api huma.API) {
 			authQuery("state", "Client-generated value echoed in the redirect.", false),
 		},
 		Responses: map[string]*huma.Response{
-			"200": {Description: "Browser approval form", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
 			"302": redirect, "400": oauthError, "429": oauthError, "503": oauthError, "500": oauthError,
 		},
-	})
-	oas.AddOperation(&huma.Operation{
-		OperationID: "oauthApprove", Method: http.MethodPost, Path: auth.OAuthAuthorizePath, Tags: []string{"OAuth"},
-		Summary:     "Approve or deny the authorization request in the browser",
-		Security:    sessionSecurity,
-		RequestBody: oauthFormSchema([]string{"approval", "decision"}, "approval", "decision"),
-		Responses:   map[string]*huma.Response{"303": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError},
 	})
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthToken", Method: http.MethodPost, Path: auth.OAuthTokenPath, Tags: []string{"OAuth"},

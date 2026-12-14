@@ -131,6 +131,7 @@ const LazyComposeWindow = lazyPage(() => import('../mail/compose/compose-window'
 
 const LazyPublicSharePage = lazyPage(() => import('../shares/public'), 'PublicSharePage');
 const LazyPublicShareUnavailable = lazyPage(() => import('../shares/public'), 'PublicShareUnavailable');
+const LazyOAuthConsent = lazyPage(() => import('../oauth/consent'), 'OAuthConsentPage');
 const LazyUIKit = lazyPage(() => import('../components/ui/kit'), 'UIKit');
 
 function OpeningPending() {
@@ -929,6 +930,21 @@ const resetRoutes = (['password', 'totp'] as const).map((kind) => createRoute({
   }, LazyReset),
 }));
 
+const oauthConsent = createRoute({
+  getParentRoute: () => root,
+  path: '/oauth/consent',
+  validateSearch: (search: Record<string, unknown>): { approval?: string } => ({
+    approval: typeof search.approval === 'string' && search.approval.trim() !== '' ? search.approval : undefined,
+  }),
+  beforeLoad: requireUser,
+  pendingComponent: OpeningPending,
+  component: withPreload(function OAuthConsentRoute() {
+    const { user } = oauthConsent.useRouteContext();
+    const { approval } = oauthConsent.useSearch();
+    return <LazyOAuthConsent user={user} approval={approval} />;
+  }, LazyOAuthConsent),
+});
+
 const publicShareIndex = createRoute({
   getParentRoute: () => root,
   path: '/s',
@@ -973,7 +989,7 @@ const routeTree = root.addChildren([
     uiKit.addChildren([uiKitSection]),
     admin.addChildren([adminIndex, adminUsers, adminUser, ...adminRedirectRoutes, adminSystem, adminJobs, adminLogs, adminAudit, adminBackups, adminGeneral, adminSignIn, adminConnectedAccounts, adminStorage, adminEmail, adminAI]),
   ]),
-  composeWindow, login, setup, forgotPassword, registration, invite, ...resetRoutes, publicShareIndex, publicShare, publicShareCatchAll,
+  composeWindow, oauthConsent, login, setup, forgotPassword, registration, invite, ...resetRoutes, publicShareIndex, publicShare, publicShareCatchAll,
 ]);
 
 export const router = createRouter({
