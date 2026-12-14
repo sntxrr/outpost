@@ -176,8 +176,10 @@ test('QuickCreate preserves late-night duration, rejects 24:00 Start, labels mid
   // 4) Switch to 24h mode and verify midnight End labels as `00:00 (+1 day)`.
   await setPreferences(context, origin, { calendar_timezone: 'UTC', calendar_time_format: '24h' });
   await page.goto('/calendar?view=day&date=2027-03-16');
-  const column24 = page.getByRole('region', { name: 'Timed events' }).getByRole('group', { name: /March 16, 2027|16 March 2027/ });
+  const timed24 = page.getByRole('region', { name: 'Timed events' });
+  const column24 = timed24.getByRole('group', { name: /March 16, 2027|16 March 2027/ });
   await expect(column24).toHaveAttribute('data-can-create', 'true');
+  await expect(timed24.getByText('00:00', { exact: true })).toBeVisible();
   const box24 = (await column24.boundingBox())!;
   await column24.click({
     button: 'right',
@@ -337,10 +339,17 @@ test('desktop + New event and c seed nextWholeHourRange, and EventDialog TimeZon
 
   await page.setViewportSize({ width: 1280, height: 820 });
   await page.goto('/calendar');
+  // Wait for CalendarPage to finish mounting (past workspace-pending), calendars to load,
+  // and user preferences (America/Los_Angeles + 24h) to settle before clicking header `+ New event`.
+  const timed = page.getByRole('region', { name: 'Timed events' });
+  await expect(timed.locator('[data-can-create="true"]').first()).toBeVisible();
+  await expect(timed.getByText('00:00', { exact: true })).toBeVisible();
+  const newEventButton = page.getByRole('button', { name: 'New event', exact: true });
+  await expect(newEventButton).toBeEnabled();
 
   // 1) Desktop `+ New event` seeds both Start and End with nextWholeHourRange.
   const beforeBtn = new Date();
-  await page.getByRole('button', { name: 'New event', exact: true }).click();
+  await newEventButton.click();
   const quickDialog = page.getByRole('dialog', { name: 'New event' });
   await expect(quickDialog).toBeVisible();
   const afterBtn = new Date();
@@ -431,8 +440,12 @@ test('desktop + New event and c seed nextWholeHourRange, and EventDialog TimeZon
   // 5) Viewing a future date (today not in view) anchors `+ New event` to the viewed date with next-whole-hour + 1 hr.
   await page.setViewportSize({ width: 1280, height: 820 });
   await page.goto('/calendar?view=day&date=2027-04-05');
+  const viewedTimed = page.getByRole('region', { name: 'Timed events' });
+  await expect(viewedTimed.locator('[data-calendar-day="2027-04-05"]')).toHaveAttribute('data-can-create', 'true');
+  await expect(viewedTimed.getByText('00:00', { exact: true })).toBeVisible();
+  await expect(newEventButton).toBeEnabled();
   const beforeViewed = new Date();
-  await page.getByRole('button', { name: 'New event', exact: true }).click();
+  await newEventButton.click();
   await expect(quickDialog).toBeVisible();
   const afterViewed = new Date();
   const viewedStartDate = (await quickDialog.getByTestId('calendar-event-start-date').getAttribute('data-value'))!;
