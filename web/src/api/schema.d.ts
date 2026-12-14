@@ -202,6 +202,84 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ai/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get AI assistants (MCP) settings, ceiling, allowlists, active counts, and diagnostics */
+        get: operations["getAdminAIMCP"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update AI assistants (MCP) settings, ceiling, and allowlists */
+        patch: operations["patchAdminAIMCP"];
+        trace?: never;
+    };
+    "/api/v1/admin/ai/mcp/access-tokens/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Turn off MCP Access Tokens and revoke all active tokens
+         * @description Disables static MCP Access Tokens on the Instance and revokes all active MCP Access Tokens while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_access_tokens_disable_confirmation_required with live counts when confirm is false.
+         */
+        post: operations["disableAdminAIMCPAccessTokens"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ai/mcp/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Turn off Instance MCP and purge all MCP credentials
+         * @description Turns Instance MCP off and hard-deletes all MCP Connections, MCP Access Tokens, pending MCP OAuth approvals/codes, dynamically registered MCP clients, and User MCP opt-ins while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_disable_confirmation_required with live counts when confirm is false, and 409 managed_by_config when [mcp] enabled is locked by environment or outpost.toml.
+         */
+        post: operations["disableAdminAIMCP"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ai/mcp/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Purge all Instance MCP credentials and pending OAuth state
+         * @description Explicitly hard-deletes all MCP Connections, MCP Access Tokens, pending MCP OAuth approvals/codes, dynamically registered MCP clients, and User MCP opt-ins while preserving already-queued pending_approval Mail Outbox rows. Also works when OUTPOST_MCP_ENABLED=false is locked by config to tear down hidden credentials; returns 409 managed_by_config when [mcp] enabled is locked to true.
+         */
+        post: operations["purgeAdminAIMCP"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/ai/models/download": {
         parameters: {
             query?: never;
@@ -8414,6 +8492,179 @@ export interface components {
             /** @description Optional Mail Message identifiers (msg_...) to evaluate for verified BIMI brand logos when no Outpost Contact photo matches. */
             message_ids?: string[] | null;
         };
+        MCPActiveCounts: {
+            /**
+             * Format: int64
+             * @description Active MCP Access Tokens across all Users on the Instance.
+             */
+            active_access_tokens: number;
+            /**
+             * Format: int64
+             * @description Active OAuth MCP Connections across all Users on the Instance.
+             */
+            active_connections: number;
+            /**
+             * Format: int64
+             * @description Distinct Users with MCP enabled or at least one active MCP Connection or MCP Access Token.
+             */
+            affected_users: number;
+            /**
+             * Format: int64
+             * @description Users who currently have MCP enabled on their Workspace.
+             */
+            enabled_users: number;
+        };
+        MCPAdminPatch: {
+            /** @description Enable or disable static MCP Access Tokens. Turning off requires confirm_disable_access_tokens=true (or POST /api/v1/admin/ai/mcp/access-tokens/disable). */
+            access_tokens_enabled?: boolean;
+            /** @description Updated 6-App x Tier Instance permission ceiling. */
+            ceiling?: components["schemas"]["MCPPermissions"];
+            /** @description Replacement CIMD metadata allowlist (normalized HTTPS hosts/origins or exact metadata URLs). */
+            cimd_allowlist?: string[];
+            /**
+             * @description CIMD onboarding mode (off or allowlisted).
+             * @enum {string}
+             */
+            cimd_mode?: "off" | "allowlisted";
+            /** @description Must be true when setting enabled=false to confirm hard-deleting all MCP credentials and pending approvals/codes. */
+            confirm_disable?: boolean;
+            /** @description Must be true when setting access_tokens_enabled=false to confirm revoking all active MCP Access Tokens. */
+            confirm_disable_access_tokens?: boolean;
+            /**
+             * @description DCR onboarding mode (off or allowlisted).
+             * @enum {string}
+             */
+            dcr_mode?: "off" | "allowlisted";
+            /** @description Turn Instance MCP on or off. Turning off requires confirm_disable=true (or POST /api/v1/admin/ai/mcp/disable). */
+            enabled?: boolean;
+            /** @description Optional Instance max_tier cap (empty string clears cap, or none, read, write, delete, send). */
+            max_tier?: string;
+            /** @description Replacement Allowed web apps HTTPS redirect-host allowlist. */
+            redirect_host_allowlist?: string[];
+            /** @description Restore the CIMD metadata allowlist to Outpost's seeded defaults. */
+            restore_default_cimd_allowlist?: boolean;
+            /** @description Restore the Allowed web apps redirect-host allowlist to Outpost's seeded defaults. */
+            restore_default_redirect_host_allowlist?: boolean;
+        };
+        MCPAdminResource: {
+            /** @description Whether static MCP Access Tokens (op_mcp_...) are permitted while MCP is on (default true). */
+            access_tokens_enabled: boolean;
+            /** @description Effective Instance-wide 6-App x Tier permission ceiling after applying [mcp] allow_mail_send and [mcp] max_tier locks. */
+            ceiling: components["schemas"]["MCPPermissions"];
+            /** @description True when every App and tier in the effective ceiling is off. */
+            ceiling_empty: boolean;
+            /** @description Editable CIMD metadata allowlist (normalized HTTPS origins or exact metadata URLs). */
+            cimd_allowlist: string[] | null;
+            /**
+             * @description Client ID Metadata Documents onboarding mode (default allowlisted).
+             * @enum {string}
+             */
+            cimd_mode: "off" | "allowlisted";
+            /** @description Live active MCP Connection, MCP Access Token, and affected User counts. */
+            counts: components["schemas"]["MCPActiveCounts"];
+            /** @description Whether SQLite currently stores mcp.enabled=true (differs from enabled when overridden by OUTPOST_MCP_ENABLED or outpost.toml). */
+            db_enabled: boolean;
+            /**
+             * @description Dynamic Client Registration onboarding mode (default off).
+             * @enum {string}
+             */
+            dcr_mode: "off" | "allowlisted";
+            /** @description Seeded default CIMD metadata allowlist used by restore defaults. */
+            default_cimd_allowlist: string[] | null;
+            /** @description Seeded default Allowed web apps redirect-host allowlist used by restore defaults. */
+            default_redirect_host_allowlist: string[] | null;
+            /** @description Effective Instance-wide MCP enabled state. */
+            enabled: boolean;
+            /** @description True when OUTPOST_PUBLIC_URL uses https:// without direct TLS or configured OUTPOST_TRUSTED_PROXIES. */
+            https_proxy_warning: boolean;
+            /** @description Plain-English reverse-proxy HTTPS diagnostic message when https_proxy_warning is true. */
+            https_proxy_warning_message?: string;
+            /** @description True when CIMD or DCR is enabled; loopback redirects (127.0.0.1, [::1], localhost) are allowed automatically. */
+            loopback_redirects_allowed: boolean;
+            /** @description Field names currently locked by OUTPOST_MCP_* environment variables or outpost.toml. */
+            managed_fields: string[] | null;
+            /** @description Effective [mcp] max_tier cap (empty for no cap, or none, read, write, delete, send). */
+            max_tier: string;
+            /** @description Per-field configuration provenance and Managed-by-config lock state for [mcp] settings. */
+            provenance: components["schemas"]["MCPConfigProvenance"];
+            /** @description Editable Allowed web apps HTTPS redirect-host allowlist. */
+            redirect_host_allowlist: string[] | null;
+        };
+        MCPAppPermissions: {
+            delete: boolean;
+            read: boolean;
+            write: boolean;
+        };
+        MCPConfigProvenance: {
+            allow_mail_send: components["schemas"]["MCPFieldProvenance"];
+            enabled: components["schemas"]["MCPFieldProvenance"];
+            max_tier: components["schemas"]["MCPFieldProvenance"];
+        };
+        MCPConfirmRequest: {
+            /** @description Must be true to execute the destructive revocation and deletion. Omit or pass false to inspect live counts. */
+            confirm?: boolean;
+        };
+        MCPDisableAccessTokensResponse: {
+            /**
+             * Format: int64
+             * @description Number of MCP Access Tokens revoked and deleted.
+             */
+            revoked_access_tokens: number;
+            /** @description Updated Admin MCP settings with access_tokens_enabled=false. */
+            settings: components["schemas"]["MCPAdminResource"];
+        };
+        MCPDisableResponse: {
+            /** @description Counts of MCP credentials and pending OAuth state hard-deleted by this operation. */
+            purged: components["schemas"]["MCPPurgeSummary"];
+            /** @description Updated Admin MCP settings after disable/purge. */
+            settings: components["schemas"]["MCPAdminResource"];
+        };
+        MCPFieldProvenance: {
+            locked: boolean;
+            managed_by_config: boolean;
+            source: string;
+        };
+        MCPMailPermissions: {
+            delete: boolean;
+            read: boolean;
+            send: boolean;
+            write: boolean;
+        };
+        MCPPermissions: {
+            calendar: components["schemas"]["MCPAppPermissions"];
+            contacts: components["schemas"]["MCPAppPermissions"];
+            drive: components["schemas"]["MCPAppPermissions"];
+            mail: components["schemas"]["MCPMailPermissions"];
+            notes: components["schemas"]["MCPAppPermissions"];
+            tasks: components["schemas"]["MCPAppPermissions"];
+        };
+        MCPPurgeSummary: {
+            /**
+             * Format: int64
+             * @description Number of distinct Users affected by the teardown.
+             */
+            affected_users: number;
+            /**
+             * Format: int64
+             * @description Number of pending MCP OAuth consent approvals deleted.
+             */
+            pending_approvals_cleared: number;
+            /**
+             * Format: int64
+             * @description Number of unexchanged MCP OAuth authorization codes deleted.
+             */
+            pending_codes_cleared: number;
+            /**
+             * Format: int64
+             * @description Number of MCP Access Tokens revoked and deleted.
+             */
+            revoked_access_tokens: number;
+            /**
+             * Format: int64
+             * @description Number of MCP Connections revoked and deleted.
+             */
+            revoked_connections: number;
+        };
         MailAccountOrderResponse: {
             /** @description Connected Mail Accounts in their saved display order. */
             items: components["schemas"]["MailAccountResource"][];
@@ -14396,6 +14647,289 @@ export interface operations {
             };
             /** @description Too Many Requests */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAdminResource"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPAdminPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAdminResource"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableAdminAIMCPAccessTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDisableAccessTokensResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDisableResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    purgeAdminAIMCP: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDisableResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

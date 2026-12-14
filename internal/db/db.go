@@ -348,6 +348,14 @@ func Savepoint(ctx context.Context, name string, fn func(ctx context.Context, q 
 
 // WriteTx executes fn inside a SQLite transaction on the dedicated writer pool.
 func (s *Store) WriteTx(ctx context.Context, fn func(ctx context.Context, q *sqlcgen.Queries) error) error {
+	return s.WriteTxSQL(ctx, func(ctx context.Context, _ *sql.Tx, q *sqlcgen.Queries) error {
+		return fn(ctx, q)
+	})
+}
+
+// WriteTxSQL executes fn inside a SQLite transaction on the dedicated writer
+// pool, exposing both the raw *sql.Tx and a transaction-bound *sqlcgen.Queries.
+func (s *Store) WriteTxSQL(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error) error {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("db: begin tx: %w", err)
@@ -357,7 +365,7 @@ func (s *Store) WriteTx(ctx context.Context, fn func(ctx context.Context, q *sql
 	var callbacks []func()
 	ctx = context.WithValue(ctx, writeTxKey{}, tx)
 	ctx = context.WithValue(ctx, afterCommitKey{}, &callbacks)
-	if err := fn(ctx, sqlcgen.New(tx)); err != nil {
+	if err := fn(ctx, tx, sqlcgen.New(tx)); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
