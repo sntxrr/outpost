@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.0.2-rc.2
+
+Second release candidate for v1.0.2. Adds Outpost's native built-in **MCP
+(Model Context Protocol) server** at `/mcp` with two-level Admin and User
+opt-in, OAuth 2.1 + PKCE + CIMD/DCR, scoped access tokens, 53 Workspace tools,
+and four server-enforced safety walls, plus built-in AI helper batching and
+incremental embeddings backfill persistence. See the
+[v1.0.2-rc.2 release notes](docs/releases/v1.0.2-rc.2.md) for full details and
+upgrade steps.
+
+- **Built-in MCP Server (#872, PR #915):** stateless Streamable HTTP `/mcp`
+  server with 53 structured-JSON tools across Cross-App search/agenda, Notes &
+  Scratchpad, Drive, Tasks, Calendar, Contacts, and Email; public-client OAuth
+  2.1 + PKCE with allowlisted CIMD/DCR, 90-day rotating refresh tokens, and
+  HKDF-signed `op_mcp_...` access tokens; Admin `/admin/ai` MCP ceiling & config
+  locks (`outpost admin purge-mcp`, `outpost doctor` proxy check); permanent
+  User **Settings → Connected apps** (with moved **App passwords**); React
+  `/oauth/consent` cutover; and four safety walls (human-in-the-loop Mail Outbox
+  `pending_approval` queue + Notification Bell, Calendar `OriginMCP` attendee
+  block, Drive/Notes active Share Link write wall, and Trash-only Delete).
+- **AI helper & backfill reliability (#893, #894, #895, PR #904):** mode-aware
+  embedding batching and timeouts for the built-in `llama-server` helper,
+  progress-aware job retry resets, and incremental sub-batch persistence.
+- **CI & test reliability (#873, PR #903, PR #870):** added `make pre-pr`,
+  expanded PR E2E sharding to 10 shards, added nightly flake reporting, and
+  fixed intermittent Admin Users, Notes shortcuts, and Tasks waiting flakes.
+
 ## v1.0.2-rc.1
 
 First release candidate for v1.0.2. Adds hybrid semantic search across Notes,
