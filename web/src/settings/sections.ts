@@ -1,4 +1,4 @@
-import { Bell, CalendarDays, CalendarSync, Clock, HardDrive, Keyboard, Mail, NotebookPen, Shield, SquareCheckBig, UserRound, type LucideIcon } from 'lucide-react';
+import { Bell, CalendarDays, CalendarSync, Clock, HardDrive, Keyboard, Mail, NotebookPen, Plug, Shield, SquareCheckBig, UserRound, type LucideIcon } from 'lucide-react';
 
 /*
  * The User Settings sections, in the order the section list shows them, and
@@ -9,6 +9,7 @@ import { Bell, CalendarDays, CalendarSync, Clock, HardDrive, Keyboard, Mail, Not
 export type SettingsPath =
   | '/settings/profile'
   | '/settings/security'
+  | '/settings/connected-apps'
   | '/settings/mail'
   | '/settings/calendar'
   | '/settings/calendar-contacts'
@@ -43,6 +44,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
     sections: [
       { id: 'profile', label: 'Profile & Appearance', icon: UserRound, to: '/settings/profile', keywords: ['name', 'theme', 'dark mode', 'colors'] },
       { id: 'security', label: 'Security', icon: Shield, to: '/settings/security', keywords: ['password', 'sessions', 'two-step', '2fa', 'activity'] },
+      { id: 'connected-apps', label: 'Connected apps', icon: Plug, to: '/settings/connected-apps', keywords: ['app passwords', 'dav', 'caldav', 'carddav', 'mcp', 'ai assistants', 'oauth', 'tokens'] },
     ],
   },
   {
@@ -77,7 +79,7 @@ export const settingsControls: SettingsControl[] = [
   { id: 'change-password', label: 'Change password', section: 'security', hash: 'change-password', keywords: ['password'] },
   { id: 'two-factor', label: 'Two-step verification', section: 'security', hash: 'two-factor', keywords: ['2fa', 'two-factor', 'totp', 'authenticator', 'recovery codes', 'two-step'] },
   { id: 'sessions', label: 'Signed-in devices', section: 'security', hash: 'sessions', keywords: ['sessions', 'sign out', 'devices'] },
-  { id: 'app-passwords', label: 'App passwords', section: 'security', hash: 'app-passwords', keywords: ['app password', 'dav password'] },
+  { id: 'app-passwords', label: 'App passwords', section: 'connected-apps', hash: 'app-passwords', keywords: ['app password', 'dav password'] },
   { id: 'add-mail-account', label: 'Add a mail account', section: 'mail', hash: 'add-mail-account', keywords: ['imap', 'smtp', 'gmail', 'outlook', 'pop3'] },
   { id: 'mail-signatures', label: 'Signatures', section: 'mail', hash: 'mail-signatures', keywords: ['signature', 'signatures', 'email signature', 'sign-off', 'footer'] },
   { id: 'mail-rules', label: 'Rules', section: 'mail', hash: 'mail-rules', keywords: ['rules', 'mail rules', 'filters', 'auto-file', 'inbox rules', 'mailing list'] },
