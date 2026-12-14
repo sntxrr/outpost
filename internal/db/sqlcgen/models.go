@@ -426,6 +426,7 @@ type DriveFt struct {
 	Extension     string `json:"extension"`
 	MediaCategory string `json:"media_category"`
 	BodyText      string `json:"body_text"`
+	Tags          string `json:"tags"`
 }
 
 type DriveFtsEntry struct {
@@ -1023,6 +1024,9 @@ type MailOutbox struct {
 	Scheduled                   bool   `json:"scheduled"`
 	CalendarEventState          string `json:"calendar_event_state"`
 	CalendarEventIcal           string `json:"calendar_event_ical"`
+	McpSourceKind               string `json:"mcp_source_kind"`
+	McpSourceID                 string `json:"mcp_source_id"`
+	McpSourceLabel              string `json:"mcp_source_label"`
 }
 
 type MailPop3Seen struct {

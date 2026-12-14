@@ -71,7 +71,7 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 	if err != nil {
 		return err
 	}
-	if row.Status == OutboxSent || row.Status == OutboxFailed {
+	if row.Status == OutboxSent || row.Status == OutboxFailed || row.Status == OutboxPendingApproval {
 		return nil
 	}
 

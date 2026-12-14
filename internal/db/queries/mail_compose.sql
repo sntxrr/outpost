@@ -161,6 +161,56 @@ INSERT INTO mail_outbox (
 )
 RETURNING *;
 
+-- name: CreatePendingApprovalMailOutbox :one
+INSERT INTO mail_outbox (
+    id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header,
+    subject, envelope_from, recipients_json, raw_message, draft_json,
+    remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity,
+    remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id,
+    status, attempts, last_error, deliver_at, scheduled, smtp_accepted_at, sent_copy_state,
+    calendar_event_state, calendar_event_ical,
+    mcp_source_kind, mcp_source_id, mcp_source_label,
+    version, created_at, updated_at
+) VALUES (
+    sqlc.arg(id), sqlc.arg(workspace_id), sqlc.arg(mail_account_id), sqlc.arg(draft_id),
+    sqlc.arg(idempotency_key), sqlc.arg(message_id_header),
+    sqlc.arg(subject), sqlc.arg(envelope_from), sqlc.arg(recipients_json),
+    sqlc.arg(raw_message), sqlc.arg(draft_json),
+    '', '', 0, 0, '', '',
+    'pending_approval', 0, '', '', FALSE, '', 'pending',
+    'none', '',
+    sqlc.arg(mcp_source_kind), sqlc.arg(mcp_source_id), sqlc.arg(mcp_source_label),
+    1, sqlc.arg(created_at), sqlc.arg(updated_at)
+)
+RETURNING *;
+
+-- name: CountPendingApprovalMailOutbox :one
+SELECT COUNT(*)
+FROM mail_outbox
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND status = 'pending_approval';
+
+-- name: ApproveMailOutbox :one
+UPDATE mail_outbox
+SET status = 'queued',
+    scheduled = FALSE,
+    raw_message = sqlc.arg(raw_message),
+    deliver_at = sqlc.arg(deliver_at),
+    version = version + 1,
+    updated_at = sqlc.arg(updated_at)
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND id = sqlc.arg(id)
+  AND status = 'pending_approval'
+  AND version = sqlc.arg(version)
+  AND smtp_accepted_at = ''
+RETURNING *;
+
+-- name: ListKnownMailCorrespondentAddresses :many
+SELECT DISTINCT address_key
+FROM mail_correspondents
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND address_key IN (sqlc.slice(address_keys));
+
 -- name: GetMailOutbox :one
 SELECT *
 FROM mail_outbox
@@ -176,7 +226,9 @@ WHERE workspace_id = sqlc.arg(workspace_id)
 -- name: GetLatestMailOutboxForDraft :one
 SELECT *
 FROM mail_outbox
-WHERE workspace_id = sqlc.arg(workspace_id) AND draft_id = sqlc.arg(draft_id)
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND draft_id <> ''
+  AND draft_id = sqlc.arg(draft_id)
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
 
@@ -291,15 +343,15 @@ RETURNING *;
 -- name: DeleteUnsentMailOutbox :one
 DELETE FROM mail_outbox
 WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id)
-  AND status IN ('queued', 'failed') AND smtp_accepted_at = ''
+  AND status IN ('pending_approval', 'queued', 'failed') AND smtp_accepted_at = ''
 RETURNING *;
 
 -- name: DeleteDiscardableMailOutbox :one
--- What Discard may remove: an unsent entry, or a failed one the mail server
--- already took, which has nothing left to take back.
+-- What Discard may remove: an unsent entry (including pending_approval), or a
+-- failed one the mail server already took, which has nothing left to take back.
 DELETE FROM mail_outbox
 WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id)
-  AND ((status IN ('queued', 'failed') AND smtp_accepted_at = '') OR (status = 'failed' AND smtp_accepted_at <> ''))
+  AND ((status IN ('pending_approval', 'queued', 'failed') AND smtp_accepted_at = '') OR (status = 'failed' AND smtp_accepted_at <> ''))
 RETURNING *;
 
 -- name: AttachRemoteDraftToUnsentOutbox :one
@@ -311,6 +363,7 @@ SET remote_draft_account_id = sqlc.arg(remote_draft_account_id),
     remote_draft_message_id = sqlc.arg(remote_draft_message_id),
     remote_draft_pending_message_id = ''
 WHERE workspace_id = sqlc.arg(workspace_id)
+  AND draft_id <> ''
   AND draft_id = sqlc.arg(draft_id)
   AND status IN ('queued', 'sending', 'failed')
   AND smtp_accepted_at = ''
@@ -376,7 +429,7 @@ SELECT EXISTS (
           OR EXISTS (
               SELECT 1 FROM mail_outbox o
               WHERE o.workspace_id = f.workspace_id
-                AND o.status <> 'sent'
+                AND o.status NOT IN ('sent', 'pending_approval')
                 AND (
                     (o.remote_draft_account_id = f.mail_account_id
                      AND o.remote_draft_folder = f.imap_name
