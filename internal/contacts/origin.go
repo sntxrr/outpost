@@ -2,6 +2,7 @@ package contacts
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -9,6 +10,16 @@ import (
 // write receives a zero or otherwise invalid Origin. Every write must supply
 // an explicit Origin constructed by one of the Origin* functions.
 var ErrInvalidOrigin = errors.New("contacts: missing or invalid write origin")
+
+// ErrMCPForbidden is returned when an OriginKindMCP write attempts a
+// destructive operation disallowed for MCP clients (such as deleting a Contact
+// Group or Address Book, merging Contacts, or permanently deleting a Contact
+// without moving it to Contacts Trash).
+var ErrMCPForbidden = errors.New("contacts: operation not permitted for MCP origin")
+
+func mcpForbidden(reason string) error {
+	return fmt.Errorf("%w: %s", ErrMCPForbidden, reason)
+}
 
 // OriginKind identifies which subsystem is performing a Contacts write.
 // The zero value is invalid and rejected by every write method.
@@ -48,6 +59,14 @@ const (
 	// synced Address Books, never trashes on delete, and leaves group card
 	// updates to the repair pass itself.
 	OriginKindRepair
+
+	// OriginKindMCP is an MCP client's create, edit, Contact Group create/edit,
+	// or individual Contact soft-delete. It enforces writable Address Books,
+	// updates group memberships when a Contact is deleted, enqueues outbound
+	// provider sync pushes for synced Address Books, moves deleted individual
+	// Contacts to restorable Contacts Trash, and rejects Contact Group deletion,
+	// Address Book deletion, merges, and permanent Contact deletion.
+	OriginKindMCP
 )
 
 // Origin describes why a Contacts write is happening and governs write side
@@ -92,12 +111,21 @@ func OriginRepair() Origin {
 	return Origin{kind: OriginKindRepair}
 }
 
+// OriginMCP builds the write Origin for an MCP client's Contacts write.
+// userID must be non-empty.
+func OriginMCP(userID string) Origin {
+	return Origin{
+		kind:   OriginKindMCP,
+		userID: userID,
+	}
+}
+
 // Kind returns the Origin's kind (or 0 for an invalid zero Origin).
 func (o Origin) Kind() OriginKind {
 	return o.kind
 }
 
-// UserID returns the acting User ID for OriginKindUser writes.
+// UserID returns the acting User ID for OriginKindUser and OriginKindMCP writes.
 func (o Origin) UserID() string {
 	return o.userID
 }
@@ -105,7 +133,7 @@ func (o Origin) UserID() string {
 // Validate rejects a zero or malformed Origin.
 func (o Origin) Validate() error {
 	switch o.kind {
-	case OriginKindUser:
+	case OriginKindUser, OriginKindMCP:
 		if strings.TrimSpace(o.userID) == "" {
 			return ErrInvalidOrigin
 		}
@@ -122,7 +150,7 @@ func (o Origin) Validate() error {
 // synced Address Book's native vCard version.
 func (o Origin) PushesToProvider() bool {
 	switch o.kind {
-	case OriginKindUser, OriginKindDAV, OriginKindImport:
+	case OriginKindUser, OriginKindDAV, OriginKindImport, OriginKindMCP:
 		return true
 	default:
 		return false
@@ -146,5 +174,5 @@ func (o Origin) UpdatesGroupMembershipsOnDelete() bool {
 // TrashesOnDelete reports whether deleting a Contact with this Origin moves it
 // into restorable Contacts Trash instead of erasing it immediately.
 func (o Origin) TrashesOnDelete() bool {
-	return o.kind == OriginKindUser || o.kind == OriginKindDAV
+	return o.kind == OriginKindUser || o.kind == OriginKindDAV || o.kind == OriginKindMCP
 }

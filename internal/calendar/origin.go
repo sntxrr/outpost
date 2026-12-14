@@ -3,12 +3,19 @@ package calendar
 import (
 	"errors"
 	"strings"
+
+	"github.com/emersion/go-ical"
 )
 
 // ErrInvalidOrigin is returned when a Calendar event write receives a zero or
 // otherwise invalid Origin. Every event write must supply an explicit Origin
 // constructed by one of the Origin* functions.
 var ErrInvalidOrigin = errors.New("calendar: missing or invalid write origin")
+
+// ErrMCPAttendeesForbidden is returned when an OriginKindMCP write attempts to
+// create, edit, move, delete, duplicate, or answer an event that has attendees
+// (either in the stored event or in the resulting event).
+var ErrMCPAttendeesForbidden = errors.New("calendar: MCP cannot create, modify, move, or delete events with attendees")
 
 // OriginKind identifies which subsystem is performing a Calendar event write.
 // The zero value is invalid and rejected by every write method.
@@ -53,6 +60,14 @@ const (
 	// pushes synced Calendars to their provider, rejects read-only Calendars,
 	// and stays quiet without emailing attendees.
 	OriginKindRestore
+
+	// OriginKindMCP is an MCP client's create, edit, move, or delete on a
+	// personal attendee-free event. It pushes synced Calendars to their
+	// provider, rejects read-only Calendars, moves deleted events to restorable
+	// Calendar Trash, never runs organizer versioning or organizer emails, and
+	// rejects any write whenever either the stored event or the resulting event
+	// has attendees (uniformly across local and synced Calendars).
+	OriginKindMCP
 )
 
 // InvitationOptions configures optional organizer iMIP emailing for a User API
@@ -128,15 +143,29 @@ func OriginRestore() Origin {
 	return Origin{kind: OriginKindRestore}
 }
 
+// OriginMCP builds the write Origin for an MCP client's Calendar create, edit,
+// move, or delete. userID must be non-empty.
+func OriginMCP(userID string) Origin {
+	return Origin{
+		kind:   OriginKindMCP,
+		userID: userID,
+	}
+}
+
 // Kind returns the Origin's kind (or 0 for an invalid zero Origin).
 func (o Origin) Kind() OriginKind {
 	return o.kind
 }
 
+// UserID returns the acting User ID for OriginKindUser and OriginKindMCP writes.
+func (o Origin) UserID() string {
+	return o.userID
+}
+
 // Validate rejects a zero or malformed Origin.
 func (o Origin) Validate() error {
 	switch o.kind {
-	case OriginKindUser:
+	case OriginKindUser, OriginKindMCP:
 		if strings.TrimSpace(o.userID) == "" {
 			return ErrInvalidOrigin
 		}
@@ -158,7 +187,7 @@ func (o Origin) Organizes() bool {
 // enqueue outbound provider sync pushes.
 func (o Origin) PushesToProvider() bool {
 	switch o.kind {
-	case OriginKindUser, OriginKindDAV, OriginKindImport, OriginKindInvitation, OriginKindRestore:
+	case OriginKindUser, OriginKindDAV, OriginKindImport, OriginKindInvitation, OriginKindRestore, OriginKindMCP:
 		return true
 	default:
 		return false
@@ -174,5 +203,42 @@ func (o Origin) AllowsReadOnlyCalendar() bool {
 // TrashesOnDelete reports whether deleting an event with this Origin moves it
 // into restorable Calendar Trash instead of erasing it immediately.
 func (o Origin) TrashesOnDelete() bool {
-	return o.kind == OriginKindUser || o.kind == OriginKindDAV
+	return o.kind == OriginKindUser || o.kind == OriginKindDAV || o.kind == OriginKindMCP
+}
+
+// calendarHasAttendees reports whether any VEVENT (master or RECURRENCE-ID
+// override) in raw carries an ATTENDEE property. Unparseable non-empty payloads
+// return an error so MCP guards fail closed.
+func calendarHasAttendees(raw string) (bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	cal, err := decodeCalendar(raw)
+	if err != nil {
+		return false, err
+	}
+	for _, event := range cal.Events() {
+		if len(event.Props.Values(ical.PropAttendee)) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// checkMCPAttendeesAllowed enforces the MCP attendee safety wall across stored
+// and resulting iCalendar payloads.
+func checkMCPAttendeesAllowed(origin Origin, payloads ...string) error {
+	if origin.Kind() != OriginKindMCP {
+		return nil
+	}
+	for _, raw := range payloads {
+		has, err := calendarHasAttendees(raw)
+		if err != nil {
+			return FieldsError(err)
+		}
+		if has {
+			return ErrMCPAttendeesForbidden
+		}
+	}
+	return nil
 }

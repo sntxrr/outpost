@@ -557,6 +557,9 @@ func (s *Service) deleteContactTxWithOptions(ctx context.Context, q *sqlcgen.Que
 	if err := origin.Validate(); err != nil {
 		return err
 	}
+	if origin.Kind() == OriginKindMCP && !trash {
+		return mcpForbidden("permanent Contact deletion is not allowed")
+	}
 	if !origin.AllowsReadOnlyAddressBook() {
 		if err := WritableAddressBookTx(ctx, q, row.WorkspaceID, row.AddressBookID); err != nil {
 			return err
@@ -598,6 +601,9 @@ func (s *Service) DeleteContactByIDTx(ctx context.Context, q *sqlcgen.Queries, o
 }
 
 func (s *Service) deleteContactRowTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, row sqlcgen.Contact, action ContactFollowAction, trash bool, formerGroups []TrashGroupRef) error {
+	if origin.Kind() == OriginKindMCP && !trash {
+		return mcpForbidden("permanent Contact deletion is not allowed")
+	}
 	if trash && row.Card == "" {
 		loaded, err := q.GetContact(ctx, sqlcgen.GetContactParams{
 			WorkspaceID: row.WorkspaceID,

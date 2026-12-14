@@ -273,6 +273,9 @@ func (s *Service) DeleteAddressBook(ctx context.Context, p *authctx.Principal, o
 	if err := origin.Validate(); err != nil {
 		return err
 	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpForbidden("Address Book deletion is not allowed")
+	}
 	return s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
 		return s.DeleteAddressBookTx(ctx, q, origin, workspace, bookID)
 	})
@@ -284,6 +287,9 @@ func (s *Service) DeleteAddressBook(ctx context.Context, p *authctx.Principal, o
 func (s *Service) DeleteAddressBookTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID string) error {
 	if err := origin.Validate(); err != nil {
 		return err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpForbidden("Address Book deletion is not allowed")
 	}
 	if origin.Kind() != OriginKindProviderMirror {
 		if _, err := localAddressBookForEditTx(ctx, q, workspaceID, bookID); err != nil {

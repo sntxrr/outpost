@@ -218,8 +218,88 @@ func applySameFollowTargetStartDate(st *taskUpdateState) {
 	}
 }
 
+type validatedSnoozeInput struct {
+	dueDate         string
+	dueTime         string
+	hasExplicitTime bool
+}
+
+func validateUpdateMoveAndSnoozeParams(params UpdateTaskParams) (validatedSnoozeInput, error) {
+	if params.Snooze != nil && params.Unsnooze {
+		return validatedSnoozeInput{}, fmt.Errorf("%w: cannot combine snooze and unsnooze", ErrValidation)
+	}
+	if (params.Snooze != nil || params.Unsnooze) && (params.DueDate != nil || params.DueTime != nil) {
+		return validatedSnoozeInput{}, fmt.Errorf("%w: cannot combine snooze or unsnooze with due_date or due_time", ErrValidation)
+	}
+	if placement := strings.ToLower(strings.TrimSpace(params.Placement)); placement != "" && placement != "top" && placement != "bottom" {
+		return validatedSnoozeInput{}, fmt.Errorf("%w: placement must be top or bottom", ErrValidation)
+	}
+	var out validatedSnoozeInput
+	if params.Snooze != nil {
+		d, err := validateDate(params.Snooze.DueDate)
+		if err != nil {
+			return validatedSnoozeInput{}, err
+		}
+		out.dueDate = d
+		if params.Snooze.DueTime != nil {
+			out.hasExplicitTime = true
+			if trimmed := strings.TrimSpace(*params.Snooze.DueTime); trimmed != "" {
+				tm, err := validateTime(trimmed)
+				if err != nil {
+					return validatedSnoozeInput{}, err
+				}
+				out.dueTime = tm
+			}
+		}
+	}
+	return out, nil
+}
+
+func applyUpdateSnoozeFields(st *taskUpdateState, params UpdateTaskParams, snooze validatedSnoozeInput) error {
+	if st.movedIntoDone && (params.Snooze != nil || params.Unsnooze) {
+		return fmt.Errorf("%w: cannot snooze or unsnooze a task while moving it into Done", ErrValidation)
+	}
+	if params.Snooze != nil {
+		if !st.schedDueDate.Valid && st.dueDate.Valid {
+			st.schedDueDate = st.dueDate
+			st.schedDueTime = st.dueTime
+		}
+		st.dueDate = sql.NullString{String: snooze.dueDate, Valid: true}
+		if snooze.hasExplicitTime {
+			if snooze.dueTime == "" {
+				st.dueTime = sql.NullString{}
+			} else {
+				st.dueTime = sql.NullString{String: snooze.dueTime, Valid: true}
+			}
+		}
+		return nil
+	}
+	if params.Unsnooze {
+		st.dueDate = st.schedDueDate
+		st.dueTime = st.schedDueTime
+		if st.hasRecurrence() && !st.dueDate.Valid {
+			return fmt.Errorf("%w: recurring tasks require a due_date", ErrValidation)
+		}
+	}
+	return nil
+}
+
 func (s *Service) applyUpdateColumnAndCompletionTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, st *taskUpdateState, params UpdateTaskParams) error {
 	var err error
+	beforeID := ""
+	if params.BeforeID != nil {
+		beforeID = strings.TrimSpace(*params.BeforeID)
+	}
+	afterID := ""
+	if params.AfterID != nil {
+		afterID = strings.TrimSpace(*params.AfterID)
+	}
+	placement := strings.ToLower(strings.TrimSpace(params.Placement))
+	targetColID := ""
+	if params.ColumnID != nil {
+		targetColID = strings.TrimSpace(*params.ColumnID)
+	}
+
 	if st.wasReturned {
 		st.completedAt = sql.NullString{}
 		st.returnDate = sql.NullString{}
@@ -229,22 +309,31 @@ func (s *Service) applyUpdateColumnAndCompletionTx(ctx context.Context, q *sqlcg
 			if err != nil {
 				return err
 			}
-			if params.ColumnID == nil || strings.TrimSpace(*params.ColumnID) == "" || strings.TrimSpace(*params.ColumnID) == st.columnID {
-				st.position, err = s.computePositionTx(ctx, q, workspaceID, st.columnID, "", st.row.ID, "", "", "top")
-				if err != nil {
-					return err
-				}
-			}
 		}
 	}
 
-	if params.ColumnID != nil && strings.TrimSpace(*params.ColumnID) != "" && strings.TrimSpace(*params.ColumnID) != st.columnID {
-		if st.row.ParentID.Valid {
+	repositioning := beforeID != "" || afterID != "" || placement != ""
+	if st.row.ParentID.Valid {
+		if targetColID != "" && targetColID != st.columnID {
 			return fmt.Errorf("%w: subtasks inherit their parent's Column", ErrValidation)
 		}
+		if repositioning {
+			p := placement
+			if p == "" {
+				p = "bottom"
+			}
+			st.position, err = s.computePositionTx(ctx, q, workspaceID, st.columnID, st.row.ParentID.String, st.row.ID, beforeID, afterID, p)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if targetColID != "" && targetColID != st.columnID {
 		destCol, err := q.GetTaskColumn(ctx, sqlcgen.GetTaskColumnParams{
 			WorkspaceID: workspaceID,
-			ID:          strings.TrimSpace(*params.ColumnID),
+			ID:          targetColID,
 		})
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -259,7 +348,11 @@ func (s *Service) applyUpdateColumnAndCompletionTx(ctx context.Context, q *sqlcg
 		if err != nil {
 			return err
 		}
-		st.position, err = s.computePositionTx(ctx, q, workspaceID, destCol.ID, "", st.row.ID, "", "", "top")
+		p := placement
+		if p == "" {
+			p = "top"
+		}
+		st.position, err = s.computePositionTx(ctx, q, workspaceID, destCol.ID, "", st.row.ID, beforeID, afterID, p)
 		if err != nil {
 			return err
 		}
@@ -314,24 +407,49 @@ func (s *Service) applyUpdateColumnAndCompletionTx(ctx context.Context, q *sqlcg
 		return nil
 	}
 
-	if st.completedAt.Valid && st.returnDate.Valid && st.recFreq.Valid && (params.Recurrence != nil || params.DueDate != nil) {
+	if repositioning {
+		p := placement
+		if p == "" {
+			if st.wasReturned {
+				p = "top"
+			} else {
+				p = "bottom"
+			}
+		}
+		st.position, err = s.computePositionTx(ctx, q, workspaceID, st.columnID, "", st.row.ID, beforeID, afterID, p)
+		if err != nil {
+			return err
+		}
+	} else if st.wasReturned {
+		st.position, err = s.computePositionTx(ctx, q, workspaceID, st.columnID, "", st.row.ID, "", "", "top")
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) recomputeRestingReturnDateTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, st *taskUpdateState, params UpdateTaskParams) {
+	if !st.completedAt.Valid || !st.returnDate.Valid || !st.dueDate.Valid {
+		return
+	}
+	if st.recFreq.Valid && (params.Recurrence != nil || params.DueDate != nil) {
 		// Task is resting in Done waiting to return, and user adjusted its
 		// recurrence rule or next due date: recompute return_date to stay consistent.
-		if rule := recurrenceFromRow(st.candidateRow()); rule != nil && st.dueDate.Valid {
+		if rule := recurrenceFromRow(st.candidateRow()); rule != nil {
 			completedDay := completedDayInLoc(st.completedAt.String, st.today, st.loc)
 			weekStart := s.resolveWeekStart(ctx, workspaceID)
 			if newRet, cErr := ComputeReturnDate(st.dueDate.String, completedDay, *rule, weekStart); cErr == nil {
 				st.returnDate = sql.NullString{String: newRet, Valid: true}
 			}
 		}
-	} else if st.completedAt.Valid && st.returnDate.Valid && (st.followKind == FollowKindEvent || st.followKind == FollowKindBirthday) && params.Follow != nil && st.dueDate.Valid {
+	} else if (st.followKind == FollowKindEvent || st.followKind == FollowKindBirthday) && params.Follow != nil {
 		completedDay := completedDayInLoc(st.completedAt.String, st.today, st.loc)
 		weekStart := s.resolveWeekStart(ctx, workspaceID)
 		if newRet, cErr := computeFollowReturnDate(st.dueDate.String, completedDay, st.followShowDaysBefore, weekStart); cErr == nil {
 			st.returnDate = sql.NullString{String: newRet, Valid: true}
 		}
 	}
-	return nil
 }
 
 func completedDayInLoc(completedAt, fallbackToday string, loc *time.Location) string {
