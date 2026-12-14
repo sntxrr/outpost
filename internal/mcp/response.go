@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
@@ -232,6 +233,9 @@ func mapToolError(ctx context.Context, logger *slog.Logger, toolName string, err
 	}
 	if errors.Is(err, auth.ErrMCPPermissionDenied) {
 		return errors.New(permissionDeniedMessage(toolName))
+	}
+	if errors.Is(err, authctx.ErrUnauthenticated) {
+		return errors.New("unauthenticated: MCP credential is no longer valid")
 	}
 	var inputErr ToolInputError
 	if errors.As(err, &inputErr) {

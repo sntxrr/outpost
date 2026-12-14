@@ -407,6 +407,9 @@ func (s *Service) CreateDraft(ctx context.Context, workspaceID, userID string, i
 		change wsync.Change
 	)
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
+			return err
+		}
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -561,6 +564,9 @@ func (s *Service) UpdateDraft(ctx context.Context, workspaceID, userID, draftID,
 		change wsync.Change
 	)
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
+			return err
+		}
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}

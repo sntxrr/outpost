@@ -1147,3 +1147,122 @@ func TestMCPUserAccountLifecycleAndLiveOutboxRevocation(t *testing.T) {
 		t.Fatalf("after delete admin.user_deleted audit count = %d, want 1", n)
 	}
 }
+
+func TestMCPUserPermissionWideningRequiresStepUp(t *testing.T) {
+	t.Parallel()
+
+	f := newIsolationFixture(t)
+	headers := sameOriginHeaders(f.ti)
+
+	// Enable Instance MCP with full ceiling and User MCP for Alice.
+	stepUpAccount(t, f.ti, f.adminCookie, isolationPassword)
+	resp, body := doJSONReq(t, f.ti, http.MethodPatch, adminAIMCPPath, map[string]any{
+		"enabled": true,
+		"ceiling": auth.MCPPermissions{
+			Mail:  auth.MCPMailPermissions{Read: true, Write: true, Delete: true, Send: true},
+			Notes: auth.MCPAppPermissions{Read: true, Write: true, Delete: true},
+		},
+	}, f.adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	stepUpAccount(t, f.ti, f.aliceCookie, isolationPassword)
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPPath, map[string]any{"enabled": true}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// Seed a Mail Account with a primary Sending Identity.
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name":          "Alice Mail",
+		"email":         "alice-stepup@example.test",
+		"imap_host":     "imap.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "alice-stepup@example.test",
+		"imap_password": "secret",
+		"smtp_host":     "smtp.example.test",
+		"smtp_port":     465,
+		"smtp_security": "tls",
+	})
+	idents, err := f.ti.Instance.Mail().ListIdentities(t.Context(), f.alice.WorkspaceID)
+	if err != nil || len(idents) == 0 {
+		t.Fatalf("ListIdentities: %v", err)
+	}
+	identID := idents[0].ID
+	_ = acct
+
+	// Create a token with Notes:Read + Mail:Send restricted to identID, and a connection with Notes:Read.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, userMCPTokensPath, map[string]any{
+		"label": "StepUp Token",
+		"permissions": auth.MCPPermissions{
+			Notes: auth.MCPAppPermissions{Read: true},
+			Mail:  auth.MCPMailPermissions{Send: true},
+		},
+		"allowed_identity_ids": []string{identID},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	tok := decodeIsolation[auth.CreatedMCPAccessToken](t, body)
+
+	conn := seedActiveMCPOAuthConnection(t, f.ti, f.alice.ID, f.alice.WorkspaceID, "StepUp Claude", auth.MCPPermissions{
+		Notes: auth.MCPAppPermissions{Read: true},
+	})
+	connID := conn.connectionID
+
+	// Expire Step-up freshness (past 10m window).
+	f.ti.Clock.Advance(15 * time.Minute)
+
+	// Widening token permissions (adding Mail:Delete) without Step-up -> 403 step_up_required.
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPTokensPath+"/"+tok.ID, map[string]any{
+		"permissions": auth.MCPPermissions{
+			Notes: auth.MCPAppPermissions{Read: true},
+			Mail:  auth.MCPMailPermissions{Send: true, Delete: true},
+		},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
+
+	// Widening token Sending Identity allowlist (from [identID] to [] Any) without Step-up -> 403 step_up_required.
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPTokensPath+"/"+tok.ID, map[string]any{
+		"allowed_identity_ids": []string{},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
+
+	// Widening connection permissions without Step-up -> 403 step_up_required.
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPConnectionsPath+"/"+connID, map[string]any{
+		"permissions": auth.MCPPermissions{
+			Notes: auth.MCPAppPermissions{Read: true, Write: true},
+		},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "step_up_required")
+
+	// Tightening permissions and renaming both token & connection still succeed WITHOUT Step-up.
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPTokensPath+"/"+tok.ID, map[string]any{
+		"label": "Renamed Token",
+		"permissions": auth.MCPPermissions{
+			Notes: auth.MCPAppPermissions{Read: true},
+			Mail:  auth.MCPMailPermissions{Send: false},
+		},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPConnectionsPath+"/"+connID, map[string]any{
+		"display_name": "Renamed Claude",
+		"permissions":  auth.MCPPermissions{},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// After Step-up, widening both token and connection succeeds.
+	stepUpAccount(t, f.ti, f.aliceCookie, isolationPassword)
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPTokensPath+"/"+tok.ID, map[string]any{
+		"permissions": auth.MCPPermissions{
+			Notes: auth.MCPAppPermissions{Read: true, Write: true},
+			Mail:  auth.MCPMailPermissions{Send: true},
+		},
+		"allowed_identity_ids": []string{},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPConnectionsPath+"/"+connID, map[string]any{
+		"permissions": auth.MCPPermissions{
+			Notes: auth.MCPAppPermissions{Read: true, Write: true},
+		},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+}

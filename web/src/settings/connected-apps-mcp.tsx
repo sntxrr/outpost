@@ -1308,24 +1308,41 @@ export function UserMCPSectionContent({
     item: UserMCPCredential,
     body: { permissions: MCPPermissions; allowed_identity_ids?: string[] },
   ) {
+    // Close native top-layer <dialog> BEFORE invoking useStepUp() so StepUpPrompt is never occluded or inert
+    // when widening permissions or the Sending Identity allowlist requires fresh Step-up Re-authentication.
+    setEditingItem(null);
+    editAction.clearError();
     void editAction.run(async () => {
-      if (item.kind === 'connection') {
-        requireData(
-          await apiClient.PATCH(userMCPConnectionByIDPath, {
-            params: { path: { id: item.id } },
-            body,
-          }),
-        );
-      } else {
-        requireData(
-          await apiClient.PATCH(userMCPTokenByIDPath, {
-            params: { path: { id: item.id } },
-            body,
-          }),
-        );
+      let saved = false;
+      try {
+        await stepUp(async () => {
+          if (item.kind === 'connection') {
+            requireData(
+              await apiClient.PATCH(userMCPConnectionByIDPath, {
+                params: { path: { id: item.id } },
+                body,
+              }),
+            );
+          } else {
+            requireData(
+              await apiClient.PATCH(userMCPTokenByIDPath, {
+                params: { path: { id: item.id } },
+                body,
+              }),
+            );
+          }
+          saved = true;
+        });
+      } catch (err) {
+        setEditingItem(item);
+        throw err;
+      }
+      if (!saved) {
+        // User cancelled Step-up Re-authentication; restore the dialog.
+        setEditingItem(item);
+        return;
       }
       await refreshAll();
-      setEditingItem(null);
       showToast({ message: `Updated permissions for ${item.name}` });
     });
   }

@@ -356,7 +356,7 @@ func (i *Instance) Start(ctx context.Context) error {
 	i.webpushSvc = webpushSvc
 	i.mu.Unlock()
 
-	mailSvc, err := i.startMail(store, cryptoSvc, syncSvc, jobsMgr, sseHub, driveSvc, sharesSvc, providerOAuthSvc, settingsSvc, webpushSvc)
+	mailSvc, err := i.startMail(store, cryptoSvc, syncSvc, jobsMgr, sseHub, driveSvc, sharesSvc, providerOAuthSvc, settingsSvc, webpushSvc, authSvc)
 	if err != nil {
 		return i.closeOnStartErr(err)
 	}

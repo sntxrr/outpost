@@ -1395,12 +1395,18 @@ func (s *Service) UpdateMCPAccessToken(ctx context.Context, p *authctx.Principal
 			if in.Permissions != nil {
 				nextPerms = curPerms.MergePreservingAdminMuted(*in.Permissions, policy.ceiling)
 			}
-			nextIdentities := parseStringSliceJSON(updated.AllowedIdentityIdsJson)
+			curIdentities := parseStringSliceJSON(updated.AllowedIdentityIdsJson)
+			nextIdentities := curIdentities
 			if in.AllowedIdentityIDs != nil {
 				if err := verifyWorkspaceSendingIdentitiesTx(ctx, q, p.WorkspaceID, normIdentities); err != nil {
 					return err
 				}
 				nextIdentities = normIdentities
+			}
+			if mcpPermissionsWidened(curPerms, nextPerms) || mcpIdentityAllowlistWidened(curIdentities, nextIdentities) {
+				if err := s.AuthorizeMutation(ctx, q, p, false, true); err != nil {
+					return err
+				}
 			}
 			nextPermsJSON := config.MarshalMCPPermissions(nextPerms)
 			nextIDsJSON := marshalStringSliceJSON(nextIdentities)
@@ -1581,12 +1587,18 @@ func (s *Service) UpdateMCPConnection(ctx context.Context, p *authctx.Principal,
 			if in.Permissions != nil {
 				nextPerms = curPerms.MergePreservingAdminMuted(*in.Permissions, policy.ceiling)
 			}
-			nextIdentities := parseStringSliceJSON(updated.AllowedIdentityIdsJson)
+			curIdentities := parseStringSliceJSON(updated.AllowedIdentityIdsJson)
+			nextIdentities := curIdentities
 			if in.AllowedIdentityIDs != nil {
 				if err := verifyWorkspaceSendingIdentitiesTx(ctx, q, p.WorkspaceID, normIdentities); err != nil {
 					return err
 				}
 				nextIdentities = normIdentities
+			}
+			if mcpPermissionsWidened(curPerms, nextPerms) || mcpIdentityAllowlistWidened(curIdentities, nextIdentities) {
+				if err := s.AuthorizeMutation(ctx, q, p, false, true); err != nil {
+					return err
+				}
 			}
 			nextPermsJSON := config.MarshalMCPPermissions(nextPerms)
 			nextIDsJSON := marshalStringSliceJSON(nextIdentities)
@@ -1900,4 +1912,42 @@ func buildUnifiedMCPCredentials(conns []MCPConnectionResource, tokens []MCPAcces
 		return strings.Compare(b.ID, a.ID)
 	})
 	return items
+}
+
+// mcpPermissionsWidened reports whether next grants any App × Tier permission
+// that cur did not already grant.
+func mcpPermissionsWidened(cur, next config.MCPPermissions) bool {
+	appWidened := func(a, b config.MCPAppPermissions) bool {
+		return (!a.Read && b.Read) || (!a.Write && b.Write) || (!a.Delete && b.Delete)
+	}
+	return (!cur.Mail.Read && next.Mail.Read) ||
+		(!cur.Mail.Write && next.Mail.Write) ||
+		(!cur.Mail.Delete && next.Mail.Delete) ||
+		(!cur.Mail.Send && next.Mail.Send) ||
+		appWidened(cur.Drive, next.Drive) ||
+		appWidened(cur.Notes, next.Notes) ||
+		appWidened(cur.Calendar, next.Calendar) ||
+		appWidened(cur.Contacts, next.Contacts) ||
+		appWidened(cur.Tasks, next.Tasks)
+}
+
+// mcpIdentityAllowlistWidened reports whether next allows any Sending Identity
+// that cur did not already allow (empty means unrestricted "Any Sending Identity").
+func mcpIdentityAllowlistWidened(cur, next []string) bool {
+	if len(cur) == 0 {
+		return false
+	}
+	if len(next) == 0 {
+		return true
+	}
+	allowed := make(map[string]struct{}, len(cur))
+	for _, id := range cur {
+		allowed[id] = struct{}{}
+	}
+	for _, id := range next {
+		if _, ok := allowed[id]; !ok {
+			return true
+		}
+	}
+	return false
 }

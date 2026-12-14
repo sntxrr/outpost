@@ -155,6 +155,9 @@ func (s *Service) Snooze(ctx context.Context, workspaceID, userID string, p Snoo
 	var run *triageRun
 	var ids []string
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
+			return err
+		}
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -341,6 +344,9 @@ func (s *Service) Unsnooze(ctx context.Context, workspaceID, userID string, p Un
 	}
 	var run *triageRun
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
+			return err
+		}
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}

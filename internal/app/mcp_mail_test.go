@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	gomail "github.com/emersion/go-message/mail"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mcp"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
@@ -1014,5 +1016,191 @@ func TestMCPMailWorkspaceIsolation(t *testing.T) {
 		if strings.Contains(res.Text(), "Alice") || strings.Contains(res.Text(), "confidential") {
 			t.Fatalf("Bob's %s error leaked Alice data: %q", tc.tool, res.Text())
 		}
+	}
+}
+
+func TestMCPMailTransactionalPermissionRecheckAndLiveAllowlist(t *testing.T) {
+	t.Parallel()
+
+	f := newComposeFixture(t, nil)
+	headers := apiclient.SameOriginHeaders(f.ti)
+
+	// Seed one message so triage/snooze/delete write transactions have a real target.
+	rawMsg := []byte("From: Carol <carol@example.test>\r\n" +
+		"To: Alice <alice@example.test>\r\n" +
+		"Subject: Recheck subject\r\n" +
+		"Date: Sun, 13 Dec 2026 12:00:00 +0000\r\n" +
+		"Message-ID: <recheck-1@example.test>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+		"Body text\r\n")
+	if _, err := f.box.Deliver("INBOX", rawMsg); err != nil {
+		t.Fatalf("box.Deliver: %v", err)
+	}
+	triggerMailSyncAndWaitSSE(t, f.isolationFixture, f.stream, f.aliceCookie, f.account.ID, "succeeded")
+
+	mailSvc := f.ti.Instance.Mail()
+	idents, err := mailSvc.ListIdentities(t.Context(), f.alice.WorkspaceID)
+	if err != nil || len(idents) == 0 {
+		t.Fatalf("ListIdentities: %v (len=%d)", err, len(idents))
+	}
+	primaryIdentID := idents[0].ID
+
+	// Add a second Sending Identity so we can narrow the allowlist to it mid-flight.
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/mail/identities", map[string]any{
+		"account_id":   f.account.ID,
+		"display_name": "Alice Alt",
+		"email":        "alice-alt@example.test",
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	altIdent := decodeIsolation[mail.MailIdentityResource](t, body)
+
+	page, err := mailSvc.ListConversations(t.Context(), f.alice.WorkspaceID, mail.ListConversationsParams{Limit: 10})
+	if err != nil || len(page.Items) == 0 {
+		t.Fatalf("ListConversations: %v", err)
+	}
+	conv, err := mailSvc.GetConversation(t.Context(), f.alice.WorkspaceID, page.Items[0].ID, false)
+	if err != nil || len(conv.Messages) == 0 {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	msgID := conv.Messages[0].ID
+
+	fullMailCeiling := settings.MCPPermissions{
+		Mail: settings.MCPMailPermissions{Read: true, Write: true, Delete: true, Send: true},
+	}
+	tok, _ := enableMCPForComposeUser(t, f, f.aliceCookie, isolationPassword, &fullMailCeiling, "Recheck Mail Bot", fullMailCeiling, nil)
+
+	// Authenticate once to obtain a valid AuthKindMCP Principal (simulating mid-request state).
+	basePrincipal := &authctx.Principal{
+		UserID:            f.alice.ID,
+		WorkspaceID:       f.alice.WorkspaceID,
+		AuthKind:          authctx.AuthKindMCP,
+		MCPCredentialKind: authctx.MCPCredentialToken,
+		MCPCredentialID:   tok.ID,
+	}
+	ctxWrite := authctx.WithPrincipal(t.Context(), basePrincipal.WithMCPRequired("mail", "write"))
+	ctxDelete := authctx.WithPrincipal(t.Context(), basePrincipal.WithMCPRequired("mail", "delete"))
+	ctxSend := authctx.WithPrincipal(t.Context(), basePrincipal.WithMCPRequired("mail", "send"))
+
+	// Create a draft while valid so UpdateDraft has a real target.
+	draft, err := mailSvc.CreateDraft(ctxWrite, f.alice.WorkspaceID, f.alice.ID, mail.DraftParams{
+		AccountID: f.account.ID,
+		Subject:   "Before narrow",
+		BodyText:  "Draft body",
+		PlainText: mcp.BoolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft(valid): %v", err)
+	}
+
+	// 1. Narrow Sending Identity allowlist to altIdent in DB, then call StageMCPOutbox
+	// with stale AllowedIdentityIDs: nil (from request start) targeting primaryIdentID.
+	// WriteTx must reload live allowed_identity_ids_json and reject with ErrIdentityNotAllowed.
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, userMCPTokensPath+"/"+tok.ID, map[string]any{
+		"allowed_identity_ids": []string{altIdent.ID},
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	_, _, err = mailSvc.StageMCPOutbox(ctxSend, mail.StageMCPOutboxInput{
+		WorkspaceID:        f.alice.WorkspaceID,
+		UserID:             f.alice.ID,
+		AccountID:          f.account.ID,
+		IdentityID:         primaryIdentID,
+		AllowedIdentityIDs: nil, // stale snapshot from before narrowing
+		To:                 []mail.MailAddress{{Address: "bob@example.test"}},
+		Subject:            "Should be blocked by live allowlist",
+		BodyText:           "No",
+		PlainText:          true,
+		SourceKind:         mail.MCPSourceKindToken,
+		SourceID:           tok.ID,
+		SourceLabel:        "Recheck Mail Bot",
+	})
+	if !errors.Is(err, mail.ErrIdentityNotAllowed) {
+		t.Fatalf("StageMCPOutbox with narrowed live allowlist err = %v, want ErrIdentityNotAllowed", err)
+	}
+
+	// 2. Tighten Admin ceiling (remove Mail: Send), then call StageMCPOutbox with altIdent.
+	stepUpAccount(t, f.ti, f.aliceCookie, isolationPassword)
+	noSendCeiling := settings.MCPPermissions{
+		Mail: settings.MCPMailPermissions{Read: true, Write: true, Delete: true, Send: false},
+	}
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, adminAIMCPPath, map[string]any{
+		"ceiling": noSendCeiling,
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	_, _, err = mailSvc.StageMCPOutbox(ctxSend, mail.StageMCPOutboxInput{
+		WorkspaceID: f.alice.WorkspaceID,
+		UserID:      f.alice.ID,
+		AccountID:   f.account.ID,
+		IdentityID:  altIdent.ID,
+		To:          []mail.MailAddress{{Address: "bob@example.test"}},
+		Subject:     "Should fail after ceiling tighten",
+		BodyText:    "No",
+		PlainText:   true,
+		SourceKind:  mail.MCPSourceKindToken,
+		SourceID:    tok.ID,
+		SourceLabel: "Recheck Mail Bot",
+	})
+	if !errors.Is(err, auth.ErrMCPPermissionDenied) {
+		t.Fatalf("StageMCPOutbox after Mail:Send tighten err = %v, want ErrMCPPermissionDenied", err)
+	}
+
+	// 3. Revoke the token completely, then verify every Mail write/delete/send WriteTx
+	// rejects with authctx.ErrUnauthenticated inside the write transaction.
+	resp, body = doJSONReq(t, f.ti, http.MethodDelete, userMCPTokensPath+"/"+tok.ID, nil, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	if _, err := mailSvc.CreateDraft(ctxWrite, f.alice.WorkspaceID, f.alice.ID, mail.DraftParams{
+		AccountID: f.account.ID,
+		Subject:   "Revoked create",
+		PlainText: mcp.BoolPtr(true),
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("CreateDraft after revoke err = %v, want authctx.ErrUnauthenticated", err)
+	}
+	if _, err := mailSvc.UpdateDraft(ctxWrite, f.alice.WorkspaceID, f.alice.ID, draft.ID, draft.ETag, mail.DraftParams{
+		AccountID: f.account.ID,
+		Subject:   "Revoked update",
+		PlainText: mcp.BoolPtr(true),
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("UpdateDraft after revoke err = %v, want authctx.ErrUnauthenticated", err)
+	}
+	if _, err := mailSvc.ActOnMessages(ctxWrite, f.alice.WorkspaceID, f.alice.ID, mail.MessageActionParams{
+		Action:     mail.ActionMarkRead,
+		MessageIDs: []string{msgID},
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("ActOnMessages(write) after revoke err = %v, want authctx.ErrUnauthenticated", err)
+	}
+	if _, err := mailSvc.ActOnMessages(ctxDelete, f.alice.WorkspaceID, f.alice.ID, mail.MessageActionParams{
+		Action:     mail.ActionTrash,
+		MessageIDs: []string{msgID},
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("ActOnMessages(delete) after revoke err = %v, want authctx.ErrUnauthenticated", err)
+	}
+	if _, err := mailSvc.Snooze(ctxWrite, f.alice.WorkspaceID, f.alice.ID, mail.SnoozeParams{
+		MessageIDs: []string{msgID},
+		WakeAt:     f.ti.Clock.Now().Add(2 * time.Hour),
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("Snooze after revoke err = %v, want authctx.ErrUnauthenticated", err)
+	}
+	if _, err := mailSvc.Unsnooze(ctxWrite, f.alice.WorkspaceID, f.alice.ID, mail.UnsnoozeParams{
+		MessageIDs: []string{msgID},
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("Unsnooze after revoke err = %v, want authctx.ErrUnauthenticated", err)
+	}
+	if _, _, err := mailSvc.StageMCPOutbox(ctxSend, mail.StageMCPOutboxInput{
+		WorkspaceID: f.alice.WorkspaceID,
+		UserID:      f.alice.ID,
+		AccountID:   f.account.ID,
+		IdentityID:  altIdent.ID,
+		To:          []mail.MailAddress{{Address: "bob@example.test"}},
+		Subject:     "Revoked send",
+		BodyText:    "No",
+		PlainText:   true,
+		SourceKind:  mail.MCPSourceKindToken,
+		SourceID:    tok.ID,
+		SourceLabel: "Recheck Mail Bot",
+	}); !errors.Is(err, authctx.ErrUnauthenticated) {
+		t.Fatalf("StageMCPOutbox after revoke err = %v, want authctx.ErrUnauthenticated", err)
 	}
 }

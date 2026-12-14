@@ -15,6 +15,7 @@ import (
 
 	gomail "github.com/emersion/go-message/mail"
 
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
@@ -146,6 +147,65 @@ func (s *Service) mcpSourceRevocationChecker() MCPSourceRevocationChecker {
 	return s.checkMCPSourceRevoked
 }
 
+// authorizeMCPWriteTx re-verifies an MCP Principal (active user, live Instance
+// and User MCP enablement, live credential validity, and live Admin ceiling ∩
+// connection/token grants) inside a SQLite write transaction so mid-request
+// revocations or ceiling tightening cannot race a Mail commit.
+func (s *Service) authorizeMCPWriteTx(ctx context.Context, q *sqlcgen.Queries) error {
+	p, ok := authctx.FromContext(ctx)
+	if !ok || p == nil || p.AuthKind != authctx.AuthKindMCP {
+		return nil
+	}
+	if s.authorizeMutation == nil {
+		return ErrUnauthenticated
+	}
+	return s.authorizeMutation(ctx, q, p, false, false)
+}
+
+// loadMCPAllowedIdentityIDsTx reloads the live Sending Identity allowlist for
+// an MCP credential inside the staging write transaction so mid-request
+// allowlist narrowing cannot be bypassed by a stale snapshot from request start.
+func loadMCPAllowedIdentityIDsTx(ctx context.Context, q *sqlcgen.Queries, userID, sourceKind, sourceID string) ([]string, error) {
+	var raw string
+	switch sourceKind {
+	case MCPSourceKindConnection:
+		row, err := q.GetMCPConnectionByID(ctx, sqlcgen.GetMCPConnectionByIDParams{
+			ID:     sourceID,
+			UserID: userID,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrUnauthenticated
+		}
+		if err != nil {
+			return nil, err
+		}
+		raw = row.AllowedIdentityIdsJson
+	case MCPSourceKindToken:
+		row, err := q.GetMCPAccessTokenByID(ctx, sqlcgen.GetMCPAccessTokenByIDParams{
+			ID:     sourceID,
+			UserID: userID,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrUnauthenticated
+		}
+		if err != nil {
+			return nil, err
+		}
+		raw = row.AllowedIdentityIdsJson
+	default:
+		return nil, ErrUnauthenticated
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil, nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil, fmt.Errorf("mail: parse MCP allowed_identity_ids_json: %w", err)
+	}
+	return ids, nil
+}
+
 // StageMCPOutbox assembles a MIME message from structured send or reply input
 // and stages it in mail_outbox with status = 'pending_approval' and zero
 // scheduled SMTP delivery. Retries with the same workspace-scoped
@@ -201,12 +261,27 @@ func (s *Service) StageMCPOutbox(ctx context.Context, in StageMCPOutboxInput) (o
 		row    sqlcgen.MailOutbox
 	)
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
+			return err
+		}
 		user, err := q.GetUserWithWorkspaceByID(ctx, in.UserID)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && (user.Status != "active" || user.WorkspaceID != in.WorkspaceID)) {
 			return ErrUnauthenticated
 		}
 		if err != nil {
 			return err
+		}
+
+		allowedIdentityIDs := in.AllowedIdentityIDs
+		if p, ok := authctx.FromContext(ctx); ok && p != nil && p.AuthKind == authctx.AuthKindMCP {
+			if string(p.MCPCredentialKind) != sourceKind || p.MCPCredentialID != sourceID {
+				return ErrUnauthenticated
+			}
+			liveAllowed, lerr := loadMCPAllowedIdentityIDsTx(ctx, q, in.UserID, sourceKind, sourceID)
+			if lerr != nil {
+				return lerr
+			}
+			allowedIdentityIDs = liveAllowed
 		}
 
 		// Workspace-scoped idempotency lookup runs before the 25-item cap so
@@ -241,19 +316,19 @@ func (s *Service) StageMCPOutbox(ctx context.Context, in StageMCPOutboxInput) (o
 		}
 
 		var (
-			srcMsg          sqlcgen.MailMessage
-			hasReplySource  bool
-			replyKind       string
-			inReplyTo       string
-			references      []string
-			threadID        string
-			quoteHTML       string
-			to              = append([]MailAddress(nil), in.To...)
-			cc              = append([]MailAddress(nil), in.Cc...)
-			bcc             = append([]MailAddress(nil), in.Bcc...)
-			subject         = in.Subject
-			acctID          = in.AccountID
-			identityID      = in.IdentityID
+			srcMsg         sqlcgen.MailMessage
+			hasReplySource bool
+			replyKind      string
+			inReplyTo      string
+			references     []string
+			threadID       string
+			quoteHTML      string
+			to             = append([]MailAddress(nil), in.To...)
+			cc             = append([]MailAddress(nil), in.Cc...)
+			bcc            = append([]MailAddress(nil), in.Bcc...)
+			subject        = in.Subject
+			acctID         = in.AccountID
+			identityID     = in.IdentityID
 		)
 
 		if in.ReplyToMessageID != "" {
@@ -351,7 +426,7 @@ func (s *Service) StageMCPOutbox(ctx context.Context, in StageMCPOutboxInput) (o
 			return fmt.Errorf("%w: choose a Mail Account or Sending Identity to send from", ErrInvalidCompose)
 		}
 
-		if len(in.AllowedIdentityIDs) > 0 && !slices.Contains(in.AllowedIdentityIDs, identity.ID) {
+		if len(allowedIdentityIDs) > 0 && !slices.Contains(allowedIdentityIDs, identity.ID) {
 			return ErrIdentityNotAllowed
 		}
 		if strings.TrimSpace(acct.SmtpHost) == "" {
