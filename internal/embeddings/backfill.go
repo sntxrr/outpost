@@ -79,6 +79,7 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 	}
 
 	providers := s.orderedProviders()
+	sliceMadeProgress := false
 	for _, prov := range providers {
 		if !s.isGenerationCurrent(snap.generation) {
 			return s.staleGenerationResult(rc)
@@ -145,6 +146,7 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 		cp.Skipped += int64(outcome.skipped)
 		cp.Failed += int64(outcome.failed)
 		cp.Batches++
+		sliceMadeProgress = true
 
 		moreInKind := len(batch) >= s.batchSize
 		if !moreInKind {
@@ -195,8 +197,9 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 			s.emitBackfillStatus(workCtx, rc.Job.ID, "running", cp, false)
 			// Yield the maintenance worker slot between slices so interactive
 			// dirty-item drains, mail polling, and backups never starve, and
-			// Admin cancellation is honored promptly between batches.
-			return jobs.Defer(s.deferDelay, func() bool { return false })
+			// Admin cancellation is honored promptly between batches. Reset
+			// retry attempts because this slice persisted forward progress.
+			return jobs.DeferWithProgress(s.deferDelay, func() bool { return false })
 		}
 
 		// Final slice just completed the last provider; fall through to promote
@@ -224,6 +227,7 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 			}
 			return summarizeJobError(err, "promote embedding index failed")
 		}
+		sliceMadeProgress = true
 		if _, err := s.store.DropRetiringIndexes(workCtx); err != nil {
 			s.logger.WarnContext(workCtx, "failed to drop retiring embedding indexes after promotion",
 				"error_summary", logging.SummarizeError(err.Error(), "drop retiring indexes failed"),
@@ -254,6 +258,9 @@ func (s *Service) handleBackfillJob(ctx context.Context, rc jobs.RunContext) err
 		s.emitBackfillStatus(workCtx, rc.Job.ID, "running", cp, false)
 		// A concurrent search.reindex reset at least one kind while this slice
 		// was in flight; stay active and defer so the next slice scans it.
+		if sliceMadeProgress {
+			return jobs.DeferWithProgress(s.deferDelay, func() bool { return false })
+		}
 		return jobs.Defer(s.deferDelay, func() bool { return false })
 	}
 	s.emitBackfillStatus(workCtx, rc.Job.ID, "completed", cp, true)

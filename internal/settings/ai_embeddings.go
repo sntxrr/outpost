@@ -752,12 +752,12 @@ func (s *Service) TestAIEmbeddings(ctx context.Context, p *authctx.Principal, re
 		remotePublic, _ := outbound.DetectRemotePublicAIHost(ctx, normalizedURL, policy)
 
 		client, clientErr := embeddings.NewClient(embeddings.ClientOptions{
-			BaseURL:            normalizedURL,
-			Model:              targetModel,
-			APIKey:             apiKey,
-			InteractiveTimeout: aiEmbeddingsTestTimeout,
-			PrivateOrigins:     origins,
-			Network:            s.providerNetwork,
+			BaseURL:        normalizedURL,
+			Model:          targetModel,
+			APIKey:         apiKey,
+			ProbeTimeout:   aiEmbeddingsTestTimeout,
+			PrivateOrigins: origins,
+			Network:        s.providerNetwork,
 		})
 		if clientErr != nil {
 			return AIEmbeddingsTestResult{}, fmt.Errorf("%w: %v", ErrValidation, clientErr)

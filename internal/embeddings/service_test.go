@@ -79,6 +79,17 @@ func runFakeEmbeddingsHelper(args []string) int {
 		return 3
 	}
 
+	type recordedReq struct {
+		Count      int   `json:"count"`
+		CharCounts []int `json:"char_counts"`
+		TotalChars int   `json:"total_chars"`
+		IsProbe    bool  `json:"is_probe"`
+	}
+	var (
+		reqMu        sync.Mutex
+		recordedReqs []recordedReq
+	)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -96,6 +107,17 @@ func runFakeEmbeddingsHelper(args []string) int {
 			"api_key_file": apiKeyFile,
 			"dim":          embedDim,
 		})
+	})
+	mux.HandleFunc("/test-requests", func(w http.ResponseWriter, r *http.Request) {
+		reqMu.Lock()
+		defer reqMu.Unlock()
+		if r.Method == http.MethodDelete {
+			recordedReqs = nil
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(recordedReqs)
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+expectedKey {
@@ -118,6 +140,22 @@ func runFakeEmbeddingsHelper(args []string) int {
 			http.Error(w, "bad json", http.StatusBadRequest)
 			return
 		}
+		charCounts := make([]int, len(req.Input))
+		totalChars := 0
+		for i, text := range req.Input {
+			n := len([]rune(text))
+			charCounts[i] = n
+			totalChars += n
+		}
+		isProbe := len(req.Input) == 1 && strings.Contains(req.Input[0], "outpost embeddings probe")
+		reqMu.Lock()
+		recordedReqs = append(recordedReqs, recordedReq{
+			Count:      len(req.Input),
+			CharCounts: charCounts,
+			TotalChars: totalChars,
+			IsProbe:    isProbe,
+		})
+		reqMu.Unlock()
 		type datum struct {
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
@@ -1913,5 +1951,321 @@ func TestProbeBuiltInValidation(t *testing.T) {
 	res := svc.ProbeBuiltIn(t.Context(), goodGGUF)
 	if !res.OK || res.Dimensions != 384 {
 		t.Fatalf("ProbeBuiltIn(valid curated GGUF) = %+v, want ok=true dims=384", res)
+	}
+}
+
+func TestServiceModeAwareBatchingAndLiveModeSwitch(t *testing.T) {
+	t.Parallel()
+
+	f := newTestFixtures(t)
+	f.seedWorkspace(t, "ws_1")
+
+	binDir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(binDir, "llama-server")
+	if err := os.Symlink(exe, fakeBin); err != nil {
+		t.Fatal(err)
+	}
+	modelFile := filepath.Join(t.TempDir(), "embeddinggemma-300M-Q8_0.gguf")
+	if err := os.WriteFile(modelFile, []byte("dim=4"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := newFakeProvider(embeddings.ItemKindNote)
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("short_%02d", i)
+		f.seedNote(t, "ws_1", id, "Short Note "+id)
+		prov.setItem("ws_1", id, fmt.Sprintf("Built-in short note body number %02d for batch cap testing.", i), true)
+	}
+
+	readyCh := make(chan struct{}, 4)
+	mgr, updates := newTestJobsManager(t, f, 0)
+
+	// External endpoint records every non-probe batch size and verifies external
+	// mode uses the 32-chunk cap without the built-in 4-chunk / char-budget cap.
+	var (
+		extMu        sync.Mutex
+		extDocCounts []int
+		extDocChars  []int
+	)
+	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		isProbe := len(req.Input) == 1 && strings.Contains(req.Input[0], "outpost embeddings probe")
+		if !isProbe {
+			totalChars := 0
+			for _, s := range req.Input {
+				totalChars += len([]rune(s))
+			}
+			extMu.Lock()
+			extDocCounts = append(extDocCounts, len(req.Input))
+			extDocChars = append(extDocChars, totalChars)
+			extMu.Unlock()
+		}
+		type datum struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		resp := struct {
+			Data []datum `json:"data"`
+		}{Data: make([]datum, len(req.Input))}
+		for i, text := range req.Input {
+			resp.Data[i] = datum{Index: i, Embedding: deterministicVector(text, 4)}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(extSrv.Close)
+
+	svc, err := embeddings.NewService(embeddings.ServiceOptions{
+		DB:   f.dbStore,
+		Jobs: mgr,
+		Config: config.AIEmbeddingsSettings{
+			ModelFile: modelFile,
+		},
+		ModelPath:  modelFile,
+		Clock:      f.clk,
+		DeferDelay: 10 * time.Millisecond,
+		Providers:  []embeddings.Provider{prov},
+		CustomizeHelper: func(cfg *aihelper.Config) {
+			cfg.BinaryPath = fakeBin
+			cfg.GOOS = "darwin"
+			cfg.DisableNice = true
+			cfg.StartupPollInterval = 10 * time.Millisecond
+			cfg.OnEvent = func(ev aihelper.Event) {
+				if ev.Kind == aihelper.EventReady {
+					select {
+					case readyCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = svc.Close(stopCtx)
+	})
+	if err := svc.RegisterJobs(mgr); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	waitHelperReady := func() int {
+		t.Helper()
+		select {
+		case <-readyCh:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for built-in helper ready (status=%+v)", svc.HelperStatus())
+		}
+		st := svc.HelperStatus()
+		if st.State != aihelper.StateReady || st.Port <= 0 {
+			t.Fatalf("unexpected helper status: %+v", st)
+		}
+		return st.Port
+	}
+
+	type helperReq struct {
+		Count      int   `json:"count"`
+		CharCounts []int `json:"char_counts"`
+		TotalChars int   `json:"total_chars"`
+		IsProbe    bool  `json:"is_probe"`
+	}
+	fetchHelperReqs := func(port int) []helperReq {
+		t.Helper()
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/test-requests", port))
+		if err != nil {
+			t.Fatalf("GET /test-requests: %v", err)
+		}
+		defer resp.Body.Close()
+		var out []helperReq
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /test-requests: %v", err)
+		}
+		return out
+	}
+	clearHelperReqs := func(port int) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("http://127.0.0.1:%d/test-requests", port), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("DELETE /test-requests: %v", err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// 1. Built-in mode backfill of 10 short notes caps every batch at 4 chunks ([4, 4, 2]).
+	port1 := waitHelperReady()
+	waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+	builtInClient, err := svc.CurrentClientForTest()
+	if err != nil {
+		t.Fatalf("CurrentClientForTest(built-in): %v", err)
+	}
+	if builtInClient.BatchTimeoutForTest() != embeddings.DefaultBuiltInBatchTimeout {
+		t.Fatalf("built-in client BatchTimeout = %v, want %v", builtInClient.BatchTimeoutForTest(), embeddings.DefaultBuiltInBatchTimeout)
+	}
+	if builtInClient.ProbeTimeoutForTest() != embeddings.DefaultProbeTimeout {
+		t.Fatalf("built-in client ProbeTimeout = %v, want %v", builtInClient.ProbeTimeoutForTest(), embeddings.DefaultProbeTimeout)
+	}
+	if builtInClient.InteractiveTimeoutForTest() != embeddings.DefaultInteractiveTimeout {
+		t.Fatalf("built-in client InteractiveTimeout = %v, want %v", builtInClient.InteractiveTimeoutForTest(), embeddings.DefaultInteractiveTimeout)
+	}
+
+	var backfillCounts []int
+	for _, r := range fetchHelperReqs(port1) {
+		if !r.IsProbe {
+			backfillCounts = append(backfillCounts, r.Count)
+		}
+	}
+	if !slices.Equal(backfillCounts, []int{4, 4, 2}) {
+		t.Fatalf("built-in backfill batch counts = %v, want [4 4 2]", backfillCounts)
+	}
+
+	// 2. Built-in mode dirty-item drain with 5 dense ~1700-char notes splits on the
+	// built-in character budget (4800 chars): 1700+1700=3400 <= 4800, 3*1700=5100 > 4800 -> [2, 2, 1].
+	clearHelperReqs(port1)
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("dense_%02d", i)
+		f.seedNote(t, "ws_1", id, "Dense Note "+id)
+		body := fmt.Sprintf("dense-%02d ", i) + strings.Repeat("x", 1691)
+		prov.setItem("ws_1", id, body, true)
+		if _, err := f.store.MarkDirty(t.Context(), "ws_1", embeddings.ItemKindNote, id); err != nil {
+			t.Fatalf("MarkDirty(%s): %v", id, err)
+		}
+	}
+	if err := svc.WakeDirtyWorker(t.Context()); err != nil {
+		t.Fatalf("WakeDirtyWorker: %v", err)
+	}
+	waitJobStatus(t, updates, embeddings.JobKindDrainDirty, jobs.StatusSucceeded)
+
+	var dirtyCounts []int
+	for _, r := range fetchHelperReqs(port1) {
+		if !r.IsProbe {
+			dirtyCounts = append(dirtyCounts, r.Count)
+			if r.TotalChars > embeddings.DefaultBuiltInMaxCharsPerRequest {
+				t.Fatalf("built-in dirty request total chars = %d, exceeds budget %d", r.TotalChars, embeddings.DefaultBuiltInMaxCharsPerRequest)
+			}
+		}
+	}
+	if !slices.Equal(dirtyCounts, []int{2, 2, 1}) {
+		t.Fatalf("built-in dirty char-budget batch counts = %v, want [2 2 1]", dirtyCounts)
+	}
+
+	// 3. Live Reconfigure from built-in -> external switches immediately to 60s batch
+	// timeout and 32-chunk cap (without built-in char-budget cap).
+	// Seed 10 multi-chunk dense notes (4 chunks each = 40 chunks total) so a single
+	// 24-item slice sends 40 chunks -> split as [32, 8] (> 4800 chars per request).
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("ext_multi_%02d", i)
+		f.seedNote(t, "ws_1", id, "Ext Multi "+id)
+		var b strings.Builder
+		for p := 0; p < 4; p++ {
+			if p > 0 {
+				b.WriteString("\n\n")
+			}
+			fmt.Fprintf(&b, "ext-note-%02d-part-%d ", i, p)
+			b.WriteString(strings.Repeat("m", 1500))
+		}
+		prov.setItem("ws_1", id, b.String(), true)
+	}
+	// Remove the earlier short/dense notes from provider listing so external backfill
+	// processes our 10 multi-chunk notes in a single 10-item slice.
+	for i := 0; i < 10; i++ {
+		prov.setItem("ws_1", fmt.Sprintf("short_%02d", i), "", false)
+	}
+	for i := 0; i < 5; i++ {
+		prov.setItem("ws_1", fmt.Sprintf("dense_%02d", i), "", false)
+	}
+
+	if err := svc.Reconfigure(t.Context(), config.AIEmbeddingsSettings{
+		URL:   extSrv.URL,
+		Model: "text-embedding-3-small",
+	}, embeddings.ReconfigureOptions{}); err != nil {
+		t.Fatalf("Reconfigure(built-in -> external): %v", err)
+	}
+	waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+	extClient, err := svc.CurrentClientForTest()
+	if err != nil {
+		t.Fatalf("CurrentClientForTest(external): %v", err)
+	}
+	if extClient.BatchTimeoutForTest() != embeddings.DefaultBatchTimeout {
+		t.Fatalf("external client BatchTimeout = %v, want %v", extClient.BatchTimeoutForTest(), embeddings.DefaultBatchTimeout)
+	}
+	if extClient.ProbeTimeoutForTest() != embeddings.DefaultProbeTimeout {
+		t.Fatalf("external client ProbeTimeout = %v, want %v", extClient.ProbeTimeoutForTest(), embeddings.DefaultProbeTimeout)
+	}
+	if extClient.InteractiveTimeoutForTest() != embeddings.DefaultInteractiveTimeout {
+		t.Fatalf("external client InteractiveTimeout = %v, want %v", extClient.InteractiveTimeoutForTest(), embeddings.DefaultInteractiveTimeout)
+	}
+
+	extMu.Lock()
+	gotExtCounts := append([]int(nil), extDocCounts...)
+	gotExtChars := append([]int(nil), extDocChars...)
+	extMu.Unlock()
+	if !slices.Equal(gotExtCounts, []int{32, 8}) {
+		t.Fatalf("external backfill batch counts = %v, want [32 8]", gotExtCounts)
+	}
+	if gotExtChars[0] <= embeddings.DefaultBuiltInMaxCharsPerRequest {
+		t.Fatalf("external first batch chars = %d, expected > built-in budget %d", gotExtChars[0], embeddings.DefaultBuiltInMaxCharsPerRequest)
+	}
+
+	// 4. Live Reconfigure from external -> built-in restores 120s batch timeout and
+	// 4-chunk cap immediately.
+	for i := 0; i < 10; i++ {
+		prov.setItem("ws_1", fmt.Sprintf("ext_multi_%02d", i), "", false)
+	}
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("back_%02d", i)
+		f.seedNote(t, "ws_1", id, "Back Note "+id)
+		prov.setItem("ws_1", id, fmt.Sprintf("Back in built-in mode note %02d.", i), true)
+	}
+
+	if err := svc.Reconfigure(t.Context(), config.AIEmbeddingsSettings{
+		ModelFile: modelFile,
+	}, embeddings.ReconfigureOptions{ModelPath: modelFile}); err != nil {
+		t.Fatalf("Reconfigure(external -> built-in): %v", err)
+	}
+	port2 := waitHelperReady()
+	waitJobStatus(t, updates, embeddings.JobKindBackfill, jobs.StatusSucceeded)
+
+	reBuiltInClient, err := svc.CurrentClientForTest()
+	if err != nil {
+		t.Fatalf("CurrentClientForTest(re-built-in): %v", err)
+	}
+	if reBuiltInClient.BatchTimeoutForTest() != embeddings.DefaultBuiltInBatchTimeout {
+		t.Fatalf("switched-back built-in client BatchTimeout = %v, want %v", reBuiltInClient.BatchTimeoutForTest(), embeddings.DefaultBuiltInBatchTimeout)
+	}
+
+	var backCounts []int
+	for _, r := range fetchHelperReqs(port2) {
+		if !r.IsProbe {
+			backCounts = append(backCounts, r.Count)
+		}
+	}
+	if !slices.Equal(backCounts, []int{4, 2}) {
+		t.Fatalf("re-enabled built-in backfill batch counts = %v, want [4 2]", backCounts)
 	}
 }

@@ -45,8 +45,19 @@ const (
 	MaxBatchSize = 32
 
 	// DefaultMaxChunksPerRequest bounds the number of chunks sent in one
-	// /v1/embeddings HTTP batch call.
+	// external /v1/embeddings HTTP batch call.
 	DefaultMaxChunksPerRequest = 32
+
+	// DefaultBuiltInMaxChunksPerRequest bounds the number of chunks sent in one
+	// loopback /v1/embeddings call to the built-in AI helper so low-core CPU
+	// hosts match its 4 parallel slots without risking batch timeouts.
+	DefaultBuiltInMaxChunksPerRequest = 4
+
+	// DefaultBuiltInMaxCharsPerRequest bounds the total character (rune) budget
+	// sent in one built-in AI helper batch request so dense multi-chunk content
+	// (code, Markdown tables, URLs) splits cleanly into smaller requests. A
+	// single chunk is always allowed even if it exceeds this budget.
+	DefaultBuiltInMaxCharsPerRequest = 4800
 
 	// DefaultDeferDelay is the defer backoff used when waiting for the single
 	// embedding worker slot or local AI helper readiness.
@@ -155,9 +166,11 @@ type ServiceOptions struct {
 	LoadPrivateOrigins func(context.Context) ([]string, error)
 
 	InteractiveTimeout  time.Duration
+	ProbeTimeout        time.Duration
 	BatchTimeout        time.Duration
 	BatchSize           int
 	MaxChunksPerRequest int
+	MaxCharsPerRequest  int
 	DeferDelay          time.Duration
 
 	// AIStatusThrottleInterval sets the minimum interval between throttled
@@ -232,9 +245,11 @@ type Service struct {
 	adminStream          *adminstream.Hub
 	aiStatusThrottle     time.Duration
 	interactiveTimeout   time.Duration
-	batchTimeout         time.Duration
+	probeTimeout         time.Duration
+	batchTimeout         time.Duration // explicit override; 0 uses mode-aware default
 	batchSize            int
-	maxChunksPerRequest  int
+	maxChunksPerRequest  int // explicit override; 0 uses mode-aware default
+	maxCharsPerRequest   int // explicit override; 0 uses mode-aware default
 	deferDelay           time.Duration
 	providerNetwork      outbound.Network
 	loadPrivateOrigins   func(context.Context) ([]string, error)
@@ -316,9 +331,13 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	if interactiveTimeout <= 0 {
 		interactiveTimeout = DefaultInteractiveTimeout
 	}
+	probeTimeout := opts.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = DefaultProbeTimeout
+	}
 	batchTimeout := opts.BatchTimeout
-	if batchTimeout <= 0 {
-		batchTimeout = DefaultBatchTimeout
+	if batchTimeout < 0 {
+		batchTimeout = 0
 	}
 	batchSize := opts.BatchSize
 	if batchSize <= 0 {
@@ -328,8 +347,12 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		batchSize = MaxBatchSize
 	}
 	maxChunks := opts.MaxChunksPerRequest
-	if maxChunks <= 0 {
-		maxChunks = DefaultMaxChunksPerRequest
+	if maxChunks < 0 {
+		maxChunks = 0
+	}
+	maxChars := opts.MaxCharsPerRequest
+	if maxChars < 0 {
+		maxChars = 0
 	}
 	deferDelay := opts.DeferDelay
 	if deferDelay <= 0 {
@@ -369,9 +392,11 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		adminStream:          opts.AdminStream,
 		aiStatusThrottle:     throttle,
 		interactiveTimeout:   interactiveTimeout,
+		probeTimeout:         probeTimeout,
 		batchTimeout:         batchTimeout,
 		batchSize:            batchSize,
 		maxChunksPerRequest:  maxChunks,
+		maxCharsPerRequest:   maxChars,
 		deferDelay:           deferDelay,
 		providerNetwork:      opts.ProviderNetwork,
 		loadPrivateOrigins:   loadOrigins,
@@ -490,6 +515,32 @@ func (s *Service) newHelperSupervisor(modelPath string, threads int, profile Mod
 	return aihelper.New(helperCfg)
 }
 
+func (s *Service) batchTimeoutForMode(mode config.AIEmbeddingsMode) time.Duration {
+	if s.batchTimeout > 0 {
+		return s.batchTimeout
+	}
+	if mode == config.AIEmbeddingsBuiltIn {
+		return DefaultBuiltInBatchTimeout
+	}
+	return DefaultBatchTimeout
+}
+
+func (s *Service) requestBatchLimits(mode config.AIEmbeddingsMode) (maxChunks, maxChars int) {
+	maxChunks = s.maxChunksPerRequest
+	if maxChunks <= 0 {
+		if mode == config.AIEmbeddingsBuiltIn {
+			maxChunks = DefaultBuiltInMaxChunksPerRequest
+		} else {
+			maxChunks = DefaultMaxChunksPerRequest
+		}
+	}
+	maxChars = s.maxCharsPerRequest
+	if maxChars <= 0 && mode == config.AIEmbeddingsBuiltIn {
+		maxChars = DefaultBuiltInMaxCharsPerRequest
+	}
+	return maxChunks, maxChars
+}
+
 func (s *Service) newExternalClient(cfg config.AIEmbeddingsSettings, model string, profile ModelProfile) (*Client, error) {
 	return NewClient(ClientOptions{
 		BaseURL:            cfg.URL,
@@ -497,7 +548,8 @@ func (s *Service) newExternalClient(cfg config.AIEmbeddingsSettings, model strin
 		Profile:            &profile,
 		APIKey:             cfg.APIKey,
 		InteractiveTimeout: s.interactiveTimeout,
-		BatchTimeout:       s.batchTimeout,
+		ProbeTimeout:       s.probeTimeout,
+		BatchTimeout:       s.batchTimeoutForMode(config.AIEmbeddingsExternal),
 		LoadPrivateOrigins: s.loadPrivateOrigins,
 		Network:            s.providerNetwork,
 		HTTPClient:         s.httpClient,
@@ -1505,7 +1557,8 @@ func (s *Service) currentClientForSnapshot(snap runtimeSnapshot) (*Client, error
 			Profile:            &profile,
 			APIKey:             ep.APIKey,
 			InteractiveTimeout: s.interactiveTimeout,
-			BatchTimeout:       s.batchTimeout,
+			ProbeTimeout:       s.probeTimeout,
+			BatchTimeout:       s.batchTimeoutForMode(config.AIEmbeddingsBuiltIn),
 		})
 		if err != nil {
 			return nil, err
