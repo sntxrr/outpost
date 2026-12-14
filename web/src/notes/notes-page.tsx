@@ -104,22 +104,28 @@ function useWorkspaceMainNarrow(): { narrow: boolean; ready: boolean } {
   return { narrow: measuredNarrow ?? mediaNarrow, ready: layoutChecked };
 }
 
+function peekWarmResume(userID: string): { note: string; in?: string } | undefined {
+  const pending = useCreateRegistry.getState().pendingRequest;
+  if (pending && pending.action.startsWith('notes.')) return undefined;
+  const last = readLastNote(userID);
+  if (!last) return undefined;
+  const warmDoc = sharedNoteSessionRegistry.peek(userID, last.note)?.session.getSnapshot().doc;
+  return warmDoc?.in_note_folder ? last : undefined;
+}
+
 export function NotesPage({ userID, search }: { userID: string; search: NoteSearchParams }) {
   const { noteId: routeNoteID } = useParams({ strict: false });
   const openingLine = useSearch({ strict: false, select: (value) => value.line });
   const { narrow, ready: narrowReady } = useWorkspaceMainNarrow();
   const phone = useMediaQuery(phoneQuery);
   const arrivedBare = !routeNoteID && Object.values(search).every((value) => value === undefined);
-  const [warmResume, setWarmResume] = useState<{ note: string; in?: string } | undefined>(() => {
-    if (!arrivedBare || narrow) return undefined;
-    const pending = useCreateRegistry.getState().pendingRequest;
-    if (pending && pending.action.startsWith('notes.')) return undefined;
-    const last = readLastNote(userID);
-    if (!last) return undefined;
-    const warmDoc = sharedNoteSessionRegistry.peek(userID, last.note)?.session.getSnapshot().doc;
-    return warmDoc?.in_note_folder ? last : undefined;
-  });
-  const warmResumedNoteRef = useRef<string | null>(warmResume?.note ?? null);
+  const [warmResume, setWarmResume] = useState<{ note: string; in?: string } | undefined>(() => (
+    arrivedBare && !narrow ? peekWarmResume(userID) : undefined
+  ));
+  const [warmValidation, setWarmValidation] = useState<{ note: string; seq: number } | null>(() => (
+    warmResume ? { note: warmResume.note, seq: 1 } : null
+  ));
+  const [coldResumeSeq, setColdResumeSeq] = useState(0);
   // Recently deleted never shows a note beside it, even from a link that names one.
   const noteID = search.in === 'deleted' ? undefined : routeNoteID ?? (arrivedBare && !narrow ? warmResume?.note : undefined);
   const navigate = useNavigate();
@@ -673,13 +679,46 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
 
   // Pick up where you left off: on a wide screen, arriving at Notes with
   // nothing chosen opens the last note and its list, or the most recent note.
+  const resumed = useRef(false);
+  // React <Suspense> hides a mounted Pillar instead of unmounting it while a
+  // sibling lazy Pillar chunk loads. If the user returns to `/notes` before
+  // that chunk commits, React unhides this same `NotesPage` instance and
+  // re-runs its layout effects (normal effects whose inputs didn't change
+  // stay mounted and don't re-run). When a reveal lands bare on a wide screen,
+  // resume directly from here and trigger warm validation or cold lookup.
+  const resumeContextRef = useRef({ arrivedBare, narrow, userID, navigate });
+  resumeContextRef.current = { arrivedBare, narrow, userID, navigate };
+  const suspendedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (suspendedRef.current) {
+      suspendedRef.current = false;
+      const { arrivedBare: isBare, narrow: fallbackNarrow, userID: currentUserID, navigate: currentNavigate } = resumeContextRef.current;
+      const mainWidth = readWorkspaceMainWidth();
+      const isNarrow = mainWidth !== null ? mainWidth < NARROW_MAIN_WIDTH : fallbackNarrow;
+      if (isBare && !isNarrow) {
+        const nextWarm = peekWarmResume(currentUserID);
+        if (nextWarm) {
+          resumed.current = true;
+          setWarmResume(nextWarm);
+          setWarmValidation((previous) => ({ note: nextWarm.note, seq: (previous?.seq ?? 0) + 1 }));
+          void currentNavigate({ to: '/notes/$noteId', params: { noteId: nextWarm.note }, search: { in: nextWarm.in }, replace: true });
+        } else {
+          resumed.current = false;
+          setWarmResume(undefined);
+          setColdResumeSeq((seq) => seq + 1);
+        }
+      }
+    }
+    return () => {
+      suspendedRef.current = true;
+    };
+  }, []);
   useEffect(() => {
     if (routeNoteID) setWarmResume(undefined);
   }, [routeNoteID]);
   useEffect(() => {
     if (noteID) rememberLastNote(userID, { note: noteID, in: search.in === 'deleted' ? undefined : search.in });
   }, [userID, noteID, search.in]);
-  const resumed = useRef(false);
   useLayoutEffect(() => {
     if (resumed.current || !warmResume || !arrivedBare || !narrowReady || narrow) return;
     resumed.current = true;
@@ -689,9 +728,8 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   // out of Notes (for example from Drive or another tab) falls back to the most
   // recent valid note just like the cold `noteToResume` path.
   useEffect(() => {
-    const warmNoteID = warmResumedNoteRef.current;
-    if (!warmNoteID) return;
-    warmResumedNoteRef.current = null;
+    if (!warmValidation) return;
+    const warmNoteID = warmValidation.note;
     const abort = new AbortController();
     void validateWarmNote(warmNoteID, abort.signal).then((valid) => {
       if (abort.signal.aborted || valid) return;
@@ -707,7 +745,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
       });
     }).catch(() => { /* Keep current view if offline. */ });
     return () => abort.abort();
-  }, [userID, router, navigate]);
+  }, [warmValidation, userID, router, navigate]);
   useEffect(() => {
     if (resumed.current || !foldersQuery.isSuccess || !narrowReady) return;
     resumed.current = true;
@@ -721,7 +759,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
       void navigate({ to: '/notes/$noteId', params: { noteId: last.note }, search: { in: last.in }, replace: true });
     }).catch(() => { /* Stay on the list. */ });
     return () => abort.abort();
-  }, [foldersQuery.isSuccess, narrowReady, arrivedBare, narrow, root, userID, router, navigate]);
+  }, [coldResumeSeq, foldersQuery.isSuccess, narrowReady, arrivedBare, narrow, root, userID, router, navigate]);
 
   function openNote(id: string, replace = false) {
     return navigate({ to: '/notes/$noteId', params: { noteId: id }, search: { in: search.in }, replace });
