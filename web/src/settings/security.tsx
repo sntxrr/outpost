@@ -16,6 +16,7 @@ import { RelativeTime } from '../components/ui/relative-time';
 import { showToast } from '../components/ui/toast';
 import { ActivityRow, securityActivityKey } from './activity';
 import { deviceName, placeName } from './devices';
+import { userMCPKey } from '../mcp/query-keys';
 import './security.css';
 
 type Profile = components['schemas']['UserProfileResponse'];
@@ -66,30 +67,57 @@ function ChangePasswordDialog({ userID, close, finalFocus }: {
   const action = useAction();
   const stepUp = useStepUp();
   const queryClient = useQueryClient();
+  const mcp = useQuery({
+    queryKey: userMCPKey(userID),
+    queryFn: async ({ signal }) => requireData(await apiClient.GET('/api/v1/me/mcp', { signal })),
+  });
+  const showMCPRevokeOption = Boolean(
+    mcp.data?.enabled
+    || (mcp.data?.active_connections ?? 0) > 0
+    || (mcp.data?.connections?.length ?? 0) > 0,
+  );
   return (
     <Dialog title="Change password" testID="change-password" variant="account" finalFocus={finalFocus}
       close={() => { if (!action.pending) close(); }}>
       <form method="post" action="/api/v1/me/security/password" className="account-form" aria-label="Change password"
         data-testid="change-password-form" onSubmit={submit((form) => {
           const signOutOthers = form.has('revoke_other_sessions');
+          const revokeMCPConnections = form.has('revoke_mcp_connections');
           void action.run(() => stepUp(async () => {
             checkResponse(await apiClient.POST('/api/v1/me/security/password', {
               body: {
                 current_password: value(form, 'current_password'),
                 new_password: value(form, 'new_password'),
                 revoke_other_sessions: signOutOthers,
+                revoke_mcp_connections: revokeMCPConnections || undefined,
               },
             }));
             await queryClient.invalidateQueries({ queryKey: ['settings', 'sessions', userID] });
+            if (revokeMCPConnections) {
+              await queryClient.invalidateQueries({ queryKey: userMCPKey(userID) });
+            }
             await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
             close();
-            showToast({ message: 'Password changed', detail: signOutOthers ? 'Your other devices are signed out.' : undefined });
+            const detail = signOutOthers && revokeMCPConnections
+              ? 'Your other devices are signed out and MCP connections are revoked.'
+              : signOutOthers
+                ? 'Your other devices are signed out.'
+                : revokeMCPConnections
+                  ? 'Your MCP connections are revoked.'
+                  : undefined;
+            showToast({ message: 'Password changed', detail });
           }));
         })}>
         <PasswordField label="Current password" name="current_password" required={false}
           hint="Leave this empty if you have never set an Outpost password." />
         <PasswordField label="New password" name="new_password" fresh />
         <label className="check-field"><input type="checkbox" name="revoke_other_sessions" defaultChecked /> Sign out of other devices</label>
+        {showMCPRevokeOption && (
+          <label className="check-field">
+            <input type="checkbox" name="revoke_mcp_connections" data-testid="revoke-mcp-connections" />
+            Also revoke MCP connections
+          </label>
+        )}
         <ActionError error={action.error} />
         <div className="calendar-event-actions">
           <button type="button" className="secondary-button" disabled={action.pending} onClick={close}>Cancel</button>
