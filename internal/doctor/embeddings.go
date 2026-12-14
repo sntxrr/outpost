@@ -282,7 +282,7 @@ func checkExternalEmbeddings(
 		BaseURL:            rawURL,
 		Model:              model,
 		APIKey:             apiKey,
-		InteractiveTimeout: embeddingsProbeTimeout,
+		ProbeTimeout:       embeddingsProbeTimeout,
 		LoadPrivateOrigins: loadOrigins,
 		Network:            embeddingsNet,
 	})

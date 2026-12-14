@@ -707,7 +707,7 @@ func (s *Service) runSearchArchivePurgeJob(ctx context.Context, rc jobs.RunConte
 			return nil
 		}
 		if (maxBatches > 0 && batchesInSlice >= maxBatches) || s.clock.Now().Sub(sliceStart) >= sliceBudget {
-			return jobs.Defer(deferDelay, nil)
+			return jobs.DeferWithProgress(deferDelay, nil)
 		}
 	}
 }

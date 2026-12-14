@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1174,4 +1175,436 @@ func TestRunContextRenewLease(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("waiting for cancel renew result: %v", ctx.Err())
 	}
+}
+
+func TestJobsDeferWithProgress(t *testing.T) {
+	t.Parallel()
+
+	t.Run("resets attempts and clears last_error across more than 5 non-consecutive errors", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		fc := clock.NewFake(now)
+		store := openJobsStore(t, t.TempDir(), fc)
+		t.Cleanup(func() { _ = store.Close() })
+
+		mgr, err := jobs.NewManager(jobs.Options{
+			Store:                  store,
+			Clock:                  fc,
+			MaintenanceConcurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Shutdown(shutdownCtx)
+		})
+
+		// 3 slices: slice 0 fails 3 times then succeeds + DeferWithProgress,
+		// slice 1 fails 3 times (6 total errors > MaxAttempts=5!) then succeeds + DeferWithProgress,
+		// slice 2 succeeds.
+		var (
+			mu              sync.Mutex
+			slice           = 0
+			failuresInSlice = 0
+		)
+		if err := mgr.Register("test.progress_defer", jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if slice < 2 && failuresInSlice < 3 {
+				failuresInSlice++
+				return fmt.Errorf("transient error on slice %d try %d", slice, failuresInSlice)
+			}
+			if slice < 2 {
+				slice++
+				failuresInSlice = 0
+				return jobs.DeferWithProgress(10*time.Second, nil)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		updates := make(chan jobs.Job, 64)
+		mgr.SetOnJobUpdated(func(job jobs.Job) {
+			if job.Kind == "test.progress_defer" {
+				updates <- job
+			}
+		})
+
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		j, err := mgr.Enqueue(ctx, jobs.EnqueueInput{
+			WorkspaceID: "ws_1",
+			Pool:        jobs.PoolMaintenance,
+			Kind:        "test.progress_defer",
+			MaxAttempts: 5,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+
+		progressDefersObserved := 0
+		for {
+			select {
+			case upd := <-updates:
+				if upd.Status == jobs.StatusSucceeded {
+					if progressDefersObserved != 2 {
+						t.Fatalf("progress defers observed = %d, want 2", progressDefersObserved)
+					}
+					return
+				}
+				if upd.Status == jobs.StatusFailed {
+					t.Fatalf("job unexpectedly failed after non-consecutive transient errors (attempts=%d err=%v)", upd.Attempts, upd.LastError)
+				}
+				if upd.Status == jobs.StatusQueued && upd.RunAt.After(fc.Now()) {
+					if upd.Attempts == 0 {
+						// This was a progress-aware defer: verify both notification and SQLite row cleared attempts and last_error.
+						if upd.LastError != nil {
+							t.Fatalf("progress defer update kept last_error = %q, want nil", *upd.LastError)
+						}
+						persisted, gerr := mgr.GetJob(ctx, j.ID)
+						if gerr != nil {
+							t.Fatalf("GetJob: %v", gerr)
+						}
+						if persisted.Attempts != 0 || persisted.LastError != nil {
+							t.Fatalf("persisted job after DeferWithProgress = (attempts=%d last_error=%v), want (0, nil)", persisted.Attempts, persisted.LastError)
+						}
+						progressDefersObserved++
+					}
+					// Advance clock past either backoff or defer delay and wake deterministically.
+					fc.Advance(upd.RunAt.Sub(fc.Now()) + time.Second)
+					mgr.Wake()
+				}
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for progress-defer job: %v", ctx.Err())
+			}
+		}
+	})
+
+	t.Run("five consecutive failures on stuck slice still fail at 5 of 5", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		fc := clock.NewFake(now)
+		store := openJobsStore(t, t.TempDir(), fc)
+		t.Cleanup(func() { _ = store.Close() })
+
+		mgr, err := jobs.NewManager(jobs.Options{
+			Store:                  store,
+			Clock:                  fc,
+			MaintenanceConcurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Shutdown(shutdownCtx)
+		})
+
+		// Slice 0 fails twice then succeeds + DeferWithProgress (resetting attempts to 0),
+		// then slice 1 fails forever and must permanently fail at 5/5.
+		var calls atomic.Int32
+		if err := mgr.Register("test.stuck_slice", jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+			n := calls.Add(1)
+			switch {
+			case n <= 2:
+				return errors.New("slice 0 transient")
+			case n == 3:
+				return jobs.DeferWithProgress(10*time.Second, nil)
+			default:
+				return errors.New("slice 1 stuck")
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		updates := make(chan jobs.Job, 64)
+		mgr.SetOnJobUpdated(func(job jobs.Job) {
+			if job.Kind == "test.stuck_slice" {
+				updates <- job
+			}
+		})
+
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		j, err := mgr.Enqueue(ctx, jobs.EnqueueInput{
+			WorkspaceID: "ws_1",
+			Pool:        jobs.PoolMaintenance,
+			Kind:        "test.stuck_slice",
+			MaxAttempts: 5,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+
+		for {
+			select {
+			case upd := <-updates:
+				if upd.Status == jobs.StatusFailed {
+					if upd.Attempts != 5 {
+						t.Fatalf("failed attempts = %d, want 5", upd.Attempts)
+					}
+					if upd.LastError == nil || *upd.LastError != "slice 1 stuck" {
+						t.Fatalf("failed last_error = %v, want 'slice 1 stuck'", upd.LastError)
+					}
+					if got := calls.Load(); got != 8 {
+						t.Fatalf("total handler calls = %d, want 8 (2 fail + 1 progress defer + 5 consecutive fails)", got)
+					}
+					persisted, gerr := mgr.GetJob(ctx, j.ID)
+					if gerr != nil || persisted.Status != jobs.StatusFailed || persisted.Attempts != 5 {
+						t.Fatalf("persisted failed job = (%+v, %v), want failed 5/5", persisted, gerr)
+					}
+					return
+				}
+				if upd.Status == jobs.StatusQueued && upd.RunAt.After(fc.Now()) {
+					fc.Advance(upd.RunAt.Sub(fc.Now()) + time.Second)
+					mgr.Wake()
+				}
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for stuck job failure: %v", ctx.Err())
+			}
+		}
+	})
+
+	t.Run("wait-only defer preserves accumulated attempts and last_error", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		fc := clock.NewFake(now)
+		store := openJobsStore(t, t.TempDir(), fc)
+		t.Cleanup(func() { _ = store.Close() })
+
+		mgr, err := jobs.NewManager(jobs.Options{
+			Store:                  store,
+			Clock:                  fc,
+			MaintenanceConcurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Shutdown(shutdownCtx)
+		})
+
+		var calls atomic.Int32
+		if err := mgr.Register("test.wait_defer", jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+			n := calls.Add(1)
+			switch n {
+			case 1, 2:
+				return errors.New("prior transient failure")
+			case 3:
+				return jobs.Defer(10*time.Second, func() bool { return true })
+			default:
+				return errors.New("still failing")
+			}
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		updates := make(chan jobs.Job, 64)
+		mgr.SetOnJobUpdated(func(job jobs.Job) {
+			if job.Kind == "test.wait_defer" {
+				updates <- job
+			}
+		})
+
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		j, err := mgr.Enqueue(ctx, jobs.EnqueueInput{
+			WorkspaceID: "ws_1",
+			Pool:        jobs.PoolMaintenance,
+			Kind:        "test.wait_defer",
+			MaxAttempts: 5,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+
+		checkedWaitDefer := false
+		for {
+			select {
+			case upd := <-updates:
+				if upd.Status == jobs.StatusFailed {
+					if !checkedWaitDefer {
+						t.Fatal("never observed wait-only defer")
+					}
+					// 2 prior fails + 1 wait-only defer + 3 more fails = 6 calls, failing at 5/5.
+					if upd.Attempts != 5 || calls.Load() != 6 {
+						t.Fatalf("final failed state = (attempts=%d calls=%d), want (5, 6)", upd.Attempts, calls.Load())
+					}
+					return
+				}
+				if upd.Status == jobs.StatusQueued && upd.RunAt.After(fc.Now()) {
+					if calls.Load() == 3 && !checkedWaitDefer {
+						checkedWaitDefer = true
+						if upd.Attempts != 2 || upd.LastError == nil || *upd.LastError != "prior transient failure" {
+							t.Fatalf("wait-only defer update = (attempts=%d last_error=%v), want (2, 'prior transient failure')", upd.Attempts, upd.LastError)
+						}
+						persisted, gerr := mgr.GetJob(ctx, j.ID)
+						if gerr != nil {
+							t.Fatalf("GetJob: %v", gerr)
+						}
+						if persisted.Attempts != 2 || persisted.LastError == nil || *persisted.LastError != "prior transient failure" {
+							t.Fatalf("persisted job after wait-only defer = (attempts=%d last_error=%v), want (2, 'prior transient failure')", persisted.Attempts, persisted.LastError)
+						}
+					}
+					fc.Advance(upd.RunAt.Sub(fc.Now()) + time.Second)
+					mgr.Wake()
+				}
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for wait-only defer test: %v", ctx.Err())
+			}
+		}
+	})
+
+	t.Run("cancellation and lease loss remain atomic on DeferWithProgress", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		fc := clock.NewFake(now)
+		store := openJobsStore(t, t.TempDir(), fc)
+		t.Cleanup(func() { _ = store.Close() })
+
+		mgr, err := jobs.NewManager(jobs.Options{
+			Store:                  store,
+			Clock:                  fc,
+			MaintenanceConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = mgr.Shutdown(shutdownCtx)
+		})
+
+		// 1. Cancellation races with DeferWithProgress: job must transition atomically to StatusCancelled.
+		cancelStarted := make(chan struct{}, 1)
+		cancelRelease := make(chan struct{})
+		if err := mgr.Register("test.progress_cancel", jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+			select {
+			case cancelStarted <- struct{}{}:
+			default:
+			}
+			<-cancelRelease
+			return jobs.DeferWithProgress(10*time.Second, nil)
+		}); err != nil {
+			t.Fatalf("Register(cancel): %v", err)
+		}
+
+		// 2. Lease loss races with DeferWithProgress: stolen lease must not be overwritten.
+		leaseStarted := make(chan struct{}, 1)
+		leaseRelease := make(chan struct{})
+		leaseFinished := make(chan struct{}, 1)
+		if err := mgr.Register("test.progress_lease_lost", jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+			select {
+			case leaseStarted <- struct{}{}:
+			default:
+			}
+			<-leaseRelease
+			defer func() {
+				select {
+				case leaseFinished <- struct{}{}:
+				default:
+				}
+			}()
+			return jobs.DeferWithProgress(10*time.Second, nil)
+		}); err != nil {
+			t.Fatalf("Register(lease_lost): %v", err)
+		}
+
+		cancelledCh := make(chan jobs.Job, 2)
+		mgr.SetOnJobUpdated(func(job jobs.Job) {
+			if job.Kind == "test.progress_cancel" && job.Status == jobs.StatusCancelled {
+				cancelledCh <- job
+			}
+		})
+
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		jCancel, err := mgr.Enqueue(ctx, jobs.EnqueueInput{
+			WorkspaceID: "ws_1",
+			Pool:        jobs.PoolMaintenance,
+			Kind:        "test.progress_cancel",
+			MaxAttempts: 5,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue(cancel): %v", err)
+		}
+		select {
+		case <-cancelStarted:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for cancel handler start: %v", ctx.Err())
+		}
+		if err := store.WriteTx(ctx, func(txCtx context.Context, q *sqlcgen.Queries) error {
+			_, _, cerr := mgr.CancelJobTx(txCtx, q, jCancel.ID)
+			return cerr
+		}); err != nil {
+			t.Fatalf("CancelJobTx: %v", err)
+		}
+		close(cancelRelease)
+		select {
+		case got := <-cancelledCh:
+			if got.ID != jCancel.ID || got.Status != jobs.StatusCancelled {
+				t.Fatalf("cancelled job = %+v, want cancelled %s", got, jCancel.ID)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for cancelled job: %v", ctx.Err())
+		}
+
+		jLease, err := mgr.Enqueue(ctx, jobs.EnqueueInput{
+			WorkspaceID: "ws_1",
+			Pool:        jobs.PoolMaintenance,
+			Kind:        "test.progress_lease_lost",
+			MaxAttempts: 5,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue(lease_lost): %v", err)
+		}
+		select {
+		case <-leaseStarted:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for lease-lost handler start: %v", ctx.Err())
+		}
+		// Simulate another worker reclaiming the lease and bumping attempts to 3.
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE jobs SET lease_owner = 'other-worker', attempts = 3, last_error = 'reclaimed' WHERE id = ?`,
+			jLease.ID,
+		); err != nil {
+			t.Fatalf("simulate lease steal: %v", err)
+		}
+		close(leaseRelease)
+		select {
+		case <-leaseFinished:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for lease-lost handler exit: %v", ctx.Err())
+		}
+		// Wait for Shutdown to ensure executeJob's deferJob finished completely before inspecting DB.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mgr.Shutdown(shutdownCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		persisted, err := mgr.GetJob(ctx, jLease.ID)
+		if err != nil {
+			t.Fatalf("GetJob(lease_lost): %v", err)
+		}
+		if persisted.Status != jobs.StatusRunning || persisted.LeaseOwner != "other-worker" || persisted.Attempts != 3 {
+			t.Fatalf("lease-lost DeferWithProgress clobbered job: %+v", persisted)
+		}
+	})
 }

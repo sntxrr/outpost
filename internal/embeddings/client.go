@@ -22,8 +22,17 @@ const (
 	// unavailable endpoints degrade cleanly to FTS5 without stalling search.
 	DefaultInteractiveTimeout = 2 * time.Second
 
-	// DefaultBatchTimeout caps background indexing batch requests.
+	// DefaultProbeTimeout caps model-dimension and endpoint connectivity probes
+	// so a cold or busy built-in AI helper does not fail index setup with
+	// spurious timeouts while interactive search queries remain capped at 2s.
+	DefaultProbeTimeout = 15 * time.Second
+
+	// DefaultBatchTimeout caps external background indexing batch requests.
 	DefaultBatchTimeout = 60 * time.Second
+
+	// DefaultBuiltInBatchTimeout caps built-in AI helper background indexing
+	// batch requests so low-core CPU hosts finish dense chunks without timing out.
+	DefaultBuiltInBatchTimeout = 120 * time.Second
 
 	maxEmbeddingResponseBytes = 32 << 20 // 32 MiB
 	probeQueryText            = "outpost embeddings probe"
@@ -59,6 +68,8 @@ type ClientOptions struct {
 	APIKey string
 	// InteractiveTimeout caps EmbedQuery calls (defaults to DefaultInteractiveTimeout).
 	InteractiveTimeout time.Duration
+	// ProbeTimeout caps Probe calls (defaults to DefaultProbeTimeout).
+	ProbeTimeout time.Duration
 	// BatchTimeout caps EmbedDocuments calls (defaults to DefaultBatchTimeout).
 	BatchTimeout time.Duration
 	// LoadPrivateOrigins re-reads Admin-approved private origins on every
@@ -83,6 +94,7 @@ type Client struct {
 	apiKey             string
 	loopback           bool
 	interactiveTimeout time.Duration
+	probeTimeout       time.Duration
 	batchTimeout       time.Duration
 	network            outbound.Network
 	loadPrivateOrigins func(context.Context) ([]string, error)
@@ -108,6 +120,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	interactiveTimeout := opts.InteractiveTimeout
 	if interactiveTimeout <= 0 {
 		interactiveTimeout = DefaultInteractiveTimeout
+	}
+	probeTimeout := opts.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = DefaultProbeTimeout
 	}
 	batchTimeout := opts.BatchTimeout
 	if batchTimeout <= 0 {
@@ -145,6 +161,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		apiKey:             opts.APIKey,
 		loopback:           loopback,
 		interactiveTimeout: interactiveTimeout,
+		probeTimeout:       probeTimeout,
 		batchTimeout:       batchTimeout,
 		network:            opts.Network,
 		loadPrivateOrigins: loadOrigins,
@@ -236,14 +253,18 @@ func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float3
 	return c.embed(ctx, formatted, c.batchTimeout)
 }
 
-// Probe embeds a short fixed string to verify endpoint connectivity and return
-// the model's vector dimension.
+// Probe embeds a short fixed string using the probe timeout to verify endpoint
+// connectivity and discover the model's vector dimension.
 func (c *Client) Probe(ctx context.Context) (int, error) {
-	vec, err := c.EmbedQuery(ctx, probeQueryText)
+	formatted := FormatQueryForProfile(c.profile, probeQueryText)
+	if formatted == "" {
+		return 0, ErrEmptyInput
+	}
+	vecs, err := c.embed(ctx, []string{formatted}, c.probeTimeout)
 	if err != nil {
 		return 0, err
 	}
-	return len(vec), nil
+	return len(vecs[0]), nil
 }
 
 type embeddingRequest struct {

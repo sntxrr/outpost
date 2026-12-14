@@ -138,14 +138,28 @@ func Permanent(err error) error {
 
 // Defer returns a handler result that releases the worker slot and puts the
 // job back in StatusQueued for later execution without counting an attempt or
-// recording an error. If stillWaiting is non-nil and returns false after the
-// defer has been committed, the job is moved forward to run immediately so a
-// concurrent wake signal cannot be lost.
+// recording an error. Prior failure attempts and last_error are preserved so
+// wait-only defers do not reset retry budgets. If stillWaiting is non-nil and
+// returns false after the defer has been committed, the job is moved forward
+// to run immediately so a concurrent wake signal cannot be lost.
 func Defer(delay time.Duration, stillWaiting func() bool) error {
 	if delay <= 0 {
 		delay = DefaultBaseBackoff
 	}
 	return deferError{delay: delay, stillWaiting: stillWaiting}
+}
+
+// DeferWithProgress returns a handler result that releases the worker slot and
+// puts the job back in StatusQueued after a slice made forward progress,
+// resetting attempts to 0 and clearing last_error so subsequent slices get a
+// fresh retry budget. If stillWaiting is non-nil and returns false after the
+// defer has been committed, the job is moved forward to run immediately so a
+// concurrent wake signal cannot be lost.
+func DeferWithProgress(delay time.Duration, stillWaiting func() bool) error {
+	if delay <= 0 {
+		delay = DefaultBaseBackoff
+	}
+	return deferError{delay: delay, stillWaiting: stillWaiting, resetAttempts: true}
 }
 
 // ErrJobBusy indicates a competing active job for an exclusive operation.
@@ -156,8 +170,9 @@ type permanentError struct{ error }
 func (e permanentError) Unwrap() error { return e.error }
 
 type deferError struct {
-	delay        time.Duration
-	stillWaiting func() bool
+	delay         time.Duration
+	stillWaiting  func() bool
+	resetAttempts bool
 }
 
 func (e deferError) Error() string { return "jobs: deferred" }
@@ -1286,14 +1301,26 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 func (m *Manager) deferJob(job Job, deferred deferError) {
 	now := m.clock.Now().UTC()
 	nextRun := now.Add(deferred.delay)
-	res, err := m.store.Writer().ExecContext(m.execCtx, `UPDATE jobs
+	query := `UPDATE jobs
 		SET status = 'queued',
 		    attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
 		    run_at = ?,
 		    lease_owner = NULL,
 		    lease_expires_at = NULL,
 		    updated_at = ?
-		WHERE id = ? AND status = 'running' AND lease_owner = ? AND cancel_requested_at IS NULL`,
+		WHERE id = ? AND status = 'running' AND lease_owner = ? AND cancel_requested_at IS NULL`
+	if deferred.resetAttempts {
+		query = `UPDATE jobs
+		SET status = 'queued',
+		    attempts = 0,
+		    last_error = NULL,
+		    run_at = ?,
+		    lease_owner = NULL,
+		    lease_expires_at = NULL,
+		    updated_at = ?
+		WHERE id = ? AND status = 'running' AND lease_owner = ? AND cancel_requested_at IS NULL`
+	}
+	res, err := m.store.Writer().ExecContext(m.execCtx, query,
 		db.FormatTime(nextRun), db.FormatTime(now), job.ID, job.LeaseOwner,
 	)
 	if err != nil {
@@ -1324,7 +1351,10 @@ func (m *Manager) deferJob(job Job, deferred deferError) {
 			m.logger.Error("resume deferred job failed", "job_id", job.ID, "error", err)
 		}
 	}
-	if job.Attempts > 0 {
+	if deferred.resetAttempts {
+		job.Attempts = 0
+		job.LastError = nil
+	} else if job.Attempts > 0 {
 		job.Attempts--
 	}
 	job.Status = StatusQueued
