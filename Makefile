@@ -121,7 +121,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -195,6 +195,16 @@ check-new-tests-fast:
 # throwaway repositories.
 test-check-new-tests:
 	scripts/check-new-tests.test.sh
+
+# Runs the local blast-radius pre-PR gate against BASE: vet, contract checks,
+# oasdiff, affected Go packages + direct reverse-dependents, affected Chromium
+# scenarios, and fast repeat tests on newly added or edited tests.
+pre-pr:
+	scripts/pre-pr "$(BASE)"
+
+# Lints scripts/pre-pr and runs it against throwaway repositories.
+test-pre-pr:
+	scripts/pre-pr.test.sh
 
 # Runs the whole Go suite and every Chromium scenario once while every
 # processor core is kept busy (scripts/under-load), with few cores for each
@@ -285,7 +295,7 @@ ci-contract-checks:
 	$(MAKE) -j$(CONTRACT_JOBS) check-interop-scripts \
 		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
-		test-check-binary test-check-new-tests
+		test-check-binary test-check-new-tests test-pre-pr
 	$(MAKE) check-openapi
 	$(MAKE) check-config-docs
 	npm --prefix web test
