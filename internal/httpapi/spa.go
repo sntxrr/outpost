@@ -30,6 +30,12 @@ func SPAHandler(distFS fs.FS) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// Never serve SPA HTML for MCP or OAuth well-known discovery routes so
+		// disabled endpoints and trailing-slash paths like /mcp/ return true 404s.
+		if isMCPSPAExcludedPath(p) {
+			http.NotFound(w, r)
+			return
+		}
 
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
@@ -59,6 +65,14 @@ func SPAHandler(distFS fs.FS) http.Handler {
 			http.NotFound(w, r)
 		}
 	}))
+}
+
+func isMCPSPAExcludedPath(cleanPath string) bool {
+	return cleanPath == "/mcp" || strings.HasPrefix(cleanPath, "/mcp/") ||
+		cleanPath == "/.well-known/oauth-protected-resource" ||
+		strings.HasPrefix(cleanPath, "/.well-known/oauth-protected-resource/") ||
+		cleanPath == "/.well-known/oauth-authorization-server" ||
+		strings.HasPrefix(cleanPath, "/.well-known/oauth-authorization-server/")
 }
 
 func serveStaticFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, cacheControl string) bool {
