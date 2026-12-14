@@ -151,14 +151,18 @@ ci-go-vet:
 # The package slow enough to need slicing.
 GO_SLICED_PACKAGE = ./internal/app/
 
+# Extra flags appended to ci-go-app and ci-go-rest (for example
+# GO_TEST_EXTRA='-shuffle=on -count=2' in nightly-flake.yml).
+GO_TEST_EXTRA ?=
+
 # Every package except the sliced one. With SHARD=2/4, runs one slice of the
 # remaining packages; without SHARD, runs all of them.
 ci-go-rest:
-	scripts/go-test-shard --packages --exclude /internal/app $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m
+	scripts/go-test-shard --packages --exclude /internal/app $(or $(SHARD),1/1) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
 
 # One slice of internal/app: make ci-go-app SHARD=2/4.
 ci-go-app:
-	scripts/go-test-shard $(GO_SLICED_PACKAGE) $(SHARD) $(GO_RACE_FLAGS) -json -timeout=30m
+	scripts/go-test-shard $(GO_SLICED_PACKAGE) $(SHARD) $(GO_RACE_FLAGS) -json -timeout=30m $(GO_TEST_EXTRA)
 
 # Lints scripts/go-test-shard and checks that its slices cover a package
 # exactly once.
