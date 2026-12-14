@@ -59,9 +59,27 @@ jobs:
           go-version-file: go.mod
       - run: make ci-go-app SHARD=${{ matrix.slice }}/4
 
-  # Every Go package except internal/app, dealt out round-robin by sorted
-  # package path. Changing the number of slices means changing both lines below
-  # and EXPECTED in all-go.
+  # internal/drive runs in slices so it does not crowd go-rest on 4-vCPU runners.
+  # Changing the number of slices means changing both lines below and EXPECTED
+  # in all-go.
+  go-drive:
+    name: go-drive (${{ matrix.slice }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: make ci-go-drive SHARD=${{ matrix.slice }}/2
+
+  # Every Go package except internal/app and internal/drive, dealt out
+  # round-robin by sorted package path. Changing the number of slices means
+  # changing both lines below and EXPECTED in all-go.
   go-rest:
     name: go-rest (${{ matrix.slice }}/4)
     runs-on: ubuntu-latest
@@ -82,7 +100,7 @@ jobs:
   # GitHub treats a skipped required check as passing.
   all-go:
     if: ${{ always() }}
-    needs: [go-vet, go-app, go-rest]
+    needs: [go-vet, go-app, go-drive, go-rest]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -93,14 +111,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
           PATTERN: '^go-'
-          # go-vet, four go-app slices, and four go-rest slices. Change it when
-          # either matrix gains or loses a slice.
-          EXPECTED: 9
+          # go-vet, four go-app slices, two go-drive slices, and four go-rest
+          # slices. Change it when any matrix gains or loses a slice.
+          EXPECTED: 11
         # needs gives one result for a whole matrix, and that can read
         # success when a slice was cancelled before it got a runner. So this
         # also asks GitHub for each job by name and wants every one green.
         run: |
-          echo "go-vet, go-app, go-rest: $RESULTS"
+          echo "go-vet, go-app, go-drive, go-rest: $RESULTS"
           for result in $RESULTS; do
             [ "$result" = success ] || exit 1
           done

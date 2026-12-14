@@ -26,7 +26,7 @@ func TestDriveS3WithoutConditionalWrites(t *testing.T) {
 	s3.Put(bucket, "ws/Notes/", nil, time.Time{})
 	s3.Put(bucket, "ws/Project/Keep.md", []byte("keep\n"), time.Time{})
 	s3.Put(bucket, "ws/Destination/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 
 	view := attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	if !view.VerifiedWrite || !view.VerifiedDelete || s3.ConditionalRefusals() == 0 {

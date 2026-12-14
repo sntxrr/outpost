@@ -125,6 +125,14 @@ done
 got_pkgs=$(printf '%s' "$got_pkgs" | LC_ALL=C sort)
 [[ $got_pkgs == "$want_pkgs" ]] || fail "3 package slices listed: $(echo "$got_pkgs" | tr '\n' ' ')"
 
+# Multiple --exclude flags each remove exactly one package.
+want_multi=$(printf '%s\n' example.test/shard/bravo example.test/shard/charlie example.test/shard/pkg)
+got_multi=$("$script" --packages --list --exclude /skipme --exclude=/alpha 1/1 | LC_ALL=C sort)
+[[ $got_multi == "$want_multi" ]] || fail "multiple --exclude listed: $(echo "$got_multi" | tr '\n' ' ')"
+if "$script" --packages --list --exclude /skipme --exclude /skipme 1/1 >/dev/null 2>&1; then
+    fail "accepted duplicate --exclude matching 0 remaining packages"
+fi
+
 mine_pkgs=$("$script" --packages --list --exclude /skipme 1/2 | LC_ALL=C sort)
 ran_pkgs=$("$script" --packages --exclude /skipme 1/2 -v 2>/dev/null | sed -n -E 's/^ok[[:space:]]+([^[:space:]]+).*/\1/p' | LC_ALL=C sort -u)
 [[ $ran_pkgs == "$mine_pkgs" ]] || fail "package slice 1/2 ran '$(echo "$ran_pkgs" | tr '\n' ' ')', listed '$(echo "$mine_pkgs" | tr '\n' ' ')'"

@@ -113,7 +113,7 @@ func TestDriveSearchIndexesS3TextAndReplacesStaleBody(t *testing.T) {
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	modified := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
 	s3.Put(bucket, "team/manual.csv", []byte("Product,Price\nredcurrantmap,2"), modified)
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "team")
 	item := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "manual.csv")
 	waitForDriveBodyHit(t, f, "redcurrantmap", item.ID)

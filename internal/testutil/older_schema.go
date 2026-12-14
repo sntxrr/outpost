@@ -13,6 +13,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 )
 
 // An upgrade test starts today's Instance on an older schema
@@ -276,13 +277,19 @@ func takeBackAll(t testing.TB, dbPath string, cols []colVersion, tables []tableV
 func lendAll(t testing.TB, dataDir string, fsys fs.FS, clk clock.Clock, cols []startupColumn, tables []startupTable) {
 	t.Helper()
 	ctx := context.Background()
+	dbPath := filepath.Join(dataDir, "outpost.db")
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		// Seed a cached snapshot for this older migration subset when possible;
+		// invalid migration fixtures fall through to store.Migrate below.
+		_ = dbtest.TrySeedMigratedDBForFS(dataDir, fsys)
+	}
 	store, err := db.Open(ctx, db.OpenOptions{DataDir: dataDir, MigrationsFS: fsys, Clock: clk})
 	if err != nil {
 		return // The Instance reports it.
 	}
 	defer func() { _ = store.Close() }()
 	// The Instance would run these migrations at start. Running them once here
-	// writes the same pre-migration backup and leaves it nothing to do.
+	// catches any unseeded or failing migration and leaves the Instance nothing to do.
 	if err := store.Migrate(ctx); err != nil {
 		return // A test of a failing migration: the Instance reports it.
 	}

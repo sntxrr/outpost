@@ -317,7 +317,7 @@ func TestS3ReadOnlyWorkspaceScratchpadStillWorksLocally(t *testing.T) {
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "alice/Notes/Keep.md", []byte("Keep folder present\n"), time.Time{})
 
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(time.Date(2026, 3, 7, 8, 30, 0, 0, time.UTC)))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(time.Date(2026, 3, 7, 8, 30, 0, 0, time.UTC)))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "alice", true)
 
 	// Block all S3 writes to prove Scratchpad never touches S3.

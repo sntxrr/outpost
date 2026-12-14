@@ -925,7 +925,7 @@ func TestNoteEmbeddingsStartupBackfillAndS3Scan(t *testing.T) {
 	s3.Put(bucket, "ws/Notes/RemoteGuide.md", []byte("# Remote Heading\n\nStored in S3 object storage.\n"), time.Time{})
 
 	s3EmbedHandler, s3EmbedSrv := newFakeNoteEmbedServer(t, 4)
-	s3Fix := newDriveFixture(t,
+	s3Fix := newSingleUserDriveFixture(t,
 		testutil.WithS3HTTPClient(s3.Client()),
 		testutil.WithEnv(map[string]string{
 			"OUTPOST_AI_EMBEDDINGS_URL":   s3EmbedSrv.URL,
