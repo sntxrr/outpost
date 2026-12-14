@@ -366,7 +366,7 @@ FROM (
       AND NOT EXISTS (
           SELECT 1 FROM mail_outbox o
           WHERE o.workspace_id = m.workspace_id
-            AND o.status <> 'sent'
+            AND o.status NOT IN ('sent', 'pending_approval')
             AND (
                 (o.remote_draft_account_id = m.mail_account_id AND o.remote_draft_folder = f.imap_name AND o.remote_draft_uid > 0 AND o.remote_draft_uidvalidity = m.uidvalidity AND o.remote_draft_uid = m.uid)
                 OR (m.message_id_header <> '' AND o.remote_draft_account_id = m.mail_account_id AND o.remote_draft_message_id = m.message_id_header AND (o.remote_draft_uid = 0 OR o.remote_draft_uidvalidity <> m.uidvalidity))
@@ -405,7 +405,7 @@ FROM (
       AND NOT EXISTS (
           SELECT 1 FROM mail_outbox o
           WHERE o.workspace_id = m.workspace_id
-            AND o.status <> 'sent'
+            AND o.status NOT IN ('sent', 'pending_approval')
             AND (
                 (o.remote_draft_account_id = m.mail_account_id AND o.remote_draft_folder = f.imap_name AND o.remote_draft_uid > 0 AND o.remote_draft_uidvalidity = m.uidvalidity AND o.remote_draft_uid = m.uid)
                 OR (m.message_id_header <> '' AND o.remote_draft_account_id = m.mail_account_id AND o.remote_draft_message_id = m.message_id_header AND (o.remote_draft_uid = 0 OR o.remote_draft_uidvalidity <> m.uidvalidity))

@@ -146,187 +146,211 @@ func (st *taskUpdateState) candidateRow() sqlcgen.Task {
 	return cand
 }
 
-// UpdateTask applies partial updates to a task, requiring If-Match.
+// UpdateTask applies partial field updates, column/position moves, and
+// snooze/unsnooze atomically inside one WriteTx under one required If-Match check.
 func (s *Service) UpdateTask(ctx context.Context, principal *authctx.Principal, idOrRef string, params UpdateTaskParams) (TaskResource, error) {
 	var out TaskResource
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.authorizeMutationTx(ctx, q, principal); err != nil {
 			return err
 		}
-		row, err := resolveTaskTx(ctx, q, principal.WorkspaceID, idOrRef)
+		var txErr error
+		out, txErr = s.UpdateTaskTx(ctx, q, principal.WorkspaceID, idOrRef, params)
+		return txErr
+	})
+	return out, err
+}
+
+// UpdateTaskTx applies partial field updates, column/position moves, and
+// snooze/unsnooze atomically inside the caller's WriteTx under one required
+// If-Match check.
+func (s *Service) UpdateTaskTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, idOrRef string, params UpdateTaskParams) (TaskResource, error) {
+	row, err := resolveTaskTx(ctx, q, workspaceID, idOrRef)
+	if err != nil {
+		return TaskResource{}, err
+	}
+	if row.DeletedAt.Valid {
+		return TaskResource{}, ErrNotFound
+	}
+	if (params.Snooze != nil || params.Unsnooze) && row.ArchivedAt.Valid {
+		return TaskResource{}, ErrNotFound
+	}
+	// Check Workspace ownership above before If-Match to avoid existence oracles.
+	if err := checkETag(params.IfMatch, TaskETag(row.ID, row.Version), true); err != nil {
+		return TaskResource{}, err
+	}
+	validatedSnooze, err := validateUpdateMoveAndSnoozeParams(params)
+	if err != nil {
+		return TaskResource{}, err
+	}
+
+	st := newTaskUpdateState(row)
+	if err := applyUpdateCoreFields(&st, params); err != nil {
+		return TaskResource{}, err
+	}
+	if err := applyUpdateScheduleFields(&st, params); err != nil {
+		return TaskResource{}, err
+	}
+
+	st.today, st.loc, st.resolvedFollowTZ = s.resolveFollowTodayAndLoc(ctx, workspaceID, row.FollowTimezone, params.Timezone)
+	st.wasReturned = IsReturnedRecurring(row, st.today)
+
+	if err := applyUpdateRecurrenceFields(&st, params); err != nil {
+		return TaskResource{}, err
+	}
+	if err := s.applyUpdateFollowFieldsTx(ctx, q, workspaceID, &st, params); err != nil {
+		return TaskResource{}, err
+	}
+	followChanged := st.followChanged()
+
+	st.nowStr = db.FormatTime(s.clock.Now().UTC())
+	if err := s.applyUpdateColumnAndCompletionTx(ctx, q, workspaceID, &st, params); err != nil {
+		return TaskResource{}, err
+	}
+	if err := applyUpdateSnoozeFields(&st, params, validatedSnooze); err != nil {
+		return TaskResource{}, err
+	}
+	s.recomputeRestingReturnDateTx(ctx, q, workspaceID, &st, params)
+
+	var normalizedTags []string
+	if params.Tags != nil {
+		normalizedTags, err = normalizeTaskTags(*params.Tags)
 		if err != nil {
-			return err
+			return TaskResource{}, err
 		}
-		if row.DeletedAt.Valid {
-			return ErrNotFound
-		}
-		// Check Workspace ownership above before If-Match to avoid existence oracles.
-		if err := checkETag(params.IfMatch, TaskETag(row.ID, row.Version), true); err != nil {
-			return err
-		}
+	}
 
-		st := newTaskUpdateState(row)
-		if err := applyUpdateCoreFields(&st, params); err != nil {
-			return err
-		}
-		if err := applyUpdateScheduleFields(&st, params); err != nil {
-			return err
-		}
+	preparedLinks, replaceLinks, err := prepareUpdateLinksTx(ctx, q, workspaceID, row.ID, params.Links, st.autoLinkEventID, st.autoLinkContactID, st.followEventUID)
+	if err != nil {
+		return TaskResource{}, err
+	}
 
-		st.today, st.loc, st.resolvedFollowTZ = s.resolveFollowTodayAndLoc(ctx, principal.WorkspaceID, row.FollowTimezone, params.Timezone)
-		st.wasReturned = IsReturnedRecurring(row, st.today)
+	preparedWaiting, replaceWaiting, err := s.prepareUpdateWaitingOnTx(ctx, q, workspaceID, row.ID, params.WaitingOn)
+	if err != nil {
+		return TaskResource{}, err
+	}
 
-		if err := applyUpdateRecurrenceFields(&st, params); err != nil {
-			return err
-		}
-		if err := s.applyUpdateFollowFieldsTx(ctx, q, principal.WorkspaceID, &st, params); err != nil {
-			return err
-		}
-		followChanged := st.followChanged()
+	rem, err := s.resolveUpdateReminder(ctx, workspaceID, &st, params.Reminder)
+	if err != nil {
+		return TaskResource{}, err
+	}
 
-		st.nowStr = db.FormatTime(s.clock.Now().UTC())
-		if err := s.applyUpdateColumnAndCompletionTx(ctx, q, principal.WorkspaceID, &st, params); err != nil {
-			return err
-		}
-
-		var normalizedTags []string
-		if params.Tags != nil {
-			normalizedTags, err = normalizeTaskTags(*params.Tags)
-			if err != nil {
-				return err
-			}
-		}
-
-		preparedLinks, replaceLinks, err := prepareUpdateLinksTx(ctx, q, principal.WorkspaceID, row.ID, params.Links, st.autoLinkEventID, st.autoLinkContactID, st.followEventUID)
+	updated, err := q.UpdateTask(ctx, sqlcgen.UpdateTaskParams{
+		ColumnID:             st.columnID,
+		PreviousColumnID:     st.previousColumnID,
+		Position:             st.position,
+		Title:                st.title,
+		Description:          st.description,
+		Priority:             st.priority,
+		DueDate:              st.dueDate,
+		DueTime:              st.dueTime,
+		ScheduledDueDate:     st.schedDueDate,
+		ScheduledDueTime:     st.schedDueTime,
+		StartDate:            st.startDate,
+		RecurrenceFreq:       st.recFreq,
+		RecurrenceInterval:   st.recInterval,
+		RecurrenceWeekdays:   st.recWeekdays,
+		ShowDaysBeforeDue:    st.showDays,
+		ReturnDate:           st.returnDate,
+		RecurrenceAnchorDate: st.recAnchor,
+		CompletedAt:          st.completedAt,
+		UpdatedAt:            st.nowStr,
+		WorkspaceID:          workspaceID,
+		ID:                   row.ID,
+	})
+	if err != nil {
+		return TaskResource{}, fmt.Errorf("tasks: update task: %w", err)
+	}
+	if rem.changed {
+		updated, err = q.UpdateTaskReminder(ctx, sqlcgen.UpdateTaskReminderParams{
+			ReminderKind:          rem.kind,
+			ReminderOffsetMinutes: rem.offset,
+			ReminderTime:          rem.time,
+			WorkspaceID:           workspaceID,
+			ID:                    row.ID,
+		})
 		if err != nil {
-			return err
+			return TaskResource{}, fmt.Errorf("tasks: update task reminder: %w", err)
 		}
-
-		preparedWaiting, replaceWaiting, err := s.prepareUpdateWaitingOnTx(ctx, q, principal.WorkspaceID, row.ID, params.WaitingOn)
-		if err != nil {
-			return err
-		}
-
-		rem, err := s.resolveUpdateReminder(ctx, principal.WorkspaceID, &st, params.Reminder)
-		if err != nil {
-			return err
-		}
-
-		updated, err := q.UpdateTask(ctx, sqlcgen.UpdateTaskParams{
-			ColumnID:             st.columnID,
-			PreviousColumnID:     st.previousColumnID,
-			Position:             st.position,
-			Title:                st.title,
-			Description:          st.description,
-			Priority:             st.priority,
-			DueDate:              st.dueDate,
-			DueTime:              st.dueTime,
-			ScheduledDueDate:     st.schedDueDate,
-			ScheduledDueTime:     st.schedDueTime,
-			StartDate:            st.startDate,
-			RecurrenceFreq:       st.recFreq,
-			RecurrenceInterval:   st.recInterval,
-			RecurrenceWeekdays:   st.recWeekdays,
-			ShowDaysBeforeDue:    st.showDays,
-			ReturnDate:           st.returnDate,
-			RecurrenceAnchorDate: st.recAnchor,
-			CompletedAt:          st.completedAt,
-			UpdatedAt:            st.nowStr,
-			WorkspaceID:          principal.WorkspaceID,
+	}
+	if followChanged {
+		updated, err = q.UpdateTaskFollowFields(ctx, sqlcgen.UpdateTaskFollowFieldsParams{
+			FollowKind:           st.followKind,
+			FollowEventID:        st.followEventID,
+			FollowEventUid:       st.followEventUID,
+			FollowContactID:      st.followContactID,
+			FollowShowDaysBefore: st.followShowDaysBefore,
+			FollowEventDeleted:   st.followEventDeleted,
+			FollowTimezone:       st.followTimezone,
+			WorkspaceID:          workspaceID,
 			ID:                   row.ID,
 		})
 		if err != nil {
-			return fmt.Errorf("tasks: update task: %w", err)
+			return TaskResource{}, fmt.Errorf("tasks: update task follow fields: %w", err)
 		}
-		if rem.changed {
-			updated, err = q.UpdateTaskReminder(ctx, sqlcgen.UpdateTaskReminderParams{
-				ReminderKind:          rem.kind,
-				ReminderOffsetMinutes: rem.offset,
-				ReminderTime:          rem.time,
-				WorkspaceID:           principal.WorkspaceID,
-				ID:                    row.ID,
-			})
-			if err != nil {
-				return fmt.Errorf("tasks: update task reminder: %w", err)
-			}
+	}
+	if rem.changed || rem.scheduleChanged {
+		if err := s.clearTaskReminderPushesTx(ctx, q, workspaceID, row.ID); err != nil {
+			return TaskResource{}, err
 		}
-		if followChanged {
-			updated, err = q.UpdateTaskFollowFields(ctx, sqlcgen.UpdateTaskFollowFieldsParams{
-				FollowKind:           st.followKind,
-				FollowEventID:        st.followEventID,
-				FollowEventUid:       st.followEventUID,
-				FollowContactID:      st.followContactID,
-				FollowShowDaysBefore: st.followShowDaysBefore,
-				FollowEventDeleted:   st.followEventDeleted,
-				FollowTimezone:       st.followTimezone,
-				WorkspaceID:          principal.WorkspaceID,
-				ID:                   row.ID,
-			})
-			if err != nil {
-				return fmt.Errorf("tasks: update task follow fields: %w", err)
-			}
+	}
+	if params.Tags != nil {
+		if _, err := s.replaceTaskTagsTx(ctx, q, workspaceID, updated.ID, normalizedTags, st.nowStr); err != nil {
+			return TaskResource{}, err
 		}
-		if rem.changed || rem.scheduleChanged {
-			if err := s.clearTaskReminderPushesTx(ctx, q, principal.WorkspaceID, row.ID); err != nil {
-				return err
-			}
+	}
+	if replaceLinks {
+		if err := replaceTaskLinksTx(ctx, q, workspaceID, updated.ID, preparedLinks, st.nowStr); err != nil {
+			return TaskResource{}, err
 		}
-		if params.Tags != nil {
-			if _, err := s.replaceTaskTagsTx(ctx, q, principal.WorkspaceID, updated.ID, normalizedTags, st.nowStr); err != nil {
-				return err
-			}
+	}
+	if replaceWaiting {
+		if err := replaceTaskWaitingOnTx(ctx, q, workspaceID, updated.ID, preparedWaiting, st.nowStr); err != nil {
+			return TaskResource{}, err
 		}
-		if replaceLinks {
-			if err := replaceTaskLinksTx(ctx, q, principal.WorkspaceID, updated.ID, preparedLinks, st.nowStr); err != nil {
-				return err
-			}
+	}
+	if err := s.indexTaskTx(ctx, q, updated); err != nil {
+		return TaskResource{}, err
+	}
+	if err := s.syncTaskDAVTx(ctx, q, updated, false); err != nil {
+		return TaskResource{}, err
+	}
+	if err := s.recordTaskChangeTx(ctx, q, workspaceID, updated.ID, updated.ParentID.String, TaskETag(updated.ID, updated.Version), wsync.OpUpsert); err != nil {
+		return TaskResource{}, err
+	}
+	if !row.ParentID.Valid && st.wasReturned {
+		if err := s.resetSubtasksOnReturnTx(ctx, q, workspaceID, row.ID, st.columnID, st.nowStr); err != nil {
+			return TaskResource{}, err
 		}
-		if replaceWaiting {
-			if err := replaceTaskWaitingOnTx(ctx, q, principal.WorkspaceID, updated.ID, preparedWaiting, st.nowStr); err != nil {
-				return err
-			}
-		}
-		if err := s.indexTaskTx(ctx, q, updated); err != nil {
-			return err
-		}
-		if err := s.syncTaskDAVTx(ctx, q, updated, false); err != nil {
-			return err
-		}
-		if err := s.recordTaskChangeTx(ctx, q, principal.WorkspaceID, updated.ID, updated.ParentID.String, TaskETag(updated.ID, updated.Version), wsync.OpUpsert); err != nil {
-			return err
-		}
-		if !row.ParentID.Valid && st.wasReturned {
-			if err := s.resetSubtasksOnReturnTx(ctx, q, principal.WorkspaceID, row.ID, st.columnID, st.nowStr); err != nil {
-				return err
-			}
-		}
-		if !row.ParentID.Valid && st.movedIntoDone {
-			cascaded, err := s.cascadeCompleteSubtasksTx(ctx, q, principal.WorkspaceID, row.ID, st.columnID, st.nowStr)
-			if err != nil {
-				return err
-			}
-			if err := s.clearTaskReminderPushesTx(ctx, q, principal.WorkspaceID, cascaded...); err != nil {
-				return err
-			}
-			completedIDs := append([]string{row.ID}, cascaded...)
-			touched, err := s.clearWaitingOnBlockedByTasksTx(ctx, q, principal.WorkspaceID, st.nowStr, completedIDs...)
-			if err != nil {
-				return err
-			}
-			if tRow, ok := touched[updated.ID]; ok {
-				updated = tRow
-			}
-		}
-		if !row.ParentID.Valid && st.columnID != row.ColumnID {
-			if err := s.syncSubtaskColumnsTx(ctx, q, principal.WorkspaceID, row.ID, st.columnID, st.nowStr); err != nil {
-				return err
-			}
-		}
-		out, err = taskResourceFromRow(updated)
+	}
+	if !row.ParentID.Valid && st.movedIntoDone {
+		cascaded, err := s.cascadeCompleteSubtasksTx(ctx, q, workspaceID, row.ID, st.columnID, st.nowStr)
 		if err != nil {
-			return err
+			return TaskResource{}, err
 		}
-		return s.enrichTaskResourcesTx(ctx, q, principal.WorkspaceID, &out)
-	})
-	return out, err
+		if err := s.clearTaskReminderPushesTx(ctx, q, workspaceID, cascaded...); err != nil {
+			return TaskResource{}, err
+		}
+		completedIDs := append([]string{row.ID}, cascaded...)
+		touched, err := s.clearWaitingOnBlockedByTasksTx(ctx, q, workspaceID, st.nowStr, completedIDs...)
+		if err != nil {
+			return TaskResource{}, err
+		}
+		if tRow, ok := touched[updated.ID]; ok {
+			updated = tRow
+		}
+	}
+	if !row.ParentID.Valid && st.columnID != row.ColumnID {
+		if err := s.syncSubtaskColumnsTx(ctx, q, workspaceID, row.ID, st.columnID, st.nowStr); err != nil {
+			return TaskResource{}, err
+		}
+	}
+	out, err := taskResourceFromRow(updated)
+	if err != nil {
+		return TaskResource{}, err
+	}
+	if err := s.enrichTaskResourcesTx(ctx, q, workspaceID, &out); err != nil {
+		return TaskResource{}, err
+	}
+	return out, nil
 }

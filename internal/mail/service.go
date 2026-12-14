@@ -65,6 +65,10 @@ type Options struct {
 	// mail). Delivery is post-commit so a notification error never rolls back
 	// saved mail.
 	OnNewMail func(ctx context.Context, arrivals []NewMailArrival)
+	// CheckMCPSourceRevoked resolves live revoked/deleted status for MCP
+	// credentials snapshotted on mail_outbox rows. Optional until MCP tables
+	// are wired.
+	CheckMCPSourceRevoked MCPSourceRevocationChecker
 }
 
 // NewMailArrival describes one newly arrived, unread message saved to an
@@ -100,8 +104,9 @@ type Service struct {
 	// imageSlots caps how many proxied images the Instance holds in memory
 	// at once, across every reader.
 	imageSlots     chan struct{}
-	onSyncActivity func(items, errs int64)
-	onNewMail      func(ctx context.Context, arrivals []NewMailArrival)
+	onSyncActivity        func(items, errs int64)
+	onNewMail             func(ctx context.Context, arrivals []NewMailArrival)
+	checkMCPSourceRevoked MCPSourceRevocationChecker
 
 	mu           sync.Mutex
 	closed       bool
@@ -225,8 +230,9 @@ func NewService(opts Options) (*Service, error) {
 		calendarAutoApply:  opts.CalendarAutoApply,
 		remoteImageTimeout: opts.RemoteImageTimeout,
 		imageSlots:         make(chan struct{}, remoteImageSlots),
-		onSyncActivity:     opts.OnSyncActivity,
-		onNewMail:          opts.OnNewMail,
+		onSyncActivity:        opts.OnSyncActivity,
+		onNewMail:             opts.OnNewMail,
+		checkMCPSourceRevoked: opts.CheckMCPSourceRevoked,
 		bimiResolver: bimi.NewResolver(bimi.Config{
 			DNS: bimiDNS,
 			Fetcher: bimi.HTTPFetcher{

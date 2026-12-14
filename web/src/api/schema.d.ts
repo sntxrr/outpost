@@ -3256,6 +3256,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/outbox/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve a pending_approval Outbox entry in an interactive browser session, refreshing Date and queuing SMTP delivery with the normal Undo Send delay */
+        post: operations["approveMailOutbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/outbox/{id}/send-now": {
         parameters: {
             query?: never;
@@ -6300,6 +6317,10 @@ export interface components {
             /** @enum {string} */
             scope: "dav";
         };
+        ApproveMailOutboxBody: {
+            /** @description The Outbox entry's current ETag (alternative to sending If-Match). */
+            etag?: string;
+        };
         ArchiveDoneResult: {
             /**
              * Format: int64
@@ -9111,13 +9132,28 @@ export interface components {
             /** @description OAuth applications an Admin set up for Gmail and Microsoft 365 sign-in. */
             items: components["schemas"]["OAuthApplicationChoice"][] | null;
         };
+        MailOutboxAttachment: {
+            content_type: string;
+            filename: string;
+            inline?: boolean;
+            /** Format: int64 */
+            size_bytes: number;
+        };
         MailOutboxListOutputBody: {
             items: components["schemas"]["MailOutboxResource"][] | null;
         };
         MailOutboxResource: {
             account_id: string;
+            /** @description Attachment metadata (filename, content type, size, inline) for the outgoing message. */
+            attachments?: components["schemas"]["MailOutboxAttachment"][] | null;
             /** Format: int64 */
             attempts: number;
+            /** @description Bcc recipients of the outgoing message. */
+            bcc?: components["schemas"]["MailAddress"][] | null;
+            /** @description Sanitized HTML body preview of the outgoing message, when present. */
+            body_html?: string;
+            /** @description Plain-text body preview of the outgoing message. */
+            body_text?: string;
             /** @description True for a Calendar invitation, update, cancellation or reply. It has no draft, so it can't go back to one. */
             calendar?: boolean;
             /**
@@ -9125,18 +9161,41 @@ export interface components {
              * @enum {string}
              */
             calendar_event_state: "none" | "pending" | "created" | "skipped";
+            /** @description Cc recipients of the outgoing message. */
+            cc?: components["schemas"]["MailAddress"][] | null;
             created_at: string;
             deliver_at: string;
             /** @description The draft this message was sent from. The draft itself is gone. */
             draft_id: string;
             etag: string;
+            /** @description Lowercased recipient addresses not yet seen in mail_correspondents for this Workspace. */
+            first_time_recipients?: string[] | null;
+            /** @description Resolved From address and display name for the outgoing message. */
+            from?: components["schemas"]["MailAddress"];
+            /** @description True when one or more recipients have never been corresponded with in this Workspace. */
+            has_first_time_recipients?: boolean;
             /** @description Outbox entry identifier (obx_...). */
             id: string;
             last_error?: string;
+            /** @description Opaque identifier of the MCP connection or token that staged this message. */
+            mcp_source_id?: string;
+            /**
+             * @description When staged via MCP, whether the credential was an OAuth connection or an MCP Access Token.
+             * @enum {string}
+             */
+            mcp_source_kind?: "" | "connection" | "token";
+            /** @description Snapshotted display name of the MCP connection or token that staged this message. */
+            mcp_source_label?: string;
+            /** @description True when the MCP connection or token that staged this message has since been revoked or deleted. */
+            mcp_source_revoked?: boolean;
             /** @description The Message-ID header, without angle brackets. */
             message_id: string;
+            /** @description True when the outgoing message is text/plain only. */
+            plain_text?: boolean;
             /** @description Every address the message goes to, Bcc included. */
             recipients: string[] | null;
+            /** @description Reply-To addresses on the outgoing message, when set. */
+            reply_to?: components["schemas"]["MailAddress"][] | null;
             /** @description True while this message is waiting in Scheduled for its deliver_at time. */
             scheduled?: boolean;
             /**
@@ -9149,8 +9208,10 @@ export interface components {
             /** @description Short plain-text preview of the message body. */
             snippet?: string;
             /** @enum {string} */
-            status: "queued" | "sending" | "sent" | "failed";
+            status: "pending_approval" | "queued" | "sending" | "sent" | "failed";
             subject: string;
+            /** @description To recipients of the outgoing message. */
+            to?: components["schemas"]["MailAddress"][] | null;
             updated_at: string;
         };
         MailRemoteImageSenderResource: {
@@ -33157,6 +33218,138 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    approveMailOutbox: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The Outbox entry's current ETag. Required (here or in body.etag) so a stale preview can never be approved. */
+                "If-Match"?: string;
+            };
+            path: {
+                /** @description Outbox entry identifier (obx_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ApproveMailOutboxBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailOutboxResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
                 headers: {
                     [name: string]: unknown;
                 };

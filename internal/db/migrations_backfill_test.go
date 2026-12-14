@@ -945,6 +945,127 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	_ = s.Close()
 
+	// -------------------------------------------------------------------------
+	// 29. mail_outbox_pending_approval: rebuilds mail_outbox to allow
+	//     pending_approval + MCP source columns while preserving existing rows,
+	//     all indexes, and all four triggers intact and functional.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("mail_outbox_pending_approval")
+	mustExec(s, `INSERT INTO mail_drafts (id, workspace_id, mail_account_id, subject, created_at, updated_at) VALUES
+		('drf_keep_att', ?, 'mac_a', 'With attachment', ?, ?)`, wsID, now, now)
+	mustExec(s, `INSERT INTO mail_draft_attachments (id, workspace_id, draft_id, position, attached, inline, filename, content_type, size_bytes, data, created_at) VALUES
+		('att_keep_1', ?, 'drf_keep_att', 0, 1, 0, 'doc.pdf', 'application/pdf', 4, X'CAFEBABE', ?),
+		('att_del_outbox', ?, 'drf_gone_for_outbox', 0, 1, 0, 'gone.txt', 'text/plain', 2, X'ABCD', ?)`, wsID, now, wsID, now)
+	mustExec(s, `INSERT INTO mail_outbox (
+		id, workspace_id, mail_account_id, draft_id, idempotency_key,
+		message_id_header, subject, envelope_from, recipients_json,
+		raw_message, draft_json, status, attempts, last_error,
+		deliver_at, smtp_accepted_at, sent_copy_state, version,
+		created_at, updated_at,
+		remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity,
+		remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id,
+		scheduled, calendar_event_state, calendar_event_ical
+	) VALUES
+		('obx_pre_queued', ?, 'mac_a', 'drf_keep_att', 'idem-pre-queued',
+		 'pre-queued@example.test', 'Pre Queued', 'alice@example.test', '["bob@example.test"]',
+		 X'524157', '{"to":[{"name":"Bob","address":"bob@example.test"}]}', 'queued', 0, '',
+		 ?, '', 'pending', 1, ?, ?,
+		 'mac_a', 'Drafts', 10, 42, 'remote-msg-1@example.test', '',
+		 1, 'none', ''),
+		('obx_pre_del', ?, 'mac_a', 'drf_gone_for_outbox', '',
+		 'pre-del@example.test', 'Pre Del', 'alice@example.test', '["eve@example.test"]',
+		 X'524157', '{"to":[{"name":"Eve","address":"eve@example.test"}]}', 'failed', 1, 'boom',
+		 ?, '', 'pending', 1, ?, ?,
+		 '', '', 0, 0, '', '',
+		 0, 'none', '')`,
+		wsID, now, now, now,
+		wsID, now, now, now)
+	_ = s.Close()
+
+	s = migrateThrough("mail_outbox_pending_approval")
+
+	// Verify existing row data was preserved and new columns defaulted cleanly.
+	var (
+		gotSubject, gotRemoteMsg, gotMCPKind, gotMCPID, gotMCPLabel string
+		gotScheduled                                                bool
+	)
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT subject, remote_draft_message_id, scheduled, mcp_source_kind, mcp_source_id, mcp_source_label
+		 FROM mail_outbox WHERE id = 'obx_pre_queued'`,
+	).Scan(&gotSubject, &gotRemoteMsg, &gotScheduled, &gotMCPKind, &gotMCPID, &gotMCPLabel); err != nil {
+		t.Fatalf("mail_outbox_pending_approval preserved row query: %v", err)
+	}
+	if gotSubject != "Pre Queued" || gotRemoteMsg != "remote-msg-1@example.test" || !gotScheduled ||
+		gotMCPKind != "" || gotMCPID != "" || gotMCPLabel != "" {
+		t.Fatalf("mail_outbox_pending_approval preserved row = (%q, %q, %v, %q, %q, %q)",
+			gotSubject, gotRemoteMsg, gotScheduled, gotMCPKind, gotMCPID, gotMCPLabel)
+	}
+
+	// Verify pending_approval + draft_id="" + non-cascading MCP columns + workspace-scoped idempotency_key work.
+	mustExec(s, `INSERT INTO mail_outbox (
+		id, workspace_id, mail_account_id, draft_id, idempotency_key,
+		message_id_header, subject, envelope_from, recipients_json,
+		raw_message, draft_json, status, deliver_at,
+		mcp_source_kind, mcp_source_id, mcp_source_label, created_at, updated_at
+	) VALUES (
+		'obx_pending_1', ?, 'mac_a', '', 'mcp:retry-key-1',
+		'pending-1@example.test', 'Pending', 'alice@example.test', '["newperson@example.test"]',
+		X'524157', '{"to":[{"name":"New Person","address":"newperson@example.test"}]}', 'pending_approval', '',
+		'connection', 'mcc_test_1', 'Claude Desktop', ?, ?
+	)`, wsID, now, now)
+	if _, err := s.Writer().ExecContext(ctx, `INSERT INTO mail_outbox (
+		id, workspace_id, mail_account_id, draft_id, idempotency_key,
+		message_id_header, subject, envelope_from, recipients_json,
+		raw_message, draft_json, status, deliver_at,
+		mcp_source_kind, mcp_source_id, mcp_source_label, created_at, updated_at
+	) VALUES (
+		'obx_pending_dup', ?, 'mac_a', '', 'mcp:retry-key-1',
+		'pending-dup@example.test', 'Dup', 'alice@example.test', '["newperson@example.test"]',
+		X'524157', '{}', 'pending_approval', '',
+		'connection', 'mcc_test_1', 'Claude Desktop', ?, ?
+	)`, wsID, now, now); err == nil {
+		t.Fatal("expected duplicate workspace-scoped idempotency_key insert to fail")
+	}
+
+	// Verify all four triggers exist in sqlite_master.
+	for _, trigName := range []string{
+		"record_mail_correspondents_outbox",
+		"delete_mail_draft_attachments_with_draft",
+		"delete_mail_draft_attachments_with_outbox",
+		"delete_mail_draft_attachments_once_sent",
+	} {
+		var trigCount int
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?`, trigName,
+		).Scan(&trigCount); err != nil || trigCount != 1 {
+			t.Fatalf("mail_outbox_pending_approval trigger %q count = (%d, %v), want 1", trigName, trigCount, err)
+		}
+	}
+
+	// Trigger 1 & 2: deleting drf_keep_att while obx_pre_queued is still unsent keeps att_keep_1;
+	// accepting SMTP fires record_mail_correspondents_outbox AND delete_mail_draft_attachments_once_sent.
+	mustExec(s, `DELETE FROM mail_drafts WHERE id = 'drf_keep_att'`)
+	var attKeepCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_draft_attachments WHERE id = 'att_keep_1'`).Scan(&attKeepCount); err != nil || attKeepCount != 1 {
+		t.Fatalf("delete_mail_draft_attachments_with_draft removed attachment still held by unsent outbox: count=%d err=%v", attKeepCount, err)
+	}
+	mustExec(s, `UPDATE mail_outbox SET smtp_accepted_at = ?, status = 'sent' WHERE id = 'obx_pre_queued'`, now)
+	var bobCorrCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_correspondents WHERE workspace_id = ? AND address_key = 'bob@example.test'`, wsID).Scan(&bobCorrCount); err != nil || bobCorrCount != 1 {
+		t.Fatalf("record_mail_correspondents_outbox did not record bob@example.test: count=%d err=%v", bobCorrCount, err)
+	}
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_draft_attachments WHERE id = 'att_keep_1'`).Scan(&attKeepCount); err != nil || attKeepCount != 0 {
+		t.Fatalf("delete_mail_draft_attachments_once_sent did not clean up att_keep_1: count=%d err=%v", attKeepCount, err)
+	}
+
+	// Trigger 3: deleting obx_pre_del (whose draft is already gone) removes att_del_outbox.
+	mustExec(s, `DELETE FROM mail_outbox WHERE id = 'obx_pre_del'`)
+	var attDelCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_draft_attachments WHERE id = 'att_del_outbox'`).Scan(&attDelCount); err != nil || attDelCount != 0 {
+		t.Fatalf("delete_mail_draft_attachments_with_outbox did not clean up att_del_outbox: count=%d err=%v", attDelCount, err)
+	}
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {

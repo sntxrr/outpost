@@ -15,7 +15,6 @@ import { Dialog } from '../components/ui/dialog';
 import { RelativeTime } from '../components/ui/relative-time';
 import { showToast } from '../components/ui/toast';
 import { ActivityRow, securityActivityKey } from './activity';
-import { AppPasswords } from './app-passwords';
 import { deviceName, placeName } from './devices';
 import './security.css';
 
@@ -25,7 +24,6 @@ export function Security({ user }: { user: Profile }) {
   return <>
     <SignIn user={user} />
     <Sessions userID={user.id} />
-    <AppPasswords userID={user.id} />
     <RecentActivity userID={user.id} />
   </>;
 }

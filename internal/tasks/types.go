@@ -151,14 +151,26 @@ type CreateTaskParams struct {
 	Timezone    string
 }
 
-// UpdateTaskParams holds partial update fields for PATCH /api/v1/tasks/{id}.
+// UpdateTaskSnoozeParams configures an atomic Snooze inside UpdateTask.
+type UpdateTaskSnoozeParams struct {
+	DueDate string
+	DueTime *string // nil preserves existing due_time; empty string clears it
+}
+
+// UpdateTaskParams holds partial update fields for PATCH /api/v1/tasks/{id}
+// and atomic single-ETag field, column/position move, and snooze/unsnooze updates.
 type UpdateTaskParams struct {
 	Title       *string
 	Description *string
 	Priority    *string
 	ColumnID    *string
+	BeforeID    *string
+	AfterID     *string
+	Placement   string // optional "top" or "bottom" when moving/repositioning without BeforeID/AfterID
 	DueDate     *string // empty string clears
 	DueTime     *string // empty string clears
+	Snooze      *UpdateTaskSnoozeParams
+	Unsnooze    bool
 	StartDate   *string // empty string clears
 	Recurrence  *TaskRecurrenceInput
 	Reminder    *TaskReminderInput

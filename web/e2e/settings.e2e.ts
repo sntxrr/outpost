@@ -19,7 +19,7 @@ test.describe('Settings at desktop size', () => {
       await expect(nav.getByRole('heading', { name: group, exact: true })).toBeVisible();
     }
     await expect(nav.getByRole('link')).toHaveText([
-      'Profile & Appearance', 'Security', 'Mail', 'Calendar', 'Calendar & Contacts', 'Tasks', 'Notes', 'Date & time', 'Notifications', 'Storage', 'Keyboard shortcuts',
+      'Profile & Appearance', 'Security', 'Connected apps', 'Mail', 'Calendar', 'Calendar & Contacts', 'Tasks', 'Notes', 'Date & time', 'Notifications', 'Storage', 'Keyboard shortcuts',
     ]);
     // The list route shows Profile beside the list on desktop.
     await expect(page.getByTestId('profile-settings')).toBeVisible();
@@ -31,6 +31,15 @@ test.describe('Settings at desktop size', () => {
     await page.reload();
     await expect(page.getByRole('heading', { level: 1, name: 'Calendar & contacts accounts' })).toBeVisible();
 
+    // The App passwords link in Calendar & Contacts opens Connected apps at #app-passwords.
+    await page.getByRole('link', { name: 'See your app passwords' }).click();
+    await expect(page).toHaveURL(origin + '/settings/connected-apps#app-passwords');
+    await expect(page.getByRole('heading', { level: 1, name: 'Connected apps', exact: true })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Connected apps' })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('button', { name: 'Create app password' })).toBeFocused();
+    await page.goBack();
+    await expect(page).toHaveURL(origin + '/settings/calendar-contacts');
+
     await nav.getByRole('link', { name: 'Notes' }).click();
     await expect(page).toHaveURL(origin + '/settings/notes');
     await page.goBack();
@@ -39,15 +48,37 @@ test.describe('Settings at desktop size', () => {
     // Old addresses still open the right page.
     await page.goto('/settings/sync-dav?provider=google');
     await expect(page).toHaveURL((url) => url.pathname === '/settings/calendar-contacts' && url.searchParams.get('provider') === 'google');
+    await page.goto('/settings/security#app-passwords');
+    await expect(page).toHaveURL(origin + '/settings/connected-apps#app-passwords');
+    await expect(page.getByRole('heading', { level: 1, name: 'Connected apps', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create app password' })).toBeFocused();
     await page.goto('/settings/security/activity');
     await expect(page.getByTestId('security-activity')).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Security' })).toHaveAttribute('aria-current', 'page');
     for (const [path, heading] of [
       ['/settings/storage', 'Storage'], ['/settings/mail', 'Mail'], ['/settings/calendar', 'Calendar'], ['/settings/tasks', 'Tasks'], ['/settings/notes', 'Notes'],
-      ['/settings/date-time', 'Date & time'], ['/settings/notifications', 'Notifications'], ['/settings/security', 'Security'], ['/settings/shortcuts', 'Keyboard shortcuts'],
+      ['/settings/date-time', 'Date & time'], ['/settings/notifications', 'Notifications'], ['/settings/security', 'Security'], ['/settings/connected-apps', 'Connected apps'], ['/settings/shortcuts', 'Keyboard shortcuts'],
     ] as const) {
       await page.goto(path);
       await expect(page.getByRole('heading', { level: 1, name: heading, exact: true })).toBeVisible();
+    }
+
+    // Connected apps renders cleanly across desktop/phone viewports, Light/Dark modes, and all three Surface styles.
+    await page.goto('/settings/connected-apps');
+    await expect(page.getByRole('region', { name: 'App passwords' })).toBeVisible();
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }] as const) {
+      await page.setViewportSize(viewport);
+      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+        for (const mode of ['light', 'dark'] as const) {
+          await page.evaluate(([s, m]) => {
+            document.documentElement.dataset.surface = s;
+            document.documentElement.dataset.mode = m;
+          }, [surface, mode] as const);
+          await expect(page.getByRole('region', { name: 'App passwords' })).toBeVisible();
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(overflow, `${viewport.width}px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+        }
+      }
     }
   });
 
@@ -99,6 +130,19 @@ test.describe('Settings at desktop size', () => {
     await dropdown.getByRole('option', { name: /Show Tasks calendar/ }).click();
     await expect(page).toHaveURL(origin + '/settings/calendar#calendar-tasks');
     await expect(page.getByRole('switch', { name: 'Show Tasks calendar', exact: true })).toBeFocused();
+
+    await page.keyboard.press('Control+k');
+    await searchInput.fill('app passwords');
+    await dropdown.getByRole('option', { name: /App passwords/ }).click();
+    await expect(page).toHaveURL(origin + '/settings/connected-apps#app-passwords');
+    await expect(page.getByRole('heading', { level: 1, name: 'Connected apps', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create app password' })).toBeFocused();
+
+    await page.keyboard.press('Control+k');
+    await searchInput.fill('settings: connected apps');
+    await dropdown.getByRole('option', { name: 'Settings: Connected apps', exact: true }).click();
+    await expect(page).toHaveURL(origin + '/settings/connected-apps');
+    await expect(page.getByRole('heading', { level: 1, name: 'Connected apps', exact: true })).toBeVisible();
   });
 
   test('themes work across Light, Dark, System modes, keep saved nordic as Nord, and persist after reload', async ({ page, context, origin }) => {

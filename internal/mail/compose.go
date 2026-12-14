@@ -46,10 +46,11 @@ const (
 
 // Outbox status values.
 const (
-	OutboxQueued  = "queued"
-	OutboxSending = "sending"
-	OutboxSent    = "sent"
-	OutboxFailed  = "failed"
+	OutboxPendingApproval = "pending_approval"
+	OutboxQueued          = "queued"
+	OutboxSending         = "sending"
+	OutboxSent            = "sent"
+	OutboxFailed          = "failed"
 )
 
 // What a failed Outbox entry says when its User was not active at send time.
@@ -158,7 +159,7 @@ type MailOutboxResource struct {
 	Subject            string   `json:"subject"`
 	Snippet            string   `json:"snippet,omitempty" doc:"Short plain-text preview of the message body."`
 	Recipients         []string `json:"recipients" doc:"Every address the message goes to, Bcc included."`
-	Status             string   `json:"status" enum:"queued,sending,sent,failed"`
+	Status             string   `json:"status" enum:"pending_approval,queued,sending,sent,failed"`
 	Attempts           int64    `json:"attempts"`
 	LastError          string   `json:"last_error,omitempty"`
 	DeliverAt          string   `json:"deliver_at"`
@@ -167,9 +168,26 @@ type MailOutboxResource struct {
 	CalendarEventState string   `json:"calendar_event_state" enum:"none,pending,created,skipped" doc:"State of the local Calendar event created from a Mail-composer meeting invite."`
 	SMTPAcceptedAt     string   `json:"smtp_accepted_at,omitempty" doc:"When the SMTP server accepted the message."`
 	SentCopy           string   `json:"sent_copy" enum:"pending,appended,skipped,failed" doc:"Whether the copy in Sent was saved, or skipped because the provider saves it."`
-	ETag               string   `json:"etag"`
-	CreatedAt          string   `json:"created_at"`
-	UpdatedAt          string   `json:"updated_at"`
+
+	MCPSourceKind          string                 `json:"mcp_source_kind,omitempty" enum:",connection,token" doc:"When staged via MCP, whether the credential was an OAuth connection or an MCP Access Token."`
+	MCPSourceID            string                 `json:"mcp_source_id,omitempty" doc:"Opaque identifier of the MCP connection or token that staged this message."`
+	MCPSourceLabel         string                 `json:"mcp_source_label,omitempty" doc:"Snapshotted display name of the MCP connection or token that staged this message."`
+	MCPSourceRevoked       bool                   `json:"mcp_source_revoked,omitempty" doc:"True when the MCP connection or token that staged this message has since been revoked or deleted."`
+	From                   *MailAddress           `json:"from,omitempty" doc:"Resolved From address and display name for the outgoing message."`
+	ReplyTo                []MailAddress          `json:"reply_to,omitempty" doc:"Reply-To addresses on the outgoing message, when set."`
+	To                     []MailAddress          `json:"to,omitempty" doc:"To recipients of the outgoing message."`
+	Cc                     []MailAddress          `json:"cc,omitempty" doc:"Cc recipients of the outgoing message."`
+	Bcc                    []MailAddress          `json:"bcc,omitempty" doc:"Bcc recipients of the outgoing message."`
+	BodyText               string                 `json:"body_text,omitempty" doc:"Plain-text body preview of the outgoing message."`
+	BodyHTML               string                 `json:"body_html,omitempty" doc:"Sanitized HTML body preview of the outgoing message, when present."`
+	PlainText              bool                   `json:"plain_text,omitempty" doc:"True when the outgoing message is text/plain only."`
+	Attachments            []MailOutboxAttachment `json:"attachments,omitempty" doc:"Attachment metadata (filename, content type, size, inline) for the outgoing message."`
+	FirstTimeRecipients    []string               `json:"first_time_recipients,omitempty" doc:"Lowercased recipient addresses not yet seen in mail_correspondents for this Workspace."`
+	HasFirstTimeRecipients bool                   `json:"has_first_time_recipients,omitempty" doc:"True when one or more recipients have never been corresponded with in this Workspace."`
+
+	ETag      string `json:"etag"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 type sendMessagePayload struct {
@@ -257,7 +275,10 @@ func outboxFromRow(r sqlcgen.MailOutbox) MailOutboxResource {
 		CalendarEventState: calEventState,
 		SMTPAcceptedAt:     r.SmtpAcceptedAt,
 		SentCopy:           r.SentCopyState,
-		ETag:               fmt.Sprintf(`"%s-%d"`, r.ID, r.Version),
+		MCPSourceKind:      r.McpSourceKind,
+		MCPSourceID:        r.McpSourceID,
+		MCPSourceLabel:     r.McpSourceLabel,
+		ETag:               mailOutboxETag(r.ID, r.Version),
 		CreatedAt:          r.CreatedAt,
 		UpdatedAt:          r.UpdatedAt,
 	}
@@ -367,7 +388,7 @@ func (s *Service) appendDraftChangeTx(ctx context.Context, q *sqlcgen.Queries, w
 func (s *Service) appendOutboxChangeTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.MailOutbox) (wsync.Change, error) {
 	return wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 		WorkspaceID: row.WorkspaceID, Pillar: "mail", ResourceType: "mail_outbox", ResourceID: row.ID,
-		Op: wsync.OpUpsert, ETag: outboxFromRow(row).ETag,
+		Op: wsync.OpUpsert, ETag: mailOutboxETag(row.ID, row.Version),
 	})
 }
 
@@ -1325,33 +1346,52 @@ func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID,
 	return out, created, nil
 }
 
-// GetOutbox returns one Outbox entry.
+// GetOutbox returns one Outbox entry, enriched with preview metadata and
+// first-time-recipient warnings.
 func (s *Service) GetOutbox(ctx context.Context, workspaceID, outboxID string) (MailOutboxResource, error) {
 	if !id.IsValid(id.PrefixMailOutbox, outboxID) {
 		return MailOutboxResource{}, ErrOutboxNotFound
 	}
-	row, err := s.store.Queries().GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: workspaceID, ID: outboxID})
-	if errors.Is(err, sql.ErrNoRows) {
-		return MailOutboxResource{}, ErrOutboxNotFound
-	}
+	var out MailOutboxResource
+	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		row, err := q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: workspaceID, ID: outboxID})
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOutboxNotFound
+		}
+		if err != nil {
+			return err
+		}
+		out = outboxFromRow(row)
+		populateOutboxPreview(row, &out)
+		return s.enrichOutboxResourcesTx(ctx, q, workspaceID, []MailOutboxResource{out}, &out)
+	})
 	if err != nil {
 		return MailOutboxResource{}, err
 	}
-	return outboxFromRow(row), nil
+	return out, nil
 }
 
-// ListOutbox returns the Workspace's Outbox entries, newest first.
+// ListOutbox returns the Workspace's Outbox entries, newest first, enriched
+// with preview metadata and first-time-recipient warnings.
 func (s *Service) ListOutbox(ctx context.Context, workspaceID string, limit int) ([]MailOutboxResource, error) {
 	if limit <= 0 || limit > 200 {
 		limit = defaultDraftsPageLimit
 	}
-	rows, err := s.store.Queries().ListMailOutbox(ctx, sqlcgen.ListMailOutboxParams{WorkspaceID: workspaceID, PageSize: int64(limit)})
+	var out []MailOutboxResource
+	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		rows, err := q.ListMailOutbox(ctx, sqlcgen.ListMailOutboxParams{WorkspaceID: workspaceID, PageSize: int64(limit)})
+		if err != nil {
+			return err
+		}
+		out = make([]MailOutboxResource, len(rows))
+		for i, r := range rows {
+			out[i] = outboxFromRow(r)
+			populateOutboxPreview(r, &out[i])
+		}
+		return s.enrichOutboxResourcesTx(ctx, q, workspaceID, out, nil)
+	})
 	if err != nil {
 		return nil, err
-	}
-	out := make([]MailOutboxResource, len(rows))
-	for i, r := range rows {
-		out[i] = outboxFromRow(r)
 	}
 	return out, nil
 }
