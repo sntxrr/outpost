@@ -102,6 +102,7 @@ const LazySyncDAVSettings = lazyPage(() => import('../settings/sync-dav'), 'Sync
 const LazySyncConnectionDetails = lazyPage(() => import('../settings/sync-dav'), 'SyncConnectionDetails');
 const LazySecurity = lazyPage(() => import('../settings/security'), 'Security');
 const LazySecurityActivity = lazyPage(() => import('../settings/activity'), 'SecurityActivity');
+const LazyConnectedApps = lazyPage(() => import('../settings/connected-apps'), 'ConnectedApps');
 const LazyShortcutSettings = lazyPage(() => import('../settings/shortcuts'), 'ShortcutSettings');
 
 const LazyAdminLayout = lazyPage(() => import('../admin/layout'), 'AdminLayout');
@@ -633,9 +634,23 @@ const syncConnection = createRoute({
 const security = createRoute({
   getParentRoute: () => settings,
   path: '/security',
+  beforeLoad: ({ location }) => {
+    if (location.hash.replace(/^#/, '') === 'app-passwords') {
+      throw redirect({ to: '/settings/connected-apps', search: location.search, hash: 'app-passwords', replace: true });
+    }
+  },
   pendingComponent: SettingsPending,
   component: withPreload(function SecurityRoute() {
+    const navigate = security.useNavigate();
+    const hash = useLocation({ select: (location) => location.hash.replace(/^#/, '') });
+    const redirectAppPasswords = hash === 'app-passwords';
+    useEffect(() => {
+      if (redirectAppPasswords) {
+        void navigate({ to: '/settings/connected-apps', hash: 'app-passwords', replace: true });
+      }
+    }, [navigate, redirectAppPasswords]);
     const { data: user } = useQuery(profileQuery);
+    if (redirectAppPasswords) return null;
     return user ? <LazySecurity user={user} /> : null;
   }, LazySecurity),
 });
@@ -647,6 +662,15 @@ const securityActivity = createRoute({
   component: withPreload(function SecurityActivityRoute() {
     return <LazySecurityActivity userID={securityActivity.useRouteContext().user.id} />;
   }, LazySecurityActivity),
+});
+
+const connectedApps = createRoute({
+  getParentRoute: () => settings,
+  path: '/connected-apps',
+  pendingComponent: SettingsPending,
+  component: withPreload(function ConnectedAppsRoute() {
+    return <LazyConnectedApps userID={connectedApps.useRouteContext().user.id} />;
+  }, LazyConnectedApps),
 });
 
 const shortcutSettings = createRoute({
@@ -945,7 +969,7 @@ const uiKitSection = createRoute({
 const routeTree = root.addChildren([
   workspace.addChildren([
     home, mail, mailCompose, drive, calendar, calendarSubscribe, contacts, tasks.addChildren([tasksIndex, taskDetail]), notes.addChildren([notesIndex, noteDetail]),
-    settings.addChildren([appearance, profileSettings, storageSettings, mailSettings, mailAccountSettings, dateTimeSettings, calendarSettings, tasksSettings, notesSettings, notificationSettings, syncDAVRedirect, syncDAV, syncConnection, security, securityActivity, shortcutSettings]),
+    settings.addChildren([appearance, profileSettings, storageSettings, mailSettings, mailAccountSettings, dateTimeSettings, calendarSettings, tasksSettings, notesSettings, notificationSettings, syncDAVRedirect, syncDAV, syncConnection, security, securityActivity, connectedApps, shortcutSettings]),
     uiKit.addChildren([uiKitSection]),
     admin.addChildren([adminIndex, adminUsers, adminUser, ...adminRedirectRoutes, adminSystem, adminJobs, adminLogs, adminAudit, adminBackups, adminGeneral, adminSignIn, adminConnectedAccounts, adminStorage, adminEmail, adminAI]),
   ]),

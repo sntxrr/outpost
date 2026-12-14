@@ -14,8 +14,9 @@ test('Security fits on one screen, with every change in a dialog', async ({ page
     await post(context, origin, '/me/app-passwords', { label: 'Laptop calendar', access: 'read_only' });
 
     await page.goto('/settings/security');
-    // No form is open until asked for.
+    // No form is open until asked for, and App passwords now lives under Connected apps.
     await expect(page.getByRole('heading', { name: 'Signing in' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'App passwords' })).toHaveCount(0);
     await expect(page.getByRole('form')).toHaveCount(0);
     await expect(page.getByRole('textbox')).toHaveCount(0);
     expect(await page.evaluate(() => document.querySelector('.settings-content')!.getBoundingClientRect().height)).toBeLessThan(1300);
@@ -69,7 +70,11 @@ test('Security fits on one screen, with every change in a dialog', async ({ page
     await expect(twoStep.getByRole('button', { name: 'Turn off' })).toBeVisible();
     await twoStep.getByRole('button', { name: 'Close dialog' }).click();
 
-    // App passwords: list with access and dates, create shows the password once.
+    // App passwords live under Connected apps: list with access and dates, create shows the password once.
+    const settingsNav = page.getByRole('navigation', { name: 'User Settings sections' });
+    await settingsNav.getByRole('link', { name: 'Connected apps' }).click();
+    await expect(page).toHaveURL(origin + '/settings/connected-apps');
+    await expect(page.getByRole('heading', { level: 1, name: 'Connected apps', exact: true })).toBeVisible();
     const passwords = page.getByRole('region', { name: 'App passwords' });
     await expect(passwords.getByTestId('app-password-row')).toContainText('Laptop calendarRead only · Created just now · Never used');
     await expect(passwords.getByRole('textbox')).toHaveCount(0);
@@ -97,7 +102,9 @@ test('Security fits on one screen, with every change in a dialog', async ({ page
     await expect(page.getByTestId('toast').filter({ hasText: 'Revoked Pixel contacts' })).toBeVisible();
     await expect(renamed).toHaveCount(0);
 
-    // Recent activity names what happened, and View all opens the full list.
+    // Recent activity on Security names what happened, and View all opens the full list.
+    await settingsNav.getByRole('link', { name: 'Security' }).click();
+    await expect(page).toHaveURL(origin + '/settings/security');
     const activity = page.getByRole('region', { name: 'Recent activity' });
     await expect(activity).toContainText('Revoked an app password');
     await expect(activity).toContainText('Turned on two-step verification');

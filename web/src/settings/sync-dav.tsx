@@ -238,7 +238,7 @@ function UseOnOtherDevices({ userID }: { userID: string }) {
       <button ref={createButton} type="button" className="secondary-button" onClick={() => setCreating(true)}>
         <KeyRound size={15} aria-hidden="true" />Create app password
       </button>
-      <Link to="/settings/security" hash="app-passwords" className="text-button">See your app passwords</Link>
+      <Link to="/settings/connected-apps" hash="app-passwords" className="text-button">See your app passwords</Link>
     </div>
     {creating && <CreateAppPasswordDialog userID={userID} finalFocus={createButton} close={() => setCreating(false)} />}
   </section>;

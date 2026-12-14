@@ -66,7 +66,7 @@ export function CreateAppPasswordDialog({ userID, close, finalFocus }: {
 
 type AppPassword = components['schemas']['AppPasswordRepresentation'];
 
-/** Settings -> Security: the app passwords a User has, with create, rename and revoke. */
+/** Settings -> Connected apps: the app passwords a User has, with create, rename and revoke. */
 export function AppPasswords({ userID }: { userID: string }) {
   const queryClient = useQueryClient();
   const queryKey = appPasswordsKey(userID);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { settingsControls, settingsHashes, settingsSearchText, settingsSection } from './sections';
+import { settingsControls, settingsGroups, settingsHashes, settingsSearchText, settingsSection } from './sections';
 
 describe('settings search index', () => {
   it('assigns unique ids, unique hashes, and valid sections to every control', () => {
@@ -13,6 +13,22 @@ describe('settings search index', () => {
       ids.add(control.id);
       hashes.add(control.hash);
     }
+  });
+
+  it('places Connected apps directly below Security under Account and resolves #app-passwords to it', () => {
+    const account = settingsGroups.find((group) => group.label === 'Account');
+    expect(account?.sections.map((section) => section.id)).toEqual(['profile', 'security', 'connected-apps']);
+
+    const connectedApps = settingsSection('connected-apps');
+    expect(connectedApps?.label).toBe('Connected apps');
+    expect(connectedApps?.to).toBe('/settings/connected-apps');
+
+    const appPasswords = settingsControls.find((entry) => entry.hash === 'app-passwords');
+    expect(appPasswords).toBeDefined();
+    expect(appPasswords?.section).toBe('connected-apps');
+    expect(settingsSection(appPasswords!.section)?.to).toBe('/settings/connected-apps');
+    expect(settingsSearchText(appPasswords!)).toContain('app password');
+    expect(settingsSearchText(appPasswords!)).toContain('dav password');
   });
 
   it.each([
