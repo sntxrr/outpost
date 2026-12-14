@@ -25,7 +25,9 @@ upgrade steps.
   progress-aware job retry resets, and incremental sub-batch persistence.
 - **CI & test reliability (#873, PR #903, PR #870):** added `make pre-pr`,
   expanded PR E2E sharding to 10 shards, added nightly flake reporting, and
-  fixed intermittent Admin Users, Notes shortcuts, and Tasks waiting flakes.
+  fixed the app bugs behind intermittent failures: shell shortcuts while
+  Calendar loads, the Notes `n` shortcut (#869), the Tasks waiting picker
+  (#871), and the Admin invite revoke dialog (#866).
 
 ## v1.0.2-rc.1
 
@@ -58,7 +60,13 @@ upgrade steps.
   CardDAV group membership fixes.
 - **App-wide audit & polish (#828, #771, #805):** shared DatePicker and
   TimeCombobox controls, Calendar all-day timezone fixes, scroll auto-load and
-  keyboard/focus fixes across Pillars, and security/CI hardening.
+  keyboard/focus fixes across Apps, security headers, a `__Host-` session
+  cookie, HSTS behind HTTPS proxies, a plain-HTTP Admin warning, and CI
+  hardening.
+- **Mail and Contacts fixes (#632, #764, PR #778, PR #785):** recipient
+  suggestions match Contact organizations and aliases, arrival Mail Rules run
+  inside the sync transaction, Sent copies appended mid-sync trigger another
+  sync, and Contact edits survive a quick App switch.
 
 ## v1.0.1
 
