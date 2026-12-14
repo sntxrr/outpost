@@ -320,16 +320,8 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
     }
   });
 
-  test('protects preserved drafts on cross-Pillar item edit, grid quick-create, failed Notes rename, and failed sign-out', async ({ page, context, origin }) => {
+  test('protects Calendar grid quick-create draft across Pillar switch and Unified Search event edit', async ({ page, context, origin }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
-    const books = await (await context.request.get(origin + '/api/v1/address-books')).json() as { items: { id: string }[] };
-    const bookID = books.items[0]!.id;
-    await post(context, origin, `/address-books/${bookID}/contacts`, {
-      first_name: 'Alice', last_name: 'Draft', details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'alice@example.test' }],
-    });
-    await post(context, origin, `/address-books/${bookID}/contacts`, {
-      first_name: 'Bob', last_name: 'Other', details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'bob@example.test' }],
-    });
     const calendars = await (await context.request.get(origin + '/api/v1/calendars')).json() as { items: { id: string }[] };
     const calID = calendars.items[0]!.id;
     await post(context, origin, '/calendar/events', {
@@ -350,6 +342,7 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
     await page.getByTestId('nav-drive').click();
     await expect(page).toHaveURL(/\/drive/);
     await expect(page.getByTestId('nav-calendar-draft-dot')).toBeVisible();
+
     // Clicking Existing Sync from Unified Search opens its details, and clicking Edit protects Grid Quick Draft.
     const searchInput = page.getByTestId('header-search-input');
     await page.keyboard.press('ControlOrMeta+k');
@@ -363,10 +356,23 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
     await replaceCalendar.getByRole('button', { name: 'Resume draft' }).click();
     await expect(quickCreate).toBeVisible();
     await expect(quickCreate.getByLabel('Event title')).toHaveValue('Grid Quick Draft');
-    // Close quick-create cleanly without saving so the next checks start clean.
+
+    // Closing quick-create via Escape discards the draft and clears the Calendar rail dot.
     await quickCreate.getByLabel('Event title').press('Escape');
     await expect(quickCreate).toHaveCount(0);
     await expect(page.getByTestId('nav-calendar-draft-dot')).toHaveCount(0);
+  });
+
+  test('protects Contacts edit draft across Pillar switch, cross-item edit, and failed sign-out', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const books = await (await context.request.get(origin + '/api/v1/address-books')).json() as { items: { id: string }[] };
+    const bookID = books.items[0]!.id;
+    await post(context, origin, `/address-books/${bookID}/contacts`, {
+      first_name: 'Alice', last_name: 'Draft', details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'alice@example.test' }],
+    });
+    await post(context, origin, `/address-books/${bookID}/contacts`, {
+      first_name: 'Bob', last_name: 'Other', details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'bob@example.test' }],
+    });
 
     // Edit Alice, switch to Drive, open Bob via Unified Search, then click Edit -> confirm dialog protects Alice's draft.
     await page.goto('/contacts');
@@ -374,8 +380,10 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await page.getByLabel('First name').fill('Alice Edited');
     await page.getByTestId('nav-drive').click();
+    await expect(page).toHaveURL(/\/drive/);
     await expect(page.getByTestId('nav-contacts-draft-dot')).toBeVisible();
 
+    const searchInput = page.getByTestId('header-search-input');
     await page.keyboard.press('ControlOrMeta+k');
     await searchInput.fill('Bob Other');
     await page.getByTestId('header-search-dropdown').getByRole('option', { name: /Bob Other/ }).click();
@@ -389,16 +397,22 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
 
     // Failed sign-out keeps Alice's preserved draft and rail dot intact.
     await page.route('**/api/v1/auth/logout', (route) => route.fulfill({ status: 500, body: '{}' }));
+    const logoutFailed = page.waitForResponse((res) => res.url().includes('/api/v1/auth/logout') && res.status() === 500);
     const userMenu = await openUserMenu(page);
     await userMenu.getByRole('menuitem', { name: 'Sign out' }).click();
+    await logoutFailed;
     await expect(page.getByTestId('nav-contacts-draft-dot')).toBeVisible();
     await expect(page.getByLabel('First name')).toHaveValue('Alice Edited');
     await page.unroute('**/api/v1/auth/logout');
 
-    // Clean up Alice's draft.
+    // Discarding Alice's draft clears the Contacts rail dot.
     await page.getByRole('button', { name: 'Cancel', exact: true }).click();
     await page.getByTestId('discard-contact').getByRole('button', { name: 'Discard changes' }).click();
     await expect(page.getByTestId('nav-contacts-draft-dot')).toHaveCount(0);
+  });
+
+  test('blocks leaving Notes when a title-only rename fails to save', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
 
     // Notes title-only rename failure blocks leaving so the edited title is not lost.
     await page.goto('/notes');
