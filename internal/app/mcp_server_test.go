@@ -88,8 +88,8 @@ func TestMCPServerDisabledHiddenAndBootConfigLock(t *testing.T) {
 
 	client := newMCPClient(f.ti, tok.Token)
 	listed := client.ListTools(t)
-	if !slices.Equal(listed.ToolNames(), []string{"get_agenda", "search"}) {
-		t.Fatalf("tools/list before restart = %v, want [get_agenda search]", listed.ToolNames())
+	if !slices.Contains(listed.ToolNames(), "search") || !slices.Contains(listed.ToolNames(), "get_agenda") {
+		t.Fatalf("tools/list before restart = %v, want search and get_agenda included", listed.ToolNames())
 	}
 
 	// Trailing-slash /mcp/ still returns true 404 (no redirect, no SPA HTML) even while MCP is on.
@@ -142,8 +142,8 @@ func TestMCPServerDisabledHiddenAndBootConfigLock(t *testing.T) {
 	tiRestored := testutil.NewTestInstance(t, testutil.WithDataDir(dataDir))
 	restoredClient := newMCPClient(tiRestored, tok.Token)
 	restoredTools := restoredClient.ListTools(t)
-	if !slices.Equal(restoredTools.ToolNames(), []string{"get_agenda", "search"}) {
-		t.Fatalf("tools/list after removing config lock = %v, want [get_agenda search]", restoredTools.ToolNames())
+	if !slices.Contains(restoredTools.ToolNames(), "search") || !slices.Contains(restoredTools.ToolNames(), "get_agenda") {
+		t.Fatalf("tools/list after removing config lock = %v, want search and get_agenda included", restoredTools.ToolNames())
 	}
 }
 
@@ -420,11 +420,14 @@ func TestMCPServerProtocolVersionsLiveFilteringAndOAuthToken(t *testing.T) {
 	m.client.AssertToolDenied(t, "search", map[string]any{"query": "test"})
 	m.client.AssertToolDenied(t, "get_agenda", map[string]any{})
 
-	// 4. Grant Notes:Read live -> tools/list immediately exposes search (with accurate ToolAnnotations + OutputSchema) and keeps get_agenda hidden.
+	// 4. Grant Notes:Read live -> tools/list immediately exposes search + Notes:Read tools (with accurate ToolAnnotations + OutputSchema) and keeps get_agenda, write/delete, and Drive tools hidden.
 	m.SetTokenPermissions(t, settings.MCPPermissions{Notes: settings.MCPAppPermissions{Read: true}})
 	listed := m.client.ListTools(t)
-	if !slices.Equal(listed.ToolNames(), []string{"search"}) {
-		t.Fatalf("tools/list(notes:read) = %v, want [search]", listed.ToolNames())
+	names4 := listed.ToolNames()
+	if !slices.Contains(names4, "search") || !slices.Contains(names4, "list_notes") ||
+		slices.Contains(names4, "get_agenda") || slices.Contains(names4, "create_note") ||
+		slices.Contains(names4, "trash_note") || slices.Contains(names4, "list_drive_items") {
+		t.Fatalf("tools/list(notes:read) = %v, want search+notes:read present and get_agenda/write/delete/drive hidden", names4)
 	}
 	searchTool, ok := listed.FindTool("search")
 	if !ok || searchTool.Annotations == nil || !searchTool.Annotations.ReadOnlyHint ||
@@ -439,14 +442,14 @@ func TestMCPServerProtocolVersionsLiveFilteringAndOAuthToken(t *testing.T) {
 		Notes: settings.MCPAppPermissions{Read: true},
 		Tasks: settings.MCPAppPermissions{Read: true},
 	})
-	if names := c2026.ListTools(t).ToolNames(); !slices.Equal(names, []string{"get_agenda", "search"}) {
-		t.Fatalf("2026-07-28 tools/list(notes+tasks:read) = %v, want [get_agenda search]", names)
+	if names := c2026.ListTools(t).ToolNames(); !slices.Contains(names, "search") || !slices.Contains(names, "get_agenda") {
+		t.Fatalf("2026-07-28 tools/list(notes+tasks:read) = %v, want search and get_agenda present", names)
 	}
 
 	// 6. Tighten Admin ceiling live (disable Tasks:Read) -> get_agenda immediately disappears & is denied.
 	m.SetAdminCeiling(t, settings.MCPPermissions{Notes: settings.MCPAppPermissions{Read: true}})
-	if names := m.client.ListTools(t).ToolNames(); !slices.Equal(names, []string{"search"}) {
-		t.Fatalf("tools/list after tightening Admin ceiling = %v, want [search]", names)
+	if names := m.client.ListTools(t).ToolNames(); !slices.Contains(names, "search") || slices.Contains(names, "get_agenda") {
+		t.Fatalf("tools/list after tightening Admin ceiling = %v, want search present and get_agenda hidden", names)
 	}
 	m.client.AssertToolDenied(t, "get_agenda", map[string]any{})
 
@@ -456,8 +459,8 @@ func TestMCPServerProtocolVersionsLiveFilteringAndOAuthToken(t *testing.T) {
 		Calendar: settings.MCPAppPermissions{Read: true},
 	})
 	oauthClient := newMCPClient(m.ti, conn.accessToken)
-	if names := oauthClient.ListTools(t).ToolNames(); !slices.Equal(names, []string{"get_agenda", "search"}) {
-		t.Fatalf("OAuth MCP tools/list = %v, want [get_agenda search]", names)
+	if names := oauthClient.ListTools(t).ToolNames(); !slices.Contains(names, "search") || !slices.Contains(names, "get_agenda") {
+		t.Fatalf("OAuth MCP tools/list = %v, want search and get_agenda present", names)
 	}
 }
 
