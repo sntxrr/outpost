@@ -98,6 +98,12 @@ var labels = map[string]string{
 	"cli.keys_rotate":                "Changed the master key",
 	"cli.search_reindex":             "Rebuilt search from the command line",
 
+	// AI assistants (MCP).
+	"mcp.outbox_approved":  "Approved an AI-staged email",
+	"mcp.outbox_discarded": "Discarded an AI-staged email",
+	"mcp.outbox_edited":    "Opened an AI-staged email as a draft",
+	"mcp.outbox_queued":    "AI assistant staged an email for approval",
+
 	// Share links.
 	"share.created": "Made a share link",
 	"share.revoked": "Turned off a share link",

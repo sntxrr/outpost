@@ -72,6 +72,10 @@ func init() {
 			target:  mailOutboxIsolationTarget,
 			allowed: http.StatusOK,
 		},
+		{http.MethodPost, mailOutboxPath + "/{id}/approve"}: {
+			target:  mailPendingApprovalOutboxIsolationTarget,
+			allowed: http.StatusOK,
+		},
 		{http.MethodPost, mailOutboxPath + "/{id}/send-now"}: {
 			target:  mailOutboxIsolationTarget,
 			allowed: http.StatusOK,
@@ -157,6 +161,48 @@ func mailOutboxIsolationTarget(t *testing.T, f isolationFixture) isolationTarget
 			if got := decodeIsolation[mail.MailOutboxResource](t, body); got.DraftID != draft.id ||
 				got.Status != o.Status || got.DeliverAt != o.DeliverAt || got.ETag != o.ETag {
 				t.Fatalf("Alice's Outbox entry changed: %+v, was %+v", got, o)
+			}
+		},
+	}
+}
+
+func mailPendingApprovalOutboxIsolationTarget(t *testing.T, f isolationFixture) isolationTarget {
+	t.Helper()
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name":          "Alice MCP Mail",
+		"email":         "alice@example.test",
+		"imap_host":     "imap.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "alice@example.test",
+		"imap_password": "alice-secret-password",
+		"smtp_host":     "smtp.example.test",
+		"smtp_port":     465,
+		"smtp_security": "tls",
+	})
+	o, created, err := f.ti.Instance.Mail().StageMCPOutbox(t.Context(), mail.StageMCPOutboxInput{
+		WorkspaceID: f.alice.WorkspaceID,
+		UserID:      f.alice.ID,
+		AccountID:   acct.ID,
+		To:          []mail.MailAddress{{Address: "carol@example.test"}},
+		Subject:     "Alice's staged email",
+		BodyText:    "Pending approval body",
+		SourceKind:  mail.MCPSourceKindConnection,
+		SourceID:    "mcc_isolation_test",
+		SourceLabel: "Test Assistant",
+	})
+	if err != nil || !created {
+		t.Fatalf("StageMCPOutbox = (%+v, %v, %v)", o, created, err)
+	}
+	return isolationTarget{
+		id:      o.ID,
+		headers: map[string]string{"If-Match": o.ETag},
+		assertUnchanged: func(t *testing.T) {
+			t.Helper()
+			resp, body := doJSONReq(t, f.ti, http.MethodGet, mailOutboxPath+"/"+o.ID, nil, f.aliceCookie, nil)
+			assertAccountStatus(t, resp, body, http.StatusOK, "")
+			if got := decodeIsolation[mail.MailOutboxResource](t, body); got.Status != mail.OutboxPendingApproval || got.ETag != o.ETag {
+				t.Fatalf("Alice's pending_approval Outbox entry changed: %+v, was %+v", got, o)
 			}
 		},
 	}

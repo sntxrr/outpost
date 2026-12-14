@@ -222,7 +222,7 @@ const mailDraftShadowExclusionSQL = `NOT (
           OR EXISTS (
               SELECT 1 FROM mail_outbox mo
               WHERE mo.workspace_id = m.workspace_id
-                AND mo.status <> 'sent'
+                AND mo.status NOT IN ('sent', 'pending_approval')
                 AND (
                     (mo.remote_draft_account_id = m.mail_account_id AND mo.remote_draft_folder = f.imap_name AND mo.remote_draft_uid > 0 AND mo.remote_draft_uidvalidity = m.uidvalidity AND mo.remote_draft_uid = m.uid)
                     OR (m.message_id_header <> '' AND mo.remote_draft_account_id = m.mail_account_id AND mo.remote_draft_message_id = m.message_id_header AND (mo.remote_draft_uid = 0 OR mo.remote_draft_uidvalidity <> m.uidvalidity))
