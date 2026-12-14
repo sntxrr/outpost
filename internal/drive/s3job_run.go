@@ -48,6 +48,8 @@ func (s *Service) runS3Mutation(ctx context.Context, rc jobs.RunContext) error {
 	switch {
 	case errors.Is(err, ErrUnavailable):
 		permanent = false
+	case errors.Is(err, ErrActiveShareLinkBlocked):
+		failure = ErrActiveShareLinkBlocked
 	case errors.Is(err, ErrNotFound), errors.Is(err, ErrSourceChanged):
 		failure = errors.New("A source item changed during the operation")
 	case errors.Is(err, ErrNameTaken), errors.Is(err, ErrDestinationChanged):
@@ -79,6 +81,11 @@ func (s *Service) runS3Mutation(ctx context.Context, rc jobs.RunContext) error {
 
 func (s *Service) applyS3Job(ctx context.Context, rc jobs.RunContext, m *s3StorageBackend, payload *s3MutationPayload) error {
 	if !payload.Prepared {
+		if payload.EnforceShareLinkWall {
+			if err := s.checkS3PlansShareLinkWallTx(ctx, s.store.Queries().DB(), rc.Job.WorkspaceID, payload.Action, payload.Plans[payload.Next:]); err != nil {
+				return err
+			}
+		}
 		for i := range payload.Plans {
 			plan := &payload.Plans[i]
 			if err := m.snapshotS3Plan(ctx, plan, payload.Action); err != nil {
@@ -127,6 +134,11 @@ func (s *Service) applyS3Job(ctx context.Context, rc jobs.RunContext, m *s3Stora
 			}
 		case plan.Source != plan.Target:
 			if !plan.Published {
+				if payload.EnforceShareLinkWall {
+					if err := s.checkS3PlanShareLinkWallTx(ctx, s.store.Queries().DB(), rc.Job.WorkspaceID, payload.Action, *plan); err != nil {
+						return err
+					}
+				}
 				payload.CleanupPending = true
 				if err := checkpoint(); err != nil {
 					return err
@@ -148,11 +160,23 @@ func (s *Service) applyS3Job(ctx context.Context, rc jobs.RunContext, m *s3Stora
 				if err := s.indexS3Plan(ctx, rc.Job, *plan, entries, *payload); err != nil {
 					plan.Published = false
 					payload.CleanupPending = true
+					if errors.Is(err, ErrActiveShareLinkBlocked) && s.s3Deletable(ctx, m.target) {
+						if _, rbErr := m.rollbackS3Copy(context.WithoutCancel(ctx), *plan, rc.Job.ID); rbErr == nil {
+							payload.CleanupPending = false
+							_ = checkpoint()
+						}
+					}
 					return err
 				}
 			}
 			if payload.Action != S3Copy {
 				if err := m.deleteS3Plan(ctx, plan, rc.Job.ID, false, advance); err != nil {
+					return err
+				}
+			}
+		default:
+			if payload.EnforceShareLinkWall && !plan.Published {
+				if err := s.checkS3PlanShareLinkWallTx(ctx, s.store.Queries().DB(), rc.Job.WorkspaceID, payload.Action, *plan); err != nil {
 					return err
 				}
 			}
@@ -609,6 +633,11 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 	var embeddingsDirty bool
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		action := payload.Action
+		if payload.EnforceShareLinkWall {
+			if err := s.checkS3PlanShareLinkWallTx(ctx, q.DB(), workspaceID, action, plan); err != nil {
+				return err
+			}
+		}
 		switch {
 		case action == S3Purge || action == S3Empty:
 			row := sqlcgen.DriveTrashItem{WorkspaceID: workspaceID, ItemID: plan.ItemID}

@@ -269,6 +269,7 @@ func trashSize(ctx context.Context, item transferItem) (int64, error) {
 func (s *Service) Restore(ctx context.Context, workspaceID, itemID string) (MutationOutcome[RestoreResult], error) {
 	jobID, err := s.queueS3Mutation(ctx, workspaceID, s3MutationRequest{
 		Action: S3Restore, ItemIDs: []string{itemID},
+		EnforceShareLinkWall: HasShareLinkWriteWall(ctx),
 	})
 	if err != nil {
 		return MutationOutcome[RestoreResult]{}, err
@@ -306,11 +307,21 @@ func (s *Service) restoreLocal(ctx context.Context, workspaceID, itemID string) 
 		if err != nil {
 			return err
 		}
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", path.Dir(trash.OriginalPath), false); err != nil {
+				return err
+			}
+		}
 		dest, destPath, err := m.restoreParent(ctx, path.Dir(trash.OriginalPath))
 		if err != nil {
 			return err
 		}
 		defer dest.Close()
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", destPath, false); err != nil {
+				return err
+			}
+		}
 		for n := 0; ; n++ {
 			if err := ctx.Err(); err != nil {
 				return err

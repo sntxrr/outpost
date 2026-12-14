@@ -71,6 +71,7 @@ type SearchOptions struct {
 	FolderID           string
 	InTrash            bool
 	IncludeHidden      bool
+	ExcludeNoteFolders bool
 	Sort               string
 	Cursor             string
 	Limit              int
@@ -198,7 +199,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, opts SearchOpt
 			return err
 		}
 		if opts.FolderID != "" {
-			folder, err := findSearchScopeFolder(ctx, q, workspaceID, opts.FolderID, parsed.includeHidden)
+			folder, err := findDriveSearchScopeFolder(ctx, q, workspaceID, opts.FolderID, parsed.includeHidden, parsed.excludeNoteFolders)
 			if err != nil {
 				return err
 			}
@@ -263,7 +264,7 @@ func (s *Service) logDriveSearchEmbeddingsWarning(ctx context.Context, msg strin
 }
 
 func driveHybridCursorFingerprint(workspaceID string, opts SearchOptions, anyTags []string, sortBy string, indexID int64) string {
-	extra := make([]string, 0, 10+len(anyTags))
+	extra := make([]string, 0, 11+len(anyTags))
 	extra = append(extra,
 		"drive",
 		opts.Type,
@@ -272,6 +273,7 @@ func driveHybridCursorFingerprint(workspaceID string, opts SearchOptions, anyTag
 		opts.FolderID,
 		boolString(opts.InTrash),
 		boolString(opts.IncludeHidden),
+		boolString(opts.ExcludeNoteFolders),
 		sortBy,
 		strconv.FormatInt(indexID, 10),
 		strconv.Itoa(len(anyTags)),
@@ -300,7 +302,7 @@ func (s *Service) searchDriveHybrid(
 	// missing folder returns ErrNotFound without contacting the embedding service.
 	if opts.FolderID != "" {
 		if err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			_, err := findSearchScopeFolder(ctx, sqlcgen.New(tx), workspaceID, opts.FolderID, parsed.includeHidden)
+			_, err := findDriveSearchScopeFolder(ctx, sqlcgen.New(tx), workspaceID, opts.FolderID, parsed.includeHidden, parsed.excludeNoteFolders)
 			return err
 		}); err != nil {
 			return results, false, err
@@ -378,7 +380,7 @@ func (s *Service) searchDriveHybrid(
 			return err
 		}
 		if opts.FolderID != "" {
-			folder, err := findSearchScopeFolder(ctx, q, workspaceID, opts.FolderID, parsed.includeHidden)
+			folder, err := findDriveSearchScopeFolder(ctx, q, workspaceID, opts.FolderID, parsed.includeHidden, parsed.excludeNoteFolders)
 			if err != nil {
 				return err
 			}
@@ -752,6 +754,17 @@ func findSearchScopeFolder(ctx context.Context, q *sqlcgen.Queries, workspaceID,
 	return row, nil
 }
 
+func findDriveSearchScopeFolder(ctx context.Context, q *sqlcgen.Queries, workspaceID, folderID string, includeHidden, excludeNoteFolders bool) (sqlcgen.DriveItem, error) {
+	row, err := findSearchScopeFolder(ctx, q, workspaceID, folderID, includeHidden)
+	if err != nil {
+		return sqlcgen.DriveItem{}, err
+	}
+	if excludeNoteFolders && IsNoteFolderPath(row.RelPath) {
+		return sqlcgen.DriveItem{}, ErrNotFound
+	}
+	return row, nil
+}
+
 func buildDriveSearchFromWhere(workspaceID, matchExpr string, parsed parsedSearchQuery, nowUnix int64, driveTagsEnabled bool) (string, []any) {
 	var b strings.Builder
 	args := make([]any, 0, 16)
@@ -824,6 +837,9 @@ const driveNoteFolderMarkdownSQL = `(
 )`
 
 func appendDriveSearchFilterClauses(b *strings.Builder, args []any, parsed parsedSearchQuery, pathExpr, kindCol string, driveTagsEnabled bool) []any {
+	if parsed.excludeNoteFolders {
+		b.WriteString(" AND " + pathExpr + " <> 'Notes' AND (" + pathExpr + " < 'Notes/' OR " + pathExpr + " >= 'Notes0')")
+	}
 	if parsed.onlyStarred {
 		b.WriteString(" AND ds.item_id IS NOT NULL")
 	}
