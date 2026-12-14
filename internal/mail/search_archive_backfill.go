@@ -491,6 +491,14 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 	cfg := s.searchArchiveBackfillConfig()
 	sliceStart := s.clock.Now()
 	batchesInSlice := 0
+	sliceMadeProgress := false
+
+	deferSlice := func(delay time.Duration, stillWaiting func() bool) error {
+		if sliceMadeProgress {
+			return jobs.DeferWithProgress(delay, stillWaiting)
+		}
+		return jobs.Defer(delay, stillWaiting)
+	}
 
 	var progress searchArchiveBackfillAdminProgress
 	if len(rc.Job.Progress) > 0 {
@@ -525,7 +533,7 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 				}
 				return nil
 			}
-			return jobs.Defer(deferDelay, nil)
+			return deferSlice(deferDelay, nil)
 		}
 
 		ordered := rotateArchiveAccounts(accounts, progress.LastAccountID)
@@ -572,6 +580,7 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 			progress.LastAccountID = acct.ID
 			if res.madeProgress {
 				madeProgress = true
+				sliceMadeProgress = true
 				batchesInSlice++
 				if cfg.onSlice != nil {
 					cfg.onSlice(progress)
@@ -595,17 +604,17 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 		}
 
 		if sliceExceeded {
-			return jobs.Defer(cfg.deferDelay, nil)
+			return deferSlice(cfg.deferDelay, nil)
 		}
 		if anyYielded {
 			yieldedIDs := yieldedAccountIDs
-			return jobs.Defer(cfg.deferDelay, func() bool {
+			return deferSlice(cfg.deferDelay, func() bool {
 				return s.allCommandSlotsBusy(yieldedIDs)
 			})
 		}
 		if transientErr != nil {
-			if madeProgress {
-				return jobs.Defer(cfg.deferDelay, nil)
+			if sliceMadeProgress {
+				return jobs.DeferWithProgress(cfg.deferDelay, nil)
 			}
 			return transientErr
 		}
@@ -613,10 +622,10 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 			continue
 		}
 		if anyRunning {
-			return jobs.Defer(cfg.deferDelay, nil)
+			return deferSlice(cfg.deferDelay, nil)
 		}
 		if anyPaused {
-			return jobs.Defer(nextUTCMidnightDelay(s.clock.Now(), cfg.deferDelay), nil)
+			return deferSlice(nextUTCMidnightDelay(s.clock.Now(), cfg.deferDelay), nil)
 		}
 
 		completed, deferDelay, err := s.tryCompleteSearchArchiveBackfill(ctx, rc, progress, cfg.deferDelay)
@@ -630,7 +639,7 @@ func (s *Service) runSearchArchiveBackfillJob(ctx context.Context, rc jobs.RunCo
 			}
 			return nil
 		}
-		return jobs.Defer(deferDelay, nil)
+		return deferSlice(deferDelay, nil)
 	}
 }
 
@@ -1000,6 +1009,13 @@ func (s *Service) runSearchArchiveBackfillAccountBatch(
 	)
 	if commitErr != nil {
 		return archiveAccountBatchResult{}, commitErr
+	}
+	// Only treat a batch as forward progress when it extracted messages,
+	// advanced the cursor, or completed the account. Metadata-only commits
+	// (such as recording daily_bytes_used on an aborted yield or transitioning
+	// directly to paused with zero messages processed) must not reset retry attempts.
+	if len(updates) == 0 && prefixEnd < 0 && nextStatus != SearchArchiveStatusCompleted {
+		res.madeProgress = false
 	}
 	// If the account hit its daily budget on this batch, pause cleanly without
 	// propagating any aborted-fetch error into job retries.

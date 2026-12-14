@@ -766,7 +766,7 @@ func (s *Service) handleDrainDirtyJob(ctx context.Context, rc jobs.RunContext) e
 		if outcome.embedded+outcome.skipped+outcome.requeued == 0 && outcome.failed > 0 {
 			return errors.New("embeddings dirty batch failed with no completed items")
 		}
-		return jobs.Defer(s.deferDelay, func() bool { return false })
+		return jobs.DeferWithProgress(s.deferDelay, func() bool { return false })
 	}
 	return nil
 }
