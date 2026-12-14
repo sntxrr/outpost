@@ -11016,8 +11016,8 @@
             "type": "string"
           },
           "status": {
+            "description": "Outbox status (queued, sending, sent, failed, or pending_approval for MCP-staged messages awaiting browser approval).",
             "enum": [
-              "pending_approval",
               "queued",
               "sending",
               "sent",
@@ -61676,6 +61676,16 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent)."
+          },
           "302": {
             "description": "Browser redirect",
             "headers": {
@@ -61760,6 +61770,122 @@
           }
         },
         "summary": "Authorize a first-party or MCP public client",
+        "tags": [
+          "OAuth"
+        ]
+      },
+      "post": {
+        "deprecated": true,
+        "operationId": "oauthAuthorizeDecision",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "properties": {
+                  "approval": {
+                    "type": "string"
+                  },
+                  "decision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "approval",
+                  "decision"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "302": {
+            "description": "Browser redirect",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request rejected"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request rejected"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          }
+        },
+        "summary": "Approve or deny an OAuth consent request (deprecated; replaced by POST /api/v1/oauth/consent/{id})",
         "tags": [
           "OAuth"
         ]

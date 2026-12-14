@@ -45,7 +45,17 @@ func registerAuthProtocolOperations(api huma.API) {
 			authQuery("state", "Client-generated value echoed in the redirect.", false),
 		},
 		Responses: map[string]*huma.Response{
+			"200": {Description: "Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent).", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
 			"302": redirect, "400": oauthError, "429": oauthError, "503": oauthError, "500": oauthError,
+		},
+	})
+	oas.AddOperation(&huma.Operation{
+		OperationID: "oauthAuthorizeDecision", Method: http.MethodPost, Path: auth.OAuthAuthorizePath, Tags: []string{"OAuth"},
+		Deprecated:  true,
+		Summary:     "Approve or deny an OAuth consent request (deprecated; replaced by POST /api/v1/oauth/consent/{id})",
+		RequestBody: oauthFormSchema([]string{"approval", "decision"}, "approval", "decision"),
+		Responses: map[string]*huma.Response{
+			"302": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError,
 		},
 	})
 	oas.AddOperation(&huma.Operation{

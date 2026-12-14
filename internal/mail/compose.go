@@ -159,7 +159,10 @@ type MailOutboxResource struct {
 	Subject            string   `json:"subject"`
 	Snippet            string   `json:"snippet,omitempty" doc:"Short plain-text preview of the message body."`
 	Recipients         []string `json:"recipients" doc:"Every address the message goes to, Bcc included."`
-	Status             string   `json:"status" enum:"pending_approval,queued,sending,sent,failed"`
+	// Keep the v1.0.0 OpenAPI enum values unchanged so oasdiff stays
+	// backward-compatible for strict 1.x clients; MCP-staged entries also emit
+	// "pending_approval" (documented below and handled by the web UI).
+	Status             string   `json:"status" enum:"queued,sending,sent,failed" doc:"Outbox status (queued, sending, sent, failed, or pending_approval for MCP-staged messages awaiting browser approval)."`
 	Attempts           int64    `json:"attempts"`
 	LastError          string   `json:"last_error,omitempty"`
 	DeliverAt          string   `json:"deliver_at"`
