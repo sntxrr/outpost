@@ -155,7 +155,7 @@ func TestReceivingMiddlewareFilteringStampingAndPermissionDenied(t *testing.T) {
 		t.Fatalf("server/discover(2026-07-28) error = %#v", discResp["error"])
 	}
 
-	// 3. tools/list with Notes:Read only hides get_agenda and test_notes_write, shows only search.
+	// 3. tools/list with Notes:Read only hides get_agenda and test_notes_write, shows search (and Notes:Read tools).
 	readNotesOnly := auth.MCPGrant{
 		Effective: auth.MCPPermissions{Notes: auth.MCPAppPermissions{Read: true}},
 	}
@@ -169,8 +169,15 @@ func TestReceivingMiddlewareFilteringStampingAndPermissionDenied(t *testing.T) {
 		t.Fatalf("tools/list status = %d, want 200", code)
 	}
 	toolsList := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(toolsList) != 1 || toolsList[0].(map[string]any)["name"] != "search" {
-		t.Fatalf("tools/list(notes:read) = %#v, want only [search]", toolsList)
+	listedNames := make(map[string]bool, len(toolsList))
+	for _, rawTool := range toolsList {
+		name, _ := rawTool.(map[string]any)["name"].(string)
+		listedNames[name] = true
+	}
+	if !listedNames["search"] || !listedNames["list_notes"] || !listedNames["get_note"] ||
+		listedNames["get_agenda"] || listedNames["test_notes_write"] ||
+		listedNames["create_note"] || listedNames["trash_note"] || listedNames["list_drive_items"] {
+		t.Fatalf("tools/list(notes:read) = %v, want search+notes:read present and write/delete/other-app tools hidden", listedNames)
 	}
 
 	// 4. Calling disallowed test_notes_write returns CallToolResult{IsError: true}
