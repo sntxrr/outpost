@@ -743,7 +743,7 @@ func handleCreateDriveFolder(ctx context.Context, deps Dependencies, in CreateDr
 		return nil, DriveItemWriteOutput{}, mapDriveToolError(err)
 	}
 
-	tags, explicitTags, contentTags := nonNilStrings(created.Tags), nonNilStrings(created.ExplicitTags), nonNilStrings(created.ContentTags)
+	tags, explicitTags, contentTags := driveNonNilStrings(created.Tags), driveNonNilStrings(created.ExplicitTags), driveNonNilStrings(created.ContentTags)
 	if len(in.Tags) > 0 {
 		tagRes, terr := svc.SetItemTags(writeCtx, principal.WorkspaceID, created.ID, in.Tags, false, authorize)
 		if terr != nil {
@@ -756,9 +756,9 @@ func handleCreateDriveFolder(ctx context.Context, deps Dependencies, in CreateDr
 			}
 			return nil, DriveItemWriteOutput{}, NewToolInputErrorf("folder created (id=%s) but failed to apply tags: %s", created.ID, safeErrorSummary(terr))
 		}
-		tags = nonNilStrings(tagRes.Tags)
-		explicitTags = nonNilStrings(tagRes.ExplicitTags)
-		contentTags = nonNilStrings(tagRes.ContentTags)
+		tags = driveNonNilStrings(tagRes.Tags)
+		explicitTags = driveNonNilStrings(tagRes.ExplicitTags)
+		contentTags = driveNonNilStrings(tagRes.ContentTags)
 	}
 
 	return nil, DriveItemWriteOutput{
@@ -830,7 +830,7 @@ func handleCreateDriveTextFile(ctx context.Context, deps Dependencies, in Create
 		return nil, DriveFileWriteOutput{}, mapDriveToolError(err)
 	}
 
-	tags, explicitTags, contentTags := nonNilStrings(res.Tags), nonNilStrings(res.ExplicitTags), nonNilStrings(res.ContentTags)
+	tags, explicitTags, contentTags := driveNonNilStrings(res.Tags), driveNonNilStrings(res.ExplicitTags), driveNonNilStrings(res.ContentTags)
 	if len(in.Tags) > 0 {
 		tagRes, terr := svc.SetItemTags(writeCtx, principal.WorkspaceID, res.ID, in.Tags, false, authorize)
 		if terr != nil {
@@ -843,9 +843,9 @@ func handleCreateDriveTextFile(ctx context.Context, deps Dependencies, in Create
 			}
 			return nil, DriveFileWriteOutput{}, NewToolInputErrorf("file created (id=%s) but failed to apply tags: %s", res.ID, safeErrorSummary(terr))
 		}
-		tags = nonNilStrings(tagRes.Tags)
-		explicitTags = nonNilStrings(tagRes.ExplicitTags)
-		contentTags = nonNilStrings(tagRes.ContentTags)
+		tags = driveNonNilStrings(tagRes.Tags)
+		explicitTags = driveNonNilStrings(tagRes.ExplicitTags)
+		contentTags = driveNonNilStrings(tagRes.ContentTags)
 	}
 
 	return nil, DriveFileWriteOutput{
@@ -889,9 +889,9 @@ func handleSetDriveItemTags(ctx context.Context, deps Dependencies, in SetDriveI
 	}
 	return nil, SetDriveItemTagsOutput{
 		ID:           itemID,
-		Tags:         nonNilStrings(res.Tags),
-		ExplicitTags: nonNilStrings(res.ExplicitTags),
-		ContentTags:  nonNilStrings(res.ContentTags),
+		Tags:         driveNonNilStrings(res.Tags),
+		ExplicitTags: driveNonNilStrings(res.ExplicitTags),
+		ContentTags:  driveNonNilStrings(res.ContentTags),
 	}, nil
 }
 
@@ -1180,7 +1180,7 @@ func shapeMCPDriveItem(item drive.Item) MCPDriveItem {
 		SizeBytes:     item.SizeBytes,
 		ModifiedAt:    item.ModifiedAt,
 		Starred:       item.Starred,
-		Tags:          nonNilStrings(item.Tags),
+		Tags:          driveNonNilStrings(item.Tags),
 		ItemCount:     item.ItemCount,
 		HasSubfolders: item.HasSubfolders,
 	}
@@ -1196,13 +1196,13 @@ func baseReadDriveFileOutput(item drive.Item) ReadDriveFileOutput {
 		SizeBytes:    item.SizeBytes,
 		ModifiedAt:   item.ModifiedAt,
 		Starred:      item.Starred,
-		Tags:         nonNilStrings(item.Tags),
-		ExplicitTags: nonNilStrings(item.ExplicitTags),
-		ContentTags:  nonNilStrings(item.ContentTags),
+		Tags:         driveNonNilStrings(item.Tags),
+		ExplicitTags: driveNonNilStrings(item.ExplicitTags),
+		ContentTags:  driveNonNilStrings(item.ContentTags),
 	}
 }
 
-func nonNilStrings(in []string) []string {
+func driveNonNilStrings(in []string) []string {
 	if in == nil {
 		return []string{}
 	}
