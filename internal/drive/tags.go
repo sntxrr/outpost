@@ -718,6 +718,11 @@ func (s *Service) SetItemTags(
 		if inNoteFolder {
 			return ErrNoteFolderMarkdown
 		}
+		if HasShareLinkWriteWall(ctx) {
+			if err := s.checkShareLinkWriteWallTx(ctx, q.DB(), workspaceID, row.ID, row.RelPath, false); err != nil {
+				return err
+			}
+		}
 		changed, err := s.replaceDriveItemTagsBySourceTx(ctx, q, workspaceID, row.ID, DriveTagSourceExplicit, normalized, nowStr)
 		if err != nil {
 			return err
@@ -818,6 +823,11 @@ func (s *Service) BulkUpdateItemTags(
 			if inNoteFolder {
 				skipped = append(skipped, row.ID)
 				continue
+			}
+			if HasShareLinkWriteWall(ctx) {
+				if err := s.checkShareLinkWriteWallTx(ctx, q.DB(), workspaceID, row.ID, row.RelPath, false); err != nil {
+					return err
+				}
 			}
 			eligible = append(eligible, row)
 		}
