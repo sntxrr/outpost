@@ -1,5 +1,5 @@
 import { useLocation } from '@tanstack/react-router';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { keyboardLayout, refreshKeyboardLayout } from './keyboard-layout';
 export { keyboardLayout } from './keyboard-layout';
 import {
@@ -16,8 +16,6 @@ import {
   type ShortcutDefinition,
   type ShortcutScope,
 } from './registry';
-
-const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export const TEXT_ENTRY_TARGET_SELECTOR =
   'input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"]), ' +
@@ -278,11 +276,11 @@ function onGlobalKeyDown(event: KeyboardEvent) {
  */
 export function useShortcutCardGuard(active: boolean, onSafeAction: (action: ShortcutActionId) => void) {
   const onSafeActionRef = useRef(onSafeAction);
-  useIsomorphicLayoutEffect(() => {
+  useLayoutEffect(() => {
     onSafeActionRef.current = onSafeAction;
   }, [onSafeAction]);
 
-  useIsomorphicLayoutEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
     const guard: ShortcutGuard = {
       blockedActions: destructiveShortcutActions,
@@ -334,7 +332,7 @@ export function useShortcuts(
   // one that mounts later (the toast host's Undo key, for example).
   const [order] = useState(() => ++nextOrder + (options?.priority ? 1e9 : 0));
   const onActionRef = useRef(onAction);
-  useIsomorphicLayoutEffect(() => {
+  useLayoutEffect(() => {
     onActionRef.current = onAction;
   }, [onAction]);
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -352,7 +350,7 @@ export function useShortcuts(
     [definitions],
   );
 
-  useIsomorphicLayoutEffect(() => {
+  useLayoutEffect(() => {
     if (paused) return;
     const wasEmpty = globalCoordinator.size === 0;
     const unregister = globalCoordinator.register({

@@ -508,7 +508,7 @@ test.describe('contextual ? shortcuts card', () => {
     await expect(card).toHaveCount(0);
 
     // On Calendar, the card shows only Calendar + Global/Navigation; safe view switching fires and closes it.
-    await expect(page.getByRole('button', { name: 'Today', exact: true })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Calendar period' }).getByRole('button', { name: 'Today', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'New event', exact: true })).toBeEnabled();
     await page.keyboard.press('?');
     await expect(card).toBeVisible();
