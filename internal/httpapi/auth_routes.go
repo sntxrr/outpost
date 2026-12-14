@@ -971,6 +971,9 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 	var modelSwitchErr *settings.ModelSwitchConfirmationError
 	var licenseErr *settings.LicenseAcceptanceError
 	var downloadBusy *embeddings.ModelDownloadInProgressError
+	var mcpDisableErr *settings.MCPDisableConfirmationError
+	var mcpPurgeErr *settings.MCPPurgeConfirmationError
+	var mcpTokensDisableErr *settings.MCPAccessTokensDisableConfirmationError
 	switch {
 	case errors.Is(err, settings.ErrIfMatchRequired):
 		p = NewProblem(http.StatusPreconditionRequired, "precondition_required", err.Error())
@@ -983,6 +986,22 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 		p = NewProblem(http.StatusConflict, "model_switch_confirmation_required", modelSwitchErr.Error()).
 			WithExtension("current_model", modelSwitchErr.CurrentModel).
 			WithExtension("target_model", modelSwitchErr.TargetModel)
+	case errors.As(err, &mcpDisableErr):
+		p = NewProblem(http.StatusConflict, "mcp_disable_confirmation_required", mcpDisableErr.Error()).
+			WithExtension("active_connections", mcpDisableErr.Counts.ActiveConnections).
+			WithExtension("active_access_tokens", mcpDisableErr.Counts.ActiveAccessTokens).
+			WithExtension("enabled_users", mcpDisableErr.Counts.EnabledUsers).
+			WithExtension("affected_users", mcpDisableErr.Counts.AffectedUsers)
+	case errors.As(err, &mcpPurgeErr):
+		p = NewProblem(http.StatusConflict, "mcp_purge_confirmation_required", mcpPurgeErr.Error()).
+			WithExtension("active_connections", mcpPurgeErr.Counts.ActiveConnections).
+			WithExtension("active_access_tokens", mcpPurgeErr.Counts.ActiveAccessTokens).
+			WithExtension("enabled_users", mcpPurgeErr.Counts.EnabledUsers).
+			WithExtension("affected_users", mcpPurgeErr.Counts.AffectedUsers)
+	case errors.As(err, &mcpTokensDisableErr):
+		p = NewProblem(http.StatusConflict, "mcp_access_tokens_disable_confirmation_required", mcpTokensDisableErr.Error()).
+			WithExtension("active_access_tokens", mcpTokensDisableErr.ActiveAccessTokens).
+			WithExtension("affected_users", mcpTokensDisableErr.AffectedUsers)
 	case errors.As(err, &licenseErr):
 		p = NewProblem(http.StatusBadRequest, "license_acceptance_required", licenseErr.Error()).
 			WithExtension("model_id", licenseErr.ModelID).

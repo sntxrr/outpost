@@ -1381,6 +1381,14 @@ func checkPublicURLAndProxy(cfg *config.Config, loadKeyPairFn func(certFile, key
 	}
 
 	if cfg.IsHTTPS() && !hasTrustedProxies {
+		if cfg.MCP.Enabled {
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https:// while MCP is enabled, but neither direct TLS nor OUTPOST_TRUSTED_PROXIES is configured, so /mcp and MCP OAuth token requests will be rejected", cfg.PublicURL),
+				Fix:     "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (for example 127.0.0.1 or the Docker bridge subnet) and forward X-Forwarded-Proto: https, or configure tls.cert_file and tls.key_file for direct HTTPS.",
+			}
+		}
 		// Pages still load through a TLS-terminating proxy, but every request
 		// appears to come from the proxy, so rate limits and the audit log
 		// see one address.
@@ -1393,6 +1401,14 @@ func checkPublicURLAndProxy(cfg *config.Config, loadKeyPairFn func(certFile, key
 	}
 
 	if cfg.IsNonLoopbackHTTP() {
+		if cfg.MCP.Enabled {
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses insecure http:// on a non-loopback host while MCP is enabled; /mcp and MCP OAuth token exchanges require verified HTTPS off-loopback", cfg.PublicURL),
+				Fix:     "Serve Outpost over HTTPS behind a reverse proxy (with OUTPOST_TRUSTED_PROXIES) or direct TLS, and set OUTPOST_PUBLIC_URL to https://.",
+			}
+		}
 		return Check{
 			ID:      id,
 			Status:  StatusWarning,

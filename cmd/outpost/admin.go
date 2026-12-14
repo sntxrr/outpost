@@ -14,6 +14,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/settings"
 )
 
 func init() {
@@ -23,6 +24,7 @@ func init() {
 			"outpost admin enable-hybrid [--config outpost.toml]",
 			"outpost admin reset-password [--config outpost.toml] --user <email or username> < password-file",
 			"outpost admin disable-totp [--config outpost.toml] --user <email or username>",
+			"outpost admin purge-mcp [--config outpost.toml] [--confirm]",
 		},
 		run: runAdmin,
 	})
@@ -30,11 +32,11 @@ func init() {
 
 func runAdmin(cli cliContext, args []string) error {
 	if len(args) == 0 {
-		return errors.New("expected admin enable-hybrid, reset-password, or disable-totp")
+		return errors.New("expected admin enable-hybrid, reset-password, disable-totp, or purge-mcp")
 	}
 	subcommand := args[0]
 	switch subcommand {
-	case "enable-hybrid", "reset-password", "disable-totp":
+	case "enable-hybrid", "reset-password", "disable-totp", "purge-mcp":
 	default:
 		return fmt.Errorf("unknown admin command %q", subcommand)
 	}
@@ -42,8 +44,12 @@ func runAdmin(cli cliContext, args []string) error {
 	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", "", "Path to optional outpost.toml configuration file")
 	var user *string
-	if subcommand != "enable-hybrid" {
+	var confirm *bool
+	switch subcommand {
+	case "reset-password", "disable-totp":
 		user = flags.String("user", "", "Admin email or username")
+	case "purge-mcp":
+		confirm = flags.Bool("confirm", false, "Permanently revoke all MCP Connections, MCP Access Tokens, and pending approvals/codes")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -100,6 +106,31 @@ func runAdmin(cli cliContext, args []string) error {
 		}
 	case "disable-totp":
 		err = auth.DisableAdminTOTPOffline(ctx, store, clk, *user)
+	case "purge-mcp":
+		if !*confirm {
+			counts, countErr := settings.CountMCPOffline(ctx, store)
+			if countErr != nil {
+				return countErr
+			}
+			if _, printErr := fmt.Fprintf(cli.stdout, "Active MCP Connections: %d\nActive MCP Access Tokens: %d\nAffected Users: %d\n",
+				counts.ActiveConnections, counts.ActiveAccessTokens, counts.AffectedUsers); printErr != nil {
+				return printErr
+			}
+			return errors.New("purging MCP permanently revokes all MCP Connections, MCP Access Tokens, pending approvals/codes, dynamically registered MCP clients, and User MCP opt-ins on this Instance; re-run with --confirm to proceed")
+		}
+		summary, purgeErr := settings.PurgeMCPOffline(ctx, store, clk)
+		if purgeErr != nil {
+			return purgeErr
+		}
+		if _, err = fmt.Fprintf(cli.stdout, "Purged MCP on this Instance: revoked %d MCP Connections, %d MCP Access Tokens, affecting %d Users (cleared %d pending approvals and %d pending authorization codes; pending Mail Outbox items preserved).\n",
+			summary.RevokedConnections, summary.RevokedAccessTokens, summary.AffectedUsers, summary.PendingApprovalsCleared, summary.PendingCodesCleared); err != nil {
+			return err
+		}
+		if prov := cfg.MCPProvenance(); prov.Enabled.Locked && cfg.MCP.Enabled {
+			_, err = fmt.Fprintln(cli.stdout, "Note: [mcp] enabled is currently locked to true by environment or outpost.toml; remove or set it to false before restarting Outpost so MCP stays off.")
+			return err
+		}
+		return nil
 	}
 	if err != nil {
 		return err

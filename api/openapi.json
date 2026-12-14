@@ -7654,6 +7654,443 @@
         },
         "type": "object"
       },
+      "MCPActiveCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "active_access_tokens": {
+            "description": "Active MCP Access Tokens across all Users on the Instance.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "active_connections": {
+            "description": "Active OAuth MCP Connections across all Users on the Instance.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "affected_users": {
+            "description": "Distinct Users with MCP enabled or at least one active MCP Connection or MCP Access Token.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "enabled_users": {
+            "description": "Users who currently have MCP enabled on their Workspace.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_connections",
+          "active_access_tokens",
+          "enabled_users",
+          "affected_users"
+        ],
+        "type": "object"
+      },
+      "MCPAdminPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "access_tokens_enabled": {
+            "description": "Enable or disable static MCP Access Tokens. Turning off requires confirm_disable_access_tokens=true (or POST /api/v1/admin/ai/mcp/access-tokens/disable).",
+            "type": "boolean"
+          },
+          "ceiling": {
+            "$ref": "#/components/schemas/MCPPermissions",
+            "description": "Updated 6-App x Tier Instance permission ceiling."
+          },
+          "cimd_allowlist": {
+            "description": "Replacement CIMD metadata allowlist (normalized HTTPS hosts/origins or exact metadata URLs).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cimd_mode": {
+            "description": "CIMD onboarding mode (off or allowlisted).",
+            "enum": [
+              "off",
+              "allowlisted"
+            ],
+            "type": "string"
+          },
+          "confirm_disable": {
+            "description": "Must be true when setting enabled=false to confirm hard-deleting all MCP credentials and pending approvals/codes.",
+            "type": "boolean"
+          },
+          "confirm_disable_access_tokens": {
+            "description": "Must be true when setting access_tokens_enabled=false to confirm revoking all active MCP Access Tokens.",
+            "type": "boolean"
+          },
+          "dcr_mode": {
+            "description": "DCR onboarding mode (off or allowlisted).",
+            "enum": [
+              "off",
+              "allowlisted"
+            ],
+            "type": "string"
+          },
+          "enabled": {
+            "description": "Turn Instance MCP on or off. Turning off requires confirm_disable=true (or POST /api/v1/admin/ai/mcp/disable).",
+            "type": "boolean"
+          },
+          "max_tier": {
+            "description": "Optional Instance max_tier cap (empty string clears cap, or none, read, write, delete, send).",
+            "maxLength": 16,
+            "type": "string"
+          },
+          "redirect_host_allowlist": {
+            "description": "Replacement Allowed web apps HTTPS redirect-host allowlist.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "restore_default_cimd_allowlist": {
+            "description": "Restore the CIMD metadata allowlist to Outpost's seeded defaults.",
+            "type": "boolean"
+          },
+          "restore_default_redirect_host_allowlist": {
+            "description": "Restore the Allowed web apps redirect-host allowlist to Outpost's seeded defaults.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "MCPAdminResource": {
+        "additionalProperties": false,
+        "properties": {
+          "access_tokens_enabled": {
+            "description": "Whether static MCP Access Tokens (op_mcp_...) are permitted while MCP is on (default true).",
+            "type": "boolean"
+          },
+          "ceiling": {
+            "$ref": "#/components/schemas/MCPPermissions",
+            "description": "Effective Instance-wide 6-App x Tier permission ceiling after applying [mcp] allow_mail_send and [mcp] max_tier locks."
+          },
+          "ceiling_empty": {
+            "description": "True when every App and tier in the effective ceiling is off.",
+            "type": "boolean"
+          },
+          "cimd_allowlist": {
+            "description": "Editable CIMD metadata allowlist (normalized HTTPS origins or exact metadata URLs).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "cimd_mode": {
+            "description": "Client ID Metadata Documents onboarding mode (default allowlisted).",
+            "enum": [
+              "off",
+              "allowlisted"
+            ],
+            "type": "string"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/MCPActiveCounts",
+            "description": "Live active MCP Connection, MCP Access Token, and affected User counts."
+          },
+          "db_enabled": {
+            "description": "Whether SQLite currently stores mcp.enabled=true (differs from enabled when overridden by OUTPOST_MCP_ENABLED or outpost.toml).",
+            "type": "boolean"
+          },
+          "dcr_mode": {
+            "description": "Dynamic Client Registration onboarding mode (default off).",
+            "enum": [
+              "off",
+              "allowlisted"
+            ],
+            "type": "string"
+          },
+          "default_cimd_allowlist": {
+            "description": "Seeded default CIMD metadata allowlist used by restore defaults.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "default_redirect_host_allowlist": {
+            "description": "Seeded default Allowed web apps redirect-host allowlist used by restore defaults.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Effective Instance-wide MCP enabled state.",
+            "type": "boolean"
+          },
+          "https_proxy_warning": {
+            "description": "True when OUTPOST_PUBLIC_URL uses https:// without direct TLS or configured OUTPOST_TRUSTED_PROXIES.",
+            "type": "boolean"
+          },
+          "https_proxy_warning_message": {
+            "description": "Plain-English reverse-proxy HTTPS diagnostic message when https_proxy_warning is true.",
+            "type": "string"
+          },
+          "loopback_redirects_allowed": {
+            "description": "True when CIMD or DCR is enabled; loopback redirects (127.0.0.1, [::1], localhost) are allowed automatically.",
+            "type": "boolean"
+          },
+          "managed_fields": {
+            "description": "Field names currently locked by OUTPOST_MCP_* environment variables or outpost.toml.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "max_tier": {
+            "description": "Effective [mcp] max_tier cap (empty for no cap, or none, read, write, delete, send).",
+            "type": "string"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/MCPConfigProvenance",
+            "description": "Per-field configuration provenance and Managed-by-config lock state for [mcp] settings."
+          },
+          "redirect_host_allowlist": {
+            "description": "Editable Allowed web apps HTTPS redirect-host allowlist.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "db_enabled",
+          "access_tokens_enabled",
+          "ceiling",
+          "ceiling_empty",
+          "max_tier",
+          "cimd_mode",
+          "dcr_mode",
+          "cimd_allowlist",
+          "redirect_host_allowlist",
+          "default_cimd_allowlist",
+          "default_redirect_host_allowlist",
+          "loopback_redirects_allowed",
+          "provenance",
+          "managed_fields",
+          "counts",
+          "https_proxy_warning"
+        ],
+        "type": "object"
+      },
+      "MCPAppPermissions": {
+        "additionalProperties": false,
+        "properties": {
+          "delete": {
+            "type": "boolean"
+          },
+          "read": {
+            "type": "boolean"
+          },
+          "write": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "read",
+          "write",
+          "delete"
+        ],
+        "type": "object"
+      },
+      "MCPConfigProvenance": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_mail_send": {
+            "$ref": "#/components/schemas/MCPFieldProvenance"
+          },
+          "enabled": {
+            "$ref": "#/components/schemas/MCPFieldProvenance"
+          },
+          "max_tier": {
+            "$ref": "#/components/schemas/MCPFieldProvenance"
+          }
+        },
+        "required": [
+          "enabled",
+          "allow_mail_send",
+          "max_tier"
+        ],
+        "type": "object"
+      },
+      "MCPConfirmRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "description": "Must be true to execute the destructive revocation and deletion. Omit or pass false to inspect live counts.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "MCPDisableAccessTokensResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revoked_access_tokens": {
+            "description": "Number of MCP Access Tokens revoked and deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/MCPAdminResource",
+            "description": "Updated Admin MCP settings with access_tokens_enabled=false."
+          }
+        },
+        "required": [
+          "settings",
+          "revoked_access_tokens"
+        ],
+        "type": "object"
+      },
+      "MCPDisableResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "purged": {
+            "$ref": "#/components/schemas/MCPPurgeSummary",
+            "description": "Counts of MCP credentials and pending OAuth state hard-deleted by this operation."
+          },
+          "settings": {
+            "$ref": "#/components/schemas/MCPAdminResource",
+            "description": "Updated Admin MCP settings after disable/purge."
+          }
+        },
+        "required": [
+          "settings",
+          "purged"
+        ],
+        "type": "object"
+      },
+      "MCPFieldProvenance": {
+        "additionalProperties": false,
+        "properties": {
+          "locked": {
+            "type": "boolean"
+          },
+          "managed_by_config": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "locked",
+          "managed_by_config"
+        ],
+        "type": "object"
+      },
+      "MCPMailPermissions": {
+        "additionalProperties": false,
+        "properties": {
+          "delete": {
+            "type": "boolean"
+          },
+          "read": {
+            "type": "boolean"
+          },
+          "send": {
+            "type": "boolean"
+          },
+          "write": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "read",
+          "write",
+          "delete",
+          "send"
+        ],
+        "type": "object"
+      },
+      "MCPPermissions": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar": {
+            "$ref": "#/components/schemas/MCPAppPermissions"
+          },
+          "contacts": {
+            "$ref": "#/components/schemas/MCPAppPermissions"
+          },
+          "drive": {
+            "$ref": "#/components/schemas/MCPAppPermissions"
+          },
+          "mail": {
+            "$ref": "#/components/schemas/MCPMailPermissions"
+          },
+          "notes": {
+            "$ref": "#/components/schemas/MCPAppPermissions"
+          },
+          "tasks": {
+            "$ref": "#/components/schemas/MCPAppPermissions"
+          }
+        },
+        "required": [
+          "mail",
+          "drive",
+          "notes",
+          "calendar",
+          "contacts",
+          "tasks"
+        ],
+        "type": "object"
+      },
+      "MCPPurgeSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "affected_users": {
+            "description": "Number of distinct Users affected by the teardown.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "pending_approvals_cleared": {
+            "description": "Number of pending MCP OAuth consent approvals deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "pending_codes_cleared": {
+            "description": "Number of unexchanged MCP OAuth authorization codes deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "revoked_access_tokens": {
+            "description": "Number of MCP Access Tokens revoked and deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "revoked_connections": {
+            "description": "Number of MCP Connections revoked and deleted.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revoked_connections",
+          "revoked_access_tokens",
+          "affected_users",
+          "pending_approvals_cleared",
+          "pending_codes_cleared"
+        ],
+        "type": "object"
+      },
       "MailAccountOrderResponse": {
         "additionalProperties": false,
         "properties": {
@@ -22363,6 +22800,422 @@
           }
         ],
         "summary": "Test AI embeddings connection or built-in readiness",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/mcp": {
+      "get": {
+        "operationId": "getAdminAIMCP",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPAdminResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Get AI assistants (MCP) settings, ceiling, allowlists, active counts, and diagnostics",
+        "tags": [
+          "Administration"
+        ]
+      },
+      "patch": {
+        "operationId": "patchAdminAIMCP",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MCPAdminPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPAdminResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Update AI assistants (MCP) settings, ceiling, and allowlists",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/mcp/access-tokens/disable": {
+      "post": {
+        "description": "Disables static MCP Access Tokens on the Instance and revokes all active MCP Access Tokens while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_access_tokens_disable_confirmation_required with live counts when confirm is false.",
+        "operationId": "disableAdminAIMCPAccessTokens",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MCPConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPDisableAccessTokensResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Turn off MCP Access Tokens and revoke all active tokens",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/mcp/disable": {
+      "post": {
+        "description": "Turns Instance MCP off and hard-deletes all MCP Connections, MCP Access Tokens, pending MCP OAuth approvals/codes, dynamically registered MCP clients, and User MCP opt-ins while preserving already-queued pending_approval Mail Outbox rows. Returns 409 mcp_disable_confirmation_required with live counts when confirm is false, and 409 managed_by_config when [mcp] enabled is locked by environment or outpost.toml.",
+        "operationId": "disableAdminAIMCP",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MCPConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPDisableResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Turn off Instance MCP and purge all MCP credentials",
+        "tags": [
+          "Administration"
+        ]
+      }
+    },
+    "/api/v1/admin/ai/mcp/purge": {
+      "post": {
+        "description": "Explicitly hard-deletes all MCP Connections, MCP Access Tokens, pending MCP OAuth approvals/codes, dynamically registered MCP clients, and User MCP opt-ins while preserving already-queued pending_approval Mail Outbox rows. Also works when OUTPOST_MCP_ENABLED=false is locked by config to tear down hidden credentials; returns 409 managed_by_config when [mcp] enabled is locked to true.",
+        "operationId": "purgeAdminAIMCP",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MCPConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPDisableResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Purge all Instance MCP credentials and pending OAuth state",
         "tags": [
           "Administration"
         ]

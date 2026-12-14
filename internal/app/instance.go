@@ -520,6 +520,9 @@ func (i *Instance) Start(ctx context.Context) error {
 		return i.closeOnStartErr(fmt.Errorf("app: start embeddings service: %w", err))
 	}
 	settingsSvc.CheckAllStorageWarnings(ctx)
+	if err := settingsSvc.EnforceBootMCPConfig(ctx); err != nil {
+		i.logger.ErrorContext(ctx, "failed to record boot MCP config enforcement", "error", err)
+	}
 	if err := mailSvc.Start(ctx); err != nil {
 		return i.closeOnStartErr(fmt.Errorf("app: start mail service: %w", err))
 	}

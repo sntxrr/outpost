@@ -362,6 +362,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerAdminBackups(adminRoot, api, adminAPI, adminStepUpAPI, deps)
 	registerAdminSMTP(adminRoot, api, adminAPI, adminStepUpAPI, deps)
 	registerAdminAI(adminRoot, api, adminAPI, adminStepUpAPI, deps)
+	registerAdminMCP(adminAPI, adminStepUpAPI, deps)
 	registerOIDCRoutes(root, authedAPI, stepUpAPI, adminAPI, adminStepUpAPI, deps)
 	mail.RegisterRoutes(mail.RouteDeps{
 		Root:           root,
