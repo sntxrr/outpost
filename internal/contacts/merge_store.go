@@ -30,6 +30,9 @@ func (s *Service) MergeContacts(ctx context.Context, p *authctx.Principal, origi
 	if err := origin.Validate(); err != nil {
 		return sqlcgen.Contact{}, err
 	}
+	if origin.Kind() == OriginKindMCP {
+		return sqlcgen.Contact{}, mcpForbidden("merging Contacts is not allowed")
+	}
 	var survivor sqlcgen.Contact
 	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
 		if !req.Confirmed {

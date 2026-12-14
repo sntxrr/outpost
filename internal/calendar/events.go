@@ -229,6 +229,9 @@ func (s *Service) EditEventWithLink(ctx context.Context, p *authctx.Principal, o
 		if err := CheckETag(ifMatch, CollectionETag(row.ID, row.Version)); err != nil {
 			return err
 		}
+		if err := checkMCPAttendeesAllowed(origin, row.Ical); err != nil {
+			return err
+		}
 		if row.Recurring && scope.Scope == "" {
 			return FieldsError(ErrRecurring)
 		}
@@ -313,6 +316,9 @@ func (s *Service) DeleteEventWithAction(ctx context.Context, p *authctx.Principa
 		if err := CheckETag(ifMatch, CollectionETag(row.ID, row.Version)); err != nil {
 			return err
 		}
+		if err := checkMCPAttendeesAllowed(origin, row.Ical); err != nil {
+			return err
+		}
 		_, err = s.changeEventTx(ctx, q, origin, row, scope, nil, nil, followAction)
 		return err
 	})
@@ -329,6 +335,9 @@ func (s *Service) DuplicateEventTx(ctx context.Context, q *sqlcgen.Queries, orig
 		return sqlcgen.CalendarEvent{}, MapError(err)
 	}
 	if err := CheckETag(ifMatch, CollectionETag(source.ID, source.Version)); err != nil {
+		return sqlcgen.CalendarEvent{}, err
+	}
+	if err := checkMCPAttendeesAllowed(origin, source.Ical); err != nil {
 		return sqlcgen.CalendarEvent{}, err
 	}
 	if !origin.AllowsReadOnlyCalendar() {
@@ -377,6 +386,9 @@ func validateResponseScope(scope EventScope) (EventScope, error) {
 func (s *Service) RespondToEvent(ctx context.Context, p *authctx.Principal, origin Origin, eventID, ifMatch, status string, scope EventScope) (EventDetail, error) {
 	if err := origin.Validate(); err != nil {
 		return EventDetail{}, err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return EventDetail{}, ErrMCPAttendeesForbidden
 	}
 	var out EventDetail
 	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
@@ -481,6 +493,9 @@ func (s *Service) CounterEvent(ctx context.Context, p *authctx.Principal, origin
 	if err := origin.Validate(); err != nil {
 		return EventDetail{}, err
 	}
+	if origin.Kind() == OriginKindMCP {
+		return EventDetail{}, ErrMCPAttendeesForbidden
+	}
 	var out EventDetail
 	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
 		row, err := q.GetCalendarEvent(ctx, sqlcgen.GetCalendarEventParams{WorkspaceID: workspace, ID: eventID})
@@ -569,6 +584,9 @@ func (s *Service) insertEventTxInternal(ctx context.Context, q *sqlcgen.Queries,
 			return sqlcgen.CalendarEvent{}, err
 		}
 	}
+	if err := checkMCPAttendeesAllowed(origin, payload.Raw); err != nil {
+		return sqlcgen.CalendarEvent{}, err
+	}
 	messages, payload, err := org.writeTx(ctx, q, calendarID, "", "", "", payload)
 	if err != nil {
 		return sqlcgen.CalendarEvent{}, err
@@ -632,6 +650,9 @@ func (s *Service) replaceEventTxInternal(ctx context.Context, q *sqlcgen.Queries
 		if err := RequireWritableCalendarTx(ctx, q, current.WorkspaceID, current.CalendarID); err != nil {
 			return sqlcgen.CalendarEvent{}, err
 		}
+	}
+	if err := checkMCPAttendeesAllowed(origin, current.Ical, payload.Raw); err != nil {
+		return sqlcgen.CalendarEvent{}, err
 	}
 	if calendarID != current.CalendarID {
 		if origin.AllowsReadOnlyCalendar() {
@@ -717,6 +738,9 @@ func (s *Service) deleteEventTxWithSession(ctx context.Context, q *sqlcgen.Queri
 			return err
 		}
 	}
+	if err := checkMCPAttendeesAllowed(origin, row.Ical); err != nil {
+		return err
+	}
 	if err := org.deleteTx(ctx, q, row); err != nil {
 		return err
 	}
@@ -788,6 +812,9 @@ func (s *Service) changeEventTx(ctx context.Context, q *sqlcgen.Queries, origin 
 			if err := RequireWritableCalendarTx(ctx, q, row.WorkspaceID, calendarID); err != nil {
 				return row, err
 			}
+		}
+		if err := checkMCPAttendeesAllowed(origin, row.Ical, past.Raw, future.Raw); err != nil {
+			return row, err
 		}
 		newID, err := id.New(id.PrefixEvent)
 		if err != nil {
@@ -874,6 +901,9 @@ func EventParticipationForOccurrenceTx(ctx context.Context, q *sqlcgen.Queries, 
 func (s *Service) AnswerLocalInvitationTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, userID string, row sqlcgen.CalendarEvent, accountID, address, status string, scope EventScope, inReplyTo string, references []string) (sqlcgen.CalendarEvent, error) {
 	if err := origin.Validate(); err != nil {
 		return row, err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return row, ErrMCPAttendeesForbidden
 	}
 	scope, err := validateResponseScope(scope)
 	if err != nil {
@@ -1051,6 +1081,9 @@ func accountIdentityForAddressTx(ctx context.Context, q *sqlcgen.Queries, worksp
 func (s *Service) counterLocalInvitationTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, userID string, row sqlcgen.CalendarEvent, accountID, address string, proposal CounterProposal, inReplyTo string, references []string) (sqlcgen.CalendarEvent, error) {
 	if err := origin.Validate(); err != nil {
 		return row, err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return row, ErrMCPAttendeesForbidden
 	}
 	status, _, err := normalizeCounterStatus(proposal.Status)
 	if err != nil {
