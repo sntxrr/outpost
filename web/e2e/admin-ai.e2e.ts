@@ -7,6 +7,7 @@ import type { components } from '../src/api/schema';
 import { admin, expect, expireStepUp, post, test } from './instance';
 
 type AIEmbeddingsResource = components['schemas']['AIEmbeddingsResource'];
+type MCPAdminResource = components['schemas']['MCPAdminResource'];
 
 type EmbedRequestRecord = {
   model: string;
@@ -103,6 +104,12 @@ async function fetchAIEmbeddings(context: BrowserContext, origin: string): Promi
   const response = await context.request.get(origin + '/api/v1/admin/ai/embeddings');
   await expect(response).toBeOK();
   return response.json() as Promise<AIEmbeddingsResource>;
+}
+
+async function fetchAdminMCP(context: BrowserContext, origin: string): Promise<MCPAdminResource> {
+  const response = await context.request.get(origin + '/api/v1/admin/ai/mcp');
+  await expect(response).toBeOK();
+  return response.json() as Promise<MCPAdminResource>;
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -542,6 +549,253 @@ envLockedTest.describe('Admin Settings -> AI (Managed by config)', () => {
       const updated = (await unlockedPatch.json()) as AIEmbeddingsResource;
       expect(updated.settings.threads).toBe(2);
       expect(updated.settings.model).toBe('env-locked-embed');
+    },
+  );
+});
+
+test.describe('Admin Settings -> AI (AI assistants / MCP)', () => {
+  test.use({ preSeedAdmin: true, viewport: { width: 1440, height: 900 } });
+
+  test('manages MCP lifecycle, permission ceiling Save/Reset, access token disable dialog, and Advanced client registration allowlists', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    const { consoleErrors, pageErrors } = trackPageErrors(page);
+    await post(context, origin, '/auth/setup', admin);
+
+    await page.goto('/admin/ai');
+    await expect(page.getByTestId('admin-ai-embeddings')).toBeVisible();
+
+    const mcpCard = page.getByTestId('admin-ai-mcp');
+    await expect(mcpCard).toBeVisible();
+    await expect(mcpCard.getByRole('heading', { level: 2, name: 'AI assistants (MCP)' })).toBeVisible();
+    await expect(mcpCard.getByTestId('admin-mcp-off')).toBeVisible();
+
+    // Turning MCP on requires Step-up Re-authentication.
+    expireStepUp(dataDir);
+    await mcpCard.getByTestId('admin-mcp-turn-on').click();
+    const stepUpDialog = page.getByTestId('step-up-dialog');
+    await expect(stepUpDialog).toBeVisible();
+    await stepUpDialog.getByLabel('Current password').fill(admin.password);
+    await stepUpDialog.getByRole('button', { name: 'Verify and continue' }).click();
+    await expect(stepUpDialog).toHaveCount(0);
+
+    // Starts with an all-zero ceiling and the one-click "Allow Read-only" helper.
+    await expect(mcpCard.getByTestId('admin-mcp-on')).toBeVisible();
+    await expect(mcpCard.getByTestId('admin-mcp-status')).toContainText('MCP is on');
+    await expect(mcpCard.getByTestId('admin-mcp-empty-ceiling')).toBeVisible();
+    await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toBeDisabled();
+
+    await mcpCard.getByTestId('admin-mcp-allow-readonly').click();
+    // Notice remains mounted until saved so focus never drops and the Admin sees permissions are still unsaved.
+    await expect(mcpCard.getByTestId('admin-mcp-empty-ceiling')).toContainText('Unsaved changes:');
+    for (const app of ['mail', 'drive', 'notes', 'calendar', 'contacts', 'tasks']) {
+      await expect(mcpCard.getByTestId(`mcp-cell-${app}-read`)).toBeChecked();
+      await expect(mcpCard.getByTestId(`mcp-cell-${app}-write`)).not.toBeChecked();
+    }
+    await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toBeEnabled();
+
+    // Reset reverts unsaved ceiling edits back to the saved all-zero state.
+    await mcpCard.getByTestId('admin-mcp-ceiling-reset').click();
+    await expect(mcpCard.getByTestId('admin-mcp-empty-ceiling')).toContainText('All permissions are currently off.');
+    await expect(mcpCard.getByTestId('mcp-cell-notes-read')).not.toBeChecked();
+
+    // Apply Allow Read-only + Notes: Write and save under Step-up, waiting on the actual PATCH response.
+    await mcpCard.getByTestId('admin-mcp-allow-readonly').click();
+    await mcpCard.getByTestId('mcp-cell-notes-write').check();
+    await Promise.all([
+      page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/admin/ai/mcp') && response.request().method() === 'PATCH' && response.ok(),
+      ),
+      mcpCard.getByTestId('admin-mcp-ceiling-save').click(),
+    ]);
+    await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toHaveText('Save changes');
+    await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toBeDisabled();
+    await expect(mcpCard.getByTestId('admin-mcp-empty-ceiling')).toHaveCount(0);
+
+    const afterCeiling = await fetchAdminMCP(context, origin);
+    expect(afterCeiling.enabled).toBe(true);
+    expect(afterCeiling.ceiling_empty).toBe(false);
+    expect(afterCeiling.ceiling.mail.read).toBe(true);
+    expect(afterCeiling.ceiling.notes.write).toBe(true);
+    expect(afterCeiling.ceiling.mail.send).toBe(false);
+
+    // Turning MCP Access Tokens off opens a native <dialog> showing live token count and closes before useStepUp().
+    const tokensSwitch = mcpCard.getByTestId('admin-mcp-access-tokens-toggle');
+    await expect(tokensSwitch).toBeChecked();
+    await tokensSwitch.click();
+
+    const tokensDialog = page.getByTestId('admin-mcp-disable-tokens-dialog');
+    await expect(tokensDialog).toBeVisible();
+    await expect(tokensDialog.getByTestId('admin-mcp-disable-tokens-count')).toContainText('Active MCP Access Tokens: 0');
+    await expect(tokensDialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+
+    expireStepUp(dataDir);
+    await tokensDialog.getByTestId('admin-mcp-disable-tokens-confirm').click();
+    await expect(tokensDialog).toHaveCount(0);
+    await expect(stepUpDialog).toBeVisible();
+    await stepUpDialog.getByLabel('Current password').fill(admin.password);
+    await stepUpDialog.getByRole('button', { name: 'Verify and continue' }).click();
+    await expect(stepUpDialog).toHaveCount(0);
+
+    await expect(tokensSwitch).not.toBeChecked();
+    expect((await fetchAdminMCP(context, origin)).access_tokens_enabled).toBe(false);
+
+    // Stage an unsaved ceiling edit (Tasks: Write) and verify saving client registration preserves it.
+    await mcpCard.getByTestId('mcp-cell-tasks-write').check();
+    await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toBeEnabled();
+
+    // Expandable Advanced: Client registration with CIMD/DCR modes and separate editable allowlists + restore defaults.
+    const advanced = mcpCard.getByTestId('admin-mcp-advanced');
+    await advanced.locator('summary').click();
+    await expect(advanced.getByTestId('admin-mcp-loopback-note')).toContainText('http://127.0.0.1');
+
+    await advanced.getByTestId('admin_mcp_dcr_mode').selectOption('allowlisted');
+
+    const cimdAllowlist = advanced.getByTestId('admin-mcp-cimd-allowlist');
+    await cimdAllowlist.getByTestId('admin-mcp-cimd-allowlist-input').fill('custom-client.example.com');
+    await cimdAllowlist.getByTestId('admin-mcp-cimd-allowlist-add').click();
+    await expect(cimdAllowlist).toContainText('custom-client.example.com');
+    await cimdAllowlist.getByTestId('admin-mcp-cimd-allowlist-remove-0').click();
+
+    const redirectAllowlist = advanced.getByTestId('admin-mcp-redirect-allowlist');
+    await redirectAllowlist.getByTestId('admin-mcp-redirect-allowlist-input').fill('webapp.example.com');
+    await redirectAllowlist.getByTestId('admin-mcp-redirect-allowlist-add').click();
+    await expect(redirectAllowlist).toContainText('webapp.example.com');
+
+    await Promise.all([
+      page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/admin/ai/mcp') && response.request().method() === 'PATCH' && response.ok(),
+      ),
+      advanced.getByTestId('admin-mcp-registration-save').click(),
+    ]);
+    await expect(advanced.getByTestId('admin-mcp-registration-save')).toHaveText('Save client registration');
+    await expect(advanced.getByTestId('admin-mcp-registration-save')).toBeDisabled();
+
+    // Unsaved ceiling edit survived saving the Advanced registration section.
+    await expect(mcpCard.getByTestId('mcp-cell-tasks-write')).toBeChecked();
+    await mcpCard.getByTestId('admin-mcp-ceiling-reset').click();
+
+    const afterReg = await fetchAdminMCP(context, origin);
+    expect(afterReg.dcr_mode).toBe('allowlisted');
+    expect(afterReg.cimd_allowlist).toContain('custom-client.example.com');
+    expect(afterReg.cimd_allowlist).not.toContain('claude.ai');
+    expect(afterReg.redirect_host_allowlist).toContain('webapp.example.com');
+
+    // Restore defaults on both allowlists and verify backend restores seeded defaults.
+    await cimdAllowlist.getByTestId('admin-mcp-cimd-allowlist-restore').click();
+    await redirectAllowlist.getByTestId('admin-mcp-redirect-allowlist-restore').click();
+    await Promise.all([
+      page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/admin/ai/mcp') && response.request().method() === 'PATCH' && response.ok(),
+      ),
+      advanced.getByTestId('admin-mcp-registration-save').click(),
+    ]);
+    await expect(advanced.getByTestId('admin-mcp-registration-save')).toHaveText('Save client registration');
+    await expect(advanced.getByTestId('admin-mcp-registration-save')).toBeDisabled();
+
+    const afterRestore = await fetchAdminMCP(context, origin);
+    expect(afterRestore.cimd_allowlist).toEqual(afterRestore.default_cimd_allowlist);
+    expect(afterRestore.redirect_host_allowlist).toEqual(afterRestore.default_redirect_host_allowlist);
+
+    // Turning Instance MCP off opens a native <dialog> showing live counts and closes cleanly before useStepUp().
+    await mcpCard.getByTestId('admin-mcp-turn-off').click();
+    const disableDialog = page.getByTestId('admin-mcp-disable-dialog');
+    await expect(disableDialog).toBeVisible();
+    await expect(disableDialog.getByTestId('admin-mcp-disable-counts')).toContainText('Active MCP Connections: 0');
+    await expect(disableDialog.getByTestId('admin-mcp-disable-counts')).toContainText('Active MCP Access Tokens: 0');
+    await expect(disableDialog.getByTestId('admin-mcp-disable-counts')).toContainText('Affected Users: 0');
+    await expect(disableDialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+
+    expireStepUp(dataDir);
+    await disableDialog.getByTestId('admin-mcp-disable-confirm').click();
+    await expect(disableDialog).toHaveCount(0);
+    await expect(stepUpDialog).toBeVisible();
+    await stepUpDialog.getByLabel('Current password').fill(admin.password);
+    await stepUpDialog.getByRole('button', { name: 'Verify and continue' }).click();
+    await expect(stepUpDialog).toHaveCount(0);
+
+    await expect(mcpCard.getByTestId('admin-mcp-off')).toBeVisible();
+    const afterDisable = await fetchAdminMCP(context, origin);
+    expect(afterDisable.enabled).toBe(false);
+    expect(afterDisable.ceiling_empty).toBe(true);
+
+    const unexpectedConsoleErrors = consoleErrors.filter(
+      (msg) => !msg.includes('the server responded with a status of 403'),
+    );
+    expect(unexpectedConsoleErrors, 'No unexpected console errors during Admin MCP flows').toEqual([]);
+    expect(pageErrors, 'No uncaught page errors during Admin MCP flows').toEqual([]);
+  });
+});
+
+const mcpConfigLockedTest = test.extend({});
+mcpConfigLockedTest.describe('Admin Settings -> AI (MCP config locks & HTTPS proxy warning)', () => {
+  mcpConfigLockedTest.use({
+    httpsProxy: true,
+    ignoreHTTPSErrors: true,
+    extraEnv: {
+      OUTPOST_TRUSTED_PROXIES: '',
+      OUTPOST_MCP_ENABLED: 'true',
+      OUTPOST_MCP_ALLOW_MAIL_SEND: 'false',
+      OUTPOST_MCP_MAX_TIER: 'read',
+    },
+    viewport: { width: 1440, height: 900 },
+  });
+
+  mcpConfigLockedTest(
+    'shows Managed by config locks for enabled, allow_mail_send, and max_tier plus inline HTTPS proxy warning',
+    async ({ page, context, origin }) => {
+      const { consoleErrors, pageErrors } = trackPageErrors(page);
+      await post(context, origin, '/auth/setup', admin);
+
+      await page.goto('/admin/ai');
+      const mcpCard = page.getByTestId('admin-ai-mcp');
+      await expect(mcpCard.getByTestId('admin-mcp-on')).toBeVisible();
+
+      // Inline HTTPS/trusted-proxy warning banner appears when OUTPOST_PUBLIC_URL is https:// without trusted proxies.
+      const httpsWarning = mcpCard.getByTestId('admin-mcp-https-warning');
+      await expect(httpsWarning).toBeVisible();
+      await expect(httpsWarning).toContainText('OUTPOST_TRUSTED_PROXIES');
+
+      // Config lock badges appear for enabled, max_tier, and allow_mail_send; Turn off MCP is hidden.
+      await expect(mcpCard.getByTestId('mcp-lock-enabled')).toContainText('Managed by config');
+      await expect(mcpCard.getByTestId('mcp-lock-max-tier')).toContainText('Managed by config');
+      await expect(mcpCard.getByTestId('mcp-lock-allow-mail-send')).toContainText('Managed by config');
+      await expect(mcpCard.getByTestId('admin-mcp-turn-off')).toHaveCount(0);
+
+      // Read cells stay editable while Write, Delete, and Mail: Send are locked disabled.
+      await expect(mcpCard.getByTestId('mcp-cell-notes-read')).toBeEnabled();
+      await expect(mcpCard.getByTestId('mcp-cell-notes-write')).toBeDisabled();
+      await expect(mcpCard.getByTestId('mcp-cell-notes-delete')).toBeDisabled();
+      await expect(mcpCard.getByTestId('mcp-cell-mail-send')).toBeDisabled();
+
+      // Saving a Read ceiling still succeeds cleanly under config locks.
+      await mcpCard.getByTestId('admin-mcp-allow-readonly').click();
+      await Promise.all([
+        page.waitForResponse(
+          (response) => response.url().endsWith('/api/v1/admin/ai/mcp') && response.request().method() === 'PATCH' && response.ok(),
+        ),
+        mcpCard.getByTestId('admin-mcp-ceiling-save').click(),
+      ]);
+      await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toHaveText('Save changes');
+      await expect(mcpCard.getByTestId('admin-mcp-ceiling-save')).toBeDisabled();
+
+      const saved = await fetchAdminMCP(context, origin);
+      expect(saved.ceiling.notes.read).toBe(true);
+      expect(saved.ceiling.notes.write).toBe(false);
+      expect(saved.ceiling.mail.send).toBe(false);
+      expect(saved.https_proxy_warning).toBe(true);
+
+      // Verify phone viewport (390px) keeps zero horizontal page overflow while MCP card & Advanced section are open.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await mcpCard.getByTestId('admin-mcp-advanced').locator('summary').click();
+      const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+      expect(scrollWidth).toBeLessThanOrEqual(390);
+
+      expect(consoleErrors, 'No console errors on config-locked MCP /admin/ai').toEqual([]);
+      expect(pageErrors, 'No uncaught page errors on config-locked MCP /admin/ai').toEqual([]);
     },
   );
 });

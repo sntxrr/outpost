@@ -413,4 +413,17 @@ describe('static runtime import boundaries', () => {
     expect(tasksSearchParams.local).toEqual(['tasks/search-params.ts']);
     expect(tasksSearchParams.external).toEqual([]);
   });
+
+  it('keeps shared MCP permission helpers pure and matrix free of Admin/Settings/App imports', () => {
+    const mcpPerms = collectGraph('mcp/permissions.ts');
+    expect(mcpPerms.local).toEqual(['mcp/permissions.ts']);
+    expect(mcpPerms.external).toEqual([]);
+
+    const mcpMatrix = collectGraph('mcp/permission-matrix.tsx');
+    const forbiddenForMCP = /^(?:admin|calendar|contacts|drive|mail|notes|settings|tasks|workbench)\//;
+    expect(
+      mcpMatrix.local.filter((f) => forbiddenForMCP.test(f)),
+      'mcp/permission-matrix.tsx must stay free of Admin/Settings/App imports',
+    ).toEqual([]);
+  });
 });
