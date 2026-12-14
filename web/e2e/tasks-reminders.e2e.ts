@@ -406,6 +406,43 @@ test('initializes Task dialog Reminder selector from Settings -> Tasks defaults 
   }).toBe('Draft task with timed default|16:00|minutes_before:5');
 });
 
+test('opens phone new-task dialog when + New task is clicked before lazy TasksPage finishes loading', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await post(context, origin, '/auth/setup', admin);
+
+  let releaseTasksChunk!: () => void;
+  const tasksChunkGate = new Promise<void>((resolve) => {
+    releaseTasksChunk = resolve;
+  });
+  let interceptedTasksChunk = false;
+
+  await page.route('**/assets/tasks-page-*.js', async (route) => {
+    interceptedTasksChunk = true;
+    await tasksChunkGate;
+    await route.continue();
+  });
+
+  try {
+    await page.goto('/tasks', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByTestId('workspace-pending')).toBeVisible();
+    await page.getByTestId('header-new-primary').click();
+  } finally {
+    releaseTasksChunk();
+  }
+
+  try {
+    expect(interceptedTasksChunk).toBe(true);
+    await expect(page.getByTestId('task-dialog')).toBeVisible();
+    await expect(page.getByTestId('task-dialog-title')).toBeVisible();
+  } finally {
+    await page.unroute('**/assets/tasks-page-*.js');
+  }
+});
+
 async function installFakePushManagerAndTabSpy(page: Page, endpoint: string) {
   await page.addInitScript(({ subEndpoint }) => {
     const decodeB64URL = (s: string) => {
