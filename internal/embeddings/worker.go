@@ -253,12 +253,15 @@ func (s *Service) ensureWriteTargetIndex(ctx context.Context, rc jobs.RunContext
 
 // processItemBatch fetches canonical text, deduplicates content and chunks,
 // calls the embedding endpoint in bounded chunk sub-batches (renewing the job
-// lease around slow calls), writes vectors to targetIndex, and (when dirty)
-// completes or defers each dirty row.
+// lease around slow calls), persists each item's vectors to targetIndex as soon
+// as all of its chunks are available, and (when dirty) completes or defers each
+// dirty row incrementally.
 //
 // Endpoint-level failures abort the slice and return a non-nil error so the
 // job manager retries with backoff instead of advancing checkpoints past
-// unembedded items. Per-item fetch/write errors are isolated to that item.
+// unembedded items. Items whose chunks finished in earlier sub-batches (or were
+// already cached in SQLite) remain persisted so retries skip them with zero
+// redundant embedding calls. Per-item fetch/write errors are isolated to that item.
 func (s *Service) processItemBatch(
 	ctx context.Context,
 	rc jobs.RunContext,
@@ -299,6 +302,12 @@ func (s *Service) processItemBatch(
 			if isDirty {
 				state, err := s.store.CompleteDirtyItem(ctx, it.WorkspaceID, it.Kind, it.ItemID, it.DirtySeq)
 				if err != nil {
+					if !s.isGenerationCurrent(snap.generation) {
+						return outcome, errStaleGeneration
+					}
+					if isCancelled(ctx, rc) {
+						return outcome, jobs.ErrJobCancelled
+					}
 					return outcome, err
 				}
 				switch state {
@@ -312,14 +321,26 @@ func (s *Service) processItemBatch(
 			}
 			continue
 		}
+		// Items whose chunks were all cached from SQLite need no embedding calls;
+		// persist them immediately so a later failing sub-batch never drops them.
+		if len(p.missingIdxs) == 0 {
+			if err := s.persistPreparedItem(ctx, rc, snap, targetIndex, &p, isDirty, &outcome); err != nil {
+				return outcome, err
+			}
+			continue
+		}
 		prepared = append(prepared, p)
+	}
+
+	if len(prepared) == 0 {
+		return outcome, nil
 	}
 
 	// Collect all uncached chunks across the batch, deduplicating identical
 	// chunks within the same Workspace so multi-folder copies (such as Gmail
 	// All Mail) landing in the same dirty or backfill batch embed only once,
 	// then embed in bounded sub-batches so slow endpoints renew leases and
-	// never blow request memory.
+	// flush each item as soon as its final missing chunk completes.
 	type chunkTarget struct {
 		itemIdx  int
 		chunkPos int
@@ -334,8 +355,10 @@ func (s *Service) processItemBatch(
 	}
 	var slots []chunkSlot
 	slotByKey := make(map[batchChunkKey]int)
+	remainingMissing := make([]int, len(prepared))
 	for i := range prepared {
 		wsID := prepared[i].item.WorkspaceID
+		remainingMissing[i] = len(prepared[i].missingIdxs)
 		for _, pos := range prepared[i].missingIdxs {
 			ch := prepared[i].chunks[pos]
 			key := batchChunkKey{workspaceID: wsID, chunkHash: ch.Hash}
@@ -353,6 +376,7 @@ func (s *Service) processItemBatch(
 
 	maxChunks, maxChars := s.requestBatchLimits(snap.mode)
 	prefixChars := utf8.RuneCountInString(snap.profile.DocumentPrefix)
+	readyItems := make([]int, 0, len(prepared))
 	for start := 0; start < len(slots); {
 		if !s.isGenerationCurrent(snap.generation) {
 			return outcome, errStaleGeneration
@@ -395,7 +419,7 @@ func (s *Service) processItemBatch(
 		if len(vecs) != len(sub) {
 			return outcome, fmt.Errorf("%w: got %d vectors for %d chunks", ErrInvalidResponse, len(vecs), len(sub))
 		}
-		for i, vec := range vecs {
+		for _, vec := range vecs {
 			if len(vec) != targetIndex.Dimensions {
 				s.mu.Lock()
 				if s.generation == snap.generation {
@@ -416,9 +440,17 @@ func (s *Service) processItemBatch(
 				return outcome, fmt.Errorf("%w: got dimension %d, expected %d for index %d",
 					ErrInvalidVector, len(vec), targetIndex.Dimensions, targetIndex.ID)
 			}
+		}
+
+		readyItems = readyItems[:0]
+		for i, vec := range vecs {
 			sl := sub[i]
 			for _, target := range sl.targets {
 				prepared[target.itemIdx].vectors[target.chunkPos] = vec
+				remainingMissing[target.itemIdx]--
+				if remainingMissing[target.itemIdx] == 0 {
+					readyItems = append(readyItems, target.itemIdx)
+				}
 			}
 		}
 		s.mu.Lock()
@@ -426,64 +458,97 @@ func (s *Service) processItemBatch(
 			s.verifiedDims = targetIndex.Dimensions
 		}
 		s.mu.Unlock()
-	}
 
-	// Persist each item's chunks and complete dirty rows (checking generation
-	// and dirty_seq before every write).
-	profile := snap.profile
-	for i := range prepared {
-		if !s.isGenerationCurrent(snap.generation) {
-			return outcome, errStaleGeneration
-		}
-		if isCancelled(ctx, rc) {
-			return outcome, jobs.ErrJobCancelled
-		}
-		p := &prepared[i]
-		inputs := make([]ChunkInput, len(p.chunks))
-		for j, c := range p.chunks {
-			inputs[j] = ChunkInput{
-				ChunkIndex:  c.Index,
-				ChunkHash:   c.Hash,
-				ExcerptText: Excerpt(c.Text, DefaultExcerptChars),
-				Vector:      p.vectors[j],
-			}
-		}
-		if err := s.store.upsertItemChunksWithProfile(ctx, &profile, targetIndex.ID, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.contentHash, inputs); err != nil {
-			if !s.isGenerationCurrent(snap.generation) {
-				return outcome, errStaleGeneration
-			}
-			outcome.failed++
-			s.logger.WarnContext(ctx, "failed to store item embeddings",
-				"item_kind", string(p.item.Kind),
-				"error_summary", logging.SummarizeError(err.Error(), "store item embeddings failed"),
-			)
-			if isDirty {
-				_ = s.store.DeferDirtyItem(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.item.DirtySeq)
-			} else {
-				_, _ = s.store.MarkDirty(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID)
-			}
-			continue
-		}
-		if isDirty {
-			state, err := s.store.CompleteDirtyItem(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.item.DirtySeq)
-			if err != nil {
+		// Persist every item whose final missing chunk completed in this sub-batch
+		// immediately (checking generation and cancellation before every write).
+		for _, itemIdx := range readyItems {
+			if err := s.persistPreparedItem(ctx, rc, snap, targetIndex, &prepared[itemIdx], isDirty, &outcome); err != nil {
 				return outcome, err
 			}
-			switch state {
-			case DirtyCompleteDeleted:
-				outcome.embedded++
-			case DirtyCompleteRequeued:
-				outcome.requeued++
-			case DirtyCompleteMissing:
-				// Concurrently purged while embedding was in flight; not requeued.
-				outcome.skipped++
-			}
-		} else {
-			outcome.embedded++
 		}
 	}
 
 	return outcome, nil
+}
+
+func (s *Service) persistPreparedItem(
+	ctx context.Context,
+	rc jobs.RunContext,
+	snap runtimeSnapshot,
+	targetIndex Index,
+	p *preparedItem,
+	isDirty bool,
+	outcome *batchOutcome,
+) error {
+	// Always release chunk/vector buffers when leaving so long slices stay
+	// memory-bounded even on per-item write errors or aborts.
+	defer func() {
+		p.chunks = nil
+		p.vectors = nil
+		p.missingIdxs = nil
+	}()
+
+	if !s.isGenerationCurrent(snap.generation) {
+		return errStaleGeneration
+	}
+	if isCancelled(ctx, rc) {
+		return jobs.ErrJobCancelled
+	}
+
+	profile := snap.profile
+	inputs := make([]ChunkInput, len(p.chunks))
+	for j, c := range p.chunks {
+		inputs[j] = ChunkInput{
+			ChunkIndex:  c.Index,
+			ChunkHash:   c.Hash,
+			ExcerptText: Excerpt(c.Text, DefaultExcerptChars),
+			Vector:      p.vectors[j],
+		}
+	}
+	if err := s.store.upsertItemChunksWithProfile(ctx, &profile, targetIndex.ID, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.contentHash, inputs); err != nil {
+		if !s.isGenerationCurrent(snap.generation) {
+			return errStaleGeneration
+		}
+		if isCancelled(ctx, rc) {
+			return jobs.ErrJobCancelled
+		}
+		outcome.failed++
+		s.logger.WarnContext(ctx, "failed to store item embeddings",
+			"item_kind", string(p.item.Kind),
+			"error_summary", logging.SummarizeError(err.Error(), "store item embeddings failed"),
+		)
+		if isDirty {
+			_ = s.store.DeferDirtyItem(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.item.DirtySeq)
+		} else {
+			_, _ = s.store.MarkDirty(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID)
+		}
+		return nil
+	}
+
+	if isDirty {
+		state, err := s.store.CompleteDirtyItem(ctx, p.item.WorkspaceID, p.item.Kind, p.item.ItemID, p.item.DirtySeq)
+		if err != nil {
+			if !s.isGenerationCurrent(snap.generation) {
+				return errStaleGeneration
+			}
+			if isCancelled(ctx, rc) {
+				return jobs.ErrJobCancelled
+			}
+			return err
+		}
+		switch state {
+		case DirtyCompleteDeleted:
+			outcome.embedded++
+		case DirtyCompleteRequeued:
+			outcome.requeued++
+		case DirtyCompleteMissing:
+			// Concurrently purged while embedding was in flight; not requeued.
+			outcome.skipped++
+		}
+	} else {
+		outcome.embedded++
+	}
+	return nil
 }
 
 func (s *Service) prepareWorkItem(ctx context.Context, snap runtimeSnapshot, targetIndex Index, it workItem) preparedItem {
