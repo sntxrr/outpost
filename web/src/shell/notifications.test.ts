@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { components } from '../api/schema';
 import type { MailAccount } from '../mail/api';
+import type { OutboxEntry } from '../mail/outbox/outbox-query';
 import {
   buildAdminStorageNotifications,
   buildAdminSystemNotifications,
   buildCalendarReminderNotifications,
+  buildMailApprovalNotifications,
   buildMailSyncNotifications,
   buildSyncConnectionNotifications,
   buildTaskNoticeNotifications,
@@ -64,7 +66,80 @@ function makeSyncConnection(overrides: Partial<SyncConnection> = {}): SyncConnec
   };
 }
 
+function makeOutboxEntry(overrides: Partial<OutboxEntry> = {}): OutboxEntry {
+  return {
+    id: 'obx_1',
+    account_id: 'acc_1',
+    draft_id: '',
+    message_id: 'msg-1@example.test',
+    subject: 'Quarterly update',
+    recipients: ['alice@example.test'],
+    status: 'pending_approval',
+    attempts: 0,
+    sent_copy: 'pending',
+    calendar_event_state: 'none',
+    deliver_at: '2026-12-14T00:00:00Z',
+    created_at: '2026-12-13T23:55:00Z',
+    updated_at: '2026-12-13T23:55:00Z',
+    etag: '"obx_1-1"',
+    ...overrides,
+  };
+}
+
 describe('workspace notification builders', () => {
+  it('builds Mail approval notifications only for pending_approval Outbox rows with Outbox deep-link', () => {
+    const entries: OutboxEntry[] = [
+      makeOutboxEntry({ id: 'obx_queued', status: 'queued' }),
+      makeOutboxEntry({ id: 'obx_failed', status: 'failed' }),
+      makeOutboxEntry({
+        id: 'obx_wait',
+        status: 'pending_approval',
+        subject: 'Send proposal',
+        mcp_source_kind: 'connection',
+        mcp_source_label: 'Claude Desktop',
+        to: [{ name: 'Alice', address: 'alice@example.test' }],
+        cc: [{ address: 'bob@example.test' }],
+        recipients: ['alice@example.test', 'bob@example.test'],
+        first_time_recipients: ['bob@example.test'],
+        has_first_time_recipients: true,
+        etag: '"obx_wait-1"',
+      }),
+      makeOutboxEntry({
+        id: 'obx_revoked',
+        status: 'pending_approval',
+        subject: '',
+        mcp_source_kind: 'token',
+        mcp_source_label: 'Old Bot',
+        mcp_source_revoked: true,
+        recipients: ['team@example.test'],
+        etag: '"obx_revoked-2"',
+      }),
+    ];
+
+    const items = buildMailApprovalNotifications(entries);
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({
+      id: 'mail-approval:obx_wait',
+      revision: '"obx_wait-1":active',
+      group: 'mail',
+      tone: 'warn',
+      title: 'Send proposal',
+      detail: 'Queued by Claude Desktop · To alice@example.test +1 more · First-time recipient',
+      actionLabel: 'Review in Outbox',
+      destination: { to: '/mail', search: { view: 'outbox' } },
+      testID: 'notification-mail-approval-obx_wait',
+    });
+    expect(items[1]).toMatchObject({
+      id: 'mail-approval:obx_revoked',
+      revision: '"obx_revoked-2":revoked',
+      group: 'mail',
+      tone: 'warn',
+      title: '(no subject)',
+      detail: 'Queued by Old Bot (revoked) · To team@example.test',
+      destination: { to: '/mail', search: { view: 'outbox' } },
+    });
+  });
+
   it('builds workspace storage warnings for warning and exceeded statuses only', () => {
     const base: StorageUsage = {
       total_bytes: 900_000,
@@ -447,9 +522,20 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     },
   ];
 
-  it('orders groups cleanly: Calendar reminders, Tasks, Sync errors, Storage, Admin', () => {
-    const groups = groupNotifications(sampleItems);
+  it('orders groups cleanly: Mail approvals, Calendar reminders, Tasks, Sync errors, Storage, Admin', () => {
+    const mailApproval: NotificationItem = {
+      id: 'mail-approval:obx_1',
+      revision: '"obx_1-1":active',
+      group: 'mail',
+      tone: 'warn',
+      title: 'Approve email',
+      detail: 'Queued by Claude Desktop · To alice@example.test',
+      actionLabel: 'Review in Outbox',
+      destination: { to: '/mail', search: { view: 'outbox' } },
+    };
+    const groups = groupNotifications([...sampleItems, mailApproval]);
     expect(groups.map((g) => [g.id, g.label])).toEqual([
+      ['mail', 'Mail approvals'],
       ['calendar', 'Calendar reminders'],
       ['tasks', 'Tasks'],
       ['sync', 'Sync errors'],
@@ -538,5 +624,17 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
         [sampleItems[0]!],
       ),
     ).toEqual({});
+
+    // Clearing mail-approval dismissals does not prune unrelated mail: sync dismissals, and vice versa.
+    expect(
+      pruneDismissedForLoadedSources(
+        {
+          'mail-approval:obx_done': '"obx_done-1":active',
+          'mail:acc_1': 'error:timeout',
+        },
+        ['mail-approval:'],
+        [],
+      ),
+    ).toEqual({ 'mail:acc_1': 'error:timeout' });
   });
 });

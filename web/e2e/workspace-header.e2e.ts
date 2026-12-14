@@ -406,3 +406,96 @@ test('every Pillar has the same rail pin, and the sidebar toggle names itself on
   await expect(tip('Show sidebar')).toBeVisible();
   await expect(tip('Show sidebar').locator('kbd')).toHaveText(sidebarKeys);
 });
+
+test('Notification Bell surfaces pending_approval Outbox items and deep-links to /mail?view=outbox', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const mockAccount = {
+    id: 'acc_header_bell_e2e',
+    name: 'Work',
+    email: 'maya@example.test',
+    color: '#2563eb',
+    provider: 'custom',
+    auth_kind: 'password',
+    imap_host: '127.0.0.1',
+    imap_port: 993,
+    imap_security: 'tls',
+    imap_username: 'maya@example.test',
+    has_smtp: true,
+    state: 'ready',
+    include_in_all_inboxes: true,
+    created_at: '2026-12-13T00:00:00Z',
+    updated_at: '2026-12-13T00:00:00Z',
+  };
+
+  await page.route(origin + '/api/v1/mail/accounts*', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await route.fulfill({ status: 200, json: { items: [mockAccount], next_cursor: null } });
+  });
+  await page.route(origin + '/api/v1/mail/folders*', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await route.fulfill({ status: 200, json: { items: [] } });
+  });
+  await page.route(origin + '/api/v1/mail/outbox', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await route.fulfill({
+      status: 200,
+      json: {
+        items: [
+          {
+            id: 'obx_bell_1',
+            account_id: mockAccount.id,
+            draft_id: '',
+            message_id: 'msg-bell-1@example.test',
+            subject: 'Q4 Partner Proposal',
+            from: { name: 'Maya Lin', address: 'maya@example.test' },
+            to: [{ name: 'Jordan Lee', address: 'jordan@partner.test' }],
+            recipients: ['jordan@partner.test'],
+            body_text: 'Hi Jordan, sharing the proposal.',
+            first_time_recipients: ['jordan@partner.test'],
+            has_first_time_recipients: true,
+            mcp_source_kind: 'connection',
+            mcp_source_label: 'Claude Desktop',
+            mcp_source_revoked: true,
+            status: 'pending_approval',
+            attempts: 0,
+            sent_copy: 'pending',
+            calendar_event_state: 'none',
+            deliver_at: '2026-12-14T00:00:00Z',
+            created_at: '2026-12-13T23:50:00Z',
+            updated_at: '2026-12-13T23:50:00Z',
+            etag: '"obx_bell_1-1"',
+          },
+        ],
+      },
+    });
+  });
+
+  try {
+    await page.goto('/calendar');
+    const bell = page.getByTestId('notification-bell');
+    const indicator = page.getByTestId('notification-bell-indicator');
+    await expect(indicator).toBeVisible();
+    await expect(indicator).toHaveAttribute('data-tone', 'warn');
+
+    await bell.click();
+    const popover = page.getByTestId('notifications-popover');
+    await expect(popover).toBeVisible();
+    const mailGroup = popover.getByTestId('notifications-group-mail');
+    await expect(mailGroup).toBeVisible();
+    const approvalItem = mailGroup.getByTestId('notification-mail-approval-obx_bell_1');
+    await expect(approvalItem).toContainText('Q4 Partner Proposal');
+    await expect(approvalItem).toContainText('Queued by Claude Desktop (revoked)');
+    await expect(approvalItem).toContainText('First-time recipient');
+
+    await approvalItem.getByRole('link').click();
+    await expect(page).toHaveURL(origin + '/mail?view=outbox');
+    await expect(popover).toHaveCount(0);
+    await expect(page.getByTestId('mail-outbox')).toBeVisible();
+  } finally {
+    await page.unroute(origin + '/api/v1/mail/accounts*');
+    await page.unroute(origin + '/api/v1/mail/folders*');
+    await page.unroute(origin + '/api/v1/mail/outbox');
+  }
+});

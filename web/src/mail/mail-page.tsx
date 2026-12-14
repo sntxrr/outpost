@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import { useSelectionController } from '../components/selection';
+import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { PillarBar, PillarBarLead, PillarLayout } from '../shell/pillar-frame';
 import { pillars } from '../shell/pillars';
@@ -19,13 +20,13 @@ import { MailListPane } from './mail-list-pane';
 import type { ListRow } from './mail-list-rows';
 import { MailReadingPane } from './mail-reading-pane';
 import { MailSidebar } from './mail-sidebar';
-import { OutboxView } from './outbox/outbox-view';
 import { useMailDensity, useMailLayout } from './reading-layout';
 import { MailReadingSplit, useStackedViewport } from './reading-split';
 import type { MailRuleInitialDraft } from './rule-dialog';
 import { buildMailRuleDraftFromMessage, type CreateRuleFromMessageRequest } from './rule-prefill';
 import { ScheduledView } from './scheduled/scheduled-view';
 import type { MailPhoneScreen, MailSearchLink } from './search';
+import type { MailRouteView } from './search-query';
 import { MailBulkBar } from './triage';
 import {
   getSavedMailView,
@@ -43,6 +44,10 @@ import './mail.css';
 
 const mailPillar = pillars.find(({ path }) => path === '/mail')!;
 
+const LazyOutboxView = lazyComponent(() =>
+  import('./outbox/outbox-view').then((m) => ({ default: m.OutboxView })),
+);
+
 export function MailPage({
   userID,
   query: filter,
@@ -54,8 +59,8 @@ export function MailPage({
   onPhoneScreen,
 }: {
   userID: string;
-  /** The screen a phone shows over the list, from the address. */
-  phoneScreen?: MailPhoneScreen;
+  /** The view or phone screen from the address bar (`?view=`). */
+  phoneScreen?: MailRouteView;
   /** Optional list ordering override (`newest` keeps pinned rows inline chronologically). */
   sort?: MailListSort;
   /** Shows a phone screen as a new history entry, or leaves one. */
@@ -76,7 +81,7 @@ export function MailPage({
   );
   const queryClient = useQueryClient();
   const mailTasks = useAddToTasksController(userID, null);
-  const [outboxOpen, setOutboxOpen] = useState(() => restored?.outboxOpen ?? false);
+  const [outboxOpen, setOutboxOpen] = useState(() => phoneScreen === 'outbox' || (restored?.outboxOpen ?? false));
   const [folderDialog, setFolderDialog] = useState<FolderDialogState | null>(null);
   const [ruleDialog, setRuleDialog] = useState<{ key: number; initial: MailRuleInitialDraft } | null>(null);
   const [pendingPrintRowID, setPendingPrintRowID] = useState<string | null>(null);
@@ -326,28 +331,61 @@ export function MailPage({
     openRowFromList,
   });
 
+  const routePhoneScreen: MailPhoneScreen | undefined =
+    phoneScreen === 'mailboxes' || phoneScreen === 'message' ? phoneScreen : undefined;
   const isReading = reading.selectedSummary !== null;
   const { screen, showPhoneScreen, leavePhoneScreen } = useMailPhoneScreen({
     phone,
-    phoneScreen,
+    phoneScreen: routePhoneScreen,
     onPhoneScreen,
     isReading,
     onCloseMessage: () => reading.closeReader(),
   });
+
+  // Direct deep-link to Mail Outbox (`/mail?view=outbox`), including when Mail
+  // is already mounted (e.g. clicking the Workspace Header Notification Bell).
+  // Deferred clearing mirrors `pendingClearSearchRef`: when leaving the phone
+  // Mailboxes overlay via `history.back()`, the pop can land on `?view=outbox`
+  // from before; we replace it with `undefined` instead of reopening Outbox.
+  const pendingClearOutboxParamRef = useRef(false);
+  const lastRouteViewRef = useRef<MailRouteView | undefined>(undefined);
+  useEffect(() => {
+    const prev = lastRouteViewRef.current;
+    lastRouteViewRef.current = phoneScreen;
+    if (pendingClearOutboxParamRef.current && routePhoneScreen !== 'mailboxes') {
+      pendingClearOutboxParamRef.current = false;
+      if (phoneScreen === 'outbox') onPhoneScreen(undefined, 'replace');
+      return;
+    }
+    if (phoneScreen === 'outbox' && prev !== 'outbox' && prev !== 'mailboxes' && prev !== 'message') {
+      setOutboxOpen(true);
+      reading.closeReader(true);
+      if (filter.trim() !== '') setFilter('');
+    }
+  }, [phoneScreen, routePhoneScreen, filter, setFilter, reading, onPhoneScreen]);
+
+  // Searching replaces the Outbox view; drop `?view=outbox` so opening a phone
+  // search result (`?view=message`) and pressing Back returns to search results
+  // rather than reopening Outbox.
+  useEffect(() => {
+    if (view.search.active && phoneScreen === 'outbox') {
+      onPhoneScreen(undefined, 'replace');
+    }
+  }, [view.search.active, phoneScreen, onPhoneScreen]);
 
   // On phones the Mailboxes overlay is its own history entry (`?view=mailboxes`),
   // so leaving it calls `history.back()`. Defer clearing `?q=` until that pop
   // settles so the back navigation does not restore the previous query.
   const pendingClearSearchRef = useRef(false);
   useEffect(() => {
-    if (!pendingClearSearchRef.current || phoneScreen === 'mailboxes') return;
+    if (!pendingClearSearchRef.current || routePhoneScreen === 'mailboxes') return;
     pendingClearSearchRef.current = false;
     if (filter.trim() !== '') setFilter('');
-  }, [phoneScreen, filter, setFilter]);
+  }, [routePhoneScreen, filter, setFilter]);
 
   function clearActiveSearch() {
     if (filter.trim() === '') return;
-    if (phoneScreen === 'mailboxes') {
+    if (routePhoneScreen === 'mailboxes') {
       pendingClearSearchRef.current = true;
       return;
     }
@@ -356,7 +394,12 @@ export function MailPage({
 
   function selectView(next: MailSelection) {
     clearActiveSearch();
-    leavePhoneScreen('mailboxes');
+    if (routePhoneScreen === 'mailboxes') {
+      pendingClearOutboxParamRef.current = true;
+      leavePhoneScreen('mailboxes');
+    } else if (phoneScreen === 'outbox') {
+      onPhoneScreen(undefined, 'replace');
+    }
     setOutboxOpen(false);
     setSessionMailSelection(userID, next);
     setSelection(next);
@@ -365,6 +408,7 @@ export function MailPage({
 
   function selectOutbox() {
     clearActiveSearch();
+    pendingClearOutboxParamRef.current = false;
     leavePhoneScreen('mailboxes');
     setOutboxOpen(true);
   }
@@ -422,7 +466,9 @@ export function MailPage({
             </div>
           </>
         ) : outboxOpen && !view.search.active ? (
-          <OutboxView userID={userID} mailboxes={mailboxesButton} lead={<PillarBarLead hideOnPhone />} />
+          <LazyBoundary label="Outbox">
+            <LazyOutboxView userID={userID} mailboxes={mailboxesButton} lead={<PillarBarLead hideOnPhone />} />
+          </LazyBoundary>
         ) : view.scheduledOpen ? (
           <ScheduledView userID={userID} accounts={view.accounts} zone={view.zone} mailboxes={mailboxesButton} lead={<PillarBarLead hideOnPhone />} />
         ) : view.draftsOpen ? (
