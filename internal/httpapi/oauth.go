@@ -15,7 +15,6 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
-	"github.com/tumbleweedlabs/outpost/internal/authctx"
 )
 
 func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies) {
@@ -115,51 +114,7 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			oauthRedirect(w, r, issuer, redirect, state, "error", "server_error")
 			return
 		}
-		writeOAuthConsent(w, approval, client, scopes)
-	})
-	root.Post(auth.OAuthAuthorizePath, func(w http.ResponseWriter, r *http.Request) {
-		authFlowNoStore(w)
-		svc := routeAuthService(deps)
-		if svc == nil {
-			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
-			return
-		}
-		p, err := svc.AuthenticateSession(r.Context(), r)
-		if err != nil {
-			WriteProblem(w, r, mapAuthError(r.Context(), deps.Logger, err))
-			return
-		}
-		if problem := verifyCookieCSRF(r, deps.Config); problem != nil {
-			WriteProblem(w, r, problem)
-			return
-		}
-		reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
-		form := oauthPostedForm(w, r)
-		if form == nil {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		decision := form.Get("decision")
-		if decision != "allow" && decision != "deny" {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		issuer := canonicalPublicURL(deps.Config())
-		result, err := svc.FinishOAuthApproval(r.Context(), p, form.Get("approval"), decision == "allow")
-		switch {
-		case errors.Is(err, auth.ErrOAuthGrant):
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
-		case errors.Is(err, auth.ErrStepUpRequired), errors.Is(err, auth.ErrAdminRequired), errors.Is(err, authctx.ErrUnauthenticated),
-			errors.Is(err, auth.ErrMCPDisabled), errors.Is(err, auth.ErrMCPUserDisabled),
-			errors.Is(err, auth.ErrMCPAdminCeilingEmpty), errors.Is(err, auth.ErrMCPNoPermissionsSelected):
-			oauthRedirect(w, r, issuer, result.RedirectURI, result.State, "error", "access_denied")
-		case err != nil:
-			writeOAuthError(w, http.StatusInternalServerError, "server_error")
-		case decision == "deny":
-			oauthRedirect(w, r, issuer, result.RedirectURI, result.State, "error", "access_denied")
-		default:
-			oauthRedirect(w, r, issuer, result.RedirectURI, result.State, "code", result.Code)
-		}
+		http.Redirect(w, r, "/oauth/consent?"+url.Values{"approval": {approval}}.Encode(), http.StatusFound)
 	})
 
 	root.Post(auth.OAuthTokenPath, oauthFormHandler(deps, true, true, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
