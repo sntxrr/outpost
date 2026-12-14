@@ -7,7 +7,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: TakeOAuthApproval :one
 DELETE FROM oauth_approvals
-WHERE approval_hash = ? AND session_id = ? AND expires_at > sqlc.arg(now)
+WHERE approval_hash = ? AND session_id = ? AND purpose = 'api' AND expires_at > sqlc.arg(now)
 RETURNING *;
 
 -- name: DeleteExpiredOAuthApprovals :execrows
@@ -33,8 +33,8 @@ VALUES (?, ?, ?, ?, ?, ?);
 INSERT INTO oauth_tokens (token_hash, family_id, kind, expires_at, scopes) VALUES (?, ?, ?, ?, ?);
 
 -- name: GetOAuthCredential :one
-SELECT t.*, f.client_id, f.user_id, f.idle_expires_at, f.absolute_expires_at,
-    u.is_admin, w.id AS workspace_id
+SELECT t.*, f.client_id, f.user_id, f.purpose, f.resource, f.idle_expires_at, f.absolute_expires_at,
+    u.is_admin, u.mcp_enabled, w.id AS workspace_id
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
 JOIN users u ON u.id = f.user_id AND u.status = 'active'
@@ -55,7 +55,7 @@ DELETE FROM oauth_families WHERE id = ?;
 DELETE FROM oauth_families WHERE session_id = ? AND user_id = ? RETURNING id;
 
 -- name: DeleteOtherOAuthFamiliesForUser :many
-DELETE FROM oauth_families WHERE user_id = ? AND session_id != ? RETURNING id;
+DELETE FROM oauth_families WHERE user_id = ? AND purpose = 'api' AND session_id IS NOT NULL AND session_id != ? RETURNING id;
 
 -- name: DeleteOAuthFamiliesForUser :exec
 DELETE FROM oauth_families WHERE user_id = ?;

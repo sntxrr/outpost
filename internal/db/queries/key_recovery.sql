@@ -39,6 +39,18 @@ ORDER BY w.id;
 -- name: DeleteAppPasswordsForMasterKey :execrows
 DELETE FROM app_passwords WHERE key_id = ?;
 
+-- name: ListMCPAccessTokenKeyIDs :many
+SELECT DISTINCT key_id FROM mcp_access_tokens ORDER BY key_id;
+
+-- name: ListMCPAccessTokenWorkspacesForMasterKey :many
+SELECT DISTINCT workspace_id
+FROM mcp_access_tokens
+WHERE key_id = ?
+ORDER BY workspace_id;
+
+-- name: DeleteMCPAccessTokensForMasterKey :execrows
+DELETE FROM mcp_access_tokens WHERE key_id = ?;
+
 -- name: RevokePendingS3InvitesForRecovery :execrows
 UPDATE invites
 SET revoked_at = ?

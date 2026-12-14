@@ -76,8 +76,8 @@ DELETE FROM oauth_families WHERE session_id = ? AND user_id = ? RETURNING id
 `
 
 type DeleteOAuthFamiliesForSessionParams struct {
-	SessionID string `json:"session_id"`
-	UserID    string `json:"user_id"`
+	SessionID sql.NullString `json:"session_id"`
+	UserID    string         `json:"user_id"`
 }
 
 func (q *Queries) DeleteOAuthFamiliesForSession(ctx context.Context, arg DeleteOAuthFamiliesForSessionParams) ([]string, error) {
@@ -122,12 +122,12 @@ func (q *Queries) DeleteOAuthFamily(ctx context.Context, id string) error {
 }
 
 const deleteOtherOAuthFamiliesForUser = `-- name: DeleteOtherOAuthFamiliesForUser :many
-DELETE FROM oauth_families WHERE user_id = ? AND session_id != ? RETURNING id
+DELETE FROM oauth_families WHERE user_id = ? AND purpose = 'api' AND session_id IS NOT NULL AND session_id != ? RETURNING id
 `
 
 type DeleteOtherOAuthFamiliesForUserParams struct {
-	UserID    string `json:"user_id"`
-	SessionID string `json:"session_id"`
+	UserID    string         `json:"user_id"`
+	SessionID sql.NullString `json:"session_id"`
 }
 
 func (q *Queries) DeleteOtherOAuthFamiliesForUser(ctx context.Context, arg DeleteOtherOAuthFamiliesForUserParams) ([]string, error) {
@@ -173,33 +173,53 @@ func (q *Queries) FindOAuthTokenFamily(ctx context.Context, arg FindOAuthTokenFa
 }
 
 const getOAuthClient = `-- name: GetOAuthClient :one
-SELECT id, redirect_uri, loopback FROM oauth_clients WHERE id = ?
+SELECT id, redirect_uri, loopback, redirect_uris_json, purpose, registration_type, client_name, client_uri, logo_uri, metadata_origin, grant_types_json, created_at, approved_at, last_used_at FROM oauth_clients WHERE id = ?
 `
 
 func (q *Queries) GetOAuthClient(ctx context.Context, id string) (OauthClient, error) {
 	row := q.db.QueryRowContext(ctx, getOAuthClient, id)
 	var i OauthClient
-	err := row.Scan(&i.ID, &i.RedirectUri, &i.Loopback)
+	err := row.Scan(
+		&i.ID,
+		&i.RedirectUri,
+		&i.Loopback,
+		&i.RedirectUrisJson,
+		&i.Purpose,
+		&i.RegistrationType,
+		&i.ClientName,
+		&i.ClientUri,
+		&i.LogoUri,
+		&i.MetadataOrigin,
+		&i.GrantTypesJson,
+		&i.CreatedAt,
+		&i.ApprovedAt,
+		&i.LastUsedAt,
+	)
 	return i, err
 }
 
 const getOAuthCode = `-- name: GetOAuthCode :one
-SELECT c.code_hash, c.client_id, c.session_id, c.redirect_uri, c.challenge, c.scopes, c.expires_at, c.family_id, s.user_id, s.workspace_id
+SELECT c.code_hash, c.client_id, c.session_id, c.redirect_uri, c.challenge, c.scopes, c.expires_at, c.family_id, c.purpose, c.resource, c.permissions_json, c.allowed_identity_ids_json, c.display_name, s.user_id, s.workspace_id
 FROM oauth_auth_codes c JOIN sessions s ON s.id = c.session_id
 WHERE c.code_hash = ?
 `
 
 type GetOAuthCodeRow struct {
-	CodeHash    string         `json:"code_hash"`
-	ClientID    string         `json:"client_id"`
-	SessionID   string         `json:"session_id"`
-	RedirectUri string         `json:"redirect_uri"`
-	Challenge   string         `json:"challenge"`
-	Scopes      string         `json:"scopes"`
-	ExpiresAt   string         `json:"expires_at"`
-	FamilyID    sql.NullString `json:"family_id"`
-	UserID      string         `json:"user_id"`
-	WorkspaceID string         `json:"workspace_id"`
+	CodeHash               string         `json:"code_hash"`
+	ClientID               string         `json:"client_id"`
+	SessionID              string         `json:"session_id"`
+	RedirectUri            string         `json:"redirect_uri"`
+	Challenge              string         `json:"challenge"`
+	Scopes                 string         `json:"scopes"`
+	ExpiresAt              string         `json:"expires_at"`
+	FamilyID               sql.NullString `json:"family_id"`
+	Purpose                string         `json:"purpose"`
+	Resource               string         `json:"resource"`
+	PermissionsJson        string         `json:"permissions_json"`
+	AllowedIdentityIdsJson string         `json:"allowed_identity_ids_json"`
+	DisplayName            string         `json:"display_name"`
+	UserID                 string         `json:"user_id"`
+	WorkspaceID            string         `json:"workspace_id"`
 }
 
 func (q *Queries) GetOAuthCode(ctx context.Context, codeHash string) (GetOAuthCodeRow, error) {
@@ -214,6 +234,11 @@ func (q *Queries) GetOAuthCode(ctx context.Context, codeHash string) (GetOAuthCo
 		&i.Scopes,
 		&i.ExpiresAt,
 		&i.FamilyID,
+		&i.Purpose,
+		&i.Resource,
+		&i.PermissionsJson,
+		&i.AllowedIdentityIdsJson,
+		&i.DisplayName,
 		&i.UserID,
 		&i.WorkspaceID,
 	)
@@ -221,8 +246,8 @@ func (q *Queries) GetOAuthCode(ctx context.Context, codeHash string) (GetOAuthCo
 }
 
 const getOAuthCredential = `-- name: GetOAuthCredential :one
-SELECT t.token_hash, t.family_id, t.kind, t.scopes, t.expires_at, t.rotated_at, t.retry_envelope, f.client_id, f.user_id, f.idle_expires_at, f.absolute_expires_at,
-    u.is_admin, w.id AS workspace_id
+SELECT t.token_hash, t.family_id, t.kind, t.scopes, t.expires_at, t.rotated_at, t.retry_envelope, f.client_id, f.user_id, f.purpose, f.resource, f.idle_expires_at, f.absolute_expires_at,
+    u.is_admin, u.mcp_enabled, w.id AS workspace_id
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
 JOIN users u ON u.id = f.user_id AND u.status = 'active'
@@ -245,9 +270,12 @@ type GetOAuthCredentialRow struct {
 	RetryEnvelope     sql.NullString `json:"retry_envelope"`
 	ClientID          string         `json:"client_id"`
 	UserID            string         `json:"user_id"`
+	Purpose           string         `json:"purpose"`
+	Resource          string         `json:"resource"`
 	IdleExpiresAt     string         `json:"idle_expires_at"`
 	AbsoluteExpiresAt string         `json:"absolute_expires_at"`
 	IsAdmin           int64          `json:"is_admin"`
+	McpEnabled        int64          `json:"mcp_enabled"`
 	WorkspaceID       string         `json:"workspace_id"`
 }
 
@@ -264,9 +292,12 @@ func (q *Queries) GetOAuthCredential(ctx context.Context, arg GetOAuthCredential
 		&i.RetryEnvelope,
 		&i.ClientID,
 		&i.UserID,
+		&i.Purpose,
+		&i.Resource,
 		&i.IdleExpiresAt,
 		&i.AbsoluteExpiresAt,
 		&i.IsAdmin,
+		&i.McpEnabled,
 		&i.WorkspaceID,
 	)
 	return i, err
@@ -336,12 +367,12 @@ VALUES (?, ?, ?, ?, ?, ?)
 `
 
 type InsertOAuthFamilyParams struct {
-	ID                string `json:"id"`
-	ClientID          string `json:"client_id"`
-	UserID            string `json:"user_id"`
-	SessionID         string `json:"session_id"`
-	IdleExpiresAt     string `json:"idle_expires_at"`
-	AbsoluteExpiresAt string `json:"absolute_expires_at"`
+	ID                string         `json:"id"`
+	ClientID          string         `json:"client_id"`
+	UserID            string         `json:"user_id"`
+	SessionID         sql.NullString `json:"session_id"`
+	IdleExpiresAt     string         `json:"idle_expires_at"`
+	AbsoluteExpiresAt string         `json:"absolute_expires_at"`
 }
 
 func (q *Queries) InsertOAuthFamily(ctx context.Context, arg InsertOAuthFamilyParams) error {
@@ -411,8 +442,8 @@ func (q *Queries) RotateOAuthRefresh(ctx context.Context, arg RotateOAuthRefresh
 
 const takeOAuthApproval = `-- name: TakeOAuthApproval :one
 DELETE FROM oauth_approvals
-WHERE approval_hash = ? AND session_id = ? AND expires_at > ?3
-RETURNING approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state, expires_at
+WHERE approval_hash = ? AND session_id = ? AND purpose = 'api' AND expires_at > ?3
+RETURNING approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state, purpose, resource, cimd_metadata_json, selected_permissions_json, allowed_identity_ids_json, display_name, expires_at
 `
 
 type TakeOAuthApprovalParams struct {
@@ -432,6 +463,12 @@ func (q *Queries) TakeOAuthApproval(ctx context.Context, arg TakeOAuthApprovalPa
 		&i.Challenge,
 		&i.Scopes,
 		&i.State,
+		&i.Purpose,
+		&i.Resource,
+		&i.CimdMetadataJson,
+		&i.SelectedPermissionsJson,
+		&i.AllowedIdentityIdsJson,
+		&i.DisplayName,
 		&i.ExpiresAt,
 	)
 	return i, err

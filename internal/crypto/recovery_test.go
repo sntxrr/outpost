@@ -346,3 +346,108 @@ func TestResetUnreadablePurgesInviteS3AssignmentsAndRevokesPendingS3Invites(t *t
 		t.Fatalf("expected pending default invite to remain pending, got %+v err=%v", pendingDefault, err)
 	}
 }
+
+func TestResetUnreadableRevokesLostMCPAccessTokensAndKeepsSurvivingOnes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openTestDB(t)
+	lock, err := db.LockDataDir(filepath.Dir(store.DBPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	now := db.FormatTime(time.Now().UTC())
+	const (
+		userA = "usr_0195a7e2-0000-7000-8000-000000000401"
+		wsA   = "ws_0195a7e2-0000-7000-8000-000000000401"
+		userB = "usr_0195a7e2-0000-7000-8000-000000000402"
+		wsB   = "ws_0195a7e2-0000-7000-8000-000000000402"
+	)
+	for _, u := range []struct{ id, ws, email, slug string }{
+		{userA, wsA, "a@example.test", "user-a"},
+		{userB, wsB, "b@example.test", "user-b"},
+	} {
+		if _, err := store.Writer().ExecContext(ctx,
+			`INSERT INTO users (id, email, username, display_name, storage_slug, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			u.id, u.email, u.slug, u.slug, u.slug, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`INSERT INTO workspaces (id, user_id, created_at) VALUES (?, ?, ?)`,
+			u.ws, u.id, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lostRing, err := crypto.ParseKeyRing("lost:" + randomKeyBase64(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lostRing.Zeroize()
+	survivingRing, err := crypto.ParseKeyRing("surviving:" + randomKeyBase64(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer survivingRing.Zeroize()
+
+	lostKeyID, lostMAC, err := lostRing.MCPTokenHMAC([]byte("secret-lost"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	survKeyID, survMAC, err := survivingRing.MCPTokenHMAC([]byte("secret-surviving"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.WriteQueries().InsertMCPAccessToken(ctx, sqlcgen.InsertMCPAccessTokenParams{
+		ID: "mct_lost_1", UserID: userA, WorkspaceID: wsA,
+		Prefix: "aaaaaaaaaaaaaaaaaaaaaaaa", SecretMac: lostMAC, KeyID: lostKeyID,
+		Label: "Lost Agent", PermissionsJson: "{}", AllowedIdentityIdsJson: "[]",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteQueries().InsertMCPAccessToken(ctx, sqlcgen.InsertMCPAccessTokenParams{
+		ID: "mct_surviving_1", UserID: userB, WorkspaceID: wsB,
+		Prefix: "bbbbbbbbbbbbbbbbbbbbbbbb", SecretMac: survMAC, KeyID: survKeyID,
+		Label: "Surviving Agent", PermissionsJson: "{}", AllowedIdentityIdsJson: "[]",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := crypto.ResetUnreadableOffline(ctx, store, survivingRing)
+	if err != nil {
+		t.Fatalf("ResetUnreadableOffline: %v", err)
+	}
+	if res.MCPTokens != 1 {
+		t.Fatalf("RecoveryResult.MCPTokens = %d, want 1 (res=%+v)", res.MCPTokens, res)
+	}
+	if _, err := store.Queries().GetMCPAccessTokenByID(ctx, sqlcgen.GetMCPAccessTokenByIDParams{ID: "mct_lost_1", UserID: userA}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected lost MCP Access Token to be deleted, got err=%v", err)
+	}
+	if _, err := store.Queries().GetMCPAccessTokenByID(ctx, sqlcgen.GetMCPAccessTokenByIDParams{ID: "mct_surviving_1", UserID: userB}); err != nil {
+		t.Fatalf("expected surviving MCP Access Token to remain, got err=%v", err)
+	}
+
+	// Audit entry recorded for affected Workspace A only, with mcp.tokens_revoked_master_key_loss.
+	var auditWS, auditTarget string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT workspace_id, target_type FROM audit_logs WHERE action = ?`,
+		crypto.RecoveryMCPTokenRevokedAction,
+	).Scan(&auditWS, &auditTarget); err != nil {
+		t.Fatalf("query MCP recovery audit log: %v", err)
+	}
+	if auditWS != wsA || auditTarget != "mcp_access_token" {
+		t.Fatalf("audit row = (%q, %q), want (%q, mcp_access_token)", auditWS, auditTarget, wsA)
+	}
+
+	// Repeat recovery is a no-op.
+	res2, err := crypto.ResetUnreadableOffline(ctx, store, survivingRing)
+	if err != nil || res2 != (crypto.RecoveryResult{}) {
+		t.Fatalf("repeat recovery = (%+v, %v), want zero no-op", res2, err)
+	}
+}

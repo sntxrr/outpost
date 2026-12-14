@@ -1118,6 +1118,38 @@ type MailThreadBackfill struct {
 	WorkspaceID   string `json:"workspace_id"`
 }
 
+type McpAccessToken struct {
+	ID                     string         `json:"id"`
+	UserID                 string         `json:"user_id"`
+	WorkspaceID            string         `json:"workspace_id"`
+	Prefix                 string         `json:"prefix"`
+	SecretMac              []byte         `json:"secret_mac"`
+	KeyID                  string         `json:"key_id"`
+	Label                  string         `json:"label"`
+	PermissionsJson        string         `json:"permissions_json"`
+	AllowedIdentityIdsJson string         `json:"allowed_identity_ids_json"`
+	ExpiresAt              sql.NullString `json:"expires_at"`
+	CreatedAt              string         `json:"created_at"`
+	UpdatedAt              string         `json:"updated_at"`
+	LastUsedAt             sql.NullString `json:"last_used_at"`
+}
+
+type McpConnection struct {
+	ID                     string         `json:"id"`
+	UserID                 string         `json:"user_id"`
+	WorkspaceID            string         `json:"workspace_id"`
+	OauthFamilyID          string         `json:"oauth_family_id"`
+	ClientID               string         `json:"client_id"`
+	DisplayName            string         `json:"display_name"`
+	RedirectUri            string         `json:"redirect_uri"`
+	PermissionsJson        string         `json:"permissions_json"`
+	AllowedIdentityIdsJson string         `json:"allowed_identity_ids_json"`
+	CreatedAt              string         `json:"created_at"`
+	UpdatedAt              string         `json:"updated_at"`
+	LastUsedAt             sql.NullString `json:"last_used_at"`
+	MaxExpiresAt           string         `json:"max_expires_at"`
+}
+
 type MfaChallenge struct {
 	ID         string         `json:"id"`
 	UserID     string         `json:"user_id"`
@@ -1215,40 +1247,64 @@ type NotesFtsEntry struct {
 }
 
 type OauthApproval struct {
-	ApprovalHash string `json:"approval_hash"`
-	ClientID     string `json:"client_id"`
-	SessionID    string `json:"session_id"`
-	RedirectUri  string `json:"redirect_uri"`
-	Challenge    string `json:"challenge"`
-	Scopes       string `json:"scopes"`
-	State        string `json:"state"`
-	ExpiresAt    string `json:"expires_at"`
+	ApprovalHash            string `json:"approval_hash"`
+	ClientID                string `json:"client_id"`
+	SessionID               string `json:"session_id"`
+	RedirectUri             string `json:"redirect_uri"`
+	Challenge               string `json:"challenge"`
+	Scopes                  string `json:"scopes"`
+	State                   string `json:"state"`
+	Purpose                 string `json:"purpose"`
+	Resource                string `json:"resource"`
+	CimdMetadataJson        string `json:"cimd_metadata_json"`
+	SelectedPermissionsJson string `json:"selected_permissions_json"`
+	AllowedIdentityIdsJson  string `json:"allowed_identity_ids_json"`
+	DisplayName             string `json:"display_name"`
+	ExpiresAt               string `json:"expires_at"`
 }
 
 type OauthAuthCode struct {
-	CodeHash    string         `json:"code_hash"`
-	ClientID    string         `json:"client_id"`
-	SessionID   string         `json:"session_id"`
-	RedirectUri string         `json:"redirect_uri"`
-	Challenge   string         `json:"challenge"`
-	Scopes      string         `json:"scopes"`
-	ExpiresAt   string         `json:"expires_at"`
-	FamilyID    sql.NullString `json:"family_id"`
+	CodeHash               string         `json:"code_hash"`
+	ClientID               string         `json:"client_id"`
+	SessionID              string         `json:"session_id"`
+	RedirectUri            string         `json:"redirect_uri"`
+	Challenge              string         `json:"challenge"`
+	Scopes                 string         `json:"scopes"`
+	ExpiresAt              string         `json:"expires_at"`
+	FamilyID               sql.NullString `json:"family_id"`
+	Purpose                string         `json:"purpose"`
+	Resource               string         `json:"resource"`
+	PermissionsJson        string         `json:"permissions_json"`
+	AllowedIdentityIdsJson string         `json:"allowed_identity_ids_json"`
+	DisplayName            string         `json:"display_name"`
 }
 
 type OauthClient struct {
-	ID          string `json:"id"`
-	RedirectUri string `json:"redirect_uri"`
-	Loopback    int64  `json:"loopback"`
+	ID               string         `json:"id"`
+	RedirectUri      string         `json:"redirect_uri"`
+	Loopback         int64          `json:"loopback"`
+	RedirectUrisJson string         `json:"redirect_uris_json"`
+	Purpose          string         `json:"purpose"`
+	RegistrationType string         `json:"registration_type"`
+	ClientName       string         `json:"client_name"`
+	ClientUri        string         `json:"client_uri"`
+	LogoUri          string         `json:"logo_uri"`
+	MetadataOrigin   string         `json:"metadata_origin"`
+	GrantTypesJson   string         `json:"grant_types_json"`
+	CreatedAt        string         `json:"created_at"`
+	ApprovedAt       sql.NullString `json:"approved_at"`
+	LastUsedAt       sql.NullString `json:"last_used_at"`
 }
 
 type OauthFamily struct {
-	ID                string `json:"id"`
-	ClientID          string `json:"client_id"`
-	UserID            string `json:"user_id"`
-	SessionID         string `json:"session_id"`
-	IdleExpiresAt     string `json:"idle_expires_at"`
-	AbsoluteExpiresAt string `json:"absolute_expires_at"`
+	ID                string         `json:"id"`
+	ClientID          string         `json:"client_id"`
+	UserID            string         `json:"user_id"`
+	SessionID         sql.NullString `json:"session_id"`
+	Purpose           string         `json:"purpose"`
+	Resource          string         `json:"resource"`
+	IdleExpiresAt     string         `json:"idle_expires_at"`
+	AbsoluteExpiresAt string         `json:"absolute_expires_at"`
 }
 
 type OauthToken struct {
@@ -1544,6 +1600,7 @@ type User struct {
 	CreatedAt                  string         `json:"created_at"`
 	UpdatedAt                  string         `json:"updated_at"`
 	AuthGeneration             int64          `json:"auth_generation"`
+	McpEnabled                 int64          `json:"mcp_enabled"`
 }
 
 type UserOidcIdentity struct {

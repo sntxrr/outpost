@@ -29,6 +29,9 @@ const (
 
 	appPasswordHKDFInfo = "outpost:v1:app-password-hmac"
 	appPasswordKeyBytes = 32
+
+	mcpTokenHKDFInfo = "outpost.mcp_token.v1"
+	mcpTokenKeyBytes = 32
 )
 
 var (
@@ -420,6 +423,36 @@ func (r *KeyRing) AppPasswordHMAC(secret []byte) (string, []byte, error) {
 // the HKDF-SHA256 subkey derived from keyID (empty defaults to primary).
 func (r *KeyRing) VerifyAppPasswordHMAC(secret, expectedMAC []byte, keyID string) (bool, error) {
 	subkey, err := r.DeriveSubkey(keyID, appPasswordHKDFInfo, appPasswordKeyBytes)
+	if err != nil {
+		return false, err
+	}
+	defer clear(subkey)
+
+	mac := hmac.New(sha256.New, subkey)
+	mac.Write(secret)
+	return hmac.Equal(mac.Sum(nil), expectedMAC), nil
+}
+
+// MCPTokenHMAC computes a keyed HMAC-SHA256 digest of secret using a dedicated
+// HKDF-SHA256 subkey (outpost.mcp_token.v1) derived from the primary Master Key
+// (ADR-0002), cryptographically domain-separated from App Passwords.
+func (r *KeyRing) MCPTokenHMAC(secret []byte) (string, []byte, error) {
+	keyID, subkey, err := r.DerivePrimarySubkey(mcpTokenHKDFInfo, mcpTokenKeyBytes)
+	if err != nil {
+		return "", nil, err
+	}
+	defer clear(subkey)
+
+	mac := hmac.New(sha256.New, subkey)
+	mac.Write(secret)
+	return keyID, mac.Sum(nil), nil
+}
+
+// VerifyMCPTokenHMAC verifies secret against expectedMAC in constant time using
+// the dedicated HKDF-SHA256 subkey (outpost.mcp_token.v1) derived from keyID
+// (empty defaults to primary).
+func (r *KeyRing) VerifyMCPTokenHMAC(secret, expectedMAC []byte, keyID string) (bool, error) {
+	subkey, err := r.DeriveSubkey(keyID, mcpTokenHKDFInfo, mcpTokenKeyBytes)
 	if err != nil {
 		return false, err
 	}

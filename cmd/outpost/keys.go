@@ -112,8 +112,8 @@ func runKeysResetUnreadable(cli cliContext, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(cli.stdout, "Reset %d unreadable DEKs, cleared TOTP for %d Users, and revoked %d App Passwords.\n",
-		result.DEKs, result.TOTP, result.AppPasswords)
+	_, err = fmt.Fprintf(cli.stdout, "Reset %d unreadable DEKs, cleared TOTP for %d Users, revoked %d App Passwords, and revoked %d MCP Access Tokens.\n",
+		result.DEKs, result.TOTP, result.AppPasswords, result.MCPTokens)
 	if err != nil {
 		return err
 	}

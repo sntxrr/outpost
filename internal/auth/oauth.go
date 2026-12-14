@@ -204,7 +204,7 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 		if err != nil {
 			return err
 		}
-		if code.ClientID != clientID || code.RedirectUri != redirect || code.ExpiresAt <= db.FormatTime(now) ||
+		if code.Purpose != "api" || code.ClientID != clientID || code.RedirectUri != redirect || code.ExpiresAt <= db.FormatTime(now) ||
 			subtle.ConstantTimeCompare([]byte(code.Challenge), []byte(challenge)) != 1 {
 			return ErrOAuthGrant
 		}
@@ -230,7 +230,7 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			idle, absolute = now.Add(accessLifetime), now.Add(accessLifetime)
 		}
 		if err := q.InsertOAuthFamily(ctx, sqlcgen.InsertOAuthFamilyParams{
-			ID: familyID, ClientID: clientID, UserID: code.UserID, SessionID: code.SessionID,
+			ID: familyID, ClientID: clientID, UserID: code.UserID, SessionID: nullStr(code.SessionID),
 			IdleExpiresAt: db.FormatTime(idle), AbsoluteExpiresAt: db.FormatTime(absolute),
 		}); err != nil {
 			return err
@@ -296,7 +296,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested str
 		if err != nil {
 			return err
 		}
-		if row.ClientID != clientID {
+		if row.Purpose != "api" || row.ClientID != clientID {
 			return ErrOAuthGrant
 		}
 		expired := row.IdleExpiresAt <= db.FormatTime(now) || row.AbsoluteExpiresAt <= db.FormatTime(now)
@@ -392,7 +392,7 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	}
 	hash := hashOpaqueToken("oauth.access", raw)
 	row, err := s.store.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: hash, Kind: "access"})
-	if err != nil {
+	if err != nil || row.Purpose != "api" {
 		return nil, authctx.ErrUnauthenticated
 	}
 	expires, err := parseTimestamp(row.ExpiresAt)

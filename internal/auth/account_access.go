@@ -83,7 +83,7 @@ func (s *Service) AdminSessionStillActive(ctx context.Context, p *authctx.Princi
 
 func (s *Service) checkOAuthPrincipal(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal) error {
 	row, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: p.TokenID, Kind: "access"})
-	if err == nil && row.UserID == p.UserID && row.WorkspaceID == p.WorkspaceID &&
+	if err == nil && row.Purpose == "api" && row.UserID == p.UserID && row.WorkspaceID == p.WorkspaceID &&
 		row.FamilyID == p.OAuthFamilyID && row.ExpiresAt > db.FormatTime(s.clock.Now()) {
 		return nil
 	}

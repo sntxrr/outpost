@@ -51,6 +51,8 @@ const (
 	PrefixPushSub         Prefix = "psb"
 	PrefixTask            Prefix = "tsk"
 	PrefixTaskColumn      Prefix = "col"
+	PrefixMCPConnection   Prefix = "mcc"
+	PrefixMCPToken        Prefix = "mct"
 )
 
 var (
@@ -97,6 +99,8 @@ var canonicalPrefixes = map[Prefix]struct{}{
 	PrefixPushSub:         {},
 	PrefixTask:            {},
 	PrefixTaskColumn:      {},
+	PrefixMCPConnection:   {},
+	PrefixMCPToken:        {},
 }
 
 // KnownPrefixes returns all canonical 3-letter ID prefixes.
@@ -138,6 +142,8 @@ func KnownPrefixes() []Prefix {
 		PrefixPushSub,
 		PrefixTask,
 		PrefixTaskColumn,
+		PrefixMCPConnection,
+		PrefixMCPToken,
 	}
 }
 
