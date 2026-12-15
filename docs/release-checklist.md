@@ -175,7 +175,7 @@ run restores one on a real Instance's data, with `outpost restore`.
 ## Master Key rotation
 
 Run on a staging or throwaway Instance with real data in it. Read
-[Instance Master Key rotation](account-api.md#instance-master-key-rotation)
+[Instance Master Key rotation](https://github.com/tumbleweedlabs/outpost/wiki/Command-Line-and-Recovery#instance-master-key-rotation)
 first. With the generated `master.key`, rotation removes the old key at once,
 so every DAV App Password stops working and Users must make new ones.
 
@@ -209,7 +209,7 @@ so every DAV App Password stops working and Users must make new ones.
 
 The release workflow starts the arm64 image and binary on GitHub's arm64
 machines. This run installs them on hardware people use, such as a Raspberry
-Pi 5 or an Ampere VPS, following [Install](install.md).
+Pi 5 or an Ampere VPS, following [Install](https://github.com/tumbleweedlabs/outpost/wiki/Install).
 
 - [ ] Docker Compose: the reference stack starts with the release's image,
       `docker compose exec outpost outpost doctor` passes, and the Instance
@@ -228,7 +228,7 @@ Pi 5 or an Ampere VPS, following [Install](install.md).
 
 The release workflow validates the systemd units, but only a real Linux
 machine runs them. Use a fresh Debian or Ubuntu server, x86-64 or arm64, and
-follow [Install](install.md#bare-metal-with-systemd) word for word, from the
+follow [Install](https://github.com/tumbleweedlabs/outpost/wiki/Install#bare-metal-with-systemd) word for word, from the
 release's archive and the tag's `deploy/systemd/` files.
 
 1. Before installing, from a checkout of the tag:
@@ -250,7 +250,7 @@ release's archive and the tag's `deploy/systemd/` files.
       `outpost-run doctor` passes, and `outpost-run backup` writes an archive
       owned by `outpost`.
 - [ ] `sudo systemctl restart outpost` and a reboot both bring it back.
-- [ ] An upgrade by the [Upgrade](upgrade.md#bare-metal) steps keeps the
+- [ ] An upgrade by the [Upgrade](https://github.com/tumbleweedlabs/outpost/wiki/Upgrade#bare-metal) steps keeps the
       data.
 - [ ] `outpost-run restore` of that archive works with the service stopped,
       and refuses while it runs.
