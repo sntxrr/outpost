@@ -234,7 +234,7 @@ test('moves messages by dragging them onto a folder, with the V picker and from 
   // The Inbox the message is in is not offered.
   await expect(options.filter({ hasText: /^Inbox$/ })).toHaveCount(0);
   await combo.fill('rec');
-  await expect(options).toHaveText(['Receipts']);
+  await expect(options.locator('.mail-move-picker-name')).toHaveText(['Receipts']);
   await expect(options.first()).toHaveAttribute('aria-selected', 'true');
   await combo.press('Enter');
   await expect(picker).toHaveCount(0);
@@ -252,7 +252,7 @@ test('moves messages by dragging them onto a folder, with the V picker and from 
   await page.getByTestId('mail-bulk-bar').getByRole('button', { name: 'Move to folder' }).click();
   await expect(picker.getByRole('heading', { name: 'Move 3 selected to folder' })).toBeVisible();
   await combo.fill('proj');
-  await expect(options).toHaveText(['Projects']);
+  await expect(options.locator('.mail-move-picker-name')).toHaveText(['Projects']);
   await combo.press('ArrowDown');
   await combo.press('ArrowUp');
   await combo.press('Enter');
@@ -291,7 +291,30 @@ test('the Move picker offers only real targets, puts the last folder used first,
   await setPreferences(context, origin, { mail_mark_read_delay: 'manual', mail_conversation_grouping: false });
   await fakeMail.createMailbox('Projects');
   await fakeMail.createMailbox('Receipts');
-  await seedInbox(fakeMail, ['Alder report', 'Beech notes', 'Cedar invoice']);
+  await fakeMail.deliverMessage({
+    from: 'Rowan Park <rowan@grove.example>',
+    to: [fakeMail.username],
+    subject: 'Alder report',
+    body: 'About the alder report.',
+    headers: { 'Message-ID': '<picker-recent-0@grove.example>' },
+    date: hoursAgo(3),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Maya Lin <maya@pine.example>',
+    to: [fakeMail.username],
+    subject: 'Beech notes',
+    body: 'About the beech notes.',
+    headers: { 'Message-ID': '<picker-recent-1@pine.example>' },
+    date: hoursAgo(2),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Sora Chen <sora@birch.example>',
+    to: [fakeMail.username],
+    subject: 'Cedar invoice',
+    body: 'About the cedar invoice.',
+    headers: { 'Message-ID': '<picker-recent-2@birch.example>' },
+    date: hoursAgo(1),
+  });
   await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
 
   await page.goto('/mail');
@@ -843,4 +866,202 @@ test('drags mail onto Starred, Spam, Trash, and folders across accounts with mix
   await expect(singleTrashToast).toBeVisible();
   await singleTrashToast.getByRole('button', { name: 'Undo' }).click();
   await expect(row('Personal report')).toBeVisible();
+});
+
+test('ranks Suggested custom folders with reason tags, syncs Recent across reloads, reverts Undo, and keeps V -> Enter safe when async suggestions arrive late', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, {
+    mail_mark_read_delay: 'manual',
+    mail_conversation_grouping: false,
+  });
+
+  await fakeMail.createMailbox('Billing');
+  await fakeMail.createMailbox('Engineering');
+  await fakeMail.createMailbox('Roadmap');
+  await fakeMail.createMailbox('Vendors');
+
+  // Seed existing custom-folder contents for zero cold-start suggestions.
+  await fakeMail.deliverMessage({
+    mailbox: 'Roadmap',
+    from: 'Alex Rivera <alex@roadmap.example>',
+    to: [fakeMail.username],
+    subject: 'Q4 Launch Plan',
+    body: 'Initial roadmap draft.',
+    headers: { 'Message-ID': '<sugg-seed-roadmap@roadmap.example>' },
+    date: hoursAgo(20),
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'Engineering',
+    from: 'Digest Bot <digest@lists.example>',
+    to: [fakeMail.username],
+    subject: 'Weekly changelog',
+    body: 'Engineering notes.',
+    headers: {
+      'Message-ID': '<sugg-seed-list@lists.example>',
+      'List-Id': 'Engineering Digest <eng-digest.lists.example>',
+    },
+    date: hoursAgo(18),
+  });
+
+  // Inbox mail covering Same subject, Mailing list, Sender, Undo, and late-arrival safety.
+  await fakeMail.deliverMessage({
+    from: 'Priya Shah <priya@acme.example>',
+    to: [fakeMail.username],
+    subject: 'Re: Q4 Launch Plan',
+    body: 'Updated milestones.',
+    headers: {
+      'Message-ID': '<sugg-inbox-multi@acme.example>',
+      'List-Id': 'Engineering Digest <eng-digest.lists.example>',
+    },
+    date: hoursAgo(5),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Jordan Wu <jordan@billing.example>',
+    to: [fakeMail.username],
+    subject: 'October statement',
+    body: 'Statement ready.',
+    headers: { 'Message-ID': '<sugg-inbox-bill-1@billing.example>' },
+    date: hoursAgo(4),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Jordan Wu <jordan@billing.example>',
+    to: [fakeMail.username],
+    subject: 'November statement',
+    body: 'Statement ready.',
+    headers: { 'Message-ID': '<sugg-inbox-bill-2@billing.example>' },
+    date: hoursAgo(4),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Jordan Wu <jordan@billing.example>',
+    to: [fakeMail.username],
+    subject: 'December statement',
+    body: 'Fresh statement never opened in picker yet.',
+    headers: { 'Message-ID': '<sugg-inbox-bill-3@billing.example>' },
+    date: hoursAgo(3),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Taylor Kim <taylor@unrelated.example>',
+    to: [fakeMail.username],
+    subject: 'Unrelated hello',
+    body: 'Checking in.',
+    headers: { 'Message-ID': '<sugg-inbox-plain@unrelated.example>' },
+    date: hoursAgo(2),
+  });
+  await fakeMail.deliverMessage({
+    from: 'Casey Patel <casey@undo.example>',
+    to: [fakeMail.username],
+    subject: 'Undo test email',
+    body: 'Testing undo cleanup.',
+    headers: { 'Message-ID': '<sugg-inbox-undo@undo.example>' },
+    date: hoursAgo(1),
+  });
+
+  await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+
+  await page.goto('/mail');
+  const side = sidebar(page);
+  const listPane = page.getByTestId('mail-list-pane');
+  const row = (subject: string) => listPane.locator('.mail-message-row', { hasText: subject });
+  const picker = page.getByTestId('mail-move-picker');
+  const combo = picker.getByRole('combobox', { name: 'Folder' });
+
+  await expect(row('Re: Q4 Launch Plan')).toBeVisible();
+
+  // 1. Zero cold-start Suggested section ranks Same subject before Mailing list and auto-highlights index 0 for V -> Enter.
+  await row('Re: Q4 Launch Plan').click();
+  await page.keyboard.press('v');
+  const suggestedGroup = picker.getByRole('group', { name: 'Suggested' });
+  await expect(suggestedGroup.getByRole('option')).toHaveCount(2);
+  await expect(suggestedGroup.locator('.mail-move-picker-name')).toHaveText(['Roadmap', 'Engineering']);
+  await expect(suggestedGroup.locator('.mail-move-picker-reason')).toHaveText(['Same subject', 'Mailing list']);
+  await expect(picker.getByRole('option').first()).toHaveAttribute('aria-selected', 'true');
+  await expect(picker.getByRole('option').first().locator('.mail-move-picker-name')).toHaveText('Roadmap');
+  await combo.press('Enter');
+  await expect(picker).toHaveCount(0);
+  await expect(row('Re: Q4 Launch Plan')).toHaveCount(0);
+
+  // 2. Manual move to Billing records SQLite history; reloading with cleared localStorage still shows Billing & Roadmap under cross-device Recent.
+  await row('October statement').click();
+  await page.keyboard.press('v');
+  await picker.getByRole('option', { name: 'Billing' }).click();
+  await expect(row('October statement')).toHaveCount(0);
+
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await expect(row('Unrelated hello')).toBeVisible();
+
+  // For an unrelated sender, cross-device Recent comes straight from SQLite (Billing newest, then Roadmap).
+  await row('Unrelated hello').click();
+  await page.keyboard.press('v');
+  const recentGroup = picker.getByRole('group', { name: 'Recent' });
+  await expect(recentGroup.locator('.mail-move-picker-name')).toHaveText(['Billing', 'Roadmap']);
+  await page.keyboard.press('Escape');
+  await expect(picker).toHaveCount(0);
+
+  // For another message from Jordan Wu, Billing is Suggested (Sender) and deduplicated out of Recent (only Roadmap stays in Recent).
+  await row('November statement').click();
+  await page.keyboard.press('v');
+  await expect(suggestedGroup.locator('.mail-move-picker-name')).toHaveText(['Billing']);
+  await expect(suggestedGroup.locator('.mail-move-picker-reason')).toHaveText(['Sender']);
+  await expect(recentGroup.locator('.mail-move-picker-name')).toHaveText(['Roadmap']);
+  await page.keyboard.press('Escape');
+  await expect(picker).toHaveCount(0);
+
+  // 3. Late-arriving suggestions on a fresh uncached row must open immediately with cached Recent
+  //    and NOT hijack highlight when the User pressed ArrowDown before suggestions resolved.
+  let releaseSuggestions: (() => void) | null = null;
+  let markSuggestionsRequested: (() => void) | null = null;
+  const suggestionsRequested = new Promise<void>((resolve) => {
+    markSuggestionsRequested = resolve;
+  });
+  const suggestionsGate = new Promise<void>((resolve) => {
+    releaseSuggestions = resolve;
+  });
+  await page.route('**/api/v1/mail/folders/suggestions', async (route) => {
+    markSuggestionsRequested?.();
+    await suggestionsGate;
+    await route.continue();
+  });
+
+  await row('December statement').click();
+  await page.keyboard.press('v');
+  await expect(combo).toBeFocused();
+  await suggestionsRequested;
+  // Before suggestions arrive: Suggested does not exist yet, while cached Recent is already visible.
+  await expect(suggestedGroup).toHaveCount(0);
+  await expect(recentGroup.locator('.mail-move-picker-name')).toHaveText(['Billing', 'Roadmap']);
+  // Press ArrowDown off index 0 (Billing) onto Roadmap before suggestions resolve.
+  await combo.press('ArrowDown');
+  await expect(picker.locator('[role="option"][aria-selected="true"] .mail-move-picker-name')).toHaveText('Roadmap');
+
+  // Release suggestions: Billing moves into Suggested at index 0, but highlight stays pinned on Roadmap!
+  releaseSuggestions!();
+  await expect(suggestedGroup.locator('.mail-move-picker-name')).toHaveText(['Billing']);
+  await expect(picker.locator('[role="option"][aria-selected="true"] .mail-move-picker-name')).toHaveText('Roadmap');
+  await page.unroute('**/api/v1/mail/folders/suggestions');
+  await page.keyboard.press('Escape');
+  await expect(picker).toHaveCount(0);
+
+  // 4. Undo after a manual move to Vendors reverts the move and removes Vendors from Recent.
+  await row('Undo test email').click();
+  await page.keyboard.press('v');
+  await picker.getByRole('option', { name: 'Vendors' }).click();
+  await expect(row('Undo test email')).toHaveCount(0);
+  const movedToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Moved 1 message to Vendors' });
+  await expect(movedToast).toBeVisible();
+  await movedToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(row('Undo test email')).toBeVisible();
+
+  await row('Unrelated hello').click();
+  await page.keyboard.press('v');
+  await expect(recentGroup.locator('.mail-move-picker-name')).toHaveText(['Billing', 'Roadmap']);
+  await expect(recentGroup.getByRole('option', { name: 'Vendors' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await side.folder('Vendors').click();
+  await expect(listPane.locator('.mail-message-row')).toHaveCount(0);
 });

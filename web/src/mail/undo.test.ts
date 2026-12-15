@@ -231,15 +231,16 @@ describe('undoMoves', () => {
       response: new Response(null, { status: 200 }),
     } as never);
     const invalidateQueries = vi.fn().mockResolvedValue(undefined);
-    const queryClient = { invalidateQueries } as unknown as QueryClient;
+    const removeQueries = vi.fn();
+    const queryClient = { invalidateQueries, removeQueries } as unknown as QueryClient;
 
     try {
       await undoMoves(
         queryClient,
         'usr_1',
         [
-          { message_id: 'msg_both', from_folder_id: 'mfl_inbox', was_unread: true, was_flagged: true },
-          { message_id: 'msg_flagged_only', from_folder_id: 'mfl_inbox', was_unread: false, was_flagged: true },
+          { message_id: 'msg_both', from_folder_id: 'mfl_inbox', was_unread: true, was_flagged: true, move_history_id: 101 },
+          { message_id: 'msg_flagged_only', from_folder_id: 'mfl_inbox', was_unread: false, was_flagged: true, move_history_id: 102 },
           { message_id: 'msg_unread_only', from_folder_id: 'mfl_inbox', was_unread: true, was_flagged: false },
           { message_id: 'msg_neither', from_folder_id: 'mfl_inbox', was_unread: false },
         ],
@@ -252,6 +253,8 @@ describe('undoMoves', () => {
           action: 'move',
           message_ids: ['msg_both', 'msg_flagged_only', 'msg_unread_only', 'msg_neither'],
           destination_folder_id: 'mfl_inbox',
+          is_undo: true,
+          revert_move_history_ids: [101, 102],
         },
       });
       expect(postSpy).toHaveBeenNthCalledWith(2, '/api/v1/mail/messages/actions', {
@@ -267,6 +270,7 @@ describe('undoMoves', () => {
         },
       });
       expect(invalidateQueries).toHaveBeenCalled();
+      expect(removeQueries).toHaveBeenCalledWith({ queryKey: ['mail', 'usr_1', 'move-recents'] });
     } finally {
       postSpy.mockRestore();
     }
@@ -278,7 +282,10 @@ describe('undoMoves', () => {
       error: undefined,
       response: new Response(null, { status: 200 }),
     } as never);
-    const queryClient = { invalidateQueries: vi.fn().mockResolvedValue(undefined) } as unknown as QueryClient;
+    const queryClient = {
+      invalidateQueries: vi.fn().mockResolvedValue(undefined),
+      removeQueries: vi.fn(),
+    } as unknown as QueryClient;
 
     try {
       await undoMoves(
@@ -294,6 +301,7 @@ describe('undoMoves', () => {
           action: 'move',
           message_ids: ['msg_plain'],
           destination_folder_id: 'mfl_inbox',
+          is_undo: true,
         },
       });
     } finally {

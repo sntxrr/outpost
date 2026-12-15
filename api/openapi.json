@@ -9837,6 +9837,54 @@
         ],
         "type": "object"
       },
+      "MailFolderSuggestion": {
+        "additionalProperties": false,
+        "properties": {
+          "folder_id": {
+            "description": "Suggested custom folder identifier (mfl_...).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Primary signal that ranked this folder.",
+            "enum": [
+              "same_subject",
+              "mailing_list",
+              "sender",
+              "domain"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "folder_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "MailFolderSuggestionsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "recent": {
+            "description": "Up to 4 recently used destination folder IDs (mfl_...) for this Mail Account, newest first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "suggested": {
+            "description": "Up to 3 ranked custom folders for the selected mail.",
+            "items": {
+              "$ref": "#/components/schemas/MailFolderSuggestion"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "suggested",
+          "recent"
+        ],
+        "type": "object"
+      },
       "MailHeader": {
         "additionalProperties": false,
         "properties": {
@@ -10279,10 +10327,26 @@
             "maxLength": 64,
             "type": "string"
           },
+          "is_undo": {
+            "description": "True when undoing a previous move; skips recording manual move history and removes the undone history entries.",
+            "type": "boolean"
+          },
           "message_ids": {
             "description": "Messages to act on (msg_...).",
             "items": {
               "type": "string"
+            },
+            "maxItems": 500,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "revert_move_history_ids": {
+            "description": "Move history entry IDs returned by the original move to delete when is_undo is true.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
             },
             "maxItems": 500,
             "type": [
@@ -12197,6 +12261,11 @@
           "message_id": {
             "description": "The stored message (msg_...) that moved. It keeps this ID in its new folder.",
             "type": "string"
+          },
+          "move_history_id": {
+            "description": "Recorded mail_move_history entry ID when this move was recorded as a manual move, passed back on Undo.",
+            "format": "int64",
+            "type": "integer"
           },
           "was_flagged": {
             "description": "The message was flagged before the move.",
@@ -18055,6 +18124,48 @@
           "endpoint_hash",
           "current",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "SuggestMailFoldersInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "description": "Mail Account identifier (mac_...).",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "message_ids": {
+            "description": "Selected message identifiers (msg_...). Only the first 50 rows across message_ids and thread_ids are scored.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "source_folder_id": {
+            "description": "Optional current folder identifier (mfl_...) to exclude from suggestions and recents.",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "thread_ids": {
+            "description": "Selected conversation identifiers (thr_...). Only the first 50 rows across message_ids and thread_ids are scored.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "account_id"
         ],
         "type": "object"
       },
@@ -46934,6 +47045,156 @@
           }
         ],
         "summary": "Create a folder on the mail server",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/folders/suggestions": {
+      "post": {
+        "description": "Returns up to 3 Suggested custom folders (with reason tags: same_subject, mailing_list, sender, domain) excluding system folder roles and the source folder, plus up to 4 cross-device Recent folders from manual move history.",
+        "operationId": "suggestMailFolders",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuggestMailFoldersInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFolderSuggestionsResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Rank Move picker destination folders and cross-device Recent folders for selected mail",
         "tags": [
           "Mail"
         ]
