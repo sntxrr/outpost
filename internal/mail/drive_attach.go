@@ -82,7 +82,7 @@ func (s *Service) AttachFromDrive(ctx context.Context, workspaceID, userID, draf
 	}
 
 	fileLimit := s.MaxSimpleUploadBytes()
-	var msgLimit, existingEncoded int64
+	var msgLimit, inlineDraftLimit, existingRegularEncoded, existingInlineRaw int64
 	if err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
@@ -109,12 +109,17 @@ func (s *Service) AttachFromDrive(ctx context.Context, workspaceID, userID, draf
 			return fmt.Errorf("%w: a message can hold at most %d files", ErrInvalidDraft, maxDraftAttachments)
 		}
 		msgLimit = s.messageLimit(acct.SmtpMaxMessageBytes)
+		inlineDraftLimit = s.inlineDraftUploadLimit(acct.SmtpMaxMessageBytes)
 		// Count the saved text too, so a file that fits on its own but not
 		// with the message around it gets the Share Link offer now instead
 		// of failing at Send.
-		existingEncoded = messageTextEstimate(draft)
+		existingRegularEncoded = messageTextEstimate(draft)
 		for _, r := range rows {
-			existingEncoded += encodedAttachmentSize(r.SizeBytes)
+			if r.Inline {
+				existingInlineRaw += r.SizeBytes
+			} else {
+				existingRegularEncoded += encodedAttachmentSize(r.SizeBytes)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -145,9 +150,13 @@ func (s *Service) AttachFromDrive(ctx context.Context, workspaceID, userID, draf
 		_ = content.Reader.Close()
 		return MailDraftAttachment{}, tooLarge(ErrAttachmentTooLarge, content.Size, fileLimit)
 	}
-	if existingEncoded+encodedAttachmentSize(content.Size) > msgLimit {
+	if existingRegularEncoded+encodedAttachmentSize(content.Size) > msgLimit {
 		_ = content.Reader.Close()
 		return MailDraftAttachment{}, tooLarge(ErrMessageTooLarge, content.Size, msgLimit)
+	}
+	if existingInlineRaw > 0 && existingRegularEncoded+encodedAttachmentSize(content.Size)+existingInlineRaw > inlineDraftLimit {
+		_ = content.Reader.Close()
+		return MailDraftAttachment{}, tooLarge(ErrMessageTooLarge, content.Size, inlineDraftLimit)
 	}
 
 	data, readErr := io.ReadAll(io.LimitReader(content.Reader, fileLimit+1))
@@ -164,8 +173,11 @@ func (s *Service) AttachFromDrive(ctx context.Context, workspaceID, userID, draf
 	if actualSize > fileLimit {
 		return MailDraftAttachment{}, tooLarge(ErrAttachmentTooLarge, actualSize, fileLimit)
 	}
-	if existingEncoded+encodedAttachmentSize(actualSize) > msgLimit {
+	if existingRegularEncoded+encodedAttachmentSize(actualSize) > msgLimit {
 		return MailDraftAttachment{}, tooLarge(ErrMessageTooLarge, actualSize, msgLimit)
+	}
+	if existingInlineRaw > 0 && existingRegularEncoded+encodedAttachmentSize(actualSize)+existingInlineRaw > inlineDraftLimit {
+		return MailDraftAttachment{}, tooLarge(ErrMessageTooLarge, actualSize, inlineDraftLimit)
 	}
 
 	att, err := s.UploadDraftAttachment(ctx, workspaceID, userID, draftID, AttachmentUpload{

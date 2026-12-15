@@ -561,6 +561,7 @@ function makePrefs(overrides?: Partial<Preferences>): Preferences {
     mail_mark_read_on_archive: true,
     mail_mark_read_on_move: false,
     mail_undo_send_seconds: 5,
+    mail_inline_image_size: 'large',
     mail_badge_mode: 'dot',
     mail_tab_title_count: false,
     mail_desktop_notifications: false,

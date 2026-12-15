@@ -862,11 +862,16 @@ func populateOutboxPreview(r sqlcgen.MailOutbox, out *MailOutboxResource) {
 
 	if rawFrom != nil {
 		out.From = rawFrom
+	} else if hasSaved && saved.From != nil && strings.TrimSpace(saved.From.Address) != "" {
+		cp := *saved.From
+		out.From = &cp
 	} else if addr := strings.TrimSpace(r.EnvelopeFrom); addr != "" {
 		out.From = &MailAddress{Address: addr}
 	}
 	if len(rawReplyTo) > 0 {
 		out.ReplyTo = rawReplyTo
+	} else if hasSaved && len(saved.ReplyTo) > 0 {
+		out.ReplyTo = saved.ReplyTo
 	}
 
 	if hasSaved && (len(saved.To) > 0 || len(saved.Cc) > 0 || len(saved.Bcc) > 0) {
@@ -895,9 +900,30 @@ func populateOutboxPreview(r sqlcgen.MailOutbox, out *MailOutboxResource) {
 			out.BodyText = text
 		} else {
 			combined := saved.BodyHTML + saved.QuoteHTML
-			frag := cleanedFragment(combined)
-			out.BodyHTML = renderChildren(frag).String()
-			out.BodyText = strings.TrimSpace(composeText(frag))
+			inlineURLs := map[string]bool{}
+			// Draft attachment rows stay alive while the outbox entry is unsent
+			// (status != 'sent' && smtp_accepted_at == ''). Once accepted, the
+			// DB trigger deletes those rows, so stop emitting draft URLs.
+			if r.Status != OutboxSent && r.SmtpAcceptedAt == "" {
+				for _, a := range saved.Attachments {
+					if a.Inline && a.ContentURL != "" {
+						inlineURLs[a.ContentURL] = true
+					}
+				}
+			}
+			if len(inlineURLs) > 0 {
+				out.BodyHTML = composeEditorHTMLWithImages(combined, func(src string) (string, bool) {
+					if inlineURLs[src] {
+						return src, true
+					}
+					return "", false
+				})
+				out.BodyText = strings.TrimSpace(composeText(cleanedFragment(combined)))
+			} else {
+				frag := cleanedFragment(combined)
+				out.BodyHTML = renderChildren(frag).String()
+				out.BodyText = strings.TrimSpace(composeText(frag))
+			}
 		}
 	} else {
 		if rawHTML != "" {

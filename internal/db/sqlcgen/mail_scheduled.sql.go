@@ -184,7 +184,7 @@ func (q *Queries) RescheduleMailOutbox(ctx context.Context, arg RescheduleMailOu
 	return i, err
 }
 
-const updateMailOutboxRawMessage = `-- name: UpdateMailOutboxRawMessage :exec
+const updateMailOutboxRawMessage = `-- name: UpdateMailOutboxRawMessage :execrows
 UPDATE mail_outbox
 SET raw_message = ?1
 WHERE workspace_id = ?2
@@ -199,7 +199,10 @@ type UpdateMailOutboxRawMessageParams struct {
 	ID          string `json:"id"`
 }
 
-func (q *Queries) UpdateMailOutboxRawMessage(ctx context.Context, arg UpdateMailOutboxRawMessageParams) error {
-	_, err := q.db.ExecContext(ctx, updateMailOutboxRawMessage, arg.RawMessage, arg.WorkspaceID, arg.ID)
-	return err
+func (q *Queries) UpdateMailOutboxRawMessage(ctx context.Context, arg UpdateMailOutboxRawMessageParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateMailOutboxRawMessage, arg.RawMessage, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
