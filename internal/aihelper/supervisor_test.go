@@ -310,10 +310,12 @@ func runFakeLlamaServer(args []string) int {
 					// SIGTERM was observed, then stay alive until SIGKILL.
 					client := &http.Client{Transport: &http.Transport{Proxy: nil}}
 					resp, err := client.Post(spec.NotifyURL+"/sigterm", "text/plain", strings.NewReader("ok"))
-					if err == nil {
-						_, _ = io.Copy(io.Discard, resp.Body)
-						_ = resp.Body.Close()
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "fake llama-server: notify sigterm: %v\n", err)
+						return 5
 					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
 				}
 				continue
 			}
