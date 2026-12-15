@@ -1,0 +1,182 @@
+import { QueryClient } from '@tanstack/react-query';
+import { describe, expect, it } from 'vitest';
+import { validateMailSearch } from './search-query';
+import {
+  applyMailViewCounts,
+  isFolderRoleEligibleForMailViews,
+  isMailViewOverrideTarget,
+  mailViewNavBadge,
+  mailViewUnreadCount,
+  mailViewsKey,
+  parseMailViewCounts,
+  type MailViewResource,
+} from './views-api';
+import {
+  mailViewsExpandedStorageKey,
+  readMailViewsExpanded,
+  writeMailViewsExpanded,
+} from './views-nav';
+import { resolveMembershipStates } from './views-picker';
+
+describe('Mail Views helpers', () => {
+  it('computes App Drawer unread indicators honoring badge_mode and grouping', () => {
+    const view: Pick<MailViewResource, 'unread_messages' | 'unread_conversations'> = {
+      unread_messages: 120,
+      unread_conversations: 4,
+    };
+    expect(mailViewUnreadCount(view, true)).toBe(4);
+    expect(mailViewUnreadCount(view, false)).toBe(120);
+
+    expect(mailViewNavBadge(0, 'dot')).toEqual({ kind: 'none' });
+    expect(mailViewNavBadge(0, 'count')).toEqual({ kind: 'none' });
+    expect(mailViewNavBadge(4, 'off')).toEqual({ kind: 'none' });
+    expect(mailViewNavBadge(4, 'dot')).toEqual({ kind: 'dot', ariaLabel: '4 unread' });
+    expect(mailViewNavBadge(4, 'count')).toEqual({ kind: 'count', text: '4', ariaLabel: '4 unread' });
+    expect(mailViewNavBadge(120, 'count')).toEqual({ kind: 'count', text: '99+', ariaLabel: '120 unread' });
+  });
+
+  it('identifies override-capable non-VIP views and eligible folder roles', () => {
+    expect(isMailViewOverrideTarget({ id: 'invites', supports_overrides: true })).toBe(true);
+    expect(isMailViewOverrideTarget({ id: 'notifications', supports_overrides: true })).toBe(true);
+    expect(isMailViewOverrideTarget({ id: 'newsletters', supports_overrides: true })).toBe(true);
+    expect(isMailViewOverrideTarget({ id: 'mrl_01234567-89ab-cdef-0123-456789abcdef', supports_overrides: true })).toBe(true);
+    expect(isMailViewOverrideTarget({ id: 'vip', supports_overrides: true })).toBe(false);
+    expect(isMailViewOverrideTarget({ id: 'vip', supports_overrides: false })).toBe(false);
+    expect(isMailViewOverrideTarget({ id: 'invites', supports_overrides: false })).toBe(false);
+
+    expect(isFolderRoleEligibleForMailViews(undefined)).toBe(true);
+    expect(isFolderRoleEligibleForMailViews('')).toBe(true);
+    expect(isFolderRoleEligibleForMailViews('inbox')).toBe(true);
+    expect(isFolderRoleEligibleForMailViews('archive')).toBe(true);
+    expect(isFolderRoleEligibleForMailViews('snoozed')).toBe(true);
+    expect(isFolderRoleEligibleForMailViews('trash')).toBe(false);
+    expect(isFolderRoleEligibleForMailViews('spam')).toBe(false);
+    expect(isFolderRoleEligibleForMailViews('drafts')).toBe(false);
+    expect(isFolderRoleEligibleForMailViews('sent')).toBe(false);
+  });
+
+  it('parses and patches mail.counts_updated.views in place for both enabled and include_hidden caches', () => {
+    expect(parseMailViewCounts(null)).toBeNull();
+    expect(parseMailViewCounts([])).toBeNull();
+    expect(parseMailViewCounts([{ view_id: '', unread_messages: 1, unread_conversations: 1 }])).toBeNull();
+    expect(
+      parseMailViewCounts([
+        { view_id: 'invites', unread_messages: 2, unread_conversations: 1 },
+        { view_id: 'bad', unread_messages: -1, unread_conversations: 0 },
+      ]),
+    ).toEqual([{ view_id: 'invites', unread_messages: 2, unread_conversations: 1 }]);
+
+    const queryClient = new QueryClient();
+    const userID = 'usr_test';
+    const seed: MailViewResource[] = [
+      {
+        id: 'invites',
+        kind: 'builtin',
+        name: 'Invites',
+        hidden: false,
+        supports_overrides: true,
+        unread_messages: 0,
+        unread_conversations: 0,
+      },
+      {
+        id: 'newsletters',
+        kind: 'builtin',
+        name: 'Newsletters',
+        hidden: true,
+        supports_overrides: true,
+        unread_messages: 5,
+        unread_conversations: 3,
+      },
+    ];
+    queryClient.setQueryData(mailViewsKey(userID, false), [seed[0]]);
+    queryClient.setQueryData(mailViewsKey(userID, true), seed);
+
+    expect(
+      applyMailViewCounts(queryClient, userID, [
+        { view_id: 'invites', unread_messages: 4, unread_conversations: 2 },
+        { view_id: 'newsletters', unread_messages: 1, unread_conversations: 1 },
+      ]),
+    ).toBe(true);
+
+    expect(queryClient.getQueryData<MailViewResource[]>(mailViewsKey(userID, false))).toEqual([
+      expect.objectContaining({ id: 'invites', unread_messages: 4, unread_conversations: 2 }),
+    ]);
+    expect(queryClient.getQueryData<MailViewResource[]>(mailViewsKey(userID, true))).toEqual([
+      expect.objectContaining({ id: 'invites', unread_messages: 4, unread_conversations: 2 }),
+      expect.objectContaining({ id: 'newsletters', unread_messages: 1, unread_conversations: 1 }),
+    ]);
+  });
+
+  it('resolves all, some, none, loading, and unknown membership states for Mail Views picker targets', () => {
+    const views = [{ id: 'invites' }, { id: 'notifications' }, { id: 'newsletters' }];
+    const states = resolveMembershipStates(views, [
+      { status: 'ready', views: ['invites', 'notifications'] },
+      { status: 'ready', views: ['invites'] },
+    ]);
+    expect(states.get('invites')).toBe('all');
+    expect(states.get('notifications')).toBe('some');
+    expect(states.get('newsletters')).toBe('none');
+
+    // While detail queries are loading, non-active views report 'loading' (blocking premature Enter),
+    // while the currently active view is already known to contain all selected rows ('all').
+    const pendingStates = resolveMembershipStates(views, [{ status: 'loading' }], {
+      totalRows: 1,
+      activeMailViewID: 'newsletters',
+    });
+    expect(pendingStates.get('newsletters')).toBe('all');
+    expect(pendingStates.get('invites')).toBe('loading');
+    expect(pendingStates.get('notifications')).toBe('loading');
+
+    // When a selection exceeds the sampled count, unverified uniform views report 'unknown' instead of guessing,
+    // while provably mixed views still report 'some' and the active view remains 'all'.
+    const truncatedStates = resolveMembershipStates(
+      views,
+      [
+        { status: 'ready', views: ['invites', 'notifications'] },
+        { status: 'ready', views: ['invites'] },
+      ],
+      { totalRows: 60, activeMailViewID: 'newsletters' },
+    );
+    expect(truncatedStates.get('newsletters')).toBe('all');
+    expect(truncatedStates.get('notifications')).toBe('some');
+    expect(truncatedStates.get('invites')).toBe('unknown');
+
+    // Failed detail fetches also report 'unknown' rather than falsely guessing 'none'.
+    const erroredStates = resolveMembershipStates(views, [{ status: 'error' }], { totalRows: 1 });
+    expect(erroredStates.get('invites')).toBe('unknown');
+  });
+
+  it('persists collapsible Views section state in localStorage per user, expanded by default', () => {
+    const store = new Map<string, string>();
+    const originalWindow = globalThis.window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => store.set(k, v),
+        },
+      },
+    });
+    try {
+      expect(readMailViewsExpanded('usr_a')).toBe(true);
+      writeMailViewsExpanded('usr_a', false);
+      expect(store.get(mailViewsExpandedStorageKey('usr_a'))).toBe('false');
+      expect(readMailViewsExpanded('usr_a')).toBe(false);
+      expect(readMailViewsExpanded('usr_b')).toBe(true);
+      writeMailViewsExpanded('usr_a', true);
+      expect(readMailViewsExpanded('usr_a')).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: originalWindow });
+    }
+  });
+
+  it('validates ?mail_view= search params for Built-in and Rule-backed Mail View jumps', () => {
+    expect(validateMailSearch({ mail_view: 'invites' }).mail_view).toBe('invites');
+    expect(validateMailSearch({ mail_view: 'mrl_01234567-89ab-cdef-0123-456789abcdef' }).mail_view).toBe(
+      'mrl_01234567-89ab-cdef-0123-456789abcdef',
+    );
+    expect(validateMailSearch({ mail_view: '../bad' }).mail_view).toBeUndefined();
+    expect(validateMailSearch({ mail_view: '' }).mail_view).toBeUndefined();
+  });
+});

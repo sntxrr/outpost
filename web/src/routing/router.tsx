@@ -233,23 +233,28 @@ const mail = createRoute({
   component: withPreload(function MailRoute() {
     const navigate = mail.useNavigate();
     const router = useRouter();
-    const { q, message, folder, view, sort } = mail.useSearch();
+    const { q, message, folder, mail_view, view, sort } = mail.useSearch();
     const onMessageOpened = useCallback(() => {
       void navigate({ search: (current) => ({ ...current, message: undefined }), replace: true, resetScroll: false });
     }, [navigate]);
     const onFolderOpened = useCallback(() => {
       void navigate({ search: (current) => ({ ...current, folder: undefined }), replace: true, resetScroll: false });
     }, [navigate]);
+    const onMailViewOpened = useCallback(() => {
+      void navigate({ search: (current) => ({ ...current, mail_view: undefined }), replace: true, resetScroll: false });
+    }, [navigate]);
     const onPhoneScreen = useCallback((next: MailPhoneScreen | undefined, how: 'push' | 'replace' | 'back') => {
       if (how === 'back') router.history.back();
       else void navigate({ search: (current) => ({ ...current, view: next }), replace: how === 'replace', resetScroll: false });
     }, [navigate, router]);
+    const onQueryChange = useCallback((query: string) => {
+      void navigate({ search: (current) => ({ ...current, q: query || undefined }), replace: true, resetScroll: false });
+    }, [navigate]);
     return <LazyMailPage userID={mail.useRouteContext().user.id} query={q ?? ''} openMessageID={message}
       openFolderID={folder} onFolderOpened={onFolderOpened}
+      openMailViewID={mail_view} onMailViewOpened={onMailViewOpened}
       phoneScreen={view} sort={sort} onPhoneScreen={onPhoneScreen}
-      onQueryChange={(query) => {
-        void navigate({ search: (current) => ({ ...current, q: query || undefined }), replace: true, resetScroll: false });
-      }}
+      onQueryChange={onQueryChange}
       onMessageOpened={onMessageOpened} />;
   }, LazyMailPage),
 });

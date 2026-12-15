@@ -344,7 +344,7 @@ test('Follow-ups groups Due (Reply, Reschedule, Done) and Waiting, patches live 
   const sidebarNavOrder = await sidebar.locator('nav').evaluateAll((els) =>
     els.map((el) => el.getAttribute('aria-label')),
   );
-  expect(sidebarNavOrder).toEqual(['Unified views', 'Outbox', 'Mail Accounts']);
+  expect(sidebarNavOrder).toEqual(['Unified views', 'Outbox', 'Mail views', 'Mail Accounts']);
 
   // 2. With only a Waiting reminder (due_count = 0), Follow-ups shows NO badge or dot.
   await expect(page.getByTestId('mail-follow-ups-badge-dot')).toHaveCount(0);
@@ -523,7 +523,7 @@ test('on a <768px phone, Mailboxes renders Follow-ups between Snoozed and Schedu
   const sidebarNavOrder = await sidebar.locator('nav').evaluateAll((els) =>
     els.map((el) => el.getAttribute('aria-label')),
   );
-  expect(sidebarNavOrder).toEqual(['Unified views', 'Outbox', 'Mail Accounts']);
+  expect(sidebarNavOrder).toEqual(['Unified views', 'Outbox', 'Mail views', 'Mail Accounts']);
 
   await unified.getByRole('button', { name: /^Follow-ups/ }).click();
   const followUpsView = page.getByTestId('mail-follow-ups-view');

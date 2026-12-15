@@ -42,6 +42,8 @@ export interface MailContextMenuActions {
   anyUnread: boolean;
   allowed: ReadonlySet<MailMessageAction>;
   canSnooze: boolean;
+  canEditViews: boolean;
+  currentMailViewName?: string;
   pending: boolean;
   onReply: () => void;
   onReplyAll: () => void;
@@ -53,6 +55,8 @@ export interface MailContextMenuActions {
   onToggleRead: () => void;
   onSnooze: () => void;
   onMove: () => void;
+  onEditViews: () => void;
+  onRemoveFromCurrentView?: () => void;
   onAddToTasksNew: () => void;
   onAddToTasksExisting: () => void;
   onAddToCalendar: () => void;
@@ -150,6 +154,22 @@ export const mailMessageContextActions = defineContextMenuActions<MailContextMen
     scope: 'batch',
     disabled: ({ target }) => target.pending,
     onSelect: ({ target }) => target.onMove(),
+  },
+  {
+    id: 'mail-views',
+    label: 'Mail views…',
+    scope: 'batch',
+    visible: ({ target }) => target.canEditViews,
+    disabled: ({ target }) => target.pending,
+    onSelect: ({ target }) => target.onEditViews(),
+  },
+  {
+    id: 'remove-from-view',
+    label: ({ target }) => `Remove from ${target.currentMailViewName ?? 'view'}`,
+    scope: 'batch',
+    visible: ({ target }) => Boolean(target.canEditViews && target.currentMailViewName && target.onRemoveFromCurrentView),
+    disabled: ({ target }) => target.pending,
+    onSelect: ({ target }) => target.onRemoveFromCurrentView?.(),
   },
   { kind: 'separator', id: 'sep-cross-pillar' },
   {

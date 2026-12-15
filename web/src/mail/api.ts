@@ -210,6 +210,7 @@ export function useUpdateMailMessagesRead(userID: string) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversation'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'messages'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] });
+      void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'views'] });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
     },
   });
@@ -330,6 +331,7 @@ export function useUpdateMailMessageRead(userID: string) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversations'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversation'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] });
+      void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'views'] });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
     },
   });

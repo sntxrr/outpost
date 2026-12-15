@@ -21,6 +21,7 @@ import { MailRemoteImageSenders } from './mail-remote-images';
 import { MailRules } from './mail-rules';
 import { MailSignatures } from './mail-signatures';
 import { MailUnsubscribedLists } from './mail-unsubscribed-lists';
+import { MailViewsSettings } from './mail-views';
 import { savePreferences } from './save-preferences';
 import './settings.css';
 
@@ -656,6 +657,8 @@ export function MailSettings({ userID }: { userID: string }) {
         <div id="mail-send-checks"><SendChecksSetting userID={userID} /></div>
         <div id="mark-read-on-filing"><MarkReadOnFilingSetting userID={userID} /></div>
       </section>
+
+      <MailViewsSettings userID={userID} />
 
       <MailSignatures userID={userID} />
 

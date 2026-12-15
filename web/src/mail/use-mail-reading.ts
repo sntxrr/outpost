@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { recordRecentItem } from '../shell/recent-items';
 import { useMailMessage, useUpdateMailMessageRead, type MailFolder } from './api';
 import { useCompose } from './compose/store';
@@ -176,11 +176,11 @@ export function useMailReading({
     setSourceTarget(null);
   }
 
-  function closeReader(bumpSeq = false) {
+  const closeReader = useCallback((bumpSeq = false) => {
     setSelectedMessageID(null);
     if (bumpSeq) setSelectionSeq((n) => n + 1);
     setSourceTarget(null);
-  }
+  }, []);
 
   function openSource(target: { messageID: string; subject: string }) {
     setSourceTarget(target);

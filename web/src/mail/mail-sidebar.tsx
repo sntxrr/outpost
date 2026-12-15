@@ -11,12 +11,13 @@ import { AccountReconnectHint } from './account-reconnect-hint';
 import { useReorderMailAccounts, type MailAccount } from './api';
 import type { FolderDialogState } from './folder-manage';
 import { MailFolderTree } from './folder-tree';
-import { evaluateFolderDrop, evaluateUnifiedDrop } from './mail-drag';
+import { evaluateFolderDrop, evaluateMailViewDrop, evaluateUnifiedDrop } from './mail-drag';
 import type { ListRow } from './mail-list-rows';
 import { OutboxNavItem } from './outbox/outbox-nav';
 import { MailUnifiedNav, type MailSelection } from './unified-nav';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
+import { MailViewsNav } from './views-nav';
 
 interface MailSidebarProps {
   userID: string;
@@ -54,6 +55,8 @@ export function MailSidebar({
     followUpsDueCount,
     badgeMode,
     scheduledCount,
+    mailViews,
+    grouping,
   } = view;
   const searchActive = view.search.active;
   const reorderAccounts = useReorderMailAccounts(userID);
@@ -142,6 +145,23 @@ export function MailSidebar({
 
         <OutboxNavItem userID={userID} active={outboxOpen} onSelect={onSelectOutbox} />
       </div>
+
+      {accounts.length > 0 && (
+        <MailViewsNav
+          userID={userID}
+          views={mailViews}
+          selectedID={!outboxOpen && selection.kind === 'mail_view' ? selection.id : null}
+          grouping={grouping}
+          badgeMode={badgeMode}
+          onSelect={(viewID) => onSelectView({ kind: 'mail_view', id: viewID })}
+          drop={{
+            dragging: triage.dragging,
+            evaluate: (mailView) => evaluateMailViewDrop(triage.currentDragContext(), mailView),
+            onDrop: (mailView) =>
+              triage.applyDropVerdict(evaluateMailViewDrop(triage.currentDragContext(), mailView)),
+          }}
+        />
+      )}
 
       {accounts.length > 0 && (
         <nav className="mail-nav-section" aria-label="Mail Accounts">

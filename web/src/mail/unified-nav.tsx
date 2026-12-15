@@ -47,11 +47,12 @@ export function allInboxesUnread(accounts: MailAccount[], folders: MailFolder[])
     .reduce((sum, f) => sum + f.unread_count, 0);
 }
 
-/** What the mail list shows: a unified view, Follow-ups, Scheduled, or one account's folder. */
+/** What the mail list shows: a unified view, Follow-ups, Scheduled, a Mail View, or one account's folder. */
 export type MailSelection =
   | { kind: 'unified'; id: MailView }
   | { kind: 'follow_ups' }
   | { kind: 'scheduled' }
+  | { kind: 'mail_view'; id: string }
   | { kind: 'folder'; id: string };
 
 export interface SavedMailView {

@@ -48,6 +48,7 @@ import { useMailPhoneScreen } from './use-mail-phone-screen';
 import { useMailReading } from './use-mail-reading';
 import { useMailTriage } from './use-mail-triage';
 import { useMailViewData } from './use-mail-view-data';
+import { isMailViewOverrideTarget } from './views-api';
 import './mail.css';
 
 const mailPillar = pillars.find(({ path }) => path === '/mail')!;
@@ -64,6 +65,8 @@ export function MailPage({
   onMessageOpened,
   openFolderID,
   onFolderOpened,
+  openMailViewID,
+  onMailViewOpened,
   phoneScreen,
   sort,
   onPhoneScreen,
@@ -73,6 +76,10 @@ export function MailPage({
   openFolderID?: string;
   /** Clears `?folder=` after MailPage selects the target folder. */
   onFolderOpened?: () => void;
+  /** Optional Mail View ID deep-link from the address bar (`?mail_view=...`). */
+  openMailViewID?: string;
+  /** Clears `?mail_view=` after MailPage selects the target Mail View. */
+  onMailViewOpened?: () => void;
   /** The view or phone screen from the address bar (`?view=`). */
   phoneScreen?: MailRouteView;
   /** Optional list ordering override (`newest` keeps pinned rows inline chronologically). */
@@ -94,15 +101,19 @@ export function MailPage({
     () =>
       openFolderID
         ? { kind: 'folder', id: openFolderID }
-        : phoneScreen === 'follow_ups'
-          ? { kind: 'follow_ups' }
-          : restored !== undefined
-            ? restored.selection
-            : getSessionMailSelection(userID),
+        : openMailViewID
+          ? { kind: 'mail_view', id: openMailViewID }
+          : phoneScreen === 'follow_ups'
+            ? { kind: 'follow_ups' }
+            : restored !== undefined
+              ? restored.selection
+              : getSessionMailSelection(userID),
   );
   const queryClient = useQueryClient();
   const mailTasks = useAddToTasksController(userID, null);
-  const [outboxOpen, setOutboxOpen] = useState(() => !openFolderID && (phoneScreen === 'outbox' || (restored?.outboxOpen ?? false)));
+  const [outboxOpen, setOutboxOpen] = useState(
+    () => !openFolderID && !openMailViewID && (phoneScreen === 'outbox' || (restored?.outboxOpen ?? false)),
+  );
   const [folderDialog, setFolderDialog] = useState<FolderDialogState | null>(null);
   const [ruleDialog, setRuleDialog] = useState<{ key: number; initial: MailRuleInitialDraft } | null>(null);
   const [ruleRunPreview, setRuleRunPreview] = useState<MailRuleRunPreview | null>(null);
@@ -150,6 +161,25 @@ export function MailPage({
     if (filter) setFilter('');
     onFolderOpened?.();
   }, [openFolderID, userID, filter, setFilter, onFolderOpened]);
+
+  const handledMailViewIDRef = useRef<string | null>(null);
+  const { closeReader } = reading;
+
+  useEffect(() => {
+    if (!openMailViewID) {
+      handledMailViewIDRef.current = null;
+      return;
+    }
+    if (handledMailViewIDRef.current === openMailViewID) return;
+    handledMailViewIDRef.current = openMailViewID;
+    const next: MailSelection = { kind: 'mail_view', id: openMailViewID };
+    setSelection(next);
+    setSessionMailSelection(userID, next);
+    setOutboxOpen(false);
+    closeReader(true);
+    if (filter) setFilter('');
+    onMailViewOpened?.();
+  }, [openMailViewID, userID, filter, setFilter, closeReader, onMailViewOpened]);
 
   useEffect(() => {
     rememberMailView(viewCacheKey, { selection: pickedSelection, selectedMessageID: reading.selectedMessageID, outboxOpen });
@@ -386,6 +416,7 @@ export function MailPage({
     ruleRunPreview === null &&
     followUpDialogTarget === null &&
     triage.moveRows === null &&
+    triage.viewsPickerRows === null &&
     triage.snoozeRows === null &&
     triage.confirmDelete === null &&
     !reading.sourceOpen;
@@ -404,6 +435,7 @@ export function MailPage({
       ruleRunPreview !== null ||
       followUpDialogTarget !== null ||
       triage.moveRows !== null ||
+      triage.viewsPickerRows !== null ||
       triage.snoozeRows !== null,
     listPaneRef,
     view,
@@ -608,6 +640,23 @@ export function MailPage({
                 onAction={(action) => triage.runAction(action, selectedRows, triage.bulkActions)}
                 onClear={rowSelection.clear}
                 onMove={triage.openMovePicker}
+                onMailViews={
+                  triage.canEditMailViews(selectedRows)
+                    ? () => triage.setViewsPickerRows(selectedRows)
+                    : undefined
+                }
+                mailViewsPlacement="inline"
+                removeFromView={
+                  !view.search.active &&
+                  view.activeMailView &&
+                  isMailViewOverrideTarget(view.activeMailView) &&
+                  triage.canEditMailViews(selectedRows)
+                    ? {
+                        name: view.activeMailView.name,
+                        onRemove: () => triage.runMailViewOverride(view.activeMailView!, 'manual_remove', selectedRows),
+                      }
+                    : undefined
+                }
                 snooze={triage.snoozeMenu('icon', selectedRows)}
               />
             )}

@@ -1212,4 +1212,89 @@ test.describe('Settings at desktop size', () => {
     expect(flatLight.disclosureBg).not.toBe(insetLight.disclosureBg);
     expect(flatLight.overflowX).toBeLessThanOrEqual(1);
   });
+
+  test('User Settings -> Mail renders exact 6-section order + Default email handler, persists Mail views toggles via mail_hidden_views, and renders cleanly across Light/Dark and all 3 Surface styles', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await page.goto('/settings/mail');
+
+    // Exact final 6-section order + Default email handler.
+    const mailSectionHeadings = page.locator('.settings-content > section.settings-group > h2, .settings-content > section.settings-group > .settings-group-header > h2');
+    await expect(mailSectionHeadings).toHaveText([
+      'Accounts',
+      'Reading & sending',
+      'Mail views',
+      'Signatures',
+      'Rules',
+      'Senders & lists',
+      'Default email handler',
+    ]);
+
+    // Ctrl+K Settings search finds Mail views and lands on #mail-views with focus on the first switch.
+    await page.goto('/settings/profile');
+    await expect(page.getByTestId('profile-settings')).toBeVisible();
+    await page.keyboard.press('Control+k');
+    const dropdown = page.getByTestId('header-search-dropdown');
+    const searchInput = page.getByTestId('header-search-input');
+    await searchInput.fill('mail views');
+    await dropdown.getByRole('option', { name: /Mail views/ }).click();
+    await expect(page).toHaveURL(`${origin}/settings/mail#mail-views`);
+    const mailViewsSection = page.getByTestId('mail-views-settings');
+    await expect(mailViewsSection).toBeVisible();
+    const invitesSwitch = mailViewsSection.getByRole('switch', { name: 'Invites' });
+    const notificationsSwitch = mailViewsSection.getByRole('switch', { name: 'Notifications' });
+    const newslettersSwitch = mailViewsSection.getByRole('switch', { name: 'Newsletters' });
+    await expect(invitesSwitch).toBeFocused();
+    await expect(invitesSwitch).toBeChecked();
+    await expect(notificationsSwitch).toBeChecked();
+    await expect(newslettersSwitch).toBeChecked();
+
+    // Toggling Newsletters off persists to mail_hidden_views and survives reload.
+    const patchHide = page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/me/preferences') && res.request().method() === 'PATCH',
+    );
+    await newslettersSwitch.click();
+    expect((await patchHide).status()).toBe(200);
+    await expect(newslettersSwitch).not.toBeChecked();
+
+    await page.reload();
+    await expect(mailViewsSection.getByRole('switch', { name: 'Newsletters' })).not.toBeChecked();
+    await expect(mailViewsSection.getByRole('switch', { name: 'Invites' })).toBeChecked();
+
+    const savedPrefs = await (await page.request.get('/api/v1/me/preferences')).json();
+    expect(savedPrefs.mail_hidden_views).toEqual(['newsletters']);
+
+    // Re-enable Newsletters -> clears mail_hidden_views.
+    const patchShow = page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/me/preferences') && res.request().method() === 'PATCH',
+    );
+    await mailViewsSection.getByRole('switch', { name: 'Newsletters' }).click();
+    expect((await patchShow).status()).toBe(200);
+    await expect(mailViewsSection.getByRole('switch', { name: 'Newsletters' })).toBeChecked();
+
+    // Verify #mail-views renders cleanly across desktop/phone, Light/Dark modes, and all 3 Surface styles.
+    for (const viewport of [
+      { width: 1440, height: 900 },
+      { width: 390, height: 844 },
+    ] as const) {
+      await page.setViewportSize(viewport);
+      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+        for (const mode of ['light', 'dark'] as const) {
+          await page.evaluate(
+            ([s, m]) => {
+              document.documentElement.dataset.surface = s;
+              document.documentElement.dataset.mode = m;
+            },
+            [surface, mode] as const,
+          );
+          await expect(mailViewsSection).toBeVisible();
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(overflow, `mail-views ${viewport.width}px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+  });
 });
