@@ -528,6 +528,12 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 		if err != nil {
 			return err
 		}
+		if err := s.wakeEarlyTx(ctx, q, acct.WorkspaceID, inbox.Role, []string{msg.ID}, nowStr); err != nil {
+			return err
+		}
+		if err := s.cancelFollowUpsOnIncomingMessagesTx(ctx, q, acct.WorkspaceID, acct.ID, inbox.Role, []string{msg.ID}, nowStr); err != nil {
+			return err
+		}
 		seenID, err := q.InsertMailPOP3Seen(ctx, sqlcgen.InsertMailPOP3SeenParams{
 			WorkspaceID:   acct.WorkspaceID,
 			MailAccountID: acct.ID,

@@ -760,12 +760,18 @@ func (s *Service) EmptyFolder(ctx context.Context, workspaceID, userID, folderID
 		local := isLocalAccount(acct.Protocol)
 		groups := map[int64]*deleteJobPayload{}
 		var order []int64
+		var deletedMsgIDs []string
+		var deletedThreadIDs []string
 		for _, m := range msgs {
 			if err := q.DeleteMailMessageByID(ctx, sqlcgen.DeleteMailMessageByIDParams{
 				WorkspaceID: workspaceID,
 				ID:          m.ID,
 			}); err != nil {
 				return err
+			}
+			deletedMsgIDs = append(deletedMsgIDs, m.ID)
+			if m.ThreadID != "" {
+				deletedThreadIDs = append(deletedThreadIDs, m.ThreadID)
 			}
 			ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 				WorkspaceID:  workspaceID,
@@ -794,6 +800,9 @@ func (s *Service) EmptyFolder(ctx context.Context, workspaceID, userID, folderID
 			}
 		}
 		if len(msgs) > 0 {
+			if err := s.cancelFollowUpsForTrashedOrDeletedTx(ctx, q, workspaceID, deletedMsgIDs, nil, deletedThreadIDs, db.FormatTime(s.clock.Now().UTC())); err != nil {
+				return err
+			}
 			if local {
 				if err := s.forgetLocalMessagesTx(ctx, q, workspaceID, acct, msgs); err != nil {
 					return err

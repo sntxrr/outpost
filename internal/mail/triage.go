@@ -504,6 +504,8 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 	groups := map[string]*moveJobPayload{}
 	var order []string
 	var movedThreads []string
+	var trashedMsgIDs []string
+	var trashedThreadIDs []string
 	wantRecordHistory := p.Action == ActionMove && !p.IsUndo && !p.SkipMoveHistory
 	historyAccounts := map[string]bool{}
 	var undoneMessages []sqlcgen.MailMessage
@@ -545,6 +547,12 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 				if p.IsUndo {
 					undoneMessages = append(undoneMessages, m)
 				}
+				if dest.Role == RoleTrash {
+					trashedMsgIDs = append(trashedMsgIDs, m.ID)
+					if m.ThreadID != "" {
+						trashedThreadIDs = append(trashedThreadIDs, m.ThreadID)
+					}
+				}
 			}
 			if m.ThreadID != "" {
 				movedThreads = append(movedThreads, m.ThreadID)
@@ -575,6 +583,12 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 		}
 		if m.ThreadID != "" {
 			movedThreads = append(movedThreads, m.ThreadID)
+		}
+		if dest.Role == RoleTrash {
+			trashedMsgIDs = append(trashedMsgIDs, m.ID)
+			if m.ThreadID != "" {
+				trashedThreadIDs = append(trashedThreadIDs, m.ThreadID)
+			}
 		}
 		var historyID int64
 		if recordThisMove {
@@ -633,6 +647,17 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 	}
 	for _, key := range order {
 		if err := r.s.enqueueMoveTx(ctx, r.q, r.ws, KindMoveMessages, groups[key]); err != nil {
+			return err
+		}
+	}
+	if len(trashedMsgIDs) > 0 || len(trashedThreadIDs) > 0 {
+		var explicitConvIDs []string
+		for _, tid := range trashedThreadIDs {
+			if slices.Contains(p.ConversationIDs, tid) {
+				explicitConvIDs = append(explicitConvIDs, tid)
+			}
+		}
+		if err := r.s.cancelFollowUpsForTrashedOrDeletedTx(ctx, r.q, r.ws, trashedMsgIDs, explicitConvIDs, trashedThreadIDs, r.nowStr); err != nil {
 			return err
 		}
 	}
@@ -706,6 +731,8 @@ func (r *triageRun) delete(ctx context.Context, rows []triageRow, sc triageScope
 	}
 	groups := map[string]*deleteJobPayload{}
 	var order []string
+	var deletedMsgIDs []string
+	var deletedThreadIDs []string
 	for _, row := range rows {
 		m := row.m
 		if !hiddenRole(row.role) {
@@ -722,6 +749,10 @@ func (r *triageRun) delete(ctx context.Context, rows []triageRow, sc triageScope
 		}
 		if err := r.q.DeleteMailMessageByID(ctx, sqlcgen.DeleteMailMessageByIDParams{WorkspaceID: r.ws, ID: m.ID}); err != nil {
 			return err
+		}
+		deletedMsgIDs = append(deletedMsgIDs, m.ID)
+		if m.ThreadID != "" {
+			deletedThreadIDs = append(deletedThreadIDs, m.ThreadID)
 		}
 		if local, err := r.localAccount(ctx, m.MailAccountID); err != nil {
 			return err
@@ -745,6 +776,11 @@ func (r *triageRun) delete(ctx context.Context, rows []triageRow, sc triageScope
 		g.Items = append(g.Items, deleteJobItem{MessageID: m.ID, UID: m.Uid})
 		r.touch(m.MailAccountID, m.FolderID)
 		if err := r.record(ctx, m.ID, m.FolderID, 0, wsync.OpDelete); err != nil {
+			return err
+		}
+	}
+	if len(deletedMsgIDs) > 0 || len(deletedThreadIDs) > 0 {
+		if err := r.s.cancelFollowUpsForTrashedOrDeletedTx(ctx, r.q, r.ws, deletedMsgIDs, nil, deletedThreadIDs, r.nowStr); err != nil {
 			return err
 		}
 	}

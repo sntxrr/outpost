@@ -74,6 +74,8 @@ type MailConversation struct {
 	Messages []MailConversationMessage `json:"messages"`
 	// Drafts lists deduplicated thread-linked drafts, newest first.
 	Drafts []MailThreadDraftResource `json:"drafts" nullable:"false" doc:"Deduplicated drafts linked to this conversation, newest first."`
+	// FollowUp is the active (pending or due) Follow-up Reminder on this conversation, if any.
+	FollowUp *MailActiveFollowUp `json:"follow_up,omitempty" doc:"Active (pending or due) Follow-up Reminder on this conversation, if any."`
 }
 
 // MailConversationMessage is one message of a conversation. Its fields come
@@ -215,6 +217,7 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		ownAddrs       map[string]bool
 		drafts         []MailThreadDraftResource
 		draftAccountID string
+		activeFollowUp *MailActiveFollowUp
 	)
 	err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
@@ -260,6 +263,10 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 			if err != nil {
 				return err
 			}
+		}
+		activeFollowUp, err = s.activeFollowUpForThreadTx(ctx, q, workspaceID, threadID)
+		if err != nil {
+			return err
 		}
 		return nil
 	})
@@ -328,6 +335,7 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		AccountID: accountID,
 		Messages:  make([]MailConversationMessage, 0, len(order)),
 		Drafts:    drafts,
+		FollowUp:  activeFollowUp,
 	}
 	if conv.Drafts == nil {
 		conv.Drafts = []MailThreadDraftResource{}

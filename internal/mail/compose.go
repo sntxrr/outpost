@@ -113,6 +113,7 @@ type MailDraftResource struct {
 	PlainText      bool                     `json:"plain_text" doc:"The message is plain text: body_text is sent as text/plain only, and body_html is not used."`
 	BodyText       string                   `json:"body_text,omitempty" doc:"The plain-text body. Set only when plain_text is true."`
 	CalendarInvite *MailDraftCalendarInvite `json:"calendar_invite,omitempty" doc:"Optional meeting invitation attached to this draft."`
+	FollowUp       *MailFollowUpSpec        `json:"follow_up,omitempty" doc:"Optional Follow-up Reminder armed on this draft."`
 	ETag           string                   `json:"etag"`
 	CreatedAt      string                   `json:"created_at"`
 	UpdatedAt      string                   `json:"updated_at"`
@@ -148,6 +149,11 @@ type DraftParams struct {
 	// with CalendarInvite nil removes it.
 	CalendarInvite    *MailDraftCalendarInvite
 	CalendarInviteSet bool
+	// FollowUp is the optional Follow-up Reminder spec attached to this draft.
+	// On UpdateDraft, leaving FollowUpSet false and FollowUp nil preserves the
+	// existing follow_up; setting FollowUpSet true with FollowUp nil clears it.
+	FollowUp    *MailFollowUpSpec
+	FollowUpSet bool
 }
 
 // MailOutboxResource is the public JSON representation of an Outbox entry.
@@ -187,6 +193,7 @@ type MailOutboxResource struct {
 	Attachments            []MailOutboxAttachment `json:"attachments,omitempty" doc:"Attachment metadata (filename, content type, size, inline) for the outgoing message."`
 	FirstTimeRecipients    []string               `json:"first_time_recipients,omitempty" doc:"Lowercased recipient addresses not yet seen in mail_correspondents for this Workspace."`
 	HasFirstTimeRecipients bool                   `json:"has_first_time_recipients,omitempty" doc:"True when one or more recipients have never been corresponded with in this Workspace."`
+	FollowUp               *MailFollowUpSpec      `json:"follow_up,omitempty" doc:"Optional Follow-up Reminder armed for this outgoing message."`
 
 	ETag      string `json:"etag"`
 	CreatedAt string `json:"created_at"`
@@ -220,6 +227,7 @@ func draftFromRow(r sqlcgen.MailDraft) MailDraftResource {
 		PlainText:       r.PlainText,
 		BodyText:        plainBodyText(r),
 		CalendarInvite:  decodeCalendarInvite(r.CalendarInviteJson),
+		FollowUp:        decodeFollowUpSpec(r.FollowUpJson),
 		ETag:            mailDraftETag(r.ID, r.Version),
 		CreatedAt:       r.CreatedAt,
 		UpdatedAt:       r.UpdatedAt,
@@ -281,6 +289,7 @@ func outboxFromRow(r sqlcgen.MailOutbox) MailOutboxResource {
 		MCPSourceKind:      r.McpSourceKind,
 		MCPSourceID:        r.McpSourceID,
 		MCPSourceLabel:     r.McpSourceLabel,
+		FollowUp:           decodeFollowUpSpec(r.FollowUpJson),
 		ETag:               mailOutboxETag(r.ID, r.Version),
 		CreatedAt:          r.CreatedAt,
 		UpdatedAt:          r.UpdatedAt,
@@ -353,6 +362,13 @@ func normalizeDraft(in DraftParams) (DraftParams, error) {
 			return in, err
 		}
 		in.CalendarInvite = normalizedInvite
+	}
+	if in.FollowUp != nil {
+		normalizedFU, err := normalizeFollowUpSpec(in.FollowUp, ErrInvalidDraft)
+		if err != nil {
+			return in, err
+		}
+		in.FollowUp = normalizedFU
 	}
 	return in, nil
 }
@@ -484,6 +500,7 @@ func (s *Service) CreateDraft(ctx context.Context, workspaceID, userID string, i
 			IdentityID:         identityID,
 			ThreadID:           threadID,
 			CalendarInviteJson: encodeCalendarInvite(in.CalendarInvite),
+			FollowUpJson:       encodeFollowUpSpec(in.FollowUp),
 			CreatedAt:          nowStr,
 			UpdatedAt:          nowStr,
 		})
@@ -605,6 +622,10 @@ func (s *Service) UpdateDraft(ctx context.Context, workspaceID, userID, draftID,
 			}
 			calendarInviteJSON = encodeCalendarInvite(in.CalendarInvite)
 		}
+		followUpJSON := current.FollowUpJson
+		if in.FollowUpSet || in.FollowUp != nil {
+			followUpJSON = encodeFollowUpSpec(in.FollowUp)
+		}
 		if in.AccountID != current.MailAccountID {
 			// A copy may have been uploaded to the old account's Drafts without
 			// being recorded. The sync job now works on the new account and
@@ -636,6 +657,7 @@ func (s *Service) UpdateDraft(ctx context.Context, workspaceID, userID, draftID,
 			PlainText:          plainText,
 			IdentityID:         identityID,
 			CalendarInviteJson: calendarInviteJSON,
+			FollowUpJson:       followUpJSON,
 			UpdatedAt:          db.FormatTime(s.clock.Now().UTC()),
 			WorkspaceID:        workspaceID,
 			ID:                 draftID,
@@ -1100,22 +1122,43 @@ func (s *Service) DiscardDrafts(ctx context.Context, workspaceID, userID string,
 	return out, nil
 }
 
+// SendDraftOptions configures optional delivery time and Follow-up Reminder
+// overrides when sending a draft.
+type SendDraftOptions struct {
+	ScheduleAt  *time.Time
+	FollowUp    *MailFollowUpSpec
+	FollowUpSet bool
+}
+
 // SendDraft turns a draft into an Outbox entry and queues it for SMTP using
 // the User's Undo Send delay.
 func (s *Service) SendDraft(ctx context.Context, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey string) (out MailOutboxResource, created bool, err error) {
-	return s.SendDraftAt(ctx, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey, nil)
+	return s.SendDraftWithOptions(ctx, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey, SendDraftOptions{})
 }
 
 // SendDraftAt turns a draft into an Outbox entry and queues it for SMTP. When
 // scheduleAt is non-nil, it must be in the future: the entry is marked
 // scheduled and queued for that exact time instead of the Undo Send delay.
+func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey string, scheduleAt *time.Time) (out MailOutboxResource, created bool, err error) {
+	return s.SendDraftWithOptions(ctx, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey, SendDraftOptions{ScheduleAt: scheduleAt})
+}
+
+// SendDraftWithOptions turns a draft into an Outbox entry and queues it for SMTP.
 //
 // A retried request never sends twice: the same Idempotency-Key returns the
 // entry it made (and reusing the key for another draft is refused), and a
 // retry without a key finds the entry its draft became. ifMatch, when set,
 // must match the draft, so what is sent is what the User last saw saved.
 // created is false when an existing entry is returned.
-func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey string, scheduleAt *time.Time) (out MailOutboxResource, created bool, err error) {
+func (s *Service) SendDraftWithOptions(ctx context.Context, workspaceID, userID, draftID, ifMatch, rawIdempotencyKey string, opts SendDraftOptions) (out MailOutboxResource, created bool, err error) {
+	scheduleAt := opts.ScheduleAt
+	var overrideFollowUp *MailFollowUpSpec
+	if opts.FollowUpSet || opts.FollowUp != nil {
+		overrideFollowUp, err = normalizeFollowUpSpec(opts.FollowUp, ErrInvalidCompose)
+		if err != nil {
+			return MailOutboxResource{}, false, err
+		}
+	}
 	if !id.IsValid(id.PrefixMailDraft, draftID) {
 		return MailOutboxResource{}, false, ErrDraftNotFound
 	}
@@ -1195,6 +1238,15 @@ func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID,
 		if scheduled {
 			msgDate = deliverAt
 		}
+		effectiveFollowUp := draftRes.FollowUp
+		if opts.FollowUpSet || opts.FollowUp != nil {
+			effectiveFollowUp = overrideFollowUp
+		}
+		if err := validateFollowUpForDelivery(effectiveFollowUp, deliverAt, now, scheduled); err != nil {
+			return err
+		}
+		draftRes.FollowUp = effectiveFollowUp
+		followUpJSON := encodeFollowUpSpec(effectiveFollowUp)
 		var refs []string
 		_ = json.Unmarshal([]byte(draft.ReferencesJson), &refs)
 		if draftRes, err = withAttachmentsTx(ctx, q, workspaceID, draftRes); err != nil {
@@ -1359,6 +1411,7 @@ func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID,
 			Scheduled:                   scheduled,
 			CalendarEventState:          calendarEventState,
 			CalendarEventIcal:           calendarEventICal,
+			FollowUpJson:                followUpJSON,
 			CreatedAt:                   nowStr,
 			UpdatedAt:                   nowStr,
 		})

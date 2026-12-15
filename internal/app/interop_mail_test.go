@@ -1967,3 +1967,216 @@ func TestInteropMailDraftInlineImagesAndAttachmentsRoundTrip(t *testing.T) {
 		t.Fatalf("Dovecot Drafts still holds %d message(s) after send", len(remaining))
 	}
 }
+
+// TestInteropMailFollowUpsDovecotAndPOP3 exercises Follow-up Reminders end to
+// end against real Dovecot (IMAP + POP3) and Mailpit (SMTP): sent mail stays
+// untouched in Sent on both protocols, Sent copies resolve thread_id and
+// sent_message_id, RFC 3834 auto-replied out-of-office messages are ignored,
+// and real non-self replies cancel active follow-ups automatically.
+func TestInteropMailFollowUpsDovecotAndPOP3(t *testing.T) {
+	t.Parallel()
+
+	stack := mailinterop.StartStack(t, map[string]string{
+		interopAliceEmail: interopAlicePass,
+		interopBobEmail:   interopBobPass,
+	}, true)
+	d := stack.Dovecot
+	mp := stack.Mailpit
+
+	f := newIsolationFixture(t, testutil.WithProviderNetwork(stack.ProviderNetwork(true)))
+	stream := openMailSSE(t, f, f.aliceCookie)
+
+	// Zero Undo Send delay so SMTP delivery runs immediately.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/me/preferences", map[string]any{
+		"mail_undo_send_seconds": 0,
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	// --- Part 1: Real Dovecot IMAP + Mailpit SMTP ---
+	imapAcct := createInteropIMAPAccount(t, f, true)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, map[string]any{
+		"account_id": imapAcct.ID,
+		"to":         []map[string]any{{"address": "carol@external.test"}},
+		"subject":    "Dovecot IMAP Follow-up",
+		"body_html":  "<p>Please review the contract by Friday.</p>",
+		"follow_up":  map[string]any{"preset": mail.FollowUpPreset2Days},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	imapDraft := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+imapDraft.ID+"/send", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusAccepted, "")
+	imapOutbox := decodeIsolation[mail.MailOutboxResource](t, raw)
+	stream.waitJob(t, "", mail.KindSendMessage, "succeeded")
+	// Mail send enqueues an account sync after IMAP APPEND; trigger one explicitly to be certain Sent is ingested.
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	if got := mp.Messages(t); len(got) != 1 {
+		t.Fatalf("Mailpit captured %d messages after IMAP send, want 1", len(got))
+	}
+	if sentMsgs := d.Messages(t, interopAliceEmail, "Sent"); len(sentMsgs) != 1 {
+		t.Fatalf("Dovecot Sent count = %d, want 1 untouched", len(sentMsgs))
+	}
+
+	imapList := listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+imapAcct.ID)
+	if imapList.WaitingCount != 1 || imapList.DueCount != 0 || len(imapList.Waiting) != 1 {
+		t.Fatalf("IMAP follow-ups after Sent sync = %+v, want 0/1", imapList)
+	}
+	imapFU := imapList.Waiting[0]
+	if imapFU.ThreadID == "" || imapFU.SentMessageID == "" {
+		t.Fatalf("IMAP follow-up missing resolved thread_id/sent_message_id: %+v", imapFU)
+	}
+
+	// RFC 3834 Auto-Submitted: auto-replied reply must NOT cancel the follow-up.
+	replyTS := f.ti.Clock.Now().UTC().Add(5 * time.Minute)
+	f.ti.Clock.Set(replyTS)
+	oooRaw := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopAliceEmail,
+		"Subject: Automatic reply: Dovecot IMAP Follow-up",
+		"Date: " + replyTS.Format(time.RFC1123Z),
+		"Message-ID: <imap-ooo-reply@external.test>",
+		"In-Reply-To: <" + imapOutbox.MessageID + ">",
+		"Auto-Submitted: auto-replied",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"I am out of office until Monday.",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(oooRaw), replyTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	imapList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+imapAcct.ID)
+	if imapList.WaitingCount != 1 {
+		t.Fatalf("RFC 3834 auto-replied message cancelled IMAP follow-up: %+v", imapList)
+	}
+
+	// Real non-self reply cancels the IMAP follow-up while leaving Sent untouched.
+	realReplyTS := replyTS.Add(time.Minute)
+	f.ti.Clock.Set(realReplyTS)
+	realIMAPReply := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopAliceEmail,
+		"Subject: Re: Dovecot IMAP Follow-up",
+		"Date: " + realReplyTS.Format(time.RFC1123Z),
+		"Message-ID: <imap-real-reply@external.test>",
+		"In-Reply-To: <" + imapOutbox.MessageID + ">",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Looks great, signed and attached!",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(realIMAPReply), realReplyTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	imapList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+imapAcct.ID)
+	if imapList.WaitingCount != 0 || imapList.DueCount != 0 {
+		t.Fatalf("real IMAP reply did not cancel follow-up: %+v", imapList)
+	}
+	if sentMsgs := d.Messages(t, interopAliceEmail, "Sent"); len(sentMsgs) != 1 {
+		t.Fatalf("Dovecot Sent count after cancel = %d, want 1 untouched", len(sentMsgs))
+	}
+
+	// --- Part 2: Real Dovecot POP3 + Mailpit SMTP ---
+	popAcct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Dovecot POP3 Follow-up",
+		"email":         interopBobEmail,
+		"imap_host":     mailinterop.DefaultPOP3Host,
+		"imap_port":     995,
+		"imap_security": mail.SecurityTLS,
+		"imap_username": interopBobEmail,
+		"imap_password": interopBobPass,
+		"smtp_host":     mailinterop.DefaultSMTPHost,
+		"smtp_port":     587,
+		"smtp_security": mail.SecurityStartTLS,
+		"smtp_username": interopBobEmail,
+		"smtp_password": interopBobPass,
+	})
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, map[string]any{
+		"account_id": popAcct.ID,
+		"to":         []map[string]any{{"address": "carol@external.test"}},
+		"subject":    "Dovecot POP3 Follow-up",
+		"body_html":  "<p>Checking in over POP3 + SMTP.</p>",
+		"follow_up":  map[string]any{"preset": mail.FollowUpPreset3Days},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	popDraft := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+popDraft.ID+"/send", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusAccepted, "")
+	popOutbox := decodeIsolation[mail.MailOutboxResource](t, raw)
+	stream.waitJob(t, "", mail.KindSendMessage, "succeeded")
+
+	popList := listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+popAcct.ID)
+	if popList.WaitingCount != 1 || popList.DueCount != 0 || len(popList.Waiting) != 1 {
+		t.Fatalf("POP3 follow-ups after send = %+v, want 0/1", popList)
+	}
+	popFU := popList.Waiting[0]
+	if popFU.ThreadID == "" || popFU.SentMessageID == "" {
+		t.Fatalf("POP3 local Sent save must populate thread_id/sent_message_id immediately: %+v", popFU)
+	}
+	popFolders := listMailFoldersHTTP(t, f, f.aliceCookie, popAcct.ID)
+	popSentBefore := subjectsInFolder(t, f, f.aliceCookie, popFolders["Sent"].ID)
+	if len(popSentBefore) != 1 || popSentBefore["Dovecot POP3 Follow-up"].ID != popFU.SentMessageID {
+		t.Fatalf("POP3 local Sent = %+v, want untouched sent message %s", popSentBefore, popFU.SentMessageID)
+	}
+
+	// RFC 3834 Auto-Submitted: auto-replied reply delivered to Bob's Dovecot POP3 INBOX is ignored.
+	popReplyTS := f.ti.Clock.Now().UTC().Add(5 * time.Minute)
+	f.ti.Clock.Set(popReplyTS)
+	popOOORaw := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopBobEmail,
+		"Subject: Automatic reply: Dovecot POP3 Follow-up",
+		"Date: " + popReplyTS.Format(time.RFC1123Z),
+		"Message-ID: <pop3-ooo-reply@external.test>",
+		"In-Reply-To: <" + popOutbox.MessageID + ">",
+		"Auto-Submitted: auto-replied",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Auto-reply: away from desk.",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopBobEmail, "INBOX", []byte(popOOORaw), popReplyTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, popAcct.ID, "succeeded")
+
+	popList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+popAcct.ID)
+	if popList.WaitingCount != 1 {
+		t.Fatalf("RFC 3834 auto-replied message cancelled POP3 follow-up: %+v", popList)
+	}
+
+	// Real non-self reply delivered to Bob's Dovecot POP3 INBOX cancels the follow-up.
+	popRealTS := popReplyTS.Add(time.Minute)
+	f.ti.Clock.Set(popRealTS)
+	popRealRaw := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopBobEmail,
+		"Subject: Re: Dovecot POP3 Follow-up",
+		"Date: " + popRealTS.Format(time.RFC1123Z),
+		"Message-ID: <pop3-real-reply@external.test>",
+		"In-Reply-To: <" + popOutbox.MessageID + ">",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Got your POP3 message, thanks!",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopBobEmail, "INBOX", []byte(popRealRaw), popRealTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, popAcct.ID, "succeeded")
+
+	popList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+popAcct.ID)
+	if popList.WaitingCount != 0 || popList.DueCount != 0 {
+		t.Fatalf("real POP3 reply did not cancel follow-up: %+v", popList)
+	}
+	popSentAfter := subjectsInFolder(t, f, f.aliceCookie, popFolders["Sent"].ID)
+	if len(popSentAfter) != 1 || popSentAfter["Dovecot POP3 Follow-up"].ID != popFU.SentMessageID {
+		t.Fatalf("POP3 local Sent altered after cancel: %+v", popSentAfter)
+	}
+}

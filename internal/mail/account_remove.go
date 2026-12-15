@@ -313,6 +313,17 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 			return err
 		}
 
+		if fuCounts, ferr := q.CountActiveMailFollowUps(ctx, sqlcgen.CountActiveMailFollowUpsParams{
+			WorkspaceID: workspaceID,
+			AccountID:   accountID,
+		}); ferr != nil {
+			return ferr
+		} else if fuCounts.DueCount > 0 || fuCounts.WaitingCount > 0 {
+			db.AfterCommit(ctx, func() {
+				s.publishFollowUpCounts(ctx, workspaceID, accountID)
+			})
+		}
+
 		n, err := q.DeleteMailAccount(ctx, sqlcgen.DeleteMailAccountParams{
 			WorkspaceID: workspaceID,
 			ID:          accountID,
@@ -436,6 +447,14 @@ func cancelQueuedMailJobsForAccountTx(ctx context.Context, q *sqlcgen.Queries, w
 	}
 	snoozeSet := stringSet(snoozeIDs)
 
+	followUpIDs, err := q.ListMailAccountFollowUpIDs(ctx, sqlcgen.ListMailAccountFollowUpIDsParams{
+		WorkspaceID: workspaceID, MailAccountID: accountID,
+	})
+	if err != nil {
+		return err
+	}
+	followUpSet := stringSet(followUpIDs)
+
 	msgIDs, err := q.ListMailAccountMessageIDs(ctx, sqlcgen.ListMailAccountMessageIDsParams{
 		WorkspaceID: workspaceID, MailAccountID: accountID,
 	})
@@ -445,7 +464,7 @@ func cancelQueuedMailJobsForAccountTx(ctx context.Context, q *sqlcgen.Queries, w
 	msgSet := stringSet(msgIDs)
 
 	for _, job := range queued {
-		if !queuedJobBelongsToAccount(job, accountID, draftSet, outboxSet, snoozeSet, msgSet) {
+		if !queuedJobBelongsToAccount(job, accountID, draftSet, outboxSet, snoozeSet, followUpSet, msgSet) {
 			continue
 		}
 		if _, err := q.CancelQueuedJobByID(ctx, sqlcgen.CancelQueuedJobByIDParams{
@@ -481,7 +500,7 @@ func stringSet(items []string) map[string]bool {
 func queuedJobBelongsToAccount(
 	job sqlcgen.ListQueuedMailJobsForWorkspaceRow,
 	accountID string,
-	draftSet, outboxSet, snoozeSet, msgSet map[string]bool,
+	draftSet, outboxSet, snoozeSet, followUpSet, msgSet map[string]bool,
 ) bool {
 	switch job.Kind {
 	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule, KindUnsubscribePost:
@@ -498,6 +517,9 @@ func queuedJobBelongsToAccount(
 	case KindWakeSnooze:
 		var p wakeSnoozePayload
 		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && snoozeSet[p.SnoozeID]
+	case KindWakeFollowUp:
+		var p wakeFollowUpPayload
+		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && (p.AccountID == accountID || followUpSet[p.FollowUpID])
 	case KindStoreFlags:
 		var p storeFlagsPayload
 		if err := json.Unmarshal([]byte(job.PayloadJson), &p); err == nil {

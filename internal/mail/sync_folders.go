@@ -164,6 +164,9 @@ func (s *Service) syncAccountFolders(
 	}
 
 	if !res.hasMore {
+		if err := s.reconcileAccountFollowUpsAfterSync(ctx, acct.WorkspaceID, acct.ID); err != nil {
+			return res, err
+		}
 		// Bodies inside the local-copy window that were never downloaded:
 		// mail synced before the window was widened. Evicted bodies are
 		// left until they are opened.
