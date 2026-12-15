@@ -2791,6 +2791,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/folders/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rank Move picker destination folders and cross-device Recent folders for selected mail
+         * @description Returns up to 3 Suggested custom folders (with reason tags: same_subject, mailing_list, sender, domain) excluding system folder roles and the source folder, plus up to 4 cross-device Recent folders from manual move history.
+         */
+        post: operations["suggestMailFolders"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/folders/{id}": {
         parameters: {
             query?: never;
@@ -9189,6 +9209,8 @@ export interface components {
             is_flagged: boolean;
             is_pinned: boolean;
             is_read: boolean;
+            /** @description True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam. */
+            is_sent: boolean;
             /** @description When the message was pinned inside Outpost (empty when not pinned). */
             pinned_at?: string;
             received_at: string;
@@ -9436,6 +9458,21 @@ export interface components {
         MailFolderRolesOutputBody: {
             items: components["schemas"]["MailFolderRoleResource"][] | null;
         };
+        MailFolderSuggestion: {
+            /** @description Suggested custom folder identifier (mfl_...). */
+            folder_id: string;
+            /**
+             * @description Primary signal that ranked this folder.
+             * @enum {string}
+             */
+            reason: "same_subject" | "mailing_list" | "sender" | "domain";
+        };
+        MailFolderSuggestionsResponse: {
+            /** @description Up to 4 recently used destination folder IDs (mfl_...) for this Mail Account, newest first. */
+            recent: string[];
+            /** @description Up to 3 ranked custom folders for the selected mail. */
+            suggested: components["schemas"]["MailFolderSuggestion"][];
+        };
         MailHeader: {
             name: string;
             value: string;
@@ -9581,8 +9618,12 @@ export interface components {
             destination_folder_id?: string;
             /** @description The folder the User is looking at (mfl_...), which scopes conversation_ids. */
             folder_id?: string;
+            /** @description True when undoing a previous move; skips recording manual move history and removes the undone history entries. */
+            is_undo?: boolean;
             /** @description Messages to act on (msg_...). */
             message_ids?: string[] | null;
+            /** @description Move history entry IDs returned by the original move to delete when is_undo is true. */
+            revert_move_history_ids?: number[] | null;
             /**
              * @description The unified view the User is looking at when folder_id is empty, which scopes conversation_ids.
              * @enum {string}
@@ -10202,6 +10243,11 @@ export interface components {
             from_folder_id: string;
             /** @description The stored message (msg_...) that moved. It keeps this ID in its new folder. */
             message_id: string;
+            /**
+             * Format: int64
+             * @description Recorded mail_move_history entry ID when this move was recorded as a manual move, passed back on Undo.
+             */
+            move_history_id?: number;
             /** @description The message was flagged before the move. */
             was_flagged?: boolean;
             /** @description The message was unread before the move. */
@@ -12240,6 +12286,16 @@ export interface components {
             id: string;
             /** Format: date-time */
             last_used_at?: string;
+        };
+        SuggestMailFoldersInputBody: {
+            /** @description Mail Account identifier (mac_...). */
+            account_id: string;
+            /** @description Selected message identifiers (msg_...). Only the first 50 rows across message_ids and thread_ids are scored. */
+            message_ids?: string[] | null;
+            /** @description Optional current folder identifier (mfl_...) to exclude from suggestions and recents. */
+            source_folder_id?: string;
+            /** @description Selected conversation identifiers (thr_...). Only the first 50 rows across message_ids and thread_ids are scored. */
+            thread_ids?: string[] | null;
         };
         SuggestMailRecipientsBody: {
             /** @description Saved Contacts first, then recent correspondents. Each address appears once. */
@@ -30384,6 +30440,121 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailFolderResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    suggestMailFolders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuggestMailFoldersInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFolderSuggestionsResponse"];
                 };
             };
             /** @description Bad Request */

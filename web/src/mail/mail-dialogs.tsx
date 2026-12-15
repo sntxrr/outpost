@@ -3,6 +3,7 @@ import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
 import { FolderDialog, MoveFolderPicker, type FolderDialogState } from './folder-manage';
 import { rowNoun, sharedFolderRole } from './mail-list-rows';
+import { usePrefetchMailMoveRecents } from './move-suggestions-api';
 import type { MailRuleInitialDraft } from './rule-dialog';
 import { SnoozePickerDialog } from './snooze/snooze-menu';
 import { MailSourceDialog } from './source-dialog';
@@ -41,10 +42,15 @@ export function MailDialogs({
   listPaneRef,
   onClearSelectionAndReader,
 }: MailDialogsProps) {
-  const { folders, selection, zone } = view;
+  const { accounts, folders, selection, zone } = view;
   const searchActive = view.search.active;
   const { sourceTarget, sourceOpen, closeSource } = reading;
   const { moveRows, snoozeRows, inSnoozed, confirmDelete } = triage;
+
+  usePrefetchMailMoveRecents(
+    userID,
+    accounts.map((account) => account.id),
+  );
 
   return (
     <>
@@ -93,6 +99,7 @@ export function MailDialogs({
           userID={userID}
           folders={folders}
           accountIDs={[...new Set(moveRows.map((row) => row.accountID))]}
+          rowIDs={moveRows.map((row) => row.id)}
           count={moveRows.length}
           excludeFolderID={!searchActive && selection.kind === 'folder' ? selection.id : undefined}
           excludeRole={sharedFolderRole(moveRows)}

@@ -9,6 +9,13 @@ import {
   useEmptyMailFolder,
   useRenameMailFolder,
 } from './folder-manage-api';
+import {
+  buildMovePickerOptions,
+  folderSuggestionReasonLabel,
+  resolveMovePickerActiveIndex,
+  useMailFolderSuggestions,
+  type MovePickerOption,
+} from './move-suggestions-api';
 import './folder-manage.css';
 
 /** The drag type message rows carry; the rows themselves stay in page state. */
@@ -26,19 +33,6 @@ export function folderIsProtected(folder: MailFolder, all: MailFolder[]): boolea
   return all.some(
     (f) => f.account_id === folder.account_id && f.imap_name.startsWith(prefix) && (f.role || f.detected_role),
   );
-}
-
-/** Where a path of folders reads as "Parent / Child" in the picker. */
-function folderPath(folder: MailFolder, byID: Map<string, MailFolder>): string {
-  const parts = [folderLabel(folder)];
-  let cur = folder.parent_id ? byID.get(folder.parent_id) : undefined;
-  const seen = new Set<string>();
-  while (cur && !seen.has(cur.id) && !cur.role) {
-    seen.add(cur.id);
-    parts.unshift(folderLabel(cur));
-    cur = cur.parent_id ? byID.get(cur.parent_id) : undefined;
-  }
-  return parts.join(' / ');
 }
 
 function useModal(onClose: () => void) {
@@ -273,57 +267,18 @@ function EmptyFolderDialog({
   );
 }
 
-/** Folders mail can't be moved into by hand: Drafts and Sent hold the User's own mail, and Snoozed takes mail only through Snooze, which sets when it comes back. */
-const NOT_MOVE_TARGETS = new Set(['drafts', 'sent', 'snoozed']);
-
-/** How many recently used folders lead the list. */
-const RECENT_LIMIT = 4;
-
-function recentKey(userID: string) {
-  return `outpost.mail.recent-move-folders.${userID}`;
-}
-
-/** The folders the User moved mail to last, newest first. */
-// System folders (Inbox, Archive, ...) come before the User's own.
-const SYSTEM_ORDER = ['inbox', 'archive', 'sent', 'drafts', 'junk', 'spam', 'trash'];
-function systemRank(role?: string | null): number {
-  if (!role) return SYSTEM_ORDER.length + 1;
-  const i = SYSTEM_ORDER.indexOf(role);
-  return i < 0 ? SYSTEM_ORDER.length : i;
-}
-
-function readRecentFolders(userID: string): string[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(recentKey(userID)) ?? '[]');
-    return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function rememberRecentFolder(userID: string, folderID: string) {
-  try {
-    const ids = [folderID, ...readRecentFolders(userID).filter((id) => id !== folderID)].slice(0, 20);
-    localStorage.setItem(recentKey(userID), JSON.stringify(ids));
-  } catch {
-    // Browser storage is a convenience; the picker still works without it.
-  }
-}
-
-type PickerOption =
-  | { kind: 'folder'; key: string; folder: MailFolder; path: string; recent: boolean }
-  | { kind: 'new'; key: string };
-
 /**
- * The V picker: type to filter the account's folders, arrow keys to choose,
- * Enter to move. The folders used last come first; New folder… at the bottom
- * makes a folder and moves the mail into it. Messages only move within their
- * own account.
+ * The V picker: opens immediately with cached folders and cross-device Recent
+ * folders while loading up to 3 server-ranked Suggested custom folders
+ * asynchronously. Type to filter, arrow keys to choose, Enter to move.
+ * Late-arriving suggestions auto-highlight index 0 for V -> Enter only if the
+ * User has not typed a query or pressed navigation keys yet.
  */
 export function MoveFolderPicker({
   userID,
   folders,
   accountIDs,
+  rowIDs,
   count,
   excludeFolderID,
   excludeRole,
@@ -334,6 +289,8 @@ export function MoveFolderPicker({
   folders: MailFolder[];
   /** The accounts the messages being moved belong to. */
   accountIDs: string[];
+  /** Selected list row IDs (msg_... or thr_...) used for filing suggestions. */
+  rowIDs: string[];
   count: number;
   /** The folder the messages are in now. */
   excludeFolderID?: string;
@@ -346,74 +303,86 @@ export function MoveFolderPicker({
   const titleID = useId();
   const listID = useId();
   const [query, setQuery] = useState('');
-  const [active, setActive] = useState(0);
+  const [userInteracted, setUserInteracted] = useState(false);
+  const [pinnedKey, setPinnedKey] = useState<string | null>(null);
   const [naming, setNaming] = useState<string | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const oneAccount = accountIDs.length === 1 ? accountIDs[0] : undefined;
-  const recentIDs = useMemo(() => readRecentFolders(userID), [userID]);
 
-  const options = useMemo((): PickerOption[] => {
-    const byID = new Map(folders.map((f) => [f.id, f]));
-    const q = query.trim().toLocaleLowerCase();
-    const rank = (id: string) => {
-      const i = recentIDs.indexOf(id);
-      return i < 0 ? Infinity : i;
-    };
-    const matches = folders
-      .filter((f) =>
-        f.account_id === oneAccount &&
-        f.selectable &&
-        f.id !== excludeFolderID &&
-        !(f.role && (NOT_MOVE_TARGETS.has(f.role) || f.role === excludeRole)))
-      .map((f) => ({ folder: f, path: folderPath(f, byID) }))
-      .filter((o) => !q || o.path.toLocaleLowerCase().includes(q));
-    const recent = matches
-      .filter((o) => rank(o.folder.id) < Infinity)
-      .sort((a, b) => rank(a.folder.id) - rank(b.folder.id))
-      .slice(0, RECENT_LIMIT);
-    const recentSet = new Set(recent.map((o) => o.folder.id));
-    const rest = matches
-      .filter((o) => !recentSet.has(o.folder.id))
-      .sort((a, b) =>
-        systemRank(a.folder.role) - systemRank(b.folder.role)
-        || a.path.localeCompare(b.path, undefined, { sensitivity: 'base', numeric: true }));
-    return [
-      ...recent.map((o) => ({ kind: 'folder' as const, key: o.folder.id, ...o, recent: true })),
-      ...rest.map((o) => ({ kind: 'folder' as const, key: o.folder.id, ...o, recent: false })),
-      { kind: 'new' as const, key: 'new' },
-    ];
-  }, [folders, oneAccount, excludeFolderID, excludeRole, query, recentIDs]);
+  const { suggested, recentIDs } = useMailFolderSuggestions(userID, {
+    accountID: oneAccount,
+    sourceFolderID: excludeFolderID,
+    rowIDs,
+    enabled: Boolean(oneAccount) && naming === null,
+  });
 
-  const activeIndex = Math.min(active, options.length - 1);
+  const options = useMemo(
+    () =>
+      buildMovePickerOptions({
+        folders,
+        accountID: oneAccount,
+        excludeFolderID,
+        excludeRole,
+        query,
+        suggested,
+        recentIDs,
+      }),
+    [folders, oneAccount, excludeFolderID, excludeRole, query, suggested, recentIDs],
+  );
+
+  const activeIndex = resolveMovePickerActiveIndex(options, userInteracted, pinnedKey);
   const activeOption = options[activeIndex];
-  const optionID = (o: PickerOption) => `${listID}-${o.key}`;
-  const recentOptions = options.filter((o) => o.kind === 'folder' && o.recent);
-  const otherOptions = options.filter((o) => o.kind === 'folder' && !o.recent);
-  const folderMatches = recentOptions.length + otherOptions.length;
+  const optionID = (o: MovePickerOption) => `${listID}-${o.key}`;
+  const suggestedOptions = options.filter((o) => o.kind === 'folder' && o.section === 'suggested');
+  const recentOptions = options.filter((o) => o.kind === 'folder' && o.section === 'recent');
+  const otherOptions = options.filter((o) => o.kind === 'folder' && o.section === 'other');
+  const folderMatches = suggestedOptions.length + recentOptions.length + otherOptions.length;
+  const hasTopSection = suggestedOptions.length > 0 || recentOptions.length > 0;
 
   function choose(folder: MailFolder) {
-    rememberRecentFolder(userID, folder.id);
     modal.ref.current?.close();
     onMove(folder);
   }
 
-  function pick(option: PickerOption) {
+  function pick(option: MovePickerOption) {
     if (option.kind === 'new') setNaming(query.trim());
     else choose(option.folder);
+  }
+
+  function pinOptionAt(index: number) {
+    const target = options[index];
+    setUserInteracted(true);
+    setPinnedKey(target ? target.key : null);
+  }
+
+  function onQueryChange(nextQuery: string) {
+    const nextOptions = buildMovePickerOptions({
+      folders,
+      accountID: oneAccount,
+      excludeFolderID,
+      excludeRole,
+      query: nextQuery,
+      suggested,
+      recentIDs,
+    });
+    setQuery(nextQuery);
+    setUserInteracted(true);
+    setPinnedKey(nextOptions[0]?.key ?? null);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActive((i) => Math.min(i + 1, options.length - 1));
+      pinOptionAt(Math.min(activeIndex + 1, options.length - 1));
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setActive((i) => Math.max(i - 1, 0));
+      pinOptionAt(Math.max(activeIndex - 1, 0));
     } else if (event.key === 'Home' && event.ctrlKey) {
       event.preventDefault();
-      setActive(0);
+      pinOptionAt(0);
     } else if (event.key === 'End' && event.ctrlKey) {
       event.preventDefault();
-      setActive(options.length - 1);
+      pinOptionAt(options.length - 1);
     } else if (event.key === 'Enter') {
       event.preventDefault();
       if (activeOption) pick(activeOption);
@@ -425,21 +394,44 @@ export function MoveFolderPicker({
     document.getElementById(optionID(activeOption))?.scrollIntoView({ block: 'nearest' });
   });
 
-  function renderOption(o: PickerOption) {
+  function renderOption(o: MovePickerOption) {
     const index = options.indexOf(o);
     const Icon = o.kind === 'new' ? FolderPlus : o.folder.role ? folderIcon(o.folder.role) : Folder;
+    const id = optionID(o);
+    const nameID = `${id}-name`;
+    const reasonID = o.kind === 'folder' && o.reason ? `${id}-reason` : undefined;
     return (
       <li
         key={o.key}
-        id={optionID(o)}
+        id={id}
         role="option"
         aria-selected={index === activeIndex}
+        aria-labelledby={reasonID ? nameID : undefined}
+        aria-describedby={reasonID}
         data-new-folder={o.kind === 'new' || undefined}
-        onMouseMove={() => setActive(index)}
+        data-suggestion-reason={o.kind === 'folder' ? o.reason : undefined}
+        onMouseMove={(e) => {
+          // Ignore synthetic mousemove events fired when async Suggested rows
+          // shift options underneath a stationary pointer.
+          const prev = lastPointerRef.current;
+          const moved =
+            e.movementX !== 0 ||
+            e.movementY !== 0 ||
+            (prev !== null && (e.clientX !== prev.x || e.clientY !== prev.y));
+          lastPointerRef.current = { x: e.clientX, y: e.clientY };
+          if (moved) pinOptionAt(index);
+        }}
         onClick={() => pick(o)}
       >
         <Icon size={15} aria-hidden="true" />
-        <span>{o.kind === 'new' ? (query.trim() ? `New folder “${query.trim()}”…` : 'New folder…') : o.path}</span>
+        <span id={reasonID ? nameID : undefined} className="mail-move-picker-name">
+          {o.kind === 'new' ? (query.trim() ? `New folder “${query.trim()}”…` : 'New folder…') : o.path}
+        </span>
+        {o.kind === 'folder' && o.reason && (
+          <span id={reasonID} className="mail-move-picker-reason">
+            {folderSuggestionReasonLabel(o.reason)}
+          </span>
+        )}
       </li>
     );
   }
@@ -486,10 +478,7 @@ export function MoveFolderPicker({
             placeholder="Type a folder name"
             autoFocus
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setActive(0);
-            }}
+            onChange={(e) => onQueryChange(e.target.value)}
             onKeyDown={onKeyDown}
           />
           {folderMatches === 0 && (
@@ -498,6 +487,12 @@ export function MoveFolderPicker({
             </p>
           )}
           <div id={listID} role="listbox" aria-label="Folders" className="mail-move-picker-list">
+            {suggestedOptions.length > 0 && (
+              <ul role="group" aria-labelledby={`${listID}-suggested`}>
+                <li role="presentation" id={`${listID}-suggested`} className="mail-move-picker-heading">Suggested</li>
+                {suggestedOptions.map(renderOption)}
+              </ul>
+            )}
             {recentOptions.length > 0 && (
               <ul role="group" aria-labelledby={`${listID}-recent`}>
                 <li role="presentation" id={`${listID}-recent`} className="mail-move-picker-heading">Recent</li>
@@ -506,7 +501,7 @@ export function MoveFolderPicker({
             )}
             {otherOptions.length > 0 && (
               <ul role="group" aria-labelledby={`${listID}-all`}>
-                {recentOptions.length > 0 && (
+                {hasTopSection && (
                   <li role="presentation" id={`${listID}-all`} className="mail-move-picker-heading">Other folders</li>
                 )}
                 {otherOptions.map(renderOption)}

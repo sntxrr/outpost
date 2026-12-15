@@ -82,6 +82,10 @@ export function MailReadingPane({
   const phoneBar = (messages: readonly ReplySource[]) =>
     phone && selectedSummary ? { userID, threadID: selectedSummary.id, messages } : undefined;
   const printPendingForSelection = Boolean(pendingPrintRowID && selectedSummary?.id === pendingPrintRowID);
+  const inSentView =
+    (!view.search.active || view.filtersOnList) &&
+    !activeFocusMessageID &&
+    (view.selectedFolderRole === 'sent' || (view.selection.kind === 'unified' && view.selection.id === 'sent'));
 
   useEffect(() => {
     if (!printPendingForSelection || readingConversation || activeMessageQuery.isPending || !activeMessage) return;
@@ -124,6 +128,7 @@ export function MailReadingPane({
           threadID={selectedSummary.id}
           focusMessageID={activeFocusMessageID}
           includeTrash={view.includeTrash || focusMessageInTrash}
+          inSentView={inSentView}
           selectionSeq={selectionSeq}
           markReadDelay={markReadDelay}
           readArmed={readArmed}
