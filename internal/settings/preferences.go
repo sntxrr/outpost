@@ -71,6 +71,7 @@ type Preferences struct {
 	MailDesktopNotifications            bool                       `json:"mail_desktop_notifications" doc:"Allow desktop Email notifications while an Outpost tab is open and browser permission is granted."`
 	MailInviteCalendarID                string                     `json:"mail_invite_calendar_id,omitempty" doc:"Last Calendar chosen when answering an email invitation."`
 	MailStartupAccountID                string                     `json:"mail_startup_account_id,omitempty" doc:"Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes."`
+	MailHiddenViews                     []string                   `json:"mail_hidden_views" nullable:"false" doc:"Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases)."`
 	TasksAutoArchive                    string                     `json:"tasks_auto_archive" enum:"1w,2w,1m,never" doc:"Auto-archive finished tasks in Done after this duration, or never."`
 	TasksDefaultTimedReminder           string                     `json:"tasks_default_timed_reminder" enum:"none,at_time,5m,15m,30m,60m,1d" doc:"Default reminder for new tasks with a due time."`
 	TasksDefaultDateReminder            string                     `json:"tasks_default_date_reminder" enum:"none,on_day,day_before" doc:"Default reminder for new date-only tasks."`
@@ -132,6 +133,7 @@ type PreferencePatch struct {
 	MailDesktopNotifications            *bool                       `json:"mail_desktop_notifications,omitempty"`
 	MailInviteCalendarID                *string                     `json:"mail_invite_calendar_id,omitempty" maxLength:"64" doc:"Calendar ID for email invitations. An empty string clears the saved choice."`
 	MailStartupAccountID                *string                     `json:"mail_startup_account_id,omitempty" maxLength:"64" doc:"Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes."`
+	MailHiddenViews                     []string                    `json:"mail_hidden_views,omitempty" nullable:"false" maxItems:"10" doc:"Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views."`
 	TasksAutoArchive                    *string                     `json:"tasks_auto_archive,omitempty" enum:"1w,2w,1m,never"`
 	TasksDefaultTimedReminder           *string                     `json:"tasks_default_timed_reminder,omitempty" enum:"none,at_time,5m,15m,30m,60m,1d"`
 	TasksDefaultDateReminder            *string                     `json:"tasks_default_date_reminder,omitempty" enum:"none,on_day,day_before"`
@@ -180,6 +182,7 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 		MailInlineImageSize:         "large",
 		MailSendChecksEnabled:       true,
 		MailBadgeMode:               "dot",
+		MailHiddenViews:             []string{},
 		TasksAutoArchive:            "2w",
 		TasksDefaultTimedReminder:   "at_time",
 		TasksDefaultDateReminder:    "none",
@@ -221,6 +224,7 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 	if prefs.WorkbenchTaskTags == nil {
 		prefs.WorkbenchTaskTags = []string{}
 	}
+	prefs.MailHiddenViews = sanitizeStoredMailHiddenViews(prefs.MailHiddenViews)
 	var legacy struct {
 		CalendarBirthdaysHidden  *bool   `json:"calendar_birthdays_hidden"`
 		CalendarBirthdaysVisible *bool   `json:"calendar_birthdays_visible"`
@@ -582,6 +586,13 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 			}
 			prefs.MailStartupAccountID = *accountID
 		}
+		if patch.MailHiddenViews != nil {
+			hidden, err := normalizeMailHiddenViews(patch.MailHiddenViews)
+			if err != nil {
+				return err
+			}
+			prefs.MailHiddenViews = hidden
+		}
 		if patch.TasksAutoArchive != nil {
 			switch *patch.TasksAutoArchive {
 			case "1w", "2w", "1m", "never":
@@ -720,6 +731,53 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 		s.onWorkspaceChange(change)
 	}
 	return prefs, err
+}
+
+func isValidMailHiddenView(slug string) bool {
+	switch slug {
+	case "vip", "invites", "notifications", "newsletters", "purchases":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeMailHiddenViews(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, slug := range raw {
+		if !isValidMailHiddenView(slug) {
+			return nil, fmt.Errorf("%w: invalid mail hidden view %q", ErrValidation, slug)
+		}
+		if _, dup := seen[slug]; dup {
+			continue
+		}
+		seen[slug] = struct{}{}
+		out = append(out, slug)
+	}
+	return out, nil
+}
+
+func sanitizeStoredMailHiddenViews(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, slug := range raw {
+		if !isValidMailHiddenView(slug) {
+			continue
+		}
+		if _, dup := seen[slug]; dup {
+			continue
+		}
+		seen[slug] = struct{}{}
+		out = append(out, slug)
+	}
+	return out
 }
 
 func normalizeWorkbenchTaskTags(raw []string) ([]string, error) {

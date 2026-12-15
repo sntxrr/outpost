@@ -76,6 +76,8 @@ type MailConversation struct {
 	Drafts []MailThreadDraftResource `json:"drafts" nullable:"false" doc:"Deduplicated drafts linked to this conversation, newest first."`
 	// FollowUp is the active (pending or due) Follow-up Reminder on this conversation, if any.
 	FollowUp *MailActiveFollowUp `json:"follow_up,omitempty" doc:"Active (pending or due) Follow-up Reminder on this conversation, if any."`
+	// Views lists the Mail View IDs this conversation currently belongs to.
+	Views []string `json:"views,omitempty" doc:"Mail View IDs this conversation currently belongs to (union across its active messages)."`
 }
 
 // MailConversationMessage is one message of a conversation. Its fields come
@@ -85,6 +87,7 @@ type MailConversationMessage struct {
 	MailMessageSummary
 	CopyIDs []string `json:"copy_ids" doc:"Every stored copy of this message (msg_...), one per folder it is in."`
 	IsSent  bool     `json:"is_sent" doc:"True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam."`
+	Views   []string `json:"views,omitempty" doc:"Mail View IDs this message currently belongs to (union across its active copies)."`
 }
 
 // ListConversationsParams filters and paginates GET /api/v1/mail/conversations.
@@ -218,6 +221,7 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		drafts         []MailThreadDraftResource
 		draftAccountID string
 		activeFollowUp *MailActiveFollowUp
+		viewsByMsg     map[string][]string
 	)
 	err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
@@ -260,6 +264,14 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		}
 		if len(rows) > 0 {
 			ownAddrs, err = workspaceOwnAddressesTx(ctx, q, workspaceID)
+			if err != nil {
+				return err
+			}
+			msgIDs := make([]string, 0, len(rows))
+			for _, r := range rows {
+				msgIDs = append(msgIDs, r.MailMessage.ID)
+			}
+			viewsByMsg, err = activeViewsForMessagesTx(ctx, q, workspaceID, msgIDs)
 			if err != nil {
 				return err
 			}
@@ -340,6 +352,7 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 	if conv.Drafts == nil {
 		conv.Drafts = []MailThreadDraftResource{}
 	}
+	var convViews []string
 	for _, key := range order {
 		g := groups[key]
 		sum := messageSummaryFromRow(g.best)
@@ -347,12 +360,20 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		sum.IsFlagged = g.flagged
 		sum.PinnedAt = g.pinnedAt
 		sum.IsPinned = g.pinnedAt != ""
+		var msgViews []string
+		for _, copyID := range g.copies {
+			msgViews = append(msgViews, viewsByMsg[copyID]...)
+		}
+		msgViews = sortMailViewIDs(msgViews)
+		convViews = append(convViews, msgViews...)
 		conv.Messages = append(conv.Messages, MailConversationMessage{
 			MailMessageSummary: sum,
 			CopyIDs:            g.copies,
 			IsSent:             g.hasSentCopy || g.ownNonSpam,
+			Views:              msgViews,
 		})
 	}
+	conv.Views = sortMailViewIDs(convViews)
 	if len(conv.Messages) > 0 {
 		conv.Subject = conv.Messages[len(conv.Messages)-1].Subject
 	} else if len(conv.Drafts) > 0 {

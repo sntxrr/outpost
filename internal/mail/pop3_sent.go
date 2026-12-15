@@ -47,7 +47,7 @@ func (s *Service) saveLocalSentCopy(ctx context.Context, acct sqlcgen.GetMailAcc
 				return err
 			}
 		}
-		savedMsg, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, sent, localMessage{
+		savedMsg, _, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, sent, localMessage{
 			raw: row.RawMessage, blob: meta, isRead: true, receivedAt: s.clock.Now(),
 		})
 		if err != nil {

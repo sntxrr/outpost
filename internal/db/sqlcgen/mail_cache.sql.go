@@ -372,14 +372,15 @@ SET snippet = ?1,
     list_unsubscribe_dkim_ok = CASE WHEN mail_messages.list_key = '' THEN ?13 ELSE mail_messages.list_unsubscribe_dkim_ok END,
     list_key = CASE WHEN mail_messages.list_key = '' THEN ?14 ELSE mail_messages.list_key END,
     auto_submitted_kind = CASE WHEN mail_messages.auto_submitted_kind = 'none' OR mail_messages.list_key = '' THEN COALESCE(NULLIF(?15, ''), 'none') ELSE mail_messages.auto_submitted_kind END,
+    has_calendar_invite = MAX(mail_messages.has_calendar_invite, ?16),
     body_fetched = 1,
     archived_text = 0,
     version = version + 1,
-    updated_at = ?16
-WHERE workspace_id = ?17
-  AND id = ?18
-  AND uidvalidity = ?19
-  AND uid = ?20
+    updated_at = ?17
+WHERE workspace_id = ?18
+  AND id = ?19
+  AND uidvalidity = ?20
+  AND uid = ?21
 `
 
 type SetMailMessageBodyParams struct {
@@ -398,6 +399,7 @@ type SetMailMessageBodyParams struct {
 	ListUnsubscribeDkimOk int64       `json:"list_unsubscribe_dkim_ok"`
 	ListKey               string      `json:"list_key"`
 	AutoSubmittedKind     interface{} `json:"auto_submitted_kind"`
+	HasCalendarInvite     interface{} `json:"has_calendar_invite"`
 	UpdatedAt             string      `json:"updated_at"`
 	WorkspaceID           string      `json:"workspace_id"`
 	ID                    string      `json:"id"`
@@ -425,6 +427,7 @@ func (q *Queries) SetMailMessageBody(ctx context.Context, arg SetMailMessageBody
 		arg.ListUnsubscribeDkimOk,
 		arg.ListKey,
 		arg.AutoSubmittedKind,
+		arg.HasCalendarInvite,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,

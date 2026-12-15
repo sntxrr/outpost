@@ -323,6 +323,16 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 				s.publishFollowUpCounts(ctx, workspaceID, accountID)
 			})
 		}
+		if hasViews, verr := q.AccountHasAnyMailViewMemberships(ctx, sqlcgen.AccountHasAnyMailViewMembershipsParams{
+			WorkspaceID:   workspaceID,
+			MailAccountID: accountID,
+		}); verr != nil {
+			return verr
+		} else if hasViews != 0 {
+			db.AfterCommit(ctx, func() {
+				s.publishViewCounts(ctx, workspaceID, accountID)
+			})
+		}
 
 		n, err := q.DeleteMailAccount(ctx, sqlcgen.DeleteMailAccountParams{
 			WorkspaceID: workspaceID,
@@ -503,7 +513,7 @@ func queuedJobBelongsToAccount(
 	draftSet, outboxSet, snoozeSet, followUpSet, msgSet map[string]bool,
 ) bool {
 	switch job.Kind {
-	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule, KindUnsubscribePost:
+	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule, KindUnsubscribePost, KindViewsBackfill:
 		var p struct {
 			AccountID string `json:"account_id"`
 		}

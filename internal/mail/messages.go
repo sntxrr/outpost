@@ -106,6 +106,7 @@ type MailMessageDetail struct {
 	ListID      string                 `json:"list_id,omitempty" doc:"Normalized RFC 2919 List-Id header when present on the message."`
 	Unsubscribe MailMessageUnsubscribe `json:"unsubscribe" doc:"Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state."`
 	FollowUp    *MailActiveFollowUp    `json:"follow_up,omitempty" doc:"Active (pending or due) Follow-up Reminder on this sent message or its conversation, if any."`
+	Views       []string               `json:"views,omitempty" doc:"Mail View IDs this active message currently belongs to."`
 	Flags       []string               `json:"flags"`
 	TextBody    string               `json:"text_body"`
 	Attachments []MailAttachmentMeta `json:"attachments"`
@@ -383,6 +384,11 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 	} else {
 		detail.FollowUp = activeFU
 	}
+	if viewMap, verr := activeViewsForMessagesTx(ctx, s.store.Queries(), workspaceID, []string{row.ID}); verr != nil {
+		return MailMessageDetail{}, verr
+	} else if len(viewMap[row.ID]) > 0 {
+		detail.Views = viewMap[row.ID]
+	}
 	if row.IsDraft == 0 && row.ThreadID != "" && row.DraftBumpedAt != "" {
 		var draftByThread map[string]threadDraftSummary
 		if err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -544,6 +550,7 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 		s.syncSvc.NotifyChange(change)
 	}
 	if hasFold && s.sse != nil {
+		viewCounts, _ := s.listViewCounts(ctx, workspaceID)
 		s.sse.PublishMailCountsUpdated(workspaceID, sse.MailCountsUpdatedEvent{
 			AccountID: acctID,
 			Folders: []sse.MailFolderCounts{{
@@ -551,6 +558,7 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 				UnreadCount: folder.UnreadCount,
 				TotalCount:  folder.TotalCount,
 			}},
+			Views: viewCounts,
 		})
 	}
 	return detail, nil

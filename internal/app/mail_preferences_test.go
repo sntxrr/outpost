@@ -66,6 +66,9 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		if prefs.MailStartupAccountID != "" {
 			t.Errorf("MailStartupAccountID = %q, want empty", prefs.MailStartupAccountID)
 		}
+		if prefs.MailHiddenViews == nil || len(prefs.MailHiddenViews) != 0 {
+			t.Errorf("MailHiddenViews = %#v, want empty non-nil slice", prefs.MailHiddenViews)
+		}
 	}
 
 	// Fresh User gets all Mail defaults.
@@ -108,6 +111,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"calendar_default_id":        cal.ID,
 		"mail_invite_calendar_id":    cal.ID,
 		"mail_startup_account_id":    acct.ID,
+		"mail_hidden_views":          []string{"newsletters", "purchases"},
 	}, f.aliceCookie, headers)
 	assertAccountStatus(t, resp, body, 200, "")
 
@@ -126,7 +130,10 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		!updated.MailDesktopNotifications ||
 		updated.CalendarDefaultID != cal.ID ||
 		updated.MailInviteCalendarID != cal.ID ||
-		updated.MailStartupAccountID != acct.ID {
+		updated.MailStartupAccountID != acct.ID ||
+		len(updated.MailHiddenViews) != 2 ||
+		updated.MailHiddenViews[0] != "newsletters" ||
+		updated.MailHiddenViews[1] != "purchases" {
 		t.Fatalf("Mail preferences did not persist: %+v", updated)
 	}
 
@@ -180,6 +187,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"conflicting badge and mail":  {"badge_mode": "dot", "mail_badge_mode": "count"},
 		"conflicting badge and tasks": {"badge_mode": "off", "tasks_badge_mode": "dot"},
 		"conflicting mail and tasks":  {"mail_badge_mode": "count", "tasks_badge_mode": "off"},
+		"bad hidden view":             {"mail_hidden_views": []string{"invites", "bogus"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp, body := doJSONReq(t, f.ti, http.MethodPatch, path, payload, f.aliceCookie, sameOriginHeaders(f.ti))

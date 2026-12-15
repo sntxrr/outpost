@@ -355,7 +355,7 @@ SELECT id, kind, CAST(coalesce(dedupe_key, '') AS TEXT) AS dedupe_key, payload_j
 FROM jobs
 WHERE workspace_id = ?1
   AND status = 'queued'
-  AND kind LIKE 'mail.%'
+  AND (kind LIKE 'mail.%' OR kind = 'maintenance.mail_views_backfill')
 `
 
 type ListQueuedMailJobsForWorkspaceRow struct {

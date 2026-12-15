@@ -448,6 +448,10 @@ func (s *Service) finishAccountSync(ctx context.Context, rc jobs.RunContext, acc
 			if _, err := s.enqueueSyncAccountTx(ctx, q, acct.WorkspaceID, acct.ID); err != nil {
 				return err
 			}
+		} else if !reEnqueue && s.jobs != nil {
+			if err := s.enqueueViewsBackfillIfNeededTx(ctx, q, acct.WorkspaceID, acct.ID, nowStr); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {
@@ -501,6 +505,7 @@ type stagedMessage struct {
 	isDraft         bool
 	receivedAt      string
 	sentAt          string
+	overrideSentAt  string
 	sizeBytes       int64
 	bodyStructJSON  string
 	envelopeFrom    []MailAddress
@@ -863,6 +868,9 @@ func (s *Service) fetchMessageBatch(
 			parsed, _ = ParseMIME(m.header)
 			parsed.TextBody, parsed.Snippet = "", ""
 			parsed.Attachments, parsed.HasHTML = headersOnlyParts(m.bodyStruct)
+			if bodyStructureHasCalendarPart(m.bodyStruct) {
+				parsed.HasCalendarInvite = true
+			}
 			auth = ParseTrustedAuthResults(m.header, authserv)
 		}
 
@@ -882,6 +890,14 @@ func (s *Service) fetchMessageBatch(
 		sentTime := parsed.Date.UTC()
 		if sentTime.IsZero() && m.env != nil && !m.env.Date.IsZero() {
 			sentTime = m.env.Date.UTC()
+		}
+		var overrideSentAt string
+		if !sentTime.IsZero() {
+			overrideSentAt = sentTime.Format(time.RFC3339)
+		} else if !m.internalDate.IsZero() {
+			// Fall back to immutable IMAP INTERNALDATE when Date header is absent,
+			// never to s.clock.Now() which would change across re-fetches.
+			overrideSentAt = m.internalDate.UTC().Format(time.RFC3339)
 		}
 		if sentTime.IsZero() {
 			sentTime = receivedTime
@@ -912,6 +928,7 @@ func (s *Service) fetchMessageBatch(
 			isDraft:        isDraft,
 			receivedAt:     db.FormatTime(receivedTime),
 			sentAt:         sentTime.Format(time.RFC3339),
+			overrideSentAt: overrideSentAt,
 			sizeBytes:      sizeBytes,
 			bodyStructJSON: encodeBodyStructure(m.bodyStruct),
 		}
@@ -971,6 +988,7 @@ func (s *Service) commitMessageBatch(
 	defer releaseStaged(batch)
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	var batchChange wsync.Change
+	var viewChanges []wsync.Change
 	var changed bool
 	var skipped bool
 	var storedCount int64
@@ -986,6 +1004,8 @@ func (s *Service) commitMessageBatch(
 		arrivals = arrivals[:0]
 		ruleEligible = ruleEligible[:0]
 		ruleRes = arrivalRuleResult{}
+		viewChanges = viewChanges[:0]
+		touchedViews := map[string]bool{}
 		acct, err := q.GetMailAccountForSync(ctx, sqlcgen.GetMailAccountForSyncParams{
 			WorkspaceID: workspaceID,
 			ID:          accountID,
@@ -1255,6 +1275,7 @@ func (s *Service) commitMessageBatch(
 				}
 			}
 
+			viewOverrideKey := ComputeViewOverrideKey(msgIDHeader, fromAddr, toList, m.overrideSentAt, subject, inReplyTo)
 			row, err := q.UpsertMailMessage(ctx, sqlcgen.UpsertMailMessageParams{
 				ID:                 stableID,
 				WorkspaceID:        workspaceID,
@@ -1299,11 +1320,22 @@ func (s *Service) commitMessageBatch(
 				ListUnsubscribeDkimOk: boolToInt64(m.auth.ListUnsubscribeDKIMOK),
 				ListKey:               DeriveListKey(m.parsed.ListID, m.parsed.ListUnsubscribe, fromAddr),
 				AutoSubmittedKind:     normalizeAutoSubmittedKind(m.parsed.AutoSubmittedKind),
+				HasCalendarInvite:     boolToInt64(m.parsed.HasCalendarInvite),
+				ViewOverrideKey:       viewOverrideKey,
 				CreatedAt:             nowStr,
 				UpdatedAt:             nowStr,
 			})
 			if err != nil {
 				return err
+			}
+			if !isViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
+				changedViews, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, row, nowStr)
+				if err != nil {
+					return err
+				}
+				for _, vid := range changedViews {
+					touchedViews[vid] = true
+				}
 			}
 			if m.modSeq > 0 {
 				if err := q.SetMailMessageModseq(ctx, sqlcgen.SetMailMessageModseqParams{
@@ -1422,6 +1454,19 @@ func (s *Service) commitMessageBatch(
 			}
 			batchChange = ch
 		}
+		for _, vid := range sortedKeys(touchedViews) {
+			vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if verr != nil {
+				return verr
+			}
+			viewChanges = append(viewChanges, vch)
+		}
 		changed = true
 		storedCount = int64(len(stored))
 		return nil
@@ -1447,8 +1492,13 @@ func (s *Service) commitMessageBatch(
 		if len(ruleRes.touched) > 0 {
 			s.publishTouchedCounts(ctx, workspaceID, ruleRes.touched)
 		}
-		if s.syncSvc != nil && batchChange.Seq != 0 {
-			s.syncSvc.NotifyChange(batchChange)
+		if s.syncSvc != nil {
+			if batchChange.Seq != 0 {
+				s.syncSvc.NotifyChange(batchChange)
+			}
+			for _, vch := range viewChanges {
+				s.syncSvc.NotifyChange(vch)
+			}
 		}
 		if storedCount > 0 && !isDraftsFolder {
 			s.wakeEmbeddingsDirtyWorker(ctx)
@@ -1535,6 +1585,7 @@ type bodyStructureNode struct {
 	Encoding    string              `json:"encoding,omitempty"`
 	Size        uint32              `json:"size,omitempty"`
 	Disposition string              `json:"disposition,omitempty"`
+	Filename    string              `json:"filename,omitempty"`
 	Children    []bodyStructureNode `json:"children,omitempty"`
 }
 
@@ -1559,6 +1610,7 @@ func buildBodyStructureNode(bs imap.BodyStructure) bodyStructureNode {
 			Params:   v.Params,
 			Encoding: v.Encoding,
 			Size:     v.Size,
+			Filename: v.Filename(),
 		}
 		if disp := v.Disposition(); disp != nil {
 			node.Disposition = strings.ToLower(disp.Value)

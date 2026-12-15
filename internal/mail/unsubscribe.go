@@ -239,6 +239,53 @@ func (s *Service) backfillMessageListAndAuthHeaders(ctx context.Context, workspa
 			WorkspaceID:           workspaceID,
 			ID:                    row.ID,
 		})
+		if lh.ListID != "" || lh.ListUnsubscribe != "" || autoKind != AutoSubmittedNone {
+			nowStr := db.FormatTime(s.clock.Now().UTC())
+			var viewChanges []wsync.Change
+			var viewTouched bool
+			if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				viewChanges = viewChanges[:0]
+				viewTouched = false
+				updated, err := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{WorkspaceID: workspaceID, ID: row.ID})
+				if err != nil || updated.IsDraft != 0 {
+					return nil
+				}
+				folder, err := q.GetMailFolder(ctx, sqlcgen.GetMailFolderParams{WorkspaceID: workspaceID, ID: updated.FolderID})
+				if err != nil || isViewExcludedFolderRole(folder.Role) {
+					return nil
+				}
+				changedViews, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, updated, nowStr)
+				if err != nil {
+					return err
+				}
+				for _, vid := range changedViews {
+					viewTouched = true
+					vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+						WorkspaceID:  workspaceID,
+						Pillar:       "mail",
+						ResourceType: "mail_view",
+						ResourceID:   vid,
+						Op:           wsync.OpUpsert,
+					})
+					if verr != nil {
+						return verr
+					}
+					viewChanges = append(viewChanges, vch)
+				}
+				return nil
+			}); err != nil {
+				if s.logger != nil {
+					s.logger.WarnContext(ctx, "mail views reclassify after list-header backfill failed", "error", err)
+				}
+			} else if viewTouched {
+				if s.syncSvc != nil {
+					for _, vch := range viewChanges {
+						s.syncSvc.NotifyChange(vch)
+					}
+				}
+				s.publishViewCounts(ctx, workspaceID, row.MailAccountID)
+			}
+		}
 	}
 	if lh.ListID == "" && lh.ListUnsubscribe == "" {
 		s.rememberNoListHeaders(row.RawBlobSha256)

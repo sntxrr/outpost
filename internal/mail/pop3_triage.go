@@ -60,6 +60,13 @@ func (r *triageRun) moveLocal(ctx context.Context, m sqlcgen.MailMessage, dest s
 	if err != nil || n == 0 {
 		return false, err
 	}
+	if !isViewExcludedFolderRole(dest.Role) && m.IsDraft == 0 {
+		movedMsg := m
+		movedMsg.FolderID = dest.ID
+		if _, err := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedMsg, r.nowStr); err != nil {
+			return false, err
+		}
+	}
 	var historyID int64
 	if recordHistory {
 		historyID, err = recordManualMoveHistoryTx(ctx, r.q, r.ws, m, dest.ID, r.nowStr)

@@ -3900,6 +3900,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List enabled Mail Views with live unread message and conversation counts */
+        get: operations["listMailViews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail/views/{id}/conversations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List keyset-paginated active conversations in a Mail View with optional All Mail filter chips */
+        get: operations["listMailViewConversations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail/views/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List keyset-paginated active messages in a Mail View with optional All Mail filter chips */
+        get: operations["listMailViewMessages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail/views/{id}/overrides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply or clear move-resilient manual overrides (manual_add, manual_remove, clear) on messages or conversations in a Mail View */
+        post: operations["applyMailViewOverride"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail/views/{id}/overrides/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore prior manual override states returned by applyMailViewOverride */
+        post: operations["undoMailViewOverride"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -6770,6 +6855,17 @@ export interface components {
             /** @enum {string} */
             scope: "dav";
         };
+        ApplyMailViewOverrideInputBody: {
+            /**
+             * @description Manual override action: manual_add, manual_remove, or clear (restores automatic classification).
+             * @enum {string}
+             */
+            action: "manual_add" | "manual_remove" | "clear";
+            /** @description Conversation identifiers (thr_...) to update. */
+            conversation_ids?: string[] | null;
+            /** @description Message identifiers (msg_...) to update. */
+            message_ids?: string[] | null;
+        };
         ApproveMailOutboxBody: {
             /** @description The Outbox entry's current ETag (alternative to sending If-Match). */
             etag?: string;
@@ -9373,6 +9469,8 @@ export interface components {
             id: string;
             messages: components["schemas"]["MailConversationMessage"][] | null;
             subject: string;
+            /** @description Mail View IDs this conversation currently belongs to (union across its active messages). */
+            views?: string[] | null;
         };
         MailConversationMessage: {
             account_id: string;
@@ -9418,6 +9516,8 @@ export interface components {
             to: components["schemas"]["MailAddress"][] | null;
             /** Format: int64 */
             uid: number;
+            /** @description Mail View IDs this message currently belongs to (union across its active copies). */
+            views?: string[] | null;
         };
         MailConversationSummary: {
             account_id: string;
@@ -9970,6 +10070,8 @@ export interface components {
             uid: number;
             /** @description Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state. */
             unsubscribe: components["schemas"]["MailMessageUnsubscribe"];
+            /** @description Mail View IDs this active message currently belongs to. */
+            views?: string[] | null;
         };
         MailMessageHTMLResource: {
             /**
@@ -10549,6 +10651,74 @@ export interface components {
             /** @description Timestamp when the unsubscribe completed (RFC 3339). */
             unsubscribed_at?: string;
             updated_at: string;
+        };
+        MailViewCounts: {
+            /**
+             * Format: int64
+             * @description Distinct unread active conversations in this Mail View.
+             */
+            unread_conversations: number;
+            /**
+             * Format: int64
+             * @description Unread active messages in this Mail View.
+             */
+            unread_messages: number;
+            /** @description Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID). */
+            view_id: string;
+        };
+        MailViewListResponse: {
+            items: components["schemas"]["MailViewResource"][];
+        };
+        MailViewOverridePreviousState: {
+            /** @description Mail Account identifier (mac_...). */
+            account_id: string;
+            /** @description Representative message identifier (msg_...). */
+            message_id: string;
+            /**
+             * @description Override stored before this action (empty when automatic classification applied).
+             * @enum {string}
+             */
+            previous_override: "" | "manual_add" | "manual_remove";
+            /** @description Move-resilient key for this message. */
+            view_override_key: string;
+        };
+        MailViewOverrideResult: {
+            /**
+             * @description Applied override action.
+             * @enum {string}
+             */
+            action: "manual_add" | "manual_remove" | "clear" | "undo";
+            /** @description Every active message (msg_...) whose view membership was updated. */
+            message_ids: string[];
+            /** @description Per-message previous override states for Undo. */
+            previous: components["schemas"]["MailViewOverridePreviousState"][];
+            /** @description Mail View identifier that was updated. */
+            view_id: string;
+        };
+        MailViewResource: {
+            /** @description True when a Built-in Mail View is hidden via the mail_hidden_views preference. */
+            hidden: boolean;
+            /** @description Mail View identifier: built-in slug (vip, invites, notifications, newsletters, purchases) or backing Mail Rule ID (mrl_...). */
+            id: string;
+            /**
+             * @description Whether this view is a Built-in Mail View or a Rule-backed Mail View.
+             * @enum {string}
+             */
+            kind: "builtin" | "rule";
+            /** @description Human-readable display name for the Mail View. */
+            name: string;
+            /** @description True when manual_add and manual_remove overrides are supported on this view. */
+            supports_overrides: boolean;
+            /**
+             * Format: int64
+             * @description Live distinct unread active conversation count in this view.
+             */
+            unread_conversations: number;
+            /**
+             * Format: int64
+             * @description Live unread active message count in this view.
+             */
+            unread_messages: number;
         };
         MasterKeyBackupOutputBody: {
             auto_generated: boolean;
@@ -11263,6 +11433,8 @@ export interface components {
             /** @enum {string} */
             mail_density?: "compact" | "comfortable";
             mail_desktop_notifications?: boolean;
+            /** @description Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views. */
+            mail_hidden_views?: string[];
             /** @enum {string} */
             mail_inline_image_size?: "small" | "medium" | "large" | "original";
             /** @description Calendar ID for email invitations. An empty string clears the saved choice. */
@@ -11393,6 +11565,8 @@ export interface components {
             mail_density: "compact" | "comfortable";
             /** @description Allow desktop Email notifications while an Outpost tab is open and browser permission is granted. */
             mail_desktop_notifications: boolean;
+            /** @description Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases). */
+            mail_hidden_views: string[];
             /**
              * @description Last-used inline image display size preset in the Email composer.
              * @enum {string}
@@ -12153,6 +12327,8 @@ export interface components {
              * @enum {string}
              */
             pillar: "mail";
+            /** @description Optional Workspace-wide Mail View unread counts when view memberships or read states changed. */
+            views?: components["schemas"]["MailViewCounts"][] | null;
         };
         SSEPreviewReadyEvent: {
             /** @description True when the 1920 px display preview is ready. Otherwise the grid thumbnail is ready. */
@@ -13842,6 +14018,23 @@ export interface components {
         UncompleteTaskInputBody: {
             /** @description Optional IDs of Subtasks checked off by a parent cascade to reopen on Undo. */
             restore_subtask_ids?: string[] | null;
+        };
+        UndoMailViewOverrideInputBody: {
+            /** @description Prior override states returned by POST /api/v1/mail/views/{id}/overrides to restore. */
+            items: components["schemas"]["UndoViewOverrideItem"][] | null;
+        };
+        UndoViewOverrideItem: {
+            /** @description Optional Mail Account identifier (mac_...) fallback if the message moved externally. */
+            account_id?: string;
+            /** @description Message identifier (msg_...) to restore. */
+            message_id?: string;
+            /**
+             * @description Prior override to restore (empty restores automatic classification).
+             * @enum {string}
+             */
+            previous_override: "" | "manual_add" | "manual_remove";
+            /** @description Optional move-resilient key fallback if the message moved externally. */
+            view_override_key?: string;
         };
         UnfollowSyncCollectionRequest: {
             /**
@@ -39598,6 +39791,610 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMailViews: {
+        parameters: {
+            query?: {
+                /** @description When true, include Built-in Mail Views hidden by mail_hidden_views with hidden=true. */
+                include_hidden?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailViewListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMailViewConversations: {
+        parameters: {
+            query?: {
+                /** @description Optional Mail Account identifier (mac_...) to filter to one account. */
+                account_id?: string;
+                /** @description Return only conversations with an unread matching message. */
+                unread?: boolean;
+                /** @description Return only conversations with a starred matching message. */
+                starred?: boolean;
+                /** @description Return only conversations with a matching message that has attachments. */
+                has_attachment?: boolean;
+                /** @description Opaque keyset pagination cursor from the previous page. */
+                cursor?: string;
+                /** @description Maximum conversations per page (default 50, max 200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageMailConversationSummary"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMailViewMessages: {
+        parameters: {
+            query?: {
+                /** @description Optional Mail Account identifier (mac_...) to filter to one account. */
+                account_id?: string;
+                /** @description Return only unread messages. */
+                unread?: boolean;
+                /** @description Return only starred/flagged messages. */
+                starred?: boolean;
+                /** @description Return only messages with attachments. */
+                has_attachment?: boolean;
+                /** @description Opaque keyset pagination cursor from the previous page. */
+                cursor?: string;
+                /** @description Maximum messages per page (default 50, max 200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageMailMessageSummary"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    applyMailViewOverride: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplyMailViewOverrideInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailViewOverrideResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    undoMailViewOverride: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UndoMailViewOverrideInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailViewOverrideResult"];
+                };
             };
             /** @description Bad Request */
             400: {
