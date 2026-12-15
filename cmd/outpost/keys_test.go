@@ -15,6 +15,8 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/id"
 )
 
 func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
@@ -67,6 +69,19 @@ func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
 	if res := create(original, login.SessionToken, "/api/v1/me/app-passwords", `{"label":"Calendar"}`, ""); res.Code != http.StatusCreated {
 		t.Fatalf("create App Password before key loss: status %d", res.Code)
 	}
+	mcpKeyID, mcpMAC, err := original.Crypto().Ring().MCPTokenHMAC([]byte("synthetic-mcp-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowStr := db.FormatTime(original.Clock().Now())
+	if _, err := original.DB().WriteQueries().InsertMCPAccessToken(ctx, sqlcgen.InsertMCPAccessTokenParams{
+		ID: id.MustNew(id.PrefixMCPToken), UserID: user.ID, WorkspaceID: user.WorkspaceID,
+		Prefix: "0123456789abcdef01234567", SecretMac: mcpMAC, KeyID: mcpKeyID,
+		Label: "Headless Agent", PermissionsJson: "{}", AllowedIdentityIdsJson: "[]",
+		CreatedAt: nowStr, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("insert MCP Access Token before key loss: %v", err)
+	}
 	const oidcSecretKey = "auth.oidc.client_secret"
 	encrypted, err := original.Crypto().EncryptForInstance(ctx, "oidc_provider", oidcSecretKey, []byte("synthetic client secret"))
 	if err != nil {
@@ -112,6 +127,7 @@ func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
 	res := cli.run("keys", "reset-unreadable", "--confirm")
 	if res.ExitCode != 0 || res.Stderr != "" ||
 		!strings.Contains(res.Stdout, "Reset 2 unreadable DEKs") || !strings.Contains(res.Stdout, "revoked 1 App Passwords") ||
+		!strings.Contains(res.Stdout, "revoked 1 MCP Access Tokens") ||
 		!strings.Contains(res.Stdout, "Removed the stored OIDC client secret") {
 		t.Fatalf("confirmed recovery: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
 	}
@@ -140,6 +156,10 @@ func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
 	if err != nil || len(appPasswords.Items) != 0 {
 		t.Fatalf("lost App Passwords should be removed, got %d, err %v", len(appPasswords.Items), err)
 	}
+	mcpTokens, err := recovered.DB().Queries().ListMCPAccessTokensForUser(ctx, user.ID)
+	if err != nil || len(mcpTokens) != 0 {
+		t.Fatalf("lost MCP Access Tokens should be removed, got %d, err %v", len(mcpTokens), err)
+	}
 	activity, err := recovered.Auth().ListSecurityActivity(ctx, user.WorkspaceID, "", 20)
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +170,7 @@ func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
 			actions[item.Action] = true
 		}
 	}
-	for _, want := range []string{"auth.totp_reset_master_key_loss", "auth.app_passwords_revoked_master_key_loss"} {
+	for _, want := range []string{"auth.totp_reset_master_key_loss", "auth.app_passwords_revoked_master_key_loss", crypto.RecoveryMCPTokenRevokedAction} {
 		if !actions[want] {
 			t.Errorf("missing recovery event in User security activity: %s", want)
 		}

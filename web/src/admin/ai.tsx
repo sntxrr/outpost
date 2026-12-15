@@ -67,6 +67,7 @@ import {
   type StatusSnapshot,
 } from './ai-helpers';
 import { subscribeAdminAIStatus } from './events';
+import { AdminAIMCPCard } from './ai-mcp';
 import './ai.css';
 
 const embeddingsPath = '/api/v1/admin/ai/embeddings' as const;
@@ -1498,6 +1499,8 @@ export function AdminAI({ userID }: { userID: string }) {
           </div>
         </form>
       </section>
+
+      <AdminAIMCPCard userID={userID} />
 
       {licenseDialogModel && (
         <GemmaLicenseDialog

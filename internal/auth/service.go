@@ -27,6 +27,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -208,6 +209,9 @@ type Options struct {
 	OnAdminRevoked         func(workspaceID string)
 	OnWorkspaceChange      func(wsync.Change)
 	OIDCHTTPClient         *http.Client
+	ProviderNetwork        outbound.Network
+	CIMDFetcher            *outbound.CIMDFetcher
+	CIMDFetchRateLimit     IPRateLimitConfig
 }
 
 // User represents a public-safe view of an Outpost User.
@@ -255,6 +259,12 @@ type Service struct {
 	limiter              *LoginRateLimiter
 	resetRequestLimiter  *PasswordResetRateLimiter
 	resetRedeemLimiter   *IPRateLimiter
+	mcpAuthLimiter       *MCPAuthFailureRateLimiter
+	cimdFetchLimiter     *IPRateLimiter
+	dcrLimiter           *MCPDCRRateLimiter
+	cimdFetcher          *outbound.CIMDFetcher
+	mcpLastTouchMu       sync.Mutex
+	mcpLastTouch         map[string]time.Time
 	onSessionRevoked     func(sessionID string)
 	onWorkspaceRevoked   func(workspaceID string)
 	onAdminRevoked       func(workspaceID string)
@@ -299,6 +309,20 @@ func NewService(opts Options) (*Service, error) {
 		settingsLock = &localSettingsLocker{}
 	}
 	params := opts.Argon2Params.withDefaults()
+	cimdFetcher := opts.CIMDFetcher
+	if cimdFetcher == nil {
+		cimdFetcher = outbound.NewCIMDFetcher(outbound.CIMDFetcherOptions{
+			Network: opts.ProviderNetwork,
+			Now:     clk.Now,
+		})
+	}
+	cimdLimitCfg := opts.CIMDFetchRateLimit
+	if cimdLimitCfg.MaxIPAttempts <= 0 {
+		cimdLimitCfg.MaxIPAttempts = MCPCIMDFetchIPLimit
+	}
+	if cimdLimitCfg.Window <= 0 {
+		cimdLimitCfg.Window = MCPCIMDFetchIPWindow
+	}
 
 	svc := &Service{
 		store:               opts.Store,
@@ -315,6 +339,11 @@ func NewService(opts Options) (*Service, error) {
 		limiter:             NewLoginRateLimiter(clk, opts.RateLimit),
 		resetRequestLimiter: NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
 		resetRedeemLimiter:  NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
+		mcpAuthLimiter:      NewMCPAuthFailureRateLimiter(clk),
+		cimdFetchLimiter:    NewIPRateLimiter(clk, cimdLimitCfg),
+		dcrLimiter:          NewMCPDCRRateLimiter(clk),
+		cimdFetcher:         cimdFetcher,
+		mcpLastTouch:        make(map[string]time.Time),
 		onSessionRevoked:    opts.OnSessionRevoked,
 		onWorkspaceRevoked:  opts.OnWorkspaceRevoked,
 		onAdminRevoked:      opts.OnAdminRevoked,
@@ -362,11 +391,23 @@ func (s *Service) Clock() clock.Clock {
 	return s.clock
 }
 
-// Authenticate accepts either an explicit OAuth Bearer credential or a web session.
+// Authenticate accepts credentials strictly isolated by request surface:
+//   - /mcp (and /mcp/*) accepts only MCP Access Tokens (op_mcp_...) or MCP
+//     OAuth 2.1 Bearer access tokens, rejecting sessions, Basic Auth, DAV App
+//     Passwords, and REST/DAV OAuth tokens.
+//   - All other surfaces (/api/v1/* including /api/v1/auth/logout, /dav/*)
+//     accept only web sessions or REST/DAV OAuth Bearer tokens, rejecting MCP
+//     Access Tokens and MCP OAuth tokens (mcp scope, MCP resource, or purpose='mcp').
 func (s *Service) Authenticate(ctx context.Context, r *http.Request) (*authctx.Principal, error) {
+	if isMCPSurfaceRequest(r) {
+		return s.authenticateMCP(ctx, r)
+	}
 	if values := r.Header.Values("Authorization"); len(values) != 0 {
 		fields := strings.Fields(values[0])
 		if len(values) != 1 || len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+			return nil, authctx.ErrUnauthenticated
+		}
+		if strings.HasPrefix(fields[1], MCPAccessTokenScheme) {
 			return nil, authctx.ErrUnauthenticated
 		}
 		return s.authenticateOAuth(ctx, fields[1])
@@ -434,9 +475,12 @@ func (s *Service) ListSecurityActivity(ctx context.Context, workspaceID, rawCurs
 	})
 }
 
-// PruneExpiredAuthState removes expired sessions, MFA challenges, and reset links.
+// PruneExpiredAuthState removes expired sessions, MFA challenges, reset links,
+// OAuth state, and stale dynamically registered MCP clients (unapproved >24h,
+// idle zero-grant >90d).
 func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
-	nowStr := db.FormatTime(s.clock.Now())
+	now := s.clock.Now().UTC()
+	nowStr := db.FormatTime(now)
 	var total int64
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		n1, err := q.DeleteExpiredOrRevokedSessions(ctx, sqlcgen.DeleteExpiredOrRevokedSessionsParams{
@@ -464,12 +508,21 @@ func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
 			}
 			total += n
 		}
-		n, err := q.ClearOAuthRetryEnvelopes(ctx, nullStr(db.FormatTime(s.clock.Now().Add(-refreshGrace))))
+		nUnapprovedDCR, err := q.DeleteUnapprovedDCRClientsBefore(ctx, db.FormatTime(now.Add(-dcrUnapprovedRetention)))
+		if err != nil {
+			return err
+		}
+		nIdleDCR, err := q.DeleteIdleDCRClientsBefore(ctx, nullStr(db.FormatTime(now.Add(-dcrIdleRetention))))
+		if err != nil {
+			return err
+		}
+		total += nUnapprovedDCR + nIdleDCR
+		n, err := q.ClearOAuthRetryEnvelopes(ctx, nullStr(db.FormatTime(now.Add(-refreshGrace))))
 		if err != nil {
 			return err
 		}
 		total += n
-		nInviteStorage, err := q.DeleteExpiredInviteStorageAssignments(ctx, db.FormatTime(s.clock.Now().Add(-inviteStoragePruneGrace)))
+		nInviteStorage, err := q.DeleteExpiredInviteStorageAssignments(ctx, db.FormatTime(now.Add(-inviteStoragePruneGrace)))
 		total += nInviteStorage
 		return err
 	})
@@ -711,7 +764,7 @@ func userRecordFromByIdentifierRow(r sqlcgen.GetUserWithWorkspaceByIdentifierRow
 	}
 }
 
-func userFromInsertRow(r sqlcgen.User, workspaceID string) User {
+func userFromInsertRow(r sqlcgen.InsertUserRow, workspaceID string) User {
 	createdAt, _ := parseTimestamp(r.CreatedAt)
 	updatedAt, _ := parseTimestamp(r.UpdatedAt)
 	return User{

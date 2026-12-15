@@ -41,4 +41,5 @@ UPDATE mail_outbox
 SET raw_message = sqlc.arg(raw_message)
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND id = sqlc.arg(id)
+  AND status IN ('queued', 'sending')
   AND smtp_accepted_at = '';

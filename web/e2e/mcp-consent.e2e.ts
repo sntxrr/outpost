@@ -1,0 +1,731 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { BrowserContext, Page } from '@playwright/test';
+import type { components } from '../src/api/schema';
+import { admin, expect, expireStepUp, post, test } from './instance';
+
+type UserMCPResource = components['schemas']['UserMCPResource'];
+
+test.use({ preSeedAdmin: true });
+
+const OAUTH_VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+const OAUTH_CHALLENGE = createHash('sha256').update(OAUTH_VERIFIER).digest('base64url');
+
+/**
+ * Captures console and page errors while allowing only specifically accounted-for
+ * expected 403 step_up_required POST responses on /api/v1/oauth/consent/*.
+ */
+function trackPageErrors(page: Page) {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const stepUpChecks: Promise<boolean>[] = [];
+
+  page.on('response', (response) => {
+    if (
+      response.request().method() === 'POST' &&
+      response.status() === 403 &&
+      new URL(response.url()).pathname.startsWith('/api/v1/oauth/consent/')
+    ) {
+      stepUpChecks.push(
+        response
+          .json()
+          .then((body: { code?: string }) => body.code === 'step_up_required')
+          .catch(() => false),
+      );
+    }
+  });
+
+  page.on('console', (message) => {
+    if (message.type() === 'error') {
+      consoleErrors.push(message.text());
+    }
+  });
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+
+  return {
+    consoleErrors,
+    pageErrors,
+    async expectNoUnexpectedErrors() {
+      let allowed403s = (await Promise.all(stepUpChecks)).filter(Boolean).length;
+      const unexpected = consoleErrors.filter((text) => {
+        if (text.includes('status of 403') && allowed403s > 0) {
+          allowed403s -= 1;
+          return false;
+        }
+        return true;
+      });
+      expect(unexpected).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    },
+  };
+}
+
+function hashOpaqueToken(purpose: string, raw: string): string {
+  return createHash('sha256').update(`outpost:v1:${purpose}:${raw}`).digest('hex');
+}
+
+function authorizeURL(
+  origin: string,
+  params: {
+    clientID: string;
+    redirectURI: string;
+    scope?: string;
+    resource?: string;
+    state: string;
+  },
+): string {
+  const query = new URLSearchParams({
+    client_id: params.clientID,
+    response_type: 'code',
+    redirect_uri: params.redirectURI,
+    state: params.state,
+    code_challenge_method: 'S256',
+    code_challenge: OAUTH_CHALLENGE,
+  });
+  if (params.scope) query.set('scope', params.scope);
+  if (params.resource) query.set('resource', params.resource);
+  return `${origin}/api/v1/oauth/authorize?${query.toString()}`;
+}
+
+async function interceptCallback(page: Page, callbackPrefix: string) {
+  let capturedURL: URL | null = null;
+  await page.route(`${callbackPrefix}*`, async (route) => {
+    capturedURL = new URL(route.request().url());
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: '<!doctype html><html><body><p id="callback-done">Callback received</p></body></html>',
+    });
+  });
+  return () => capturedURL;
+}
+
+async function exchangeAuthCode(
+  context: BrowserContext,
+  origin: string,
+  params: { clientID: string; redirectURI: string; code: string; resource?: string },
+) {
+  const form: Record<string, string> = {
+    grant_type: 'authorization_code',
+    client_id: params.clientID,
+    redirect_uri: params.redirectURI,
+    code: params.code,
+    code_verifier: OAUTH_VERIFIER,
+  };
+  if (params.resource) form.resource = params.resource;
+  const res = await context.request.post(`${origin}/api/v1/oauth/token`, { form });
+  expect(res.ok(), `POST /api/v1/oauth/token failed: ${res.status()} ${await res.text()}`).toBe(true);
+  return (await res.json()) as { access_token: string; refresh_token?: string; token_type: string };
+}
+
+async function configureAdminMCP(
+  context: BrowserContext,
+  origin: string,
+  patch: Record<string, unknown>,
+) {
+  const res = await context.request.patch(`${origin}/api/v1/admin/ai/mcp`, {
+    headers: { Origin: origin },
+    data: patch,
+  });
+  expect(res.ok(), `PATCH /api/v1/admin/ai/mcp failed: ${res.status()} ${await res.text()}`).toBe(true);
+}
+
+async function setUserMCPEnabled(context: BrowserContext, origin: string, enabled: boolean) {
+  const res = await context.request.patch(`${origin}/api/v1/me/mcp`, {
+    headers: { Origin: origin },
+    data: { enabled },
+  });
+  expect(res.ok(), `PATCH /api/v1/me/mcp failed: ${res.status()} ${await res.text()}`).toBe(true);
+}
+
+async function registerDCRClient(
+  context: BrowserContext,
+  origin: string,
+  body: Record<string, unknown>,
+) {
+  const res = await context.request.post(`${origin}/api/v1/oauth/register`, { data: body });
+  expect(res.status(), `POST /api/v1/oauth/register failed: ${res.status()} ${await res.text()}`).toBe(201);
+  return (await res.json()) as { client_id: string };
+}
+
+function seedMailSendingIdentities(dataDir: string, workspaceID: string) {
+  const now = new Date().toISOString();
+  const db = new DatabaseSync(join(dataDir, 'outpost.db'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    db.prepare(
+      `INSERT INTO mail_accounts (
+         id, workspace_id, name, email, color, provider, protocol, auth_kind,
+         imap_host, imap_port, imap_security, imap_username,
+         smtp_host, smtp_port, smtp_security, smtp_username,
+         credential_cipher, state, last_error, last_synced_at, version, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, '#3b82f6', 'generic', 'imap', 'password',
+                 '127.0.0.1', 1143, 'local_bridge', 'admin@example.test',
+                 '127.0.0.1', 1025, 'local_bridge', 'admin@example.test',
+                 '', 'ready', '', '', 1, ?, ?)`,
+    ).run('mac_01942228-0000-7000-8000-000000000101', workspaceID, 'Primary Mail', 'admin@example.test', now, now);
+
+    db.prepare(
+      `INSERT INTO mail_identities (
+         id, workspace_id, mail_account_id, is_primary, email, display_name,
+         reply_to, signature_html, signature_text, signature_on_replies, version, created_at, updated_at
+       ) VALUES (?, ?, ?, 0, ?, ?, '', '', '', 1, 1, ?, ?)`,
+    ).run(
+      'sid_01942228-0000-7000-8000-000000000102',
+      workspaceID,
+      'mac_01942228-0000-7000-8000-000000000101',
+      'alerts@example.test',
+      'Outpost Alerts',
+      now,
+      now,
+    );
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Seeds a snapshotted CIMD approval row in SQLite for offline Chromium E2E.
+ * Remote HTTPS CIMD metadata fetches on GET /api/v1/oauth/authorize cannot reach
+ * external hosts in isolated E2E runs and are verified end-to-end in Go via
+ * internal/app/mcp_cimd_dcr_test.go (TestMCPCIMDOnboardingAllowlistsLoopbackAndConsentPersistence).
+ */
+function seedCIMDApproval(
+  dataDir: string,
+  {
+    redirectURI,
+    resource,
+    state,
+  }: { redirectURI: string; resource: string; state: string },
+): string {
+  const rawApproval = randomBytes(32).toString('base64url');
+  const approvalHash = hashOpaqueToken('oauth.approval', rawApproval);
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const cimdSnapshot = JSON.stringify({
+    client_id: 'https://claude.ai/oauth/client-metadata.json',
+    client_name: 'Claude',
+    client_uri: 'https://claude.ai',
+    metadata_origin: 'https://claude.ai',
+    redirect_uris: ['https://claude.ai/api/mcp/auth_callback', 'http://127.0.0.1/claude/callback'],
+    grant_types: ['authorization_code', 'refresh_token'],
+  });
+  const emptyPerms = JSON.stringify({
+    mail: { read: false, write: false, delete: false, send: false },
+    drive: { read: false, write: false, delete: false },
+    notes: { read: false, write: false, delete: false },
+    calendar: { read: false, write: false, delete: false },
+    contacts: { read: false, write: false, delete: false },
+    tasks: { read: false, write: false, delete: false },
+  });
+
+  const db = new DatabaseSync(join(dataDir, 'outpost.db'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    const row = db.prepare(`SELECT id FROM sessions ORDER BY created_at DESC LIMIT 1`).get() as { id: string } | undefined;
+    if (!row) throw new Error('expected an active session in SQLite');
+    db.prepare(
+      `INSERT INTO oauth_approvals (
+         approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state,
+         purpose, resource, cimd_metadata_json, selected_permissions_json,
+         allowed_identity_ids_json, display_name, expires_at
+       ) VALUES (?, ?, ?, ?, ?, 'mcp', ?, 'mcp', ?, ?, ?, '[]', 'Claude', ?)`,
+    ).run(
+      approvalHash,
+      'https://claude.ai/oauth/client-metadata.json',
+      row.id,
+      redirectURI,
+      OAUTH_CHALLENGE,
+      state,
+      resource,
+      cimdSnapshot,
+      emptyPerms,
+      expiresAt,
+    );
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+  return rawApproval;
+}
+
+test('native Outpost app consent parity (Allow + code exchange, Deny, headers, and single-use expiry)', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+
+  const callbackURI = `${origin}/oauth/callback`;
+  const getCallback = await interceptCallback(page, callbackURI);
+
+  await page.goto(authorizeURL(origin, {
+    clientID: 'outpost-desktop',
+    redirectURI: callbackURI,
+    scope: 'workspace:read offline_access',
+    state: 'native-allow-1',
+  }));
+
+  await expect(page).toHaveURL(/\/oauth\/consent\?approval=/);
+  const consentURL = new URL(page.url());
+  const approvalID = consentURL.searchParams.get('approval');
+  expect(approvalID).toBeTruthy();
+
+  // Verify security and no-store cache headers directly on /oauth/consent.
+  const shellResp = await context.request.get(consentURL.href);
+  expect(shellResp.status()).toBe(200);
+  expect(shellResp.headers()['x-frame-options']).toBe('DENY');
+  expect(shellResp.headers()['content-security-policy']).toContain("frame-ancestors 'none'");
+  expect(shellResp.headers()['cache-control']).toBe('no-store');
+
+  await expect(page.getByTestId('oauth-consent-native')).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Authorize Outpost Desktop');
+  await expect(page.getByTestId('oauth-identity-badge')).toHaveText('Built-in Outpost app');
+  await expect(page.getByTestId('oauth-loopback-caution')).toBeVisible();
+  await expect(page.getByTestId('oauth-native-scopes')).toContainText('Read your Workspace');
+  await expect(page.getByTestId('oauth-native-scopes')).toContainText('Keep access after you close the browser');
+
+  await page.getByTestId('oauth-consent-allow').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+
+  const cb = getCallback();
+  expect(cb).not.toBeNull();
+  expect(cb!.searchParams.get('state')).toBe('native-allow-1');
+  expect(cb!.searchParams.get('code')).toBeTruthy();
+  expect(cb!.searchParams.get('iss')).toBeTruthy();
+
+  const tokens = await exchangeAuthCode(context, origin, {
+    clientID: 'outpost-desktop',
+    redirectURI: callbackURI,
+    code: cb!.searchParams.get('code')!,
+  });
+  expect(tokens.access_token).toBeTruthy();
+  expect(tokens.refresh_token).toBeTruthy();
+
+  expect(errors.consoleErrors).toEqual([]);
+
+  // Revisiting the consumed approval triggers an expected 404 and shows the expired screen.
+  await page.goto(consentURL.href);
+  await expect(page.getByTestId('oauth-consent-expired')).toBeVisible();
+
+  // Deny flow returns access_denied.
+  await page.goto(authorizeURL(origin, {
+    clientID: 'outpost-desktop',
+    redirectURI: callbackURI,
+    scope: 'workspace:read',
+    state: 'native-deny-2',
+  }));
+  await expect(page.getByTestId('oauth-consent-native')).toBeVisible();
+  await page.getByTestId('oauth-consent-cancel').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+
+  const denyCB = getCallback();
+  expect(denyCB!.searchParams.get('state')).toBe('native-deny-2');
+  expect(denyCB!.searchParams.get('error')).toBe('access_denied');
+  expect(denyCB!.searchParams.get('code')).toBeNull();
+
+  expect(errors.pageErrors).toEqual([]);
+});
+
+test('DCR MCP consent covers unverified badge, neutral heading, loopback notice, matrix, Allowed From, and inline Step-up', async ({ page, context, origin, dataDir }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+
+  const meRes = await context.request.get(`${origin}/api/v1/me`);
+  expect(meRes.ok()).toBe(true);
+  const me = (await meRes.json()) as { workspace_id: string };
+  seedMailSendingIdentities(dataDir, me.workspace_id);
+  await configureAdminMCP(context, origin, {
+    enabled: true,
+    dcr_mode: 'allowlisted',
+    ceiling: {
+      mail: { read: true, write: false, delete: false, send: true },
+      drive: { read: false, write: false, delete: false },
+      notes: { read: true, write: true, delete: false },
+      calendar: { read: false, write: false, delete: false },
+      contacts: { read: false, write: false, delete: false },
+      tasks: { read: true, write: false, delete: false },
+    },
+  });
+  await setUserMCPEnabled(context, origin, true);
+
+  const dcr = await registerDCRClient(context, origin, {
+    client_name: 'Self-Hosted CLI',
+    redirect_uris: ['http://127.0.0.1/dcr/callback'],
+    token_endpoint_auth_method: 'none',
+  });
+
+  const callbackURI = `${origin}/dcr/callback`;
+  const getCallback = await interceptCallback(page, callbackURI);
+
+  await page.goto(authorizeURL(origin, {
+    clientID: dcr.client_id,
+    redirectURI: callbackURI,
+    scope: 'mcp',
+    state: 'dcr-flow-1',
+  }));
+
+  await expect(page).toHaveURL(/\/oauth\/consent\?approval=/);
+  await expect(page.getByTestId('oauth-consent-mcp')).toBeVisible();
+  // Unverified DCR names must stay out of the main heading and inside the labelled identity card.
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Authorize an AI assistant');
+  await expect(page.getByTestId('oauth-client-name')).toContainText('Self-Hosted CLI');
+  await expect(page.getByTestId('oauth-identity-badge')).toHaveText('Self-reported (unverified)');
+  await expect(page.getByTestId('oauth-metadata-origin')).toHaveCount(0);
+  await expect(page.getByTestId('oauth-loopback-caution')).toBeVisible();
+  await expect(page.getByTestId('oauth-provider-sync-disclosure')).toBeVisible();
+
+  // Starts all-unchecked; submitting with zero permissions shows validation error without opening Step-up.
+  await expect(page.getByTestId('mcp-cell-mail-read')).not.toBeChecked();
+  await expect(page.getByTestId('mcp-cell-notes-read')).not.toBeChecked();
+  await expect(page.getByTestId('mcp-cell-drive-read')).toBeDisabled();
+  await page.getByTestId('oauth-consent-allow').click();
+  await expect(page.getByTestId('oauth-permissions-error')).toBeVisible();
+  await expect(page.getByTestId('step-up-dialog')).toHaveCount(0);
+
+  // "Allow Read-only" helper checks only Admin-permitted Read cells.
+  await page.getByTestId('mcp-allow-readonly').click();
+  await expect(page.getByTestId('mcp-cell-mail-read')).toBeChecked();
+  await expect(page.getByTestId('mcp-cell-notes-read')).toBeChecked();
+  await expect(page.getByTestId('mcp-cell-tasks-read')).toBeChecked();
+  await expect(page.getByTestId('mcp-cell-drive-read')).not.toBeChecked();
+
+  // Enabling Mail: Send surfaces both the Mail: Read + mutation warning and Allowed From addresses selector.
+  await page.getByTestId('mcp-cell-mail-send').check();
+  await expect(page.getByTestId('mcp-mail-mutation-warning')).toBeVisible();
+  await expect(page.getByTestId('mcp-sending-identity-selector')).toBeVisible();
+
+  await page.getByTestId('mcp-identities-selected').check();
+  await page.getByTestId('oauth-consent-allow').click();
+  await expect(page.getByTestId('oauth-identities-error')).toBeVisible();
+
+  const alertsID = 'sid_01942228-0000-7000-8000-000000000102';
+  await page.getByTestId(`mcp-identity-${alertsID}`).check();
+  await page.getByTestId('display_name').fill('My Local Agent');
+
+  // Expire Step-up so Allow triggers inline Step-up Re-authentication.
+  expireStepUp(dataDir);
+  await page.getByTestId('oauth-consent-allow').click();
+  const stepUpDialog = page.getByTestId('step-up-dialog');
+  await expect(stepUpDialog).toBeVisible();
+  await stepUpDialog.getByLabel('Current password').fill(admin.password);
+  await stepUpDialog.getByRole('button', { name: 'Verify and continue' }).click();
+
+  await expect(page.locator('#callback-done')).toBeVisible();
+  const cb = getCallback();
+  expect(cb!.searchParams.get('state')).toBe('dcr-flow-1');
+  expect(cb!.searchParams.get('code')).toBeTruthy();
+
+  const tokens = await exchangeAuthCode(context, origin, {
+    clientID: dcr.client_id,
+    redirectURI: callbackURI,
+    code: cb!.searchParams.get('code')!,
+  });
+  expect(tokens.access_token).toBeTruthy();
+
+  const userMCPRes = await context.request.get(`${origin}/api/v1/me/mcp`);
+  expect(userMCPRes.ok()).toBe(true);
+  const userMCP = (await userMCPRes.json()) as UserMCPResource;
+  expect(userMCP.connections).toHaveLength(1);
+  expect(userMCP.connections[0]!.display_name).toBe('My Local Agent');
+  expect(userMCP.connections[0]!.permissions.mail.send).toBe(true);
+  expect(userMCP.connections[0]!.allowed_identity_ids).toEqual([alertsID]);
+
+  await errors.expectNoUnexpectedErrors();
+});
+
+test('CIMD verified origin badge and OIDC Step-up button round-trip preserve selected permissions', async ({ page, context, origin, dataDir }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+
+  await configureAdminMCP(context, origin, {
+    enabled: true,
+    ceiling: {
+      mail: { read: true, write: false, delete: false, send: false },
+      drive: { read: false, write: false, delete: false },
+      notes: { read: true, write: true, delete: false },
+      calendar: { read: false, write: false, delete: false },
+      contacts: { read: false, write: false, delete: false },
+      tasks: { read: true, write: false, delete: false },
+    },
+  });
+  await setUserMCPEnabled(context, origin, true);
+
+  const mcpRes = await context.request.get(`${origin}/api/v1/me/mcp`);
+  expect(mcpRes.ok()).toBe(true);
+  const mcpInfo = (await mcpRes.json()) as UserMCPResource;
+
+  const callbackURI = `${origin}/claude/callback`;
+  const getCallback = await interceptCallback(page, callbackURI);
+  const approvalID = seedCIMDApproval(dataDir, {
+    redirectURI: callbackURI,
+    resource: mcpInfo.endpoint_url,
+    state: 'cimd-stepup-1',
+  });
+
+  // Expose an OIDC provider in /api/v1/meta and intercept the OIDC Step-up redirect so we
+  // exercise StepUpPrompt's real "Verify with Acme SSO" button, useLocation().href -> next
+  // encoding, and followProvider() return navigation to /oauth/consent?approval=... cross-platform.
+  let requestedOIDCNext: string | null = null;
+  await page.route('**/api/v1/meta', async (route) => {
+    const response = await route.fetch();
+    const meta = (await response.json()) as Record<string, unknown>;
+    await route.fulfill({
+      response,
+      json: {
+        ...meta,
+        oidc: { available: true, display_name: 'Acme SSO', start_endpoint: `${origin}/api/v1/auth/oidc/start` },
+      },
+    });
+  });
+  await page.route('**/api/v1/auth/oidc/step-up?*', async (route) => {
+    requestedOIDCNext = new URL(route.request().url()).searchParams.get('next');
+    const stepUpRes = await context.request.post(`${origin}/api/v1/auth/step-up`, {
+      headers: { Origin: origin },
+      data: { password: admin.password },
+    });
+    expect(stepUpRes.ok()).toBe(true);
+    await route.fulfill({ json: { authorization_url: origin + (requestedOIDCNext ?? '/') } });
+  });
+
+  expireStepUp(dataDir);
+  await page.goto(`/oauth/consent?approval=${encodeURIComponent(approvalID)}`);
+
+  await expect(page.getByTestId('oauth-consent-mcp')).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Authorize Claude');
+  await expect(page.getByTestId('oauth-identity-badge')).toHaveText('Verified metadata origin');
+  await expect(page.getByTestId('oauth-name-source')).toHaveText('Publisher-supplied name');
+  await expect(page.getByTestId('oauth-metadata-origin')).toContainText('https://claude.ai');
+  await expect(page.getByTestId('oauth-step-up-note')).toBeVisible();
+
+  await page.getByTestId('display_name').fill('Claude Work');
+  await page.getByTestId('mcp-cell-notes-read').check();
+  await page.getByTestId('mcp-cell-notes-write').check();
+
+  // Clicking Allow without Step-up persists the draft onto oauth_approvals and opens the Step-up dialog.
+  await page.getByTestId('oauth-consent-allow').click();
+  const stepUpDialog = page.getByTestId('step-up-dialog');
+  await expect(stepUpDialog).toBeVisible();
+
+  // Click the real OIDC Step-up button and verify it carries next=/oauth/consent?approval=... back cleanly.
+  await stepUpDialog.getByRole('button', { name: 'Verify with Acme SSO' }).click();
+  await expect(page.getByTestId('oauth-step-up-satisfied')).toBeVisible();
+  expect(requestedOIDCNext).toBe(`/oauth/consent?approval=${approvalID}`);
+  await expect(page.getByTestId('display_name')).toHaveValue('Claude Work');
+  await expect(page.getByTestId('mcp-cell-notes-read')).toBeChecked();
+  await expect(page.getByTestId('mcp-cell-notes-write')).toBeChecked();
+
+  // Now Allow succeeds immediately without another Step-up dialog.
+  await page.getByTestId('oauth-consent-allow').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+
+  const cb = getCallback();
+  expect(cb!.searchParams.get('state')).toBe('cimd-stepup-1');
+  expect(cb!.searchParams.get('code')).toBeTruthy();
+
+  const tokens = await exchangeAuthCode(context, origin, {
+    clientID: 'https://claude.ai/oauth/client-metadata.json',
+    redirectURI: callbackURI,
+    code: cb!.searchParams.get('code')!,
+  });
+  expect(tokens.access_token).toBeTruthy();
+
+  await errors.expectNoUnexpectedErrors();
+});
+
+test.describe('OIDC Step-up round-trip with real fake provider', () => {
+  test.use({ preSeedAdmin: false, oidcProvider: true });
+  // Go on macOS verifies certificates with the system keychain and ignores
+  // SSL_CERT_FILE, so the Instance cannot trust the fake provider there.
+  test.skip(process.platform === 'darwin', 'needs SSL_CERT_FILE, which Go ignores on macOS');
+
+  test('completes real OIDC Step-up callback and preserves draft MCP consent selections', async ({ page, context, origin, dataDir, idp }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const errors = trackPageErrors(page);
+
+    // Configure hybrid OIDC and link the Admin account via the real fake IdP.
+    const patchOIDC = await context.request.patch(`${origin}/api/v1/admin/settings/oidc`, {
+      headers: { Origin: origin },
+      data: {
+        login_mode: 'hybrid',
+        issuer: idp!.issuer,
+        client_id: idp!.clientID,
+        client_secret: idp!.clientSecret,
+        display_name: 'Example ID',
+      },
+    });
+    expect(patchOIDC.ok()).toBe(true);
+
+    const testStart = await context.request.post(`${origin}/api/v1/admin/settings/oidc/test?next=${encodeURIComponent('/admin/sign-in')}`, {
+      headers: { Origin: origin },
+    });
+    expect(testStart.ok()).toBe(true);
+    const testAuthURL = ((await testStart.json()) as { authorization_url: string }).authorization_url;
+    const testCallback = idp!.authorize(testAuthURL, origin, { sub: 'admin-oidc-sub', email: admin.email });
+    const testFinish = await context.request.get(testCallback, { maxRedirects: 0 });
+    expect(testFinish.status()).toBe(302);
+
+    await configureAdminMCP(context, origin, {
+      enabled: true,
+      ceiling: {
+        mail: { read: false, write: false, delete: false, send: false },
+        drive: { read: false, write: false, delete: false },
+        notes: { read: true, write: true, delete: false },
+        calendar: { read: false, write: false, delete: false },
+        contacts: { read: false, write: false, delete: false },
+        tasks: { read: false, write: false, delete: false },
+      },
+    });
+    await setUserMCPEnabled(context, origin, true);
+
+    const mcpRes = await context.request.get(`${origin}/api/v1/me/mcp`);
+    expect(mcpRes.ok()).toBe(true);
+    const mcpInfo = (await mcpRes.json()) as UserMCPResource;
+
+    const callbackURI = `${origin}/claude/callback`;
+    const getCallback = await interceptCallback(page, callbackURI);
+    const approvalID = seedCIMDApproval(dataDir, {
+      redirectURI: callbackURI,
+      resource: mcpInfo.endpoint_url,
+      state: 'real-oidc-stepup',
+    });
+
+    // Answer the real OIDC Step-up redirect server-to-server through the fake IdP.
+    await page.route('**/api/v1/auth/oidc/step-up?*', async (route) => {
+      const response = await route.fetch();
+      const asked = ((await response.json()) as { authorization_url: string }).authorization_url;
+      const back = idp!.authorize(asked, origin, { sub: 'admin-oidc-sub', email: admin.email });
+      await route.fulfill({ response, json: { authorization_url: back } });
+    });
+
+    expireStepUp(dataDir);
+    await page.goto(`/oauth/consent?approval=${encodeURIComponent(approvalID)}`);
+    await expect(page.getByTestId('oauth-consent-mcp')).toBeVisible();
+
+    await page.getByTestId('display_name').fill('Claude OIDC Real');
+    await page.getByTestId('mcp-cell-notes-read').check();
+    await page.getByTestId('oauth-consent-allow').click();
+
+    const stepUpDialog = page.getByTestId('step-up-dialog');
+    await expect(stepUpDialog).toBeVisible();
+    await stepUpDialog.getByRole('button', { name: 'Verify with Example ID' }).click();
+
+    // Real /api/v1/auth/oidc/callback redirects back to /oauth/consent?approval=... with draft intact.
+    await expect(page).toHaveURL(new RegExp(`/oauth/consent\\?approval=${approvalID}$`));
+    await expect(page.getByTestId('oauth-step-up-satisfied')).toBeVisible();
+    await expect(page.getByTestId('display_name')).toHaveValue('Claude OIDC Real');
+    await expect(page.getByTestId('mcp-cell-notes-read')).toBeChecked();
+
+    await page.getByTestId('oauth-consent-allow').click();
+    await expect(page.locator('#callback-done')).toBeVisible();
+    expect(getCallback()!.searchParams.get('code')).toBeTruthy();
+
+    await errors.expectNoUnexpectedErrors();
+  });
+});
+
+test('refusal cards when User MCP is off and when Admin ceiling is all-zero', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+
+  await configureAdminMCP(context, origin, {
+    enabled: true,
+    dcr_mode: 'allowlisted',
+  });
+  const dcr = await registerDCRClient(context, origin, {
+    client_name: 'Refused Agent',
+    redirect_uris: ['http://127.0.0.1/refuse/callback'],
+    token_endpoint_auth_method: 'none',
+  });
+
+  const callbackURI = `${origin}/refuse/callback`;
+  const getCallback = await interceptCallback(page, callbackURI);
+
+  // 1. User MCP OFF -> refusal card links to /settings/connected-apps in a new tab, Cancel returns access_denied.
+  await page.goto(authorizeURL(origin, {
+    clientID: dcr.client_id,
+    redirectURI: callbackURI,
+    scope: 'mcp',
+    state: 'refuse-user-off',
+  }));
+  await expect(page.getByTestId('oauth-consent-refusal')).toHaveAttribute('data-reason', 'user_mcp_disabled');
+  await expect(page.getByTestId('oauth-refusal-settings-link')).toHaveAttribute('href', '/settings/connected-apps');
+  await expect(page.getByTestId('oauth-refusal-settings-link')).toHaveAttribute('target', '_blank');
+  await expect(page.getByTestId('oauth-consent-allow')).toHaveCount(0);
+
+  await page.getByTestId('oauth-consent-cancel').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+  expect(getCallback()!.searchParams.get('error')).toBe('access_denied');
+  expect(getCallback()!.searchParams.get('state')).toBe('refuse-user-off');
+
+  // 2. User MCP ON with all-zero Admin ceiling -> refusal card with Cancel returning access_denied.
+  await setUserMCPEnabled(context, origin, true);
+  await page.goto(authorizeURL(origin, {
+    clientID: dcr.client_id,
+    redirectURI: callbackURI,
+    scope: 'mcp',
+    state: 'refuse-zero-ceiling',
+  }));
+  await expect(page.getByTestId('oauth-consent-refusal')).toHaveAttribute('data-reason', 'admin_ceiling_empty');
+  await expect(page.getByTestId('oauth-consent-allow')).toHaveCount(0);
+
+  await page.getByTestId('oauth-consent-cancel').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+  expect(getCallback()!.searchParams.get('error')).toBe('access_denied');
+  expect(getCallback()!.searchParams.get('state')).toBe('refuse-zero-ceiling');
+
+  expect(errors.consoleErrors).toEqual([]);
+  expect(errors.pageErrors).toEqual([]);
+});
+
+test('unauthenticated consent redirects to login and phone viewport renders without horizontal overflow', async ({ page, context, origin, browser }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+
+  // Unauthenticated access to /oauth/consent redirects to /login with next preserved.
+  const visitor = await browser.newContext({ baseURL: origin });
+  try {
+    const visitorPage = await visitor.newPage();
+    await visitorPage.goto('/oauth/consent?approval=unauth-token');
+    await expect(visitorPage).toHaveURL(/\/login\?next=/);
+  } finally {
+    await visitor.close();
+  }
+
+  await configureAdminMCP(context, origin, {
+    enabled: true,
+    dcr_mode: 'allowlisted',
+    ceiling: {
+      mail: { read: true, write: false, delete: false, send: true },
+      drive: { read: true, write: false, delete: false },
+      notes: { read: true, write: true, delete: false },
+      calendar: { read: true, write: false, delete: false },
+      contacts: { read: true, write: false, delete: false },
+      tasks: { read: true, write: false, delete: false },
+    },
+  });
+  await setUserMCPEnabled(context, origin, true);
+
+  const dcr = await registerDCRClient(context, origin, {
+    client_name: 'Responsive Agent',
+    redirect_uris: ['http://127.0.0.1/resp/callback'],
+    token_endpoint_auth_method: 'none',
+  });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(authorizeURL(origin, {
+    clientID: dcr.client_id,
+    redirectURI: `${origin}/resp/callback`,
+    scope: 'mcp',
+    state: 'responsive-check',
+  }));
+  await expect(page.getByTestId('oauth-consent-mcp')).toBeVisible();
+  await expect(page.getByTestId('oauth-consent-allow')).toBeVisible();
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+
+  expect(errors.consoleErrors).toEqual([]);
+  expect(errors.pageErrors).toEqual([]);
+});

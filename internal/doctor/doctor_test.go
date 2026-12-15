@@ -1428,6 +1428,50 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 			loadTLS:    loadCert(expiredCert),
 			wantStatus: doctor.StatusFail,
 		},
+		{
+			name: "https without direct TLS or trusted_proxies fails when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":  "https://cloud.example.test",
+				"OUTPOST_MCP_ENABLED": "true",
+			},
+			wantStatus: doctor.StatusFail,
+		},
+		{
+			name: "non-loopback http fails when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":  "http://192.168.1.50:8080",
+				"OUTPOST_MCP_ENABLED": "true",
+			},
+			wantStatus: doctor.StatusFail,
+		},
+		{
+			name: "https with trusted_proxies passes when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":      "https://cloud.example.test",
+				"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+				"OUTPOST_MCP_ENABLED":     "true",
+			},
+			wantStatus: doctor.StatusPass,
+		},
+		{
+			name: "https with valid direct TLS passes when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":    "https://cloud.example.test",
+				"OUTPOST_TLS_CERT_FILE": "/etc/outpost/cert.pem",
+				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
+				"OUTPOST_MCP_ENABLED":   "true",
+			},
+			loadTLS:    loadCert(goodCert),
+			wantStatus: doctor.StatusPass,
+		},
+		{
+			name: "loopback http passes when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":  "http://localhost:8080",
+				"OUTPOST_MCP_ENABLED": "true",
+			},
+			wantStatus: doctor.StatusPass,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1464,6 +1508,43 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				t.Errorf("expected actionable fix for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestPublicURLAndProxyMCPFromSQLite(t *testing.T) {
+	t.Parallel()
+	fix := newHealthyFixture(t)
+	ctx := t.Context()
+
+	store, err := db.Open(ctx, db.OpenOptions{DataDir: fix.dataDir})
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if err := store.SetOperationalSetting(ctx, config.MCPEnabledKey, "true"); err != nil {
+		_ = store.Close()
+		t.Fatalf("SetOperationalSetting: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	opts := fix.baseOpts
+	opts.Config = nil
+	opts.ConfigInput = config.Input{
+		Env: map[string]string{
+			"OUTPOST_DATA_DIR":        fix.dataDir,
+			"OUTPOST_MASTER_KEY_FILE": fix.keyFile,
+			"OUTPOST_PUBLIC_URL":      "https://cloud.example.test",
+		},
+	}
+
+	report := doctor.Run(ctx, opts)
+	c := findCheck(t, report, "public_url_proxy")
+	if c.Status != doctor.StatusFail {
+		t.Fatalf("public_url_proxy with DB mcp.enabled=true = %+v, want fail", c)
+	}
+	if !strings.Contains(c.Message, "/mcp") {
+		t.Errorf("expected /mcp diagnostic in message, got %q", c.Message)
 	}
 }
 

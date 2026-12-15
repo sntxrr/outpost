@@ -59,6 +59,18 @@ func (q *Queries) DeleteAppPasswordsForMasterKey(ctx context.Context, keyID stri
 	return result.RowsAffected()
 }
 
+const deleteMCPAccessTokensForMasterKey = `-- name: DeleteMCPAccessTokensForMasterKey :execrows
+DELETE FROM mcp_access_tokens WHERE key_id = ?
+`
+
+func (q *Queries) DeleteMCPAccessTokensForMasterKey(ctx context.Context, keyID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMCPAccessTokensForMasterKey, keyID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteOIDCLogoutHints = `-- name: DeleteOIDCLogoutHints :exec
 DELETE FROM oidc_sessions
 `
@@ -139,6 +151,63 @@ func (q *Queries) ListAppPasswordWorkspacesForMasterKey(ctx context.Context, key
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMCPAccessTokenKeyIDs = `-- name: ListMCPAccessTokenKeyIDs :many
+SELECT DISTINCT key_id FROM mcp_access_tokens ORDER BY key_id
+`
+
+func (q *Queries) ListMCPAccessTokenKeyIDs(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listMCPAccessTokenKeyIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var key_id string
+		if err := rows.Scan(&key_id); err != nil {
+			return nil, err
+		}
+		items = append(items, key_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMCPAccessTokenWorkspacesForMasterKey = `-- name: ListMCPAccessTokenWorkspacesForMasterKey :many
+SELECT DISTINCT workspace_id
+FROM mcp_access_tokens
+WHERE key_id = ?
+ORDER BY workspace_id
+`
+
+func (q *Queries) ListMCPAccessTokenWorkspacesForMasterKey(ctx context.Context, keyID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listMCPAccessTokenWorkspacesForMasterKey, keyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var workspace_id string
+		if err := rows.Scan(&workspace_id); err != nil {
+			return nil, err
+		}
+		items = append(items, workspace_id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

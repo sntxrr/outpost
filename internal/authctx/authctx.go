@@ -13,7 +13,24 @@ type AuthKind string
 const (
 	AuthKindSession     AuthKind = "session"
 	AuthKindOAuthBearer AuthKind = "oauth_bearer"
+	AuthKindMCP         AuthKind = "mcp"
 )
+
+// MCPCredentialKind identifies whether an AuthKindMCP Principal authenticated
+// with an OAuth MCP Connection or a static MCP Access Token.
+type MCPCredentialKind string
+
+const (
+	MCPCredentialConnection MCPCredentialKind = "connection"
+	MCPCredentialToken      MCPCredentialKind = "token"
+)
+
+// MCPPermissionRequirement names the (app, tier) cell that AuthorizeMutation
+// must re-verify inside the SQLite write transaction for an AuthKindMCP call.
+type MCPPermissionRequirement struct {
+	App  string
+	Tier string
+}
 
 // ErrUnauthenticated signals that a request carries no valid authentication credentials.
 var ErrUnauthenticated = errors.New("unauthenticated")
@@ -37,10 +54,24 @@ type Principal struct {
 	AuthKind               AuthKind
 	TokenID                string
 	OAuthFamilyID          string
+	MCPCredentialKind      MCPCredentialKind
+	MCPCredentialID        string
+	MCPRequired            MCPPermissionRequirement
 	ExpiresAt              *time.Time
 	SessionCookieExpiresAt *time.Time
 	StepUpAt               *time.Time
 	Scopes                 []string
+}
+
+// WithMCPRequired returns a shallow copy of p carrying the required MCP
+// (app, tier) permission for transactional AuthorizeMutation verification.
+func (p *Principal) WithMCPRequired(app, tier string) *Principal {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.MCPRequired = MCPPermissionRequirement{App: app, Tier: tier}
+	return &cp
 }
 
 // HasScope reports whether the Principal holds the named OAuth scope.

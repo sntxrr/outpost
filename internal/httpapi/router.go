@@ -33,6 +33,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
+	"github.com/tumbleweedlabs/outpost/internal/mcp"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
@@ -78,6 +79,7 @@ type Dependencies struct {
 	WebPush         func() *webpush.Service
 	Embeddings      func() *embeddings.Service
 	SystemCounters  *system.Counters
+	MCPMetrics      *mcp.Metrics
 	StaticFS        fs.FS
 	ProviderNetwork outbound.Network
 }
@@ -226,6 +228,27 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	root.HandleFunc("/metrics", http.NotFound)
 	root.HandleFunc("/metrics/*", http.NotFound)
 
+	// Built-in stateless Streamable HTTP MCP server at exact /mcp.
+	// Trailing-slash /mcp/ and subpaths /mcp/* fall through to SPAHandler's
+	// explicit MCP exclusion and return a true 404 without redirects.
+	mcpHandler := mcp.NewHandler(mcp.Dependencies{
+		Config:     deps.Config,
+		Logger:     deps.Logger,
+		Clock:      deps.Clock,
+		Auth:       deps.Auth,
+		Settings:   deps.Settings,
+		Store:      deps.Store,
+		Mail:       deps.Mail,
+		Drive:      deps.Drive,
+		Calendar:   deps.Calendar,
+		Contacts:   deps.Contacts,
+		Tasks:      deps.Tasks,
+		Shares:     deps.Shares,
+		Embeddings: deps.Embeddings,
+		Metrics:    deps.MCPMetrics,
+	})
+	root.Handle("/mcp", mcpHandler)
+
 	humaCfg := huma.DefaultConfig("Outpost API", version.ServerVersion)
 	humaCfg.OpenAPI.OpenAPI = "3.1.0"
 	humaCfg.OpenAPI.Info.Description = "Outpost personal workspace and productivity suite HTTP API."
@@ -259,10 +282,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		Tags:        []string{"Discovery"},
 	}, func(ctx context.Context, _ *struct{}) (*metaOutput, error) {
 		cur := deps.Config()
-		baseURL := ""
-		if cur != nil {
-			baseURL = cur.PublicURL
-		}
+		baseURL := canonicalPublicURL(cur)
 		initialized := false
 		if deps.IsInitialized != nil {
 			initialized = deps.IsInitialized(ctx)
@@ -314,7 +334,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	stepUpAPI := huma.NewGroup(authedAPI)
 	stepUpAPI.UseMiddleware(humaStepUpMiddleware(api, deps.Clock))
 
-	registerOAuthRoutes(root, deps)
+	registerOAuthRoutes(root, authedAPI, deps)
 	registerAuthRoutes(api, authedAPI, stepUpAPI, deps)
 	registerPreferences(authedAPI, deps)
 	registerProfile(authedAPI, deps)
@@ -341,6 +361,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerShares(authedAPI, deps)
 	registerPublicShares(root, api, deps)
 	registerAppPasswords(authedAPI, deps)
+	registerUserMCP(authedAPI, stepUpAPI, deps)
 	registerDAVSetup(authedAPI, deps)
 	registerPublicAccountRoutes(api, deps)
 	adminAPI := huma.NewGroup(authedAPI)
@@ -362,6 +383,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerAdminBackups(adminRoot, api, adminAPI, adminStepUpAPI, deps)
 	registerAdminSMTP(adminRoot, api, adminAPI, adminStepUpAPI, deps)
 	registerAdminAI(adminRoot, api, adminAPI, adminStepUpAPI, deps)
+	registerAdminMCP(adminAPI, adminStepUpAPI, deps)
 	registerOIDCRoutes(root, authedAPI, stepUpAPI, adminAPI, adminStepUpAPI, deps)
 	mail.RegisterRoutes(mail.RouteDeps{
 		Root:           root,

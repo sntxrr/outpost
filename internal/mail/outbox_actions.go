@@ -9,6 +9,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
@@ -102,6 +103,8 @@ func (s *Service) SendOutboxNow(ctx context.Context, workspaceID, userID, outbox
 		nowTime := s.clock.Now().UTC()
 		now := db.FormatTime(nowTime)
 		switch row.Status {
+		case OutboxPendingApproval:
+			return ErrOutboxPendingApproval
 		case OutboxQueued:
 			wasScheduled := row.Scheduled
 			if updated, err := q.SendMailOutboxNow(ctx, sqlcgen.SendMailOutboxNowParams{Now: now, WorkspaceID: workspaceID, ID: row.ID}); err == nil {
@@ -299,6 +302,24 @@ func (s *Service) UndoSend(ctx context.Context, workspaceID, userID, outboxID st
 		if out, err = withAttachmentsTx(ctx, q, workspaceID, draftFromRow(draft)); err != nil {
 			return nil, err
 		}
+		if row.Status == OutboxPendingApproval {
+			auditMeta := map[string]any{
+				"draft_id":        draft.ID,
+				"mail_account_id": row.MailAccountID,
+			}
+			if saved.IdentityID != "" {
+				auditMeta["identity_id"] = saved.IdentityID
+			}
+			if row.McpSourceKind != "" {
+				auditMeta["mcp_source_kind"] = row.McpSourceKind
+			}
+			if row.McpSourceID != "" {
+				auditMeta["mcp_source_id"] = row.McpSourceID
+			}
+			if err := insertMCPOutboxAuditTx(ctx, q, now, workspaceID, userID, AuditActionMCPOutboxEdited, row.ID, httpx.ClientInfoFromContext(ctx).IP, auditMeta); err != nil {
+				return nil, err
+			}
+		}
 		change, err := s.appendDraftChangeTx(ctx, q, workspaceID, draft.ID, draft.ThreadID, out.ETag, wsync.OpUpsert)
 		if err != nil {
 			return nil, err
@@ -335,6 +356,21 @@ func (s *Service) DiscardOutbox(ctx context.Context, workspaceID, userID, outbox
 				if err := s.enqueueDraftCleanupTx(ctx, q, workspaceID, row.MailAccountID); err != nil {
 					return nil, err
 				}
+			}
+		}
+		if row.Status == OutboxPendingApproval {
+			nowStr := db.FormatTime(s.clock.Now().UTC())
+			auditMeta := map[string]any{
+				"mail_account_id": row.MailAccountID,
+			}
+			if row.McpSourceKind != "" {
+				auditMeta["mcp_source_kind"] = row.McpSourceKind
+			}
+			if row.McpSourceID != "" {
+				auditMeta["mcp_source_id"] = row.McpSourceID
+			}
+			if err := insertMCPOutboxAuditTx(ctx, q, nowStr, workspaceID, userID, AuditActionMCPOutboxDiscarded, row.ID, httpx.ClientInfoFromContext(ctx).IP, auditMeta); err != nil {
+				return nil, err
 			}
 		}
 		return nil, nil

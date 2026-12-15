@@ -15,14 +15,15 @@ import (
 )
 
 type ListOptions struct {
-	ParentID    string
-	View        string
-	Sort        string
-	Order       string
-	ShowHidden  bool
-	FoldersOnly bool
-	Cursor      string
-	Limit       int
+	ParentID           string
+	View               string
+	Sort               string
+	Order              string
+	ShowHidden         bool
+	FoldersOnly        bool
+	ExcludeNoteFolders bool
+	Cursor             string
+	Limit              int
 }
 
 var ErrInvalidView = errors.New("drive: invalid listing options")
@@ -43,6 +44,15 @@ func (s *Service) ListView(ctx context.Context, workspaceID string, options List
 	}
 
 	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if options.ExcludeNoteFolders && options.ParentID != "" {
+			parent, err := findBrowsableItem(ctx, q, workspaceID, options.ParentID, options.ShowHidden)
+			if err != nil {
+				return err
+			}
+			if parent.Kind != "folder" || IsNoteFolderPath(parent.RelPath) {
+				return ErrNotFound
+			}
+		}
 		listing.Breadcrumbs, err = breadcrumbs(ctx, q, workspaceID, options.ParentID, options.ShowHidden)
 		if err != nil {
 			return err
@@ -56,7 +66,7 @@ func (s *Service) ListView(ctx context.Context, workspaceID string, options List
 			}
 		}
 
-		rows, err := queryDriveView(ctx, q, params)
+		rows, err := queryDriveView(ctx, q, params, options.ExcludeNoteFolders)
 		if err != nil {
 			return err
 		}
@@ -90,7 +100,10 @@ func useNameIndex(params sqlcgen.ListDriveViewItemsParams) bool {
 	return params.ViewName == "folder" && params.SortBy == "name" && params.Descending == 0 && params.ShowHidden == 0
 }
 
-func queryDriveView(ctx context.Context, q *sqlcgen.Queries, params sqlcgen.ListDriveViewItemsParams) ([]drivePageRow, error) {
+func queryDriveView(ctx context.Context, q *sqlcgen.Queries, params sqlcgen.ListDriveViewItemsParams, excludeNoteFolders bool) ([]drivePageRow, error) {
+	if excludeNoteFolders {
+		return queryDriveViewExcludingNoteFolders(ctx, q, params)
+	}
 	if useNameIndex(params) {
 		// Preserve the indexed keyset scan for ordinary folder and tree listings.
 		var afterKey string
@@ -129,6 +142,192 @@ func queryDriveView(ctx context.Context, q *sqlcgen.Queries, params sqlcgen.List
 	return result, nil
 }
 
+const listVisibleDriveViewChildrenExcludeNotesSQL = `
+SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key,
+    EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = di.workspace_id AND item_id = di.id) AS starred,
+    CAST(CASE di.kind WHEN 'folder' THEN (
+        SELECT COUNT(*) FROM drive_items AS child
+        WHERE child.workspace_id = di.workspace_id AND child.parent_id = di.id
+        AND child.classification = 'visible' AND child.missing_since = 0
+    ) ELSE 0 END AS INTEGER) AS child_count,
+    EXISTS (
+        SELECT 1 FROM drive_items AS child
+        WHERE di.kind = 'folder'
+        AND child.workspace_id = di.workspace_id AND child.parent_id = di.id
+        AND child.sort_key < '1' AND child.classification = 'visible' AND child.missing_since = 0
+    ) AS has_subfolders,
+    CAST(CASE di.kind WHEN 'folder' THEN COALESCE((
+        SELECT MAX(inner_item.modified_ns) FROM drive_items AS inner_item
+        WHERE inner_item.workspace_id = di.workspace_id
+        AND inner_item.rel_path > di.rel_path || '/' AND inner_item.rel_path < di.rel_path || '0'
+        AND inner_item.kind = 'file' AND inner_item.classification = 'visible' AND inner_item.missing_since = 0
+    ), 0) ELSE 0 END AS INTEGER) AS child_modified_ns
+FROM drive_items AS di
+WHERE di.workspace_id = ? AND di.parent_id = ? AND di.classification = 'visible' AND di.missing_since = 0
+AND di.rel_path <> 'Notes' AND (di.rel_path < 'Notes/' OR di.rel_path >= 'Notes0')
+AND (? = 0 OR di.sort_key < '1')
+AND (di.sort_key, di.id) > (?, ?)
+ORDER BY di.sort_key, di.id LIMIT ?`
+
+const listDriveViewItemsExcludeNotesSQL = `
+WITH candidates AS (
+    SELECT id FROM drive_items AS di
+    WHERE di.workspace_id = ?1 AND di.parent_id = ?2 AND CAST(?3 AS TEXT) = 'folder'
+    AND di.rel_path <> 'Notes' AND (di.rel_path < 'Notes/' OR di.rel_path >= 'Notes0')
+    UNION ALL
+    SELECT id FROM drive_items AS di
+    WHERE di.workspace_id = ?1 AND di.kind = 'file'
+    AND di.classification IN ('visible', 'hidden') AND CAST(?3 AS TEXT) = 'recent'
+    AND di.rel_path <> 'Notes' AND (di.rel_path < 'Notes/' OR di.rel_path >= 'Notes0')
+    UNION ALL
+    SELECT item_id FROM drive_stars
+    WHERE drive_stars.workspace_id = ?1 AND CAST(?3 AS TEXT) = 'starred'
+), child_summary AS (
+    SELECT child.parent_id,
+        COUNT(*) AS child_count,
+        MAX(CASE child.kind WHEN 'folder' THEN 1 ELSE 0 END) AS has_subfolders
+    FROM candidates JOIN drive_items AS child
+        ON child.workspace_id = ?1 AND child.parent_id = candidates.id
+    WHERE child.missing_since = 0 AND (child.classification = 'visible' OR
+        (CAST(?4 AS INTEGER) = 1 AND child.classification IN ('hidden', 'external_tool')))
+    GROUP BY child.parent_id
+), newest_inside AS (
+    SELECT folder.id AS folder_id, MAX(inner_item.modified_ns) AS newest_ns
+    FROM candidates JOIN drive_items AS folder
+        ON folder.id = candidates.id AND folder.workspace_id = ?1 AND folder.kind = 'folder'
+    JOIN drive_items AS inner_item
+        ON inner_item.workspace_id = ?1
+        AND inner_item.rel_path > folder.rel_path || '/' AND inner_item.rel_path < folder.rel_path || '0'
+    WHERE inner_item.kind = 'file' AND inner_item.missing_since = 0 AND (inner_item.classification = 'visible' OR
+        (CAST(?4 AS INTEGER) = 1 AND inner_item.classification IN ('hidden', 'external_tool')))
+    GROUP BY folder.id
+), summarized AS (
+    SELECT di.id, di.kind, di.name, di.sort_key, di.size_bytes, di.modified_ns,
+        CAST(CASE di.kind WHEN 'folder' THEN COALESCE(cs.child_count, 0) ELSE 0 END AS INTEGER) AS child_count,
+        CAST(CASE di.kind WHEN 'folder' THEN COALESCE(cs.has_subfolders, 0) ELSE 0 END AS INTEGER) AS has_subfolders,
+        CAST(CASE di.kind WHEN 'folder' THEN COALESCE(ni.newest_ns, 0) ELSE 0 END AS INTEGER) AS child_modified_ns
+    FROM drive_items AS di JOIN candidates ON candidates.id = di.id
+    LEFT JOIN child_summary AS cs ON cs.parent_id = di.id
+    LEFT JOIN newest_inside AS ni ON ni.folder_id = di.id
+    WHERE di.missing_since = 0 AND (di.rel_path < '.trash/' OR di.rel_path >= '.trash0')
+    AND di.rel_path <> 'Notes' AND (di.rel_path < 'Notes/' OR di.rel_path >= 'Notes0')
+    AND (di.classification = 'visible' OR
+        (CAST(?4 AS INTEGER) = 1 AND di.classification IN ('hidden', 'external_tool')))
+    AND (CAST(?5 AS INTEGER) = 0 OR di.kind = 'folder')
+), ranked AS (
+    SELECT s.id, CAST(?6 AS INTEGER) AS sort_desc,
+        CASE s.kind WHEN 'folder' THEN 0 ELSE 1 END AS folder_rank,
+        CAST(substr(s.sort_key, 2) AS TEXT) AS sort_name,
+        s.child_count, s.has_subfolders, s.child_modified_ns,
+        CAST(CASE CAST(?7 AS TEXT)
+            WHEN 'modified' THEN printf('%d%019d',
+                (CASE s.kind WHEN 'folder' THEN s.child_modified_ns ELSE s.modified_ns END) >= 0,
+                (CASE s.kind WHEN 'folder' THEN s.child_modified_ns ELSE s.modified_ns END) & 9223372036854775807)
+            WHEN 'size' THEN printf('%019d', CASE s.kind WHEN 'folder' THEN s.child_count ELSE s.size_bytes END)
+            WHEN 'type' THEN CASE
+                WHEN s.kind = 'file' AND length(rtrim(s.name, replace(s.name, '.', ''))) > 1
+                THEN lower(substr(s.name, length(rtrim(s.name, replace(s.name, '.', ''))) + 1))
+                ELSE '' END
+            ELSE substr(s.sort_key, 2)
+        END AS TEXT) AS sort_value
+    FROM summarized AS s
+)
+SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key,
+    ranked.folder_rank, ranked.sort_value, ranked.sort_name,
+    EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = di.workspace_id AND item_id = di.id) AS starred,
+    CAST(ranked.child_count AS INTEGER) AS child_count,
+    CAST(ranked.has_subfolders AS INTEGER) AS has_subfolders,
+    CAST(ranked.child_modified_ns AS INTEGER) AS child_modified_ns
+FROM ranked JOIN drive_items AS di ON di.id = ranked.id
+WHERE ranked.folder_rank > CAST(?8 AS INTEGER)
+OR (ranked.folder_rank = CAST(?8 AS INTEGER) AND (
+    (ranked.sort_desc = 0 AND ranked.sort_value > CAST(?9 AS TEXT))
+    OR (ranked.sort_desc = 1 AND ranked.sort_value < CAST(?9 AS TEXT))
+    OR (ranked.sort_value = CAST(?9 AS TEXT)
+        AND (ranked.sort_name, ranked.id) > (CAST(?10 AS TEXT), CAST(?11 AS TEXT)))
+))
+ORDER BY ranked.folder_rank,
+    CASE WHEN ranked.sort_desc = 0 THEN ranked.sort_value END,
+    CASE WHEN ranked.sort_desc = 1 THEN ranked.sort_value END DESC,
+    ranked.sort_name, ranked.id
+LIMIT ?12`
+
+func queryDriveViewExcludingNoteFolders(ctx context.Context, q *sqlcgen.Queries, params sqlcgen.ListDriveViewItemsParams) ([]drivePageRow, error) {
+	if useNameIndex(params) {
+		var afterKey string
+		if params.AfterRank >= 0 {
+			afterKey = strconv.FormatInt(params.AfterRank, 10) + params.AfterValue
+		}
+		sqlRows, err := q.DB().QueryContext(ctx, listVisibleDriveViewChildrenExcludeNotesSQL,
+			params.Workspace, params.Parent, params.FoldersOnly,
+			sql.NullString{String: afterKey, Valid: true},
+			sql.NullString{String: params.AfterID, Valid: true},
+			params.PageSize,
+		)
+		if err != nil {
+			return nil, err
+		}
+		defer sqlRows.Close()
+		var result []drivePageRow
+		for sqlRows.Next() {
+			var (
+				row             sqlcgen.DriveItem
+				starred         bool
+				childCount      int64
+				hasSubfolders   bool
+				childModifiedNs int64
+			)
+			if err := sqlRows.Scan(
+				&row.ID, &row.WorkspaceID, &row.RelPath, &row.ParentID, &row.Name, &row.Kind,
+				&row.SizeBytes, &row.ModifiedNs, &row.Classification, &row.SortKey,
+				&starred, &childCount, &hasSubfolders, &childModifiedNs,
+			); err != nil {
+				return nil, err
+			}
+			item := itemView(row)
+			item.Starred = starred
+			withFolderSummary(&item, childCount, hasSubfolders, childModifiedNs)
+			result = append(result, drivePageRow{item: item, key: row.SortKey.String})
+		}
+		return result, sqlRows.Err()
+	}
+
+	sqlRows, err := q.DB().QueryContext(ctx, listDriveViewItemsExcludeNotesSQL,
+		params.Workspace, params.Parent, params.ViewName, params.ShowHidden, params.FoldersOnly,
+		params.Descending, params.SortBy, params.AfterRank, params.AfterValue, params.AfterName,
+		params.AfterID, params.PageSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer sqlRows.Close()
+	var result []drivePageRow
+	for sqlRows.Next() {
+		var (
+			row             sqlcgen.DriveItem
+			folderRank      int64
+			sortValue       string
+			sortName        string
+			starred         bool
+			childCount      int64
+			hasSubfolders   int64
+			childModifiedNs int64
+		)
+		if err := sqlRows.Scan(
+			&row.ID, &row.WorkspaceID, &row.RelPath, &row.ParentID, &row.Name, &row.Kind,
+			&row.SizeBytes, &row.ModifiedNs, &row.Classification, &row.SortKey,
+			&folderRank, &sortValue, &sortName, &starred, &childCount, &hasSubfolders, &childModifiedNs,
+		); err != nil {
+			return nil, err
+		}
+		item := itemView(row)
+		item.Starred = starred
+		withFolderSummary(&item, childCount, hasSubfolders != 0, childModifiedNs)
+		result = append(result, drivePageRow{item: item, key: strconv.FormatInt(folderRank, 10) + sortValue + "\x00" + sortName})
+	}
+	return result, sqlRows.Err()
+}
+
 // withFolderSummary fills a folder row's item count, subfolder flag, and time.
 // The index keeps no folder time of its own (see indexItemTx), so a folder
 // shows the newest time among the items anywhere inside it.
@@ -146,6 +345,9 @@ func withFolderSummary(item *Item, count int64, hasSubfolders bool, newestChildN
 
 func (options ListOptions) scope(params sqlcgen.ListDriveViewItemsParams) string {
 	scope := params.Workspace + ":" + params.Parent + ":" + strconv.FormatBool(options.FoldersOnly) + ":"
+	if options.ExcludeNoteFolders {
+		scope += "no_notes:"
+	}
 	if useNameIndex(params) {
 		return scope // Preserve existing cursors for the default folder listing.
 	}

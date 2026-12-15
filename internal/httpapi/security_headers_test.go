@@ -87,6 +87,8 @@ func TestHTMLSecurityHeadersRouterCoverage(t *testing.T) {
 		{name: "HEAD root SPA", method: http.MethodHead, path: "/", wantStatus: http.StatusOK, wantReferrer: "same-origin"},
 		{name: "GET deep app route", method: http.MethodGet, path: "/mail/inbox", wantStatus: http.StatusOK, wantReferrer: "same-origin"},
 		{name: "HEAD deep app route", method: http.MethodHead, path: "/settings/security", wantStatus: http.StatusOK, wantReferrer: "same-origin"},
+		{name: "GET /oauth/consent", method: http.MethodGet, path: "/oauth/consent?approval=tok123", wantStatus: http.StatusOK, wantReferrer: "same-origin"},
+		{name: "HEAD /oauth/consent", method: http.MethodHead, path: "/oauth/consent", wantStatus: http.StatusOK, wantReferrer: "same-origin"},
 		{name: "GET /s", method: http.MethodGet, path: "/s", wantStatus: http.StatusNotFound, wantReferrer: "no-referrer"},
 		{name: "HEAD /s", method: http.MethodHead, path: "/s", wantStatus: http.StatusNotFound, wantReferrer: "no-referrer"},
 		{name: "GET /s/", method: http.MethodGet, path: "/s/", wantStatus: http.StatusNotFound, wantReferrer: "no-referrer"},
@@ -108,8 +110,29 @@ func TestHTMLSecurityHeadersRouterCoverage(t *testing.T) {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
 			}
 			assertHTMLShellSecurityHeaders(t, rec.Header(), tc.wantReferrer)
+			if strings.HasPrefix(tc.path, "/oauth/consent") {
+				assertSingleHeader(t, rec.Header(), "Cache-Control", "no-store")
+				assertSingleHeader(t, rec.Header(), "Pragma", "no-cache")
+			} else if !strings.HasPrefix(tc.path, "/s") {
+				assertSingleHeader(t, rec.Header(), "Cache-Control", "no-cache")
+			}
 		})
 	}
+
+	t.Run("GET /oauth/consent 304 Not Modified preserves security and no-store headers", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/oauth/consent?approval=tok123", nil)
+		req.Header.Set("If-Modified-Since", modTime.Format(http.TimeFormat))
+		rec := httptest.NewRecorder()
+		router.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotModified {
+			t.Fatalf("status = %d, want 304", rec.Code)
+		}
+		assertHTMLShellSecurityHeaders(t, rec.Header(), "same-origin")
+		assertSingleHeader(t, rec.Header(), "Cache-Control", "no-store")
+		assertSingleHeader(t, rec.Header(), "Pragma", "no-cache")
+	})
 
 	t.Run("GET root SPA 304 Not Modified preserves security headers", func(t *testing.T) {
 		t.Parallel()

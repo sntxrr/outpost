@@ -161,8 +161,8 @@ func requestRoute(r *http.Request) string {
 	}
 }
 
-// Share Link URLs are bearer credentials. Keep route names in access logs
-// without recording the token that authorized a public visit.
+// Share Link URLs and OAuth consent approval paths carry single-use or bearer
+// tokens. Keep route names in access logs without recording the raw token.
 func requestLogPath(path string) string {
 	for _, prefix := range []string{"/s/", "/api/v1/public/shares/"} {
 		suffix, share := strings.CutPrefix(path, prefix)
@@ -176,6 +176,9 @@ func requestLogPath(path string) string {
 		default:
 			return prefix + RedactedValue
 		}
+	}
+	if suffix, ok := strings.CutPrefix(path, "/api/v1/oauth/consent/"); ok && suffix != "" {
+		return "/api/v1/oauth/consent/" + RedactedValue
 	}
 	return path
 }
@@ -233,6 +236,12 @@ func isSensitiveKey(key string) bool {
 	if norm == "" {
 		return false
 	}
+	// Opaque MCP credential metadata fields carry only the credential kind
+	// ("connection"/"token") and opaque row ID ("mcn_..."/"mkt_..."), never
+	// secrets; their values still pass through sanitizeValue.
+	if norm == "credential_type" || norm == "credential_id" {
+		return false
+	}
 	for _, sub := range sensitiveKeySubstrings {
 		if strings.Contains(norm, sub) {
 			return true
@@ -260,7 +269,8 @@ func isSensitiveString(s string) bool {
 	lower := strings.ToLower(strings.TrimSpace(s))
 	return strings.HasPrefix(lower, "bearer ") ||
 		strings.HasPrefix(lower, "basic ") ||
-		strings.Contains(s, "op_dav_")
+		strings.Contains(s, "op_dav_") ||
+		strings.Contains(s, "op_mcp_")
 }
 
 func redactAttr(a slog.Attr, parentSensitive bool) slog.Attr {

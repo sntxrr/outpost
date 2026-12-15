@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -96,8 +95,6 @@ type OAuthTokens struct {
 	Error   string `json:"error"`
 }
 
-var oauthApprovalInput = regexp.MustCompile(`name="approval" value="([A-Za-z0-9_-]{43})"`)
-
 // OAuthCode runs the PKCE authorization code approval flow for session and
 // returns the form parameters ready to exchange at /api/v1/oauth/token.
 func OAuthCode(t testing.TB, ti *testutil.TestInstance, session *http.Cookie, scopes string) url.Values {
@@ -116,7 +113,7 @@ func OAuthCode(t testing.TB, ti *testutil.TestInstance, session *http.Cookie, sc
 	noRedirect := *ti.Client
 	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-	getReq, err := http.NewRequest(http.MethodGet, ti.URL+"/api/v1/oauth/authorize?"+authQuery.Encode(), nil)
+	getReq, err := http.NewRequest(http.MethodGet, ti.URL+auth.OAuthAuthorizePath+"?"+authQuery.Encode(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,38 +124,29 @@ func OAuthCode(t testing.TB, ti *testutil.TestInstance, session *http.Cookie, sc
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := io.ReadAll(resp.Body)
+	_, err = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	match := oauthApprovalInput.FindSubmatch(body)
-	if resp.StatusCode != http.StatusOK || len(match) != 2 || resp.Header.Get("Location") != "" ||
-		resp.Header.Get("X-Frame-Options") != "DENY" {
-		t.Fatalf("authorization should show approval instead of issuing a code, got status %d", resp.StatusCode)
+	consentLoc, err := resp.Location()
+	if resp.StatusCode != http.StatusFound || err != nil || consentLoc.Path != "/oauth/consent" ||
+		consentLoc.Query().Get("approval") == "" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("authorization should redirect to /oauth/consent instead of issuing a code, got status %d Location %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
+	approvalID := consentLoc.Query().Get("approval")
 
-	approvalForm := url.Values{"approval": {string(match[1])}, "decision": {"allow"}}
-	postReq, err := http.NewRequest(http.MethodPost, ti.URL+"/api/v1/oauth/authorize", strings.NewReader(approvalForm.Encode()))
-	if err != nil {
-		t.Fatal(err)
+	postResp, postBody := DoJSON(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+approvalID, map[string]any{
+		"decision": "allow",
+	}, session, SameOriginHeaders(ti))
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status %d: %s", postResp.StatusCode, postBody)
 	}
-	postReq.AddCookie(session)
-	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	postReq.Header.Set("Origin", ti.URL)
-	resp, err = noRedirect.Do(postReq)
-	if err != nil {
-		t.Fatal(err)
+	var decision auth.OAuthConsentDecisionResult
+	if err := json.Unmarshal(postBody, &decision); err != nil {
+		t.Fatalf("decode consent decision: %v (%s)", err, postBody)
 	}
-	body, err = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("approve status %d: %s", resp.StatusCode, body)
-	}
-	dest, err := resp.Location()
+	dest, err := url.Parse(decision.RedirectTo)
 	if err != nil {
 		t.Fatal(err)
 	}

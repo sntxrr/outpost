@@ -167,11 +167,13 @@ func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*au
 }
 
 // Logout revokes the current session, disconnects any live SSE streams bound to
-// that session, and writes an audit_logs entry.
+// that session, clears session-bound OAuth families, pending approvals, and
+// unexchanged authorization codes (leaving session-decoupled MCP OAuth families
+// intact), and writes an audit_logs entry.
 func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, clientIP string) error {
 	nowStr := db.FormatTime(s.clock.Now())
 	var families []string
-	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
 		if _, rerr := q.RevokeSessionByIDForUser(ctx, sqlcgen.RevokeSessionByIDForUserParams{
 			RevokedAt: sql.NullString{String: nowStr, Valid: true},
 			ID:        sessionID,
@@ -180,8 +182,11 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 			return rerr
 		}
 		var err error
-		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: sessionID, UserID: userID})
+		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: nullStr(sessionID), UserID: userID})
 		if err != nil {
+			return err
+		}
+		if err := deletePendingOAuthForSessionTx(ctx, tx, sessionID); err != nil {
 			return err
 		}
 		if err := deletePushSubscriptionsForSessionTx(ctx, q, userID, sessionID); err != nil {
@@ -265,7 +270,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 	}
 	nowStr := db.FormatTime(s.clock.Now())
 	var families []string
-	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
 		n, rerr := q.RevokeSessionByIDForUser(ctx, sqlcgen.RevokeSessionByIDForUserParams{
 			RevokedAt: sql.NullString{String: nowStr, Valid: true},
 			ID:        sessionID,
@@ -278,8 +283,11 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 			return ErrNotFound
 		}
 		var err error
-		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: sessionID, UserID: userID})
+		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: nullStr(sessionID), UserID: userID})
 		if err != nil {
+			return err
+		}
+		if err := deletePendingOAuthForSessionTx(ctx, tx, sessionID); err != nil {
 			return err
 		}
 		if err := deletePushSubscriptionsForSessionTx(ctx, q, userID, sessionID); err != nil {
@@ -301,6 +309,20 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 	s.disconnectCredential(sessionID)
 	for _, family := range families {
 		s.disconnectCredential(family)
+	}
+	return nil
+}
+
+// deletePendingOAuthForSessionTx deletes session-bound pending OAuth approvals
+// and unexchanged authorization codes (family_id IS NULL) when a browser
+// session ends. Already-exchanged codes retain their rows until expiry so
+// code-replay detection continues to revoke their families.
+func deletePendingOAuthForSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_approvals WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_auth_codes WHERE session_id = ? AND family_id IS NULL`, sessionID); err != nil {
+		return err
 	}
 	return nil
 }

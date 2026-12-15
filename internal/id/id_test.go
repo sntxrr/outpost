@@ -14,13 +14,13 @@ func TestAllCanonicalPrefixesGenerateAndParse(t *testing.T) {
 	t.Parallel()
 
 	prefixes := id.KnownPrefixes()
-	if len(prefixes) != 36 {
-		t.Fatalf("expected 36 canonical prefixes, got %d", len(prefixes))
+	if len(prefixes) != 38 {
+		t.Fatalf("expected 38 canonical prefixes, got %d", len(prefixes))
 	}
 
-	for _, p := range []id.Prefix{id.PrefixTask, id.PrefixTaskColumn} {
+	for _, p := range []id.Prefix{id.PrefixTask, id.PrefixTaskColumn, id.PrefixMCPConnection, id.PrefixMCPToken} {
 		if !id.IsKnownPrefix(p) {
-			t.Fatalf("expected Tasks prefix %q to be known", p)
+			t.Fatalf("expected prefix %q to be known", p)
 		}
 	}
 

@@ -173,6 +173,14 @@ Both commands read the database without changing it, and run while Outpost is ru
 | `ai.embeddings.api_key` | `OUTPOST_AI_EMBEDDINGS_API_KEY` | `string` | `""` | `runtime` | No | Optional Bearer API key sent to an external OpenAI-compatible embeddings endpoint, encrypted under the Instance key when stored in SQLite. *(Secret)* |
 | `ai.embeddings.threads` | `OUTPOST_AI_EMBEDDINGS_THREADS` | `int` | `0` | `runtime` | No | CPU thread cap for the built-in AI helper (0 to 256). Zero uses automatic sizing (half of available CPU cores, minimum 1). Positive values are clamped to available cores at runtime. |
 
+## AI Assistants (MCP)
+
+| Key | Environment variable | Type | Default | Scope | Restart | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mcp.enabled` | `OUTPOST_MCP_ENABLED` | `bool` | `false` | `runtime` | No | Enable the built-in Model Context Protocol (MCP) server at /mcp Instance-wide. Disabled by default; setting false via environment or outpost.toml hides /mcp and rejects tokens without deleting stored connections. |
+| `mcp.allow_mail_send` | `OUTPOST_MCP_ALLOW_MAIL_SEND` | `bool` | `false` | `runtime` | No | Allow the Mail: Send permission tier (staging outbound emails into Mail Outbox for human approval) on the Instance MCP ceiling. Disabled by default; setting this via environment or outpost.toml locks Mail: Send as Managed by config. |
+| `mcp.max_tier` | `OUTPOST_MCP_MAX_TIER` | `string` | `""` | `runtime` | No | Optional cap on the highest MCP permission tier allowed on the Instance: empty (no cap), none, read, write, delete, or send. Setting this via environment or outpost.toml locks higher tiers off as Managed by config. |
+
 ## Prometheus Metrics
 
 | Key | Environment variable | Type | Default | Scope | Restart | Description |

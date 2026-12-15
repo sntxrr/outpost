@@ -14,6 +14,8 @@ import (
 func registerAuthProtocolOperations(api huma.API) {
 	oas := api.OpenAPI()
 	tokenSchema := registerNamedSchema[auth.OAuthTokens](oas.Components.Schemas, "OAuthTokenResponse")
+	dcrReqSchema := registerNamedSchema[auth.DCRRegistrationRequest](oas.Components.Schemas, "OAuthDCRRegistrationRequest")
+	dcrRespSchema := registerNamedSchema[auth.DCRRegistrationResponse](oas.Components.Schemas, "OAuthDCRRegistrationResponse")
 	problemSchema := registerNamedSchema[Problem](oas.Components.Schemas, "Problem")
 	oauthErrorSchema := &huma.Schema{
 		Type: "object", Required: []string{"error"},
@@ -31,27 +33,30 @@ func registerAuthProtocolOperations(api huma.API) {
 	}
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthAuthorize", Method: http.MethodGet, Path: auth.OAuthAuthorizePath, Tags: []string{"OAuth"},
-		Summary: "Authorize a first-party public client",
+		Summary: "Authorize a first-party or MCP public client",
 		Parameters: []*huma.Param{
 			authQuery("response_type", "Must be code.", true),
-			authQuery("client_id", "Registered first-party public client ID.", true),
-			authQuery("redirect_uri", "Registered callback URI.", true),
+			authQuery("client_id", "Registered client ID or allowlisted CIMD metadata URL.", true),
+			authQuery("redirect_uri", "Registered or allowlisted callback URI.", true),
 			authQuery("code_challenge", "Unpadded base64url SHA-256 digest of the code verifier.", true),
 			authQuery("code_challenge_method", "Must be S256.", true),
-			authQuery("scope", "Space-separated scopes. Defaults to workspace:read.", false),
+			authQuery("scope", "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.", false),
+			authQuery("resource", "RFC 8707 canonical MCP resource URL for MCP clients.", false),
 			authQuery("state", "Client-generated value echoed in the redirect.", false),
 		},
 		Responses: map[string]*huma.Response{
-			"200": {Description: "Browser approval form", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
-			"302": redirect, "400": oauthError, "503": oauthError, "500": oauthError,
+			"200": {Description: "Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent).", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
+			"302": redirect, "400": oauthError, "429": oauthError, "503": oauthError, "500": oauthError,
 		},
 	})
 	oas.AddOperation(&huma.Operation{
-		OperationID: "oauthApprove", Method: http.MethodPost, Path: auth.OAuthAuthorizePath, Tags: []string{"OAuth"},
-		Summary:     "Approve or deny the authorization request in the browser",
-		Security:    sessionSecurity,
+		OperationID: "oauthAuthorizeDecision", Method: http.MethodPost, Path: auth.OAuthAuthorizePath, Tags: []string{"OAuth"},
+		Deprecated:  true,
+		Summary:     "Approve or deny an OAuth consent request (deprecated; replaced by POST /api/v1/oauth/consent/{id})",
 		RequestBody: oauthFormSchema([]string{"approval", "decision"}, "approval", "decision"),
-		Responses:   map[string]*huma.Response{"303": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError},
+		Responses: map[string]*huma.Response{
+			"302": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError,
+		},
 	})
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthToken", Method: http.MethodPost, Path: auth.OAuthTokenPath, Tags: []string{"OAuth"},
@@ -68,6 +73,26 @@ func registerAuthProtocolOperations(api huma.API) {
 		Summary:     "Revoke an OAuth token family",
 		RequestBody: oauthFormSchema([]string{"client_id", "token"}, "client_id", "token", "token_type_hint"),
 		Responses:   map[string]*huma.Response{"200": {Description: "Token revoked or already invalid"}, "400": oauthError, "503": oauthError, "500": oauthError},
+	})
+	oas.AddOperation(&huma.Operation{
+		OperationID: "oauthRegister", Method: http.MethodPost, Path: auth.OAuthRegisterPath, Tags: []string{"OAuth"},
+		Summary:  "Dynamically register a public PKCE MCP client (RFC 7591, allowlisted)",
+		Security: []map[string][]string{},
+		RequestBody: &huma.RequestBody{
+			Required: true,
+			Content: map[string]*huma.MediaType{
+				"application/json": {Schema: dcrReqSchema},
+			},
+		},
+		Responses: map[string]*huma.Response{
+			"201": {Description: "Registered public MCP client", Content: map[string]*huma.MediaType{"application/json": {Schema: dcrRespSchema}}},
+			"400": oauthError,
+			"403": oauthError,
+			"404": problem,
+			"429": oauthError,
+			"503": oauthError,
+			"500": oauthError,
+		},
 	})
 	oas.AddOperation(&huma.Operation{
 		OperationID: "startOIDCLogin", Method: http.MethodGet, Path: auth.OIDCStartPath, Tags: []string{"Auth"},

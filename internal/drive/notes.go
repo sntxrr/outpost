@@ -624,6 +624,11 @@ func (s *Service) CreateNote(ctx context.Context, workspaceID, parentID, rawName
 			return err
 		}
 		folders = registered
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, parentID, destination, false); err != nil {
+				return err
+			}
+		}
 
 		var template string
 		if options.Template.ID != "" {
@@ -737,6 +742,11 @@ func (s *Service) SaveNoteContent(ctx context.Context, workspaceID, itemID, ifMa
 		if !IsMarkdownName(row.Name) {
 			return ErrNotMarkdown
 		}
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, row.ID, row.RelPath, false); err != nil {
+				return err
+			}
+		}
 		folders, err = m.queries.ListRegisteredNoteFolders(ctx, workspaceID)
 		if err != nil {
 			return err
@@ -840,6 +850,14 @@ func (s *Service) RenameNote(ctx context.Context, workspaceID, itemID, rawName, 
 			return err
 		}
 		parentPath := path.Dir(row.RelPath)
+		if m.enforceShareLinkWall {
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, row.ID, row.RelPath, false); err != nil {
+				return err
+			}
+			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", itemPath(parentPath, name), false); err != nil {
+				return err
+			}
+		}
 		if updateLinks && row.Name != name {
 			m.linkReport, m.linkResultItemID = &links, itemID
 			if err := s.collectLinkUpdates(ctx, m, row, itemPath(parentPath, name)); err != nil {
