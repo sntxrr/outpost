@@ -112,12 +112,14 @@ async function openEmailPillar(page: Page) {
   const rail = page.getByRole('navigation', { name: 'Workspace navigation' });
   await rail.getByRole('link', { name: 'Mail' }).click();
   await expect(page).toHaveURL(/\/mail/);
+  await expect(page.locator('[data-testid="pillar-frame"][data-pillar="mail"]')).toBeVisible();
 }
 
 async function openNotesPillar(page: Page) {
   const rail = page.getByRole('navigation', { name: 'Workspace navigation' });
   await rail.getByRole('link', { name: 'Notes' }).click();
   await expect(page).toHaveURL(/\/notes/);
+  await expect(page.locator('[data-testid="pillar-frame"][data-pillar="notes"]')).toBeVisible();
 }
 
 test.describe('Notes editor cursor and scroll resume', () => {
@@ -156,6 +158,7 @@ test.describe('Notes editor cursor and scroll resume', () => {
     const editorHost = page.getByTestId('markdown-editor');
     const editor = page.getByRole('textbox', { name: 'Note editor' });
     const scroller = editorHost.locator('.cm-scroller');
+    await expect(page.getByTestId('note-title-input')).toHaveValue('Alpha');
     await expect(editor).toBeVisible();
     // YAML frontmatter starts concealed in Styled mode.
     await expect(editor).not.toContainText('tags: [resume-test]');
@@ -545,5 +548,85 @@ test.describe('Notes editor cursor and scroll resume', () => {
       )
       .toBe(true);
     await expect.poll(() => page.evaluate(() => Math.round(window.scrollY))).toBeGreaterThan(1000);
+  });
+
+  test('resumes the last note when returning to Notes while a sibling Pillar chunk is still suspended', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    const notesDir = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+    await mkdir(notesDir, { recursive: true });
+    await writeFile(
+      join(notesDir, 'Alpha.md'),
+      makeLongNote('Alpha', { frontmatter: true, lines: 120, richBlocks: true }),
+    );
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/notes');
+
+    const editorHost = page.getByTestId('markdown-editor');
+    const editor = page.getByRole('textbox', { name: 'Note editor' });
+    const scroller = editorHost.locator('.cm-scroller');
+    await expect(page.getByTestId('note-title-input')).toHaveValue('Alpha');
+    await expect(editor).toBeVisible();
+
+    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(2000);
+    await scrollEditorTo(scroller, 2200);
+    const alphaMarker = await clickVisibleParagraph(scroller, editor, 'Alpha');
+    const savedAlphaOffset = await getLineViewportOffset(scroller, alphaMarker);
+    expect(savedAlphaOffset).not.toBeNull();
+    expect(await readScrollTop(scroller)).toBeGreaterThan(1500);
+
+    let releaseChunk!: () => void;
+    const released = new Promise<void>((resolve) => { releaseChunk = resolve; });
+    let onChunkRequested!: () => void;
+    const chunkRequested = new Promise<void>((resolve) => { onChunkRequested = resolve; });
+    let onChunkContinued!: () => void;
+    const chunkContinued = new Promise<void>((resolve) => { onChunkContinued = resolve; });
+    const mailChunkPattern = /\/assets\/mail-page-[^/]+\.js$/;
+    let intercepted = false;
+
+    await page.route(mailChunkPattern, async (route) => {
+      intercepted = true;
+      onChunkRequested();
+      await released;
+      try {
+        await route.continue();
+      } finally {
+        onChunkContinued();
+      }
+    });
+
+    try {
+      const rail = page.getByRole('navigation', { name: 'Workspace navigation' });
+      await rail.getByRole('link', { name: 'Mail' }).click();
+      await chunkRequested;
+      await expect(page.getByTestId('workspace-pending')).toBeVisible();
+      // Confirm React <Suspense> kept NotesPage mounted-but-hidden instead of unmounting it.
+      const hiddenNotesFrame = page.locator('[data-testid="pillar-frame"][data-pillar="notes"]');
+      await expect(hiddenNotesFrame).toHaveCount(1);
+      await expect(hiddenNotesFrame).toBeHidden();
+
+      // Return to Notes before Mail finishes loading: React unhides the existing
+      // NotesPage instance instead of remounting it, and Alpha must still resume.
+      await openNotesPillar(page);
+      await expect(page.getByTestId('note-title-input')).toHaveValue('Alpha');
+      await expect(page).toHaveURL(/\/notes\/[^/]+/);
+      await expect
+        .poll(async () => {
+          const offset = await getLineViewportOffset(scroller, alphaMarker);
+          return offset === null ? Infinity : Math.abs(offset - savedAlphaOffset!);
+        })
+        .toBeLessThanOrEqual(24);
+      await expect.poll(() => readScrollTop(scroller)).toBeGreaterThan(1000);
+    } finally {
+      releaseChunk();
+      if (intercepted) await chunkContinued;
+      await page.unroute(mailChunkPattern);
+    }
   });
 });

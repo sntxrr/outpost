@@ -406,6 +406,57 @@ test('initializes Task dialog Reminder selector from Settings -> Tasks defaults 
   }).toBe('Draft task with timed default|16:00|minutes_before:5');
 });
 
+test('opens phone new-task dialog when + New task is clicked before lazy TasksPage finishes loading', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await post(context, origin, '/auth/setup', admin);
+
+  // Boot the Workspace shell first so requireUser + LazyWorkspace are already mounted
+  // and holding tasks-page-*.js only suspends TasksRoute (not the root OpeningPending fallback).
+  await page.goto('/settings');
+  await expect(page.getByTestId('workspace-shell')).toBeVisible();
+
+  let releaseTasksChunk!: () => void;
+  const tasksChunkGate = new Promise<void>((resolve) => {
+    releaseTasksChunk = resolve;
+  });
+  let interceptedTasksChunk = false;
+
+  await page.route('**/assets/tasks-page-*.js', async (route) => {
+    interceptedTasksChunk = true;
+    await tasksChunkGate;
+    await route.continue();
+  });
+
+  const tasksChunkResponse = page.waitForResponse((res) => /\/assets\/tasks-page-.*\.js(\?|$)/.test(res.url()));
+
+  try {
+    try {
+      await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Tasks' }).click();
+      await expect(page).toHaveURL(/\/tasks/);
+      await expect(page.getByTestId('workspace-pending')).toBeVisible();
+      const newTaskBtn = page.getByTestId('header-new-primary');
+      await expect(newTaskBtn).toHaveAttribute('aria-label', 'New task');
+      await newTaskBtn.click();
+    } finally {
+      releaseTasksChunk();
+    }
+
+    expect(interceptedTasksChunk).toBe(true);
+    await tasksChunkResponse;
+    await expect(page.getByTestId('task-dialog')).toBeVisible();
+    await expect(page.getByTestId('task-dialog-title')).toBeVisible();
+  } finally {
+    if (interceptedTasksChunk) {
+      await tasksChunkResponse.catch(() => undefined);
+    }
+    await page.unroute('**/assets/tasks-page-*.js');
+  }
+});
+
 async function installFakePushManagerAndTabSpy(page: Page, endpoint: string) {
   await page.addInitScript(({ subEndpoint }) => {
     const decodeB64URL = (s: string) => {

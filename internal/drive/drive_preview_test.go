@@ -204,7 +204,7 @@ func TestDriveS3MediaPreviewRangesStayOnTheInspectedVersion(t *testing.T) {
 	copy(padding[4:], "free")
 	paddedM4A := append(append(append([]byte(nil), m4a[:moovStart]...), padding...), m4a[moovStart:]...)
 	s3.Put(bucket, "ws/tags.m4a", paddedM4A, now)
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	items := listDrive(t, f.TI, f.AliceCookie, "").Items
 	item := driveItemNamed(t, items, "seek.webm")

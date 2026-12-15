@@ -324,7 +324,7 @@ func TestDriveCopyReportsSkippedEntriesAndRecoversIndexWithoutRestart(t *testing
 
 func TestDriveOrganizeUsesAttachedWorkspaceStorage(t *testing.T) {
 	t.Parallel()
-	f := newDriveFixture(t)
+	f := newSingleUserDriveFixture(t)
 	createOrdinaryDriveFolders(t, f)
 	original := f.TI.WorkspaceStoragePath(t, f.Alice.WorkspaceID)
 	attached := t.TempDir()

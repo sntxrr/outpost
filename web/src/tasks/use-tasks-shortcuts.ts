@@ -86,8 +86,14 @@ export function useTasksShortcuts({
     });
   }, [isPhone, surfaceRef]);
 
+  const clearPendingCreate = useCreateRegistry((s) => s.clearPendingCreate);
+
   const focusInboxQuickAdd = useCallback(
     (seed?: CreateActionSeed) => {
+      const pending = useCreateRegistry.getState().pendingRequest;
+      if (pending?.action === 'tasks.newTask') {
+        clearPendingCreate(pending.id);
+      }
       if (isPhone) {
         onSetDraftColumnID(inboxColumn?.id ?? 'inbox');
         return;
@@ -101,15 +107,15 @@ export function useTasksShortcuts({
         quickAddInputRef.current?.focus();
       });
     },
-    [inboxColumn?.id, isPhone, navigate, onOpenQuickAdd, onSetDraftColumnID, quickAddInputRef, view],
+    [clearPendingCreate, inboxColumn?.id, isPhone, navigate, onOpenQuickAdd, onSetDraftColumnID, quickAddInputRef, view],
   );
 
   // Story 7: `+ New` and global `c` inside Tasks focus quick-add at the top of Inbox.
   useEffect(() => registerCreateHandlers({ 'tasks.newTask': focusInboxQuickAdd }), [focusInboxQuickAdd]);
 
-  // Consume cross-Pillar pending create requests (`+ New -> New task` or `create:task ...`).
+  // Consume queued create requests triggered before LazyTasksPage mounted
+  // (e.g. clicking `+ New task` on `/tasks` while the lazy chunk is still loading).
   const pendingCreate = useCreateRegistry((s) => s.pendingRequest);
-  const clearPendingCreate = useCreateRegistry((s) => s.clearPendingCreate);
   useEffect(() => {
     if (pendingCreate?.action !== 'tasks.newTask') return;
     if (!inboxColumn) return;

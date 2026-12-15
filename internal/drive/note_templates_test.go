@@ -95,7 +95,7 @@ func TestS3NoteTemplatesAndConditionalCreate(t *testing.T) {
 	const bucket = "note-templates-bucket"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Notes/Templates/Starter.md", []byte("# {{title}}\r\n{{date}} {{time}}\r\n"), time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(time.Date(2026, 3, 8, 8, 30, 0, 0, time.UTC)))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(time.Date(2026, 3, 8, 8, 30, 0, 0, time.UTC)))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	vault := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
 	templates := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+vault.ID).Items, "Templates")

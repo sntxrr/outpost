@@ -43,7 +43,7 @@ func assertProtectedNotesRenameAndMove(t *testing.T, f driveFixture, root drive.
 
 func TestNotesTreeReportsCaseEquivalentCollision(t *testing.T) {
 	t.Parallel()
-	f := newDriveFixture(t)
+	f := newSingleUserDriveFixture(t)
 	attached := t.TempDir()
 	apiclient.WriteFixtureFile(t, filepath.Join(attached, "notes", "Existing.md"), []byte("keep"))
 	resp, raw := apiclient.PutWorkspaceStorage(t, f.TI, f.AdminCookie, adminUserPath+"/"+f.Alice.ID+"/storage", attached)
@@ -238,7 +238,7 @@ func TestWorkspaceS3NotesTree(t *testing.T) {
 		{name: "create missing", prefix: "create", server: writable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newDriveFixture(t, testutil.WithS3HTTPClient(tc.server.Client()))
+			f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(tc.server.Client()))
 			if tc.server == readOnly {
 				attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, tc.server, bucket, tc.prefix, true)
 			} else {
@@ -283,7 +283,7 @@ func TestWorkspaceS3NotesListPreviews(t *testing.T) {
 	s3.Put(bucket, "ws/Notes/BigFM.md", []byte(largeFrontmatter), time.Time{})
 	s3.Put(bucket, "ws/Notes/Empty.md", []byte(""), time.Time{})
 
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	eventuallyDrive(t, "S3 note previews indexed", func() bool {
 		var indexed int
@@ -409,7 +409,7 @@ func TestWorkspaceS3NotesListPreviews(t *testing.T) {
 	roServer := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	roServer.FailWrite(http.MethodPut, "*", http.StatusForbidden)
 	roServer.Put(bucket, "ro/Notes/ReadOnly.md", []byte("# ReadOnly\n\nRead-only S3 preview.\n"), time.Time{})
-	roFixture := newDriveFixture(t, testutil.WithS3HTTPClient(roServer.Client()))
+	roFixture := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(roServer.Client()))
 	attachWorkspaceS3(t, roFixture.TI, roFixture.AdminCookie, roFixture.Alice.ID, roServer, bucket, "ro", true)
 	eventuallyDrive(t, "read-only S3 note preview indexed", func() bool {
 		var indexed int

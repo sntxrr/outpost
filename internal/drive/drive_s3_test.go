@@ -43,7 +43,7 @@ func TestDriveS3DefaultReapsLocalUploadStaging(t *testing.T) {
 		"OUTPOST_STORAGE_S3_SECRET_ACCESS_KEY": fakes3.TestSecretKey,
 	})
 	client := testutil.WithS3HTTPClient(s3.Client())
-	f := newDriveFixture(t, env, client)
+	f := newSingleUserDriveFixture(t, env, client)
 	eventuallyDrive(t, "S3 starter folders are indexed", func() bool {
 		res, raw := apiclient.DoJSON(t, f.TI, http.MethodGet, driveItemsPath, nil, f.AliceCookie, nil)
 		if res.StatusCode != http.StatusOK {
@@ -636,7 +636,7 @@ func TestS3NotesMetadataBackfillAllowsConcurrentDriveRead(t *testing.T) {
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	now := time.Date(2026, 4, 5, 9, 0, 0, 0, time.UTC)
 	s3.Put(bucket, key, []byte("# Old version\n\n#old-tag\n"), now)
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(now))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(now))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	waitDriveWatch(t, f.TI, f.AliceCookie, "polling", "ready", time.Time{})
 	folder := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
@@ -714,7 +714,7 @@ func TestDriveS3AdaptivePollingRescanReadThroughAndMoves(t *testing.T) {
 	s3.Put("poll-bucket", "ws/Reports/dup2.txt", []byte("duplicate payload"), baseTime)
 	s3.Put("poll-bucket", "ws/Project/note.txt", []byte("project note body"), baseTime)
 
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(baseTime))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(baseTime))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, "poll-bucket", "ws")
 	waitDriveWatch(t, f.TI, f.AliceCookie, "polling", "ready", time.Time{})
 
@@ -1163,7 +1163,7 @@ func TestDriveS3CopyTrashRestorePurgeAndRetention(t *testing.T) {
 	s3.Put(bucket, "ws/Project/Keep.md", []byte("[[Reference]]\n"), time.Time{})
 	s3.Put(bucket, "ws/Project/.obsidian/config", []byte("vault settings"), time.Time{})
 	s3.Put(bucket, "ws/Destination/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	root := listDrive(t, f.TI, f.AliceCookie, "")
 	project := driveItemNamed(t, root.Items, "Project")
@@ -1246,7 +1246,7 @@ func TestDriveS3IgnoredWriteConditionsUseTheLockedCompare(t *testing.T) {
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Existing.md", []byte("keep"), time.Time{})
 	s3.IgnoreWriteConditions()
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws", true)
 	// A pre-permission assignment receives zero during the schema migration.
 	if _, err := f.TI.DB.Writer().ExecContext(t.Context(),
@@ -1423,7 +1423,7 @@ func TestDriveS3FailedTrashKeepsDeletedBytesRecoverable(t *testing.T) {
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Project/A.md", []byte("delete first"), time.Time{})
 	s3.Put(bucket, "ws/Project/Z.md", []byte("snapshot"), time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	project := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Project")
 	s3.BeforeWrite(http.MethodDelete, "ws/Project/Z.md", func() {
@@ -1467,7 +1467,7 @@ func TestDriveS3FailedRetentionDoesNotBlockOtherWrites(t *testing.T) {
 	const bucket = "failed-retention"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Original.txt", []byte("before trash"), time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	doc := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Original.txt")
 	res, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/drive/trash", map[string]any{"item_ids": []string{doc.ID}}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
@@ -1517,7 +1517,7 @@ func TestDriveS3ManualMoveRetryKeepsPublishedIdentity(t *testing.T) {
 	s3.Put(bucket, "ws/Project/A.md", []byte("first"), time.Time{})
 	s3.Put(bucket, "ws/Project/Z.md", []byte("second"), time.Time{})
 	s3.Put(bucket, "ws/Archive/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithJobBaseBackoff(time.Second))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithJobBaseBackoff(time.Second))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	root := listDrive(t, f.TI, f.AliceCookie, "")
 	project := driveItemNamed(t, root.Items, "Project")
@@ -1579,7 +1579,7 @@ func TestDriveS3AssignmentPermissions(t *testing.T) {
 	const bucket = "workspace-permissions"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.FailWrite(http.MethodDelete, "*", http.StatusForbidden)
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	storagePath := adminUserPath + "/" + f.Alice.ID + "/storage"
 	settings := map[string]any{
 		"endpoint": s3.URL(), "region": fakes3.TestRegion, "bucket": bucket,

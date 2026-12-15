@@ -275,7 +275,7 @@ func TestDriveThumbnailPendingOnSlowS3AndReusesCache(t *testing.T) {
 	unblock := func() { once.Do(func() { close(release) }) }
 	defer unblock()
 	s3Client := &http.Client{Transport: thumbnailS3Transport{gate: release, next: s3.Client().Transport}}
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3Client), testutil.WithStartTime(now),
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3Client), testutil.WithStartTime(now),
 		testutil.WithEnv(map[string]string{"OUTPOST_DRIVE_PREVIEW_WORKERS": "1"}))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, "thumb-bucket", "ws")
 	waitDriveWatch(t, f.TI, f.AliceCookie, "polling", "ready", time.Time{})

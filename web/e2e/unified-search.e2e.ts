@@ -928,12 +928,17 @@ test.describe('Unified Workspace Header search on desktop', () => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     await post(context, origin, '/drive/rescan');
 
-    // Look up Drive file IDs and tag them explicitly in SQLite.
-    const driveSearchRes = await context.request.get(`${origin}/api/v1/drive/search?q=Project`);
-    expect(driveSearchRes.ok()).toBe(true);
-    const driveHits = ((await driveSearchRes.json()).items ?? []) as { id: string; name: string }[];
-    const planItem = driveHits.find((item) => item.name === 'Project Plan.txt');
-    const oldItem = driveHits.find((item) => item.name === 'Old Project.txt');
+    // POST /drive/rescan queues an asynchronous scan (202); wait until both Drive files are indexed before tagging.
+    let planItem: { id: string; name: string } | undefined;
+    let oldItem: { id: string; name: string } | undefined;
+    await expect.poll(async () => {
+      const driveSearchRes = await context.request.get(`${origin}/api/v1/drive/search?q=Project`);
+      if (!driveSearchRes.ok()) return false;
+      const driveHits = ((await driveSearchRes.json()).items ?? []) as { id: string; name: string }[];
+      planItem = driveHits.find((item) => item.name === 'Project Plan.txt');
+      oldItem = driveHits.find((item) => item.name === 'Old Project.txt');
+      return Boolean(planItem && oldItem);
+    }).toBe(true);
     expect(planItem).toBeDefined();
     expect(oldItem).toBeDefined();
 

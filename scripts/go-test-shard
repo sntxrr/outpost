@@ -14,12 +14,12 @@ usage() {
     cat >&2 <<'EOF'
 Usage:
   scripts/go-test-shard [--list] <package> <index>/<total> [go test flags...]
-  scripts/go-test-shard --packages [--list] [--exclude <suffix>] <index>/<total> [go test flags...]
+  scripts/go-test-shard --packages [--list] [--exclude <suffix>]... <index>/<total> [go test flags...]
 
 Runs slice <index> of <total> of <package>'s tests:
   go test [flags] -run '^(TestA|TestB)$' <package>
 Or with --packages, runs slice <index> of <total> of the module's packages
-(optionally excluding one package matching <suffix>).
+(optionally excluding one package per --exclude <suffix>).
 <index> counts from 1. --list prints the slice's test or package names and exits.
 The tests are listed with -race alone, so a build tag among the flags does
 not add its tests to any slice.
@@ -29,7 +29,7 @@ EOF
 
 packages_mode=0
 list=0
-exclude=""
+excludes=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --packages)
@@ -42,11 +42,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --exclude)
             [[ $# -ge 2 ]] || usage
-            exclude=$2
+            excludes+=("$2")
             shift 2
             ;;
         --exclude=*)
-            exclude=${1#--exclude=}
+            excludes+=("${1#--exclude=}")
             shift
             ;;
         --)
@@ -67,7 +67,7 @@ if ((packages_mode)); then
     readonly shard=$1
     shift 1
 else
-    [[ -z $exclude ]] || die "--exclude is only valid with --packages"
+    ((${#excludes[@]} == 0)) || die "--exclude is only valid with --packages"
     [[ $# -ge 2 ]] || usage
     readonly pkg=$1 shard=$2
     shift 2
@@ -81,12 +81,14 @@ if ((packages_mode)); then
     all_pkgs=$(go list -race ./...) || die "could not list module packages"
     all_pkgs=$(printf '%s\n' "$all_pkgs" | LC_ALL=C sort)
     [[ -n $all_pkgs ]] || die "module has no packages to slice"
-    if [[ -n $exclude ]]; then
-        filtered_pkgs=$(printf '%s\n' "$all_pkgs" | awk -v suf="$exclude" 'length($0) < length(suf) || substr($0, length($0) - length(suf) + 1) != suf')
-        all_count=$(printf '%s\n' "$all_pkgs" | wc -l | tr -d ' ')
-        filtered_count=$(printf '%s\n' "$filtered_pkgs" | grep -c . || true)
-        ((all_count == filtered_count + 1)) || die "expected --exclude '$exclude' to leave out exactly one package (matched $((all_count - filtered_count)))"
-        all_pkgs=$filtered_pkgs
+    if ((${#excludes[@]} > 0)); then
+        for exclude in "${excludes[@]}"; do
+            filtered_pkgs=$(printf '%s\n' "$all_pkgs" | awk -v suf="$exclude" 'length($0) < length(suf) || substr($0, length($0) - length(suf) + 1) != suf')
+            all_count=$(printf '%s\n' "$all_pkgs" | wc -l | tr -d ' ')
+            filtered_count=$(printf '%s\n' "$filtered_pkgs" | grep -c . || true)
+            ((all_count == filtered_count + 1)) || die "expected --exclude '$exclude' to leave out exactly one package (matched $((all_count - filtered_count)))"
+            all_pkgs=$filtered_pkgs
+        done
     fi
     [[ -n $all_pkgs ]] || die "no packages left to slice"
     picked=$(printf '%s\n' "$all_pkgs" | awk -v i="$index" -v n="$total" '(NR - 1) % n == i - 1')

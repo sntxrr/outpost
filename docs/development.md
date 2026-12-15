@@ -72,11 +72,11 @@ Common targets:
 
 ### Required checks
 
-Pull requests merge into `main` only when GitHub Actions checks (`all-go` and `all-contract` in `.github/workflows/ci.yml`) pass. `all-go` aggregates `go-vet`, 4 `go-app` slices, and 4 `go-rest` slices; `all-contract` aggregates `contract-checks` and 10 `e2e` slices (`PLAYWRIGHT_WORKERS: 2`, `retries: 1`).
+Pull requests merge into `main` only when GitHub Actions checks (`all-go` and `all-contract` in `.github/workflows/ci.yml`) pass. `all-go` aggregates `go-vet`, 4 `go-app` slices, 2 `go-drive` slices, and 4 `go-rest` slices; `all-contract` aggregates `contract-checks` and 10 `e2e` slices (`PLAYWRIGHT_WORKERS: 2`, `retries: 1`).
 
 ### Nightly flake hunting
 
-`.github/workflows/nightly-flake.yml` runs once nightly on `main` (`09:00 UTC`) and on manual `workflow_dispatch` (with optional `go_count` and `e2e_repeat` inputs). It runs 4 `go-app` and 4 `go-rest` shards with `-race -shuffle=on -count=2` alongside 10 `e2e` shards (`PLAYWRIGHT_WORKERS: 2`, `--repeat-each=3`, `--retries=0`, `PW_TRACE=1`), then feeds all JSON reports and per-shard status files into `scripts/report-flakes`. On `refs/heads/main`, `report-flakes` opens or comments on deduplicated `Flaky test: <key>` issues (flagging `N/N` failures as likely regressions and collapsing >10 failures into a single summary issue); on any other ref it runs with `--dry-run`.
+`.github/workflows/nightly-flake.yml` runs once nightly on `main` (`09:00 UTC`) and on manual `workflow_dispatch` (with optional `go_count` and `e2e_repeat` inputs). It runs 4 `go-app`, 2 `go-drive`, and 4 `go-rest` shards with `-race -shuffle=on -count=2` alongside 10 `e2e` shards (`PLAYWRIGHT_WORKERS: 2`, `--repeat-each=3`, `--retries=0`, `PW_TRACE=1`), then feeds all JSON reports and per-shard status files into `scripts/report-flakes`. On `refs/heads/main`, `report-flakes` opens or comments on deduplicated `Flaky test: <key>` issues (flagging `N/N` failures as likely regressions and collapsing >10 failures into a single summary issue); on any other ref it runs with `--dry-run`.
 
 ### Notices, seeding, and the load gate
 

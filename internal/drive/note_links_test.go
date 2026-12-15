@@ -149,7 +149,7 @@ func TestS3NoteLinksProjectOnCommit(t *testing.T) {
 	const bucket = "notes-bucket"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Notes/", nil, time.Time{})
-	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
 	vault := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
 	target := createNoteHTTP(t, f, map[string]any{"name": "Remote.md", "parent_id": vault.ID, "content": "# Heading"}, nil)
