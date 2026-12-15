@@ -1,9 +1,28 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Page } from '@playwright/test';
+import type { BrowserContext, Page } from '@playwright/test';
 import { admin, blockExternalRequests, expect, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
+
+async function listDriveItemsWhenReady(
+  context: BrowserContext,
+  origin: string,
+  parent?: string,
+): Promise<components['schemas']['Item'][]> {
+  let items: components['schemas']['Item'][] | undefined;
+  await expect.poll(async () => {
+    const res = await context.request.get(origin + '/api/v1/drive/items' + (parent ? '?parent_id=' + parent : ''));
+    if (res.status() === 503) {
+      const problem = await res.json().catch(() => null) as { code?: string } | null;
+      if (problem?.code === 'drive_indexing') return false;
+    }
+    await expect(res).toBeOK();
+    items = (await res.json()).items;
+    return true;
+  }).toBe(true);
+  return items!;
+}
 
 test.describe('Read-only Share Links', () => {
   test.use({ driveSeed: admin });
@@ -87,11 +106,7 @@ test.describe('Read-only Share Links', () => {
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGMQb7sIQQxwFgBRgAiV5c0rZAAAAABJRU5ErkJggg==', 'base64');
     await writeFile(join(root, 'Notes', 'Shared.png'), Buffer.concat([png, Buffer.alloc(10_000_001)]));
 
-    async function driveItems(parent?: string): Promise<components['schemas']['Item'][]> {
-      const res = await context.request.get(origin + '/api/v1/drive/items' + (parent ? '?parent_id=' + parent : ''));
-      await expect(res).toBeOK();
-      return (await res.json()).items;
-    }
+    const driveItems = (parent?: string) => listDriveItemsWhenReady(context, origin, parent);
     const folder = (await driveItems()).find((item) => item.name === 'Notes')!;
     await expect.poll(async () => (await driveItems(folder.id)).map(({ name }) => name)).toEqual(expect.arrayContaining(['Shared.md', 'Shared.pdf', 'Shared.webm', 'Shared.png']));
     const items = await driveItems(folder.id);
@@ -687,11 +702,7 @@ test.describe('Read-only Share Links', () => {
     const root = join(dataDir, 'storage', 'users', 'drive-smoke');
     await writeFile(join(root, 'Notes', 'ChunkCheck.txt'), 'Public share chunk isolation check');
 
-    async function driveItems(parent?: string): Promise<components['schemas']['Item'][]> {
-      const res = await context.request.get(origin + '/api/v1/drive/items' + (parent ? '?parent_id=' + parent : ''));
-      await expect(res).toBeOK();
-      return (await res.json()).items;
-    }
+    const driveItems = (parent?: string) => listDriveItemsWhenReady(context, origin, parent);
     const folder = (await driveItems()).find((item) => item.name === 'Notes')!;
     await expect.poll(async () => (await driveItems(folder.id)).map(({ name }) => name)).toContain('ChunkCheck.txt');
     const target = (await driveItems(folder.id)).find((item) => item.name === 'ChunkCheck.txt')!;

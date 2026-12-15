@@ -690,6 +690,9 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
           highlightedEntryRef.current = entry ?? null;
         }}
         onInputValueChange={(next, details) => {
+          if (details.reason === 'input-change') {
+            highlightedEntryRef.current = null;
+          }
           controller.handleInputValueChange(next, details.reason);
         }}
         onOpenChange={(nextOpen, details) => {
