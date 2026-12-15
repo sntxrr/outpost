@@ -687,11 +687,15 @@ export class SearchController {
       // previous list (before Base UI's autoHighlight re-runs) never drops Enter, and select
       // directly so Enter never depends on Base UI's internal activeIndex catching up.
       const highlighted = highlightedEntry
-        ? visibleEntries.find((item) => item.id === highlightedEntry.id && !item.disabled)
+        ? visibleEntries.find((item) => item.id === highlightedEntry.id)
         : undefined;
+      if (highlighted?.disabled) {
+        return { preventDefault: true, stopPropagation: false, preventBaseUIHandler: true };
+      }
       const target = highlighted ?? visibleEntries.find((item) => !item.disabled);
       if (target) {
         this.handleSelect(target);
+        this.keepOpenOnItemPress = false;
         return { preventDefault: true, stopPropagation: false, preventBaseUIHandler: true };
       }
     }

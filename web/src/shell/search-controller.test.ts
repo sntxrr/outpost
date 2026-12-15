@@ -466,6 +466,41 @@ describe('SearchController', () => {
     expect(liveEnter).toEqual({ preventDefault: true, stopPropagation: false, preventBaseUIHandler: true });
     expect(runCreate2).toHaveBeenCalledTimes(1);
 
+    // Enter on a highlighted disabled item does not fall back to a different enabled item.
+    const runOther = vi.fn();
+    const disabledCreate: SearchEntry = { id: 'create-disabled', label: 'New note', kind: 'create', icon: Search, disabled: true, run: vi.fn() };
+    const enabledOther: SearchEntry = { id: 'create-enabled', label: 'New event', kind: 'create', icon: Search, run: runOther };
+    h.controller.handleFocusRequest({ scope: null, open: true });
+    h.controller.handleInputValueChange('create:new', 'input-change');
+    const disabledEnter = h.controller.handleKeyDown({
+      key: 'Enter', shiftKey: false, isComposing: false,
+      highlightedEntry: disabledCreate, operatorEntries: [], visibleEntries: [disabledCreate, enabledOther],
+    });
+    expect(disabledEnter).toEqual({ preventDefault: true, stopPropagation: false, preventBaseUIHandler: true });
+    expect(disabledCreate.run).not.toHaveBeenCalled();
+    expect(runOther).not.toHaveBeenCalled();
+
+    // Enter on an operator suggestion keeps the dropdown open without leaving keepOpenOnItemPress armed.
+    h.controller.handleFocusRequest({ scope: null, open: true });
+    h.controller.handleInputValueChange('is:un', 'input-change');
+    const unreadOp = h.controller.getSnapshot().operatorSuggestions.suggestions.find((s) => s.label === 'is:unread')!;
+    const unreadEntry: SearchEntry = {
+      id: unreadOp.id,
+      label: unreadOp.label,
+      kind: 'operator',
+      pillar: unreadOp.pillar,
+      icon: ListFilter,
+      operatorSuggestion: unreadOp,
+      run: () => {},
+    };
+    const opEnter = h.controller.handleKeyDown({
+      key: 'Enter', shiftKey: false, isComposing: false,
+      highlightedEntry: unreadEntry, operatorEntries: [unreadEntry], visibleEntries: [unreadEntry],
+    });
+    expect(opEnter).toEqual({ preventDefault: true, stopPropagation: false, preventBaseUIHandler: true });
+    expect(h.controller.getSnapshot().open).toBe(true);
+    expect(h.controller.handleOpenChange(false, 'item-press')).toEqual({ cancel: false });
+
     // Phone overlay open, desktop resize dismissal, and close button clearing active search.
     h.setPhone(true);
     h.controller.openPhoneSearch();
