@@ -17,8 +17,10 @@ type MailMessageActionRequest struct {
 	MessageIDs      []string `json:"message_ids,omitempty" maxItems:"500" doc:"Messages to act on (msg_...)."`
 	ConversationIDs []string `json:"conversation_ids,omitempty" maxItems:"500" doc:"Conversations to act on (thr_...). Moves and deletes take only the conversation's messages in folder_id or view; mark and flag take every copy; pin pins the newest message in scope and unpin clears every message."`
 	FolderID        string   `json:"folder_id,omitempty" maxLength:"64" doc:"The folder the User is looking at (mfl_...), which scopes conversation_ids."`
-	View            string   `json:"view,omitempty" enum:"all_inboxes,flagged,drafts,sent,all_mail,snoozed" doc:"The unified view the User is looking at when folder_id is empty, which scopes conversation_ids."`
-	DestinationID   string   `json:"destination_folder_id,omitempty" maxLength:"64" doc:"Target folder for move (mfl_...), in the same Mail Account as each message."`
+	View                 string   `json:"view,omitempty" enum:"all_inboxes,flagged,drafts,sent,all_mail,snoozed" doc:"The unified view the User is looking at when folder_id is empty, which scopes conversation_ids."`
+	DestinationID        string   `json:"destination_folder_id,omitempty" maxLength:"64" doc:"Target folder for move (mfl_...), in the same Mail Account as each message."`
+	IsUndo               bool     `json:"is_undo,omitempty" doc:"True when undoing a previous move; skips recording manual move history and removes the undone history entries."`
+	RevertMoveHistoryIDs []int64  `json:"revert_move_history_ids,omitempty" maxItems:"500" doc:"Move history entry IDs returned by the original move to delete when is_undo is true."`
 }
 
 type mailMessageActionInput struct {
@@ -44,12 +46,14 @@ func registerTriageRoutes(deps RouteDeps) {
 			return nil, err
 		}
 		res, err := svc.ActOnMessages(ctx, principal.WorkspaceID, principal.UserID, MessageActionParams{
-			Action:              in.Body.Action,
-			MessageIDs:          in.Body.MessageIDs,
-			ConversationIDs:     in.Body.ConversationIDs,
-			FolderID:            in.Body.FolderID,
-			View:                in.Body.View,
-			DestinationFolderID: in.Body.DestinationID,
+			Action:               in.Body.Action,
+			MessageIDs:           in.Body.MessageIDs,
+			ConversationIDs:      in.Body.ConversationIDs,
+			FolderID:             in.Body.FolderID,
+			View:                 in.Body.View,
+			DestinationFolderID:  in.Body.DestinationID,
+			IsUndo:               in.Body.IsUndo,
+			RevertMoveHistoryIDs: in.Body.RevertMoveHistoryIDs,
 		})
 		if err != nil {
 			return nil, mapTriageError(ctx, deps, err)

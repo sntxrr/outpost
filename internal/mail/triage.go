@@ -73,12 +73,15 @@ func folderRoleTitle(role string) string {
 
 // MessageActionParams names what to act on and how.
 type MessageActionParams struct {
-	Action              string
-	MessageIDs          []string
-	ConversationIDs     []string
-	FolderID            string
-	View                string
-	DestinationFolderID string
+	Action               string
+	MessageIDs           []string
+	ConversationIDs      []string
+	FolderID             string
+	View                 string
+	DestinationFolderID  string
+	IsUndo               bool
+	RevertMoveHistoryIDs []int64
+	SkipMoveHistory      bool
 }
 
 // MailMessageActionResult lists the messages an action changed.
@@ -89,10 +92,11 @@ type MailMessageActionResult struct {
 
 // MovedMessage records where a moved message was before the move.
 type MovedMessage struct {
-	MessageID    string `json:"message_id" doc:"The stored message (msg_...) that moved. It keeps this ID in its new folder."`
-	FromFolderID string `json:"from_folder_id" doc:"The folder (mfld_...) the message was in before the move."`
-	WasUnread    bool   `json:"was_unread" doc:"The message was unread before the move."`
-	WasFlagged   bool   `json:"was_flagged,omitempty" doc:"The message was flagged before the move."`
+	MessageID     string `json:"message_id" doc:"The stored message (msg_...) that moved. It keeps this ID in its new folder."`
+	FromFolderID  string `json:"from_folder_id" doc:"The folder (mfld_...) the message was in before the move."`
+	WasUnread     bool   `json:"was_unread" doc:"The message was unread before the move."`
+	WasFlagged    bool   `json:"was_flagged,omitempty" doc:"The message was flagged before the move."`
+	MoveHistoryID int64  `json:"move_history_id,omitempty" doc:"Recorded mail_move_history entry ID when this move was recorded as a manual move, passed back on Undo."`
 }
 
 // triageScope is the folder or unified view the User is looking at.
@@ -282,12 +286,13 @@ func (s *Service) ActOnMessages(ctx context.Context, workspaceID, userID string,
 }
 
 // noteMove remembers where a message was before this run moved it.
-func (r *triageRun) noteMove(m sqlcgen.MailMessage) {
+func (r *triageRun) noteMove(m sqlcgen.MailMessage, historyID int64) {
 	r.moved = append(r.moved, MovedMessage{
-		MessageID:    m.ID,
-		FromFolderID: m.FolderID,
-		WasUnread:    m.IsRead == 0,
-		WasFlagged:   m.IsFlagged != 0,
+		MessageID:     m.ID,
+		FromFolderID:  m.FolderID,
+		WasUnread:     m.IsRead == 0,
+		WasFlagged:    m.IsFlagged != 0,
+		MoveHistoryID: historyID,
 	})
 }
 
@@ -499,6 +504,9 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 	groups := map[string]*moveJobPayload{}
 	var order []string
 	var movedThreads []string
+	wantRecordHistory := p.Action == ActionMove && !p.IsUndo && !p.SkipMoveHistory
+	historyAccounts := map[string]bool{}
+	var undoneMessages []sqlcgen.MailMessage
 	for _, row := range rows {
 		m := row.m
 		if !row.explicit && !sc.holds(m, row.role) {
@@ -521,12 +529,22 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 			return ErrMessageMoving
 		}
 		markRead, clearFlag := filingFlagChanges(p.Action, dest.Role, prefs)
+		recordThisMove := wantRecordHistory && isRecordableMoveDestRole(dest.Role)
 		if local, err := r.localAccount(ctx, m.MailAccountID); err != nil || local != nil {
+			var moved bool
 			if err == nil {
-				err = r.moveLocal(ctx, m, dest, markRead, clearFlag)
+				moved, err = r.moveLocal(ctx, m, dest, markRead, clearFlag, recordThisMove)
 			}
 			if err != nil {
 				return err
+			}
+			if moved {
+				if recordThisMove {
+					historyAccounts[m.MailAccountID] = true
+				}
+				if p.IsUndo {
+					undoneMessages = append(undoneMessages, m)
+				}
 			}
 			if m.ThreadID != "" {
 				movedThreads = append(movedThreads, m.ThreadID)
@@ -558,7 +576,18 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 		if m.ThreadID != "" {
 			movedThreads = append(movedThreads, m.ThreadID)
 		}
-		r.noteMove(m)
+		var historyID int64
+		if recordThisMove {
+			historyID, err = recordManualMoveHistoryTx(ctx, r.q, r.ws, m, dest.ID, r.nowStr)
+			if err != nil {
+				return err
+			}
+			historyAccounts[m.MailAccountID] = true
+		}
+		if p.IsUndo {
+			undoneMessages = append(undoneMessages, m)
+		}
+		r.noteMove(m, historyID)
 		version, err := r.applyMoveLocalFlags(ctx, m, markRead, clearFlag)
 		if err != nil {
 			return err
@@ -585,9 +614,20 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 			Unflag:          clearFlag,
 			WasFlagged:      m.IsFlagged != 0,
 			Unseen:          r.unseen[m.ID],
+			MoveHistoryID:   historyID,
 		})
 		r.touch(m.MailAccountID, m.FolderID, dest.ID)
 		if err := r.record(ctx, m.ID, dest.ID, version, wsync.OpUpsert); err != nil {
+			return err
+		}
+	}
+	if p.IsUndo && len(undoneMessages) > 0 {
+		if err := revertMoveHistoryTx(ctx, r.q, r.ws, undoneMessages, p.RevertMoveHistoryIDs); err != nil {
+			return err
+		}
+	}
+	for _, acctID := range sortedKeys(historyAccounts) {
+		if err := pruneMoveHistoryForAccountTx(ctx, r.q, r.ws, acctID, r.s.clock.Now().UTC()); err != nil {
 			return err
 		}
 	}

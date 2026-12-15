@@ -2,7 +2,8 @@ import { useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
-import { mailFoldersKey, type MailView } from './api';
+import { mailFoldersKey, type MailFolder, type MailView } from './api';
+import { invalidateMoveSuggestions, recordCachedRecentMoveFolder } from './move-suggestions-api';
 import type { MovedMessage } from './undo';
 
 export type MailMessageAction = components['schemas']['MailMessageActionRequest']['action'];
@@ -74,6 +75,21 @@ export function useMailAction(userID: string) {
             ? { ...data, pages: data.pages.map((p) => ({ ...p, items: (p.items ?? []).filter((it) => !gone.has(it.id)) })) }
             : data,
         );
+      }
+    },
+    onSuccess: (result, req) => {
+      if (
+        req.action === 'move' &&
+        req.destinationFolderID &&
+        result.moved.some((m) => typeof m.move_history_id === 'number' && m.move_history_id > 0)
+      ) {
+        const destFolder = queryClient
+          .getQueryData<MailFolder[]>(mailFoldersKey(userID))
+          ?.find((f) => f.id === req.destinationFolderID);
+        if (destFolder) {
+          recordCachedRecentMoveFolder(queryClient, userID, destFolder.account_id, destFolder.id);
+        }
+        invalidateMoveSuggestions(queryClient, userID);
       }
     },
     onSettled: () => {
