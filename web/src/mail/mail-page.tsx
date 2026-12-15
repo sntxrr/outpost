@@ -10,10 +10,17 @@ import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { PillarBar, PillarBarLead, PillarLayout } from '../shell/pillar-frame';
 import { pillars } from '../shell/pillars';
 import { useAddToTasksController } from '../tasks/add-to-tasks';
-import { mailMessageKey, type MailMessageDetail } from './api';
+import { mailConversationKey, mailMessageKey, type MailMessageDetail } from './api';
 import { openDraft } from './compose/store';
 import { DraftsView } from './drafts/drafts-view';
 import type { FolderDialogState } from './folder-manage';
+import { FollowUpPickerDialog, type FollowUpControlHandle } from './follow-up-control';
+import {
+  newestEligibleSentMessageID,
+  type MailActiveFollowUp,
+  type MailFollowUp,
+} from './follow-ups-api';
+import { FollowUpsView } from './follow-ups-view';
 import { MailDialogs } from './mail-dialogs';
 import type { MailListSort } from './mail-list-groups';
 import { MailListPane } from './mail-list-pane';
@@ -87,9 +94,11 @@ export function MailPage({
     () =>
       openFolderID
         ? { kind: 'folder', id: openFolderID }
-        : restored !== undefined
-          ? restored.selection
-          : getSessionMailSelection(userID),
+        : phoneScreen === 'follow_ups'
+          ? { kind: 'follow_ups' }
+          : restored !== undefined
+            ? restored.selection
+            : getSessionMailSelection(userID),
   );
   const queryClient = useQueryClient();
   const mailTasks = useAddToTasksController(userID, null);
@@ -97,11 +106,17 @@ export function MailPage({
   const [folderDialog, setFolderDialog] = useState<FolderDialogState | null>(null);
   const [ruleDialog, setRuleDialog] = useState<{ key: number; initial: MailRuleInitialDraft } | null>(null);
   const [ruleRunPreview, setRuleRunPreview] = useState<MailRuleRunPreview | null>(null);
+  const [followUpDialogTarget, setFollowUpDialogTarget] = useState<{
+    messageID: string;
+    followUp?: MailActiveFollowUp | null;
+  } | null>(null);
   const [pendingPrintRowID, setPendingPrintRowID] = useState<string | null>(null);
   const ruleDialogSeqRef = useRef(0);
+  const followUpRowSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const listPaneRef = useRef<HTMLElement>(null);
   const conversationToggleReadRef = useRef<(() => void) | null>(null);
+  const followUpControlRef = useRef<FollowUpControlHandle | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -325,26 +340,69 @@ export function MailPage({
     shortcutBindings,
   });
 
+  function handleOpenFollowUpForRow(row: ListRow) {
+    if (row.id.startsWith('drf_')) return;
+    if (row.folderRole === 'trash' || row.folderRole === 'spam' || row.folderRole === 'drafts') return;
+    const seq = ++followUpRowSeqRef.current;
+    if (row.id.startsWith('thr_')) {
+      const folderRolesByID = new Map(view.folders.map((f) => [f.id, f.role ?? '']));
+      void queryClient
+        .fetchQuery({
+          queryKey: mailConversationKey(userID, row.id, view.includeTrash),
+          queryFn: async ({ signal }) =>
+            requireData(
+              await apiClient.GET('/api/v1/mail/conversations/{id}', {
+                signal,
+                params: {
+                  path: { id: row.id },
+                  query: view.includeTrash ? { include_trash: true } : undefined,
+                },
+              }),
+            ),
+        })
+        .then((conv) => {
+          if (!mountedRef.current || followUpRowSeqRef.current !== seq) return;
+          const sentMsgID = newestEligibleSentMessageID(conv.messages ?? [], folderRolesByID);
+          if (!sentMsgID) return;
+          setFollowUpDialogTarget({ messageID: sentMsgID, followUp: conv.follow_up ?? null });
+        })
+        .catch(() => undefined);
+      return;
+    }
+    const inSentScope =
+      row.folderRole === 'sent' ||
+      (!view.search.active &&
+        (view.selectedFolderRole === 'sent' ||
+          (view.selection.kind === 'unified' && view.selection.id === 'sent')));
+    if (!inSentScope) return;
+    setFollowUpDialogTarget({ messageID: row.messageID, followUp: null });
+  }
+
   const listKeyActive =
     view.accounts.length > 0 &&
     view.listInteractive &&
     folderDialog === null &&
     ruleDialog === null &&
     ruleRunPreview === null &&
+    followUpDialogTarget === null &&
     triage.moveRows === null &&
     triage.snoozeRows === null &&
     triage.confirmDelete === null &&
     !reading.sourceOpen;
 
+  const isReading = reading.selectedSummary !== null;
+
   useMailKeyboard({
     listKeyActive,
     shortcutsDisabled:
       outboxOpen ||
+      (view.followUpsOpen && !isReading) ||
       view.scheduledOpen ||
       view.draftsOpen ||
       folderDialog !== null ||
       ruleDialog !== null ||
       ruleRunPreview !== null ||
+      followUpDialogTarget !== null ||
       triage.moveRows !== null ||
       triage.snoozeRows !== null,
     listPaneRef,
@@ -353,12 +411,13 @@ export function MailPage({
     reading,
     triage,
     conversationToggleReadRef,
+    followUpControlRef,
+    onOpenFollowUpForRow: handleOpenFollowUpForRow,
     openRowFromList,
   });
 
   const routePhoneScreen: MailPhoneScreen | undefined =
     phoneScreen === 'mailboxes' || phoneScreen === 'message' ? phoneScreen : undefined;
-  const isReading = reading.selectedSummary !== null;
   const { screen, showPhoneScreen, leavePhoneScreen } = useMailPhoneScreen({
     phone,
     phoneScreen: routePhoneScreen,
@@ -367,33 +426,44 @@ export function MailPage({
     onCloseMessage: () => reading.closeReader(),
   });
 
-  // Direct deep-link to Mail Outbox (`/mail?view=outbox`), including when Mail
-  // is already mounted (e.g. clicking the Workspace Header Notification Bell).
+  // Direct deep-link to Mail Outbox (`/mail?view=outbox`) or Follow-ups
+  // (`/mail?view=follow_ups`), including when Mail is already mounted (e.g.
+  // Command Palette jump or Notification Bell).
   // Deferred clearing mirrors `pendingClearSearchRef`: when leaving the phone
   // Mailboxes overlay via `history.back()`, the pop can land on `?view=outbox`
-  // from before; we replace it with `undefined` instead of reopening Outbox.
-  const pendingClearOutboxParamRef = useRef(false);
+  // or `?view=follow_ups` from before; we replace it with `undefined` instead
+  // of reopening that view.
+  const pendingClearRouteViewRef = useRef(false);
   const lastRouteViewRef = useRef<MailRouteView | undefined>(undefined);
   useEffect(() => {
     const prev = lastRouteViewRef.current;
     lastRouteViewRef.current = phoneScreen;
-    if (pendingClearOutboxParamRef.current && routePhoneScreen !== 'mailboxes') {
-      pendingClearOutboxParamRef.current = false;
-      if (phoneScreen === 'outbox') onPhoneScreen(undefined, 'replace');
+    if (pendingClearRouteViewRef.current && routePhoneScreen !== 'mailboxes') {
+      pendingClearRouteViewRef.current = false;
+      if (phoneScreen === 'outbox' || phoneScreen === 'follow_ups') onPhoneScreen(undefined, 'replace');
       return;
     }
     if (phoneScreen === 'outbox' && prev !== 'outbox' && prev !== 'mailboxes' && prev !== 'message') {
       setOutboxOpen(true);
       reading.closeReader(true);
       if (filter.trim() !== '') setFilter('');
+      return;
     }
-  }, [phoneScreen, routePhoneScreen, filter, setFilter, reading, onPhoneScreen]);
+    if (phoneScreen === 'follow_ups' && prev !== 'follow_ups' && prev !== 'mailboxes' && prev !== 'message') {
+      const next: MailSelection = { kind: 'follow_ups' };
+      setOutboxOpen(false);
+      setSelection(next);
+      setSessionMailSelection(userID, next);
+      if (!openMessageID) reading.closeReader(true);
+      if (filter.trim() !== '') setFilter('');
+    }
+  }, [phoneScreen, routePhoneScreen, filter, setFilter, reading, onPhoneScreen, userID, openMessageID]);
 
-  // Searching replaces the Outbox view; drop `?view=outbox` so opening a phone
-  // search result (`?view=message`) and pressing Back returns to search results
-  // rather than reopening Outbox.
+  // Searching replaces the Outbox or Follow-ups view; drop `?view=outbox` /
+  // `?view=follow_ups` so opening a phone search result (`?view=message`) and
+  // pressing Back returns to search results rather than reopening that view.
   useEffect(() => {
-    if (view.search.active && phoneScreen === 'outbox') {
+    if (view.search.active && (phoneScreen === 'outbox' || phoneScreen === 'follow_ups')) {
       onPhoneScreen(undefined, 'replace');
     }
   }, [view.search.active, phoneScreen, onPhoneScreen]);
@@ -420,9 +490,9 @@ export function MailPage({
   function selectView(next: MailSelection) {
     clearActiveSearch();
     if (routePhoneScreen === 'mailboxes') {
-      pendingClearOutboxParamRef.current = true;
+      pendingClearRouteViewRef.current = true;
       leavePhoneScreen('mailboxes');
-    } else if (phoneScreen === 'outbox') {
+    } else if (phoneScreen === 'outbox' || (phoneScreen === 'follow_ups' && next.kind !== 'follow_ups')) {
       onPhoneScreen(undefined, 'replace');
     }
     setOutboxOpen(false);
@@ -433,9 +503,20 @@ export function MailPage({
 
   function selectOutbox() {
     clearActiveSearch();
-    pendingClearOutboxParamRef.current = false;
+    pendingClearRouteViewRef.current = false;
+    if (phoneScreen === 'follow_ups') onPhoneScreen(undefined, 'replace');
     leavePhoneScreen('mailboxes');
     setOutboxOpen(true);
+  }
+
+  function openFollowUpItem(item: MailFollowUp) {
+    const targetID =
+      view.grouping && item.thread_id
+        ? item.thread_id
+        : item.sent_message_id || item.thread_id;
+    if (!targetID) return;
+    reading.handleSelectMessage(targetID);
+    reading.setPinnedMessageID(targetID);
   }
 
   const mailboxesButton = (
@@ -534,29 +615,41 @@ export function MailPage({
               layout={readingLayout.layout}
               reading={isReading}
               list={
-                <MailListPane
-                  userID={userID}
-                  phone={phone}
-                  listPaneRef={listPaneRef}
-                  readerSolePane={readerSolePane}
-                  selecting={selecting}
-                  mailboxesButton={mailboxesButton}
-                  filter={filter}
-                  onFilterChange={setFilter}
-                  readingLayout={readingLayout}
-                  rowDensity={rowDensity}
-                  view={view}
-                  rowSelection={rowSelection}
-                  reading={reading}
-                  triage={triage}
-                  mailTasks={mailTasks}
-                  conversationToggleReadRef={conversationToggleReadRef}
-                  onOpenFolderDialog={setFolderDialog}
-                  onToggleSection={handleToggleSection}
-                  onToggleAllDateSections={handleToggleAllDateSections}
-                  onCreateRule={handleCreateRuleFromMessage}
-                  onPrintRow={handlePrintRow}
-                />
+                view.followUpsOpen ? (
+                  <FollowUpsView
+                    userID={userID}
+                    accounts={view.accounts}
+                    zone={view.zone}
+                    selectedTargetID={reading.selectedMessageID}
+                    onOpenItem={openFollowUpItem}
+                    mailboxes={mailboxesButton}
+                    lead={<PillarBarLead hideOnPhone />}
+                  />
+                ) : (
+                  <MailListPane
+                    userID={userID}
+                    phone={phone}
+                    listPaneRef={listPaneRef}
+                    readerSolePane={readerSolePane}
+                    selecting={selecting}
+                    mailboxesButton={mailboxesButton}
+                    filter={filter}
+                    onFilterChange={setFilter}
+                    readingLayout={readingLayout}
+                    rowDensity={rowDensity}
+                    view={view}
+                    rowSelection={rowSelection}
+                    reading={reading}
+                    triage={triage}
+                    mailTasks={mailTasks}
+                    conversationToggleReadRef={conversationToggleReadRef}
+                    onOpenFolderDialog={setFolderDialog}
+                    onToggleSection={handleToggleSection}
+                    onToggleAllDateSections={handleToggleAllDateSections}
+                    onCreateRule={handleCreateRuleFromMessage}
+                    onPrintRow={handlePrintRow}
+                  />
+                )
               }
               reader={
                 <MailReadingPane
@@ -568,6 +661,7 @@ export function MailPage({
                   shortcutBindings={shortcutBindings}
                   mailTasks={mailTasks}
                   conversationToggleReadRef={conversationToggleReadRef}
+                  followUpControlRef={followUpControlRef}
                   view={view}
                   reading={reading}
                   triage={triage}
@@ -600,6 +694,15 @@ export function MailPage({
           reading.closeReader();
         }}
       />
+      {followUpDialogTarget && (
+        <FollowUpPickerDialog
+          userID={userID}
+          messageID={followUpDialogTarget.messageID}
+          initialFollowUp={followUpDialogTarget.followUp}
+          zone={view.zone}
+          onClose={() => setFollowUpDialogTarget(null)}
+        />
+      )}
     </PillarLayout>
   );
 }

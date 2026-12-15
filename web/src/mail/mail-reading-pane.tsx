@@ -1,5 +1,5 @@
 import { ListPlus, Mail, Plus } from 'lucide-react';
-import { useEffect, type MutableRefObject } from 'react';
+import { useEffect, useMemo, type MutableRefObject } from 'react';
 import { MenuItem } from '../components/ui/menu';
 import { PillarBar, PillarBarLead } from '../shell/pillar-frame';
 import { AddToTasksMenu, type AddToTasksTarget, type useAddToTasksController } from '../tasks/add-to-tasks';
@@ -10,8 +10,11 @@ import { MailAttachments } from './attachments';
 import { MailBackButton } from './back-button';
 import { InlineReply, MessageReplyButtons, ReplyShortcuts, type ReplySource } from './compose/reply';
 import { ConversationReader, ThreadDraftCards } from './conversation-reader';
+import { MailFollowUpControl, type FollowUpControlHandle } from './follow-up-control';
+import { isSentMessageEligibleForFollowUp } from './follow-ups-api';
 import { senderInitial } from './format';
 import { MailHTMLBody } from './html-body';
+import { useMailIdentities } from './identities';
 import { messageRow } from './mail-list-rows';
 import { MessageRecipients, MessageSender } from './message-header';
 import type { CreateRuleFromMessageRequest } from './rule-prefill';
@@ -31,6 +34,7 @@ interface MailReadingPaneProps {
   shortcutBindings: ShortcutBindings;
   mailTasks: ReturnType<typeof useAddToTasksController>;
   conversationToggleReadRef: MutableRefObject<(() => void) | null>;
+  followUpControlRef: MutableRefObject<FollowUpControlHandle | null>;
   view: MailViewData;
   reading: MailReadingController;
   triage: MailTriageController;
@@ -48,6 +52,7 @@ export function MailReadingPane({
   shortcutBindings,
   mailTasks,
   conversationToggleReadRef,
+  followUpControlRef,
   view,
   reading,
   triage,
@@ -69,7 +74,26 @@ export function MailReadingPane({
   } = reading;
   const { selectedRow, readerActions, mailActionPending } = triage;
   const addMailToCalendar = useAddMailToCalendar();
+  const identities = useMailIdentities(userID).data;
+  const ownAddresses = useMemo(() => {
+    const own = new Set<string>();
+    for (const account of view.accounts) if (account.email) own.add(account.email.trim().toLowerCase());
+    for (const identity of identities ?? []) if (identity.email) own.add(identity.email.trim().toLowerCase());
+    return own;
+  }, [view.accounts, identities]);
   const activeAccount = activeMessage ? accountsByID.get(activeMessage.account_id) : undefined;
+  const activeFolderRole = activeMessage
+    ? (view.folders.find((f) => f.id === activeMessage.folder_id)?.role ?? '')
+    : undefined;
+  const canFollowUpActiveMessage = Boolean(
+    activeMessage &&
+      isSentMessageEligibleForFollowUp({
+        isDraft: activeMessage.is_draft,
+        folderRole: activeFolderRole,
+        fromAddress: activeMessage.from?.address,
+        ownAddresses,
+      }),
+  );
   const flatDraftThreadID =
     !readingConversation &&
     activeMessage &&
@@ -134,7 +158,11 @@ export function MailReadingPane({
           markReadDelay={markReadDelay}
           readArmed={readArmed}
           accountsByID={accountsByID}
+          folders={view.folders}
+          zone={view.zone}
           showAccount={showMultipleAccounts}
+          followUpShortcut={shortcutBindings['mail.followUp']}
+          followUpControlRef={followUpControlRef}
           backTo={backTo}
           lead={readerSolePane && !selecting ? <PillarBarLead hideOnPhone /> : undefined}
           barReplaced={readerBarReplaced}
@@ -326,7 +354,19 @@ export function MailReadingPane({
                       trailing={<MailUnsubscribeControl userID={userID} message={activeMessage} />}
                     />
                   </div>
-                  <MessageReplyButtons userID={userID} threadID={selectedSummary.id} message={activeMessage} />
+                  <div className="mail-message-head-actions">
+                    {canFollowUpActiveMessage && (
+                      <MailFollowUpControl
+                        ref={followUpControlRef}
+                        userID={userID}
+                        messageID={activeMessage.id}
+                        followUp={activeMessage.follow_up ?? null}
+                        zone={view.zone}
+                        shortcut={shortcutBindings['mail.followUp']}
+                      />
+                    )}
+                    <MessageReplyButtons userID={userID} threadID={selectedSummary.id} message={activeMessage} />
+                  </div>
                 </div>
                 {!activeMessage.is_draft && (
                   <LinkedTasksList

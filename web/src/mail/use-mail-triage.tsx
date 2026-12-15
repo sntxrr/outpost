@@ -66,7 +66,7 @@ export function useMailTriage({
   shortcutBindings,
 }: UseMailTriageOptions) {
   // Triage: shared selection controller, the actions this folder or view offers, and the action runner.
-  const actionScopeRole = searchActive || selection.kind === 'scheduled'
+  const actionScopeRole = searchActive || selection.kind === 'scheduled' || selection.kind === 'follow_ups'
     ? undefined
     : selection.kind === 'folder'
       ? (selectedFolderRole ?? '')
@@ -392,9 +392,11 @@ export function useMailTriage({
       fromUnifiedView: !searchActive
         ? selection.kind === 'scheduled'
           ? 'scheduled'
-          : selection.kind === 'unified'
-            ? selection.id
-            : undefined
+          : selection.kind === 'follow_ups'
+            ? 'follow_ups'
+            : selection.kind === 'unified'
+              ? selection.id
+              : undefined
         : undefined,
       fromSearch: searchActive,
       allowedActions: allowedActionsForDrag(rows),

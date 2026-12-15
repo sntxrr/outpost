@@ -16,6 +16,7 @@ import { Combobox } from '@base-ui/react/combobox';
 import { keepPreviousData, skipToken, useQueries, useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate, useParams } from '@tanstack/react-router';
 import {
+  AlarmClock,
   ArrowLeft,
   ArrowUpRight,
   Clock,
@@ -360,6 +361,19 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
       appPrefixes: PILLAR_APP_PREFIXES[targetPath] ?? [title.toLowerCase()],
       run: () => runAction(action),
     }));
+    if (searchablePillars.includes('mail')) {
+      items.push({
+        id: 'mail-follow-ups',
+        label: 'Follow-ups',
+        path: 'Email',
+        icon: AlarmClock,
+        kind: 'navigation',
+        pillar: 'mail',
+        keywords: 'follow-ups followups follow up reminders mail email waiting due',
+        searchOnly: true,
+        run: () => { void navigate({ to: '/mail', search: { view: 'follow_ups' } }); },
+      });
+    }
     items.push({
       id: 'settings',
       label: 'User Settings',
@@ -403,7 +417,7 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
       });
     }
     return items;
-  }, [navigate, runAction, user.is_admin]);
+  }, [navigate, runAction, searchablePillars, user.is_admin]);
 
   const commandEntries = useMemo<SearchEntry[]>(() => {
     const items: SearchEntry[] = [];

@@ -87,7 +87,7 @@ export function shouldGroupMailList(options: {
 }): boolean {
   const { searchActive, outboxOpen, selection, selectedFolderRole } = options;
   if (searchActive || outboxOpen) return false;
-  if (selection.kind === 'scheduled') return false;
+  if (selection.kind === 'scheduled' || selection.kind === 'follow_ups') return false;
   if (selection.kind === 'unified' && selection.id === 'drafts') return false;
   if (selection.kind === 'folder' && selectedFolderRole === 'drafts') return false;
   return true;

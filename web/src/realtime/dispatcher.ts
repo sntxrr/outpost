@@ -2,6 +2,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
+import { applyMailFollowUpCounts, invalidateFollowUpQueries } from '../mail/follow-ups-api';
 import { mailRuleRunsKey } from '../mail/rule-runs-query';
 import {
   mailMessageDetailPrefixKey,
@@ -114,6 +115,11 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
           context.userID,
           typeof payload.resource_id === 'string' ? payload.resource_id : undefined,
         );
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_follow_up') {
+        invalidateFollowUpQueries(context.queryClient, context.userID);
+        requestOSSweep(context.userID, ['mail']);
         return;
       }
       context.queueMailRefresh();
@@ -469,16 +475,21 @@ export function createWorkspaceEventDispatcher(
 
     function handleMailCountsUpdated(data: string) {
       const update = parseJSONObject(data);
-      if (!update || !Array.isArray(update.folders)) return;
-      try {
-        queryClient.setQueryData<MailFolder[]>(mailFoldersKey(userID), (folders) =>
-          applyMailCounts(
-            folders,
-            update as Parameters<typeof applyMailCounts>[1],
-          ),
-        );
-      } catch {
-        // The next folder refetch carries the counts.
+      if (!update) return;
+      const folders = Array.isArray(update.folders) ? update.folders : null;
+      const hasFollowUps = applyMailFollowUpCounts(queryClient, userID, update.follow_ups);
+      if (!folders && !hasFollowUps) return;
+      if (folders && folders.length > 0) {
+        try {
+          queryClient.setQueryData<MailFolder[]>(mailFoldersKey(userID), (folders) =>
+            applyMailCounts(
+              folders,
+              update as Parameters<typeof applyMailCounts>[1],
+            ),
+          );
+        } catch {
+          // The next folder refetch carries the counts.
+        }
       }
       requestOSSweep(userID, ['mail']);
     }
