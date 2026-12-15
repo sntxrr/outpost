@@ -1,0 +1,217 @@
+@reference "../styles.css";
+
+@layer components.mail {
+  dialog.mail-vips-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.mail-vips-dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .mail-vips-dialog[open] {
+    inline-size: min(32rem, calc(100vw - 1.5rem));
+    max-block-size: min(40rem, calc(100dvh - 2rem));
+    display: grid;
+    grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+    gap: 0.75rem;
+  }
+
+  .mail-vips-head {
+    @apply flex items-center justify-between gap-2;
+  }
+
+  .mail-vips-head h2 {
+    @apply flex items-center gap-2 text-base font-semibold tracking-tight;
+    margin: 0;
+  }
+
+  .mail-vips-head-icon {
+    color: var(--accent-text);
+  }
+
+  .mail-vips-help {
+    @apply text-sm;
+    margin: 0;
+    color: var(--text-secondary);
+  }
+
+  .mail-vips-add-form {
+    @apply relative grid gap-2;
+  }
+
+  .mail-vips-input-row {
+    @apply flex items-center gap-2;
+  }
+
+  .mail-vips-combobox-wrap {
+    @apply relative min-w-0 flex-1;
+  }
+
+  .mail-vips-input {
+    @apply min-h-9 w-full rounded-md px-3 text-sm;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-strong, var(--border));
+    color: var(--text-primary);
+  }
+
+  .mail-vips-input:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+
+  .mail-vips-suggestions {
+    @apply absolute inset-x-0 z-20 mt-1 grid gap-0.5 overflow-auto rounded-lg p-1;
+    inset-block-start: 100%;
+    max-block-size: 14rem;
+    margin: 0.25rem 0 0;
+    list-style: none;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong, var(--border));
+    box-shadow: var(--shadow-sheet);
+  }
+
+  .mail-vips-suggestion {
+    @apply flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-sm;
+    color: var(--text-primary);
+  }
+
+  .mail-vips-suggestion[aria-selected="true"] {
+    background: var(--selection-bg);
+    color: var(--accent-text);
+  }
+
+  .mail-vips-suggestion-icon {
+    @apply shrink-0;
+    color: var(--text-muted);
+  }
+
+  .mail-vips-suggestion[aria-selected="true"] .mail-vips-suggestion-icon {
+    color: currentColor;
+  }
+
+  .mail-vips-suggestion-text {
+    @apply grid min-w-0 flex-1;
+  }
+
+  .mail-vips-suggestion-name {
+    @apply truncate font-medium;
+  }
+
+  .mail-vips-suggestion-address {
+    @apply truncate text-xs;
+    color: var(--text-secondary);
+  }
+
+  .mail-vips-suggestion[aria-selected="true"] .mail-vips-suggestion-address {
+    color: currentColor;
+    opacity: 0.85;
+  }
+
+  .mail-vips-suggestion-source {
+    @apply shrink-0 text-xs;
+    color: var(--text-muted);
+  }
+
+  .mail-vips-list-wrap {
+    @apply min-h-0 overflow-y-auto;
+  }
+
+  .mail-vips-list {
+    @apply grid gap-1.5;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .mail-vip-row {
+    @apply flex items-center gap-2.5 rounded-lg px-3 py-2;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .mail-vip-row-icon {
+    @apply grid size-7 shrink-0 place-items-center rounded-md;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .mail-vip-row-body {
+    @apply grid min-w-0 flex-1 gap-0.5;
+  }
+
+  .mail-vip-row-title-line {
+    @apply flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5;
+  }
+
+  .mail-vip-row-name {
+    @apply truncate text-sm font-medium;
+    color: var(--text-primary);
+  }
+
+  .mail-vip-row-meta {
+    @apply truncate text-xs;
+    color: var(--text-muted);
+  }
+
+  .mail-vip-row-emails {
+    @apply truncate text-xs;
+    color: var(--text-secondary);
+  }
+
+  .mail-vips-empty {
+    @apply rounded-lg px-3.5 py-4 text-sm;
+    margin: 0;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .mail-vips-foot {
+    @apply flex items-center justify-end gap-2 pt-1;
+  }
+
+  :root[data-surface="flat"] .mail-vips-dialog[open],
+  :root[data-surface="flat"] .mail-vips-suggestions,
+  :root[data-surface="flat"] .mail-vip-row,
+  :root[data-surface="flat"] .mail-vips-empty {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+  }
+
+  :root[data-surface="hybrid"] .mail-vip-row,
+  :root[data-surface="hybrid"] .mail-vips-empty {
+    background: var(--bg-canvas);
+  }
+
+  @media (width < 480px) {
+    .mail-vips-input-row {
+      @apply flex-col items-stretch;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .mail-vips-input {
+      min-block-size: var(--control-size);
+    }
+
+    .mail-vips-suggestion {
+      min-block-size: var(--control-size);
+    }
+  }
+
+  @media (forced-colors: active) {
+    .mail-vips-suggestions,
+    .mail-vip-row,
+    .mail-vips-empty {
+      border: 1px solid CanvasText;
+    }
+
+    .mail-vips-suggestion[aria-selected="true"] {
+      background: Highlight;
+      color: HighlightText;
+    }
+  }
+}

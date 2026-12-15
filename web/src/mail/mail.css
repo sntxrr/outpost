@@ -560,6 +560,12 @@
     @apply flex min-w-0 items-baseline;
   }
 
+  .mail-vip-indicator {
+    @apply me-1 shrink-0 self-center;
+    color: var(--accent-text);
+    opacity: 0.85;
+  }
+
   .mail-row-senders {
     @apply min-w-0 truncate;
   }
@@ -1680,7 +1686,39 @@
     border-block-end-color: var(--border-strong);
   }
 
+  .mail-vip-header-manage {
+    @apply ms-auto inline-flex min-h-7 shrink-0 items-center gap-1.5 px-2.5 py-0.5 text-xs font-medium;
+  }
+
+  .mail-vip-empty .empty-state {
+    @apply grid justify-items-center gap-2 text-center;
+    max-inline-size: 22rem;
+  }
+
+  .mail-vip-empty h3 {
+    @apply text-sm font-semibold;
+    margin: 0;
+    color: var(--text-primary);
+  }
+
+  .mail-vip-empty p {
+    @apply text-xs;
+    margin: 0;
+    color: var(--text-secondary);
+  }
+
+  @media (forced-colors: active) {
+    .mail-vip-indicator {
+      color: Highlight;
+      opacity: 1;
+    }
+  }
+
   @media (pointer: coarse) {
+    .mail-vip-header-manage {
+      min-block-size: var(--control-size);
+    }
+
     .mail-views-toggle {
       min-block-size: var(--control-size);
     }

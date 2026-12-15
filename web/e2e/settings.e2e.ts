@@ -1182,8 +1182,11 @@ test.describe('Settings at desktop size', () => {
 
     await setAppearance('inset', 'light');
     await page.goto('/settings/mail#unsubscribed-lists');
+    const html = page.locator('html');
     const unsubDisclosure = page.getByTestId('mail-unsubscribed-lists');
     const remoteDisclosure = page.getByTestId('mail-remote-senders');
+    await expect(html).toHaveAttribute('data-surface', 'inset');
+    await expect(html).toHaveAttribute('data-mode', 'light');
     await expect(unsubDisclosure).toHaveAttribute('open', '');
     await expect(remoteDisclosure).not.toHaveAttribute('open', /.*/);
     const insetLight = await readDisclosureMetrics();
@@ -1194,6 +1197,8 @@ test.describe('Settings at desktop size', () => {
 
     await setAppearance('hybrid', 'dark');
     await page.reload();
+    await expect(html).toHaveAttribute('data-surface', 'hybrid');
+    await expect(html).toHaveAttribute('data-mode', 'dark');
     await expect(unsubDisclosure).toHaveAttribute('open', '');
     const hybridDark = await readDisclosureMetrics();
     expect(hybridDark.surface).toBe('hybrid');
@@ -1204,6 +1209,8 @@ test.describe('Settings at desktop size', () => {
 
     await setAppearance('flat', 'light');
     await page.reload();
+    await expect(html).toHaveAttribute('data-surface', 'flat');
+    await expect(html).toHaveAttribute('data-mode', 'light');
     await expect(unsubDisclosure).toHaveAttribute('open', '');
     const flatLight = await readDisclosureMetrics();
     expect(flatLight.surface).toBe('flat');
@@ -1233,7 +1240,7 @@ test.describe('Settings at desktop size', () => {
       'Default email handler',
     ]);
 
-    // Ctrl+K Settings search finds Mail views and lands on #mail-views with focus on the first switch.
+    // Ctrl+K Settings search finds Mail views and lands on #mail-views with focus on the first switch (VIP).
     await page.goto('/settings/profile');
     await expect(page.getByTestId('profile-settings')).toBeVisible();
     await page.keyboard.press('Control+k');
@@ -1244,13 +1251,33 @@ test.describe('Settings at desktop size', () => {
     await expect(page).toHaveURL(`${origin}/settings/mail#mail-views`);
     const mailViewsSection = page.getByTestId('mail-views-settings');
     await expect(mailViewsSection).toBeVisible();
+    const vipSwitch = mailViewsSection.getByRole('switch', { name: 'VIP' });
     const invitesSwitch = mailViewsSection.getByRole('switch', { name: 'Invites' });
     const notificationsSwitch = mailViewsSection.getByRole('switch', { name: 'Notifications' });
     const newslettersSwitch = mailViewsSection.getByRole('switch', { name: 'Newsletters' });
-    await expect(invitesSwitch).toBeFocused();
+    await expect(vipSwitch).toBeFocused();
+    await expect(vipSwitch).toBeChecked();
     await expect(invitesSwitch).toBeChecked();
     await expect(notificationsSwitch).toBeChecked();
     await expect(newslettersSwitch).toBeChecked();
+
+    // Ctrl+K Settings search also finds Manage VIPs (#mail-vips) and opens the shared Manage VIPs dialog.
+    await page.keyboard.press('Control+k');
+    await searchInput.fill('manage vips');
+    await dropdown.getByRole('option', { name: /Manage VIPs/ }).click();
+    await expect(page).toHaveURL(`${origin}/settings/mail#mail-vips`);
+    const manageVIPsBtn = mailViewsSection.getByTestId('settings-manage-vips-button');
+    await expect(manageVIPsBtn).toBeFocused();
+    await manageVIPsBtn.click();
+    const vipDialog = page.getByTestId('mail-vips-dialog');
+    await expect(vipDialog).toBeVisible();
+    await vipDialog.getByTestId('mail-vips-input').fill('mentor@example.org');
+    await vipDialog.getByTestId('mail-vips-add-button').click();
+    await expect(vipDialog.getByTestId('mail-vip-row')).toHaveCount(1);
+    await expect(vipDialog.getByTestId('mail-vip-row')).toContainText('mentor@example.org');
+    await vipDialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(vipDialog).toBeHidden();
+    await expect(mailViewsSection.locator('#mail-vips')).toContainText('1 VIP sender');
 
     // Toggling Newsletters off persists to mail_hidden_views and survives reload.
     const patchHide = page.waitForResponse(

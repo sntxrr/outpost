@@ -323,12 +323,18 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 				s.publishFollowUpCounts(ctx, workspaceID, accountID)
 			})
 		}
-		if hasViews, verr := q.AccountHasAnyMailViewMemberships(ctx, sqlcgen.AccountHasAnyMailViewMembershipsParams{
+		hasViews, verr := q.AccountHasAnyMailViewMemberships(ctx, sqlcgen.AccountHasAnyMailViewMembershipsParams{
 			WorkspaceID:   workspaceID,
 			MailAccountID: accountID,
-		}); verr != nil {
+		})
+		if verr != nil {
 			return verr
-		} else if hasViews != 0 {
+		}
+		_, vipEmails, _, vipErr := resolveWorkspaceVIPsTx(ctx, q, workspaceID)
+		if vipErr != nil {
+			return vipErr
+		}
+		if hasViews != 0 || len(vipEmails) > 0 {
 			db.AfterCommit(ctx, func() {
 				s.publishViewCounts(ctx, workspaceID, accountID)
 			})

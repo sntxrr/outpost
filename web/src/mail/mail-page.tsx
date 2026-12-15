@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation } from '@tanstack/react-router';
 import { ChevronLeft, Mail } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import { useSelectionController } from '../components/selection';
@@ -49,6 +49,8 @@ import { useMailReading } from './use-mail-reading';
 import { useMailTriage } from './use-mail-triage';
 import { useMailViewData } from './use-mail-view-data';
 import { isMailViewOverrideTarget } from './views-api';
+import { useMailIdentities } from './identities';
+import { isAddressVIP, resolveVIPTargetAddresses, useToggleMailVIP } from './vips-api';
 import './mail.css';
 
 const mailPillar = pillars.find(({ path }) => path === '/mail')!;
@@ -115,6 +117,7 @@ export function MailPage({
     () => !openFolderID && !openMailViewID && (phoneScreen === 'outbox' || (restored?.outboxOpen ?? false)),
   );
   const [folderDialog, setFolderDialog] = useState<FolderDialogState | null>(null);
+  const [manageVIPsOpen, setManageVIPsOpen] = useState(false);
   const [ruleDialog, setRuleDialog] = useState<{ key: number; initial: MailRuleInitialDraft } | null>(null);
   const [ruleRunPreview, setRuleRunPreview] = useState<MailRuleRunPreview | null>(null);
   const [followUpDialogTarget, setFollowUpDialogTarget] = useState<{
@@ -139,6 +142,14 @@ export function MailPage({
   const readingLayout = useMailLayout(userID);
   const rowDensity = useMailDensity(userID);
   const view = useMailViewData({ userID, pickedSelection, filter, outboxOpen, sort });
+  const identities = useMailIdentities(userID).data;
+  const ownAddresses = useMemo(() => {
+    const own = new Set<string>();
+    for (const account of view.accounts) if (account.email) own.add(account.email.trim().toLowerCase());
+    for (const identity of identities ?? []) if (identity.email) own.add(identity.email.trim().toLowerCase());
+    return own;
+  }, [view.accounts, identities]);
+  const toggleVIP = useToggleMailVIP(userID);
 
   const reading = useMailReading({
     userID,
@@ -412,6 +423,7 @@ export function MailPage({
     view.accounts.length > 0 &&
     view.listInteractive &&
     folderDialog === null &&
+    !manageVIPsOpen &&
     ruleDialog === null &&
     ruleRunPreview === null &&
     followUpDialogTarget === null &&
@@ -431,6 +443,7 @@ export function MailPage({
       view.scheduledOpen ||
       view.draftsOpen ||
       folderDialog !== null ||
+      manageVIPsOpen ||
       ruleDialog !== null ||
       ruleRunPreview !== null ||
       followUpDialogTarget !== null ||
@@ -560,6 +573,13 @@ export function MailPage({
   const readerSolePane = readingLayout.layout === 'list' && isReading;
   const readerBarReplaced = selecting && readingLayout.layout === 'right_split' && !phone;
 
+  const bulkVIPTargets = useMemo(
+    () => resolveVIPTargetAddresses(selectedRows, triage.actionScopeRole, ownAddresses, view.vipEmailSet),
+    [selectedRows, triage.actionScopeRole, ownAddresses, view.vipEmailSet],
+  );
+  const bulkAllVIP =
+    bulkVIPTargets.length > 0 && bulkVIPTargets.every((addr) => isAddressVIP(view.vipEmailSet, addr));
+
   return (
     <PillarLayout
       pillar={mailPillar}
@@ -635,7 +655,7 @@ export function MailPage({
                 pinned={selectedRows.every((row) => row.isPinned)}
                 flagged={selectedRows.every((row) => row.isFlagged)}
                 unread={selectedRows.some((row) => !row.isRead)}
-                pending={triage.mailActionPending}
+                pending={triage.mailActionPending || toggleVIP.isPending}
                 shortcuts={shortcutBindings}
                 onAction={(action) => triage.runAction(action, selectedRows, triage.bulkActions)}
                 onClear={rowSelection.clear}
@@ -646,6 +666,18 @@ export function MailPage({
                     : undefined
                 }
                 mailViewsPlacement="inline"
+                vipAction={
+                  bulkVIPTargets.length > 0
+                    ? {
+                        isVIP: bulkAllVIP,
+                        onToggle: () => {
+                          toggleVIP.mutate({ addresses: bulkVIPTargets, remove: bulkAllVIP });
+                          rowSelection.clear();
+                        },
+                      }
+                    : undefined
+                }
+                vipPlacement="inline"
                 removeFromView={
                   !view.search.active &&
                   view.activeMailView &&
@@ -697,6 +729,8 @@ export function MailPage({
                     onToggleAllDateSections={handleToggleAllDateSections}
                     onCreateRule={handleCreateRuleFromMessage}
                     onPrintRow={handlePrintRow}
+                    onOpenManageVIPs={() => setManageVIPsOpen(true)}
+                    ownAddresses={ownAddresses}
                   />
                 )
               }
@@ -732,6 +766,8 @@ export function MailPage({
         taskPickerDialog={mailTasks.pickerDialog}
         folderDialog={folderDialog}
         onCloseFolderDialog={() => setFolderDialog(null)}
+        manageVIPsOpen={manageVIPsOpen}
+        onCloseManageVIPs={() => setManageVIPsOpen(false)}
         ruleDialog={ruleDialog}
         onCloseRuleDialog={() => setRuleDialog(null)}
         ruleRunPreview={ruleRunPreview}

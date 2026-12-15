@@ -43,6 +43,8 @@ export interface MailContextMenuActions {
   allowed: ReadonlySet<MailMessageAction>;
   canSnooze: boolean;
   canEditViews: boolean;
+  canToggleVIP?: boolean;
+  allVIP?: boolean;
   currentMailViewName?: string;
   pending: boolean;
   onReply: () => void;
@@ -56,6 +58,7 @@ export interface MailContextMenuActions {
   onSnooze: () => void;
   onMove: () => void;
   onEditViews: () => void;
+  onToggleVIP?: () => void;
   onRemoveFromCurrentView?: () => void;
   onAddToTasksNew: () => void;
   onAddToTasksExisting: () => void;
@@ -162,6 +165,14 @@ export const mailMessageContextActions = defineContextMenuActions<MailContextMen
     visible: ({ target }) => target.canEditViews,
     disabled: ({ target }) => target.pending,
     onSelect: ({ target }) => target.onEditViews(),
+  },
+  {
+    id: 'vip',
+    label: ({ target }) => (target.allVIP ? 'Remove from VIP' : 'Mark as VIP'),
+    scope: 'batch',
+    visible: ({ target }) => Boolean(target.canToggleVIP && target.onToggleVIP),
+    disabled: ({ target }) => target.pending,
+    onSelect: ({ target }) => target.onToggleVIP?.(),
   },
   {
     id: 'remove-from-view',

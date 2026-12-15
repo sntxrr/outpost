@@ -12,6 +12,7 @@ import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
 import { MailViewsPickerDialog } from './views-picker';
+import { ManageVIPsDialog } from './vips-dialog';
 
 const MailRuleDialog = lazy(() =>
   import('./rule-dialog').then((mod) => ({ default: mod.MailRuleDialog })),
@@ -29,6 +30,8 @@ interface MailDialogsProps {
   taskPickerDialog: ReactNode;
   folderDialog: FolderDialogState | null;
   onCloseFolderDialog: () => void;
+  manageVIPsOpen: boolean;
+  onCloseManageVIPs: () => void;
   ruleDialog: { key: number; initial: MailRuleInitialDraft } | null;
   onCloseRuleDialog: () => void;
   ruleRunPreview: MailRuleRunPreview | null;
@@ -46,6 +49,8 @@ export function MailDialogs({
   taskPickerDialog,
   folderDialog,
   onCloseFolderDialog,
+  manageVIPsOpen,
+  onCloseManageVIPs,
   ruleDialog,
   onCloseRuleDialog,
   ruleRunPreview,
@@ -128,6 +133,12 @@ export function MailDialogs({
           includeTrash={includeTrash}
           onApply={(targetView, action) => triage.runMailViewOverride(targetView, action, viewsPickerRows)}
           onClose={() => triage.setViewsPickerRows(null)}
+        />
+      )}
+      {manageVIPsOpen && (
+        <ManageVIPsDialog
+          userID={userID}
+          onClose={onCloseManageVIPs}
         />
       )}
       {snoozeRows && (

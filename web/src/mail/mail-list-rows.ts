@@ -13,6 +13,8 @@ export interface ListRow {
   canMoveToInbox?: boolean;
   senders: string;
   senderAddresses: string;
+  /** Distinct normalized lowercase sender email addresses represented by this row. */
+  senderEmails: string[];
   primarySender: MailAddress | null;
   subject: string;
   snippet: string;
@@ -55,12 +57,18 @@ export function sharedFolderRole(rows: ListRow[]): string | undefined {
 
 export function conversationRow(c: MailConversationSummary): ListRow {
   const people = c.participants?.length ? c.participants : c.from ? [c.from] : [];
+  const emailSet = new Set<string>();
+  if (c.from?.address) emailSet.add(c.from.address.trim().toLowerCase());
+  for (const p of people) {
+    if (p.address) emailSet.add(p.address.trim().toLowerCase());
+  }
   return {
     id: c.id,
     messageID: c.latest_message_id,
     accountID: c.account_id,
     senders: people.length ? people.map((p) => formatAddressDisplay(p)).join(', ') : formatAddressDisplay(null),
     senderAddresses: people.map((p) => p.address ?? '').join(' '),
+    senderEmails: [...emailSet],
     primarySender: c.from ?? people[0] ?? null,
     subject: c.subject,
     snippet: c.snippet,
@@ -88,12 +96,14 @@ export function rowNoun(rows: readonly Pick<ListRow, 'id'>[]): string {
 }
 
 export function messageRow(m: MailMessageSummary): ListRow {
+  const fromEmail = m.from?.address?.trim().toLowerCase() ?? '';
   return {
     id: m.id,
     messageID: m.id,
     accountID: m.account_id,
     senders: formatAddressDisplay(m.from),
     senderAddresses: m.from?.address ?? '',
+    senderEmails: fromEmail ? [fromEmail] : [],
     primarySender: m.from ?? null,
     subject: m.subject,
     snippet: m.snippet,

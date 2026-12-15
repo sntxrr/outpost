@@ -25,6 +25,11 @@ import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
 import { isMailViewOverrideTarget } from './views-api';
+import {
+  isAddressVIP,
+  resolveReadingPaneVIPAddress,
+  useToggleMailVIP,
+} from './vips-api';
 
 interface MailReadingPaneProps {
   userID: string;
@@ -75,6 +80,7 @@ export function MailReadingPane({
   } = reading;
   const { selectedRow, readerActions, mailActionPending } = triage;
   const addMailToCalendar = useAddMailToCalendar();
+  const toggleVIP = useToggleMailVIP(userID);
   const identities = useMailIdentities(userID).data;
   const ownAddresses = useMemo(() => {
     const own = new Set<string>();
@@ -201,6 +207,13 @@ export function MailReadingPane({
                 conversationAvailable = next;
               }
             }
+            const convVIPAddress = resolveReadingPaneVIPAddress(
+              reader.messages,
+              reader.targetMessage?.from ?? selectedRow?.primarySender,
+              ownAddresses,
+              view.vipEmailSet,
+            );
+            const convIsVIP = isAddressVIP(view.vipEmailSet, convVIPAddress);
             return (
               <MailThreadBar
                 phone={phoneBar(reader.messages)}
@@ -209,7 +222,7 @@ export function MailReadingPane({
                 pinned={reader.pinned ?? selectedRow?.isPinned ?? false}
                 flagged={selectedRow?.isFlagged ?? false}
                 unread={reader.unread}
-                pending={mailActionPending}
+                pending={mailActionPending || toggleVIP.isPending}
                 shortcuts={shortcutBindings}
                 onAction={(action) => selectedRow && triage.runAction(action, [selectedRow], conversationAvailable)}
                 onToggleRead={reader.onToggleRead}
@@ -230,6 +243,14 @@ export function MailReadingPane({
                 onMailViews={
                   selectedRow && triage.canEditMailViews([selectedRow])
                     ? () => triage.setViewsPickerRows([selectedRow])
+                    : undefined
+                }
+                vipAction={
+                  convVIPAddress
+                    ? {
+                        isVIP: convIsVIP,
+                        onToggle: () => toggleVIP.mutate({ addresses: [convVIPAddress], remove: convIsVIP }),
+                      }
                     : undefined
                 }
                 removeFromView={
@@ -277,7 +298,7 @@ export function MailReadingPane({
               pinned={activeMessage?.is_pinned ?? selectedRow?.isPinned ?? false}
               flagged={activeMessage?.is_flagged ?? selectedRow?.isFlagged ?? false}
               unread={activeMessage ? !activeMessage.is_read : false}
-              pending={mailActionPending || updateReadPending}
+              pending={mailActionPending || updateReadPending || toggleVIP.isPending}
               shortcuts={shortcutBindings}
               onAction={(action) => {
                 const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);
@@ -320,6 +341,18 @@ export function MailReadingPane({
                 return target && triage.canEditMailViews([target])
                   ? () => triage.setViewsPickerRows([target])
                   : undefined;
+              })()}
+              vipAction={(() => {
+                if (!activeMessage || activeMessage.is_draft || activeFolderRole === 'drafts' || activeFolderRole === 'sent') {
+                  return undefined;
+                }
+                const addr = resolveReadingPaneVIPAddress([activeMessage], activeMessage.from, ownAddresses, view.vipEmailSet);
+                if (!addr) return undefined;
+                const isVIP = isAddressVIP(view.vipEmailSet, addr);
+                return {
+                  isVIP,
+                  onToggle: () => toggleVIP.mutate({ addresses: [addr], remove: isVIP }),
+                };
               })()}
               removeFromView={(() => {
                 const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);

@@ -389,6 +389,28 @@
     padding-block-start: 0.5rem;
   }
 
+  .mail-vips-setting-row {
+    @apply flex flex-wrap items-center justify-between gap-3 pt-3;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-vips-setting-copy {
+    @apply grid min-w-0 gap-0.5;
+  }
+
+  .mail-vips-setting-title {
+    @apply text-sm font-medium;
+    color: var(--text-primary);
+  }
+
+  .mail-vips-setting-desc {
+    @apply text-xs;
+  }
+
+  .mail-vips-settings-button {
+    @apply inline-flex shrink-0 items-center gap-1.5;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .mail-settings-disclosure-chevron {
       transition: none;

@@ -5,6 +5,7 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Crown,
   Paperclip,
   Pin,
   RefreshCw,
@@ -39,6 +40,12 @@ import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
 import { isMailViewOverrideTarget } from './views-api';
+import {
+  isAddressVIP,
+  isRowVIPSender,
+  resolveVIPTargetAddresses,
+  useToggleMailVIP,
+} from './vips-api';
 
 interface MailListPaneProps {
   userID: string;
@@ -62,6 +69,8 @@ interface MailListPaneProps {
   onToggleAllDateSections: () => void;
   onCreateRule: (request: CreateRuleFromMessageRequest) => void;
   onPrintRow: (row: ListRow) => void;
+  onOpenManageVIPs: () => void;
+  ownAddresses: ReadonlySet<string>;
 }
 
 export function MailListPane({
@@ -86,6 +95,8 @@ export function MailListPane({
   onToggleAllDateSections,
   onCreateRule,
   onPrintRow,
+  onOpenManageVIPs,
+  ownAddresses,
 }: MailListPaneProps) {
   const {
     listInteractive,
@@ -115,11 +126,15 @@ export function MailListPane({
     selection,
     activeMailView,
     mailViewFiltersActive,
+    mailVIPs,
+    vipEmailSet,
   } = view;
   const density = rowDensity.density;
   const dateTimePrefs = useDateTimePreferences(userID);
   const selectedRows = rowSelection.selectedItems;
   const skipContextFinalFocusRef = useRef(false);
+  const toggleVIP = useToggleMailVIP(userID);
+  const isVIPView = !search.active && selection.kind === 'mail_view' && selection.id === 'vip';
 
   const senderPhotoTargets = useMemo(
     () => visibleRows.map((row) => ({ email: row.primarySender?.address, messageID: row.messageID })),
@@ -169,6 +184,8 @@ export function MailListPane({
       id: row.messageID,
       title: row.subject || '(No subject)',
     };
+    const vipTargets = resolveVIPTargetAddresses(rows, triage.actionScopeRole, ownAddresses, vipEmailSet);
+    const allVIP = vipTargets.length > 0 && vipTargets.every((addr) => isAddressVIP(vipEmailSet, addr));
     return {
       canSend,
       canReply: isNonDraftSingle,
@@ -182,11 +199,13 @@ export function MailListPane({
       allowed,
       canSnooze: triage.canSnooze(rows),
       canEditViews: triage.canEditMailViews(rows),
+      canToggleVIP: vipTargets.length > 0,
+      allVIP,
       currentMailViewName:
         !search.active && activeMailView && isMailViewOverrideTarget(activeMailView)
           ? activeMailView.name
           : undefined,
-      pending: triage.anyActionPending,
+      pending: triage.anyActionPending || toggleVIP.isPending,
       onReply: () => startContextReply(row, 'reply'),
       onReplyAll: () => startContextReply(row, 'reply_all'),
       onForward: () => startContextReply(row, 'forward'),
@@ -215,6 +234,10 @@ export function MailListPane({
         skipContextFinalFocusRef.current = true;
         triage.setViewsPickerRows(rows);
       },
+      onToggleVIP:
+        vipTargets.length > 0
+          ? () => toggleVIP.mutate({ addresses: vipTargets, remove: allVIP })
+          : undefined,
       onRemoveFromCurrentView:
         !search.active && activeMailView && isMailViewOverrideTarget(activeMailView)
           ? () => triage.runMailViewOverride(activeMailView, 'manual_remove', rows)
@@ -336,6 +359,17 @@ export function MailListPane({
               </button>
             );
           })}
+          {isVIPView && (
+            <button
+              type="button"
+              className="secondary-button mail-vip-header-manage"
+              data-testid="mail-vip-header-manage"
+              onClick={onOpenManageVIPs}
+            >
+              <Crown size={13} strokeWidth={1.75} aria-hidden="true" />
+              Manage VIPs
+            </button>
+          )}
         </div>
       )}
 
@@ -439,15 +473,39 @@ export function MailListPane({
             <p>Could not load messages.</p>
           </div>
         ) : !hasLoadedRows ? (
-          <div className="mail-list-empty" role="status">
-            <p>
-              {selection.kind === 'mail_view'
-                ? mailViewFiltersActive
-                  ? 'No messages in this view match these filters.'
-                  : 'No messages in this view yet.'
-                : 'No messages in this folder yet.'}
-            </p>
-          </div>
+          isVIPView && !mailViewFiltersActive ? (
+            <div className="mail-list-empty mail-vip-empty" role="status" data-testid="mail-vip-empty">
+              <div className="empty-state">
+                <span className="empty-icon">
+                  <Crown size={22} strokeWidth={1.5} aria-hidden="true" />
+                </span>
+                <h3>{mailVIPs.length === 0 ? 'No VIPs yet' : 'No messages from your VIPs yet'}</h3>
+                <p>
+                  {mailVIPs.length === 0
+                    ? 'Add contacts or email addresses as VIPs to see their messages here.'
+                    : 'Active emails from your VIP senders will appear here automatically.'}
+                </p>
+                <button
+                  type="button"
+                  className={mailVIPs.length === 0 ? 'primary-button' : 'secondary-button'}
+                  data-testid="mail-vip-empty-manage"
+                  onClick={onOpenManageVIPs}
+                >
+                  Manage VIPs
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mail-list-empty" role="status">
+              <p>
+                {selection.kind === 'mail_view'
+                  ? mailViewFiltersActive
+                    ? 'No messages in this view match these filters.'
+                    : 'No messages in this view yet.'
+                  : 'No messages in this folder yet.'}
+              </p>
+            </div>
+          )
         ) : (
           <div className="mail-message-list-scroll">
             <ul
@@ -498,6 +556,19 @@ export function MailListPane({
                       {row.count}
                     </span>
                   );
+                  const rowIsVIP =
+                    triage.actionScopeRole !== 'drafts' &&
+                    triage.actionScopeRole !== 'sent' &&
+                    isRowVIPSender(row, vipEmailSet);
+                  const vipIndicator = rowIsVIP ? (
+                    <Crown
+                      size={12}
+                      strokeWidth={1.75}
+                      className="mail-vip-indicator"
+                      data-testid="mail-vip-indicator"
+                      aria-label="VIP sender"
+                    />
+                  ) : null;
                   return (
                     <li
                       key={row.id}
@@ -552,6 +623,7 @@ export function MailListPane({
                               <span className="mail-row-top">
                                 <span className="mail-row-sender">
                                   <span className="mail-row-sender-group">
+                                    {vipIndicator}
                                     <span className="mail-row-senders">{row.senders}</span>
                                     {draftIndicator}
                                   </span>
@@ -572,6 +644,7 @@ export function MailListPane({
                             <span className="mail-row-top">
                               <span className="mail-row-sender">
                                 <span className="mail-row-sender-group">
+                                  {vipIndicator}
                                   <span className="mail-row-senders">{row.senders}</span>
                                   {draftIndicator}
                                 </span>

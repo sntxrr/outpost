@@ -102,6 +102,10 @@ func isValidMaterializedBuiltInViewID(viewID string) bool {
 	}
 }
 
+func isValidBuiltInListViewID(viewID string) bool {
+	return viewID == MailViewVIP || isValidMaterializedBuiltInViewID(viewID)
+}
+
 // normalizeMessageIDOverrideKey normalizes a raw RFC 5322 Message-ID or
 // In-Reply-To value by stripping outer angle brackets and control whitespace
 // without modifying case (preserving case-sensitive Message-ID local-parts).

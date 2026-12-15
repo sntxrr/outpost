@@ -1215,6 +1215,14 @@ type MailViewsBackfillState struct {
 	UpdatedAt        string `json:"updated_at"`
 }
 
+type MailVip struct {
+	ID           string         `json:"id"`
+	WorkspaceID  string         `json:"workspace_id"`
+	ContactID    sql.NullString `json:"contact_id"`
+	EmailAddress sql.NullString `json:"email_address"`
+	CreatedAt    string         `json:"created_at"`
+}
+
 type McpAccessToken struct {
 	ID                     string         `json:"id"`
 	UserID                 string         `json:"user_id"`

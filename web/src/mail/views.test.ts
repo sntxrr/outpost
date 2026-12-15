@@ -17,6 +17,16 @@ import {
   writeMailViewsExpanded,
 } from './views-nav';
 import { resolveMembershipStates } from './views-picker';
+import {
+  buildVIPEmailSet,
+  findVIPsMatchingEmail,
+  isAddressVIP,
+  isRowVIPSender,
+  normalizeVIPEmail,
+  resolveReadingPaneVIPAddress,
+  resolveVIPTargetAddresses,
+  type MailVIPResource,
+} from './vips-api';
 
 describe('Mail Views helpers', () => {
   it('computes App Drawer unread indicators honoring badge_mode and grouping', () => {
@@ -172,11 +182,117 @@ describe('Mail Views helpers', () => {
   });
 
   it('validates ?mail_view= search params for Built-in and Rule-backed Mail View jumps', () => {
+    expect(validateMailSearch({ mail_view: 'vip' }).mail_view).toBe('vip');
     expect(validateMailSearch({ mail_view: 'invites' }).mail_view).toBe('invites');
     expect(validateMailSearch({ mail_view: 'mrl_01234567-89ab-cdef-0123-456789abcdef' }).mail_view).toBe(
       'mrl_01234567-89ab-cdef-0123-456789abcdef',
     );
     expect(validateMailSearch({ mail_view: '../bad' }).mail_view).toBeUndefined();
     expect(validateMailSearch({ mail_view: '' }).mail_view).toBeUndefined();
+  });
+});
+
+describe('Mail VIP helpers', () => {
+  const contactVIP: MailVIPResource = {
+    id: 'mvp_01950000-0000-7000-8000-000000000001',
+    kind: 'contact',
+    contact_id: 'cnt_01950000-0000-7000-8000-000000000001',
+    display_name: 'Ada Lovelace',
+    emails: ['ada@work.example', 'ada@home.example'],
+    created_at: '2026-12-15T00:00:00Z',
+  };
+  const rawVIP: MailVIPResource = {
+    id: 'mvp_01950000-0000-7000-8000-000000000002',
+    kind: 'email',
+    email_address: 'ceo@partner.example',
+    display_name: 'ceo@partner.example',
+    emails: ['ceo@partner.example'],
+    created_at: '2026-12-15T00:00:00Z',
+  };
+
+  it('normalizes VIP email addresses and builds a lowercase lookup set', () => {
+    expect(normalizeVIPEmail('  ADA@Work.Example  ')).toBe('ada@work.example');
+    const set = buildVIPEmailSet({
+      items: [contactVIP, rawVIP],
+      resolved_emails: ['ada@work.example', 'ada@home.example', 'ceo@partner.example'],
+    });
+    expect(isAddressVIP(set, 'ADA@HOME.EXAMPLE')).toBe(true);
+    expect(isAddressVIP(set, 'ceo@partner.example')).toBe(true);
+    expect(isAddressVIP(set, 'nobody@example.com')).toBe(false);
+    expect(isAddressVIP(set, null)).toBe(false);
+  });
+
+  it('matches VIP rows by address and resolves unique sender targets for bulk and reading-pane toggles', () => {
+    expect(findVIPsMatchingEmail([contactVIP, rawVIP], 'ADA@work.example').map((v) => v.id)).toEqual([
+      contactVIP.id,
+    ]);
+    const set = buildVIPEmailSet({
+      items: [contactVIP, rawVIP],
+      resolved_emails: ['ada@work.example', 'ada@home.example', 'ceo@partner.example'],
+    });
+    expect(isRowVIPSender({ senderEmails: ['other@example.com', 'Ada@Work.Example'] }, set)).toBe(true);
+    expect(isRowVIPSender({ senderEmails: ['other@example.com'] }, set)).toBe(false);
+    expect(isRowVIPSender({ folderRole: 'sent', senderEmails: ['ada@work.example'] }, set)).toBe(false);
+    expect(isRowVIPSender({ folderRole: 'drafts', senderEmails: ['ada@work.example'] }, set)).toBe(false);
+
+    expect(
+      resolveVIPTargetAddresses([
+        { id: 'msg_1', senderEmails: ['Ada@Work.Example', 'ada@work.example'] },
+        { id: 'msg_2', senderEmails: ['  boss@corp.example  '] },
+        { id: 'drf_1', senderEmails: ['draft@example.com'] },
+        { id: 'msg_3', folderRole: 'sent', senderEmails: ['me@example.com'] },
+        { id: 'msg_4', senderEmails: [] },
+      ]),
+    ).toEqual(['ada@work.example', 'boss@corp.example']);
+
+    expect(
+      resolveReadingPaneVIPAddress(
+        [
+          { from: { address: 'me@example.com' }, is_sent: true, is_draft: false },
+          { from: { address: 'ada@work.example' }, is_sent: false, is_draft: false },
+          { from: { address: 'draft@example.com' }, is_draft: true },
+        ],
+        { address: 'fallback@example.com' },
+        new Set(['me@example.com']),
+      ),
+    ).toBe('ada@work.example');
+    // Multi-sender thread: when an older participant is VIP and a newer participant is not,
+    // both list and reading-pane resolvers target the VIP sender so menus agree with the crown.
+    expect(
+      resolveVIPTargetAddresses(
+        [{ id: 'thr_1', senderEmails: ['bob@other.example', 'ada@work.example'] }],
+        'inbox',
+        new Set(['me@example.com']),
+        set,
+      ),
+    ).toEqual(['ada@work.example']);
+    expect(
+      resolveReadingPaneVIPAddress(
+        [
+          { from: { address: 'bob@other.example' }, is_sent: false, is_draft: false },
+          { from: { address: 'ada@work.example' }, is_sent: false, is_draft: false },
+        ],
+        { address: 'bob@other.example' },
+        new Set(['me@example.com']),
+        set,
+      ),
+    ).toBe('ada@work.example');
+
+    // Self-only messages never offer to mark the user's own address as VIP.
+    expect(
+      resolveVIPTargetAddresses(
+        [{ id: 'msg_self', senderEmails: ['me@example.com'] }],
+        'inbox',
+        new Set(['me@example.com']),
+      ),
+    ).toEqual([]);
+    expect(
+      resolveReadingPaneVIPAddress(
+        [{ from: { address: 'me@example.com' }, is_sent: false, is_draft: false }],
+        { address: 'me@example.com' },
+        new Set(['me@example.com']),
+      ),
+    ).toBeNull();
+    expect(resolveReadingPaneVIPAddress([], { address: 'Fallback@Example.com' })).toBe('fallback@example.com');
   });
 });

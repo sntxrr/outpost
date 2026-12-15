@@ -46,6 +46,7 @@ import {
   useMailViews,
   type MailViewListFilter,
 } from './views-api';
+import { buildVIPEmailSet, useMailVIPs } from './vips-api';
 
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
@@ -245,6 +246,9 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
   const folders = foldersQuery.data ?? [];
   const viewsQuery = useMailViews(userID, { enabled: accounts.length > 0 });
   const mailViews = viewsQuery.data ?? [];
+  const vipsQuery = useMailVIPs(userID, accounts.length > 0);
+  const mailVIPs = vipsQuery.data?.items ?? [];
+  const vipEmailSet = useMemo(() => buildVIPEmailSet(vipsQuery.data), [vipsQuery.data]);
   const markReadDelay = prefsQuery.data?.mail_mark_read_delay ?? 'short_pause';
   // Conversations are on unless the User turned grouping off. Wait for the
   // preference so the list doesn't load twice.
@@ -687,6 +691,8 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     badgeMode,
     scheduledCount,
     mailViews,
+    mailVIPs,
+    vipEmailSet,
     activeMailView,
     mailViewFiltersActive,
     selectionScopeKey,

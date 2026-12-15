@@ -249,6 +249,7 @@ func readHiddenMailViewsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID 
 func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidden bool) (MailViewListResponse, error) {
 	var (
 		countRows []sqlcgen.CountUnreadMailViewsRow
+		vipCounts sqlcgen.CountUnreadVIPMailRow
 		hidden    map[string]bool
 	)
 	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
@@ -256,6 +257,19 @@ func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidd
 		countRows, err = q.CountUnreadMailViews(ctx, workspaceID)
 		if err != nil {
 			return err
+		}
+		_, vipEmails, vipEmailsJSON, err := resolveWorkspaceVIPsTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
+		if len(vipEmails) > 0 {
+			vipCounts, err = q.CountUnreadVIPMail(ctx, sqlcgen.CountUnreadVIPMailParams{
+				WorkspaceID:   workspaceID,
+				VipEmailsJson: vipEmailsJSON,
+			})
+			if err != nil {
+				return err
+			}
 		}
 		hidden, err = readHiddenMailViewsTx(ctx, q, workspaceID)
 		return err
@@ -269,7 +283,18 @@ func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidd
 		byView[r.ViewID] = r
 	}
 
-	items := make([]MailViewResource, 0, len(builtInMaterializedViewIDs))
+	items := make([]MailViewResource, 0, 1+len(builtInMaterializedViewIDs))
+	if vipHidden := hidden[MailViewVIP]; includeHidden || !vipHidden {
+		items = append(items, MailViewResource{
+			ID:                  MailViewVIP,
+			Kind:                MailViewKindBuiltIn,
+			Name:                builtInViewNames[MailViewVIP],
+			Hidden:              vipHidden,
+			SupportsOverrides:   false,
+			UnreadMessages:      vipCounts.UnreadMessages,
+			UnreadConversations: vipCounts.UnreadConversations,
+		})
+	}
 	for _, viewID := range builtInMaterializedViewIDs {
 		isHidden := hidden[viewID]
 		if !includeHidden && isHidden {
@@ -289,10 +314,35 @@ func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidd
 	return MailViewListResponse{Items: items}, nil
 }
 
-// listViewCounts returns live unread counts for all built-in materialized views
-// in workspaceID (including zero counts so open clients decrement badges to 0).
+// listViewCounts returns live unread counts for all built-in views (VIP +
+// materialized views) in workspaceID, including zero counts so open clients
+// decrement badges to 0.
 func (s *Service) listViewCounts(ctx context.Context, workspaceID string) ([]sse.MailViewCounts, error) {
-	rows, err := s.store.Queries().CountUnreadMailViews(ctx, workspaceID)
+	var (
+		rows      []sqlcgen.CountUnreadMailViewsRow
+		vipCounts sqlcgen.CountUnreadVIPMailRow
+	)
+	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		rows, err = q.CountUnreadMailViews(ctx, workspaceID)
+		if err != nil {
+			return err
+		}
+		_, vipEmails, vipEmailsJSON, err := resolveWorkspaceVIPsTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
+		if len(vipEmails) > 0 {
+			vipCounts, err = q.CountUnreadVIPMail(ctx, sqlcgen.CountUnreadVIPMailParams{
+				WorkspaceID:   workspaceID,
+				VipEmailsJson: vipEmailsJSON,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +350,12 @@ func (s *Service) listViewCounts(ctx context.Context, workspaceID string) ([]sse
 	for _, r := range rows {
 		byView[r.ViewID] = r
 	}
-	out := make([]sse.MailViewCounts, 0, len(builtInMaterializedViewIDs))
+	out := make([]sse.MailViewCounts, 0, 1+len(builtInMaterializedViewIDs))
+	out = append(out, sse.MailViewCounts{
+		ViewID:              MailViewVIP,
+		UnreadMessages:      vipCounts.UnreadMessages,
+		UnreadConversations: vipCounts.UnreadConversations,
+	})
 	for _, viewID := range builtInMaterializedViewIDs {
 		c := byView[viewID]
 		out = append(out, sse.MailViewCounts{
@@ -335,7 +390,7 @@ func (s *Service) resolveViewListFilter(
 	workspaceID, viewID, accountID, cursor string,
 ) (normViewID, normAccountID, beforeSortAt, beforeID string, err error) {
 	normViewID = strings.TrimSpace(viewID)
-	if !isValidMaterializedBuiltInViewID(normViewID) {
+	if !isValidBuiltInListViewID(normViewID) {
 		return "", "", "", "", ErrMailViewNotFound
 	}
 	normAccountID = strings.TrimSpace(accountID)
@@ -375,17 +430,38 @@ func (s *Service) ListViewMessages(ctx context.Context, workspaceID string, para
 	err = s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
 		var qerr error
-		rows, qerr = q.ListMailViewMessagesBefore(ctx, sqlcgen.ListMailViewMessagesBeforeParams{
-			ViewID:            viewID,
-			WorkspaceID:       workspaceID,
-			AccountID:         accountID,
-			OnlyUnread:        boolToInt64(params.Unread),
-			OnlyStarred:       boolToInt64(params.Starred),
-			OnlyHasAttachment: boolToInt64(params.HasAttachment),
-			BeforeSortAt:      beforeSortAt,
-			BeforeID:          beforeID,
-			PageSize:          int64(normLimit + 1),
-		})
+		if viewID == MailViewVIP {
+			_, vipEmails, vipEmailsJSON, verr := resolveWorkspaceVIPsTx(ctx, q, workspaceID)
+			if verr != nil {
+				return verr
+			}
+			if len(vipEmails) == 0 {
+				return nil
+			}
+			rows, qerr = q.ListVIPMailMessagesBefore(ctx, sqlcgen.ListVIPMailMessagesBeforeParams{
+				WorkspaceID:       workspaceID,
+				AccountID:         accountID,
+				VipEmailsJson:     vipEmailsJSON,
+				OnlyUnread:        boolToInt64(params.Unread),
+				OnlyStarred:       boolToInt64(params.Starred),
+				OnlyHasAttachment: boolToInt64(params.HasAttachment),
+				BeforeSortAt:      beforeSortAt,
+				BeforeID:          beforeID,
+				PageSize:          int64(normLimit + 1),
+			})
+		} else {
+			rows, qerr = q.ListMailViewMessagesBefore(ctx, sqlcgen.ListMailViewMessagesBeforeParams{
+				ViewID:            viewID,
+				WorkspaceID:       workspaceID,
+				AccountID:         accountID,
+				OnlyUnread:        boolToInt64(params.Unread),
+				OnlyStarred:       boolToInt64(params.Starred),
+				OnlyHasAttachment: boolToInt64(params.HasAttachment),
+				BeforeSortAt:      beforeSortAt,
+				BeforeID:          beforeID,
+				PageSize:          int64(normLimit + 1),
+			})
+		}
 		if qerr != nil {
 			return qerr
 		}
@@ -448,17 +524,38 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 	err = s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
 		var qerr error
-		headRows, qerr = q.ListMailViewConversationHeadsBefore(ctx, sqlcgen.ListMailViewConversationHeadsBeforeParams{
-			ViewID:            viewID,
-			WorkspaceID:       workspaceID,
-			AccountID:         accountID,
-			OnlyUnread:        boolToInt64(params.Unread),
-			OnlyStarred:       boolToInt64(params.Starred),
-			OnlyHasAttachment: boolToInt64(params.HasAttachment),
-			BeforeSortAt:      beforeSortAt,
-			BeforeID:          beforeID,
-			PageSize:          int64(normLimit + 1),
-		})
+		if viewID == MailViewVIP {
+			_, vipEmails, vipEmailsJSON, verr := resolveWorkspaceVIPsTx(ctx, q, workspaceID)
+			if verr != nil {
+				return verr
+			}
+			if len(vipEmails) == 0 {
+				return nil
+			}
+			headRows, qerr = q.ListVIPMailConversationHeadsBefore(ctx, sqlcgen.ListVIPMailConversationHeadsBeforeParams{
+				WorkspaceID:       workspaceID,
+				AccountID:         accountID,
+				VipEmailsJson:     vipEmailsJSON,
+				OnlyUnread:        boolToInt64(params.Unread),
+				OnlyStarred:       boolToInt64(params.Starred),
+				OnlyHasAttachment: boolToInt64(params.HasAttachment),
+				BeforeSortAt:      beforeSortAt,
+				BeforeID:          beforeID,
+				PageSize:          int64(normLimit + 1),
+			})
+		} else {
+			headRows, qerr = q.ListMailViewConversationHeadsBefore(ctx, sqlcgen.ListMailViewConversationHeadsBeforeParams{
+				ViewID:            viewID,
+				WorkspaceID:       workspaceID,
+				AccountID:         accountID,
+				OnlyUnread:        boolToInt64(params.Unread),
+				OnlyStarred:       boolToInt64(params.Starred),
+				OnlyHasAttachment: boolToInt64(params.HasAttachment),
+				BeforeSortAt:      beforeSortAt,
+				BeforeID:          beforeID,
+				PageSize:          int64(normLimit + 1),
+			})
+		}
 		if qerr != nil {
 			return qerr
 		}
@@ -536,6 +633,9 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 // they survive local moves, external IMAP moves, and UIDVALIDITY resets.
 func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID string, params ApplyViewOverrideParams) (MailViewOverrideResult, error) {
 	viewID := strings.TrimSpace(params.ViewID)
+	if viewID == MailViewVIP {
+		return MailViewOverrideResult{}, fmt.Errorf("%w: VIP is managed via VIP senders, not manual message overrides", ErrInvalidMailView)
+	}
 	if !isValidMaterializedBuiltInViewID(viewID) {
 		return MailViewOverrideResult{}, ErrMailViewNotFound
 	}
@@ -763,6 +863,9 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 // manual_remove, or cleared auto classification) returned by ApplyViewOverride.
 func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID string, params UndoViewOverrideParams) (MailViewOverrideResult, error) {
 	viewID := strings.TrimSpace(params.ViewID)
+	if viewID == MailViewVIP {
+		return MailViewOverrideResult{}, fmt.Errorf("%w: VIP is managed via VIP senders, not manual message overrides", ErrInvalidMailView)
+	}
 	if !isValidMaterializedBuiltInViewID(viewID) {
 		return MailViewOverrideResult{}, ErrMailViewNotFound
 	}

@@ -268,11 +268,21 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 				return err
 			}
 			msgIDs := make([]string, 0, len(rows))
+			vipCandidates := make([]vipMessageCandidate, 0, len(rows))
 			for _, r := range rows {
 				msgIDs = append(msgIDs, r.MailMessage.ID)
+				vipCandidates = append(vipCandidates, vipMessageCandidate{
+					messageID:   r.MailMessage.ID,
+					fromAddress: r.MailMessage.FromAddress,
+					folderRole:  r.FolderRole,
+					isDraft:     r.MailMessage.IsDraft != 0,
+				})
 			}
 			viewsByMsg, err = activeViewsForMessagesTx(ctx, q, workspaceID, msgIDs)
 			if err != nil {
+				return err
+			}
+			if err := appendLiveVIPViewsTx(ctx, q, workspaceID, viewsByMsg, vipCandidates); err != nil {
 				return err
 			}
 		}

@@ -14,8 +14,8 @@ func TestAllCanonicalPrefixesGenerateAndParse(t *testing.T) {
 	t.Parallel()
 
 	prefixes := id.KnownPrefixes()
-	if len(prefixes) != 41 {
-		t.Fatalf("expected 41 canonical prefixes, got %d", len(prefixes))
+	if len(prefixes) != 42 {
+		t.Fatalf("expected 42 canonical prefixes, got %d", len(prefixes))
 	}
 
 	for _, p := range []id.Prefix{id.PrefixTask, id.PrefixTaskColumn, id.PrefixMCPConnection, id.PrefixMCPToken} {
@@ -40,6 +40,7 @@ func TestAllCanonicalPrefixesGenerateAndParse(t *testing.T) {
 		id.PrefixMailRuleRun,
 		id.PrefixMailUnsubscribe,
 		id.PrefixMailFollowUp,
+		id.PrefixMailVIP,
 	}
 	for _, p := range mailPrefixes {
 		if !id.IsKnownPrefix(p) {

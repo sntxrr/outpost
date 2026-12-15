@@ -322,7 +322,7 @@ describe('computeThreadBarLayout', () => {
     expect(measureThreadBarWidth(onlyMenuItems, 0, false, true, metrics(600))).toBe(32);
   });
 
-  it('keeps reading-pane overflow menu with mail_views, remove_from_view, create_rule, and view_source monotonic and non-overflowing', () => {
+  it('keeps reading-pane overflow menu with mail_views, vip, remove_from_view, create_rule, and view_source monotonic and non-overflowing', () => {
     const readerWithViewsItems: ThreadBarMeasureItem[] = [
       { id: 'primary', group: 'move', compactWidth: 32, labelledWidth: 86 },
       { id: 'trash', group: 'move', compactWidth: 32, labelledWidth: 74 },
@@ -336,6 +336,7 @@ describe('computeThreadBarLayout', () => {
       { id: 'spam', group: 'secondary', compactWidth: 32 },
       { id: 'print', group: 'secondary', compactWidth: 32 },
       { id: 'mail_views', group: 'secondary', compactWidth: 32, tier: 'menu-only' },
+      { id: 'vip', group: 'secondary', compactWidth: 32, tier: 'menu-only' },
       { id: 'remove_from_view', group: 'secondary', compactWidth: 32, tier: 'menu-only' },
       { id: 'create_rule', group: 'secondary', compactWidth: 32, tier: 'menu-only' },
       { id: 'view_source', group: 'secondary', compactWidth: 32, tier: 'menu-only' },
@@ -372,7 +373,7 @@ describe('computeThreadBarLayout', () => {
       prevLabels = result.showLabels;
     }
 
-    // Bulk bar with inline mail_views + menu-only remove_from_view also stays strictly monotonic.
+    // Bulk bar with inline mail_views + inline vip + menu-only remove_from_view also stays strictly monotonic.
     const bulkWithViewsItems: ThreadBarMeasureItem[] = [
       { id: 'primary', group: 'move', compactWidth: 32, labelledWidth: 86 },
       { id: 'trash', group: 'move', compactWidth: 32, labelledWidth: 74 },
@@ -382,15 +383,16 @@ describe('computeThreadBarLayout', () => {
       { id: 'flag', group: 'mark', compactWidth: 32 },
       { id: 'toggle_read', group: 'mark', compactWidth: 32 },
       { id: 'mail_views', group: 'mark', compactWidth: 32 },
+      { id: 'vip', group: 'mark', compactWidth: 32 },
       { id: 'spam', group: 'secondary', compactWidth: 32 },
       { id: 'remove_from_view', group: 'secondary', compactWidth: 32, tier: 'menu-only' },
     ];
     let bulkPrev = -1;
-    for (let width = 0; width <= 600; width += 1) {
+    for (let width = 0; width <= 650; width += 1) {
       const m = metrics(width);
       const result = computeThreadBarLayout(bulkWithViewsItems, m);
       expect(result.inlineCount).toBeGreaterThanOrEqual(bulkPrev);
-      expect(result.inlineCount).toBeLessThanOrEqual(9);
+      expect(result.inlineCount).toBeLessThanOrEqual(10);
       expect(result.hasOverflow).toBe(true);
       if (width >= m.overflowButtonWidth) {
         expect(measureThreadBarWidth(bulkWithViewsItems, result.inlineCount, result.showLabels, result.hasOverflow, m))

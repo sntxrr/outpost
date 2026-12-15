@@ -4,6 +4,7 @@ import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
 import { applyMailFollowUpCounts, invalidateFollowUpQueries } from '../mail/follow-ups-api';
 import { applyMailViewCounts, invalidateMailViewQueries } from '../mail/views-api';
+import { invalidateMailVIPQueries, invalidateMailVIPQueriesOnContactChange } from '../mail/vips-api';
 import { mailRuleRunsKey } from '../mail/rule-runs-query';
 import {
   mailMessageDetailPrefixKey,
@@ -131,6 +132,10 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
         );
         return;
       }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_vip') {
+        invalidateMailVIPQueries(context.queryClient, context.userID);
+        return;
+      }
       context.queueMailRefresh();
       requestOSSweep(context.userID, ['mail']);
     },
@@ -139,8 +144,9 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
       context.queueEventDeletedNoticesRefresh();
       requestOSSweep(context.userID, ['calendar']);
     },
-    contacts(_eventName, _payload, context) {
+    contacts(_eventName, payload, context) {
       void context.queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      invalidateMailVIPQueriesOnContactChange(context.queryClient, context.userID, payload.resource_type);
       context.queueBirthdayRefresh();
       context.queueEventDeletedNoticesRefresh();
     },
