@@ -1,20 +1,21 @@
 -- name: CreateMailDraftAttachment :one
 INSERT INTO mail_draft_attachments (
     id, workspace_id, draft_id, position, attached, inline, filename, content_type,
-    size_bytes, data, source_message_id, source_part_id, created_at
+    size_bytes, width, height, animated, data, source_message_id, source_part_id, created_at
 ) VALUES (
     sqlc.arg(id), sqlc.arg(workspace_id), sqlc.arg(draft_id), sqlc.arg(position), sqlc.arg(attached),
-    sqlc.arg(inline), sqlc.arg(filename), sqlc.arg(content_type), sqlc.arg(size_bytes), sqlc.arg(data),
+    sqlc.arg(inline), sqlc.arg(filename), sqlc.arg(content_type), sqlc.arg(size_bytes),
+    sqlc.arg(width), sqlc.arg(height), sqlc.arg(animated), sqlc.arg(data),
     sqlc.arg(source_message_id), sqlc.arg(source_part_id), sqlc.arg(created_at)
 )
 RETURNING id, draft_id, position, attached, inline, filename, content_type, size_bytes,
-    source_message_id, source_part_id, created_at;
+    width, height, animated, source_message_id, source_part_id, created_at;
 
 -- name: ListMailDraftAttachmentInfo :many
 -- Every stored file of a draft, without the bytes: the attached ones first
 -- in the order the User put them, then the staged ones.
 SELECT id, draft_id, position, attached, inline, filename, content_type, size_bytes,
-    source_message_id, source_part_id, created_at
+    width, height, animated, source_message_id, source_part_id, created_at
 FROM mail_draft_attachments
 WHERE workspace_id = sqlc.arg(workspace_id) AND draft_id = sqlc.arg(draft_id)
 ORDER BY attached DESC, position ASC, created_at ASC, id ASC;

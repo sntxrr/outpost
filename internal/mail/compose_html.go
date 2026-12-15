@@ -150,11 +150,18 @@ func copyComposeNode(src, dst *html.Node, depth int, styled bool, image func(str
 	}
 	if src.DataAtom == atom.Img && src.Namespace == "" && image != nil {
 		if cid, ok := image(strings.TrimSpace(htmlAttr(src, "src"))); ok {
-			el := &html.Node{Type: html.ElementNode, Data: "img", DataAtom: atom.Img, Attr: []html.Attribute{
+			attrs := []html.Attribute{
 				{Key: "src", Val: "cid:" + cid},
 				{Key: "alt", Val: cleanHeaderText(htmlAttr(src, "alt"))},
-				{Key: "style", Val: composeImageStyle},
-			}}
+			}
+			width, hasWidth := parseInlineImageWidth(src)
+			if hasWidth {
+				attrs = append(attrs, html.Attribute{Key: "width", Val: strconv.Itoa(width)})
+			}
+			if styled {
+				attrs = append(attrs, html.Attribute{Key: "style", Val: inlineImageStyleForWidth(width)})
+			}
+			el := &html.Node{Type: html.ElementNode, Data: "img", DataAtom: atom.Img, Attr: attrs}
 			dst.AppendChild(el)
 		}
 		return

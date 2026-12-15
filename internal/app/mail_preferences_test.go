@@ -36,6 +36,9 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		if prefs.MailUndoSendSeconds != 5 {
 			t.Errorf("MailUndoSendSeconds = %d, want 5", prefs.MailUndoSendSeconds)
 		}
+		if prefs.MailInlineImageSize != "large" {
+			t.Errorf("MailInlineImageSize = %q, want large", prefs.MailInlineImageSize)
+		}
 		if prefs.BadgeMode != "dot" {
 			t.Errorf("BadgeMode = %q, want dot", prefs.BadgeMode)
 		}
@@ -94,6 +97,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"mail_conversation_grouping": false,
 		"mail_mark_read_delay":       "immediate",
 		"mail_undo_send_seconds":     0,
+		"mail_inline_image_size":     "small",
 		"mail_badge_mode":            "count",
 		"mail_tab_title_count":       true,
 		"mail_desktop_notifications": true,
@@ -109,6 +113,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		updated.MailConversationGrouping ||
 		updated.MailMarkReadDelay != "immediate" ||
 		updated.MailUndoSendSeconds != 0 ||
+		updated.MailInlineImageSize != "small" ||
 		updated.BadgeMode != "count" ||
 		updated.MailBadgeMode != "count" ||
 		updated.TasksBadgeMode != "count" ||
@@ -164,6 +169,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"bad density":                 {"mail_density": "spacious"},
 		"bad read delay":              {"mail_mark_read_delay": "5s"},
 		"bad undo delay":              {"mail_undo_send_seconds": 15},
+		"bad inline image size":       {"mail_inline_image_size": "extra_large"},
 		"bad badge mode":              {"mail_badge_mode": "number"},
 		"bad unified badge mode":      {"badge_mode": "number"},
 		"conflicting badge and mail":  {"badge_mode": "dot", "mail_badge_mode": "count"},

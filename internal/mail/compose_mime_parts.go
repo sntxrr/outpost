@@ -22,6 +22,7 @@ type OutgoingPart struct {
 	Filename    string
 	ContentType string
 	Data        []byte
+	Animated    bool
 }
 
 const maxAttachmentFilenameBytes = 255

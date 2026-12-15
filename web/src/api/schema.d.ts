@@ -2704,7 +2704,7 @@ export interface paths {
         put?: never;
         /**
          * Store a file on a draft
-         * @description Stores the request body as a file of the draft, named by name. It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. One file may be up to the upload limit /me/capabilities reports (413 above it), and every file on the draft together, as sent in base64, up to what the account's mail server accepts (422 message_too_large above it). Storing a file does not change the draft's ETag.
+         * @description Stores the request body as a file of the draft, named by name. It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. One file may be up to the upload limit /me/capabilities reports (413 above it), regular attachments as sent in base64 stay within what the account's mail server accepts, and raw inline images allow up to 2x that limit (422 message_too_large above it). Storing a file does not change the draft's ETag.
          */
         post: operations["uploadMailDraftAttachment"];
         delete?: never;
@@ -9300,10 +9300,17 @@ export interface components {
             unread_count: number;
         };
         MailDraftAttachment: {
+            /** @description True when an image attachment is animated (for example an animated GIF or WebP). */
+            animated?: boolean;
             content_type: string;
             /** @description Where the composer loads the bytes. An inline image's <img src> in body_html. */
             content_url: string;
             filename: string;
+            /**
+             * Format: int64
+             * @description Natural display height in pixels for image attachments (adjusted for EXIF orientation).
+             */
+            height?: number;
             /** @description Attachment identifier (att_...). */
             id: string;
             /** @description An image shown in the body. It is sent when body_html shows content_url, and never in plain text. */
@@ -9312,6 +9319,11 @@ export interface components {
             size_bytes: number;
             /** @description A forwarded file: its part_id in the message being forwarded. */
             source_part_id?: string;
+            /**
+             * Format: int64
+             * @description Natural display width in pixels for image attachments (adjusted for EXIF orientation).
+             */
+            width?: number;
         };
         MailDraftBody: {
             /** @description Mail Account the draft sends from (mac_...). */
@@ -10914,6 +10926,8 @@ export interface components {
             /** @enum {string} */
             mail_density?: "compact" | "comfortable";
             mail_desktop_notifications?: boolean;
+            /** @enum {string} */
+            mail_inline_image_size?: "small" | "medium" | "large" | "original";
             /** @description Calendar ID for email invitations. An empty string clears the saved choice. */
             mail_invite_calendar_id?: string;
             /** @enum {string} */
@@ -11041,6 +11055,11 @@ export interface components {
             mail_density: "compact" | "comfortable";
             /** @description Allow desktop Email notifications while an Outpost tab is open and browser permission is granted. */
             mail_desktop_notifications: boolean;
+            /**
+             * @description Last-used inline image display size preset in the Email composer.
+             * @enum {string}
+             */
+            mail_inline_image_size: "small" | "medium" | "large" | "original";
             /** @description Last Calendar chosen when answering an email invitation. */
             mail_invite_calendar_id?: string;
             /**

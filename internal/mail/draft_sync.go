@@ -8,11 +8,16 @@ import (
 	"errors"
 	"fmt"
 	stdhtml "html"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-message"
 	gomail "github.com/emersion/go-message/mail"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -173,12 +178,22 @@ func BuildDraftMessage(m OutgoingMessage) (BuiltMessage, error) {
 // allowlist (without inline styles or wrapper document) so it loads safely into
 // the rich-text editor.
 func composeEditorHTML(raw string) string {
+	return composeEditorHTMLWithImages(raw, nil)
+}
+
+// composeEditorHTMLWithImages cleans HTML from a remote draft against the
+// composer's allowlist, rewriting matched inline <img> references via
+// resolveImage while preserving alt text and bounded pixel widths (from HTML
+// width or inline style, ignoring percentages and out-of-range values).
+// Unmatched images (external http(s):// URLs, data: SVGs, unknown or
+// non-raster cid: parts) are dropped.
+func composeEditorHTMLWithImages(raw string, resolveImage func(src string) (url string, ok bool)) string {
 	root := &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
 	bodyCtx := &html.Node{Type: html.ElementNode, Data: "body", DataAtom: atom.Body}
 	nodes, err := html.ParseFragment(strings.NewReader(raw), bodyCtx)
 	if err == nil {
 		for _, n := range nodes {
-			copyComposeEditorNode(n, root, 0)
+			copyComposeEditorNode(n, root, 0, resolveImage)
 		}
 	}
 	var buf bytes.Buffer
@@ -188,7 +203,7 @@ func composeEditorHTML(raw string) string {
 	return strings.TrimSpace(buf.String())
 }
 
-func copyComposeEditorNode(src, dst *html.Node, depth int) {
+func copyComposeEditorNode(src, dst *html.Node, depth int, resolveImage func(src string) (string, bool)) {
 	switch src.Type {
 	case html.TextNode:
 		dst.AppendChild(&html.Node{Type: html.TextNode, Data: src.Data})
@@ -197,7 +212,23 @@ func copyComposeEditorNode(src, dst *html.Node, depth int) {
 	default:
 		return
 	}
-	if depth >= composeMaxDepth || src.Namespace != "" || composeDropped[src.DataAtom] {
+	if depth >= composeMaxDepth || src.Namespace != "" {
+		return
+	}
+	if src.DataAtom == atom.Img && resolveImage != nil {
+		if imgURL, ok := resolveImage(strings.TrimSpace(htmlAttr(src, "src"))); ok {
+			attrs := []html.Attribute{
+				{Key: "src", Val: imgURL},
+				{Key: "alt", Val: cleanHeaderText(htmlAttr(src, "alt"))},
+			}
+			if w, hasWidth := parseInlineImageWidth(src); hasWidth {
+				attrs = append(attrs, html.Attribute{Key: "width", Val: strconv.Itoa(w)})
+			}
+			dst.AppendChild(&html.Node{Type: html.ElementNode, Data: "img", DataAtom: atom.Img, Attr: attrs})
+		}
+		return
+	}
+	if composeDropped[src.DataAtom] {
 		return
 	}
 	target, kept := composeElements[src.DataAtom]
@@ -210,7 +241,7 @@ func copyComposeEditorNode(src, dst *html.Node, depth int) {
 	}
 	if !kept {
 		for c := src.FirstChild; c != nil; c = c.NextSibling {
-			copyComposeEditorNode(c, dst, depth+1)
+			copyComposeEditorNode(c, dst, depth+1, resolveImage)
 		}
 		return
 	}
@@ -220,8 +251,227 @@ func copyComposeEditorNode(src, dst *html.Node, depth int) {
 	}
 	dst.AppendChild(el)
 	for c := src.FirstChild; c != nil; c = c.NextSibling {
-		copyComposeEditorNode(c, el, depth+1)
+		copyComposeEditorNode(c, el, depth+1, resolveImage)
 	}
+}
+
+type importedDraftPart struct {
+	id          string
+	inline      bool
+	filename    string
+	contentType string
+	data        []byte
+	meta        inlineImageMeta
+}
+
+func parseCIDRef(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 4 || !strings.EqualFold(s[:4], "cid:") {
+		return "", false
+	}
+	rest := s[4:]
+	if unescaped, err := url.PathUnescape(rest); err == nil {
+		rest = unescaped
+	}
+	cid := trimAngleBrackets(strings.TrimSpace(rest))
+	if cid == "" {
+		return "", false
+	}
+	return strings.ToLower(cid), true
+}
+
+func collectReferencedCIDs(rawHTML string) map[string]bool {
+	if strings.TrimSpace(rawHTML) == "" {
+		return nil
+	}
+	bodyCtx := &html.Node{Type: html.ElementNode, Data: "body", DataAtom: atom.Body}
+	nodes, err := html.ParseFragment(strings.NewReader(rawHTML), bodyCtx)
+	if err != nil {
+		return nil
+	}
+	refs := map[string]bool{}
+	var walk func(n *html.Node, depth int)
+	walk = func(n *html.Node, depth int) {
+		if n.Type != html.ElementNode || depth >= composeMaxDepth || n.Namespace != "" {
+			return
+		}
+		if n.DataAtom == atom.Img {
+			if cidKey, ok := parseCIDRef(htmlAttr(n, "src")); ok {
+				refs[cidKey] = true
+			}
+			return
+		}
+		if composeDropped[n.DataAtom] {
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c, depth+1)
+		}
+	}
+	for _, n := range nodes {
+		walk(n, 0)
+	}
+	return refs
+}
+
+func defaultInlineImageFilename(contentType string) string {
+	switch contentType {
+	case "image/png":
+		return "image.png"
+	case "image/jpeg":
+		return "image.jpg"
+	case "image/gif":
+		return "image.gif"
+	case "image/webp":
+		return "image.webp"
+	default:
+		return "image"
+	}
+}
+
+// importRemoteDraftParts extracts bundled cid: raster images (image/png,
+// image/jpeg, image/gif, image/webp) referenced by rawHTML and regular file
+// attachments from a remote IMAP draft, enforcing maxDraftAttachments and the
+// per-file upload limit.
+func importRemoteDraftParts(raw []byte, rawHTML, draftID string, fileLimit int64) (parts []importedDraftPart, cidToURL map[string]string, err error) {
+	referencedCIDs := collectReferencedCIDs(rawHTML)
+	cidToURL = map[string]string{}
+	seenCID := map[string]bool{}
+
+	var importErr error
+	walkMIMEParts(raw, func(ph gomail.PartHeader, r io.Reader) bool {
+		var (
+			h                  message.Header
+			declaredCT         string
+			rawFilename        string
+			explicitAttachment bool
+		)
+		switch t := ph.(type) {
+		case *gomail.InlineHeader:
+			ct, params, _ := t.ContentType()
+			ct = strings.ToLower(strings.TrimSpace(ct))
+			disp, dispParams, _ := t.ContentDisposition()
+			rawFilename = dispParams["filename"]
+			if rawFilename == "" {
+				rawFilename = params["name"]
+			}
+			// Keep non-text inline parts, explicit attachments, and named text/*
+			// parts (e.g. Apple Mail / Thunderbird inline .txt/.csv/.ics files).
+			isInlineMedia := !strings.HasPrefix(ct, "text/") || strings.EqualFold(disp, "attachment") || strings.TrimSpace(rawFilename) != ""
+			if !isInlineMedia {
+				return true
+			}
+			h = t.Header
+			declaredCT = ct
+			explicitAttachment = strings.EqualFold(disp, "attachment")
+		case *gomail.AttachmentHeader:
+			h = t.Header
+			declaredCT, _, _ = t.ContentType()
+			declaredCT = strings.ToLower(strings.TrimSpace(declaredCT))
+			rawFilename, _ = t.Filename()
+			explicitAttachment = true
+		default:
+			return true
+		}
+
+		cidKey := strings.ToLower(trimAngleBrackets(h.Get("Content-ID")))
+		referencedAsCID := cidKey != "" && referencedCIDs[cidKey]
+
+		// Determine if this part is a candidate to import at all before reading.
+		if referencedAsCID {
+			if seenCID[cidKey] {
+				return true
+			}
+		} else if !explicitAttachment {
+			// Skip unreferenced inline cid: resources (such as orphan related
+			// parts) and unnamed non-text inline parts. Keep named inline parts
+			// without a Content-ID (e.g. Apple Mail inline PDFs) as attachments.
+			if cidKey != "" || strings.TrimSpace(rawFilename) == "" {
+				return true
+			}
+		}
+
+		data, readErr := io.ReadAll(io.LimitReader(r, fileLimit+1))
+		if readErr != nil {
+			importErr = readErr
+			return false
+		}
+		if int64(len(data)) > fileLimit {
+			importErr = ErrAttachmentTooLarge
+			return false
+		}
+		if len(data) == 0 && referencedAsCID && !explicitAttachment {
+			return true
+		}
+
+		sniffed := cleanAttachmentType(http.DetectContentType(data))
+		if referencedAsCID {
+			if composeImageTypes[sniffed] {
+				if len(parts) >= maxDraftAttachments {
+					importErr = fmt.Errorf("%w: a message can hold at most %d files", ErrInvalidDraft, maxDraftAttachments)
+					return false
+				}
+				attID, idErr := id.New(id.PrefixMailAttachment)
+				if idErr != nil {
+					importErr = idErr
+					return false
+				}
+				filename := strings.TrimSpace(rawFilename)
+				if filename == "" {
+					filename = defaultInlineImageFilename(sniffed)
+				} else {
+					filename = cleanAttachmentFilename(filename)
+				}
+				meta := inspectDraftImage(data, sniffed)
+				parts = append(parts, importedDraftPart{
+					id:          attID,
+					inline:      true,
+					filename:    filename,
+					contentType: sniffed,
+					data:        data,
+					meta:        meta,
+				})
+				seenCID[cidKey] = true
+				cidToURL[cidKey] = draftAttachmentURL(draftID, attID)
+				return true
+			}
+			// Non-raster cid: part (e.g. SVG): never wire into <img src>; drop
+			// unless it was explicitly marked Content-Disposition: attachment.
+			if !explicitAttachment {
+				return true
+			}
+		}
+
+		// Regular file attachment.
+		if len(parts) >= maxDraftAttachments {
+			importErr = fmt.Errorf("%w: a message can hold at most %d files", ErrInvalidDraft, maxDraftAttachments)
+			return false
+		}
+		attID, idErr := id.New(id.PrefixMailAttachment)
+		if idErr != nil {
+			importErr = idErr
+			return false
+		}
+		filename := cleanAttachmentFilename(rawFilename)
+		contentType := attachmentTypeFor(filename, declaredCT, data)
+		var meta inlineImageMeta
+		if composeImageTypes[sniffed] {
+			meta = inspectDraftImage(data, sniffed)
+		}
+		parts = append(parts, importedDraftPart{
+			id:          attID,
+			inline:      false,
+			filename:    filename,
+			contentType: contentType,
+			data:        data,
+			meta:        meta,
+		})
+		return true
+	})
+	if importErr != nil {
+		return nil, nil, importErr
+	}
+	return parts, cidToURL, nil
 }
 
 // plainTextToComposeHTML wraps a plain-text remote draft in safe <p> paragraphs
@@ -1105,11 +1355,6 @@ func (s *Service) OpenRemoteDraft(ctx context.Context, workspaceID, userID, mess
 	}
 
 	parsed, _ := ParseMIME(raw)
-	// Outpost drafts hold no attachments yet, so saving or sending this one
-	// would silently drop its files. Leave it to the app that started it.
-	if msg.HasAttachments != 0 || len(parsed.Attachments) > 0 {
-		return MailDraftResource{}, fmt.Errorf("%w: it has attachments, which Outpost can't keep in a draft yet. Finish it in the mail app that started it", ErrInvalidDraft)
-	}
 	toList := pickAddresses(parsed.To, decodeAddressList(msg.ToJson))
 	ccList := pickAddresses(parsed.Cc, decodeAddressList(msg.CcJson))
 	bccList := pickAddresses(parsed.Bcc, decodeAddressList(msg.BccJson))
@@ -1127,9 +1372,26 @@ func (s *Service) OpenRemoteDraft(ctx context.Context, workspaceID, userID, mess
 		return MailDraftResource{}, err
 	}
 
+	draftID, err := id.New(id.PrefixMailDraft)
+	if err != nil {
+		return MailDraftResource{}, err
+	}
+	rawHTML, hasHTML := findHTMLBody(raw)
+	importedParts, cidToURL, err := importRemoteDraftParts(raw, rawHTML, draftID, s.MaxSimpleUploadBytes())
+	if err != nil {
+		return MailDraftResource{}, err
+	}
+
 	var bodyHTML string
-	if rawHTML, ok := findHTMLBody(raw); ok {
-		bodyHTML = composeEditorHTML(rawHTML)
+	if hasHTML {
+		bodyHTML = composeEditorHTMLWithImages(rawHTML, func(src string) (string, bool) {
+			cidKey, ok := parseCIDRef(src)
+			if !ok {
+				return "", false
+			}
+			u, found := cidToURL[cidKey]
+			return u, found
+		})
 	}
 	if bodyHTML == "" {
 		bodyHTML = plainTextToComposeHTML(firstNonEmpty(parsed.TextBody, msg.TextBody))
@@ -1153,8 +1415,8 @@ func (s *Service) OpenRemoteDraft(ctx context.Context, workspaceID, userID, mess
 				RemoteUidvalidity: msg.Uidvalidity,
 				RemoteUid:         msg.Uid,
 			}); ferr == nil {
-				out = draftFromRow(existing)
-				return nil
+				out, err = withAttachmentsTx(ctx, q, workspaceID, draftFromRow(existing))
+				return err
 			} else if !errors.Is(ferr, sql.ErrNoRows) {
 				return ferr
 			}
@@ -1176,10 +1438,6 @@ func (s *Service) OpenRemoteDraft(ctx context.Context, workspaceID, userID, mess
 			}
 		}
 
-		draftID, err := id.New(id.PrefixMailDraft)
-		if err != nil {
-			return err
-		}
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		createdAt := msg.ReceivedAt
 		if createdAt == "" {
@@ -1214,6 +1472,26 @@ func (s *Service) OpenRemoteDraft(ctx context.Context, workspaceID, userID, mess
 		if err != nil {
 			return err
 		}
+		for i, part := range importedParts {
+			if _, err := q.CreateMailDraftAttachment(ctx, sqlcgen.CreateMailDraftAttachmentParams{
+				ID:          part.id,
+				WorkspaceID: workspaceID,
+				DraftID:     row.ID,
+				Position:    int64(i),
+				Attached:    true,
+				Inline:      part.inline,
+				Filename:    part.filename,
+				ContentType: part.contentType,
+				SizeBytes:   int64(len(part.data)),
+				Width:       int64(part.meta.Width),
+				Height:      int64(part.meta.Height),
+				Animated:    part.meta.Animated,
+				Data:        part.data,
+				CreatedAt:   nowStr,
+			}); err != nil {
+				return err
+			}
+		}
 		// Remove the cached mail_messages row so the draft now lives solely in
 		// mail_drafts and never shows twice in Drafts or search.
 		if err := q.DeleteMailMessageByID(ctx, sqlcgen.DeleteMailMessageByIDParams{
@@ -1232,7 +1510,9 @@ func (s *Service) OpenRemoteDraft(ctx context.Context, workspaceID, userID, mess
 		if err := syncThreadsDraftBumpTx(ctx, q, workspaceID, []string{row.ThreadID, msg.ThreadID}); err != nil {
 			return err
 		}
-		out = draftFromRow(row)
+		if out, err = withAttachmentsTx(ctx, q, workspaceID, draftFromRow(row)); err != nil {
+			return err
+		}
 		draftCh, err := s.appendDraftChangeTx(ctx, q, workspaceID, row.ID, row.ThreadID, out.ETag, wsync.OpUpsert)
 		if err != nil {
 			return err
