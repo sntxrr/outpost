@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -13,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
@@ -169,8 +174,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 8. Fixed built-in per-credential & per-Workspace rate + concurrency caps.
-	release, allowed, retryAfter, _ := h.limiter.Acquire(principal.MCPCredentialID, principal.WorkspaceID)
+	// 8. For POST requests, read the bounded request body under the 10s read
+	// deadline so we can distinguish long-lived 2026-07-28 subscriptions/listen
+	// streams from regular RPCs before applying concurrency limits and handler
+	// timeouts, and clear the read deadline before streaming.
+	isListen := false
+	if r.Method == http.MethodPost && r.Body != nil {
+		body, ok := h.readBoundedBody(w, r, principal, start)
+		if !ok {
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		isListen = isSubscriptionsListenRequest(r, body)
+	}
+
+	// 9. Fixed built-in per-credential & per-Workspace rate + concurrency caps
+	// (long-lived subscriptions/listen streams share the sliding-window rate
+	// budget but use their own concurrency pool so they never starve RPCs).
+	var (
+		release    func()
+		allowed    bool
+		retryAfter time.Duration
+	)
+	if isListen {
+		release, allowed, retryAfter, _ = h.limiter.AcquireListen(principal.MCPCredentialID, principal.WorkspaceID)
+	} else {
+		release, allowed, retryAfter, _ = h.limiter.Acquire(principal.MCPCredentialID, principal.WorkspaceID)
+	}
 	if !allowed {
 		writeRetryAfter(w, retryAfter)
 		h.metrics.RecordRequest("other", OutcomeRateLimited)
@@ -180,10 +210,77 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	// 9. Enforce 10s read deadline on the underlying connection (cleared on return
-	// so keep-alive connections remain reusable), 1 MiB body limit, and 30s handler
-	// execution timeout.
+	// 10. Dispatch to the shared stateless MCP server (with 30s handler timeout
+	// for normal RPCs, or unbounded SSE lifetime for 2026-07-28 subscriptions/listen).
+	if isListen {
+		h.serveStreamableListen(w, r, principal, grant, start)
+		return
+	}
 	h.serveStreamableWithLimits(w, r, principal, grant, start)
+}
+
+func (h *Handler) readBoundedBody(w http.ResponseWriter, r *http.Request, principal *authctx.Principal, start time.Time) ([]byte, bool) {
+	clearDeadline := h.applyReadDeadline(w)
+	defer clearDeadline()
+
+	limited := http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
+	body, err := io.ReadAll(limited)
+	_ = r.Body.Close()
+	if err == nil {
+		return body, true
+	}
+
+	ctx := r.Context()
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		h.metrics.RecordRequest("other", OutcomeError)
+		h.logMCPEvent(ctx, principal, "", "", "", OutcomeError, h.clk.Now().Sub(start))
+		http.Error(w, fmt.Sprintf("request body exceeds %d bytes", mbe.Limit), http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		h.metrics.RecordRequest("other", OutcomeError)
+		h.logMCPEvent(ctx, principal, "", "", "", OutcomeError, h.clk.Now().Sub(start))
+		http.Error(w, "Request Timeout: reading /mcp request body timed out", http.StatusRequestTimeout)
+		return nil, false
+	}
+	h.metrics.RecordRequest("other", OutcomeError)
+	h.logMCPEvent(ctx, principal, "", "", "", OutcomeError, h.clk.Now().Sub(start))
+	http.Error(w, "Bad Request: failed to read request body", http.StatusBadRequest)
+	return nil, false
+}
+
+const mcpProtocolVersion20260728 = "2026-07-28"
+
+// isSubscriptionsListenRequest reports whether a POST body carries a
+// 2026-07-28+ JSON-RPC subscriptions/listen call.
+func isSubscriptionsListenRequest(r *http.Request, body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var env struct {
+		Method string `json:"method"`
+		Params struct {
+			Meta map[string]any `json:"_meta"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return false
+	}
+	if env.Method != "subscriptions/listen" {
+		return false
+	}
+	if pv := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); pv >= mcpProtocolVersion20260728 {
+		return true
+	}
+	if env.Params.Meta != nil {
+		if pv, ok := env.Params.Meta[sdkmcp.MetaKeyProtocolVersion].(string); ok && strings.TrimSpace(pv) >= mcpProtocolVersion20260728 {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) applyReadDeadline(w http.ResponseWriter) func() {
@@ -201,6 +298,24 @@ func (h *Handler) applyReadDeadline(w http.ResponseWriter) func() {
 		}
 	}
 	return func() {}
+}
+
+func (h *Handler) serveStreamableListen(w http.ResponseWriter, r *http.Request, principal *authctx.Principal, grant auth.MCPGrant, start time.Time) {
+	ctx := r.Context()
+
+	var dispatched atomic.Bool
+	reqCtx := authctx.WithPrincipal(ctx, principal)
+	reqCtx = WithGrant(reqCtx, grant)
+	reqCtx = withDispatchedFlag(reqCtx, &dispatched)
+	reqCtx = withHTTPCancelContext(reqCtx)
+
+	sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	h.streamable.ServeHTTP(sw, r.WithContext(reqCtx))
+
+	if !dispatched.Load() && sw.status >= http.StatusBadRequest {
+		h.metrics.RecordRequest("other", OutcomeError)
+		h.logMCPEvent(ctx, principal, "", "", "", OutcomeError, h.clk.Now().Sub(start))
+	}
 }
 
 func (h *Handler) serveStreamableWithLimits(w http.ResponseWriter, r *http.Request, principal *authctx.Principal, grant auth.MCPGrant, start time.Time) {
@@ -258,6 +373,10 @@ func (s *statusCaptureWriter) Write(p []byte) (int, error) {
 		s.WriteHeader(http.StatusOK)
 	}
 	return s.ResponseWriter.Write(p)
+}
+
+func (s *statusCaptureWriter) Flush() {
+	_ = http.NewResponseController(s.ResponseWriter).Flush()
 }
 
 func (s *statusCaptureWriter) Unwrap() http.ResponseWriter {

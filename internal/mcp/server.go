@@ -55,6 +55,7 @@ type Dependencies struct {
 	// Optional overrides for deterministic tests (zero uses fixed production limits).
 	ReadDeadline        time.Duration
 	HandlerTimeout      time.Duration
+	StreamKeepAlive     time.Duration
 	ResponseBudgetBytes int
 	ExtraToolSets       []ToolSet
 }
@@ -250,6 +251,7 @@ type Handler struct {
 	logger         *slog.Logger
 	metrics        *Metrics
 	limiter        *trafficLimiter
+	listeners      *listenerHub
 	server         *sdkmcp.Server
 	streamable     *sdkmcp.StreamableHTTPHandler
 	specs          map[string]ToolSpec
@@ -284,6 +286,11 @@ func NewHandler(deps Dependencies) *Handler {
 		budget = AggregateResponseBudgetBytes
 	}
 
+	// Advertise Tools.ListChanged=true on the shared server so 2026-07-28
+	// server/discover responses and subscriptions/listen opt-ins allow
+	// notifications/tools/list_changed. receivingMiddleware strips ListChanged
+	// back to false on legacy initialize responses where stateless HTTP cannot
+	// deliver server-to-client notifications.
 	srv := sdkmcp.NewServer(
 		&sdkmcp.Implementation{
 			Name:    "outpost",
@@ -294,7 +301,7 @@ func NewHandler(deps Dependencies) *Handler {
 			PageSize: ServerToolPageSize,
 			Capabilities: &sdkmcp.ServerCapabilities{
 				Tools: &sdkmcp.ToolCapabilities{
-					ListChanged: false,
+					ListChanged: true,
 				},
 			},
 		},
@@ -306,6 +313,7 @@ func NewHandler(deps Dependencies) *Handler {
 		logger:         mcpLogger,
 		metrics:        m,
 		limiter:        newTrafficLimiter(clk),
+		listeners:      newListenerHub(),
 		server:         srv,
 		specs:          make(map[string]ToolSpec),
 		readDeadline:   readDeadline,
@@ -328,6 +336,7 @@ func NewHandler(deps Dependencies) *Handler {
 	}
 
 	srv.AddReceivingMiddleware(h.receivingMiddleware())
+	srv.AddSendingMiddleware(h.sendingMiddleware())
 
 	h.streamable = sdkmcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *sdkmcp.Server { return h.server },
@@ -337,10 +346,84 @@ func NewHandler(deps Dependencies) *Handler {
 			DisableLocalhostProtection:   true,
 			MaxRequestBodyBytes:          MaxRequestBodyBytes,
 			PropagateRequestCancellation: true,
+			StreamKeepAlive:              deps.StreamKeepAlive,
 		},
 	)
 
 	return h
+}
+
+// NotifyCredentialToolsChanged signals open 2026-07-28 subscriptions/listen
+// streams belonging to credID so they receive notifications/tools/list_changed
+// when their effective tool list changed.
+func (h *Handler) NotifyCredentialToolsChanged(credID string) {
+	if h == nil {
+		return
+	}
+	h.listeners.notifyCredential(credID)
+}
+
+// NotifyAllToolsChanged signals all open 2026-07-28 subscriptions/listen
+// streams (for example after an Admin ceiling, max_tier, or allow_mail_send
+// change) so every credential whose effective tool list changed receives
+// notifications/tools/list_changed.
+func (h *Handler) NotifyAllToolsChanged() {
+	if h == nil {
+		return
+	}
+	h.listeners.notifyAll()
+}
+
+// DisconnectCredential closes open subscriptions/listen streams for credID.
+func (h *Handler) DisconnectCredential(credID string) {
+	if h == nil {
+		return
+	}
+	h.listeners.disconnectCredential(credID)
+}
+
+// DisconnectOAuthFamily closes open subscriptions/listen streams backed by
+// oauthFamilyID.
+func (h *Handler) DisconnectOAuthFamily(familyID string) {
+	if h == nil {
+		return
+	}
+	h.listeners.disconnectOAuthFamily(familyID)
+}
+
+// DisconnectWorkspace closes open subscriptions/listen streams for workspaceID.
+func (h *Handler) DisconnectWorkspace(workspaceID string) {
+	if h == nil {
+		return
+	}
+	h.listeners.disconnectWorkspace(workspaceID)
+}
+
+// DisconnectAccessTokens closes open subscriptions/listen streams authenticated
+// with static MCP Access Tokens.
+func (h *Handler) DisconnectAccessTokens() {
+	if h == nil {
+		return
+	}
+	h.listeners.disconnectAccessTokens()
+}
+
+// DisconnectAll closes all open subscriptions/listen streams without
+// permanently shutting down the Handler.
+func (h *Handler) DisconnectAll() {
+	if h == nil {
+		return
+	}
+	h.listeners.disconnectAll()
+}
+
+// Shutdown permanently closes all open subscriptions/listen streams so HTTP
+// server drain finishes cleanly.
+func (h *Handler) Shutdown() {
+	if h == nil {
+		return
+	}
+	h.listeners.shutdown()
 }
 
 // Server returns the underlying shared *sdkmcp.Server (for unit testing or inspection).
@@ -353,17 +436,147 @@ func (h *Handler) Metrics() *Metrics {
 	return h.metrics
 }
 
+func (h *Handler) sendingMiddleware() sdkmcp.Middleware {
+	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if err == nil && method == "notifications/subscriptions/acknowledged" {
+				if l := listenerFromContext(ctx); l != nil {
+					l.markAcked()
+				}
+			}
+			return res, err
+		}
+	}
+}
+
+func (h *Handler) runListenerPump(ctx context.Context, l *toolListListener) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-l.ackedCh:
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-l.notifyCh:
+			if !h.shouldNotifyListener(ctx, l) {
+				continue
+			}
+			notifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := l.session.NotifyToolListChanged(notifyCtx, nil)
+			cancel()
+			if err != nil {
+				l.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (h *Handler) shouldNotifyListener(ctx context.Context, l *toolListListener) bool {
+	var authSvc *auth.Service
+	if h.deps.Auth != nil {
+		authSvc = h.deps.Auth()
+	}
+	if authSvc == nil || l.principal == nil {
+		return true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	grant, err := authSvc.ResolveMCPGrant(checkCtx, l.principal)
+	if err != nil {
+		if errors.Is(err, auth.ErrMCPDisabled) ||
+			errors.Is(err, auth.ErrMCPUserDisabled) ||
+			errors.Is(err, auth.ErrMCPPermissionDenied) ||
+			errors.Is(err, authctx.ErrUnauthenticated) {
+			l.cancel()
+		}
+		return false
+	}
+	if grant.Effective == l.lastEffective {
+		return false
+	}
+	l.lastEffective = grant.Effective
+	return true
+}
+
 func (h *Handler) receivingMiddleware() sdkmcp.Middleware {
 	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
 		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
 			markDispatched(ctx)
-			ctx, cancel := bindToHTTPCancelContext(ctx, h.handlerTimeout)
-			defer cancel()
 			start := h.clk.Now()
 			principal, _ := PrincipalFromContext(ctx)
 			grant, hasGrant := GrantFromContext(ctx)
 
+			if method == "subscriptions/listen" {
+				listenCtx, listenCancel := bindToHTTPCancelContext(ctx, 0)
+				defer listenCancel()
+
+				listenReq, _ := req.(*sdkmcp.SubscriptionsListenRequest)
+				wantsTools := listenReq != nil &&
+					listenReq.Params != nil &&
+					listenReq.Params.Notifications != nil &&
+					listenReq.Params.Notifications.ToolsListChanged
+
+				if wantsTools {
+					if ss, ok := req.GetSession().(*sdkmcp.ServerSession); ok && ss != nil {
+						l := newToolListListener(ss, listenCancel, principal, grant.Effective)
+						if !h.listeners.add(l) {
+							h.metrics.RecordRequest(method, OutcomeOK)
+							h.logMCPEvent(listenCtx, principal, method, "", "", OutcomeOK, h.clk.Now().Sub(start))
+							return nil, context.Canceled
+						}
+						defer h.listeners.remove(l)
+						listenCtx = withListener(listenCtx, l)
+
+						pumpDone := make(chan struct{})
+						go func() {
+							defer close(pumpDone)
+							h.runListenerPump(listenCtx, l)
+						}()
+						defer func() {
+							listenCancel()
+							<-pumpDone
+						}()
+					}
+				}
+
+				res, err := next(listenCtx, method, req)
+				outcome := OutcomeOK
+				if err != nil && !errors.Is(err, context.Canceled) {
+					outcome = OutcomeError
+				}
+				h.metrics.RecordRequest(method, outcome)
+				h.logMCPEvent(listenCtx, principal, method, "", "", outcome, h.clk.Now().Sub(start))
+				return res, err
+			}
+
+			ctx, cancel := bindToHTTPCancelContext(ctx, h.handlerTimeout)
+			defer cancel()
+
 			switch method {
+			case "initialize":
+				res, err := next(ctx, method, req)
+				if err != nil {
+					h.metrics.RecordRequest(method, OutcomeError)
+					h.logMCPEvent(ctx, principal, method, "", "", OutcomeError, h.clk.Now().Sub(start))
+					return nil, err
+				}
+				// Legacy (< 2026-07-28) clients rely on standalone GET SSE streams
+				// that stateless HTTP rejects with 405, so listChanged notifications
+				// cannot be delivered on legacy sessions.
+				if initRes, ok := res.(*sdkmcp.InitializeResult); ok && initRes != nil && initRes.Capabilities != nil && initRes.Capabilities.Tools != nil {
+					toolsCap := *initRes.Capabilities.Tools
+					toolsCap.ListChanged = false
+					initRes.Capabilities.Tools = &toolsCap
+				}
+				h.metrics.RecordRequest(method, OutcomeOK)
+				h.logMCPEvent(ctx, principal, method, "", "", OutcomeOK, h.clk.Now().Sub(start))
+				return res, nil
+
 			case "tools/list":
 				res, err := next(ctx, method, req)
 				if err != nil {

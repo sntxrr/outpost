@@ -84,10 +84,12 @@ type Dependencies struct {
 	ProviderNetwork outbound.Network
 }
 
-// Router wraps the root chi HTTP handler and the Huma OpenAPI 3.1 API instance.
+// Router wraps the root chi HTTP handler, the Huma OpenAPI 3.1 API instance,
+// and the mounted built-in MCP Streamable HTTP handler.
 type Router struct {
 	Handler http.Handler
 	API     huma.API
+	MCP     *mcp.Handler
 }
 
 // OAuthMeta advertises OAuth 2.0 Authorization Code + PKCE endpoints for clients.
@@ -581,6 +583,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	return &Router{
 		Handler: root,
 		API:     api,
+		MCP:     mcpHandler,
 	}, nil
 }
 
