@@ -480,4 +480,61 @@ describe('useAppearanceMutation shared queue & ETag serialization', () => {
     // After settling and unsubscribing, the queue prunes cleanly back to the empty snapshot.
     expect(getAppearanceQueueSnapshot('user-a')).toEqual({ pending: {}, pickVersion: 0 });
   });
+
+  it('never flashes resolved appearance back to the old cached value while cancelQueries awaits after PATCH', async () => {
+    const queryClient = createTestQueryClient();
+    const userID = 'user-no-flash';
+    const initial = makePreferences({ theme: 'graphite', mode: 'system', surface: 'inset', etag: '"preferences-1"' });
+    const confirmed = makePreferences({ theme: 'cobalt', mode: 'system', surface: 'inset', etag: '"preferences-2"' });
+    queryClient.setQueryData(preferencesQuery(userID).queryKey, initial);
+
+    const cancelGate = createDeferred<void>();
+    const postPatchCancelStarted = createDeferred<void>();
+    const origCancel = queryClient.cancelQueries.bind(queryClient);
+    let patchResolved = false;
+    let heldPostPatchCancel = false;
+    vi.spyOn(queryClient, 'cancelQueries').mockImplementation((...args) => {
+      // Hold the first cancelQueries call after PATCH resolves to observe intermediate snapshots.
+      if (patchResolved && !heldPostPatchCancel) {
+        heldPostPatchCancel = true;
+        postPatchCancelStarted.resolve();
+        return cancelGate.promise.then(() => origCancel(...args));
+      }
+      return origCancel(...args);
+    });
+
+    const observedThemes: string[] = [];
+    const unsubscribe = subscribeAppearanceQueue(userID, () => {
+      const cached = queryClient.getQueryData<Preferences>(preferencesQuery(userID).queryKey);
+      const pending = getAppearanceQueueSnapshot(userID).pending;
+      observedThemes.push(resolveChosenAppearance(cached, pending).theme);
+    });
+
+    const caller = createCaller(queryClient, userID, {
+      patchPreferences: vi.fn(async () => {
+        patchResolved = true;
+        return okResult(confirmed);
+      }),
+      apply: vi.fn(),
+      readApplied: () => normalizeAppearance(initial),
+    });
+
+    try {
+      const p = caller.pick({ theme: 'cobalt' });
+      await postPatchCancelStarted.promise;
+      // While post-PATCH cancelQueries is pending, resolved theme must still be cobalt (never flashed to graphite).
+      const duringCancel = resolveChosenAppearance(
+        queryClient.getQueryData<Preferences>(preferencesQuery(userID).queryKey),
+        getAppearanceQueueSnapshot(userID).pending,
+      );
+      expect(duringCancel.theme).toBe('cobalt');
+
+      cancelGate.resolve();
+      await p;
+      expect(observedThemes).not.toContain('graphite');
+      expect(observedThemes.every((theme) => theme === 'cobalt')).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
 });
