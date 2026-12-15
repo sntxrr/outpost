@@ -173,6 +173,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type davFailure struct {
 	status    int
 	condition Element
+	reason    string
+	cause     error
 }
 
 func (e davFailure) Error() string { return http.StatusText(e.status) }
@@ -474,7 +476,7 @@ func readDAVBody(w http.ResponseWriter, r *http.Request, max int64) ([]byte, err
 		if errors.As(err, &oversized) {
 			return nil, davFailure{status: http.StatusRequestEntityTooLarge}
 		}
-		return nil, davFailure{status: http.StatusBadRequest}
+		return nil, davFailure{status: http.StatusBadRequest, reason: "read_body_failed", cause: err}
 	}
 	return raw, nil
 }

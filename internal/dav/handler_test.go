@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -265,6 +266,11 @@ type davHarness struct {
 
 func newDAVHarness(t *testing.T) *davHarness {
 	t.Helper()
+	return newDAVHarnessWithLogger(t, nil)
+}
+
+func newDAVHarnessWithLogger(t *testing.T, logger *slog.Logger) *davHarness {
+	t.Helper()
 	ctx := t.Context()
 	clk := clock.NewFake(time.Date(2027, 5, 1, 10, 0, 0, 0, time.UTC))
 	dir := t.TempDir()
@@ -338,6 +344,7 @@ func newDAVHarness(t *testing.T) *davHarness {
 		Auth:     h.auth,
 		Calendar: h.calSvc,
 		Contacts: h.contactsSvc,
+		Logger:   logger,
 	})
 	if err != nil {
 		t.Fatalf("new dav handler: %v", err)
