@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import type { components } from '../api/schema';
 import { SectionLayout } from '../components/ui/section-layout';
 import { AppearanceSettings } from './appearance';
+import { normalizeHash, readLocationKey } from './hash-disclosure';
 import { ProfileSettings } from './profile';
 import { settingsGroups, settingsHashes, settingsSections } from './sections';
 import './settings.css';
@@ -15,9 +16,9 @@ export function settingsSectionFor(pathname: string) {
 }
 
 export function SettingsLayout() {
-  const { pathname, hash } = useLocation();
+  const { pathname, hash, state } = useLocation();
   const section = settingsSectionFor(pathname);
-  useLandOnControl(pathname, hash);
+  useLandOnControl(pathname, hash, readLocationKey(state));
   return (
     <>
       <header className="workspace-heading settings-heading">
@@ -33,16 +34,21 @@ export function SettingsLayout() {
 
 /*
  * A Ctrl+K result lands on a control by its hash. The section's data may still
- * be loading, so wait for the element to appear, then scroll to it and focus
- * its first control.
+ * be loading, so wait for the element to appear, open any enclosing or target
+ * disclosure, then scroll to it and focus its first control.
  */
-function useLandOnControl(pathname: string, hash: string) {
+function useLandOnControl(pathname: string, hash: string, navKey: string) {
   useEffect(() => {
-    if (!hash || !settingsHashes.has(hash)) return;
+    const cleanHash = normalizeHash(hash);
+    if (!cleanHash || !settingsHashes.has(cleanHash)) return;
     let done = false;
     const land = () => {
-      const target = document.getElementById(hash);
+      const target = document.getElementById(cleanHash);
       if (!target || done) return false;
+      const disclosure = target instanceof HTMLDetailsElement ? target : target.closest('details');
+      if (disclosure && !disclosure.open) {
+        disclosure.open = true;
+      }
       const controls = 'button, input, select, textarea, summary, a[href]';
       const focusable = target.matches(controls) ? target : target.querySelector<HTMLElement>(controls);
       // A control that is still loading is disabled; wait until it is ready.
@@ -59,7 +65,7 @@ function useLandOnControl(pathname: string, hash: string) {
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
     const stop = window.setTimeout(() => observer.disconnect(), 10_000);
     return () => { observer.disconnect(); window.clearTimeout(stop); };
-  }, [pathname, hash]);
+  }, [pathname, hash, navKey]);
 }
 
 export function ProfileAndAppearance({ user }: { user: components['schemas']['UserProfileResponse'] }) {

@@ -1147,4 +1147,69 @@ test.describe('Settings at desktop size', () => {
     const listBar = (await page.locator('.contacts-list-bar').boundingBox())!;
     expect(Math.abs(listBar.y - sidebarBar.y)).toBeLessThanOrEqual(1);
   });
+
+  test('Mail Senders & lists disclosures render cleanly across Light/Dark modes and all three Surface styles', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await post(context, origin, '/mail/remote-image-senders', { address: 'photos@studio.example' });
+
+    const setAppearance = async (surface: 'inset' | 'hybrid' | 'flat', mode: 'light' | 'dark') => {
+      const res = await context.request.patch(origin + '/api/v1/me/preferences', {
+        headers: { Origin: origin },
+        data: { surface, mode },
+      });
+      expect(res.ok()).toBe(true);
+    };
+
+    const readDisclosureMetrics = () =>
+      page.evaluate(() => {
+        const disclosure = document.getElementById('unsubscribed-lists') as HTMLElement;
+        const group = document.getElementById('senders-and-lists') as HTMLElement;
+        const dStyle = getComputedStyle(disclosure);
+        const gStyle = getComputedStyle(group);
+        return {
+          surface: document.documentElement.dataset.surface,
+          mode: document.documentElement.dataset.mode,
+          disclosureRadius: parseFloat(dStyle.borderTopLeftRadius),
+          disclosureBg: dStyle.backgroundColor,
+          groupBg: gStyle.backgroundColor,
+          overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+
+    await setAppearance('inset', 'light');
+    await page.goto('/settings/mail#unsubscribed-lists');
+    const unsubDisclosure = page.getByTestId('mail-unsubscribed-lists');
+    const remoteDisclosure = page.getByTestId('mail-remote-senders');
+    await expect(unsubDisclosure).toHaveAttribute('open', '');
+    await expect(remoteDisclosure).not.toHaveAttribute('open', /.*/);
+    const insetLight = await readDisclosureMetrics();
+    expect(insetLight.surface).toBe('inset');
+    expect(insetLight.mode).toBe('light');
+    expect(insetLight.disclosureRadius).toBeGreaterThanOrEqual(8);
+    expect(insetLight.overflowX).toBeLessThanOrEqual(1);
+
+    await setAppearance('hybrid', 'dark');
+    await page.reload();
+    await expect(unsubDisclosure).toHaveAttribute('open', '');
+    const hybridDark = await readDisclosureMetrics();
+    expect(hybridDark.surface).toBe('hybrid');
+    expect(hybridDark.mode).toBe('dark');
+    expect(hybridDark.disclosureRadius).toBeGreaterThanOrEqual(8);
+    expect(hybridDark.disclosureBg).not.toBe(insetLight.disclosureBg);
+    expect(hybridDark.overflowX).toBeLessThanOrEqual(1);
+
+    await setAppearance('flat', 'light');
+    await page.reload();
+    await expect(unsubDisclosure).toHaveAttribute('open', '');
+    const flatLight = await readDisclosureMetrics();
+    expect(flatLight.surface).toBe('flat');
+    expect(flatLight.mode).toBe('light');
+    expect(flatLight.disclosureRadius).toBeLessThan(insetLight.disclosureRadius);
+    expect(flatLight.disclosureBg).not.toBe(insetLight.disclosureBg);
+    expect(flatLight.overflowX).toBeLessThanOrEqual(1);
+  });
 });

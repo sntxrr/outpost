@@ -51,6 +51,10 @@
     @apply flex min-w-0 items-center gap-2;
   }
 
+  .mail-header-recipients:has(.mail-unsubscribe-slot) {
+    @apply flex-wrap gap-y-1;
+  }
+
   .mail-recipients-trigger {
     @apply inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 text-xs;
     margin-inline-start: -0.25rem;

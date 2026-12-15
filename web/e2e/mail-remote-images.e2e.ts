@@ -104,11 +104,14 @@ test('loads remote images through the image proxy on request and for allowed sen
   await expect.poll(() => naturalWidth(photo)).toBe(3);
   await expect(readingPane.getByTestId('mail-remote-notice')).toHaveCount(0);
 
-  // The sender is listed in Mail settings and can be removed there.
-  await page.goto('/settings/mail');
+  // The sender is listed in Mail settings under Senders & lists and auto-opens on #remote-images.
+  await page.goto('/settings/mail#remote-images');
   const senders = page.getByTestId('mail-remote-senders');
+  await expect(senders).toHaveAttribute('open', '');
+  await expect(senders.getByTestId('mail-remote-senders-count')).toHaveText('1');
   await expect(senders.getByTestId('mail-remote-sender')).toHaveText(/samira@studio\.example/);
   await senders.getByRole('button', { name: 'Stop always loading images from samira@studio.example' }).click();
+  await expect(senders.getByTestId('mail-remote-senders-count')).toHaveText('0');
   await expect(senders.getByText('No senders yet.')).toBeVisible();
 
   ({ readingPane, photo } = await openMessage(page));
@@ -324,8 +327,13 @@ test('shows verified BIMI logos in Comfortable rows only when the sender is allo
   // before returning to Mail and makes no stale /bimi-logo request.
   await page.getByTestId('mail-settings-link').click();
   const senders = page.getByTestId('mail-remote-senders');
+  await expect(senders).not.toHaveAttribute('open', /.*/);
+  await expect(senders.getByTestId('mail-remote-senders-count')).toHaveText('1');
+  await senders.locator('summary').click();
+  await expect(senders).toHaveAttribute('open', '');
   await expect(senders.getByTestId('mail-remote-sender')).toHaveText(/brand@studio\.example/);
   await senders.getByRole('button', { name: 'Stop always loading images from brand@studio.example' }).click();
+  await expect(senders.getByTestId('mail-remote-senders-count')).toHaveText('0');
   await expect(senders.getByText('No senders yet.')).toBeVisible();
 
   const logoCountBeforeReturn = logoRequests.length;

@@ -4,6 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startAdminEventStream } from '../admin/events';
 import { mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
 import { mailRuleRunsKey } from '../mail/rule-runs-query';
+import {
+  mailMessageDetailPrefixKey,
+  mailUnsubscribesKey,
+  subscribeMailUnsubscribeEvents,
+} from '../mail/unsubscribe-api';
 import { createWorkspaceEventDispatcher, type WorkspaceEventDispatcher } from './dispatcher';
 import { recordDriveQuerySeqValue } from './drive-seq';
 import {
@@ -1412,6 +1417,75 @@ describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up
     expect(messagesFetch).toHaveBeenCalledTimes(1);
 
     messagesDeferred.resolve('messages-v1');
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('invalidates only mail unsubscribes and message details on item.changed mail_unsubscribe without cancelling active message lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let messagesAborted = false;
+    const messagesDeferred = createDeferred<string>();
+    const messagesFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        messagesAborted = true;
+      });
+      return messagesDeferred.promise;
+    });
+    let conversationsAborted = false;
+    const conversationsDeferred = createDeferred<string>();
+    const conversationsFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        conversationsAborted = true;
+      });
+      return conversationsDeferred.promise;
+    });
+    const unsubscribesFetch = vi.fn(async () => ['mun-v1']);
+    const msgOneFetch = vi.fn(async () => ({ id: 'msg_1' }));
+    const msgTwoFetch = vi.fn(async () => ({ id: 'msg_2' }));
+
+    const observedEvents: Array<{ userID: string; resourceID?: string }> = [];
+    cleanups.push(subscribeMailUnsubscribeEvents((ev) => observedEvents.push(ev)));
+
+    observeQuery(queryClient, mailUnsubscribesKey(userID), unsubscribesFetch);
+    observeQuery(queryClient, [...mailMessageDetailPrefixKey(userID), 'msg_1'], msgOneFetch);
+    observeQuery(queryClient, [...mailMessageDetailPrefixKey(userID), 'msg_2'], msgTwoFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    unsubscribesFetch.mockClear();
+    msgOneFetch.mockClear();
+    msgTwoFetch.mockClear();
+
+    // Start in-flight active Mail message and conversation list fetches AFTER the stream is open.
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], messagesFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversations', 'inbox'], conversationsFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    // Emit item.changed for mail_unsubscribe.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_unsubscribe',
+      resource_id: 'mun_01',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(unsubscribesFetch).toHaveBeenCalledTimes(1);
+    expect(msgOneFetch).toHaveBeenCalledTimes(1);
+    expect(msgTwoFetch).toHaveBeenCalledTimes(1);
+    expect(observedEvents).toEqual([{ userID, resourceID: 'mun_01' }]);
+    expect(messagesAborted).toBe(false);
+    expect(conversationsAborted).toBe(false);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    messagesDeferred.resolve('messages-v1');
+    conversationsDeferred.resolve('conversations-v1');
     await vi.advanceTimersByTimeAsync(0);
   });
 });

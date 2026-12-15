@@ -17,6 +17,7 @@ import { MessageRecipients, MessageSender } from './message-header';
 import type { CreateRuleFromMessageRequest } from './rule-prefill';
 import { MailThreadBar, printReader, type ShortcutBindings } from './thread-bar';
 import type { MailMessageAction } from './triage-api';
+import { MailUnsubscribeControl, MailUnsubscribedBanner } from './unsubscribe';
 import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
@@ -322,6 +323,7 @@ export function MailReadingPane({
                       userID={userID}
                       message={activeMessage}
                       account={showMultipleAccounts ? activeAccount : null}
+                      trailing={<MailUnsubscribeControl userID={userID} message={activeMessage} />}
                     />
                   </div>
                   <MessageReplyButtons userID={userID} threadID={selectedSummary.id} message={activeMessage} />
@@ -336,6 +338,8 @@ export function MailReadingPane({
                   />
                 )}
               </header>
+
+              <MailUnsubscribedBanner userID={userID} message={activeMessage} />
 
               {activeMessage.has_html ? (
                 <MailHTMLBody
