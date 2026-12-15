@@ -24,6 +24,7 @@ import { MailUnsubscribeControl, MailUnsubscribedBanner } from './unsubscribe';
 import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
+import { isMailViewOverrideTarget } from './views-api';
 
 interface MailReadingPaneProps {
   userID: string;
@@ -179,7 +180,9 @@ export function MailReadingPane({
             let conversationAvailable: ReadonlySet<MailMessageAction> = selectedRow ? readerActions : new Set();
             if (selectedRow && triage.actionScopeRole === undefined && reader.messages.length > 0 && conversationAvailable.has('move_to_inbox')) {
               const isStarredView = !view.search.active && view.selection.kind === 'unified' && view.selection.id === 'flagged';
-              const isAllMailView = !view.search.active && view.selection.kind === 'unified' && view.selection.id === 'all_mail';
+              const isAllMailView =
+                !view.search.active &&
+                (view.selection.kind === 'mail_view' || (view.selection.kind === 'unified' && view.selection.id === 'all_mail'));
               const hasMovableNonInbox = reader.messages.some((msg) => {
                 const folder = view.folders.find((f) => f.id === msg.folder_id);
                 if (!folder) return false;
@@ -224,6 +227,23 @@ export function MailReadingPane({
                 }
                 addToTasksPhoneItems={taskTarget ? renderAddToTasksPhoneItems(taskTarget) : undefined}
                 onAddToCalendar={calendarTarget ? () => addMailToCalendar(calendarTarget) : undefined}
+                onMailViews={
+                  selectedRow && triage.canEditMailViews([selectedRow])
+                    ? () => triage.setViewsPickerRows([selectedRow])
+                    : undefined
+                }
+                removeFromView={
+                  !view.search.active &&
+                  view.activeMailView &&
+                  isMailViewOverrideTarget(view.activeMailView) &&
+                  selectedRow &&
+                  triage.canEditMailViews([selectedRow])
+                    ? {
+                        name: view.activeMailView.name,
+                        onRemove: () => triage.runMailViewOverride(view.activeMailView!, 'manual_remove', [selectedRow]),
+                      }
+                    : undefined
+                }
                 onCreateRule={
                   calendarTarget
                     ? () =>
@@ -295,6 +315,29 @@ export function MailReadingPane({
               onAddToCalendar={
                 activeMessage && !activeMessage.is_draft ? () => addMailToCalendar(activeMessage) : undefined
               }
+              onMailViews={(() => {
+                const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);
+                return target && triage.canEditMailViews([target])
+                  ? () => triage.setViewsPickerRows([target])
+                  : undefined;
+              })()}
+              removeFromView={(() => {
+                const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);
+                if (
+                  view.search.active ||
+                  !view.activeMailView ||
+                  !isMailViewOverrideTarget(view.activeMailView) ||
+                  !target ||
+                  !triage.canEditMailViews([target])
+                ) {
+                  return undefined;
+                }
+                const currentView = view.activeMailView;
+                return {
+                  name: currentView.name,
+                  onRemove: () => triage.runMailViewOverride(currentView, 'manual_remove', [target]),
+                };
+              })()}
               onCreateRule={
                 activeMessage && !activeMessage.is_draft
                   ? () =>

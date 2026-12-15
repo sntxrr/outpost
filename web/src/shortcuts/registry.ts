@@ -56,6 +56,7 @@ export type ShortcutActionId =
   | 'mail.select'
   | 'mail.move'
   | 'mail.snooze'
+  | 'mail.views'
   | 'mail.followUp';
 
 export type SharedShortcutScope = 'Global' | 'Shell' | 'Navigation';
@@ -234,6 +235,7 @@ export const shortcuts: readonly ShortcutDefinition[] = [
   { id: 'mail.select', label: 'Select message', scope: 'Email', description: 'Check or uncheck the open message', binding: 'x' },
   { id: 'mail.move', label: 'Move to folder', scope: 'Email', description: 'Choose a folder to move the open or checked messages to', binding: 'v' },
   { id: 'mail.snooze', label: 'Snooze', scope: 'Email', description: 'Snooze the open or checked conversations', binding: 'b' },
+  { id: 'mail.views', label: 'Mail views', scope: 'Email', description: 'Add or remove the open or checked messages from Mail Views', binding: 'l' },
   { id: 'mail.followUp', label: 'Follow up', scope: 'Email', description: 'Set or edit a follow-up reminder on a sent message', binding: 'h' },
 ];
 

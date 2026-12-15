@@ -26,7 +26,7 @@ import {
 } from './mail-list-groups';
 import { conversationRow, messageRow, type ListRow } from './mail-list-rows';
 import { useScheduledMessages } from './scheduled/scheduled';
-import { isFilterOnlyQuery, mailListScope, useMailSearch } from './search';
+import { isFilterOnlyQuery, mailListScope, splitMailQuery, useMailSearch } from './search';
 import { useSnoozedCount } from './snooze/snooze-api';
 import { userTimeZone } from './time-presets';
 import {
@@ -39,6 +39,13 @@ import {
   waitingForDefaultInbox,
   type MailSelection,
 } from './unified-nav';
+import {
+  mailViewUnreadCount,
+  useMailViewConversations,
+  useMailViewMessages,
+  useMailViews,
+  type MailViewListFilter,
+} from './views-api';
 
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
@@ -236,11 +243,14 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
 
   const accounts = accountsQuery.data ?? [];
   const folders = foldersQuery.data ?? [];
+  const viewsQuery = useMailViews(userID, { enabled: accounts.length > 0 });
+  const mailViews = viewsQuery.data ?? [];
   const markReadDelay = prefsQuery.data?.mail_mark_read_delay ?? 'short_pause';
   // Conversations are on unless the User turned grouping off. Wait for the
   // preference so the list doesn't load twice.
   const prefsSettled = prefsQuery.isSuccess || prefsQuery.isError;
   const foldersSettled = foldersQuery.isSuccess || foldersQuery.isError;
+  const viewsSettled = viewsQuery.isSuccess || viewsQuery.isError;
   const startupAccountID = prefsQuery.data?.mail_startup_account_id ?? '';
   const validPickedSelection =
     pickedSelection &&
@@ -248,8 +258,17 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     foldersSettled &&
     !folders.some((f) => f.id === pickedSelection.id)
       ? null
-      : pickedSelection;
+      : pickedSelection &&
+          pickedSelection.kind === 'mail_view' &&
+          viewsSettled &&
+          !mailViews.some((v) => v.id === pickedSelection.id)
+        ? null
+        : pickedSelection;
   const selection = validPickedSelection ?? defaultMailSelection(accounts, folders, startupAccountID);
+  const activeMailView = useMemo(
+    () => (selection.kind === 'mail_view' ? mailViews.find((v) => v.id === selection.id) ?? null : null),
+    [selection, mailViews],
+  );
   const defaultViewKey = validPickedSelection
     ? null
     : selection.kind === 'scheduled'
@@ -360,6 +379,19 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     postSyncFoldersPending:
       needsPostSyncFolders || Boolean(targetInboxAccount && postSyncRefetchingID === targetInboxAccount.id),
   });
+  const filterOnly = isFilterOnlyQuery(filter);
+  const isMailViewSelection = selection.kind === 'mail_view';
+  const mailViewFiltersActive = isMailViewSelection && filterOnly;
+  const mailViewFilter = useMemo<MailViewListFilter>(() => {
+    if (!mailViewFiltersActive) return {};
+    const { filters } = splitMailQuery(filter);
+    return {
+      unread: filters.includes('is:unread'),
+      starred: filters.includes('is:flagged'),
+      hasAttachment: filters.includes('has:attachments'),
+    };
+  }, [mailViewFiltersActive, filter]);
+
   const listEnabled =
     accounts.length > 0 &&
     prefsSettled &&
@@ -367,14 +399,32 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     !waitingForInbox &&
     selection.kind !== 'scheduled' &&
     selection.kind !== 'follow_ups';
-  const messagesQuery = useMailMessages(userID, messageFilter, listEnabled && !grouping);
-  const conversationsQuery = useMailConversations(userID, messageFilter, listEnabled && grouping);
-  const listQuery = grouping ? conversationsQuery : messagesQuery;
-  const isMixedUnified = selection.kind === 'unified' && (selection.id === 'all_mail' || selection.id === 'flagged');
+  const standardListEnabled = listEnabled && !isMailViewSelection;
+  const mailViewListEnabled = listEnabled && isMailViewSelection;
+  const messagesQuery = useMailMessages(userID, messageFilter, standardListEnabled && !grouping);
+  const conversationsQuery = useMailConversations(userID, messageFilter, standardListEnabled && grouping);
+  const viewMessagesQuery = useMailViewMessages(
+    userID,
+    isMailViewSelection ? selection.id : null,
+    mailViewFilter,
+    mailViewListEnabled && !grouping,
+  );
+  const viewConversationsQuery = useMailViewConversations(
+    userID,
+    isMailViewSelection ? selection.id : null,
+    mailViewFilter,
+    mailViewListEnabled && grouping,
+  );
+  const activeMessagesQuery = isMailViewSelection ? viewMessagesQuery : messagesQuery;
+  const activeConversationsQuery = isMailViewSelection ? viewConversationsQuery : conversationsQuery;
+  const listQuery = grouping ? activeConversationsQuery : activeMessagesQuery;
+  const isMixedUnified =
+    isMailViewSelection ||
+    (selection.kind === 'unified' && (selection.id === 'all_mail' || selection.id === 'flagged'));
   const allRows = useMemo<ListRow[]>(() => {
     if (!grouping) {
       return (
-        messagesQuery.data?.pages.flatMap((page) =>
+        activeMessagesQuery.data?.pages.flatMap((page) =>
           (page.items ?? []).map((m) => {
             const folder = foldersByID.get(m.folder_id);
             return { ...messageRow(m), folderRole: folder ? (folder.role ?? '') : undefined };
@@ -385,7 +435,7 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     // A conversation whose newest message moved can come back on a later page; show it once.
     const seen = new Set<string>();
     const rows: ListRow[] = [];
-    for (const page of conversationsQuery.data?.pages ?? []) {
+    for (const page of activeConversationsQuery.data?.pages ?? []) {
       for (const c of page.items ?? []) {
         if (seen.has(c.id)) continue;
         seen.add(c.id);
@@ -393,14 +443,17 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
       }
     }
     return rows;
-  }, [grouping, messagesQuery.data, conversationsQuery.data, foldersByID, isMixedUnified]);
+  }, [grouping, activeMessagesQuery.data, activeConversationsQuery.data, foldersByID, isMixedUnified]);
 
   // Search results are single messages, whether or not grouping is on.
   // Filters alone narrow the list on screen; typing searches all mail.
-  const filterOnly = isFilterOnlyQuery(filter);
+  // Inside a Mail View, filter-only queries run natively against the view endpoint.
   const listScope = filterOnly ? mailListScope(selection, accounts) : null;
-  const filtersOnList = listScope !== null;
-  const search = useMailSearch(userID, listScope ? `${filter} ${listScope}` : filter);
+  const filtersOnList = listScope !== null || mailViewFiltersActive;
+  const search = useMailSearch(
+    userID,
+    mailViewFiltersActive ? '' : listScope ? `${filter} ${listScope}` : filter,
+  );
   const searchRows = useMemo(
     () => search.hits.map((hit) => ({ ...messageRow(hit), folderRole: hit.folder_role })),
     [search.hits],
@@ -409,17 +462,25 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
   const headingLabel = useMemo(() => {
     if (selection.kind === 'scheduled') return 'Scheduled';
     if (selection.kind === 'follow_ups') return 'Follow-ups';
+    if (selection.kind === 'mail_view') return activeMailView?.name ?? 'View';
     if (selection.kind === 'unified') return unifiedViewLabel(selection.id);
     const folder = folders.find((f) => f.id === selection.id);
     return folder ? folderLabel(folder) : 'Folder';
-  }, [selection, folders]);
+  }, [selection, folders, activeMailView]);
   // Where Back from a message goes, by name.
   const listTitle = search.active && !filtersOnList ? 'Search results' : headingLabel;
   const backTo = listTitle;
   // The unread count beside the list's name, as the sidebar shows it.
-  const headingUnread = selection.kind === 'folder'
-    ? folders.find((f) => f.id === selection.id)?.unread_count ?? 0
-    : selection.kind === 'unified' && selection.id === 'all_inboxes' ? allInboxesUnread : 0;
+  const headingUnread =
+    selection.kind === 'folder'
+      ? folders.find((f) => f.id === selection.id)?.unread_count ?? 0
+      : selection.kind === 'mail_view'
+        ? activeMailView
+          ? mailViewUnreadCount(activeMailView, grouping)
+          : 0
+        : selection.kind === 'unified' && selection.id === 'all_inboxes'
+          ? allInboxesUnread
+          : 0;
 
   // Trash and Spam show the messages there; other places leave them out of conversations.
   const selectedFolder =
@@ -450,7 +511,7 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
   const zone = userTimeZone(prefsQuery.data?.calendar_timezone);
   const weekStart: MailWeekStart = prefsQuery.data?.calendar_week_start === 'monday' ? 'monday' : 'sunday';
 
-  const selectionScopeKey = mailSelectionScopeKey({
+  const baseScopeKey = mailSelectionScopeKey({
     validPickedSelection,
     selection,
     searchActive: search.active,
@@ -459,6 +520,7 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     grouping,
     sort: effectiveSort,
   });
+  const selectionScopeKey = mailViewFiltersActive ? `${baseScopeKey}:filter:${filter.trim()}` : baseScopeKey;
 
   const grouped = shouldGroupMailList({
     searchActive: search.active,
@@ -559,9 +621,10 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     [accounts],
   );
   const showAccountTag =
-    selection.kind === 'unified' &&
-    ((selection.id === 'all_inboxes' && allInboxesAccountCount > 1) ||
-      ((selection.id === 'flagged' || selection.id === 'all_mail') && showMultipleAccounts));
+    (selection.kind === 'mail_view' && showMultipleAccounts) ||
+    (selection.kind === 'unified' &&
+      ((selection.id === 'all_inboxes' && allInboxesAccountCount > 1) ||
+        ((selection.id === 'flagged' || selection.id === 'all_mail') && showMultipleAccounts)));
 
   function handleSyncAll() {
     if (selection.kind === 'folder') {
@@ -623,6 +686,9 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     followUpsDueCount,
     badgeMode,
     scheduledCount,
+    mailViews,
+    activeMailView,
+    mailViewFiltersActive,
     selectionScopeKey,
     selectableRows,
     selectableRowsByID,

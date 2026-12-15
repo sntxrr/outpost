@@ -51,8 +51,8 @@ function useLandOnControl(pathname: string, hash: string, navKey: string) {
       }
       const controls = 'button, input, select, textarea, summary, a[href]';
       const focusable = target.matches(controls) ? target : target.querySelector<HTMLElement>(controls);
-      // A control that is still loading is disabled; wait until it is ready.
-      if (focusable?.matches(':disabled')) return false;
+      // A control or section that is still loading is busy/disabled; wait until it is ready.
+      if (target.dataset.settingsLoading === 'true' || focusable?.matches(':disabled')) return false;
       done = true;
       target.scrollIntoView({ block: 'center' });
       (focusable ?? target).focus({ preventScroll: true });
@@ -62,7 +62,7 @@ function useLandOnControl(pathname: string, hash: string, navKey: string) {
     };
     if (land()) return;
     const observer = new MutationObserver(() => { if (land()) observer.disconnect(); });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'data-settings-loading'] });
     const stop = window.setTimeout(() => observer.disconnect(), 10_000);
     return () => { observer.disconnect(); window.clearTimeout(stop); };
   }, [pathname, hash, navKey]);

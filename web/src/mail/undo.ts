@@ -106,7 +106,7 @@ export async function undoMoves(queryClient: QueryClient, userID: string, moved:
       requireData(await apiClient.POST('/api/v1/mail/messages/actions', { body: { action: 'flag', message_ids: batch } }));
     }
   } finally {
-    for (const kind of ['conversations', 'conversation', 'messages', 'message', 'search', 'snooze-counts']) {
+    for (const kind of ['conversations', 'conversation', 'messages', 'message', 'search', 'snooze-counts', 'views']) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, kind] });
     }
     void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });

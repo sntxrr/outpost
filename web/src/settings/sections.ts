@@ -50,7 +50,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
   {
     label: 'Apps',
     sections: [
-      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks'] },
+      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'invites', 'notifications', 'newsletters', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks'] },
       { id: 'calendar', label: 'Calendar', icon: CalendarDays, to: '/settings/calendar',
         keywords: ['default calendar', 'birthdays', 'tasks', 'caldav', 'invites', 'invitations', 'auto-apply', 'import', 'ics', 'webcal', 'preferences'] },
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
@@ -81,6 +81,13 @@ export const settingsControls: SettingsControl[] = [
   { id: 'sessions', label: 'Signed-in devices', section: 'security', hash: 'sessions', keywords: ['sessions', 'sign out', 'devices'] },
   { id: 'app-passwords', label: 'App passwords', section: 'connected-apps', hash: 'app-passwords', keywords: ['app password', 'dav password'] },
   { id: 'add-mail-account', label: 'Add a mail account', section: 'mail', hash: 'add-mail-account', keywords: ['imap', 'smtp', 'gmail', 'outlook', 'pop3'] },
+  {
+    id: 'mail-views',
+    label: 'Mail views',
+    section: 'mail',
+    hash: 'mail-views',
+    keywords: ['mail views', 'views', 'built-in views', 'vip', 'invites', 'notifications', 'newsletters', 'purchases', 'sidebar', 'hide views'],
+  },
   { id: 'mail-signatures', label: 'Signatures', section: 'mail', hash: 'mail-signatures', keywords: ['signature', 'signatures', 'email signature', 'sign-off', 'footer'] },
   { id: 'mail-rules', label: 'Rules', section: 'mail', hash: 'mail-rules', keywords: ['rules', 'mail rules', 'filters', 'auto-file', 'inbox rules', 'mailing list'] },
   { id: 'startup-inbox', label: 'Startup inbox', section: 'mail', hash: 'startup-inbox', keywords: ['startup inbox', 'default inbox', 'default from', 'from address', 'all inboxes'] },

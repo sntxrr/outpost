@@ -1580,4 +1580,114 @@
       color: CanvasText;
     }
   }
+
+  /* Collapsible Views App Drawer section and manual override picker. */
+  .mail-views-header {
+    @apply flex min-w-0 items-center justify-between gap-1 px-1;
+  }
+
+  .mail-views-toggle {
+    @apply flex min-h-7 min-w-0 flex-1 items-center gap-1 rounded px-1 text-start text-xs font-semibold;
+    color: var(--text-muted);
+  }
+
+  .mail-views-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mail-views-toggle:focus-visible,
+  .mail-views-settings-link:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -1px;
+  }
+
+  .mail-views-heading {
+    @apply truncate;
+  }
+
+  .mail-views-settings-link {
+    @apply grid size-6 shrink-0 place-items-center rounded;
+    color: var(--text-muted);
+  }
+
+  .mail-views-settings-link:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mail-views-empty {
+    @apply px-2 py-1 text-xs;
+    color: var(--text-muted);
+  }
+
+  .mail-views-picker-head {
+    @apply flex items-center justify-between gap-2;
+  }
+
+  .mail-views-picker-search {
+    @apply grid;
+  }
+
+  .mail-views-picker-empty {
+    @apply py-2 text-sm;
+    color: var(--text-muted);
+  }
+
+  .mail-views-picker-check {
+    @apply grid shrink-0 place-items-center;
+    inline-size: 1rem;
+    block-size: 1rem;
+    color: var(--accent-text);
+  }
+
+  .mail-views-picker-action {
+    @apply ms-auto shrink-0 text-xs font-medium;
+    color: var(--text-muted);
+  }
+
+  .mail-views-picker-list [role="option"][aria-selected="true"] .mail-views-picker-action {
+    color: var(--accent-text);
+  }
+
+  .mail-views-picker-list [role="option"][aria-disabled="true"] {
+    cursor: wait;
+    opacity: 0.65;
+  }
+
+  .mail-views-picker-unknown-actions {
+    @apply ms-auto flex shrink-0 items-center gap-1;
+  }
+
+  .mail-views-picker-inline-btn {
+    @apply rounded px-2 py-0.5 text-xs font-medium;
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  .mail-views-picker-inline-btn:hover {
+    background: var(--bg-hover);
+  }
+
+  :root[data-surface="flat"] .mail-views-picker {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
+
+  :root[data-surface="flat"] .mail-view-filter-chips {
+    border-block-end-color: var(--border-strong);
+  }
+
+  @media (pointer: coarse) {
+    .mail-views-toggle {
+      min-block-size: var(--control-size);
+    }
+
+    .mail-views-settings-link {
+      min-block-size: var(--control-size);
+      min-inline-size: var(--control-size);
+    }
+  }
 }

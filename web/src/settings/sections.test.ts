@@ -49,6 +49,10 @@ describe('settings search index', () => {
   });
 
   it.each([
+    ['mail-views', 'mail views'],
+    ['mail-views', 'invites'],
+    ['mail-views', 'notifications'],
+    ['mail-views', 'newsletters'],
     ['mail-send-checks', 'send checks'],
     ['mail-send-checks', 'forgotten attachment'],
     ['mail-send-checks', 'empty subject'],

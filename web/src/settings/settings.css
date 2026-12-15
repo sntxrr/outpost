@@ -376,6 +376,19 @@
     @apply flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs;
   }
 
+  .mail-views-toggles {
+    @apply mt-2 grid;
+  }
+
+  .mail-views-toggle-row {
+    @apply py-2.5;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-views-toggle-row:first-child {
+    padding-block-start: 0.5rem;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .mail-settings-disclosure-chevron {
       transition: none;

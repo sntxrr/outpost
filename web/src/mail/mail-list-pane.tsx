@@ -16,6 +16,7 @@ import { ContextMenu, ContextMenuActionList } from '../components/ui/context-men
 import { IconButton } from '../components/ui/icon-button';
 import { showToast } from '../components/ui/toast';
 import { PillarBar, PillarBarLead } from '../shell/pillar-frame';
+import { hasCanonicalOperator, toggleOperatorToken } from '../shell/search-operators';
 import { useDateTimePreferences } from '../lib/date-time';
 import type { useAddToTasksController } from '../tasks/add-to-tasks';
 import { useAddMailToCalendar } from './add-to-calendar';
@@ -30,12 +31,14 @@ import { MailDensityMenu, MailLayoutPicker, type useMailDensity, type useMailLay
 import type { CreateRuleFromMessageRequest } from './rule-prefill';
 import { useRowGestures } from './row-gestures';
 import { MailFilterButton, MailSearchResults } from './search';
+import { popoverFilters } from './search-query';
 import { MailSenderAvatar, resolveSenderPhoto, useMailSenderPhotos } from './sender-avatar';
 import { SnoozedUntil } from './snooze/snoozed-until';
 import { availableActions, mailMessageContextActions, type MailContextMenuActions } from './triage';
 import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
+import { isMailViewOverrideTarget } from './views-api';
 
 interface MailListPaneProps {
   userID: string;
@@ -109,6 +112,9 @@ export function MailListPane({
     grouping,
     showAccountTag,
     zone,
+    selection,
+    activeMailView,
+    mailViewFiltersActive,
   } = view;
   const density = rowDensity.density;
   const dateTimePrefs = useDateTimePreferences(userID);
@@ -175,6 +181,11 @@ export function MailListPane({
       anyUnread: rows.some((entry) => !entry.isRead),
       allowed,
       canSnooze: triage.canSnooze(rows),
+      canEditViews: triage.canEditMailViews(rows),
+      currentMailViewName:
+        !search.active && activeMailView && isMailViewOverrideTarget(activeMailView)
+          ? activeMailView.name
+          : undefined,
       pending: triage.anyActionPending,
       onReply: () => startContextReply(row, 'reply'),
       onReplyAll: () => startContextReply(row, 'reply_all'),
@@ -200,6 +211,14 @@ export function MailListPane({
         skipContextFinalFocusRef.current = true;
         triage.setMoveRows(rows);
       },
+      onEditViews: () => {
+        skipContextFinalFocusRef.current = true;
+        triage.setViewsPickerRows(rows);
+      },
+      onRemoveFromCurrentView:
+        !search.active && activeMailView && isMailViewOverrideTarget(activeMailView)
+          ? () => triage.runMailViewOverride(activeMailView, 'manual_remove', rows)
+          : undefined,
       onAddToTasksNew: () => {
         skipContextFinalFocusRef.current = true;
         mailTasks.startNewTask(taskTarget);
@@ -293,6 +312,30 @@ export function MailListPane({
           >
             {selectedFolder.role === 'spam' ? 'Empty Spam' : 'Empty Trash'}
           </button>
+        </div>
+      )}
+
+      {!search.active && selection.kind === 'mail_view' && (
+        <div
+          className="mail-search-chips mail-view-filter-chips"
+          role="group"
+          aria-label="Mail view filters"
+          data-testid="mail-view-filter-chips"
+        >
+          {popoverFilters.map(({ operator, label }) => {
+            const active = hasCanonicalOperator(filter, operator, 'mail');
+            return (
+              <button
+                key={operator}
+                type="button"
+                className="mail-search-chip"
+                aria-pressed={active}
+                onClick={() => onFilterChange(toggleOperatorToken(filter, operator, 'mail'))}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -397,7 +440,13 @@ export function MailListPane({
           </div>
         ) : !hasLoadedRows ? (
           <div className="mail-list-empty" role="status">
-            <p>No messages in this folder yet.</p>
+            <p>
+              {selection.kind === 'mail_view'
+                ? mailViewFiltersActive
+                  ? 'No messages in this view match these filters.'
+                  : 'No messages in this view yet.'
+                : 'No messages in this folder yet.'}
+            </p>
           </div>
         ) : (
           <div className="mail-message-list-scroll">

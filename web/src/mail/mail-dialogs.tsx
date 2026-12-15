@@ -11,6 +11,7 @@ import { MailSourceDialog } from './source-dialog';
 import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
+import { MailViewsPickerDialog } from './views-picker';
 
 const MailRuleDialog = lazy(() =>
   import('./rule-dialog').then((mod) => ({ default: mod.MailRuleDialog })),
@@ -53,10 +54,10 @@ export function MailDialogs({
   listPaneRef,
   onClearSelectionAndReader,
 }: MailDialogsProps) {
-  const { accounts, folders, selection, zone } = view;
+  const { accounts, folders, selection, zone, mailViews, includeTrash } = view;
   const searchActive = view.search.active;
   const { sourceTarget, sourceOpen, closeSource } = reading;
-  const { moveRows, snoozeRows, inSnoozed, confirmDelete } = triage;
+  const { moveRows, viewsPickerRows, snoozeRows, inSnoozed, confirmDelete } = triage;
 
   usePrefetchMailMoveRecents(
     userID,
@@ -116,6 +117,17 @@ export function MailDialogs({
           excludeRole={sharedFolderRole(moveRows)}
           onMove={(folder) => triage.runAction('move', moveRows, undefined, folder.id)}
           onClose={() => triage.setMoveRows(null)}
+        />
+      )}
+      {viewsPickerRows && (
+        <MailViewsPickerDialog
+          userID={userID}
+          views={mailViews}
+          rows={viewsPickerRows}
+          activeMailViewID={!searchActive && selection.kind === 'mail_view' ? selection.id : undefined}
+          includeTrash={includeTrash}
+          onApply={(targetView, action) => triage.runMailViewOverride(targetView, action, viewsPickerRows)}
+          onClose={() => triage.setViewsPickerRows(null)}
         />
       )}
       {snoozeRows && (

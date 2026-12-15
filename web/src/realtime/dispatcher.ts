@@ -3,6 +3,7 @@ import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
 import { applyMailFollowUpCounts, invalidateFollowUpQueries } from '../mail/follow-ups-api';
+import { applyMailViewCounts, invalidateMailViewQueries } from '../mail/views-api';
 import { mailRuleRunsKey } from '../mail/rule-runs-query';
 import {
   mailMessageDetailPrefixKey,
@@ -120,6 +121,14 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
       if (eventName === 'item.changed' && payload.resource_type === 'mail_follow_up') {
         invalidateFollowUpQueries(context.queryClient, context.userID);
         requestOSSweep(context.userID, ['mail']);
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_view') {
+        invalidateMailViewQueries(
+          context.queryClient,
+          context.userID,
+          typeof payload.resource_id === 'string' && payload.resource_id ? payload.resource_id : undefined,
+        );
         return;
       }
       context.queueMailRefresh();
@@ -478,7 +487,8 @@ export function createWorkspaceEventDispatcher(
       if (!update) return;
       const folders = Array.isArray(update.folders) ? update.folders : null;
       const hasFollowUps = applyMailFollowUpCounts(queryClient, userID, update.follow_ups);
-      if (!folders && !hasFollowUps) return;
+      const hasViews = applyMailViewCounts(queryClient, userID, update.views);
+      if (!folders && !hasFollowUps && !hasViews) return;
       if (folders && folders.length > 0) {
         try {
           queryClient.setQueryData<MailFolder[]>(mailFoldersKey(userID), (folders) =>
@@ -491,7 +501,9 @@ export function createWorkspaceEventDispatcher(
           // The next folder refetch carries the counts.
         }
       }
-      requestOSSweep(userID, ['mail']);
+      if ((folders && folders.length > 0) || hasFollowUps) {
+        requestOSSweep(userID, ['mail']);
+      }
     }
 
     function handlePillarChange(eventName: PillarChangeEventName, data: string) {

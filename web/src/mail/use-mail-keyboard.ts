@@ -51,6 +51,7 @@ const TRIAGE_SHORTCUT_IDS = new Set<ShortcutActionId>([
   'mail.select',
   'mail.move',
   'mail.snooze',
+  'mail.views',
   'mail.followUp',
 ]);
 
@@ -273,6 +274,7 @@ export function useMailKeyboard({
         break;
       }
       case 'mail.move': triage.openMovePicker(); break;
+      case 'mail.views': triage.openViewsPicker(rows); break;
       case 'mail.snooze':
         if (selecting) bulkSnoozeRef.current?.open();
         else if (readerSnoozeRef.current && (selectedRows.length === 0 || selectedRows[0]?.id === selectedSummary?.id)) {
