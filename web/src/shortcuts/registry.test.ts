@@ -872,6 +872,13 @@ describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
     expect(createShortcutMatcher(shortcuts, 'Drive').press('x', 90)).toBeNull();
     expect(createShortcutMatcher(shortcuts, 'Drive').press('b', 100)).toBeNull();
     expect(createShortcutMatcher(shortcuts, 'Email').press('b', 110)).toEqual({ action: 'mail.snooze' });
+    expect(createShortcutMatcher(shortcuts, 'Email').press('h', 120)).toEqual({ action: 'mail.followUp' });
+    expect(createShortcutMatcher(shortcuts, 'Drive').press('h', 130)).toBeNull();
+    expect(createShortcutMatcher(shortcuts, 'Tasks').press('h', 140)).toBeNull();
+    expect(validateBindings({ 'mail.followUp': 'g' })).toEqual({});
+    expect(
+      createShortcutMatcher(configuredShortcuts({ 'mail.followUp': 'g' }), 'Email').press('g', 150),
+    ).toEqual({ action: 'mail.followUp' });
   });
 
   it('supports multi-fallback bindings for mail.trash and tasks.trash while keeping primary-only conflicts, ? card display, and full override clearing', () => {

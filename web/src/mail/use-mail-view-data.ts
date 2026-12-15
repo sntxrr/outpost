@@ -13,6 +13,7 @@ import {
 } from './api';
 import { useDraftsView } from './drafts/drafts';
 import { folderLabel } from './folder-tree';
+import { useMailFollowUpCounts } from './follow-ups-api';
 import {
   collapsedRowIDsFromSections,
   groupMailListRows,
@@ -253,7 +254,9 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     ? null
     : selection.kind === 'scheduled'
       ? 'scheduled'
-      : `${selection.kind}:${selection.id}`;
+      : selection.kind === 'follow_ups'
+        ? 'follow_ups'
+        : `${selection.kind}:${selection.id}`;
   const grouping = prefsQuery.data?.mail_conversation_grouping ?? true;
   const effectiveSort: MailListSort = !grouping && sort === 'newest' ? 'newest' : 'default';
 
@@ -358,7 +361,12 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
       needsPostSyncFolders || Boolean(targetInboxAccount && postSyncRefetchingID === targetInboxAccount.id),
   });
   const listEnabled =
-    accounts.length > 0 && prefsSettled && foldersSettled && !waitingForInbox && selection.kind !== 'scheduled';
+    accounts.length > 0 &&
+    prefsSettled &&
+    foldersSettled &&
+    !waitingForInbox &&
+    selection.kind !== 'scheduled' &&
+    selection.kind !== 'follow_ups';
   const messagesQuery = useMailMessages(userID, messageFilter, listEnabled && !grouping);
   const conversationsQuery = useMailConversations(userID, messageFilter, listEnabled && grouping);
   const listQuery = grouping ? conversationsQuery : messagesQuery;
@@ -400,6 +408,7 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
 
   const headingLabel = useMemo(() => {
     if (selection.kind === 'scheduled') return 'Scheduled';
+    if (selection.kind === 'follow_ups') return 'Follow-ups';
     if (selection.kind === 'unified') return unifiedViewLabel(selection.id);
     const folder = folders.find((f) => f.id === selection.id);
     return folder ? folderLabel(folder) : 'Folder';
@@ -426,12 +435,16 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
   // Drafts, unified or one account's, list Outpost's drafts beside the
   // provider's and open in the composer.
   const draftsOpen = !search.active && (selectedFolderRole === 'drafts' || (selection.kind === 'unified' && selection.id === 'drafts'));
+  const followUpsOpen = !search.active && selection.kind === 'follow_ups';
   const scheduledOpen = !search.active && selection.kind === 'scheduled';
-  const listInteractive = !outboxOpen && !scheduledOpen && !draftsOpen;
+  const listInteractive = !outboxOpen && !scheduledOpen && !followUpsOpen && !draftsOpen;
   const draftsViewQuery = useDraftsView(userID);
   const draftsCount = draftsViewQuery.data?.pages[0]?.total_count ?? 0;
   const draftsAccountCounts = draftsViewQuery.data?.pages[0]?.account_counts ?? {};
   const snoozedCount = useSnoozedCount(userID, folders, grouping);
+  const followUpCountsQuery = useMailFollowUpCounts(userID, accounts.length > 0);
+  const followUpsDueCount = followUpCountsQuery.data?.due_count ?? 0;
+  const badgeMode = prefsQuery.data?.badge_mode ?? 'dot';
   const scheduledCount = useScheduledMessages(userID).data?.pages[0]?.total_count ?? 0;
 
   const zone = userTimeZone(prefsQuery.data?.calendar_timezone);
@@ -601,11 +614,14 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     includeTrash,
     canEmptySelectedFolder,
     draftsOpen,
+    followUpsOpen,
     scheduledOpen,
     listInteractive,
     draftsCount,
     draftsAccountCounts,
     snoozedCount,
+    followUpsDueCount,
+    badgeMode,
     scheduledCount,
     selectionScopeKey,
     selectableRows,

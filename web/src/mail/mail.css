@@ -6,6 +6,10 @@
     @apply flex min-h-0 flex-1 flex-col gap-4;
   }
 
+  .mail-sidebar-primary {
+    @apply grid gap-0.5;
+  }
+
   .mail-nav-section {
     @apply grid gap-1;
   }
@@ -1158,6 +1162,422 @@
       z-index: 1;
       background: var(--bg-canvas);
       transform: translateX(var(--mail-swipe, 0));
+    }
+  }
+
+  /* Follow-ups App Drawer due indicator (honors Workspace badge_mode). */
+  .mail-nav-dot {
+    @apply ms-auto shrink-0 rounded-full;
+    inline-size: 0.4375rem;
+    block-size: 0.4375rem;
+    background: var(--accent);
+  }
+
+  .mail-nav-item[data-follow-up-due="true"] .mail-follow-up-nav-count {
+    @apply rounded-full px-1.5 font-semibold;
+    background: color-mix(in oklab, var(--accent) 14%, transparent);
+    color: var(--accent-text);
+    line-height: 1.35;
+  }
+
+  /* Follow-ups view (Due + Waiting groups). */
+  .follow-ups-pane {
+    @apply flex min-h-0 min-w-0 flex-1 flex-col;
+    container-type: inline-size;
+  }
+
+  .follow-ups-scroll {
+    @apply flex-1 overflow-y-auto;
+    overscroll-behavior: contain;
+  }
+
+  .follow-ups-empty-hint {
+    @apply max-w-xs text-xs;
+    color: var(--text-muted);
+  }
+
+  .follow-ups-group {
+    @apply grid;
+  }
+
+  .follow-ups-group-header {
+    @apply sticky top-0 z-[1] flex items-center justify-between gap-2 px-3.5 py-2 text-xs font-semibold;
+    background: var(--bg-subtle);
+    border-block-end: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  :root[data-surface="inset"] .follow-ups-group-header {
+    background: color-mix(in oklab, var(--bg-elevated) 72%, var(--bg-subtle));
+  }
+
+  :root[data-surface="flat"] .follow-ups-group-header {
+    background: var(--bg-canvas);
+    border-block-end-color: var(--border-strong);
+  }
+
+  .follow-ups-group-title {
+    @apply text-xs font-semibold tracking-wide uppercase;
+    color: var(--text-secondary);
+  }
+
+  .follow-ups-group-title[data-status="due"] {
+    color: var(--accent-text);
+  }
+
+  .follow-ups-group-count {
+    @apply text-xs font-medium tabular-nums;
+    color: var(--text-muted);
+  }
+
+  .follow-ups-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .follow-up-row {
+    @apply grid gap-2 px-3.5 py-3;
+    grid-template-columns: minmax(0, 1fr) auto;
+    border-block-end: 1px solid var(--border-hairline);
+    background: transparent;
+  }
+
+  .follow-up-row[data-status="due"] {
+    border-inline-start: 3px solid var(--accent);
+    padding-inline-start: calc(0.875rem - 3px);
+  }
+
+  .follow-up-row[data-selected="true"] {
+    background: var(--selection-bg);
+  }
+
+  .follow-up-row:not([data-selected="true"]):hover {
+    background: var(--bg-hover);
+  }
+
+  .follow-up-row-main {
+    @apply grid min-w-0 gap-1;
+  }
+
+  .follow-up-row-open {
+    @apply grid min-w-0 gap-0.5 text-start;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+  }
+
+  .follow-up-row-open:disabled {
+    cursor: default;
+  }
+
+  .follow-up-row-open:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
+    border-radius: 0.25rem;
+  }
+
+  .follow-up-row-top {
+    @apply flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5;
+  }
+
+  .follow-up-row-to {
+    @apply min-w-0 truncate text-xs;
+    color: var(--text-secondary);
+  }
+
+  .follow-up-row-when {
+    @apply inline-flex shrink-0 items-center gap-1 text-xs tabular-nums;
+    color: var(--text-muted);
+  }
+
+  .follow-up-row-when[data-status="due"] {
+    @apply font-medium;
+    color: var(--accent-text);
+  }
+
+  .follow-up-row-subject {
+    @apply truncate text-sm font-semibold;
+    color: var(--text-primary);
+  }
+
+  .follow-up-row-snippet {
+    @apply truncate text-xs;
+    color: var(--text-secondary);
+  }
+
+  .follow-up-row-error {
+    @apply text-xs;
+    color: var(--status-err);
+  }
+
+  .follow-up-row-actions {
+    @apply flex flex-wrap items-start justify-end gap-1.5;
+  }
+
+  .follow-up-row-actions .primary-button,
+  .follow-up-row-actions .secondary-button {
+    @apply inline-flex min-h-8 items-center gap-1.5 px-2.5 text-xs;
+  }
+
+  @container (max-width: 34rem) {
+    .follow-up-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .follow-up-row-actions {
+      justify-content: flex-start;
+    }
+  }
+
+  /* Retroactive clock pill on active/due sent messages. */
+  .mail-follow-up-pill {
+    @apply inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium tabular-nums;
+    min-block-size: 1.75rem;
+    background: color-mix(in oklab, var(--accent) 12%, var(--bg-subtle));
+    border: 1px solid color-mix(in oklab, var(--accent) 28%, var(--border-hairline));
+    color: var(--accent-text);
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .mail-follow-up-pill[data-status="due"] {
+    background: color-mix(in oklab, var(--status-warn) 16%, var(--bg-subtle));
+    border-color: color-mix(in oklab, var(--status-warn) 42%, var(--border-hairline));
+    color: var(--status-warn);
+  }
+
+  :root[data-surface="flat"] .mail-follow-up-pill {
+    border-radius: 0.25rem;
+  }
+
+  .mail-follow-up-pill:hover:not([aria-disabled="true"]) {
+    background: color-mix(in oklab, var(--accent) 20%, var(--bg-subtle));
+  }
+
+  .mail-follow-up-pill[data-status="due"]:hover:not([aria-disabled="true"]) {
+    background: color-mix(in oklab, var(--status-warn) 24%, var(--bg-subtle));
+  }
+
+  .mail-follow-up-pill[aria-disabled="true"] {
+    @apply cursor-default opacity-60;
+  }
+
+  .mail-follow-up-summary-pill {
+    @apply inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[0.6875rem] font-medium;
+    align-self: center;
+    background: color-mix(in oklab, var(--accent) 12%, var(--bg-subtle));
+    border: 1px solid color-mix(in oklab, var(--accent) 26%, var(--border-hairline));
+    color: var(--accent-text);
+    line-height: 1.2;
+  }
+
+  .mail-follow-up-summary-pill[data-status="due"] {
+    background: color-mix(in oklab, var(--status-warn) 16%, var(--bg-subtle));
+    border-color: color-mix(in oklab, var(--status-warn) 38%, var(--border-hairline));
+    color: var(--status-warn);
+  }
+
+  /* Follow-up popover menu (viewport-aware CSS Anchor Positioning). */
+  .mail-follow-up-menu {
+    padding: 0.25rem;
+    min-inline-size: 15.5rem;
+    max-inline-size: calc(100vw - 2rem);
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.5rem;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-overlay);
+  }
+
+  :root[data-surface="flat"] .mail-follow-up-menu {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
+
+  @supports (position-area: block-end) {
+    .mail-follow-up-menu {
+      position-area: block-end span-inline-end;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+      inset: auto;
+      margin: 0.25rem 0;
+    }
+  }
+
+  .mail-follow-up-heading {
+    @apply px-2.5 py-1.5 text-xs;
+    color: var(--text-muted);
+  }
+
+  .mail-follow-up-subheading {
+    @apply px-2.5 pt-1 pb-0.5 text-[0.6875rem] font-semibold tracking-wide uppercase;
+    color: var(--text-muted);
+  }
+
+  .mail-follow-up-divider {
+    margin: 0.25rem 0;
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-follow-up-item {
+    @apply flex w-full items-baseline justify-between gap-4 rounded px-2.5 py-1.5 text-left text-sm;
+    color: var(--text-primary);
+  }
+
+  .mail-follow-up-item > span {
+    @apply inline-flex items-center gap-1.5;
+  }
+
+  .mail-follow-up-item small {
+    @apply text-xs tabular-nums;
+    color: var(--text-muted);
+  }
+
+  .mail-follow-up-item:hover:not(:disabled),
+  .mail-follow-up-item:focus-visible {
+    background: var(--bg-hover);
+    outline: none;
+  }
+
+  .mail-follow-up-item:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+
+  .mail-follow-up-item:disabled {
+    color: var(--text-muted);
+    cursor: default;
+  }
+
+  .mail-follow-up-item-danger {
+    color: var(--status-err);
+  }
+
+  /* Custom date & time dialog for Follow-up Reminders. */
+  .mail-follow-up-dialog {
+    margin: auto;
+    padding: 1rem;
+    inline-size: min(24rem, calc(100vw - 2rem));
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.75rem;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-overlay);
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="flat"] .mail-follow-up-dialog {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
+
+  .mail-follow-up-dialog::backdrop {
+    background: rgb(0 0 0 / 0.4);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .mail-follow-up-dialog form {
+    @apply grid gap-3;
+  }
+
+  .mail-follow-up-dialog h2 {
+    @apply text-base font-semibold;
+  }
+
+  .mail-follow-up-fields {
+    @apply grid gap-2.5;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+
+  @media (max-width: 24rem) {
+    .mail-follow-up-fields {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .mail-follow-up-field {
+    @apply grid min-w-0 content-start gap-1;
+  }
+
+  .mail-follow-up-field > label {
+    @apply text-xs font-medium;
+    color: var(--text-secondary);
+  }
+
+  .mail-follow-up-zone {
+    @apply text-xs;
+    color: var(--text-muted);
+  }
+
+  .mail-follow-up-error:empty {
+    display: none;
+  }
+
+  .mail-follow-up-error {
+    @apply text-xs;
+    color: var(--status-err);
+  }
+
+  .mail-follow-up-dialog-list {
+    @apply grid gap-1;
+  }
+
+  .mail-follow-up-dialog-actions {
+    @apply flex justify-end gap-2;
+  }
+
+  .mail-follow-up-dialog-actions-spaced {
+    padding-block-start: 0.5rem;
+  }
+
+  @media (pointer: coarse) {
+    .mail-follow-up-pill {
+      min-block-size: var(--control-size);
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .mail-follow-up-menu {
+      opacity: 0;
+      translate: 0 -0.25rem;
+      transition: opacity, translate, display, overlay;
+      transition-duration: 0.12s;
+      transition-behavior: allow-discrete;
+    }
+
+    .mail-follow-up-menu:popover-open {
+      opacity: 1;
+      translate: 0 0;
+      transition-duration: 0.08s;
+
+      @starting-style {
+        opacity: 0;
+        translate: 0 -0.25rem;
+      }
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mail-follow-up-pill {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .mail-nav-dot {
+      background: Highlight;
+    }
+
+    .mail-follow-up-pill,
+    .mail-follow-up-pill[data-status="due"],
+    .mail-follow-up-summary-pill,
+    .mail-follow-up-summary-pill[data-status="due"] {
+      background: Canvas;
+      border: 1px solid Highlight;
+      color: CanvasText;
     }
   }
 }

@@ -43,7 +43,7 @@ export {
  */
 export function mailListScope(selection: MailSelection, accounts: MailAccount[]): string | null {
   if (selection.kind === 'folder') return `folder:${selection.id}`;
-  if (selection.kind === 'scheduled') return null;
+  if (selection.kind === 'scheduled' || selection.kind === 'follow_ups') return null;
   switch (selection.id) {
     case 'all_inboxes': {
       const included = accounts.filter((a) => a.include_in_all_inboxes);

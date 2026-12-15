@@ -53,7 +53,7 @@ export function OutboxNavItem({ userID, active, onSelect }: { userID: string; ac
   const summary = summarizeOutboxBadge(entries);
   if (!summary.visible) return null;
   return (
-    <nav className="mail-nav-section" aria-label="Outbox">
+    <nav className="mail-nav-section outbox-nav-section" aria-label="Outbox">
       <ul className="mail-nav-list">
         <li>
           <button

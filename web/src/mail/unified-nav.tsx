@@ -1,20 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
-import { CalendarClock, Clock, FileText, Inbox, Mail, Send, Star } from 'lucide-react';
+import { AlarmClock, CalendarClock, Clock, FileText, Inbox, Mail, Send, Star } from 'lucide-react';
 import type { MailAccount, MailFolder, MailView } from './api';
 import { isMailRowsDrag, type MailDropState, type MailDropVerdict } from './mail-drag';
+import type { MailBadgeMode } from './shell-slots';
 
-export type UnifiedNavID = MailView | 'scheduled';
+export type UnifiedNavID = MailView | 'follow_ups' | 'scheduled';
 
 /** The views that list mail from every Mail Account, in sidebar order. */
 export const unifiedViews: readonly { id: UnifiedNavID; label: string; icon: typeof Inbox }[] = [
   { id: 'all_inboxes', label: 'All Inboxes', icon: Inbox },
   { id: 'flagged', label: 'Starred', icon: Star },
   { id: 'snoozed', label: 'Snoozed', icon: Clock },
+  { id: 'follow_ups', label: 'Follow-ups', icon: AlarmClock },
   { id: 'scheduled', label: 'Scheduled', icon: CalendarClock },
   { id: 'drafts', label: 'Drafts', icon: FileText },
   { id: 'sent', label: 'Sent', icon: Send },
   { id: 'all_mail', label: 'All Mail', icon: Mail },
 ];
+
+export type FollowUpNavBadge =
+  | { kind: 'none' }
+  | { kind: 'dot'; ariaLabel: string }
+  | { kind: 'count'; text: string; ariaLabel: string };
+
+/**
+ * Computes the App Drawer Follow-ups indicator: shown strictly when
+ * `dueCount > 0` (never for waiting-only reminders) and honoring Workspace
+ * `badge_mode` (`dot`, `count`, or `off`).
+ */
+export function followUpNavBadge(dueCount: number, badgeMode: MailBadgeMode): FollowUpNavBadge {
+  if (dueCount <= 0 || badgeMode === 'off') return { kind: 'none' };
+  const ariaLabel = `${dueCount} due`;
+  if (badgeMode === 'dot') return { kind: 'dot', ariaLabel };
+  return { kind: 'count', text: dueCount > 99 ? '99+' : String(dueCount), ariaLabel };
+}
 
 export function unifiedViewLabel(view: UnifiedNavID): string {
   return unifiedViews.find((v) => v.id === view)?.label ?? 'Mail';
@@ -28,9 +47,10 @@ export function allInboxesUnread(accounts: MailAccount[], folders: MailFolder[])
     .reduce((sum, f) => sum + f.unread_count, 0);
 }
 
-/** What the mail list shows: a unified view, Scheduled, or one account's folder. */
+/** What the mail list shows: a unified view, Follow-ups, Scheduled, or one account's folder. */
 export type MailSelection =
   | { kind: 'unified'; id: MailView }
+  | { kind: 'follow_ups' }
   | { kind: 'scheduled' }
   | { kind: 'folder'; id: string };
 
@@ -190,13 +210,17 @@ export function mailSelectionScopeKey({
     ? 'default'
     : validPickedSelection.kind === 'scheduled'
       ? 'scheduled'
-      : `${validPickedSelection.kind}:${validPickedSelection.id}`;
+      : validPickedSelection.kind === 'follow_ups'
+        ? 'follow_ups'
+        : `${validPickedSelection.kind}:${validPickedSelection.id}`;
   const sortSuffix = sort === 'newest' ? ':newest' : '';
   return searchActive
     ? `search:${filtersOnList ? `${selectionViewKey}:` : ''}${filter.trim()}`
     : selection.kind === 'scheduled'
       ? 'scheduled'
-      : `${selectionViewKey}:${grouping}${sortSuffix}`;
+      : selection.kind === 'follow_ups'
+        ? 'follow_ups'
+        : `${selectionViewKey}:${grouping}${sortSuffix}`;
 }
 
 /** Drag-and-drop wiring for Unified sidebar items (such as Starred). */
@@ -212,6 +236,8 @@ export function MailUnifiedNav({
   unreadCount,
   draftsCount = 0,
   snoozedCount = 0,
+  followUpsDueCount = 0,
+  badgeMode = 'dot',
   scheduledCount = 0,
   onSelect,
   drop,
@@ -222,6 +248,10 @@ export function MailUnifiedNav({
   draftsCount?: number;
   // Every snoozed conversation, in every account's Snoozed folder.
   snoozedCount?: number;
+  // Due Follow-up Reminders (only due_count > 0 triggers an indicator).
+  followUpsDueCount?: number;
+  // Workspace-wide badge display preference for Follow-ups indicator.
+  badgeMode?: MailBadgeMode;
   // Every message scheduled to send later.
   scheduledCount?: number;
   onSelect: (view: UnifiedNavID) => void;
@@ -252,6 +282,8 @@ export function MailUnifiedNav({
                   : id === 'scheduled'
                     ? scheduledCount
                     : 0;
+          const followUpBadge =
+            id === 'follow_ups' ? followUpNavBadge(followUpsDueCount, badgeMode) : null;
           const dropState = dropTarget?.id === id ? dropTarget.state : undefined;
           return (
             <li key={id}>
@@ -260,6 +292,7 @@ export function MailUnifiedNav({
                 className="mail-nav-item"
                 data-unified-view={id}
                 data-drop={dropState}
+                data-follow-up-due={followUpBadge && followUpBadge.kind !== 'none' ? 'true' : undefined}
                 aria-current={selected === id ? 'page' : undefined}
                 onClick={() => onSelect(id)}
                 onDragEnter={(e) => {
@@ -307,7 +340,28 @@ export function MailUnifiedNav({
               >
                 <Icon size={16} strokeWidth={1.5} aria-hidden="true" />
                 <span className="mail-nav-label">{label}</span>
-                {count > 0 ? <span className="mail-nav-count">{count}</span> : null}
+                {followUpBadge ? (
+                  followUpBadge.kind === 'dot' ? (
+                    <>
+                      <span
+                        className="mail-nav-dot"
+                        data-testid="mail-follow-ups-badge-dot"
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">{followUpBadge.ariaLabel}</span>
+                    </>
+                  ) : followUpBadge.kind === 'count' ? (
+                    <span
+                      className="mail-nav-count mail-follow-up-nav-count"
+                      data-testid="mail-follow-ups-badge-count"
+                      aria-label={followUpBadge.ariaLabel}
+                    >
+                      {followUpBadge.text}
+                    </span>
+                  ) : null
+                ) : count > 0 ? (
+                  <span className="mail-nav-count">{count}</span>
+                ) : null}
               </button>
             </li>
           );

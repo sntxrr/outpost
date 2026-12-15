@@ -51,6 +51,8 @@ export function MailSidebar({
     draftsCount,
     draftsAccountCounts,
     snoozedCount,
+    followUpsDueCount,
+    badgeMode,
     scheduledCount,
   } = view;
   const searchActive = view.search.active;
@@ -103,29 +105,43 @@ export function MailSidebar({
 
   return (
     <div className="mail-sidebar" data-testid="mail-sidebar">
-      <MailUnifiedNav
-        selected={
-          outboxOpen
-            ? null
-            : selection.kind === 'scheduled'
-              ? 'scheduled'
-              : selection.kind === 'unified'
-                ? selection.id
-                : null
-        }
-        unreadCount={allInboxesUnread}
-        draftsCount={draftsCount}
-        snoozedCount={snoozedCount}
-        scheduledCount={scheduledCount}
-        onSelect={(id) =>
-          onSelectView(id === 'scheduled' ? { kind: 'scheduled' } : { kind: 'unified', id })
-        }
-        drop={{
-          dragging: triage.dragging,
-          evaluate: (unifiedView) => evaluateUnifiedDrop(triage.currentDragContext(), unifiedView),
-          onDrop: (unifiedView) => triage.applyDropVerdict(evaluateUnifiedDrop(triage.currentDragContext(), unifiedView)),
-        }}
-      />
+      <div className="mail-sidebar-primary">
+        <MailUnifiedNav
+          selected={
+            outboxOpen
+              ? null
+              : selection.kind === 'scheduled'
+                ? 'scheduled'
+                : selection.kind === 'follow_ups'
+                  ? 'follow_ups'
+                  : selection.kind === 'unified'
+                    ? selection.id
+                    : null
+          }
+          unreadCount={allInboxesUnread}
+          draftsCount={draftsCount}
+          snoozedCount={snoozedCount}
+          followUpsDueCount={followUpsDueCount}
+          badgeMode={badgeMode}
+          scheduledCount={scheduledCount}
+          onSelect={(id) =>
+            onSelectView(
+              id === 'scheduled'
+                ? { kind: 'scheduled' }
+                : id === 'follow_ups'
+                  ? { kind: 'follow_ups' }
+                  : { kind: 'unified', id },
+            )
+          }
+          drop={{
+            dragging: triage.dragging,
+            evaluate: (unifiedView) => evaluateUnifiedDrop(triage.currentDragContext(), unifiedView),
+            onDrop: (unifiedView) => triage.applyDropVerdict(evaluateUnifiedDrop(triage.currentDragContext(), unifiedView)),
+          }}
+        />
+
+        <OutboxNavItem userID={userID} active={outboxOpen} onSelect={onSelectOutbox} />
+      </div>
 
       {accounts.length > 0 && (
         <nav className="mail-nav-section" aria-label="Mail Accounts">
@@ -292,8 +308,6 @@ export function MailSidebar({
           })}
         </nav>
       )}
-
-      <OutboxNavItem userID={userID} active={outboxOpen} onSelect={onSelectOutbox} />
     </div>
   );
 }

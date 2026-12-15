@@ -20,9 +20,10 @@ export type MailPhoneScreen = 'mailboxes' | 'message';
 
 /**
  * Supported values for `/mail?view=...`: phone sub-screens plus direct
- * deep-linking to Mail Outbox (`/mail?view=outbox`).
+ * deep-linking to Mail Outbox (`/mail?view=outbox`) and Follow-ups
+ * (`/mail?view=follow_ups`).
  */
-export type MailRouteView = MailPhoneScreen | 'outbox';
+export type MailRouteView = MailPhoneScreen | 'outbox' | 'follow_ups';
 
 /**
  * Reads the Email search (?q=), a message to open (?message=), a folder to
@@ -46,7 +47,10 @@ export function validateMailSearch({ q, message, folder, view, sort }: Record<st
     q: typeof query === 'string' && query ? query.slice(0, 1024) : undefined,
     message: typeof message === 'string' && messageIDPattern.test(message) ? message : undefined,
     folder: typeof folder === 'string' && folderIDPattern.test(folder) ? folder : undefined,
-    view: view === 'mailboxes' || view === 'message' || view === 'outbox' ? view : undefined,
+    view:
+      view === 'mailboxes' || view === 'message' || view === 'outbox' || view === 'follow_ups'
+        ? view
+        : undefined,
   };
   if (sort === 'newest') validated.sort = 'newest';
   return validated;
