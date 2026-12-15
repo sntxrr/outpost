@@ -9,7 +9,7 @@ A **Tag** is one Workspace-wide `#tag` vocabulary shared across **Notes**, **Tas
 ## Decision
 
 ### Scope & Global Tag Bank
-- **Apps in scope:** **Notes**, **Tasks**, and **Drive** share one canonical Workspace **Tag** bank (`GET /api/v1/tags`), merging counts case-insensitively and tracking the newest `last_used_at`. Mail folders, Contact Groups (CardDAV/Google), and Calendar events (CalDAV) remain separate.
+- **Apps in scope:** **Notes**, **Tasks**, and **Drive** share one canonical Workspace **Tag** bank (`GET /api/v1/tags`), merging counts case-insensitively and tracking the newest `last_used_at`. Mail folders, **Mail View**s ([ADR-0015](0015-email-web-ui-mvp-feature-boundaries.md), strictly Mail-only and never mixed with Workspace `#tag`s), Contact Groups (CardDAV/Google), and Calendar events (CalDAV) remain separate.
 - **Zero-management lifecycle:** There is no separate tag registry to manage; a Tag exists while any active Note, Task, or Drive item uses it, and disappears automatically when nothing uses it.
 - **Canonical normalization & nesting:** All three Apps share the same canonical `#tag` grammar (case-folded lowercase, leading `#` stripped, nested `parent/child` paths, up to 50 explicit tags per item) and expand ancestor paths so filtering by `#project` matches `#project` and `#project/alpha`.
 

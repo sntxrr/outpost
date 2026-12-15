@@ -13,8 +13,8 @@ Outpost's desktop notifications for new mail and Calendar reminders used to work
 - **Pushes go only to known push services.** Sign-ups whose endpoint is not on an allowlist of browser push service hosts are refused, so a stored sign-up can't make the server call an arbitrary address.
 - **One Instance key.** A VAPID key pair (the key that identifies this Instance to push services) is created on first start and stored encrypted with the Instance Master Key.
 - **Sign-ups belong to a User and a browser.** Each is stored per User and Workspace, listed in User Settings → Notifications where it can be removed, deleted when that browser signs out, and deleted when the push service reports it gone.
-- **The server decides when to notify.** New mail triggers a push under the same rules the tab used. Calendar reminders are pushed by a scheduled job from the server's reminder model, once each, surviving restarts.
-- **A minimal service worker.** It handles only `push` and `notificationclick`: no caching and no offline mode. Each event shows one notification, skipped when a focused Outpost window already shows it.
+- **The server decides when to notify.** New mail triggers a push under the same rules the tab used. Due `Follow-up Reminder`s (`mail_followup`, gated independently by `mail_followup_desktop_notifications`), Calendar reminders (`calendar_reminder`), and Task reminders (`task_reminder`) are pushed by scheduled server jobs, once each, surviving restarts.
+- **A minimal service worker & cross-device OS notification closing.** It handles only `push` and `notificationclick`: no caching and no offline mode. Each event shows one tagged notification, skipped when a focused Outpost window already shows it. When a notification is dismissed or resolved on any device, open tabs close matching OS notifications immediately by tag (`outpost-mail-<msg>`, `outpost-mail-followup-<mfu>`, `outpost-calendar-<evt>[-<occ>]`, `outpost-task-<tsk>`), and devices with no open tab sweep stale OS notifications on next app open.
 
 ## Tried and dropped
 
