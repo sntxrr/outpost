@@ -47,4 +47,17 @@ describe('settings search index', () => {
     expect(control?.section).toBe('calendar');
     expect(settingsSearchText(control!)).toContain(query);
   });
+
+  it.each([
+    ['remote-images', 'images'],
+    ['remote-images', 'senders'],
+    ['unsubscribed-lists', 'unsubscribe'],
+    ['unsubscribed-lists', 'mailing lists'],
+    ['unsubscribed-lists', 'resubscribe'],
+  ])('indexes Mail Senders & lists control #%s for query %j', (hash, query) => {
+    const control = settingsControls.find((entry) => entry.hash === hash);
+    expect(control).toBeDefined();
+    expect(control?.section).toBe('mail');
+    expect(settingsSearchText(control!)).toContain(query);
+  });
 });

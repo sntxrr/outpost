@@ -294,4 +294,103 @@
   .mail-add-form .secondary-button {
     @apply inline-flex items-center gap-1.5;
   }
+
+  /* Senders & lists count disclosures under User Settings -> Mail. */
+  .mail-settings-disclosures {
+    @apply grid gap-2;
+  }
+
+  .mail-settings-disclosure {
+    @apply rounded-lg;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .mail-settings-disclosure {
+    background: var(--bg-subtle);
+  }
+
+  :root[data-surface="flat"] .mail-settings-disclosure {
+    border-radius: 0.375rem;
+  }
+
+  .mail-settings-disclosure-summary {
+    @apply flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-3.5 py-2.5 text-sm font-medium select-none;
+    color: var(--text-primary);
+    list-style: none;
+  }
+
+  :root[data-surface="flat"] .mail-settings-disclosure-summary {
+    border-radius: 0.3125rem;
+  }
+
+  .mail-settings-disclosure-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .mail-settings-disclosure-summary:hover {
+    background: var(--bg-hover);
+  }
+
+  .mail-settings-disclosure-summary:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+  }
+
+  .mail-settings-disclosure[open] > .mail-settings-disclosure-summary {
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+
+  .mail-settings-disclosure-chevron {
+    @apply shrink-0;
+    color: var(--text-muted);
+    transition: transform 0.14s ease;
+  }
+
+  .mail-settings-disclosure[open] > .mail-settings-disclosure-summary > .mail-settings-disclosure-chevron {
+    transform: rotate(90deg);
+  }
+
+  .mail-settings-disclosure-title {
+    @apply min-w-0 flex-1;
+  }
+
+  .mail-settings-disclosure-count {
+    @apply inline-flex shrink-0 items-center justify-center rounded-full px-2 py-0.5 text-xs font-medium tabular-nums;
+    background: var(--badge-bg, var(--bg-subtle));
+    color: var(--badge-text, var(--text-secondary));
+    border: 1px solid var(--border-hairline);
+  }
+
+  .mail-settings-disclosure-body {
+    @apply grid gap-3 px-3.5 py-3;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-unsubscribed-row-text {
+    @apply grid min-w-0 flex-1 gap-0.5;
+  }
+
+  .mail-unsubscribed-meta {
+    @apply flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mail-settings-disclosure-chevron {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .mail-settings-disclosure {
+      border: 1px solid CanvasText;
+    }
+
+    .mail-settings-disclosure-count {
+      border: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+    }
+  }
 }

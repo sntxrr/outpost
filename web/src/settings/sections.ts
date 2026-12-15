@@ -50,7 +50,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
   {
     label: 'Apps',
     sections: [
-      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'signatures', 'rules', 'filters'] },
+      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe'] },
       { id: 'calendar', label: 'Calendar', icon: CalendarDays, to: '/settings/calendar',
         keywords: ['default calendar', 'birthdays', 'tasks', 'caldav', 'invites', 'invitations', 'auto-apply', 'import', 'ics', 'webcal', 'preferences'] },
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
@@ -86,7 +86,8 @@ export const settingsControls: SettingsControl[] = [
   { id: 'startup-inbox', label: 'Startup inbox', section: 'mail', hash: 'startup-inbox', keywords: ['startup inbox', 'default inbox', 'default from', 'from address', 'all inboxes'] },
   { id: 'undo-send', label: 'Undo send', section: 'mail', hash: 'undo-send', keywords: ['undo send', 'send delay', 'unsend'] },
   { id: 'mark-read-on-filing', label: 'Mark as read when filing', section: 'mail', hash: 'mark-read-on-filing', keywords: ['mark as read', 'mark read', 'unread', 'filing', 'trash', 'archive', 'move'] },
-  { id: 'remote-images', label: 'Senders whose images always load', section: 'mail', hash: 'remote-images', keywords: ['images', 'remote content', 'pictures'] },
+  { id: 'remote-images', label: 'Senders whose images always load', section: 'mail', hash: 'remote-images', keywords: ['images', 'remote content', 'pictures', 'senders', 'senders and lists'] },
+  { id: 'unsubscribed-lists', label: 'Unsubscribed lists', section: 'mail', hash: 'unsubscribed-lists', keywords: ['unsubscribe', 'unsubscribed', 'mailing lists', 'newsletters', 'resubscribe', 'senders', 'senders and lists'] },
   { id: 'date-time-zone', label: 'Time zone', section: 'date-time', hash: 'date-time-zone', keywords: ['timezone', 'time zone', 'utc', 'calendar', 'clock', 'date'] },
   { id: 'date-time-date-format', label: 'Date format', section: 'date-time', hash: 'date-time-date-format', keywords: ['date format', 'mdy', 'dmy', 'ymd', 'iso', 'mm/dd/yyyy', 'dd/mm/yyyy', 'yyyy-mm-dd', 'date'] },
   { id: 'date-time-time-format', label: 'Time format', section: 'date-time', hash: 'date-time-time-format', keywords: ['12 hour', '24 hour', 'clock', 'time format', 'am', 'pm', 'calendar'] },

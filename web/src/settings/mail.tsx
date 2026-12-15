@@ -19,6 +19,7 @@ import { reconnectHash } from './mail-reconnect-hash';
 import { MailRemoteImageSenders } from './mail-remote-images';
 import { MailRules } from './mail-rules';
 import { MailSignatures } from './mail-signatures';
+import { MailUnsubscribedLists } from './mail-unsubscribed-lists';
 import { savePreferences } from './save-preferences';
 import './settings.css';
 
@@ -601,12 +602,24 @@ export function MailSettings({ userID }: { userID: string }) {
         <div id="row-density"><MailDensitySetting userID={userID} /></div>
         <div id="undo-send"><UndoSendSetting userID={userID} /></div>
         <div id="mark-read-on-filing"><MarkReadOnFilingSetting userID={userID} /></div>
-        <div id="remote-images"><MailRemoteImageSenders userID={userID} /></div>
       </section>
 
       <MailSignatures userID={userID} />
 
       <MailRules userID={userID} />
+
+      <section
+        id="senders-and-lists"
+        className="settings-group"
+        aria-labelledby="mail-senders-lists-title"
+        data-testid="mail-senders-lists"
+      >
+        <h2 id="mail-senders-lists-title">Senders &amp; lists</h2>
+        <div className="mail-settings-disclosures">
+          <MailRemoteImageSenders userID={userID} />
+          <MailUnsubscribedLists userID={userID} />
+        </div>
+      </section>
 
       <MailtoHandlerSetting />
 

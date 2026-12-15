@@ -31,6 +31,7 @@ import { formatAddressDisplay, formatFullDate, formatShortDate, senderInitial } 
 import { MailHTMLBody } from './html-body';
 import { MailInvitation } from './invitation';
 import { printReader } from './thread-bar';
+import { MailUnsubscribeControl, MailUnsubscribedBanner } from './unsubscribe';
 import './conversation-reader.css';
 import './draft-card.css';
 
@@ -668,7 +669,11 @@ function ConversationMessageBody({ userID, messageID, replies }: { userID: strin
   return (
     <div className="mail-conversation-content">
       <div className="mail-message-card-head">
-        <MessageRecipients userID={userID} message={message} />
+        <MessageRecipients
+          userID={userID}
+          message={message}
+          trailing={<MailUnsubscribeControl userID={userID} message={message} />}
+        />
         <div className="mail-message-head-actions">
           <AddToTasksMenu
             userID={userID}
@@ -688,6 +693,7 @@ function ConversationMessageBody({ userID, messageID, replies }: { userID: strin
         </div>
       </div>
       <MailInvitation userID={userID} messageID={message.id} />
+      <MailUnsubscribedBanner userID={userID} message={message} />
 
       {message.has_html ? (
         <MailHTMLBody userID={userID} messageID={message.id} subject={message.subject} textBody={message.text_body} />

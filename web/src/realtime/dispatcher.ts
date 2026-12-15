@@ -3,6 +3,11 @@ import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
 import { mailRuleRunsKey } from '../mail/rule-runs-query';
+import {
+  mailMessageDetailPrefixKey,
+  mailUnsubscribesKey,
+  notifyMailUnsubscribeEvent,
+} from '../mail/unsubscribe-api';
 import { notificationDismissalsQueryKey, requestOSSweep } from '../notifications/dismissals';
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
@@ -100,6 +105,15 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
       if (eventName === 'item.changed' && payload.resource_type === 'mail_rule_run') {
         void context.queryClient.invalidateQueries({ queryKey: mailRuleRunsKey(context.userID) });
         void context.queryClient.invalidateQueries({ queryKey: mailRulesKey(context.userID) });
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_unsubscribe') {
+        void context.queryClient.invalidateQueries({ queryKey: mailUnsubscribesKey(context.userID) });
+        void context.queryClient.invalidateQueries({ queryKey: mailMessageDetailPrefixKey(context.userID) });
+        notifyMailUnsubscribeEvent(
+          context.userID,
+          typeof payload.resource_id === 'string' ? payload.resource_id : undefined,
+        );
         return;
       }
       context.queueMailRefresh();
