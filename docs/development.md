@@ -29,7 +29,7 @@ To run the two halves separately, start `npm --prefix web run dev` alongside an 
 
 ## Docker
 
-For a production Instance, use the release image and the reference stack in `deploy/`, as described in [Install](install.md#docker-compose).
+For a production Instance, use the release image and the reference stack in `deploy/`, as described in [Install](https://github.com/tumbleweedlabs/outpost/wiki/Install#docker-compose).
 
 The `compose.yaml` at the root of the repository is for development and builds the image from your checkout:
 
