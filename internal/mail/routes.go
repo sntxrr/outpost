@@ -397,6 +397,7 @@ func RegisterRoutes(deps RouteDeps) {
 	registerIdentityRoutes(deps)
 	registerSignatureRoutes(deps)
 	registerRuleRoutes(deps)
+	registerUnsubscribeRoutes(deps)
 	registerScheduledRoutes(deps)
 }
 

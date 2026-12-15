@@ -507,6 +507,8 @@ func mapComposeError(ctx context.Context, deps RouteDeps, err error) error {
 		return newProblem(ctx, http.StatusConflict, "outbox_busy", err.Error())
 	case errors.Is(err, ErrOutboxCalendar):
 		return newProblem(ctx, http.StatusConflict, "calendar_message", err.Error())
+	case errors.Is(err, ErrOutboxUnsubscribe):
+		return newProblem(ctx, http.StatusConflict, "unsubscribe_message", err.Error())
 	case errors.Is(err, ErrOutboxNotPendingApproval):
 		return newProblem(ctx, http.StatusConflict, "outbox_not_pending_approval", err.Error())
 	case errors.Is(err, ErrOutboxPendingApproval):

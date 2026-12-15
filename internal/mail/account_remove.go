@@ -484,7 +484,7 @@ func queuedJobBelongsToAccount(
 	draftSet, outboxSet, snoozeSet, msgSet map[string]bool,
 ) bool {
 	switch job.Kind {
-	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule:
+	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule, KindUnsubscribePost:
 		var p struct {
 			AccountID string `json:"account_id"`
 		}

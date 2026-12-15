@@ -4689,6 +4689,21 @@
         ],
         "type": "object"
       },
+      "CreateManualMailUnsubscribeInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "description": "Mail message identifier (msg_...) whose mailing list was unsubscribed manually in the browser.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id"
+        ],
+        "type": "object"
+      },
       "CreateNoteInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -10624,6 +10639,10 @@
           "uid": {
             "format": "int64",
             "type": "integer"
+          },
+          "unsubscribe": {
+            "$ref": "#/components/schemas/MailMessageUnsubscribe",
+            "description": "Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state."
           }
         },
         "required": [
@@ -10632,6 +10651,7 @@
           "bcc",
           "reply_to",
           "references",
+          "unsubscribe",
           "flags",
           "text_body",
           "attachments",
@@ -10884,6 +10904,90 @@
           "has_html",
           "size_bytes",
           "etag"
+        ],
+        "type": "object"
+      },
+      "MailMessageUnsubscribe": {
+        "additionalProperties": false,
+        "properties": {
+          "can_fallback_mailto": {
+            "description": "True when a validated mailto: target exists and SMTP is configured on the account for manual fallback.",
+            "type": "boolean"
+          },
+          "display_label": {
+            "description": "Human-readable mailing-list or sender label.",
+            "type": "string"
+          },
+          "external_url": {
+            "description": "Validated https:// URL exposed only for external_https mode or manual fallback after a failed one_click_post.",
+            "type": "string"
+          },
+          "fallback_mailto_target": {
+            "description": "Sanitized mailto: recipient available for manual fallback when CanFallbackMailto is true.",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Generic failure summary when status is failed.",
+            "type": "string"
+          },
+          "list_key": {
+            "description": "Canonical per-Mail Account list identity key.",
+            "type": "string"
+          },
+          "method": {
+            "description": "Method of the stored unsubscribe record, if any.",
+            "enum": [
+              "",
+              "one_click_post",
+              "mailto",
+              "manual_web"
+            ],
+            "type": "string"
+          },
+          "mode": {
+            "description": "Best eligible unsubscribe mode for this message.",
+            "enum": [
+              "none",
+              "one_click_post",
+              "mailto",
+              "external_https"
+            ],
+            "type": "string"
+          },
+          "outbox_id": {
+            "description": "Outbox identifier (obx_...) for a mailto: unsubscribe.",
+            "type": "string"
+          },
+          "previously_unsubscribed": {
+            "description": "True when a completed unsubscribe record exists for (mail_account_id, list_key) and this message arrived after unsubscribed_at.",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Current unsubscribe record status for this account and list_key.",
+            "enum": [
+              "",
+              "pending",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "description": "Safe display target: hostname for HTTPS modes or sanitized recipient address for mailto.",
+            "type": "string"
+          },
+          "unsubscribe_id": {
+            "description": "Stored mail_unsubscribes identifier (mun_...) when a record exists for this account and list_key.",
+            "type": "string"
+          },
+          "unsubscribed_at": {
+            "description": "Timestamp when the unsubscribe completed or was recorded (RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "previously_unsubscribed"
         ],
         "type": "object"
       },
@@ -12105,6 +12209,90 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "MailUnsubscribeResource": {
+        "additionalProperties": false,
+        "properties": {
+          "account_email": {
+            "description": "Email address of the Mail Account.",
+            "type": "string"
+          },
+          "account_id": {
+            "description": "Mail Account identifier (mac_...).",
+            "type": "string"
+          },
+          "account_name": {
+            "description": "Display name of the Mail Account.",
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "display_label": {
+            "description": "Human-readable mailing-list or sender label.",
+            "type": "string"
+          },
+          "hold_until": {
+            "description": "When a pending Undo hold expires and execution begins (RFC 3339).",
+            "type": "string"
+          },
+          "id": {
+            "description": "Unsubscribe record identifier (mun_...).",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Generic failure summary when status is failed.",
+            "type": "string"
+          },
+          "list_key": {
+            "description": "Canonical per-Mail Account list identity key.",
+            "type": "string"
+          },
+          "method": {
+            "description": "Unsubscribe method used.",
+            "enum": [
+              "one_click_post",
+              "mailto",
+              "manual_web"
+            ],
+            "type": "string"
+          },
+          "outbox_id": {
+            "description": "Outbox identifier (obx_...) for a mailto: unsubscribe.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Current unsubscribe status.",
+            "enum": [
+              "pending",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "description": "Safe display target (hostname or sanitized mailto: recipient) when executing from a message.",
+            "type": "string"
+          },
+          "unsubscribed_at": {
+            "description": "Timestamp when the unsubscribe completed (RFC 3339).",
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "account_id",
+          "list_key",
+          "display_label",
+          "method",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
         "type": "object"
       },
       "MasterKeyBackupOutputBody": {
@@ -14132,6 +14320,38 @@
             "description": "Items in this page.",
             "items": {
               "$ref": "#/components/schemas/MailRemoteImageSenderResource"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for fetching the next page, or null when no more items exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "PageMailUnsubscribeResource": {
+        "additionalProperties": false,
+        "properties": {
+          "has_more": {
+            "description": "True when additional items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in this page.",
+            "items": {
+              "$ref": "#/components/schemas/MailUnsubscribeResource"
             },
             "type": [
               "array",
@@ -21050,6 +21270,22 @@
         "required": [
           "password"
         ],
+        "type": "object"
+      },
+      "UnsubscribeMailMessageInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "method": {
+            "description": "Optional method override: omit for the server-evaluated best mode, mailto for manual fallback, or manual_web to record a manual web unsubscribe.",
+            "enum": [
+              "",
+              "one_click_post",
+              "mailto",
+              "manual_web"
+            ],
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "UpdateColumnInputBody": {
@@ -52268,6 +52504,453 @@
         ]
       }
     },
+    "/api/v1/mail/messages/{id}/unsubscribe": {
+      "delete": {
+        "operationId": "undoMailMessageUnsubscribe",
+        "parameters": [
+          {
+            "description": "Mail message identifier (msg_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail message identifier (msg_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Undo a pending unsubscribe for this message's mailing list before its Undo hold expires",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "post": {
+        "operationId": "unsubscribeMailMessage",
+        "parameters": [
+          {
+            "description": "Mail message identifier (msg_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail message identifier (msg_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsubscribeMailMessageInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Unsubscribe from a verified mailing list via RFC 8058 one-click POST, mailto Outbox fallback, or manual web opt-in",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/messages/{id}/unsubscribe/now": {
+      "post": {
+        "operationId": "executeMailMessageUnsubscribeNow",
+        "parameters": [
+          {
+            "description": "Mail message identifier (msg_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail message identifier (msg_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Send a pending unsubscribe immediately without waiting out the Undo hold",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/oauth-applications": {
       "get": {
         "operationId": "listMailOAuthApplications",
@@ -57454,6 +58137,484 @@
           }
         ],
         "summary": "Bring snoozed mail conversations back to the Inbox now",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/unsubscribes": {
+      "get": {
+        "operationId": "listMailUnsubscribes",
+        "parameters": [
+          {
+            "description": "Optional Mail Account filter (mac_...).",
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "description": "Optional Mail Account filter (mac_...).",
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque pagination cursor from the previous page.",
+            "explode": false,
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "description": "Opaque pagination cursor from the previous page.",
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum unsubscribe records per page (default 50, max 200).",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "description": "Maximum unsubscribe records per page (default 50, max 200).",
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageMailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List per-Mail Account unsubscribed lists in the Workspace",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "post": {
+        "operationId": "createManualMailUnsubscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateManualMailUnsubscribeInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "An existing unsubscribe record for this list was updated.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Record an opt-in manual web unsubscribe for a verified mailing list message",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/unsubscribes/{id}": {
+      "delete": {
+        "operationId": "deleteMailUnsubscribe",
+        "parameters": [
+          {
+            "description": "Mail unsubscribe record identifier (mun_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail unsubscribe record identifier (mun_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Clear an unsubscribed-list record from the Workspace",
         "tags": [
           "Mail"
         ]

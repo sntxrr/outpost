@@ -103,8 +103,9 @@ type MailMessageDetail struct {
 	MessageID   string               `json:"message_id,omitempty"`
 	InReplyTo   string               `json:"in_reply_to,omitempty"`
 	References  []string             `json:"references"`
-	ListID      string               `json:"list_id,omitempty" doc:"Normalized RFC 2919 List-Id header when present on the message."`
-	Flags       []string             `json:"flags"`
+	ListID      string                 `json:"list_id,omitempty" doc:"Normalized RFC 2919 List-Id header when present on the message."`
+	Unsubscribe MailMessageUnsubscribe `json:"unsubscribe" doc:"Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state."`
+	Flags       []string               `json:"flags"`
 	TextBody    string               `json:"text_body"`
 	Attachments []MailAttachmentMeta `json:"attachments"`
 	BodyFetched bool                 `json:"body_fetched"`
@@ -369,37 +370,13 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 			Sha256:         row.RawBlobSha256,
 		})
 	}
+	row = s.backfillMessageListAndAuthHeaders(ctx, workspaceID, row)
 	detail := messageDetailFromRow(row)
-	if detail.ListID == "" && row.ListUnsubscribe == "" && row.RawBlobSha256 != "" {
-		// Older messages synced before mail_rules may have empty list_id/list_unsubscribe
-		// columns even when the raw RFC 5322 blob is already cached. Stream only the
-		// RFC 5322 header prefix (never body/attachments) once per blob so "Create rule…"
-		// pre-fills mailing-list rules on older mail without repeating disk I/O.
-		if !s.hasNoListHeaders(row.RawBlobSha256) {
-			if bs, err := s.BlobStore(); err == nil {
-				if rc, err := bs.Open(workspaceID, row.RawBlobSha256); err == nil {
-					headerBytes := readRawHeaderBlock(rc, maxHeaderPrefixBytes)
-					_ = rc.Close()
-					if len(headerBytes) > 0 {
-						lh := ExtractListHeaders(headerBytes)
-						if lh.ListID != "" {
-							detail.ListID = lh.ListID
-						}
-						if lh.ListID != "" || lh.ListUnsubscribe != "" {
-							_ = s.store.WriteQueries().BackfillMailMessageListHeaders(ctx, sqlcgen.BackfillMailMessageListHeadersParams{
-								ListID:          lh.ListID,
-								ListUnsubscribe: lh.ListUnsubscribe,
-								WorkspaceID:     workspaceID,
-								ID:              row.ID,
-							})
-						} else {
-							s.rememberNoListHeaders(row.RawBlobSha256)
-						}
-					}
-				}
-			}
-		}
+	unsub, err := s.evaluateMessageUnsubscribe(ctx, workspaceID, row)
+	if err != nil {
+		return MailMessageDetail{}, err
 	}
+	detail.Unsubscribe = unsub
 	if row.IsDraft == 0 && row.ThreadID != "" && row.DraftBumpedAt != "" {
 		var draftByThread map[string]threadDraftSummary
 		if err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {

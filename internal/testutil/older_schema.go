@@ -52,6 +52,14 @@ var startupColumns = []startupColumn{
 		tableFrom: "mail_messages", columnFrom: "mail_rules"},
 	{table: "mail_messages", column: "list_unsubscribe", definition: "TEXT NOT NULL DEFAULT ''",
 		tableFrom: "mail_messages", columnFrom: "mail_rules"},
+	{table: "mail_messages", column: "list_unsubscribe_post", definition: "TEXT NOT NULL DEFAULT ''",
+		tableFrom: "mail_messages", columnFrom: "mail_unsubscribes"},
+	{table: "mail_messages", column: "list_unsubscribe_dkim_ok", definition: "INTEGER NOT NULL DEFAULT 0 CHECK (list_unsubscribe_dkim_ok IN (0, 1))",
+		tableFrom: "mail_messages", columnFrom: "mail_unsubscribes"},
+	{table: "mail_messages", column: "list_key", definition: "TEXT NOT NULL DEFAULT ''",
+		tableFrom: "mail_messages", columnFrom: "mail_unsubscribes"},
+	{table: "mail_messages", column: "auto_submitted_kind", definition: "TEXT NOT NULL DEFAULT 'none' CHECK (auto_submitted_kind IN ('none', 'auto_replied', 'auto_generated', 'bulk'))",
+		tableFrom: "mail_messages", columnFrom: "mail_unsubscribes"},
 	{table: "mail_drafts", column: "thread_id", definition: "TEXT NOT NULL DEFAULT ''",
 		tableFrom: "mail_drafts_outbox", columnFrom: "mail_thread_drafts_id"},
 	{table: "mail_drafts", column: "calendar_invite_json", definition: "TEXT NOT NULL DEFAULT ''",
@@ -192,6 +200,8 @@ var startupTables = []startupTable{
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, name TEXT NOT NULL, body_html TEXT NOT NULL DEFAULT '', body_text TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, id))"},
 	{table: "mail_rules", from: "mail_rules",
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, position INTEGER NOT NULL, match_mode TEXT NOT NULL CHECK (match_mode IN ('all', 'any')), conditions_json TEXT NOT NULL, actions_json TEXT NOT NULL, stop_processing BOOLEAN NOT NULL DEFAULT FALSE, match_count INTEGER NOT NULL DEFAULT 0, last_matched_at TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"},
+	{table: "mail_unsubscribes", from: "mail_unsubscribes", resourceType: "mail_unsubscribe",
+		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE, list_key TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '', method TEXT NOT NULL CHECK (method IN ('one_click_post', 'mailto', 'manual_web')), status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')), unsubscribed_at TEXT NOT NULL DEFAULT '', target_url TEXT NOT NULL DEFAULT '', outbox_id TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, mail_account_id, list_key))"},
 }
 
 type startupTable struct {

@@ -450,9 +450,18 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		return nil, err
 	}
 	type prepared struct {
-		body   fetchedBody
-		meta   BlobMeta
-		parsed ParsedMIME
+		body    fetchedBody
+		meta    BlobMeta
+		parsed  ParsedMIME
+		auth    TrustedAuthResult
+		listKey string
+	}
+	var authserv AuthservMatcher
+	if acct, aerr := s.store.Queries().GetMailAccount(ctx, sqlcgen.GetMailAccountParams{
+		WorkspaceID: workspaceID,
+		ID:          accountID,
+	}); aerr == nil {
+		authserv = AuthservMatcherForAccount(acct.Provider, acct.ImapHost)
 	}
 	items := make([]prepared, 0, len(bodies))
 	var releases []func()
@@ -468,7 +477,13 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		}
 		releases = append(releases, release)
 		parsed, _ := ParseMIME(b.raw)
-		items = append(items, prepared{body: b, meta: meta, parsed: parsed})
+		auth := ParseTrustedAuthResults(b.raw, authserv)
+		var fromAddr string
+		if len(parsed.From) > 0 {
+			fromAddr = parsed.From[0].Address
+		}
+		listKey := DeriveListKey(parsed.ListID, parsed.ListUnsubscribe, fromAddr)
+		items = append(items, prepared{body: b, meta: meta, parsed: parsed, auth: auth, listKey: listKey})
 	}
 
 	nowStr := db.FormatTime(s.clock.Now().UTC())
@@ -492,19 +507,26 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 				atts = []MailAttachmentMeta{}
 			}
 			n, err := q.SetMailMessageBody(ctx, sqlcgen.SetMailMessageBodyParams{
-				Snippet:         it.parsed.Snippet,
-				TextBody:        it.parsed.TextBody,
-				HasHtml:         boolToInt64(it.parsed.HasHTML),
-				HasAttachments:  boolToInt64(len(atts) > 0),
-				AttachmentsJson: mustMarshalJSON(atts),
-				RawBlobSha256:   it.meta.SHA256,
-				ListID:          it.parsed.ListID,
-				ListUnsubscribe: it.parsed.ListUnsubscribe,
-				UpdatedAt:       nowStr,
-				WorkspaceID:     workspaceID,
-				ID:              it.body.messageID,
-				Uidvalidity:     it.body.uidValidity,
-				Uid:             it.body.uid,
+				Snippet:               it.parsed.Snippet,
+				TextBody:              it.parsed.TextBody,
+				HasHtml:               boolToInt64(it.parsed.HasHTML),
+				HasAttachments:        boolToInt64(len(atts) > 0),
+				AttachmentsJson:       mustMarshalJSON(atts),
+				RawBlobSha256:         it.meta.SHA256,
+				AuthDmarcPass:         boolToInt64(it.auth.DMARCPass),
+				AuthBimiSelector:      it.auth.BIMISelector,
+				AuthSenderVerified:    boolToInt64(it.auth.SenderVerified),
+				ListID:                it.parsed.ListID,
+				ListUnsubscribe:       it.parsed.ListUnsubscribe,
+				ListUnsubscribePost:   it.parsed.ListUnsubscribePost,
+				ListUnsubscribeDkimOk: boolToInt64(it.auth.ListUnsubscribeDKIMOK),
+				ListKey:               it.listKey,
+				AutoSubmittedKind:     normalizeAutoSubmittedKind(it.parsed.AutoSubmittedKind),
+				UpdatedAt:             nowStr,
+				WorkspaceID:           workspaceID,
+				ID:                    it.body.messageID,
+				Uidvalidity:           it.body.uidValidity,
+				Uid:                   it.body.uid,
 			})
 			if err != nil {
 				return err

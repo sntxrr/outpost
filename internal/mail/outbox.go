@@ -222,6 +222,22 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 			}); err != nil {
 				return sqlcgen.MailOutbox{}, err
 			}
+			if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+				if unsubID, uerr := q.CompleteMailUnsubscribeByOutboxID(ctx, sqlcgen.CompleteMailUnsubscribeByOutboxIDParams{
+					UnsubscribedAt: nowStr,
+					UpdatedAt:      nowStr,
+					WorkspaceID:    workspaceID,
+					OutboxID:       row.ID,
+				}); uerr == nil {
+					if uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, workspaceID, unsubID, row.MailAccountID, wsync.OpUpsert); cerr != nil {
+						return sqlcgen.MailOutbox{}, cerr
+					} else {
+						db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+					}
+				} else if !errors.Is(uerr, sql.ErrNoRows) {
+					return sqlcgen.MailOutbox{}, uerr
+				}
+			}
 			latest, err := q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: workspaceID, ID: row.ID})
 			if err != nil {
 				return sqlcgen.MailOutbox{}, err
@@ -697,10 +713,27 @@ func (s *Service) updateOutbox(ctx context.Context, fn func(context.Context, *sq
 
 func (s *Service) failOutbox(ctx context.Context, row sqlcgen.MailOutbox, detail string) {
 	_, _ = s.updateOutbox(ctx, func(ctx context.Context, q *sqlcgen.Queries) (sqlcgen.MailOutbox, error) {
+		nowStr := db.FormatTime(s.clock.Now().UTC())
 		if err := q.MarkMailOutboxFailed(ctx, sqlcgen.MarkMailOutboxFailedParams{
-			LastError: detail, UpdatedAt: db.FormatTime(s.clock.Now().UTC()), WorkspaceID: row.WorkspaceID, ID: row.ID,
+			LastError: detail, UpdatedAt: nowStr, WorkspaceID: row.WorkspaceID, ID: row.ID,
 		}); err != nil {
 			return sqlcgen.MailOutbox{}, err
+		}
+		if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+			if unsubID, uerr := q.FailMailUnsubscribeByOutboxID(ctx, sqlcgen.FailMailUnsubscribeByOutboxIDParams{
+				LastError:   detail,
+				UpdatedAt:   nowStr,
+				WorkspaceID: row.WorkspaceID,
+				OutboxID:    row.ID,
+			}); uerr == nil {
+				uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, row.WorkspaceID, unsubID, row.MailAccountID, wsync.OpUpsert)
+				if cerr != nil {
+					return sqlcgen.MailOutbox{}, cerr
+				}
+				db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+			} else if !errors.Is(uerr, sql.ErrNoRows) {
+				return sqlcgen.MailOutbox{}, uerr
+			}
 		}
 		return q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: row.WorkspaceID, ID: row.ID})
 	})
@@ -741,13 +774,30 @@ func (s *Service) failOutboxOnJobFailureTx(ctx context.Context, q *sqlcgen.Queri
 		return nil
 	}
 	detail := outboxFailureDetail(row, cause)
+	nowStr := db.FormatTime(s.clock.Now().UTC())
 	if err := q.MarkMailOutboxFailed(ctx, sqlcgen.MarkMailOutboxFailedParams{
 		LastError:   detail,
-		UpdatedAt:   db.FormatTime(s.clock.Now().UTC()),
+		UpdatedAt:   nowStr,
 		WorkspaceID: row.WorkspaceID,
 		ID:          row.ID,
 	}); err != nil {
 		return err
+	}
+	if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+		if unsubID, uerr := q.FailMailUnsubscribeByOutboxID(ctx, sqlcgen.FailMailUnsubscribeByOutboxIDParams{
+			LastError:   detail,
+			UpdatedAt:   nowStr,
+			WorkspaceID: row.WorkspaceID,
+			OutboxID:    row.ID,
+		}); uerr == nil {
+			if uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, row.WorkspaceID, unsubID, row.MailAccountID, wsync.OpUpsert); cerr != nil {
+				return cerr
+			} else {
+				db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+			}
+		} else if !errors.Is(uerr, sql.ErrNoRows) {
+			return uerr
+		}
 	}
 	updated, err := q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{
 		WorkspaceID: row.WorkspaceID,

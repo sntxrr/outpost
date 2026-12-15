@@ -363,32 +363,46 @@ SET snippet = ?1,
     has_attachments = ?4,
     attachments_json = ?5,
     raw_blob_sha256 = ?6,
-    list_id = CASE WHEN mail_messages.list_id = '' THEN ?7 ELSE mail_messages.list_id END,
-    list_unsubscribe = CASE WHEN mail_messages.list_unsubscribe = '' THEN ?8 ELSE mail_messages.list_unsubscribe END,
+    auth_dmarc_pass = CASE WHEN mail_messages.auth_dmarc_pass = 0 THEN ?7 ELSE mail_messages.auth_dmarc_pass END,
+    auth_bimi_selector = CASE WHEN mail_messages.auth_bimi_selector = '' THEN ?8 ELSE mail_messages.auth_bimi_selector END,
+    auth_sender_verified = CASE WHEN mail_messages.auth_sender_verified = 0 THEN ?9 ELSE mail_messages.auth_sender_verified END,
+    list_id = CASE WHEN mail_messages.list_id = '' THEN ?10 ELSE mail_messages.list_id END,
+    list_unsubscribe = CASE WHEN mail_messages.list_unsubscribe = '' OR mail_messages.list_key = '' THEN ?11 ELSE mail_messages.list_unsubscribe END,
+    list_unsubscribe_post = CASE WHEN mail_messages.list_unsubscribe_post = '' OR mail_messages.list_key = '' THEN ?12 ELSE mail_messages.list_unsubscribe_post END,
+    list_unsubscribe_dkim_ok = CASE WHEN mail_messages.list_key = '' THEN ?13 ELSE mail_messages.list_unsubscribe_dkim_ok END,
+    list_key = CASE WHEN mail_messages.list_key = '' THEN ?14 ELSE mail_messages.list_key END,
+    auto_submitted_kind = CASE WHEN mail_messages.auto_submitted_kind = 'none' OR mail_messages.list_key = '' THEN COALESCE(NULLIF(?15, ''), 'none') ELSE mail_messages.auto_submitted_kind END,
     body_fetched = 1,
     archived_text = 0,
     version = version + 1,
-    updated_at = ?9
-WHERE workspace_id = ?10
-  AND id = ?11
-  AND uidvalidity = ?12
-  AND uid = ?13
+    updated_at = ?16
+WHERE workspace_id = ?17
+  AND id = ?18
+  AND uidvalidity = ?19
+  AND uid = ?20
 `
 
 type SetMailMessageBodyParams struct {
-	Snippet         string `json:"snippet"`
-	TextBody        string `json:"text_body"`
-	HasHtml         int64  `json:"has_html"`
-	HasAttachments  int64  `json:"has_attachments"`
-	AttachmentsJson string `json:"attachments_json"`
-	RawBlobSha256   string `json:"raw_blob_sha256"`
-	ListID          string `json:"list_id"`
-	ListUnsubscribe string `json:"list_unsubscribe"`
-	UpdatedAt       string `json:"updated_at"`
-	WorkspaceID     string `json:"workspace_id"`
-	ID              string `json:"id"`
-	Uidvalidity     int64  `json:"uidvalidity"`
-	Uid             int64  `json:"uid"`
+	Snippet               string      `json:"snippet"`
+	TextBody              string      `json:"text_body"`
+	HasHtml               int64       `json:"has_html"`
+	HasAttachments        int64       `json:"has_attachments"`
+	AttachmentsJson       string      `json:"attachments_json"`
+	RawBlobSha256         string      `json:"raw_blob_sha256"`
+	AuthDmarcPass         int64       `json:"auth_dmarc_pass"`
+	AuthBimiSelector      string      `json:"auth_bimi_selector"`
+	AuthSenderVerified    int64       `json:"auth_sender_verified"`
+	ListID                string      `json:"list_id"`
+	ListUnsubscribe       string      `json:"list_unsubscribe"`
+	ListUnsubscribePost   string      `json:"list_unsubscribe_post"`
+	ListUnsubscribeDkimOk int64       `json:"list_unsubscribe_dkim_ok"`
+	ListKey               string      `json:"list_key"`
+	AutoSubmittedKind     interface{} `json:"auto_submitted_kind"`
+	UpdatedAt             string      `json:"updated_at"`
+	WorkspaceID           string      `json:"workspace_id"`
+	ID                    string      `json:"id"`
+	Uidvalidity           int64       `json:"uidvalidity"`
+	Uid                   int64       `json:"uid"`
 }
 
 // Stores a downloaded body on a message, unless the message was replaced
@@ -402,8 +416,15 @@ func (q *Queries) SetMailMessageBody(ctx context.Context, arg SetMailMessageBody
 		arg.HasAttachments,
 		arg.AttachmentsJson,
 		arg.RawBlobSha256,
+		arg.AuthDmarcPass,
+		arg.AuthBimiSelector,
+		arg.AuthSenderVerified,
 		arg.ListID,
 		arg.ListUnsubscribe,
+		arg.ListUnsubscribePost,
+		arg.ListUnsubscribeDkimOk,
+		arg.ListKey,
+		arg.AutoSubmittedKind,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,

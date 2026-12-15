@@ -223,10 +223,17 @@ WHERE (completed_at IS NOT NULL AND completed_at < sqlc.arg(cutoff))
 -- name: BackfillMailMessageListHeaders :exec
 UPDATE mail_messages
 SET list_id = CASE WHEN list_id = '' THEN sqlc.arg(list_id) ELSE list_id END,
-    list_unsubscribe = CASE WHEN list_unsubscribe = '' THEN sqlc.arg(list_unsubscribe) ELSE list_unsubscribe END
+    list_unsubscribe = CASE WHEN list_unsubscribe = '' OR list_key = '' THEN sqlc.arg(list_unsubscribe) ELSE list_unsubscribe END,
+    list_unsubscribe_post = CASE WHEN list_unsubscribe_post = '' OR list_key = '' THEN sqlc.arg(list_unsubscribe_post) ELSE list_unsubscribe_post END,
+    list_unsubscribe_dkim_ok = CASE WHEN list_key = '' THEN sqlc.arg(list_unsubscribe_dkim_ok) ELSE list_unsubscribe_dkim_ok END,
+    list_key = CASE WHEN list_key = '' THEN sqlc.arg(list_key) ELSE list_key END,
+    auto_submitted_kind = CASE WHEN auto_submitted_kind = 'none' OR list_key = '' THEN COALESCE(NULLIF(sqlc.arg(auto_submitted_kind), ''), 'none') ELSE auto_submitted_kind END,
+    auth_dmarc_pass = CASE WHEN auth_dmarc_pass = 0 AND list_key = '' THEN sqlc.arg(auth_dmarc_pass) ELSE auth_dmarc_pass END,
+    auth_bimi_selector = CASE WHEN auth_bimi_selector = '' AND list_key = '' THEN sqlc.arg(auth_bimi_selector) ELSE auth_bimi_selector END,
+    auth_sender_verified = CASE WHEN auth_sender_verified = 0 AND list_key = '' THEN sqlc.arg(auth_sender_verified) ELSE auth_sender_verified END
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND id = sqlc.arg(id)
-  AND (list_id = '' OR list_unsubscribe = '');
+  AND (list_id = '' OR list_unsubscribe = '' OR list_key = '');
 
 -- name: WorkspaceHasAnyMailDrafts :one
 SELECT CAST(

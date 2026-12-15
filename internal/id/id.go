@@ -37,6 +37,7 @@ const (
 	PrefixMailSignature   Prefix = "sig"
 	PrefixMailRule        Prefix = "mrl"
 	PrefixMailRuleRun     Prefix = "mrr"
+	PrefixMailUnsubscribe Prefix = "mun"
 	PrefixCalendar        Prefix = "cal"
 	PrefixEvent           Prefix = "evt"
 	PrefixAddressBook     Prefix = "abk"
@@ -86,6 +87,7 @@ var canonicalPrefixes = map[Prefix]struct{}{
 	PrefixMailSignature:   {},
 	PrefixMailRule:        {},
 	PrefixMailRuleRun:     {},
+	PrefixMailUnsubscribe: {},
 	PrefixCalendar:        {},
 	PrefixEvent:           {},
 	PrefixAddressBook:     {},
@@ -130,6 +132,7 @@ func KnownPrefixes() []Prefix {
 		PrefixMailSignature,
 		PrefixMailRule,
 		PrefixMailRuleRun,
+		PrefixMailUnsubscribe,
 		PrefixCalendar,
 		PrefixEvent,
 		PrefixAddressBook,
