@@ -339,6 +339,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerOAuthRoutes(root, authedAPI, deps)
 	registerAuthRoutes(api, authedAPI, stepUpAPI, deps)
 	registerPreferences(authedAPI, deps)
+	registerNotifications(authedAPI, deps)
 	registerProfile(authedAPI, deps)
 	registerWebPush(authedAPI, deps)
 	registerMyStorageUsage(authedAPI, deps)

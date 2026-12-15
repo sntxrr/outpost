@@ -102,8 +102,30 @@
     color: var(--accent-text);
   }
 
-  .mail-move-picker-list [role="option"] > span {
-    @apply min-w-0 truncate;
+  .mail-move-picker-list [role="option"] > .mail-move-picker-name {
+    @apply min-w-0 flex-1 truncate;
+  }
+
+  .mail-move-picker-reason {
+    @apply shrink-0 rounded-full px-1.5 py-0.5 text-xs font-normal;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+    border: 1px solid var(--border-hairline);
+    line-height: 1.2;
+  }
+
+  .mail-move-picker-list [role="option"][aria-selected="true"] .mail-move-picker-reason {
+    background: color-mix(in oklab, var(--accent) 12%, transparent);
+    color: var(--accent-text);
+    border-color: color-mix(in oklab, var(--accent) 24%, transparent);
+  }
+
+  @media (forced-colors: active) {
+    .mail-move-picker-reason {
+      background: Canvas;
+      color: CanvasText;
+      border: 1px solid CanvasText;
+    }
   }
 
   /* Folder actions: a button on each row that opens the shared folder menu. */

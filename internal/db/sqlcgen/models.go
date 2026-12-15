@@ -997,6 +997,19 @@ type MailMessageRef struct {
 	Ref           string `json:"ref"`
 }
 
+type MailMoveHistory struct {
+	ID                int64  `json:"id"`
+	WorkspaceID       string `json:"workspace_id"`
+	MailAccountID     string `json:"mail_account_id"`
+	FolderID          string `json:"folder_id"`
+	MessageID         string `json:"message_id"`
+	SenderAddress     string `json:"sender_address"`
+	SenderDomain      string `json:"sender_domain"`
+	ListID            string `json:"list_id"`
+	NormalizedSubject string `json:"normalized_subject"`
+	MovedAt           string `json:"moved_at"`
+}
+
 type MailOutbox struct {
 	ID                          string `json:"id"`
 	WorkspaceID                 string `json:"workspace_id"`
@@ -1247,6 +1260,15 @@ type NotesFtsEntry struct {
 	FtsRowid    int64  `json:"fts_rowid"`
 	WorkspaceID string `json:"workspace_id"`
 	ItemID      string `json:"item_id"`
+}
+
+type NotificationDismissal struct {
+	UserID          string `json:"user_id"`
+	WorkspaceID     string `json:"workspace_id"`
+	ItemID          string `json:"item_id"`
+	Revision        string `json:"revision"`
+	NotificationTag string `json:"notification_tag"`
+	DismissedAt     string `json:"dismissed_at"`
 }
 
 type OauthApproval struct {

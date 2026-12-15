@@ -5,6 +5,7 @@ import type { components } from '../api/schema';
 import { newIdempotencyKey } from '../api/idempotency';
 import { mailFoldersKey, type MailFolder } from './api';
 import { beginDiscardOpenDrafts, closeDiscardedCompose } from './compose/store';
+import { clearCachedMoveSuggestions } from './move-suggestions-api';
 
 export type EmptyMailFolderResult = components['schemas']['EmptyMailFolderResult'];
 
@@ -45,7 +46,10 @@ export function useDeleteMailFolder(userID: string) {
     mutationFn: async (id: string) => {
       checkResponse(await apiClient.DELETE('/api/v1/mail/folders/{id}', { params: { path: { id } } }));
     },
-    onSettled: () => void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
+      clearCachedMoveSuggestions(queryClient, userID);
+    },
   });
 }
 

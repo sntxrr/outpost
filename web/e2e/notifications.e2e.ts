@@ -58,6 +58,14 @@ test('keeps the Master Key banner inline, makes Insecure HTTP non-dismissible in
     await expect(httpItem).toContainText('Insecure HTTP');
     await expect(popover.getByRole('button', { name: 'Dismiss Insecure HTTP' })).toHaveCount(0);
     await expect(popover.getByRole('button', { name: 'Dismiss all' })).toHaveCount(0);
+
+    // Server also rejects direct PUT /api/v1/me/notifications/dismissals for admin:insecure-http.
+    const rejectInsecureHTTP = await context.request.put(origin + '/api/v1/me/notifications/dismissals', {
+      headers: { Origin: origin },
+      data: { items: [{ item_id: 'admin:insecure-http', revision: 'insecure-http' }] },
+    });
+    expect(rejectInsecureHTTP.status()).toBe(422);
+
     await httpItem.getByRole('link').click();
     await expect(page).toHaveURL(origin + '/admin/system');
     await expect(popover).toHaveCount(0);
@@ -339,6 +347,124 @@ test('keeps live Calendar reminder toasts active while syncing unacknowledged re
   await reloadPoll;
   await expect(tray).toBeHidden();
   await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
+});
+
+test('syncs Bell and reminder dismissals live across devices, keeps Restore dismissed from resurrecting reminders, and resurfaces escalated storage warnings', async ({
+  browser,
+  page,
+  context,
+  origin,
+  dataDir,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, { calendar_timezone: 'UTC' });
+
+  // Seed a workspace storage warning (900 KB / 1 MB) and a Calendar event with a 15-minute alarm.
+  await post(context, origin, '/auth/step-up', { password: admin.password });
+  const thresholdResp = await context.request.patch(origin + '/api/v1/admin/settings/storage/threshold', {
+    headers: { Origin: origin },
+    data: { threshold_bytes: 1_000_000 },
+  });
+  await expect(thresholdResp).toBeOK();
+  const meResp = await context.request.get(origin + '/api/v1/me');
+  const me = await meResp.json() as { username: string };
+  const userRoot = join(dataDir, 'storage', 'users', me.username);
+  await mkdir(join(userRoot, 'Files'), { recursive: true });
+  await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(900_000, 'a'));
+
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+  const event = await post<components['schemas']['CalendarEventDocument']>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Cross-device sync check',
+    start: '2027-03-10T10:00:00',
+    timezone: 'UTC',
+    alarm_offsets: [{ minutes_before: 15 }],
+  });
+
+  // Open a completely separate browser context (Device 2) signed in as the same User.
+  const device2Context = await browser.newContext({ baseURL: origin });
+  try {
+    await post(device2Context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const device2 = await device2Context.newPage();
+
+    await page.clock.install({ time: new Date('2027-03-10T09:44:00Z') });
+    await device2.clock.install({ time: new Date('2027-03-10T09:44:00Z') });
+
+    const initPoll1 = reminderPoll(page);
+    const initPoll2 = reminderPoll(device2);
+    await Promise.all([page.goto('/drive'), device2.goto('/drive')]);
+    await Promise.all([initPoll1, initPoll2]);
+
+    // Trigger the Calendar reminder on both open devices.
+    await Promise.all([
+      advanceToReminder(page, 75_000),
+      advanceToReminder(device2, 75_000),
+    ]);
+
+    const tray1 = page.getByRole('region', { name: 'Due Calendar reminders' });
+    const tray2 = device2.getByRole('region', { name: 'Due Calendar reminders' });
+    await expect(tray1.getByRole('link', { name: event.summary })).toBeVisible();
+    await expect(tray2.getByRole('link', { name: event.summary })).toBeVisible();
+
+    const bell1 = page.getByTestId('notification-bell');
+    const bell2 = device2.getByTestId('notification-bell');
+    const pop1 = page.getByTestId('notifications-popover');
+    const pop2 = device2.getByTestId('notifications-popover');
+
+    // Open Bell on Device 2 and confirm both the Calendar reminder and storage warning are active.
+    await bell2.click();
+    await expect(pop2.getByTestId(`notification-calendar-${event.id}`)).toBeVisible();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toBeVisible({ timeout: 10_000 });
+
+    // Dismiss the Calendar reminder on Device 1 -> Device 2 clears both live toast and Bell entry live via SSE.
+    await tray1.getByRole('button', { name: `Dismiss reminder for ${event.summary}` }).click();
+    await expect(tray1).toBeHidden();
+    await expect(tray2).toBeHidden({ timeout: 10_000 });
+    await expect(pop2.getByTestId(`notification-calendar-${event.id}`)).toHaveCount(0);
+
+    // Dismiss storage warning on Device 1 -> Device 2 clears it live via SSE and shows Show dismissed (1) only.
+    await bell1.click();
+    await expect(pop1.getByTestId('notification-workspace-storage')).toBeVisible({ timeout: 10_000 });
+    await pop1.getByRole('button', { name: 'Dismiss Approaching storage threshold' }).click();
+    await expect(pop1.getByTestId('notification-workspace-storage')).toHaveCount(0);
+    await expect(pop2.getByTestId('notification-workspace-storage')).toHaveCount(0, { timeout: 10_000 });
+
+    // Restore dismissed on Device 2 restores ONLY the Bell storage notice and never resurrects the Calendar reminder.
+    const restoreBtn2 = pop2.getByRole('button', { name: 'Show dismissed (1)' });
+    await expect(restoreBtn2).toBeVisible();
+    await restoreBtn2.click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toBeVisible();
+    await expect(pop1.getByTestId('notification-workspace-storage')).toBeVisible({ timeout: 10_000 });
+    await expect(tray2).toBeHidden();
+    await expect(pop2.getByTestId(`notification-calendar-${event.id}`)).toHaveCount(0);
+
+    // Dismiss storage warning again on Device 1, clear storage back to normal (pruning the stale dismissal),
+    // then return to warning -> resurfaces automatically; then escalate to exceeded -> also resurfaces!
+    await pop1.getByRole('button', { name: 'Dismiss Approaching storage threshold' }).click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toHaveCount(0, { timeout: 10_000 });
+
+    await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(100_000, 'a'));
+    await device2.reload();
+    await expect.poll(async () => {
+      const resp = await context.request.get(origin + '/api/v1/me/notifications/dismissals');
+      const body = await resp.json() as { items: Array<{ item_id: string }> };
+      return body.items.some((item) => item.item_id === 'storage:workspace');
+    }).toBe(false);
+
+    await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(900_000, 'a'));
+    await device2.reload();
+    await bell2.click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toContainText('approaching your storage threshold', { timeout: 10_000 });
+    await pop2.getByRole('button', { name: 'Dismiss Approaching storage threshold' }).click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toHaveCount(0);
+
+    await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(1_050_000, 'a'));
+    await device2.reload();
+    await bell2.click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toContainText('reached your storage threshold', { timeout: 10_000 });
+  } finally {
+    await device2Context.close();
+  }
 });
 
 test('configures Workspace-wide Badge style and Tasks desktop notifications with persistence', async ({
@@ -1094,5 +1220,146 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
         body: 'Fallback tab alert',
       }),
     ]);
+  });
+
+  test('closes matching OS notifications live across devices by tag and sweeps stale OS notifications on next app open', async ({
+    page,
+    context,
+    origin,
+    fakeMail,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await context.grantPermissions(['notifications'], { origin });
+    await installFakePushManager(page, 'https://nonexistent-e2e.push.services.mozilla.com/wpush/v2/e2e-os-close');
+
+    // Bridge registration.getNotifications() in the page with a controlled fake
+    // active notification registry so headless Chromium (which has no OS daemon)
+    // still exercises real closeServiceWorkerNotifications + next-open sweep.
+    await page.addInitScript(() => {
+      type FakeOSNotif = { tag: string; closed: boolean; close: () => void };
+      const storeKey = '__outpost_fake_sw_notifs';
+      const readTags = (): string[] => {
+        try {
+          const parsed = JSON.parse(sessionStorage.getItem(storeKey) ?? '[]');
+          return Array.isArray(parsed) ? parsed.filter((t): t is string => typeof t === 'string') : [];
+        } catch {
+          return [];
+        }
+      };
+      const writeTags = (tags: string[]) => {
+        sessionStorage.setItem(storeKey, JSON.stringify([...new Set(tags)]));
+      };
+      const win = window as unknown as {
+        __seedFakeSWNotificationTags: (tags: string[]) => void;
+        __activeFakeSWNotificationTags: () => string[];
+      };
+      win.__seedFakeSWNotificationTags = (tags: string[]) => writeTags(tags);
+      win.__activeFakeSWNotificationTags = () => readTags();
+
+      if (typeof ServiceWorkerRegistration !== 'undefined') {
+        ServiceWorkerRegistration.prototype.getNotifications = async function (filter?: GetNotificationOptions) {
+          const tags = readTags().filter((t) => !filter?.tag || t === filter.tag);
+          return tags.map((tag): FakeOSNotif => ({
+            tag,
+            closed: false,
+            close() {
+              writeTags(readTags().filter((existing) => existing !== tag));
+            },
+          })) as unknown as Notification[];
+        };
+      }
+    });
+
+    const mailAccount = await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+    await fakeMail.deliverMessage({
+      from: 'Samira <samira@studio.example>',
+      subject: 'Read me on device one',
+      body: 'Unread initially.',
+      headers: { 'Message-ID': '<e2e-os-close-1@studio.example>' },
+    });
+    await fakeMail.deliverMessage({
+      from: 'Grace <grace@studio.example>',
+      subject: 'Still unread email',
+      body: 'Should remain open after next-open sweep.',
+      headers: { 'Message-ID': '<e2e-os-close-2@studio.example>' },
+    });
+    await post(context, origin, `/mail/accounts/${mailAccount.id}/sync`);
+
+    let readMsgID = '';
+    let unreadMsgID = '';
+    await expect.poll(async () => {
+      const resp = await context.request.get(origin + '/api/v1/mail/messages?view=all_inboxes&limit=20&sort=newest');
+      const body = await resp.json() as { items?: Array<{ id: string; subject: string }> };
+      readMsgID = body.items?.find((m) => m.subject === 'Read me on device one')?.id ?? '';
+      unreadMsgID = body.items?.find((m) => m.subject === 'Still unread email')?.id ?? '';
+      return Boolean(readMsgID && unreadMsgID);
+    }).toBe(true);
+
+    const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+    const event = await post<components['schemas']['CalendarEventDocument']>(context, origin, '/calendar/events', {
+      calendar_id: calendar.id,
+      summary: 'Standup reminder',
+      start: '2027-06-15T10:00:00',
+      timezone: 'UTC',
+      alarm_offsets: [{ minutes_before: 15 }],
+    });
+    const task = await post<{ id: string; ref: string }>(context, origin, '/tasks', {
+      title: 'Finish quarterly checklist',
+      due_date: '2027-06-15',
+      due_time: '10:00',
+      reminder: { kind: 'minutes_before', offset_minutes: 15 },
+    });
+
+    const mailReadTag = `outpost-mail-${readMsgID}`;
+    const mailUnreadTag = `outpost-mail-${unreadMsgID}`;
+    const calTag = `outpost-calendar-${event.id}`;
+    const taskTag = `outpost-task-${task.id}`;
+
+    // Register the real /sw.js so navigator.serviceWorker.getRegistration('/') resolves.
+    await page.goto('/settings/notifications');
+    await page.locator('#calendar-reminders').getByRole('switch', { name: 'Desktop notifications' }).click();
+    await expect(page.getByTestId('push-browser-row')).toHaveCount(1);
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.ready;
+    });
+
+    const getActiveTags = () => page.evaluate(() => (window as unknown as { __activeFakeSWNotificationTags: () => string[] }).__activeFakeSWNotificationTags());
+
+    // 1. Live cross-device closing while tab is open on /drive:
+    await page.goto('/drive');
+    await page.evaluate((tags) => {
+      (window as unknown as { __seedFakeSWNotificationTags: (t: string[]) => void }).__seedFakeSWNotificationTags(tags);
+    }, [mailReadTag, mailUnreadTag, calTag, taskTag]);
+    expect(await getActiveTags()).toEqual([mailReadTag, mailUnreadTag, calTag, taskTag]);
+
+    // Device 1 marks readMsg read -> SSE mail signal closes outpost-mail-<readMsg> live on Device 2.
+    const markReadResp = await context.request.patch(origin + `/api/v1/mail/messages/${readMsgID}`, {
+      headers: { Origin: origin },
+      data: { is_read: true },
+    });
+    await expect(markReadResp).toBeOK();
+    await expect.poll(getActiveTags).toEqual([mailUnreadTag, calTag, taskTag]);
+
+    // Device 1 dismisses Calendar reminder -> SSE notifications signal closes outpost-calendar-<evt> live on Device 2.
+    const dismissResp = await context.request.put(origin + '/api/v1/me/notifications/dismissals', {
+      headers: { Origin: origin },
+      data: {
+        items: [{
+          item_id: `calendar:${JSON.stringify([event.id, '', '2027-06-15T09:45:00Z'])}`,
+          revision: String(Date.parse('2027-06-15T09:45:00Z')),
+          notification_tag: calTag,
+        }],
+      },
+    });
+    await expect(dismissResp).toBeOK();
+    await expect.poll(getActiveTags).toEqual([mailUnreadTag, taskTag]);
+
+    // 2. Next-open sweep when Device 2 had NO open tab:
+    // Leave Outpost, complete the task via API, then reopen Outpost -> taskTag is swept while unread mailUnreadTag remains.
+    await page.goto('about:blank');
+    await post(context, origin, `/tasks/${task.id}/complete`);
+
+    await page.goto('/drive');
+    await expect.poll(getActiveTags).toEqual([mailUnreadTag]);
   });
 });

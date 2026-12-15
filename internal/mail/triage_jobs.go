@@ -82,6 +82,9 @@ type moveJobItem struct {
 	// Unseen clears the message's read flag once it is in the destination,
 	// for mail that comes back from Snooze unread.
 	Unseen bool `json:"unseen,omitempty"`
+	// MoveHistoryID records the mail_move_history row created for a manual move
+	// so a permanent server-side failure rollback can delete it cleanly.
+	MoveHistoryID int64 `json:"move_history_id,omitempty"`
 }
 
 // moveJobPayload moves messages from one folder to another in one account.
@@ -1290,6 +1293,7 @@ func (s *Service) settleMoveWithMeta(
 			}
 		}
 		var touchedThreads []string
+		var revertHistoryIDs []int64
 		for _, it := range p.Items {
 			row, err := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{WorkspaceID: ws, ID: it.MessageID})
 			if errors.Is(err, sql.ErrNoRows) {
@@ -1338,6 +1342,9 @@ func (s *Service) settleMoveWithMeta(
 					})
 				}
 			} else if restore {
+				if it.MoveHistoryID > 0 {
+					revertHistoryIDs = append(revertHistoryIDs, it.MoveHistoryID)
+				}
 				restoredMod := row.PreMoveModseq
 				if meta != nil && row.PreMoveModseq > 0 {
 					before := int64(meta.beforeModSeq[it.MessageID])
@@ -1417,6 +1424,14 @@ func (s *Service) settleMoveWithMeta(
 				if err := record(it.MessageID, to.FolderID, version, wsync.OpUpsert); err != nil {
 					return err
 				}
+			}
+		}
+		if len(revertHistoryIDs) > 0 {
+			if err := q.DeleteMailMoveHistoryByIDs(ctx, sqlcgen.DeleteMailMoveHistoryByIDsParams{
+				WorkspaceID: ws,
+				Ids:         revertHistoryIDs,
+			}); err != nil {
+				return err
 			}
 		}
 		if resync && s.jobs != nil {

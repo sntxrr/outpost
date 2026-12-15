@@ -14,6 +14,7 @@ import { resolveTimeZone } from '../lib/date-time';
 import { MailLiveHost, mailTabTitle } from '../mail/live-mail';
 import { MailDockedComposerMount, useMailShellSlots } from '../mail/shell-slots';
 import { clearNoteDrafts } from '../notes/note-recovery';
+import { useNotificationDismissalSync } from '../notifications/dismissals';
 import { useSyncWebPushSubscription } from '../notifications/web-push';
 import { useWorkspaceEvents, WorkspaceEventsProvider } from '../realtime/use-workspace-events';
 import { validateNext } from '../routing/next';
@@ -66,6 +67,7 @@ function WorkspaceChrome({ user }: { user: User }) {
   const { status, dispatcher } = useWorkspaceEvents(user.id);
   const { data: capabilities } = useCapabilities(user.id);
   useSyncWebPushSubscription(user.id);
+  useNotificationDismissalSync(user.id);
   const { data: prefs } = useQuery(preferencesQuery(user.id));
   const shortcuts = useMemo(() => {
     const all = configuredShortcuts(prefs?.shortcuts);

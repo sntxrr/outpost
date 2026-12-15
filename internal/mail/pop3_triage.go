@@ -39,11 +39,12 @@ func (r *triageRun) localAccount(ctx context.Context, accountID string) (*sqlcge
 	return acct, nil
 }
 
-// moveLocal files a local message into dest at once.
-func (r *triageRun) moveLocal(ctx context.Context, m sqlcgen.MailMessage, dest sqlcgen.MailFolder, markRead, clearFlag bool) error {
+// moveLocal files a local message into dest at once, returning true when the
+// row moved.
+func (r *triageRun) moveLocal(ctx context.Context, m sqlcgen.MailMessage, dest sqlcgen.MailFolder, markRead, clearFlag, recordHistory bool) (bool, error) {
 	uid, err := r.q.NextLocalMailUID(ctx, sqlcgen.NextLocalMailUIDParams{WorkspaceID: r.ws, FolderID: dest.ID})
 	if err != nil {
-		return err
+		return false, err
 	}
 	n, err := r.q.SetMailMessageLocation(ctx, sqlcgen.SetMailMessageLocationParams{
 		FolderID:        dest.ID,
@@ -57,13 +58,23 @@ func (r *triageRun) moveLocal(ctx context.Context, m sqlcgen.MailMessage, dest s
 		FromUid:         m.Uid,
 	})
 	if err != nil || n == 0 {
-		return err
+		return false, err
 	}
-	r.noteMove(m)
+	var historyID int64
+	if recordHistory {
+		historyID, err = recordManualMoveHistoryTx(ctx, r.q, r.ws, m, dest.ID, r.nowStr)
+		if err != nil {
+			return false, err
+		}
+	}
+	r.noteMove(m, historyID)
 	version, err := r.applyMoveLocalFlags(ctx, m, markRead, clearFlag)
 	if err != nil {
-		return err
+		return false, err
 	}
 	r.touch(m.MailAccountID, m.FolderID, dest.ID)
-	return r.record(ctx, m.ID, dest.ID, version, wsync.OpUpsert)
+	if err := r.record(ctx, m.ID, dest.ID, version, wsync.OpUpsert); err != nil {
+		return false, err
+	}
+	return true, nil
 }

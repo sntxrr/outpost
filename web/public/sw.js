@@ -137,6 +137,8 @@ async function handlePush(event) {
       url,
       type: detail.type || type || 'mail',
       target_id: detail.target_id || id,
+      user_id: typeof detail.user_id === 'string' ? detail.user_id : '',
+      shown_at: Date.now(),
     },
   });
 }

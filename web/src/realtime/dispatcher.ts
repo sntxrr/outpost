@@ -2,6 +2,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, type MailFolder } from '../mail/api';
+import { notificationDismissalsQueryKey, requestOSSweep } from '../notifications/dismissals';
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
 import { hasFlaggedEventDeletedNotices } from '../tasks/api/cache';
@@ -96,15 +97,20 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
   return {
     mail(_eventName, _payload, context) {
       context.queueMailRefresh();
+      requestOSSweep(context.userID, ['mail']);
     },
     calendar(_eventName, _payload, context) {
       void context.queryClient.invalidateQueries({ queryKey: ['calendar'] });
       context.queueEventDeletedNoticesRefresh();
+      requestOSSweep(context.userID, ['calendar']);
     },
     contacts(_eventName, _payload, context) {
       void context.queryClient.invalidateQueries({ queryKey: ['contacts'] });
       context.queueBirthdayRefresh();
       context.queueEventDeletedNoticesRefresh();
+    },
+    notifications(_eventName, _payload, context) {
+      void context.queryClient.invalidateQueries({ queryKey: notificationDismissalsQueryKey(context.userID) });
     },
     drive(eventName, payload, context) {
       context.queueDriveRefresh();
@@ -149,6 +155,7 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
       context.queueTasksRefresh();
       context.queueEventDeletedNoticesIfFlagged();
       void context.queryClient.invalidateQueries({ queryKey: ['tags'] });
+      requestOSSweep(context.userID, ['task']);
     },
   };
 }
@@ -366,6 +373,7 @@ export function createWorkspaceEventDispatcher(
           && queryKey[0] !== 'task-event-deleted-notices'
           && queryKey[0] !== 'storage-usage',
       });
+      requestOSSweep(userID);
     }
 
     function queueEventDeletedNoticesIfFlagged() {
@@ -452,6 +460,7 @@ export function createWorkspaceEventDispatcher(
       } catch {
         // The next folder refetch carries the counts.
       }
+      requestOSSweep(userID, ['mail']);
     }
 
     function handlePillarChange(eventName: PillarChangeEventName, data: string) {
