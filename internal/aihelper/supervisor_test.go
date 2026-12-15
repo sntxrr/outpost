@@ -279,6 +279,11 @@ func runFakeLlamaServer(args []string) int {
 		}
 	})
 
+	// Register signal handlers before serving /health so the supervisor cannot
+	// observe readiness and send SIGTERM before the fake helper traps it.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
 	srv := &http.Server{Handler: mux}
 	go func() {
 		_ = srv.Serve(ln)
@@ -292,9 +297,6 @@ func runFakeLlamaServer(args []string) int {
 			return 4
 		}
 	}
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
 	for {
 		select {
@@ -1213,8 +1215,12 @@ func TestSupervisorForceKillWhenSIGTERMIsIgnored(t *testing.T) {
 	}()
 
 	// Wait for the child to observe SIGTERM (shutdown grace timer is already registered).
+	// Also watch stopDone so an unexpected early child exit fails immediately instead
+	// of blocking until the suite timeout.
 	select {
 	case <-sigtermSeen:
+	case err := <-stopDone:
+		t.Fatalf("Stop finished before fake helper reported SIGTERM (err=%v)", err)
 	case <-t.Context().Done():
 		t.Fatalf("timed out waiting for fake helper to receive SIGTERM: %v", t.Context().Err())
 	}
