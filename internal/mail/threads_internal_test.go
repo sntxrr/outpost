@@ -87,6 +87,8 @@ type seedMsg struct {
 	messageID, inReplyTo string
 	references           []string
 	subject              string
+	fromName             string
+	fromAddress          string
 	read                 bool
 }
 
@@ -101,7 +103,7 @@ func (f *threadFixture) insert(ws, acct, folder string, msgs ...seedMsg) []strin
 	}
 	stmt, err := tx.PrepareContext(f.t.Context(), `INSERT INTO mail_messages (id, workspace_id, mail_account_id, folder_id, uidvalidity, uid,
 		message_id_header, in_reply_to, references_json, subject, from_name, from_address, received_at, is_read, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'Sam', 'sam@example.test', ?, ?, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`)
+		VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`)
 	if err != nil {
 		_ = tx.Rollback()
 		f.t.Fatalf("prepare insert: %v", err)
@@ -119,8 +121,16 @@ func (f *threadFixture) insert(ws, acct, folder string, msgs ...seedMsg) []strin
 		if subject == "" {
 			subject = m.messageID
 		}
+		fromName := m.fromName
+		if fromName == "" {
+			fromName = "Sam"
+		}
+		fromAddress := m.fromAddress
+		if fromAddress == "" {
+			fromAddress = "sam@example.test"
+		}
 		if _, err := stmt.ExecContext(f.t.Context(),
-			ids[i], ws, acct, folder, f.uid, m.messageID, m.inReplyTo, string(refs), subject, db.FormatTime(f.at), read,
+			ids[i], ws, acct, folder, f.uid, m.messageID, m.inReplyTo, string(refs), subject, fromName, fromAddress, db.FormatTime(f.at), read,
 		); err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()
@@ -463,5 +473,151 @@ func TestThreadingBackfillJobRunsWithoutASync(t *testing.T) {
 	var left int
 	if err := f.store.Reader().QueryRowContext(t.Context(), `SELECT count(*) FROM mail_thread_backfill`).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("backfill rows left = %d, %v", left, err)
+	}
+}
+
+func TestConversationIsSentCalculation(t *testing.T) {
+	t.Parallel()
+	f := newThreadFixture(t)
+	acctA := f.account(f.ws) // a@example.test
+
+	// Second Mail Account in the same Workspace.
+	acctB := id.MustNew(id.PrefixMailAccount)
+	f.exec(`INSERT INTO mail_accounts (id, workspace_id, name, email, imap_host, imap_port, imap_security, imap_username, created_at, updated_at)
+		VALUES (?, ?, 'Work', 'work@company.test', 'imap.company.test', 993, 'tls', 'work', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`, acctB, f.ws)
+
+	// Non-primary Sending Identity on Account A.
+	identID := id.MustNew(id.PrefixSendingIdentity)
+	f.exec(`INSERT INTO mail_identities (id, workspace_id, mail_account_id, is_primary, email, display_name, reply_to, created_at, updated_at)
+		VALUES (?, ?, ?, FALSE, 'alias@example.test', 'Alice Alias', '', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`, identID, f.ws, acctA)
+
+	// Another Workspace's Mail Account must not count as own in f.ws.
+	otherWS := f.workspace()
+	otherAcct := id.MustNew(id.PrefixMailAccount)
+	f.exec(`INSERT INTO mail_accounts (id, workspace_id, name, email, imap_host, imap_port, imap_security, imap_username, created_at, updated_at)
+		VALUES (?, ?, 'Other', 'other-ws@example.test', 'imap.other.test', 993, 'tls', 'other', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`, otherAcct, otherWS)
+
+	inbox := f.folder(f.ws, acctA, "INBOX", RoleInbox)
+	sent := f.folder(f.ws, acctA, "Sent", RoleSent)
+	spam := f.folder(f.ws, acctA, "Spam", RoleSpam)
+	trash := f.folder(f.ws, acctA, "Trash", RoleTrash)
+
+	// Build a multi-message thread covering every copy/sender rule.
+	mIncoming := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-1@x>", fromName: "Sam", fromAddress: "sam@partner.test",
+	})[0]
+	// Copy in Sent only with an unconfigured external alias (Sent copy wins).
+	mSentOnly := f.sync(f.ws, acctA, sent, seedMsg{
+		messageID: "<s-2@x>", inReplyTo: "<s-1@x>", fromName: "External Alias", fromAddress: "unconfigured@other.test",
+	})[0]
+	// Dual copy in Inbox and Sent with an unconfigured alias: Inbox wins for display,
+	// but is_sent must still be true because Sent copy is evaluated before winning-copy selection.
+	mDualInbox := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-3@x>", inReplyTo: "<s-2@x>", fromName: "External Alias", fromAddress: "unconfigured@other.test",
+	})[0]
+	f.sync(f.ws, acctA, sent, seedMsg{
+		messageID: "<s-3@x>", inReplyTo: "<s-2@x>", fromName: "External Alias", fromAddress: "unconfigured@other.test",
+	})
+	// Mailing-list echo / self-sent in Inbox only matching Mail Account email (mixed case).
+	mOwnAcct := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-4@x>", inReplyTo: "<s-3@x>", fromName: "Alice", fromAddress: "A@Example.TEST",
+	})[0]
+	// Mailing-list echo in Inbox only matching Sending Identity email.
+	mOwnIdent := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-5@x>", inReplyTo: "<s-4@x>", fromName: "Alice Alias", fromAddress: "alias@example.test",
+	})[0]
+	// Message in Inbox only matching another Mail Account in the same Workspace.
+	mOtherOwnAcct := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-6@x>", inReplyTo: "<s-5@x>", fromName: "Work", fromAddress: "work@company.test",
+	})[0]
+	// Message from another Workspace's Mail Account must stay incoming (is_sent=false).
+	mOtherWS := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-7@x>", inReplyTo: "<s-6@x>", fromName: "Other WS", fromAddress: "other-ws@example.test",
+	})[0]
+	// Own-From message in Trash only (not exclusively in Spam): is_sent=true when includeTrash=true.
+	mOwnTrash := f.sync(f.ws, acctA, trash, seedMsg{
+		messageID: "<s-8@x>", inReplyTo: "<s-7@x>", fromName: "Alice", fromAddress: "a@example.test",
+	})[0]
+	// Spoofed-From message existing exclusively in Spam: is_sent=false even when includeTrash=true.
+	mSpoofSpam := f.sync(f.ws, acctA, spam, seedMsg{
+		messageID: "<s-9@x>", inReplyTo: "<s-8@x>", fromName: "Alice", fromAddress: "a@example.test",
+	})[0]
+	// Own-From message in BOTH Inbox and Spam (not exclusively in Spam): is_sent=true.
+	mOwnInboxAndSpam := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-10@x>", inReplyTo: "<s-9@x>", fromName: "Alice", fromAddress: "a@example.test",
+	})[0]
+	f.sync(f.ws, acctA, spam, seedMsg{
+		messageID: "<s-10@x>", inReplyTo: "<s-9@x>", fromName: "Alice", fromAddress: "a@example.test",
+	})
+	// Forged-Message-ID spam copy with own From colliding with legitimate Inbox message from Sam.
+	mForgedCollision := f.sync(f.ws, acctA, inbox, seedMsg{
+		messageID: "<s-11@x>", inReplyTo: "<s-10@x>", fromName: "Sam", fromAddress: "sam@partner.test",
+	})[0]
+	f.sync(f.ws, acctA, spam, seedMsg{
+		messageID: "<s-11@x>", inReplyTo: "<s-10@x>", fromName: "Alice", fromAddress: "a@example.test",
+	})
+	// Forged-Message-ID newer Spam copy (own From) colliding with older Trash copy (external From):
+	// both share rank 3 so Spam wins best, yet From must be evaluated only on non-Spam copies.
+	f.sync(f.ws, acctA, trash, seedMsg{
+		messageID: "<s-12@x>", inReplyTo: "<s-11@x>", fromName: "Sam", fromAddress: "sam@partner.test",
+	})
+	mForgedTrashSpam := f.sync(f.ws, acctA, spam, seedMsg{
+		messageID: "<s-12@x>", inReplyTo: "<s-11@x>", fromName: "Alice", fromAddress: "a@example.test",
+	})[0]
+
+	thr := f.sameThread(mIncoming, mSentOnly, mDualInbox, mOwnAcct, mOwnIdent, mOtherOwnAcct, mOtherWS, mOwnTrash, mSpoofSpam, mOwnInboxAndSpam, mForgedCollision, mForgedTrashSpam)
+	conv, err := f.svc.GetConversation(t.Context(), f.ws, thr, true)
+	if err != nil {
+		t.Fatalf("GetConversation(includeTrash=true): %v", err)
+	}
+
+	byID := map[string]MailConversationMessage{}
+	for _, msg := range conv.Messages {
+		byID[msg.ID] = msg
+	}
+
+	want := []struct {
+		name   string
+		id     string
+		isSent bool
+	}{
+		{"incoming external", mIncoming, false},
+		{"sent folder copy with unconfigured alias", mSentOnly, true},
+		{"dual inbox+sent copy with unconfigured alias", mDualInbox, true},
+		{"inbox-only own account email (case-insensitive)", mOwnAcct, true},
+		{"inbox-only workspace sending identity", mOwnIdent, true},
+		{"inbox-only second mail account in workspace", mOtherOwnAcct, true},
+		{"other workspace mail account is not own", mOtherWS, false},
+		{"trash-only own sender is not spam-only", mOwnTrash, true},
+		{"spam-only spoofed own sender excluded", mSpoofSpam, false},
+		{"inbox+spam own sender is not spam-only", mOwnInboxAndSpam, true},
+		{"forged spam copy sharing message-id does not mark incoming sent", mForgedCollision, false},
+		{"newer forged spam copy tying rank with external trash copy stays not sent", mForgedTrashSpam, false},
+	}
+	for _, tc := range want {
+		msg, ok := byID[tc.id]
+		if !ok {
+			t.Fatalf("%s (%s): missing from conversation messages", tc.name, tc.id)
+		}
+		if msg.IsSent != tc.isSent {
+			t.Errorf("%s (%s): IsSent = %v, want %v (folder=%s from=%+v copies=%v)",
+				tc.name, tc.id, msg.IsSent, tc.isSent, msg.FolderID, msg.From, msg.CopyIDs)
+		}
+	}
+	if dual := byID[mDualInbox]; dual.FolderID != inbox || len(dual.CopyIDs) != 2 {
+		t.Errorf("dual copy winning folder = %s (copies=%d), want Inbox (%s) with 2 copies",
+			dual.FolderID, len(dual.CopyIDs), inbox)
+	}
+
+	// Standalone spoofed-From Spam conversation also returns is_sent=false.
+	spamOnly := f.sync(f.ws, acctA, spam, seedMsg{
+		messageID: "<spam-alone@x>", fromName: "Alice Alias", fromAddress: "alias@example.test",
+	})[0]
+	spamConv, err := f.svc.GetConversation(t.Context(), f.ws, f.thread(spamOnly), true)
+	if err != nil {
+		t.Fatalf("GetConversation(spam-only): %v", err)
+	}
+	if len(spamConv.Messages) != 1 || spamConv.Messages[0].IsSent {
+		t.Fatalf("spam-only conversation = %+v, want 1 message with IsSent=false", spamConv.Messages)
 	}
 }

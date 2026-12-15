@@ -9157,6 +9157,8 @@ export interface components {
             is_flagged: boolean;
             is_pinned: boolean;
             is_read: boolean;
+            /** @description True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam. */
+            is_sent: boolean;
             /** @description When the message was pinned inside Outpost (empty when not pinned). */
             pinned_at?: string;
             received_at: string;
