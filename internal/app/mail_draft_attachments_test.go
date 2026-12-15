@@ -515,3 +515,40 @@ func TestMailPlainTextDraftSyncsAsText(t *testing.T) {
 		t.Fatalf("provider draft is %s with parts %+v, want text/plain only", top, parts)
 	}
 }
+
+func TestMailDraftInlineImageMetadataAnd2xUploadCapHTTP(t *testing.T) {
+	t.Parallel()
+	f := newComposeFixtureWith(t, fakemail.Options{SMTPMaxMessageBytes: 8000}, nil,
+		testutil.WithEnv(map[string]string{"OUTPOST_DRIVE_MAX_SIMPLE_UPLOAD_BYTES": "10000"}))
+	// Learn the 8000-byte SMTP limit.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/mail/accounts/"+f.account.ID+"/test", nil, f.aliceCookie, f.headers())
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	d := f.createDraft(t, map[string]any{
+		"to":        []map[string]string{{"address": "bob@example.test"}},
+		"subject":   "Inline caps",
+		"body_html": "<p>Photos</p>",
+	})
+
+	pngData, _, gifData, _ := encodeTestRasterImages(t)
+	// Pad PNG with an ancillary tEXt chunk so its size is ~9000 bytes (> 8000 1x SMTP limit, <= 16000 2x cap, <= 10000 per-file cap).
+	padPayload := bytes.Repeat([]byte("a"), 9000-len(pngData))
+	bigPNG := make([]byte, 0, len(pngData)+len(padPayload))
+	bigPNG = append(bigPNG, pngData...)
+	bigPNG = append(bigPNG, padPayload...) // trailing bytes after IEND still valid PNG header (80x60)
+
+	att1 := f.uploadAttachment(t, d.ID, "photo1.png", "image/png", bigPNG, true, http.StatusCreated, "")
+	if att1.Width != 80 || att1.Height != 60 || att1.Animated || !att1.Inline {
+		t.Fatalf("uploaded inline PNG = %+v, want 80x60 static inline", att1)
+	}
+	// Animated GIF exposes animated=true and dimensions.
+	attGIF := f.uploadAttachment(t, d.ID, "wave.gif", "image/gif", gifData, true, http.StatusCreated, "")
+	if attGIF.Width != 40 || attGIF.Height != 30 || !attGIF.Animated || !attGIF.Inline {
+		t.Fatalf("uploaded inline GIF = %+v, want 40x30 animated inline", attGIF)
+	}
+	// A second 9000-byte inline image pushes raw inline total to >18000 > 2*8000 -> rejected with 422 message_too_large.
+	f.uploadAttachment(t, d.ID, "photo2.png", "image/png", bigPNG, true, http.StatusUnprocessableEntity, "message_too_large")
+	// A single upload over the 10000-byte per-file limit is still rejected with 413 payload_too_large.
+	tooBigSingle := append(append([]byte(nil), pngData...), bytes.Repeat([]byte("b"), 10001)...)
+	f.uploadAttachment(t, d.ID, "huge.png", "image/png", tooBigSingle, true, http.StatusRequestEntityTooLarge, "payload_too_large")
+}

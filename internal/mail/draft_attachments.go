@@ -51,6 +51,9 @@ type MailDraftAttachment struct {
 	ContentType string `json:"content_type"`
 	SizeBytes   int64  `json:"size_bytes"`
 	Inline      bool   `json:"inline" doc:"An image shown in the body. It is sent when body_html shows content_url, and never in plain text."`
+	Width       int    `json:"width,omitempty" doc:"Natural display width in pixels for image attachments (adjusted for EXIF orientation)."`
+	Height      int    `json:"height,omitempty" doc:"Natural display height in pixels for image attachments (adjusted for EXIF orientation)."`
+	Animated    bool   `json:"animated,omitempty" doc:"True when an image attachment is animated (for example an animated GIF or WebP)."`
 	// SourcePartID names the part of the forwarded message this file came from.
 	SourcePartID string `json:"source_part_id,omitempty" doc:"A forwarded file: its part_id in the message being forwarded."`
 	ContentURL   string `json:"content_url" doc:"Where the composer loads the bytes. An inline image's <img src> in body_html."`
@@ -105,6 +108,13 @@ func (s *Service) messageLimit(smtpMaxMessageBytes int64) int64 {
 	return encodedAttachmentSize(s.MaxSimpleUploadBytes()) + messageHeadroomBytes
 }
 
+// inlineDraftUploadLimit relaxes the raw inline-image draft upload cap to 2x
+// the account's SMTP message limit because resized inline images are downscaled
+// before SMTP submission.
+func (s *Service) inlineDraftUploadLimit(smtpMaxMessageBytes int64) int64 {
+	return 2 * s.messageLimit(smtpMaxMessageBytes)
+}
+
 // composeImageTypes are the image types a body may show. They are checked
 // against the bytes, not the name.
 var composeImageTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true}
@@ -127,6 +137,7 @@ func attachmentTypeFor(filename, declared string, data []byte) string {
 func attachmentFromInfo(r sqlcgen.ListMailDraftAttachmentInfoRow) MailDraftAttachment {
 	return MailDraftAttachment{
 		ID: r.ID, Filename: r.Filename, ContentType: r.ContentType, SizeBytes: r.SizeBytes, Inline: r.Inline,
+		Width: int(r.Width), Height: int(r.Height), Animated: r.Animated,
 		SourcePartID: r.SourcePartID, ContentURL: draftAttachmentURL(r.DraftID, r.ID),
 	}
 }
@@ -169,6 +180,7 @@ func (s *Service) UploadDraftAttachment(ctx context.Context, workspaceID, userID
 	}
 	filename := cleanAttachmentFilename(in.Filename)
 	contentType := attachmentTypeFor(filename, in.ContentType, in.Data)
+	var imgMeta inlineImageMeta
 	if in.Inline {
 		// An inline image must be an image the browser shows safely, whatever
 		// it claims to be.
@@ -177,6 +189,9 @@ func (s *Service) UploadDraftAttachment(ctx context.Context, workspaceID, userID
 			return MailDraftAttachment{}, fmt.Errorf("%w: only PNG, JPEG, GIF and WebP images can go in the message body", ErrInvalidDraft)
 		}
 		contentType = sniffed
+		imgMeta = inspectDraftImage(in.Data, sniffed)
+	} else if sniffed := cleanAttachmentType(http.DetectContentType(in.Data)); composeImageTypes[sniffed] {
+		imgMeta = inspectDraftImage(in.Data, sniffed)
 	}
 	var out MailDraftAttachment
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
@@ -202,12 +217,27 @@ func (s *Service) UploadDraftAttachment(ctx context.Context, workspaceID, userID
 			return fmt.Errorf("%w: a message can hold at most %d files", ErrInvalidDraft, maxDraftAttachments)
 		}
 		// Staged rows count too, so the files stored for one draft never
-		// add up to more than one message can send.
-		total := encodedAttachmentSize(int64(len(in.Data)))
+		// exceed the draft caps. Regular attachments never downscale and stay
+		// within 1x the SMTP message limit; raw inline images allow up to 2x
+		// the account's SMTP message limit.
+		var regularEncoded, inlineRaw int64
 		for _, r := range rows {
-			total += encodedAttachmentSize(r.SizeBytes)
+			if r.Inline {
+				inlineRaw += r.SizeBytes
+			} else {
+				regularEncoded += encodedAttachmentSize(r.SizeBytes)
+			}
 		}
-		if total > s.messageLimit(acct.SmtpMaxMessageBytes) {
+		if in.Inline {
+			inlineRaw += int64(len(in.Data))
+		} else {
+			regularEncoded += encodedAttachmentSize(int64(len(in.Data)))
+		}
+		msgLimit := s.messageLimit(acct.SmtpMaxMessageBytes)
+		if regularEncoded > msgLimit {
+			return ErrMessageTooLarge
+		}
+		if inlineRaw > 0 && regularEncoded+inlineRaw > s.inlineDraftUploadLimit(acct.SmtpMaxMessageBytes) {
 			return ErrMessageTooLarge
 		}
 		attID, err := id.New(id.PrefixMailAttachment)
@@ -217,6 +247,7 @@ func (s *Service) UploadDraftAttachment(ctx context.Context, workspaceID, userID
 		row, err := q.CreateMailDraftAttachment(ctx, sqlcgen.CreateMailDraftAttachmentParams{
 			ID: attID, WorkspaceID: workspaceID, DraftID: draftID, Position: int64(len(rows)),
 			Inline: in.Inline, Filename: filename, ContentType: contentType, SizeBytes: int64(len(in.Data)),
+			Width: int64(imgMeta.Width), Height: int64(imgMeta.Height), Animated: imgMeta.Animated,
 			Data: in.Data, CreatedAt: db.FormatTime(s.clock.Now().UTC()),
 		})
 		if err != nil {
@@ -251,6 +282,7 @@ func (s *Service) GetDraftAttachment(ctx context.Context, workspaceID, draftID, 
 	return DraftAttachmentContent{
 		MailDraftAttachment: MailDraftAttachment{
 			ID: row.ID, Filename: row.Filename, ContentType: row.ContentType, SizeBytes: row.SizeBytes, Inline: row.Inline,
+			Width: int(row.Width), Height: int(row.Height), Animated: row.Animated,
 			SourcePartID: row.SourcePartID, ContentURL: draftAttachmentURL(row.DraftID, row.ID),
 		},
 		Data: row.Data,
@@ -468,7 +500,7 @@ func outgoingPartsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, draft
 		return nil, nil, err
 	}
 	for _, r := range rows {
-		p := OutgoingPart{Filename: r.Filename, ContentType: r.ContentType, Data: r.Data}
+		p := OutgoingPart{Filename: r.Filename, ContentType: r.ContentType, Data: r.Data, Animated: r.Animated}
 		if r.Inline {
 			p.Source = draftAttachmentURL(draftID, r.ID)
 			inline = append(inline, p)

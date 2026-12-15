@@ -36,7 +36,7 @@ WHERE workspace_id = sqlc.arg(workspace_id)
   AND smtp_accepted_at = ''
 RETURNING *;
 
--- name: UpdateMailOutboxRawMessage :exec
+-- name: UpdateMailOutboxRawMessage :execrows
 UPDATE mail_outbox
 SET raw_message = sqlc.arg(raw_message)
 WHERE workspace_id = sqlc.arg(workspace_id)

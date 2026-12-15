@@ -126,24 +126,36 @@ func cleanHeaderText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// BuildMessage cleans the HTML, derives the text/plain alternative, and writes
-// the message: multipart/alternative, with inline images in
-// multipart/related and files in multipart/mixed (composeMIMEBody).
-func BuildMessage(m OutgoingMessage) (BuiltMessage, error) {
+type validatedOutgoing struct {
+	from       MailAddress
+	replyTo    []MailAddress
+	to         []MailAddress
+	cc         []MailAddress
+	bcc        []MailAddress
+	subject    string
+	messageID  string
+	inReplyTo  string
+	references []string
+	recipients []string
+}
+
+func validateOutgoingMessage(m OutgoingMessage) (validatedOutgoing, error) {
 	from, err := checkAddress(m.From)
 	if err != nil {
-		return BuiltMessage{}, err
+		return validatedOutgoing{}, err
 	}
 	// Copy the lists so cleaning the names never changes the caller's slices.
-	m.To, m.Cc, m.Bcc = append([]MailAddress(nil), m.To...), append([]MailAddress(nil), m.Cc...), append([]MailAddress(nil), m.Bcc...)
-	lists := [][]MailAddress{m.To, m.Cc, m.Bcc}
+	to := append([]MailAddress(nil), m.To...)
+	cc := append([]MailAddress(nil), m.Cc...)
+	bcc := append([]MailAddress(nil), m.Bcc...)
+	lists := [][]MailAddress{to, cc, bcc}
 	var recipients []string
 	seen := map[string]bool{}
 	for i, list := range lists {
 		for j, a := range list {
 			a, err := checkAddress(a)
 			if err != nil {
-				return BuiltMessage{}, err
+				return validatedOutgoing{}, err
 			}
 			lists[i][j] = a
 			key := strings.ToLower(a.Address)
@@ -154,64 +166,96 @@ func BuildMessage(m OutgoingMessage) (BuiltMessage, error) {
 		}
 	}
 	if len(recipients) == 0 {
-		return BuiltMessage{}, fmt.Errorf("%w: add at least one recipient", ErrInvalidCompose)
+		return validatedOutgoing{}, fmt.Errorf("%w: add at least one recipient", ErrInvalidCompose)
 	}
 	if len(recipients) > maxComposeRecipients {
-		return BuiltMessage{}, fmt.Errorf("%w: a message can have at most %d recipients", ErrInvalidCompose, maxComposeRecipients)
+		return validatedOutgoing{}, fmt.Errorf("%w: a message can have at most %d recipients", ErrInvalidCompose, maxComposeRecipients)
 	}
 	subject := cleanHeaderText(m.Subject)
 	if len(subject) > maxComposeSubject {
-		return BuiltMessage{}, fmt.Errorf("%w: the subject is too long", ErrInvalidCompose)
+		return validatedOutgoing{}, fmt.Errorf("%w: the subject is too long", ErrInvalidCompose)
 	}
 	messageID := strings.Trim(strings.TrimSpace(m.MessageID), "<>")
 	if messageID == "" {
 		messageID = newMessageID(from.Address)
 	}
 	if err := checkMsgID(messageID); err != nil {
-		return BuiltMessage{}, err
+		return validatedOutgoing{}, err
 	}
-
 	replyTo, err := checkReplyTo(m.ReplyTo)
+	if err != nil {
+		return validatedOutgoing{}, err
+	}
+	inReplyTo := strings.Trim(strings.TrimSpace(m.InReplyTo), "<>")
+	if inReplyTo != "" {
+		if err := checkMsgID(inReplyTo); err != nil {
+			return validatedOutgoing{}, err
+		}
+	}
+	var refs []string
+	if len(m.References) > 0 {
+		refs = make([]string, 0, len(m.References))
+		for _, r := range m.References {
+			r = strings.Trim(strings.TrimSpace(r), "<>")
+			if err := checkMsgID(r); err != nil {
+				return validatedOutgoing{}, err
+			}
+			refs = append(refs, r)
+		}
+	}
+	if len(m.Calendar) > 0 {
+		if _, err := calendarNode(m.Calendar, m.CalendarMethod); err != nil {
+			return validatedOutgoing{}, err
+		}
+	}
+	return validatedOutgoing{
+		from:       from,
+		replyTo:    replyTo,
+		to:         to,
+		cc:         cc,
+		bcc:        bcc,
+		subject:    subject,
+		messageID:  messageID,
+		inReplyTo:  inReplyTo,
+		references: refs,
+		recipients: recipients,
+	}, nil
+}
+
+// BuildMessage cleans the HTML, derives the text/plain alternative, and writes
+// the message: multipart/alternative, with inline images in
+// multipart/related and files in multipart/mixed (composeMIMEBody).
+func BuildMessage(m OutgoingMessage) (BuiltMessage, error) {
+	v, err := validateOutgoingMessage(m)
 	if err != nil {
 		return BuiltMessage{}, err
 	}
 
 	var h gomail.Header
 	h.SetDate(m.Date)
-	h.SetAddressList("From", toGoAddresses([]MailAddress{from}))
-	if len(replyTo) > 0 {
-		h.SetAddressList("Reply-To", toGoAddresses(replyTo))
+	h.SetAddressList("From", toGoAddresses([]MailAddress{v.from}))
+	if len(v.replyTo) > 0 {
+		h.SetAddressList("Reply-To", toGoAddresses(v.replyTo))
 	}
-	if len(m.To) > 0 {
-		h.SetAddressList("To", toGoAddresses(m.To))
+	if len(v.to) > 0 {
+		h.SetAddressList("To", toGoAddresses(v.to))
 	}
-	if len(m.Cc) > 0 {
-		h.SetAddressList("Cc", toGoAddresses(m.Cc))
+	if len(v.cc) > 0 {
+		h.SetAddressList("Cc", toGoAddresses(v.cc))
 	}
 	// Bcc is never written: Bcc recipients get the message through the SMTP
 	// envelope only, and the copy in Sent does not reveal them either.
-	h.SetSubject(subject)
-	h.SetMessageID(messageID)
-	if inReplyTo := strings.Trim(strings.TrimSpace(m.InReplyTo), "<>"); inReplyTo != "" {
-		if err := checkMsgID(inReplyTo); err != nil {
-			return BuiltMessage{}, err
-		}
-		h.SetMsgIDList("In-Reply-To", []string{inReplyTo})
+	h.SetSubject(v.subject)
+	h.SetMessageID(v.messageID)
+	if v.inReplyTo != "" {
+		h.SetMsgIDList("In-Reply-To", []string{v.inReplyTo})
 	}
-	if len(m.References) > 0 {
-		refs := make([]string, 0, len(m.References))
-		for _, r := range m.References {
-			r = strings.Trim(strings.TrimSpace(r), "<>")
-			if err := checkMsgID(r); err != nil {
-				return BuiltMessage{}, err
-			}
-			refs = append(refs, r)
-		}
-		h.SetMsgIDList("References", refs)
+	if len(v.references) > 0 {
+		h.SetMsgIDList("References", v.references)
 	}
 	h.Set("MIME-Version", "1.0")
 
-	body, text, err := composeMIMEBody(m, from.Address)
+	body, text, err := composeMIMEBody(m, v.from.Address)
 	if err != nil {
 		return BuiltMessage{}, err
 	}
@@ -219,7 +263,7 @@ func BuildMessage(m OutgoingMessage) (BuiltMessage, error) {
 	if err != nil {
 		return BuiltMessage{}, err
 	}
-	return BuiltMessage{Raw: raw, MessageID: messageID, Recipients: recipients, Text: text}, nil
+	return BuiltMessage{Raw: raw, MessageID: v.messageID, Recipients: v.recipients, Text: text}, nil
 }
 
 // checkReplyTo checks each Reply-To address like a recipient's.

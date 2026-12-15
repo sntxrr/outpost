@@ -39,10 +39,12 @@ const (
 // of it back.
 type outboxDraft struct {
 	MailDraftResource
-	InReplyTo     string   `json:"in_reply_to,omitempty"`
-	References    []string `json:"references,omitempty"`
-	DraftVersion  int64    `json:"draft_version,omitempty"`
-	SyncedVersion int64    `json:"synced_version,omitempty"`
+	From          *MailAddress  `json:"from,omitempty"`
+	ReplyTo       []MailAddress `json:"reply_to,omitempty"`
+	InReplyTo     string        `json:"in_reply_to,omitempty"`
+	References    []string      `json:"references,omitempty"`
+	DraftVersion  int64         `json:"draft_version,omitempty"`
+	SyncedVersion int64         `json:"synced_version,omitempty"`
 }
 
 // undoSendDelayTx reads the User's Undo Send delay (mail_undo_send_seconds)
@@ -111,7 +113,7 @@ func (s *Service) SendOutboxNow(ctx context.Context, workspaceID, userID, outbox
 				row = updated
 				if wasScheduled && len(row.RawMessage) > 0 {
 					updatedRaw := replaceMessageDate(row.RawMessage, nowTime)
-					if err := q.UpdateMailOutboxRawMessage(ctx, sqlcgen.UpdateMailOutboxRawMessageParams{
+					if _, err := q.UpdateMailOutboxRawMessage(ctx, sqlcgen.UpdateMailOutboxRawMessageParams{
 						RawMessage: updatedRaw, WorkspaceID: workspaceID, ID: row.ID,
 					}); err != nil {
 						return err

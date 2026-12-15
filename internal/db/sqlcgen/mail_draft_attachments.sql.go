@@ -12,14 +12,15 @@ import (
 const createMailDraftAttachment = `-- name: CreateMailDraftAttachment :one
 INSERT INTO mail_draft_attachments (
     id, workspace_id, draft_id, position, attached, inline, filename, content_type,
-    size_bytes, data, source_message_id, source_part_id, created_at
+    size_bytes, width, height, animated, data, source_message_id, source_part_id, created_at
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5,
-    ?6, ?7, ?8, ?9, ?10,
-    ?11, ?12, ?13
+    ?6, ?7, ?8, ?9,
+    ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16
 )
 RETURNING id, draft_id, position, attached, inline, filename, content_type, size_bytes,
-    source_message_id, source_part_id, created_at
+    width, height, animated, source_message_id, source_part_id, created_at
 `
 
 type CreateMailDraftAttachmentParams struct {
@@ -32,6 +33,9 @@ type CreateMailDraftAttachmentParams struct {
 	Filename        string `json:"filename"`
 	ContentType     string `json:"content_type"`
 	SizeBytes       int64  `json:"size_bytes"`
+	Width           int64  `json:"width"`
+	Height          int64  `json:"height"`
+	Animated        bool   `json:"animated"`
 	Data            []byte `json:"data"`
 	SourceMessageID string `json:"source_message_id"`
 	SourcePartID    string `json:"source_part_id"`
@@ -47,6 +51,9 @@ type CreateMailDraftAttachmentRow struct {
 	Filename        string `json:"filename"`
 	ContentType     string `json:"content_type"`
 	SizeBytes       int64  `json:"size_bytes"`
+	Width           int64  `json:"width"`
+	Height          int64  `json:"height"`
+	Animated        bool   `json:"animated"`
 	SourceMessageID string `json:"source_message_id"`
 	SourcePartID    string `json:"source_part_id"`
 	CreatedAt       string `json:"created_at"`
@@ -63,6 +70,9 @@ func (q *Queries) CreateMailDraftAttachment(ctx context.Context, arg CreateMailD
 		arg.Filename,
 		arg.ContentType,
 		arg.SizeBytes,
+		arg.Width,
+		arg.Height,
+		arg.Animated,
 		arg.Data,
 		arg.SourceMessageID,
 		arg.SourcePartID,
@@ -78,6 +88,9 @@ func (q *Queries) CreateMailDraftAttachment(ctx context.Context, arg CreateMailD
 		&i.Filename,
 		&i.ContentType,
 		&i.SizeBytes,
+		&i.Width,
+		&i.Height,
+		&i.Animated,
 		&i.SourceMessageID,
 		&i.SourcePartID,
 		&i.CreatedAt,
@@ -117,7 +130,7 @@ func (q *Queries) DeleteStagedMailDraftAttachments(ctx context.Context, arg Dele
 }
 
 const getMailDraftAttachment = `-- name: GetMailDraftAttachment :one
-SELECT id, workspace_id, draft_id, position, attached, inline, filename, content_type, size_bytes, data, source_message_id, source_part_id, created_at
+SELECT id, workspace_id, draft_id, position, attached, inline, filename, content_type, size_bytes, data, source_message_id, source_part_id, created_at, width, height, animated
 FROM mail_draft_attachments
 WHERE workspace_id = ?1 AND draft_id = ?2 AND id = ?3
 `
@@ -145,12 +158,15 @@ func (q *Queries) GetMailDraftAttachment(ctx context.Context, arg GetMailDraftAt
 		&i.SourceMessageID,
 		&i.SourcePartID,
 		&i.CreatedAt,
+		&i.Width,
+		&i.Height,
+		&i.Animated,
 	)
 	return i, err
 }
 
 const listAttachedMailDraftAttachments = `-- name: ListAttachedMailDraftAttachments :many
-SELECT id, workspace_id, draft_id, position, attached, inline, filename, content_type, size_bytes, data, source_message_id, source_part_id, created_at
+SELECT id, workspace_id, draft_id, position, attached, inline, filename, content_type, size_bytes, data, source_message_id, source_part_id, created_at, width, height, animated
 FROM mail_draft_attachments
 WHERE workspace_id = ?1 AND draft_id = ?2 AND attached = 1
 ORDER BY position ASC, created_at ASC, id ASC
@@ -184,6 +200,9 @@ func (q *Queries) ListAttachedMailDraftAttachments(ctx context.Context, arg List
 			&i.SourceMessageID,
 			&i.SourcePartID,
 			&i.CreatedAt,
+			&i.Width,
+			&i.Height,
+			&i.Animated,
 		); err != nil {
 			return nil, err
 		}
@@ -200,7 +219,7 @@ func (q *Queries) ListAttachedMailDraftAttachments(ctx context.Context, arg List
 
 const listMailDraftAttachmentInfo = `-- name: ListMailDraftAttachmentInfo :many
 SELECT id, draft_id, position, attached, inline, filename, content_type, size_bytes,
-    source_message_id, source_part_id, created_at
+    width, height, animated, source_message_id, source_part_id, created_at
 FROM mail_draft_attachments
 WHERE workspace_id = ?1 AND draft_id = ?2
 ORDER BY attached DESC, position ASC, created_at ASC, id ASC
@@ -220,6 +239,9 @@ type ListMailDraftAttachmentInfoRow struct {
 	Filename        string `json:"filename"`
 	ContentType     string `json:"content_type"`
 	SizeBytes       int64  `json:"size_bytes"`
+	Width           int64  `json:"width"`
+	Height          int64  `json:"height"`
+	Animated        bool   `json:"animated"`
 	SourceMessageID string `json:"source_message_id"`
 	SourcePartID    string `json:"source_part_id"`
 	CreatedAt       string `json:"created_at"`
@@ -245,6 +267,9 @@ func (q *Queries) ListMailDraftAttachmentInfo(ctx context.Context, arg ListMailD
 			&i.Filename,
 			&i.ContentType,
 			&i.SizeBytes,
+			&i.Width,
+			&i.Height,
+			&i.Animated,
 			&i.SourceMessageID,
 			&i.SourcePartID,
 			&i.CreatedAt,

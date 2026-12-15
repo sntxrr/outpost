@@ -3,9 +3,15 @@
 package app_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -1711,4 +1717,253 @@ func storedAuthResultsBySubject(t *testing.T, f isolationFixture, accountID stri
 		t.Fatalf("rows stored auth results: %v", err)
 	}
 	return out
+}
+
+// TestInteropMailDraftInlineImagesAndAttachmentsRoundTrip exercises full
+// bidirectional IMAP \Drafts round-tripping against real Dovecot and Mailpit:
+//  1. Outpost draft with a resized high-res JPEG inline image + PDF attachment
+//     syncs to Dovecot \Drafts with Outlook-safe width attributes/CSS and
+//     untouched full-resolution bytes.
+//  2. An external client's draft appended to Dovecot \Drafts with bundled cid:
+//     raster image (custom pixel width in inline style + alt), external tracker
+//     URL, data: SVG, non-raster cid: SVG, unknown cid:, and a PDF attachment
+//     imports cleanly into Outpost via POST /api/v1/mail/messages/{id}/draft.
+//  3. Sending the imported draft downscales the inline image to 2x HiDPI in
+//     mail.send, submits via Mailpit SMTP, appends the finalized copy to
+//     Dovecot Sent, and removes the remote draft from Dovecot Drafts.
+func TestInteropMailDraftInlineImagesAndAttachmentsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	stack := mailinterop.StartStack(t, map[string]string{interopAliceEmail: interopAlicePass}, true)
+	d := stack.Dovecot
+	mp := stack.Mailpit
+
+	f := newIsolationFixture(t, testutil.WithProviderNetwork(stack.ProviderNetwork(true)))
+	stream := openMailSSE(t, f, f.aliceCookie)
+	acct := createInteropIMAPAccount(t, f, true)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	// Set Undo Send delay to 0 so sends submit immediately.
+	{
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me/preferences", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		prefs := decodeIsolation[struct {
+			ETag string `json:"etag"`
+		}](t, raw)
+		h := sameOriginHeaders(f.ti)
+		h["If-Match"] = prefs.ETag
+		resp, raw = doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/me/preferences",
+			map[string]any{"mail_undo_send_seconds": 0}, f.aliceCookie, h)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	}
+
+	headers := func(extra ...string) map[string]string {
+		h := sameOriginHeaders(f.ti)
+		for i := 0; i+1 < len(extra); i += 2 {
+			h[extra[i]] = extra[i+1]
+		}
+		return h
+	}
+
+	// Build a noisy 1200x800 JPEG so 2x downscaling to 640x427 shrinks bytes reliably.
+	img := image.NewNRGBA(image.Rect(0, 0, 1200, 800))
+	var state uint32 = 0x55aa33cc
+	for y := range 800 {
+		for x := range 1200 {
+			state = state*1664525 + 1013904223
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(state >> 24),
+				G: uint8(state >> 16),
+				B: uint8(state >> 8),
+				A: 255,
+			})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	fullJPEG := jpgBuf.Bytes()
+	pdfBytes := []byte("%PDF-1.4\ninterop-spec\n")
+
+	// 1. Outpost draft -> Dovecot \Drafts: keeps untouched full-resolution bytes + Outlook CSS widths.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, map[string]any{
+		"account_id": acct.ID,
+		"to":         []map[string]string{{"address": interopBobEmail}},
+		"subject":    "Outpost synced inline draft",
+		"body_html":  "<p>Drafting</p>",
+	}, f.aliceCookie, headers())
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	dr := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	upload := func(draftID, name, ct string, data []byte, inline bool) mail.MailDraftAttachment {
+		t.Helper()
+		q := url.Values{"name": {name}}
+		if inline {
+			q.Set("inline", "true")
+		}
+		r, b := doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+draftID+"/attachments?"+q.Encode(),
+			rawRequestBody{contentType: ct, bytes: data}, f.aliceCookie, headers())
+		assertAccountStatus(t, r, b, http.StatusCreated, "")
+		return decodeIsolation[mail.MailDraftAttachment](t, b)
+	}
+	attImg := upload(dr.ID, "arch.jpg", "image/jpeg", fullJPEG, true)
+	attPDF := upload(dr.ID, "spec.pdf", "application/pdf", pdfBytes, false)
+	if attImg.Width != 1200 || attImg.Height != 800 || attImg.Animated {
+		t.Fatalf("uploaded inline image metadata = %+v, want 1200x800 static", attImg)
+	}
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPut, mailDraftsPath+"/"+dr.ID, map[string]any{
+		"account_id":  acct.ID,
+		"to":          []map[string]string{{"address": interopBobEmail}},
+		"subject":     "Outpost synced inline draft",
+		"body_html":   `<p>Review:</p><img src="` + attImg.ContentURL + `" alt="Architecture" width="375">`,
+		"attachments": []map[string]string{{"id": attPDF.ID}},
+	}, f.aliceCookie, headers("If-Match", dr.ETag))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	dr = decodeIsolation[mail.MailDraftResource](t, raw)
+
+	f.ti.Clock.Advance(mail.DraftSyncDebounce)
+	stream.waitJob(t, "", mail.KindSyncDraft, "succeeded")
+
+	remoteDrafts := d.Messages(t, interopAliceEmail, "Drafts")
+	if len(remoteDrafts) != 1 {
+		t.Fatalf("Dovecot Drafts count = %d, want 1", len(remoteDrafts))
+	}
+	_, syncedParts := sentMessage(t, remoteDrafts[0].Raw)
+	var syncedHTML string
+	var syncedJPG, syncedPDF []byte
+	for _, p := range syncedParts {
+		switch p.contentType {
+		case "text/html":
+			syncedHTML = string(p.body)
+		case "image/jpeg":
+			syncedJPG = p.body
+		case "application/pdf":
+			syncedPDF = p.body
+		}
+	}
+	if !bytes.Equal(syncedJPG, fullJPEG) {
+		t.Fatalf("Dovecot \\Drafts JPEG len=%d, want exact untouched full-resolution len=%d", len(syncedJPG), len(fullJPEG))
+	}
+	if !bytes.Equal(syncedPDF, pdfBytes) {
+		t.Fatalf("Dovecot \\Drafts PDF = %q, want %q", syncedPDF, pdfBytes)
+	}
+	if !strings.Contains(syncedHTML, `width="375"`) ||
+		!strings.Contains(syncedHTML, `display:block;width:375px;max-width:100%;height:auto;margin:0 0 12px`) ||
+		!strings.Contains(syncedHTML, `alt="Architecture"`) {
+		t.Fatalf("Dovecot \\Drafts HTML missing Outlook-safe width attributes/CSS:\n%s", syncedHTML)
+	}
+
+	// Discard Outpost draft so Drafts is clean before the external-client import check.
+	resp, raw = doJSONReq(t, f.ti, http.MethodDelete, mailDraftsPath+"/"+dr.ID, nil, f.aliceCookie, headers("If-Match", dr.ETag))
+	assertAccountStatus(t, resp, raw, http.StatusNoContent, "")
+	stream.waitJob(t, "", mail.KindCleanupDraft, "succeeded")
+
+	// 2. External client draft in Dovecot \Drafts -> Outpost OpenRemoteDraft -> Send via Mailpit -> Dovecot Sent.
+	extHTML := `<p>From external mail app:</p>` +
+		`<img src="cid:sitephoto@ext.test" alt="Site photo" style="display:block; width: 320px; max-width: 100%">` +
+		`<img src="https://tracker.example.test/beacon.gif" alt="beacon">` +
+		`<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">` +
+		`<img src="cid:vec@ext.test">` +
+		`<img src="cid:unknown@ext.test">`
+
+	extRaw := []byte("From: " + interopAliceEmail + "\r\nTo: " + interopBobEmail + "\r\n" +
+		"Subject: External inline draft\r\n" +
+		"Date: " + localCopyRecent.Format(time.RFC1123Z) + "\r\n" +
+		"Message-ID: <ext-inline-draft@example.test>\r\n" +
+		"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=extmix\r\n\r\n" +
+		"--extmix\r\nContent-Type: multipart/related; boundary=extrel; type=\"text/html\"\r\n\r\n" +
+		"--extrel\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + extHTML + "\r\n" +
+		"--extrel\r\nContent-Type: image/jpeg; name=\"site.jpg\"\r\nContent-Disposition: inline; filename=\"site.jpg\"\r\n" +
+		"Content-ID: <sitephoto@ext.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(fullJPEG) + "\r\n" +
+		"--extrel\r\nContent-Type: image/svg+xml; name=\"vec.svg\"\r\nContent-Disposition: inline; filename=\"vec.svg\"\r\n" +
+		"Content-ID: <vec@ext.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString([]byte("<svg></svg>")) + "\r\n" +
+		"--extrel--\r\n" +
+		"--extmix\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"notes.pdf\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(pdfBytes) + "\r\n--extmix--\r\n")
+
+	d.AppendMessage(t, interopAliceEmail, "Drafts", extRaw, localCopyRecent, imap.FlagDraft, imap.FlagSeen)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+	item := assertDraftsView(t, f, f.aliceCookie, "message", "")
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailMessagesPath+"/"+item.ID+"/draft", nil, f.aliceCookie, headers())
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	imported := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	if len(imported.Attachments) != 2 {
+		t.Fatalf("imported attachments = %+v, want 2 (site.jpg + notes.pdf)", imported.Attachments)
+	}
+	var impImg, impPDF mail.MailDraftAttachment
+	for _, a := range imported.Attachments {
+		if a.Inline {
+			impImg = a
+		} else {
+			impPDF = a
+		}
+	}
+	if impImg.Width != 1200 || impImg.Height != 800 || impImg.ContentType != "image/jpeg" || impPDF.Filename != "notes.pdf" {
+		t.Fatalf("imported attachments mismatch: img=%+v pdf=%+v", impImg, impPDF)
+	}
+	if !strings.Contains(imported.BodyHTML, `src="`+impImg.ContentURL+`" alt="Site photo" width="320"`) {
+		t.Fatalf("imported body_html did not rewrite cid/alt/width:\n%s", imported.BodyHTML)
+	}
+	for _, forbid := range []string{"tracker.example.test", "data:image/svg", "vec@ext.test", "unknown@ext.test"} {
+		if strings.Contains(imported.BodyHTML, forbid) {
+			t.Fatalf("imported body_html leaked %q:\n%s", forbid, imported.BodyHTML)
+		}
+	}
+
+	// Send the imported draft -> downscales 1200x800 JPEG to 2x320 = 640x427, sends via Mailpit, appends to Dovecot Sent.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+imported.ID+"/send", nil, f.aliceCookie, headers())
+	assertAccountStatus(t, resp, raw, http.StatusAccepted, "")
+	stream.waitJob(t, "", mail.KindSendMessage, "succeeded")
+
+	submitted := mp.Messages(t)
+	if len(submitted) != 1 {
+		t.Fatalf("Mailpit captured %d messages, want 1", len(submitted))
+	}
+	sentRaw := []byte(stripMailpitTraceHeaders(mp.RawMessage(t, submitted[0].ID)))
+	_, deliveredParts := sentMessage(t, sentRaw)
+	var deliveredHTML string
+	var deliveredJPG, deliveredPDF []byte
+	for _, p := range deliveredParts {
+		switch p.contentType {
+		case "text/html":
+			deliveredHTML = string(p.body)
+		case "image/jpeg":
+			deliveredJPG = p.body
+		case "application/pdf":
+			deliveredPDF = p.body
+		}
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(deliveredJPG))
+	if err != nil {
+		t.Fatalf("decode delivered JPEG: %v", err)
+	}
+	if cfg.Width != 640 || cfg.Height != 427 {
+		t.Fatalf("delivered JPEG dims = %dx%d, want 640x427 (2x 320px)", cfg.Width, cfg.Height)
+	}
+	if len(deliveredJPG) >= len(fullJPEG) {
+		t.Fatalf("delivered JPEG len=%d not smaller than original len=%d", len(deliveredJPG), len(fullJPEG))
+	}
+	if !bytes.Equal(deliveredPDF, pdfBytes) {
+		t.Fatalf("delivered PDF = %q, want %q", deliveredPDF, pdfBytes)
+	}
+	if !strings.Contains(deliveredHTML, `width="320"`) ||
+		!strings.Contains(deliveredHTML, `display:block;width:320px;max-width:100%;height:auto;margin:0 0 12px`) {
+		t.Fatalf("delivered HTML missing Outlook-safe width:\n%s", deliveredHTML)
+	}
+
+	// Verify Dovecot Sent holds the finalized copy and Dovecot Drafts is empty.
+	sentMsgs := d.Messages(t, interopAliceEmail, "Sent")
+	if len(sentMsgs) != 1 {
+		t.Fatalf("Dovecot Sent count = %d, want 1", len(sentMsgs))
+	}
+	if remaining := d.Messages(t, interopAliceEmail, "Drafts"); len(remaining) != 0 {
+		t.Fatalf("Dovecot Drafts still holds %d message(s) after send", len(remaining))
+	}
 }

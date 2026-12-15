@@ -837,6 +837,9 @@ type MailDraftAttachment struct {
 	SourceMessageID string `json:"source_message_id"`
 	SourcePartID    string `json:"source_part_id"`
 	CreatedAt       string `json:"created_at"`
+	Width           int64  `json:"width"`
+	Height          int64  `json:"height"`
+	Animated        bool   `json:"animated"`
 }
 
 type MailDraftFtsEntry struct {

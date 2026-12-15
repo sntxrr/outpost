@@ -1091,3 +1091,99 @@ func TestMailFilingMarkReadPreferencesDefaultsAndPatch(t *testing.T) {
 			partial.MailMarkReadOnTrash, partial.MailMarkReadOnArchive, partial.MailMarkReadOnMove)
 	}
 }
+
+func TestMailInlineImageSizePreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-inline-size")
+	strPtr := func(s string) *string { return &s }
+
+	// OpenAPI enum tags on Preferences and PreferencePatch stay aligned.
+	for _, typ := range []reflect.Type{reflect.TypeOf(Preferences{}), reflect.TypeOf(PreferencePatch{})} {
+		field, ok := typ.FieldByName("MailInlineImageSize")
+		if !ok {
+			t.Fatalf("%s.MailInlineImageSize field not found", typ.Name())
+		}
+		if got := field.Tag.Get("enum"); got != "small,medium,large,original" {
+			t.Errorf("%s.MailInlineImageSize enum = %q, want small,medium,large,original", typ.Name(), got)
+		}
+	}
+
+	// Fresh workspace defaults to "large".
+	got, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(default): %v", err)
+	}
+	if got.MailInlineImageSize != "large" {
+		t.Fatalf("default MailInlineImageSize = %q, want large", got.MailInlineImageSize)
+	}
+
+	// All four valid presets round-trip through SQLite and advance ETag.
+	for _, want := range []string{"small", "medium", "original", "large"} {
+		updated, err := env.svc.UpdatePreferences(ctx, alice, got.ETag, PreferencePatch{
+			MailInlineImageSize: strPtr(want),
+		}, nil)
+		if err != nil {
+			t.Fatalf("UpdatePreferences(%q): %v", want, err)
+		}
+		if updated.MailInlineImageSize != want {
+			t.Fatalf("updated MailInlineImageSize = %q, want %q", updated.MailInlineImageSize, want)
+		}
+		reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+		if err != nil {
+			t.Fatalf("Preferences(reload %q): %v", want, err)
+		}
+		if reloaded.MailInlineImageSize != want {
+			t.Fatalf("reloaded MailInlineImageSize = %q, want %q", reloaded.MailInlineImageSize, want)
+		}
+		got = reloaded
+	}
+
+	// Invalid values are rejected without mutating saved state.
+	got, err = env.svc.UpdatePreferences(ctx, alice, got.ETag, PreferencePatch{
+		MailInlineImageSize: strPtr("small"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(small): %v", err)
+	}
+	for _, bad := range []string{"", "tiny", "LARGE", "640", "full"} {
+		if _, err := env.svc.UpdatePreferences(ctx, alice, got.ETag, PreferencePatch{
+			MailInlineImageSize: strPtr(bad),
+		}, nil); !errors.Is(err, ErrValidation) {
+			t.Errorf("UpdatePreferences(%q) err = %v, want ErrValidation", bad, err)
+		}
+	}
+	afterInvalid, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(after invalid): %v", err)
+	}
+	if afterInvalid.MailInlineImageSize != "small" {
+		t.Fatalf("invalid patch mutated MailInlineImageSize to %q, want small", afterInvalid.MailInlineImageSize)
+	}
+
+	// Legacy/corrupt documents fall back to "large" without bumping ETag.
+	for _, tc := range []struct {
+		slug string
+		doc  string
+	}{
+		{"missing-inline-size", `{"theme":"nordic"}`},
+		{"empty-inline-size", `{"theme":"nordic","mail_inline_image_size":""}`},
+		{"unknown-inline-size", `{"theme":"nordic","mail_inline_image_size":"huge"}`},
+	} {
+		t.Run(tc.slug, func(t *testing.T) {
+			ws := env.createWorkspace(t, tc.slug)
+			env.saveRawPreferences(t, ws.WorkspaceID, tc.doc, 6)
+			prefs, err := env.svc.Preferences(ctx, ws.WorkspaceID)
+			if err != nil {
+				t.Fatalf("Preferences(%s): %v", tc.slug, err)
+			}
+			if prefs.MailInlineImageSize != "large" {
+				t.Errorf("%s: MailInlineImageSize = %q, want large", tc.slug, prefs.MailInlineImageSize)
+			}
+			if prefs.ETag != preferenceETag(6) {
+				t.Errorf("%s: ETag = %q, want %q", tc.slug, prefs.ETag, preferenceETag(6))
+			}
+		})
+	}
+}

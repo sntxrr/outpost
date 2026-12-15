@@ -134,8 +134,7 @@ func documentDraftAttachmentRoutes(api huma.API) {
 	upload.Description = "Stores the request body as a file of the draft, named by name. " +
 		"It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. " +
 		"Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. " +
-		"One file may be up to the upload limit /me/capabilities reports (413 above it), and every file on the draft together, " +
-		"as sent in base64, up to what the account's mail server accepts (422 message_too_large above it). " +
+		"One file may be up to the upload limit /me/capabilities reports (413 above it), regular attachments as sent in base64 stay within what the account's mail server accepts, and raw inline images allow up to 2x that limit (422 message_too_large above it). " +
 		"Storing a file does not change the draft's ETag."
 	upload.Errors = nil
 	upload.MaxBodyBytes = 0

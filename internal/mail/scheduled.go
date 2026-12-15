@@ -83,6 +83,7 @@ func (s *Service) ListScheduled(ctx context.Context, workspaceID string, params 
 		items := make([]MailOutboxResource, len(rows))
 		for i, r := range rows {
 			items[i] = outboxFromRow(r)
+			populateOutboxPreview(r, &items[i])
 		}
 		page, err := pagination.BuildPage(items, normLimit, func(it MailOutboxResource) pagination.Cursor {
 			return pagination.Cursor{Timestamp: it.DeliverAt, ID: it.ID}

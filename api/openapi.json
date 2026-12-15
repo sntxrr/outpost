@@ -9312,6 +9312,10 @@
       "MailDraftAttachment": {
         "additionalProperties": false,
         "properties": {
+          "animated": {
+            "description": "True when an image attachment is animated (for example an animated GIF or WebP).",
+            "type": "boolean"
+          },
           "content_type": {
             "type": "string"
           },
@@ -9321,6 +9325,11 @@
           },
           "filename": {
             "type": "string"
+          },
+          "height": {
+            "description": "Natural display height in pixels for image attachments (adjusted for EXIF orientation).",
+            "format": "int64",
+            "type": "integer"
           },
           "id": {
             "description": "Attachment identifier (att_...).",
@@ -9337,6 +9346,11 @@
           "source_part_id": {
             "description": "A forwarded file: its part_id in the message being forwarded.",
             "type": "string"
+          },
+          "width": {
+            "description": "Natural display width in pixels for image attachments (adjusted for EXIF orientation).",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
@@ -14426,6 +14440,15 @@
           "mail_desktop_notifications": {
             "type": "boolean"
           },
+          "mail_inline_image_size": {
+            "enum": [
+              "small",
+              "medium",
+              "large",
+              "original"
+            ],
+            "type": "string"
+          },
           "mail_invite_calendar_id": {
             "description": "Calendar ID for email invitations. An empty string clears the saved choice.",
             "maxLength": 64,
@@ -14767,6 +14790,16 @@
             "description": "Allow desktop Email notifications while an Outpost tab is open and browser permission is granted.",
             "type": "boolean"
           },
+          "mail_inline_image_size": {
+            "description": "Last-used inline image display size preset in the Email composer.",
+            "enum": [
+              "small",
+              "medium",
+              "large",
+              "original"
+            ],
+            "type": "string"
+          },
           "mail_invite_calendar_id": {
             "description": "Last Calendar chosen when answering an email invitation.",
             "type": "string"
@@ -14999,6 +15032,7 @@
           "mail_mark_read_on_archive",
           "mail_mark_read_on_move",
           "mail_undo_send_seconds",
+          "mail_inline_image_size",
           "mail_badge_mode",
           "mail_tab_title_count",
           "mail_desktop_notifications",
@@ -46071,7 +46105,7 @@
     },
     "/api/v1/mail/drafts/{id}/attachments": {
       "post": {
-        "description": "Stores the request body as a file of the draft, named by name. It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. One file may be up to the upload limit /me/capabilities reports (413 above it), and every file on the draft together, as sent in base64, up to what the account's mail server accepts (422 message_too_large above it). Storing a file does not change the draft's ETag.",
+        "description": "Stores the request body as a file of the draft, named by name. It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. One file may be up to the upload limit /me/capabilities reports (413 above it), regular attachments as sent in base64 stay within what the account's mail server accepts, and raw inline images allow up to 2x that limit (422 message_too_large above it). Storing a file does not change the draft's ETag.",
         "operationId": "uploadMailDraftAttachment",
         "parameters": [
           {

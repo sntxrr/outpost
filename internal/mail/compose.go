@@ -1197,10 +1197,6 @@ func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID,
 		}
 		var refs []string
 		_ = json.Unmarshal([]byte(draft.ReferencesJson), &refs)
-		files, inline, err := outgoingPartsTx(ctx, q, workspaceID, draft.ID)
-		if err != nil {
-			return err
-		}
 		if draftRes, err = withAttachmentsTx(ctx, q, workspaceID, draftRes); err != nil {
 			return err
 		}
@@ -1236,40 +1232,102 @@ func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID,
 			calendarIMIP = imipBytes
 			calendarMethod = "REQUEST"
 		}
-		built, err := BuildMessage(OutgoingMessage{
-			From:           from,
-			ReplyTo:        replyTo,
-			To:             draftRes.To,
-			Cc:             draftRes.Cc,
-			Bcc:            draftRes.Bcc,
-			Subject:        draft.Subject,
-			HTML:           draft.BodyHtml + draft.QuoteHtml,
-			PlainText:      draft.PlainText,
-			Text:           draftSendText(draft),
-			Attachments:    files,
-			Inline:         inline,
-			Date:           msgDate,
-			InReplyTo:      draft.InReplyTo,
-			References:     refs,
-			Calendar:       calendarIMIP,
-			CalendarMethod: calendarMethod,
-		})
-		if err != nil {
-			return err
-		}
-		if int64(len(built.Raw)) > s.messageLimit(acct.SmtpMaxMessageBytes) {
-			return ErrMessageTooLarge
+		combinedHTML := draft.BodyHtml + draft.QuoteHtml
+		deferAssembly := draftHasResizedInlineImages(draft.PlainText, combinedHTML, draftRes.Attachments)
+		var (
+			builtRaw        []byte
+			builtMessageID  string
+			builtRecipients []string
+		)
+		if deferAssembly {
+			// Validate headers, recipients, threading, and the 2x draft upload
+			// cap synchronously without reading or downscaling image bytes on
+			// the HTTP request; mail.send performs 2x HiDPI downscaling and
+			// exact smtp_max_message_bytes enforcement in the background.
+			v, err := validateOutgoingMessage(OutgoingMessage{
+				From:           from,
+				ReplyTo:        replyTo,
+				To:             draftRes.To,
+				Cc:             draftRes.Cc,
+				Bcc:            draftRes.Bcc,
+				Subject:        draft.Subject,
+				HTML:           combinedHTML,
+				PlainText:      draft.PlainText,
+				Text:           draftSendText(draft),
+				Date:           msgDate,
+				InReplyTo:      draft.InReplyTo,
+				References:     refs,
+				Calendar:       calendarIMIP,
+				CalendarMethod: calendarMethod,
+			})
+			if err != nil {
+				return err
+			}
+			bodyBytes := int64(len(draft.BodyText))
+			if !draft.PlainText {
+				bodyBytes += int64(len(draft.BodyHtml) + len(draft.QuoteHtml))
+			}
+			regularEncoded := bodyBytes
+			var inlineRaw int64
+			for _, a := range draftRes.Attachments {
+				if a.Inline {
+					inlineRaw += a.SizeBytes
+				} else {
+					regularEncoded += encodedAttachmentSize(a.SizeBytes)
+				}
+			}
+			msgLimit := s.messageLimit(acct.SmtpMaxMessageBytes)
+			if regularEncoded > msgLimit || regularEncoded+inlineRaw > s.inlineDraftUploadLimit(acct.SmtpMaxMessageBytes) {
+				return ErrMessageTooLarge
+			}
+			builtRaw = []byte{}
+			builtMessageID = v.messageID
+			builtRecipients = v.recipients
+		} else {
+			files, inline, err := outgoingPartsTx(ctx, q, workspaceID, draft.ID)
+			if err != nil {
+				return err
+			}
+			built, err := BuildMessage(OutgoingMessage{
+				From:           from,
+				ReplyTo:        replyTo,
+				To:             draftRes.To,
+				Cc:             draftRes.Cc,
+				Bcc:            draftRes.Bcc,
+				Subject:        draft.Subject,
+				HTML:           combinedHTML,
+				PlainText:      draft.PlainText,
+				Text:           draftSendText(draft),
+				Attachments:    files,
+				Inline:         inline,
+				Date:           msgDate,
+				InReplyTo:      draft.InReplyTo,
+				References:     refs,
+				Calendar:       calendarIMIP,
+				CalendarMethod: calendarMethod,
+			})
+			if err != nil {
+				return err
+			}
+			if int64(len(built.Raw)) > s.messageLimit(acct.SmtpMaxMessageBytes) {
+				return ErrMessageTooLarge
+			}
+			builtRaw = built.Raw
+			builtMessageID = built.MessageID
+			builtRecipients = built.Recipients
 		}
 		outboxID, err := id.New(id.PrefixMailOutbox)
 		if err != nil {
 			return err
 		}
-		rcptJSON, err := json.Marshal(built.Recipients)
+		rcptJSON, err := json.Marshal(builtRecipients)
 		if err != nil {
 			return err
 		}
 		draftJSON, err := json.Marshal(outboxDraft{
 			MailDraftResource: draftRes,
+			From:              &from,
+			ReplyTo:           replyTo,
 			InReplyTo:         draft.InReplyTo,
 			References:        refs,
 			DraftVersion:      draft.Version,
@@ -1285,11 +1343,11 @@ func (s *Service) SendDraftAt(ctx context.Context, workspaceID, userID, draftID,
 			MailAccountID:               acct.ID,
 			DraftID:                     draft.ID,
 			IdempotencyKey:              idemKey,
-			MessageIDHeader:             built.MessageID,
+			MessageIDHeader:             builtMessageID,
 			Subject:                     cleanHeaderText(draft.Subject),
 			EnvelopeFrom:                identity.Email,
 			RecipientsJson:              string(rcptJSON),
-			RawMessage:                  built.Raw,
+			RawMessage:                  builtRaw,
 			DraftJson:                   string(draftJSON),
 			RemoteDraftAccountID:        draft.RemoteAccountID,
 			RemoteDraftFolder:           draft.RemoteFolderName,
@@ -1403,4 +1461,33 @@ func (s *Service) ListOutbox(ctx context.Context, workspaceID string, limit int)
 		return nil, err
 	}
 	return out, nil
+}
+
+// draftHasResizedInlineImages reports whether a draft references at least one
+// non-GIF, non-animated inline image with an explicit resized display width
+// (and no Original reference for that same image), so SendDraftAt defers
+// downscaling and MIME assembly to mail.send.
+func draftHasResizedInlineImages(plainText bool, html string, atts []MailDraftAttachment) bool {
+	if plainText || len(atts) == 0 {
+		return false
+	}
+	allowed := map[string]bool{}
+	for _, a := range atts {
+		if a.Inline && a.ContentURL != "" {
+			allowed[a.ContentURL] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return false
+	}
+	targets := inlineImageWidthTargets(html, allowed)
+	for _, a := range atts {
+		if !a.Inline || a.Animated || a.ContentType == "image/gif" {
+			continue
+		}
+		if targets[a.ContentURL] > 0 {
+			return true
+		}
+	}
+	return false
 }
