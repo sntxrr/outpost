@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/xml"
@@ -84,18 +85,36 @@ func truncateDAVLogBody(raw []byte) (string, bool) {
 	return string(raw[:n]), true
 }
 
-func (d calDAVRequest) logDAVBadRequest(r *http.Request, reason string, raw []byte, cause error) {
+// isSyncCollectionXML reports whether raw starts with a DAV sync-collection
+// root element, even when the rest of the document fails to parse. Other DAV
+// documents (PROPPATCH, queries, multigets) can carry private Workspace content
+// such as calendar names, search terms, or object hrefs and must not be logged.
+func isSyncCollectionXML(raw []byte) bool {
+	d := xml.NewDecoder(bytes.NewReader(raw))
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return false
+		}
+		if start, ok := tok.(xml.StartElement); ok {
+			return start.Name == Property("sync-collection").XMLName
+		}
+	}
+}
+
+func (d calDAVRequest) logDAVBadRequest(r *http.Request, op string, raw []byte, logBody bool, cause error) {
 	if d.handler == nil || d.handler.logger == nil {
 		return
 	}
-	body, truncated := truncateDAVLogBody(raw)
 	attrs := []any{
-		"subsystem", "dav",
 		"method", r.Method,
-		"reason", reason,
+		"op", op,
 		"depth", r.Header.Get("Depth"),
-		"body", body,
-		"body_truncated", truncated,
+		"body_bytes", len(raw),
+	}
+	if logBody {
+		body, truncated := truncateDAVLogBody(raw)
+		attrs = append(attrs, "body", body, "body_truncated", truncated)
 	}
 	if cause != nil {
 		attrs = append(attrs, "error", cause)
@@ -108,11 +127,11 @@ func (d calDAVRequest) readDAVDocument(w http.ResponseWriter, r *http.Request) (
 	if err != nil {
 		var failure davFailure
 		if errors.As(err, &failure) && failure.status == http.StatusBadRequest {
-			reason := failure.reason
-			if reason == "" {
-				reason = "read_body_failed"
+			op := failure.reason
+			if op == "" {
+				op = "read_body_failed"
 			}
-			d.logDAVBadRequest(r, reason, nil, failure.cause)
+			d.logDAVBadRequest(r, op, nil, false, failure.cause)
 		}
 		return Element{}, nil, err
 	}
@@ -121,7 +140,8 @@ func (d calDAVRequest) readDAVDocument(w http.ResponseWriter, r *http.Request) (
 	}
 	doc, err := ReadElement(raw)
 	if err != nil {
-		d.logDAVBadRequest(r, "invalid_xml", raw, err)
+		logBody := r.Method == "REPORT" && isSyncCollectionXML(raw)
+		d.logDAVBadRequest(r, "invalid_xml", raw, logBody, err)
 		return doc, nil, davFailure{status: http.StatusBadRequest}
 	}
 	return doc, raw, nil
@@ -370,11 +390,11 @@ func (d calDAVRequest) parseSyncCollection(r *http.Request, doc Element, raw []b
 	if err != nil {
 		var failure davFailure
 		if errors.As(err, &failure) && failure.status == http.StatusBadRequest {
-			reason := failure.reason
-			if reason == "" {
-				reason = "invalid_sync_collection"
+			op := failure.reason
+			if op == "" {
+				op = "invalid_sync_collection"
 			}
-			d.logDAVBadRequest(r, reason, raw, failure.cause)
+			d.logDAVBadRequest(r, op, raw, true, failure.cause)
 		}
 		return req, err
 	}

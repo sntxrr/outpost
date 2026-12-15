@@ -266,10 +266,10 @@ type davHarness struct {
 
 func newDAVHarness(t *testing.T) *davHarness {
 	t.Helper()
-	return newDAVHarnessWithLogger(t, nil)
+	return newDAVHarnessWithOptions(t, nil, nil)
 }
 
-func newDAVHarnessWithLogger(t *testing.T, logger *slog.Logger) *davHarness {
+func newDAVHarnessWithOptions(t *testing.T, logger *slog.Logger, virtualPrefs dav.VirtualCalendarPreferencesFunc) *davHarness {
 	t.Helper()
 	ctx := t.Context()
 	clk := clock.NewFake(time.Date(2027, 5, 1, 10, 0, 0, 0, time.UTC))
@@ -340,11 +340,12 @@ func newDAVHarnessWithLogger(t *testing.T, logger *slog.Logger) *davHarness {
 	}
 
 	h.handler, err = dav.NewHandler(dav.Options{
-		Store:    store,
-		Auth:     h.auth,
-		Calendar: h.calSvc,
-		Contacts: h.contactsSvc,
-		Logger:   logger,
+		Store:                      store,
+		Auth:                       h.auth,
+		Calendar:                   h.calSvc,
+		Contacts:                   h.contactsSvc,
+		VirtualCalendarPreferences: virtualPrefs,
+		Logger:                     logger,
 	})
 	if err != nil {
 		t.Fatalf("new dav handler: %v", err)
