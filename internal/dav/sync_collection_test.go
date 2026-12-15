@@ -349,8 +349,8 @@ func TestDAVBadRequestLogging(t *testing.T) {
 			name:   "proppatch_invalid_xml",
 			method: "PROPPATCH",
 			path:   calPath,
-			body:   `<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:displayname>Private Medical Calendar`,
-			secret: "Private Medical Calendar",
+			body:   `<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:displayname>Private &SecretCal</D:displayname></D:prop></D:set></D:propertyupdate>`,
+			secret: "SecretCal",
 		},
 		{
 			name:   "addressbook_query_invalid_xml",

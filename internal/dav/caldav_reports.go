@@ -141,7 +141,11 @@ func (d calDAVRequest) readDAVDocument(w http.ResponseWriter, r *http.Request) (
 	doc, err := ReadElement(raw)
 	if err != nil {
 		logBody := r.Method == "REPORT" && isSyncCollectionXML(raw)
-		d.logDAVBadRequest(r, "invalid_xml", raw, logBody, err)
+		var cause error
+		if logBody {
+			cause = err
+		}
+		d.logDAVBadRequest(r, "invalid_xml", raw, logBody, cause)
 		return doc, nil, davFailure{status: http.StatusBadRequest}
 	}
 	return doc, raw, nil

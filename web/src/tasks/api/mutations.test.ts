@@ -1,4 +1,4 @@
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { undoRestoreTask, undoUnarchiveTask } from './mutations';
 import { taskDetailQuery } from './queries';
@@ -27,7 +27,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
 }
 
 describe('undoRestoreTask and undoUnarchiveTask', () => {
-  it('writes the restored parent ETag into detail caches and drops stale cached subtask details when subtasks are omitted', async () => {
+  it('writes the restored parent ETag, clears stale embedded subtasks, and drops inactive cached subtask details', async () => {
     const queryClient = new QueryClient();
     const userID = 'usr_1';
     const staleSubtask = makeTask({
@@ -70,19 +70,20 @@ describe('undoRestoreTask and undoUnarchiveTask', () => {
       id: 'tsk_001',
       etag: 'W/"4"',
       deleted_at: undefined,
-      subtasks: [staleSubtask],
+      subtasks: undefined,
     });
     expect(queryClient.getQueryData<Task>(byIDKey)).toMatchObject({
       id: 'tsk_001',
       etag: 'W/"4"',
       deleted_at: undefined,
+      subtasks: undefined,
     });
-    // Subtask's own detail cache entry was removed so reopening it fetches the bumped ETag.
+    // Inactive subtask detail entry was removed so reopening it fetches the bumped ETag.
     expect(queryClient.getQueryData<Task>(subKey)).toBeUndefined();
     expect(queryClient.getQueryData<Task>(otherKey)).toEqual(otherTask);
   });
 
-  it('updates both parent and subtask detail cache entries in place when unarchive returns subtasks', async () => {
+  it('updates parent detail on unarchive without detaching an actively observed subtask detail query', async () => {
     const queryClient = new QueryClient();
     const userID = 'usr_1';
     const staleSubtask = makeTask({
@@ -98,18 +99,10 @@ describe('undoRestoreTask and undoUnarchiveTask', () => {
       archived_at: '2026-12-14T01:00:00Z',
       subtasks: [staleSubtask],
     });
-    const freshSubtask = makeTask({
-      id: 'tsk_sub',
-      task_number: 2,
-      ref: 'T-02',
-      parent_id: 'tsk_001',
+    const unarchivedParent = makeTask({
       etag: 'W/"4"',
       archived_at: undefined,
-    });
-    const freshParent = makeTask({
-      etag: 'W/"4"',
-      archived_at: undefined,
-      subtasks: [freshSubtask],
+      subtasks: undefined,
     });
 
     const parentKey = taskDetailQuery(userID, 'T-01', 'UTC').queryKey;
@@ -117,17 +110,25 @@ describe('undoRestoreTask and undoUnarchiveTask', () => {
     queryClient.setQueryData(parentKey, staleParent);
     queryClient.setQueryData(subKey, staleSubtask);
 
-    const requestFn = vi.fn().mockResolvedValue(freshParent);
-    await undoUnarchiveTask(queryClient, userID, 'tsk_001', { skipIfMatch: true }, requestFn);
+    const observer = new QueryObserver<Task>(queryClient, {
+      queryKey: subKey,
+      queryFn: () => Promise.resolve(staleSubtask),
+      staleTime: Infinity,
+    });
+    const unsub = observer.subscribe(() => {});
+    try {
+      const requestFn = vi.fn().mockResolvedValue(unarchivedParent);
+      await undoUnarchiveTask(queryClient, userID, 'tsk_001', { skipIfMatch: true }, requestFn);
 
-    expect(queryClient.getQueryData<Task>(parentKey)).toMatchObject({
-      etag: 'W/"4"',
-      archived_at: undefined,
-    });
-    expect(queryClient.getQueryData<Task>(subKey)).toMatchObject({
-      id: 'tsk_sub',
-      etag: 'W/"4"',
-      archived_at: undefined,
-    });
+      expect(queryClient.getQueryData<Task>(parentKey)).toMatchObject({
+        etag: 'W/"4"',
+        archived_at: undefined,
+        subtasks: undefined,
+      });
+      // Active subtask detail query stays in cache so the caller's invalidateQueries can refetch it.
+      expect(queryClient.getQueryCache().find({ queryKey: subKey })).toBeDefined();
+    } finally {
+      unsub();
+    }
   });
 });

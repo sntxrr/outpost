@@ -25,22 +25,21 @@ export function updateDetailTask(queryClient: QueryClient, userID: string, updat
 }
 
 export function syncRestoredTaskDetail(queryClient: QueryClient, userID: string, restored: Task): void {
-  const subtasksByID = new Map((restored.subtasks ?? []).map((sub) => [sub.id, sub]));
   queryClient.setQueriesData<Task>(
     { queryKey: ['tasks', userID, 'detail'] },
-    (prev) => {
-      if (!prev) return prev;
-      if (prev.id === restored.id) return mergeTaskSubtasks(prev, restored);
-      const updatedSub = subtasksByID.get(prev.id);
-      return updatedSub ? mergeTaskSubtasks(prev, updatedSub) : prev;
-    },
+    // Replace without carrying over prev.subtasks: restore/unarchive endpoints bump subtask
+    // ETags on the server without returning subtasks, so stale embedded subtasks must wait
+    // for the detail refetch rather than sending pre-delete ETags.
+    (prev) => (prev && prev.id === restored.id ? restored : prev),
   );
-  if (subtasksByID.size === 0) {
-    queryClient.removeQueries({
-      queryKey: ['tasks', userID, 'detail'],
-      predicate: (query) => (query.state.data as Task | undefined)?.parent_id === restored.id,
-    });
-  }
+  // Drop unobserved cached child subtask details so reopening one fetches its bumped ETag;
+  // any mounted observer stays attached for the caller's invalidateQueries refetch.
+  queryClient.removeQueries({
+    queryKey: ['tasks', userID, 'detail'],
+    predicate: (query) =>
+      query.getObserversCount() === 0
+      && (query.state.data as Task | undefined)?.parent_id === restored.id,
+  });
 }
 
 function applyTaskOrSubtaskUpdate(item: Task, updated: Task): Task {
