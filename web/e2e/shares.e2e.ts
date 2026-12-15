@@ -13,7 +13,10 @@ async function listDriveItemsWhenReady(
   let items: components['schemas']['Item'][] | undefined;
   await expect.poll(async () => {
     const res = await context.request.get(origin + '/api/v1/drive/items' + (parent ? '?parent_id=' + parent : ''));
-    if (res.status() === 503) return false;
+    if (res.status() === 503) {
+      const problem = await res.json().catch(() => null) as { code?: string } | null;
+      if (problem?.code === 'drive_indexing') return false;
+    }
     await expect(res).toBeOK();
     items = (await res.json()).items;
     return true;
