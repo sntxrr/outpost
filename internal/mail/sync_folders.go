@@ -454,7 +454,15 @@ func (s *Service) publishFolderCounts(ctx context.Context, acct sqlcgen.GetMailA
 		}
 		counts = append(counts, sse.MailFolderCounts{FolderID: f.ID, UnreadCount: f.UnreadCount, TotalCount: f.TotalCount})
 	}
-	s.sse.PublishMailCountsUpdated(acct.WorkspaceID, sse.MailCountsUpdatedEvent{AccountID: acct.ID, Folders: counts})
+	if len(counts) == 0 {
+		return nil
+	}
+	viewCounts, _ := s.listViewCounts(ctx, acct.WorkspaceID)
+	s.sse.PublishMailCountsUpdated(acct.WorkspaceID, sse.MailCountsUpdatedEvent{
+		AccountID: acct.ID,
+		Folders:   counts,
+		Views:     viewCounts,
+	})
 	return nil
 }
 

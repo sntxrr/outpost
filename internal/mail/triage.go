@@ -581,6 +581,13 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 		if n == 0 {
 			continue
 		}
+		if !isViewExcludedFolderRole(dest.Role) && m.IsDraft == 0 {
+			movedMsg := m
+			movedMsg.FolderID = dest.ID
+			if _, err := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedMsg, r.nowStr); err != nil {
+				return err
+			}
+		}
 		if m.ThreadID != "" {
 			movedThreads = append(movedThreads, m.ThreadID)
 		}
@@ -1198,6 +1205,7 @@ func (s *Service) publishTouchedCounts(ctx context.Context, ws string, touched m
 	if s.sse == nil {
 		return
 	}
+	viewCounts, _ := s.listViewCounts(ctx, ws)
 	for accountID, set := range touched {
 		var counts []sse.MailFolderCounts
 		for _, folderID := range sortedKeys(set) {
@@ -1208,7 +1216,11 @@ func (s *Service) publishTouchedCounts(ctx context.Context, ws string, touched m
 			counts = append(counts, sse.MailFolderCounts{FolderID: f.ID, UnreadCount: f.UnreadCount, TotalCount: f.TotalCount})
 		}
 		if len(counts) > 0 {
-			s.sse.PublishMailCountsUpdated(ws, sse.MailCountsUpdatedEvent{AccountID: accountID, Folders: counts})
+			s.sse.PublishMailCountsUpdated(ws, sse.MailCountsUpdatedEvent{
+				AccountID: accountID,
+				Folders:   counts,
+				Views:     viewCounts,
+			})
 		}
 	}
 }
@@ -1437,6 +1449,13 @@ func (r *triageRun) applyRuleActions(ctx context.Context, specs []ruleMessageAct
 					results[i] = ruleMessageApplyResult{Skipped: true}
 					continue
 				}
+				if m.IsDraft == 0 && !isViewExcludedFolderRole(dest.Role) {
+					movedRow := m
+					movedRow.FolderID = dest.ID
+					if _, verr := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedRow, r.nowStr); verr != nil {
+						return nil, verr
+					}
+				}
 				version := m.Version + 1
 				if needRead || needStar {
 					updated, err := r.applyRuleLocalFlags(ctx, m, wantRead, wantFlagged)
@@ -1489,6 +1508,13 @@ func (r *triageRun) applyRuleActions(ctx context.Context, specs []ruleMessageAct
 			if n == 0 {
 				results[i] = ruleMessageApplyResult{Skipped: true}
 				continue
+			}
+			if m.IsDraft == 0 && !isViewExcludedFolderRole(dest.Role) {
+				movedRow := m
+				movedRow.FolderID = dest.ID
+				if _, verr := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedRow, r.nowStr); verr != nil {
+					return nil, verr
+				}
 			}
 			version := m.Version + 1
 			if needRead || needStar {

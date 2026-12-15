@@ -60,6 +60,10 @@ var startupColumns = []startupColumn{
 		tableFrom: "mail_messages", columnFrom: "mail_unsubscribes"},
 	{table: "mail_messages", column: "auto_submitted_kind", definition: "TEXT NOT NULL DEFAULT 'none' CHECK (auto_submitted_kind IN ('none', 'auto_replied', 'auto_generated', 'bulk'))",
 		tableFrom: "mail_messages", columnFrom: "mail_unsubscribes"},
+	{table: "mail_messages", column: "has_calendar_invite", definition: "INTEGER NOT NULL DEFAULT 0 CHECK (has_calendar_invite IN (0, 1))",
+		tableFrom: "mail_messages", columnFrom: "mail_views"},
+	{table: "mail_messages", column: "view_override_key", definition: "TEXT NOT NULL DEFAULT ''",
+		tableFrom: "mail_messages", columnFrom: "mail_views"},
 	{table: "mail_drafts", column: "thread_id", definition: "TEXT NOT NULL DEFAULT ''",
 		tableFrom: "mail_drafts_outbox", columnFrom: "mail_thread_drafts_id"},
 	{table: "mail_drafts", column: "calendar_invite_json", definition: "TEXT NOT NULL DEFAULT ''",
@@ -206,6 +210,12 @@ var startupTables = []startupTable{
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, position INTEGER NOT NULL, match_mode TEXT NOT NULL CHECK (match_mode IN ('all', 'any')), conditions_json TEXT NOT NULL, actions_json TEXT NOT NULL, stop_processing BOOLEAN NOT NULL DEFAULT FALSE, match_count INTEGER NOT NULL DEFAULT 0, last_matched_at TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"},
 	{table: "mail_unsubscribes", from: "mail_unsubscribes", resourceType: "mail_unsubscribe",
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE, list_key TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '', method TEXT NOT NULL CHECK (method IN ('one_click_post', 'mailto', 'manual_web')), status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')), unsubscribed_at TEXT NOT NULL DEFAULT '', target_url TEXT NOT NULL DEFAULT '', outbox_id TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, mail_account_id, list_key))"},
+	{table: "mail_view_memberships", from: "mail_views", resourceType: "mail_view",
+		definition: "(workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, view_id TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE, source TEXT NOT NULL CHECK (source IN ('auto', 'manual_add', 'manual_remove')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (workspace_id, view_id, message_id))"},
+	{table: "mail_view_overrides", from: "mail_views",
+		definition: "(workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE, view_id TEXT NOT NULL, view_override_key TEXT NOT NULL, action TEXT NOT NULL CHECK (action IN ('manual_add', 'manual_remove')), updated_at TEXT NOT NULL, PRIMARY KEY (workspace_id, mail_account_id, view_id, view_override_key))"},
+	{table: "mail_views_backfill_state", from: "mail_views",
+		definition: "(mail_account_id TEXT PRIMARY KEY REFERENCES mail_accounts(id) ON DELETE CASCADE, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed')), processed_count INTEGER NOT NULL DEFAULT 0 CHECK (processed_count >= 0), cursor_received_at TEXT NOT NULL DEFAULT '', cursor_message_id TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')"},
 }
 
 type startupTable struct {

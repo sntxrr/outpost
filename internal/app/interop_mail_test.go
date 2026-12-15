@@ -21,6 +21,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/testutil/mailinterop"
@@ -2178,5 +2179,182 @@ func TestInteropMailFollowUpsDovecotAndPOP3(t *testing.T) {
 	popSentAfter := subjectsInFolder(t, f, f.aliceCookie, popFolders["Sent"].ID)
 	if len(popSentAfter) != 1 || popSentAfter["Dovecot POP3 Follow-up"].ID != popFU.SentMessageID {
 		t.Fatalf("POP3 local Sent altered after cancel: %+v", popSentAfter)
+	}
+}
+
+// TestInteropMailViewsExternalMovePreservesOverrides verifies against real
+// Dovecot that when an external IMAP client runs UID MOVE (producing new UIDs
+// and expunges in the source folder), Outpost preserves manual_remove and
+// manual_add Mail View overrides across both normal Message-ID and blank
+// Message-ID messages (leaving message_id_header pure), re-classifies auto
+// views on move-inserts, and supports Undo using pre-move override keys.
+func TestInteropMailViewsExternalMovePreservesOverrides(t *testing.T) {
+	t.Parallel()
+
+	stack := mailinterop.StartStack(t, map[string]string{interopAliceEmail: interopAlicePass}, false)
+	d := stack.Dovecot
+	d.CreateMailbox(t, interopAliceEmail, "Projects")
+
+	newsRaw := strings.Join([]string{
+		"From: Digest <editor@digest.example>",
+		"To: " + interopAliceEmail,
+		"Subject: Dovecot External Move Newsletter",
+		"Date: " + localCopyRecent.Format(time.RFC1123Z),
+		"Message-ID: <interop-views-news-1@digest.example>",
+		"List-Unsubscribe: <https://digest.example/unsub/1>",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Weekly digest body.",
+		"",
+	}, "\r\n")
+	blankRaw := strings.Join([]string{
+		"From: Friend <friend@external.example>",
+		"To: " + interopAliceEmail,
+		"Subject: Dovecot Blank MessageID Invite",
+		"Date: " + localCopyRecent.Add(time.Minute).Format(time.RFC1123Z),
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Let us grab dinner at 7pm.",
+		"",
+	}, "\r\n")
+	notifRaw := strings.Join([]string{
+		"From: Alerts <no-reply@alerts.example>",
+		"To: " + interopAliceEmail,
+		"Subject: Dovecot External Move Alert",
+		"Date: " + localCopyRecent.Add(2*time.Minute).Format(time.RFC1123Z),
+		"Message-ID: <interop-views-alert-1@alerts.example>",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Security alert body.",
+		"",
+	}, "\r\n")
+
+	uidNews := d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(newsRaw), localCopyRecent)
+	uidBlank := d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(blankRaw), localCopyRecent.Add(time.Minute))
+	uidNotif := d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(notifRaw), localCopyRecent.Add(2*time.Minute))
+
+	f := newIsolationFixture(t, testutil.WithProviderNetwork(stack.ProviderNetwork(true)))
+	stream := openMailSSE(t, f, f.aliceCookie)
+	acct := createInteropIMAPAccount(t, f, false)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	folders := listMailFoldersHTTP(t, f, f.aliceCookie, acct.ID)
+	inbox := subjectsInFolder(t, f, f.aliceCookie, folders["INBOX"].ID)
+	newsMsg := inbox["Dovecot External Move Newsletter"]
+	blankMsg := inbox["Dovecot Blank MessageID Invite"]
+	notifMsg := inbox["Dovecot External Move Alert"]
+	if newsMsg.ID == "" || blankMsg.ID == "" || notifMsg.ID == "" {
+		t.Fatalf("missing synced messages in INBOX: %+v", inbox)
+	}
+
+	viewSubjects := func(viewID string) []string {
+		t.Helper()
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+viewID+"/messages?limit=50", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		page := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
+		out := make([]string, 0, len(page.Items))
+		for _, it := range page.Items {
+			out = append(out, it.Subject)
+		}
+		return out
+	}
+
+	// Verify initial automatic classification.
+	if got := viewSubjects(mail.MailViewNewsletters); !slices.Equal(got, []string{"Dovecot External Move Newsletter"}) {
+		t.Fatalf("initial newsletters = %v, want [Dovecot External Move Newsletter]", got)
+	}
+	if got := viewSubjects(mail.MailViewNotifications); !slices.Equal(got, []string{"Dovecot External Move Alert"}) {
+		t.Fatalf("initial notifications = %v, want [Dovecot External Move Alert]", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); len(got) != 0 {
+		t.Fatalf("initial invites = %v, want empty", got)
+	}
+
+	// Apply manual_remove on Newsletter and manual_add on blank-Message-ID message.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+mail.MailViewNewsletters+"/overrides", map[string]any{
+		"action":      mail.MailViewOverrideRemove,
+		"message_ids": []string{newsMsg.ID},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	newsRemoved := decodeIsolation[mail.MailViewOverrideResult](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+mail.MailViewInvites+"/overrides", map[string]any{
+		"action":      mail.MailViewOverrideAdd,
+		"message_ids": []string{blankMsg.ID},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	if got := viewSubjects(mail.MailViewNewsletters); len(got) != 0 {
+		t.Fatalf("newsletters after manual_remove = %v, want empty", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); !slices.Equal(got, []string{"Dovecot Blank MessageID Invite"}) {
+		t.Fatalf("invites after manual_add = %v, want [Dovecot Blank MessageID Invite]", got)
+	}
+
+	// External IMAP client moves all three messages out of INBOX into Projects on Dovecot.
+	extClient := d.DialIMAP(t, interopAliceEmail)
+	defer func() { _ = extClient.Close() }()
+	if _, err := extClient.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("external IMAP SELECT INBOX: %v", err)
+	}
+	if _, err := extClient.Move(imap.UIDSetNum(uidNews, uidBlank, uidNotif), "Projects").Wait(); err != nil {
+		t.Fatalf("external IMAP UID MOVE to Projects: %v", err)
+	}
+	if got := dovecotSubjects(t, d, interopAliceEmail, "INBOX"); len(got) != 0 {
+		t.Fatalf("Dovecot INBOX after external move = %v, want empty", got)
+	}
+	if got := dovecotSubjects(t, d, interopAliceEmail, "Projects"); len(got) != 3 {
+		t.Fatalf("Dovecot Projects after external move = %v, want 3 messages", got)
+	}
+
+	// Sync Outpost and verify every override and auto-classification survived the external move.
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	if got := viewSubjects(mail.MailViewNewsletters); len(got) != 0 {
+		t.Fatalf("newsletters after external Dovecot move = %v, want empty (manual_remove preserved)", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); !slices.Equal(got, []string{"Dovecot Blank MessageID Invite"}) {
+		t.Fatalf("invites after external Dovecot move = %v, want [Dovecot Blank MessageID Invite] (manual_add preserved)", got)
+	}
+	if got := viewSubjects(mail.MailViewNotifications); !slices.Equal(got, []string{"Dovecot External Move Alert"}) {
+		t.Fatalf("notifications after external Dovecot move = %v, want [Dovecot External Move Alert]", got)
+	}
+
+	// Verify the moved blank-Message-ID message is a fresh row with synthetic view_override_key
+	// and completely untouched blank message_id_header.
+	var movedBlankID, blankMsgIDHdr, blankOverrideKey string
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT id, message_id_header, view_override_key
+		FROM mail_messages
+		WHERE workspace_id = ? AND subject = 'Dovecot Blank MessageID Invite'
+	`, f.alice.WorkspaceID).Scan(&movedBlankID, &blankMsgIDHdr, &blankOverrideKey); err != nil {
+		t.Fatalf("query moved blank-Message-ID row: %v", err)
+	}
+	if movedBlankID == blankMsg.ID {
+		t.Fatalf("expected external move to create a new message row, still got %s", movedBlankID)
+	}
+	if blankMsgIDHdr != "" {
+		t.Fatalf("message_id_header polluted to %q, must remain blank", blankMsgIDHdr)
+	}
+	if !strings.HasPrefix(blankOverrideKey, "outpost-local-") || !strings.HasSuffix(blankOverrideKey, "@local.invalid") {
+		t.Fatalf("view_override_key = %q, want synthetic outpost-local-*@local.invalid", blankOverrideKey)
+	}
+
+	// Undo the pre-move manual_remove on the Newsletter (stale message_id falls back to account_id + view_override_key).
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+mail.MailViewNewsletters+"/overrides/undo", map[string]any{
+		"items": []map[string]any{{
+			"account_id":        newsRemoved.Previous[0].AccountID,
+			"message_id":        newsRemoved.Previous[0].MessageID,
+			"view_override_key": newsRemoved.Previous[0].ViewOverrideKey,
+			"previous_override": newsRemoved.Previous[0].PreviousOverride,
+		}},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	if got := viewSubjects(mail.MailViewNewsletters); !slices.Equal(got, []string{"Dovecot External Move Newsletter"}) {
+		t.Fatalf("newsletters after post-move undo = %v, want [Dovecot External Move Newsletter]", got)
 	}
 }

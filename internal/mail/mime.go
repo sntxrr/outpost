@@ -85,6 +85,7 @@ type ParsedMIME struct {
 	AutoSubmittedKind   string
 	TextBody            string
 	HasHTML             bool
+	HasCalendarInvite   bool
 	Snippet             string
 	Attachments         []MailAttachmentMeta
 	Headers             []MailHeader
@@ -121,8 +122,17 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 		mh := gomail.Header{Header: ent.Header}
 		populateMIMEHeaders(&out, mh)
 		bodyBytes, _ := io.ReadAll(io.LimitReader(ent.Body, maxMIMEPartBytes))
-		ct, _, _ := ent.Header.ContentType()
-		if strings.EqualFold(strings.TrimSpace(ct), "text/html") {
+		ct, params, _ := ent.Header.ContentType()
+		ct = strings.ToLower(strings.TrimSpace(ct))
+		_, dispParams, _ := ent.Header.ContentDisposition()
+		filename := dispParams["filename"]
+		if filename == "" {
+			filename = params["name"]
+		}
+		if calendarPartType(ct, filename) {
+			out.HasCalendarInvite = true
+		}
+		if ct == "text/html" {
 			out.HasHTML = true
 			out.TextBody = extractHTMLTextBody(string(bodyBytes))
 		} else {
@@ -163,13 +173,16 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 			}
 			cid := trimAngleBrackets(h.Get("Content-ID"))
 			disp, dispParams, _ := h.ContentDisposition()
+			filename := dispParams["filename"]
+			if filename == "" {
+				filename = params["name"]
+			}
+			if calendarPartType(ct, filename) {
+				out.HasCalendarInvite = true
+			}
 			isInlineMedia := !strings.HasPrefix(ct, "text/") || strings.EqualFold(disp, "attachment")
 			if isInlineMedia {
 				n, _ := io.Copy(io.Discard, io.LimitReader(part.Body, maxAttachmentBytes))
-				filename := dispParams["filename"]
-				if filename == "" {
-					filename = params["name"]
-				}
 				attID, _ := id.New(id.PrefixMailAttachment)
 				out.Attachments = append(out.Attachments, MailAttachmentMeta{
 					ID:          attID,
@@ -203,10 +216,16 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 
 		case *gomail.AttachmentHeader:
 			filename, _ := h.Filename()
-			ct, _, _ := h.ContentType()
+			ct, params, _ := h.ContentType()
 			ct = strings.ToLower(strings.TrimSpace(ct))
 			if ct == "" {
 				ct = "application/octet-stream"
+			}
+			if filename == "" {
+				filename = params["name"]
+			}
+			if calendarPartType(ct, filename) {
+				out.HasCalendarInvite = true
 			}
 			n, _ := io.Copy(io.Discard, io.LimitReader(part.Body, maxAttachmentBytes))
 			attID, _ := id.New(id.PrefixMailAttachment)

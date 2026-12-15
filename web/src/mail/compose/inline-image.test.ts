@@ -86,6 +86,7 @@ function makePreferences(overrides: Partial<Preferences> = {}): Preferences {
     mail_badge_mode: 'dot',
     mail_tab_title_count: false,
     mail_desktop_notifications: false,
+    mail_hidden_views: [],
     tasks_auto_archive: '2w',
     tasks_default_timed_reminder: 'at_time',
     tasks_default_date_reminder: 'none',

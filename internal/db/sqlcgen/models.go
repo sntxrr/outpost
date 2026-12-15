@@ -1008,6 +1008,8 @@ type MailMessage struct {
 	ListUnsubscribeDkimOk int64  `json:"list_unsubscribe_dkim_ok"`
 	ListKey               string `json:"list_key"`
 	AutoSubmittedKind     string `json:"auto_submitted_kind"`
+	HasCalendarInvite     int64  `json:"has_calendar_invite"`
+	ViewOverrideKey       string `json:"view_override_key"`
 }
 
 type MailMessageRef struct {
@@ -1183,6 +1185,34 @@ type MailUnsubscribe struct {
 	LastError      string `json:"last_error"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
+}
+
+type MailViewMembership struct {
+	WorkspaceID string `json:"workspace_id"`
+	ViewID      string `json:"view_id"`
+	MessageID   string `json:"message_id"`
+	Source      string `json:"source"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type MailViewOverride struct {
+	WorkspaceID     string `json:"workspace_id"`
+	MailAccountID   string `json:"mail_account_id"`
+	ViewID          string `json:"view_id"`
+	ViewOverrideKey string `json:"view_override_key"`
+	Action          string `json:"action"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+type MailViewsBackfillState struct {
+	MailAccountID    string `json:"mail_account_id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Status           string `json:"status"`
+	ProcessedCount   int64  `json:"processed_count"`
+	CursorReceivedAt string `json:"cursor_received_at"`
+	CursorMessageID  string `json:"cursor_message_id"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 type McpAccessToken struct {

@@ -35,6 +35,7 @@ const JOB_NAMES: Record<string, string> = {
   'maintenance.mail_search_archive_backfill': 'Index older mail for search',
   'maintenance.mail_search_archive_purge': 'Clear archived mail search text',
   'maintenance.mail_thread_backfill': 'Group mail into conversations',
+  'maintenance.mail_views_backfill': 'Organize mail into views',
   'maintenance.manual_backup': 'Back up now',
   'maintenance.poll_calendar_feeds': 'Check calendar subscriptions',
   'maintenance.poll_dav_connections': 'Check connected calendars and contacts',

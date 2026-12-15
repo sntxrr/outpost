@@ -488,8 +488,20 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	var change wsync.Change
+	var viewChanges []wsync.Change
 	var changed bool
+	var viewsTouched bool
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		viewChanges = viewChanges[:0]
+		viewsTouched = false
+		folderRole := ""
+		if f, ferr := q.GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
+			WorkspaceID: workspaceID,
+			ID:          folderID,
+		}); ferr == nil {
+			folderRole = f.Role
+		}
+		touchedViewSet := map[string]bool{}
 		for _, it := range items {
 			if err := q.UpsertMailBlob(ctx, sqlcgen.UpsertMailBlobParams{
 				WorkspaceID:     workspaceID,
@@ -522,6 +534,7 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 				ListUnsubscribeDkimOk: boolToInt64(it.auth.ListUnsubscribeDKIMOK),
 				ListKey:               it.listKey,
 				AutoSubmittedKind:     normalizeAutoSubmittedKind(it.parsed.AutoSubmittedKind),
+				HasCalendarInvite:     boolToInt64(it.parsed.HasCalendarInvite),
 				UpdatedAt:             nowStr,
 				WorkspaceID:           workspaceID,
 				ID:                    it.body.messageID,
@@ -534,6 +547,20 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 			if n == 0 {
 				continue
 			}
+			if !isViewExcludedFolderRole(folderRole) {
+				if updatedRow, gerr := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
+					WorkspaceID: workspaceID,
+					ID:          it.body.messageID,
+				}); gerr == nil && updatedRow.IsDraft == 0 {
+					changedViews, cerr := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, updatedRow, nowStr)
+					if cerr != nil {
+						return cerr
+					}
+					for _, vid := range changedViews {
+						touchedViewSet[vid] = true
+					}
+				}
+			}
 			if err := s.onMessageBodyStoredTx(ctx, q, workspaceID, it.body.messageID, it.parsed); err != nil {
 				return err
 			}
@@ -541,6 +568,20 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		}
 		if !changed {
 			return nil
+		}
+		for _, vid := range sortedKeys(touchedViewSet) {
+			vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if verr != nil {
+				return verr
+			}
+			viewChanges = append(viewChanges, vch)
+			viewsTouched = true
 		}
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,
@@ -559,7 +600,13 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 	held := releases
 	releases = nil
 	if changed && s.syncSvc != nil {
+		for _, vch := range viewChanges {
+			s.syncSvc.NotifyChange(vch)
+		}
 		s.syncSvc.NotifyChange(change)
+	}
+	if viewsTouched {
+		s.publishViewCounts(ctx, workspaceID, accountID)
 	}
 	if changed {
 		s.wakeEmbeddingsDirtyWorker(ctx)

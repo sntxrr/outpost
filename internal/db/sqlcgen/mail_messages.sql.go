@@ -279,7 +279,7 @@ func (q *Queries) GetMailFolderByIMAPName(ctx context.Context, arg GetMailFolder
 }
 
 const getMailMessage = `-- name: GetMailMessage :one
-SELECT id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind
+SELECT id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind, has_calendar_invite, view_override_key
 FROM mail_messages
 WHERE workspace_id = ?1 AND id = ?2
 `
@@ -347,6 +347,8 @@ func (q *Queries) GetMailMessage(ctx context.Context, arg GetMailMessageParams) 
 		&i.ListUnsubscribeDkimOk,
 		&i.ListKey,
 		&i.AutoSubmittedKind,
+		&i.HasCalendarInvite,
+		&i.ViewOverrideKey,
 	)
 	return i, err
 }
@@ -574,7 +576,7 @@ func (q *Queries) ListMailFolders(ctx context.Context, arg ListMailFoldersParams
 }
 
 const listMailMessages = `-- name: ListMailMessages :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -677,6 +679,8 @@ func (q *Queries) ListMailMessages(ctx context.Context, arg ListMailMessagesPara
 			&i.ListUnsubscribeDkimOk,
 			&i.ListKey,
 			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
 		); err != nil {
 			return nil, err
 		}
@@ -875,7 +879,7 @@ SET is_read = ?1,
     version = version + 1,
     updated_at = ?3
 WHERE workspace_id = ?4 AND id = ?5
-RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind
+RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind, has_calendar_invite, view_override_key
 `
 
 type UpdateMailMessageReadStateParams struct {
@@ -950,6 +954,8 @@ func (q *Queries) UpdateMailMessageReadState(ctx context.Context, arg UpdateMail
 		&i.ListUnsubscribeDkimOk,
 		&i.ListKey,
 		&i.AutoSubmittedKind,
+		&i.HasCalendarInvite,
+		&i.ViewOverrideKey,
 	)
 	return i, err
 }
@@ -1130,6 +1136,7 @@ INSERT INTO mail_messages (
     body_structure_json, attachments_json, snippet, text_body, has_html,
     raw_blob_sha256, body_fetched, auth_dmarc_pass, auth_bimi_selector, auth_sender_verified,
     list_id, list_unsubscribe, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind,
+    has_calendar_invite, view_override_key,
     version, created_at, updated_at, sort_at
 ) VALUES (
     ?1, ?2, ?3, ?4,
@@ -1142,7 +1149,8 @@ INSERT INTO mail_messages (
     ?28, ?29, ?30, ?31, ?32,
     ?33, ?34, ?35, ?36, ?37,
     ?38, ?39, ?40, ?41, ?42, COALESCE(NULLIF(?43, ''), 'none'),
-    1, ?44, ?45, ?20
+    ?44, ?45,
+    1, ?46, ?47, ?20
 )
 ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     message_id_header = excluded.message_id_header,
@@ -1185,9 +1193,11 @@ ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     list_unsubscribe_dkim_ok = excluded.list_unsubscribe_dkim_ok,
     list_key = CASE WHEN excluded.list_key <> '' THEN excluded.list_key ELSE mail_messages.list_key END,
     auto_submitted_kind = CASE WHEN excluded.auto_submitted_kind <> 'none' THEN excluded.auto_submitted_kind ELSE mail_messages.auto_submitted_kind END,
+    has_calendar_invite = CASE WHEN excluded.body_fetched = 1 OR mail_messages.body_fetched = 0 THEN excluded.has_calendar_invite ELSE mail_messages.has_calendar_invite END,
+    view_override_key = CASE WHEN excluded.view_override_key <> '' THEN excluded.view_override_key ELSE mail_messages.view_override_key END,
     version = version + 1,
     updated_at = excluded.updated_at
-RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind
+RETURNING id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id, message_id_header, in_reply_to, references_json, subject, from_name, from_address, from_json, to_json, cc_json, bcc_json, reply_to_json, sent_at, received_at, size_bytes, flags_json, is_read, is_flagged, is_answered, is_draft, has_attachments, body_structure_json, attachments_json, snippet, text_body, has_html, raw_blob_sha256, body_fetched, version, created_at, updated_at, modseq, resurfaced_at, sort_at, pre_move_modseq, move_modseq_json, auth_dmarc_pass, auth_bimi_selector, pinned_at, draft_bumped_at, list_id, list_unsubscribe, auth_sender_verified, archived_text, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind, has_calendar_invite, view_override_key
 `
 
 type UpsertMailMessageParams struct {
@@ -1234,6 +1244,8 @@ type UpsertMailMessageParams struct {
 	ListUnsubscribeDkimOk int64       `json:"list_unsubscribe_dkim_ok"`
 	ListKey               string      `json:"list_key"`
 	AutoSubmittedKind     interface{} `json:"auto_submitted_kind"`
+	HasCalendarInvite     int64       `json:"has_calendar_invite"`
+	ViewOverrideKey       string      `json:"view_override_key"`
 	CreatedAt             string      `json:"created_at"`
 	UpdatedAt             string      `json:"updated_at"`
 }
@@ -1283,6 +1295,8 @@ func (q *Queries) UpsertMailMessage(ctx context.Context, arg UpsertMailMessagePa
 		arg.ListUnsubscribeDkimOk,
 		arg.ListKey,
 		arg.AutoSubmittedKind,
+		arg.HasCalendarInvite,
+		arg.ViewOverrideKey,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -1342,6 +1356,8 @@ func (q *Queries) UpsertMailMessage(ctx context.Context, arg UpsertMailMessagePa
 		&i.ListUnsubscribeDkimOk,
 		&i.ListKey,
 		&i.AutoSubmittedKind,
+		&i.HasCalendarInvite,
+		&i.ViewOverrideKey,
 	)
 	return i, err
 }

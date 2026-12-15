@@ -223,6 +223,7 @@ INSERT INTO mail_messages (
     body_structure_json, attachments_json, snippet, text_body, has_html,
     raw_blob_sha256, body_fetched, auth_dmarc_pass, auth_bimi_selector, auth_sender_verified,
     list_id, list_unsubscribe, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind,
+    has_calendar_invite, view_override_key,
     version, created_at, updated_at, sort_at
 ) VALUES (
     sqlc.arg(id), sqlc.arg(workspace_id), sqlc.arg(mail_account_id), sqlc.arg(folder_id),
@@ -235,6 +236,7 @@ INSERT INTO mail_messages (
     sqlc.arg(body_structure_json), sqlc.arg(attachments_json), sqlc.arg(snippet), sqlc.arg(text_body), sqlc.arg(has_html),
     sqlc.arg(raw_blob_sha256), sqlc.arg(body_fetched), sqlc.arg(auth_dmarc_pass), sqlc.arg(auth_bimi_selector), sqlc.arg(auth_sender_verified),
     sqlc.arg(list_id), sqlc.arg(list_unsubscribe), sqlc.arg(list_unsubscribe_post), sqlc.arg(list_unsubscribe_dkim_ok), sqlc.arg(list_key), COALESCE(NULLIF(sqlc.arg(auto_submitted_kind), ''), 'none'),
+    sqlc.arg(has_calendar_invite), sqlc.arg(view_override_key),
     1, sqlc.arg(created_at), sqlc.arg(updated_at), sqlc.arg(received_at)
 )
 ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
@@ -278,6 +280,8 @@ ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     list_unsubscribe_dkim_ok = excluded.list_unsubscribe_dkim_ok,
     list_key = CASE WHEN excluded.list_key <> '' THEN excluded.list_key ELSE mail_messages.list_key END,
     auto_submitted_kind = CASE WHEN excluded.auto_submitted_kind <> 'none' THEN excluded.auto_submitted_kind ELSE mail_messages.auto_submitted_kind END,
+    has_calendar_invite = CASE WHEN excluded.body_fetched = 1 OR mail_messages.body_fetched = 0 THEN excluded.has_calendar_invite ELSE mail_messages.has_calendar_invite END,
+    view_override_key = CASE WHEN excluded.view_override_key <> '' THEN excluded.view_override_key ELSE mail_messages.view_override_key END,
     version = version + 1,
     updated_at = excluded.updated_at
 RETURNING *;

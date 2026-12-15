@@ -122,7 +122,48 @@ func mayHaveCalendarPartFields(atts []MailAttachmentMeta, bodyStructureJSON stri
 	var walk func(n bodyStructureNode) bool
 	walk = func(n bodyStructureNode) bool {
 		if len(n.Children) == 0 {
-			return calendarPartType(strings.ToLower(n.Type+"/"+n.Subtype), n.Params["name"])
+			name := n.Filename
+			if name == "" {
+				name = n.Params["name"]
+			}
+			return calendarPartType(strings.ToLower(n.Type+"/"+n.Subtype), name)
+		}
+		for _, child := range n.Children {
+			if walk(child) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
+// attachmentsOrBodyStructureHasCalendarPart reports whether a stored message's
+// known attachment inventory or serialized IMAP BODYSTRUCTURE explicitly
+// contains a calendar part (text/calendar, application/ics, or .ics). Unlike
+// mayHaveCalendarPartFields, an empty/unknown structure returns false so
+// classification never produces false-positive Invites.
+func attachmentsOrBodyStructureHasCalendarPart(attachmentsJSON, bodyStructureJSON string) bool {
+	var atts []MailAttachmentMeta
+	if json.Unmarshal([]byte(attachmentsJSON), &atts) == nil {
+		for _, att := range atts {
+			if calendarPartType(strings.ToLower(att.ContentType), att.Filename) {
+				return true
+			}
+		}
+	}
+	var root bodyStructureNode
+	if err := json.Unmarshal([]byte(bodyStructureJSON), &root); err != nil || root.Type == "" {
+		return false
+	}
+	var walk func(n bodyStructureNode) bool
+	walk = func(n bodyStructureNode) bool {
+		if len(n.Children) == 0 {
+			name := n.Filename
+			if name == "" {
+				name = n.Params["name"]
+			}
+			return calendarPartType(strings.ToLower(n.Type+"/"+n.Subtype), name)
 		}
 		for _, child := range n.Children {
 			if walk(child) {

@@ -1257,3 +1257,94 @@ func TestMailSendChecksEnabledPreference(t *testing.T) {
 		t.Fatalf("reenabled MailSendChecksEnabled = false, want true")
 	}
 }
+
+func TestMailHiddenViewsPreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-hidden-views")
+
+	// Reflection check: Preferences and PreferencePatch expose MailHiddenViews with expected JSON tags.
+	pField, ok := reflect.TypeOf(Preferences{}).FieldByName("MailHiddenViews")
+	if !ok || pField.Tag.Get("json") != "mail_hidden_views" {
+		t.Fatalf("Preferences.MailHiddenViews field missing or bad json tag: %+v", pField)
+	}
+	patchField, ok := reflect.TypeOf(PreferencePatch{}).FieldByName("MailHiddenViews")
+	if !ok || patchField.Tag.Get("json") != "mail_hidden_views,omitempty" {
+		t.Fatalf("PreferencePatch.MailHiddenViews field missing or bad json tag: %+v", patchField)
+	}
+
+	// Fresh workspace defaults to empty non-nil slice.
+	defaults, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences defaults: %v", err)
+	}
+	if defaults.MailHiddenViews == nil || len(defaults.MailHiddenViews) != 0 {
+		t.Fatalf("default MailHiddenViews = %#v, want empty non-nil slice", defaults.MailHiddenViews)
+	}
+
+	// Valid slugs persist and deduplicate in order; unrelated patches preserve them.
+	allValid := []string{"vip", "invites", "notifications", "newsletters", "purchases", "invites"}
+	updated, err := env.svc.UpdatePreferences(ctx, alice, defaults.ETag, PreferencePatch{
+		MailHiddenViews: allValid,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(all valid): %v", err)
+	}
+	wantAll := []string{"vip", "invites", "notifications", "newsletters", "purchases"}
+	if !slices.Equal(updated.MailHiddenViews, wantAll) {
+		t.Fatalf("updated MailHiddenViews = %v, want %v", updated.MailHiddenViews, wantAll)
+	}
+
+	strPtr := func(s string) *string { return &s }
+	afterUnrelated, err := env.svc.UpdatePreferences(ctx, alice, updated.ETag, PreferencePatch{
+		Mode: strPtr("dark"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(unrelated): %v", err)
+	}
+	if !slices.Equal(afterUnrelated.MailHiddenViews, wantAll) {
+		t.Fatalf("unrelated patch mutated MailHiddenViews to %v", afterUnrelated.MailHiddenViews)
+	}
+
+	// Explicit empty slice clears back to [].
+	empty := []string{}
+	cleared, err := env.svc.UpdatePreferences(ctx, alice, afterUnrelated.ETag, PreferencePatch{
+		MailHiddenViews: empty,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(clear): %v", err)
+	}
+	if cleared.MailHiddenViews == nil || len(cleared.MailHiddenViews) != 0 {
+		t.Fatalf("cleared MailHiddenViews = %#v, want []", cleared.MailHiddenViews)
+	}
+
+	// Invalid slugs are rejected with ErrValidation without mutating stored value.
+	for _, bad := range [][]string{
+		{"unknown"},
+		{"invites", "social"},
+		{""},
+		{"NEWSLETTERS"},
+	} {
+		badCopy := bad
+		if _, err := env.svc.UpdatePreferences(ctx, alice, cleared.ETag, PreferencePatch{
+			MailHiddenViews: badCopy,
+		}, nil); !errors.Is(err, ErrValidation) {
+			t.Fatalf("UpdatePreferences(%v) err = %v, want ErrValidation", bad, err)
+		}
+	}
+
+	// Legacy / corrupt documents sanitize unknown entries on read without bumping ETag.
+	legacy := env.createWorkspace(t, "legacy-hidden-views")
+	env.saveRawPreferences(t, legacy.WorkspaceID, `{"theme":"nordic","mail_hidden_views":["newsletters","stale_slug","newsletters","vip"]}`, 9)
+	gotLegacy, err := env.svc.Preferences(ctx, legacy.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !slices.Equal(gotLegacy.MailHiddenViews, []string{"newsletters", "vip"}) {
+		t.Fatalf("legacy MailHiddenViews = %v, want [newsletters vip]", gotLegacy.MailHiddenViews)
+	}
+	if gotLegacy.ETag != preferenceETag(9) {
+		t.Fatalf("legacy ETag = %q, want %q", gotLegacy.ETag, preferenceETag(9))
+	}
+}

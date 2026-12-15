@@ -477,6 +477,7 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 	nowStr := db.FormatTime(now)
 	var row sqlcgen.MailPop3Seen
 	var change wsync.Change
+	var viewChanges []wsync.Change
 	var gone bool
 	var arrival *NewMailArrival
 	var ruleRes arrivalRuleResult
@@ -484,6 +485,7 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 		gone = false
 		arrival = nil
 		ruleRes = arrivalRuleResult{}
+		viewChanges = viewChanges[:0]
 		ruleEligibleID := ""
 		fresh, gerr := q.GetMailAccountForSync(ctx, sqlcgen.GetMailAccountForSyncParams{
 			WorkspaceID: acct.WorkspaceID, ID: acct.ID,
@@ -522,11 +524,24 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 			}
 			preBlobRefs = refs
 		}
-		msg, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, inbox, localMessage{
+		msg, changedViews, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, inbox, localMessage{
 			raw: raw, blob: meta, auth: auth, receivedAt: now, sizeBytes: l.Size,
 		})
 		if err != nil {
 			return err
+		}
+		for _, vid := range changedViews {
+			vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  acct.WorkspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if verr != nil {
+				return verr
+			}
+			viewChanges = append(viewChanges, vch)
 		}
 		if err := s.wakeEarlyTx(ctx, q, acct.WorkspaceID, inbox.Role, []string{msg.ID}, nowStr); err != nil {
 			return err
@@ -631,9 +646,16 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 	s.recordSyncActivity(1, 0)
 	if len(ruleRes.touched) > 0 {
 		s.publishTouchedCounts(ctx, acct.WorkspaceID, ruleRes.touched)
+	} else {
+		s.publishViewCounts(ctx, acct.WorkspaceID, acct.ID)
 	}
-	if s.syncSvc != nil && change.Seq != 0 {
-		s.syncSvc.NotifyChange(change)
+	if s.syncSvc != nil {
+		if change.Seq != 0 {
+			s.syncSvc.NotifyChange(change)
+		}
+		for _, vch := range viewChanges {
+			s.syncSvc.NotifyChange(vch)
+		}
 	}
 	if arrival != nil {
 		if ruleRes.suppressed[arrival.MessageID] {

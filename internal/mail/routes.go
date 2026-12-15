@@ -399,6 +399,7 @@ func RegisterRoutes(deps RouteDeps) {
 	registerRuleRoutes(deps)
 	registerUnsubscribeRoutes(deps)
 	registerFollowUpRoutes(deps)
+	registerViewRoutes(deps)
 	registerScheduledRoutes(deps)
 }
 
