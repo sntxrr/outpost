@@ -49,12 +49,15 @@ describe('settings search index', () => {
   });
 
   it.each([
+    ['mail-send-checks', 'send checks'],
+    ['mail-send-checks', 'forgotten attachment'],
+    ['mail-send-checks', 'empty subject'],
     ['remote-images', 'images'],
     ['remote-images', 'senders'],
     ['unsubscribed-lists', 'unsubscribe'],
     ['unsubscribed-lists', 'mailing lists'],
     ['unsubscribed-lists', 'resubscribe'],
-  ])('indexes Mail Senders & lists control #%s for query %j', (hash, query) => {
+  ])('indexes Mail control #%s for query %j', (hash, query) => {
     const control = settingsControls.find((entry) => entry.hash === hash);
     expect(control).toBeDefined();
     expect(control?.section).toBe('mail');

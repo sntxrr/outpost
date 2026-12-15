@@ -1,5 +1,5 @@
 import { CalendarPlus, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { apiClient } from '../../api/client';
 import { preferencesQuery, useCapabilities } from '../../api/queries';
@@ -45,7 +45,20 @@ import {
   swapSignatureHTML,
   swapSignatureText,
 } from './signature';
-import { isValidRecipient, RecipientField } from './recipient-field';
+import { addressOf, isValidRecipient, RecipientField } from './recipient-field';
+import { formatRecipient, type RecipientSuggestion } from './recipient-suggestions';
+import {
+  candidateDismissKey,
+  evaluateSendChecks,
+  extractComposeAnalysis,
+  extractNamedRecipientCandidates,
+  getSessionDismissals,
+  isCandidateAlreadyCovered,
+  normalizeForRecipientMatch,
+  recordSessionDismissal,
+  SEND_CHECKS_DEBOUNCE_MS,
+} from './send-checks';
+import { SendChecksStrip } from './send-checks-strip';
 import { SendToast } from './send-toast';
 import { ScheduleMenu } from '../scheduled/schedule-menu';
 import { scheduledKey } from '../scheduled/scheduled';
@@ -137,6 +150,12 @@ export function ComposeSheet({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const windowRef = useRef<HTMLElement>(null);
   const toInputRef = useRef<HTMLInputElement>(null);
+  const subjectInputRef = useRef<HTMLInputElement>(null);
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
+  const scheduleOpenMenuRef = useRef<(() => void) | null>(null);
+  const checkStripRef = useRef<HTMLDivElement>(null);
+  const insertedShareURLsRef = useRef<Set<string>>(new Set());
   const titleID = useId();
   const bodyLabelID = useId();
   const accounts = useMailAccounts(userID).data;
@@ -573,7 +592,265 @@ export function ComposeSheet({
     }
   }, [update]);
 
-  const send = useCallback(async (deliverAt?: Date) => {
+  const sendChecksEnabled = prefs?.mail_send_checks_enabled ?? true;
+  const [dismissedChecks, setDismissedChecks] = useState<Set<string>>(() => getSessionDismissals(session.key));
+  const dismissedChecksRef = useRef(dismissedChecks);
+  dismissedChecksRef.current = dismissedChecks;
+  const [pausedSend, setPausedSend] = useState<null | { kind: 'send' } | { kind: 'schedule'; deliverAt: Date }>(null);
+  const pausedSendRef = useRef(pausedSend);
+  pausedSendRef.current = pausedSend;
+  const [pauseFocusTick, setPauseFocusTick] = useState(0);
+  const [debouncedBody, setDebouncedBody] = useState(() => ({
+    plain,
+    bodyHTML: fields.bodyHTML,
+    bodyText: fields.bodyText,
+  }));
+
+  useEffect(() => {
+    if (!sendChecksEnabled) {
+      setPausedSend(null);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedBody({ plain, bodyHTML: fields.bodyHTML, bodyText: fields.bodyText });
+    }, SEND_CHECKS_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sendChecksEnabled, plain, fields.bodyHTML, fields.bodyText]);
+
+  const draftEditResetInitialized = useRef(false);
+  useEffect(() => {
+    if (!draftEditResetInitialized.current) {
+      draftEditResetInitialized.current = true;
+      return;
+    }
+    setPausedSend(null);
+  }, [
+    fields.accountID,
+    fields.identityID,
+    fields.to,
+    fields.cc,
+    fields.bcc,
+    fields.subject,
+    fields.bodyHTML,
+    fields.bodyText,
+    fields.quoteHTML,
+    fields.attachments,
+    fields.inlineImages,
+    fields.plainText,
+    fields.calendarInvite,
+    uploads.length,
+  ]);
+
+  useEffect(() => {
+    if (pauseFocusTick === 0) return;
+    checkStripRef.current?.focus();
+  }, [pauseFocusTick]);
+
+  const existingRecipients = useMemo(
+    () => [...fields.to, ...fields.cc, ...fields.bcc],
+    [fields.to, fields.cc, fields.bcc],
+  );
+  const ownIdentitiesList = useMemo(() => identities ?? [], [identities]);
+
+  const debouncedAnalysis = useMemo(
+    () =>
+      sendChecksEnabled
+        ? extractComposeAnalysis({
+            plain: debouncedBody.plain,
+            bodyHTML: debouncedBody.bodyHTML,
+            bodyText: debouncedBody.bodyText,
+            insertedShareURLs: insertedShareURLsRef.current,
+          })
+        : { text: '', hasInlineImage: false, hasDriveShareLink: false },
+    [sendChecksEnabled, debouncedBody.plain, debouncedBody.bodyHTML, debouncedBody.bodyText],
+  );
+
+  const liveRecipientCandidates = useMemo(() => {
+    if (!sendChecksEnabled || !debouncedAnalysis.text) return [];
+    return extractNamedRecipientCandidates(debouncedAnalysis.text)
+      .filter(
+        (name) =>
+          !dismissedChecks.has(candidateDismissKey(name)) &&
+          !isCandidateAlreadyCovered(name, existingRecipients, ownIdentitiesList, ownName, account?.email),
+      )
+      .slice(0, 5);
+  }, [sendChecksEnabled, debouncedAnalysis.text, dismissedChecks, existingRecipients, ownIdentitiesList, ownName, account?.email]);
+
+  const recipientSuggestionQueries = useQueries({
+    queries: liveRecipientCandidates.map((candidateName) => ({
+      queryKey: ['mail', userID, 'recipient-suggestions', candidateName] as const,
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const page = requireData(
+          await apiClient.GET('/api/v1/mail/recipient-suggestions', {
+            params: { query: { q: candidateName, limit: 20 } },
+            signal,
+          }),
+        );
+        return page.items;
+      },
+      staleTime: 30_000,
+      retry: false,
+    })),
+  });
+
+  const liveSuggestionsByCandidate = useMemo(() => {
+    const map = new Map<string, readonly RecipientSuggestion[]>();
+    liveRecipientCandidates.forEach((name, idx) => {
+      const data = recipientSuggestionQueries[idx]?.data;
+      if (data !== undefined) {
+        map.set(normalizeForRecipientMatch(name), data);
+      }
+    });
+    return map;
+  }, [liveRecipientCandidates, recipientSuggestionQueries]);
+
+  const hasPendingUploads = useMemo(() => uploads.some((u) => !u.error), [uploads]);
+  const hasFilledCalendarInvite = useMemo(
+    () => current.calendarInvite !== null && hasFilledInviteDetails(current.calendarInvite, inviteBaselineRef.current),
+    [current.calendarInvite],
+  );
+  // Cheap raw-string gate before touching DOMParser so routine typing never
+  // reparses the body on every keystroke, while inserting an inline image or
+  // Drive Share Link still clears a live forgotten-attachment banner immediately.
+  const currentBodyAttachmentSatisfied = useMemo(() => {
+    if (!sendChecksEnabled) return false;
+    const hasShareURLHint = insertedShareURLsRef.current.size > 0;
+    if (plain) {
+      if (!hasShareURLHint && !/\/s\/[A-Za-z0-9_-]{4,}/u.test(fields.bodyText)) return false;
+    } else {
+      if (!hasShareURLHint && !/<img\b/iu.test(fields.bodyHTML) && !/\/s\/[A-Za-z0-9_-]{4,}/u.test(fields.bodyHTML)) {
+        return false;
+      }
+    }
+    const immediate = extractComposeAnalysis({
+      plain,
+      bodyHTML: fields.bodyHTML,
+      bodyText: fields.bodyText,
+      insertedShareURLs: insertedShareURLsRef.current,
+    });
+    return immediate.hasInlineImage || immediate.hasDriveShareLink;
+  }, [sendChecksEnabled, plain, fields.bodyHTML, fields.bodyText]);
+
+  const readCachedSuggestionsForText = useCallback(
+    (
+      text: string,
+      recipients: readonly string[],
+      dismissed: ReadonlySet<string>,
+      accountEmail?: string,
+    ): Map<string, readonly RecipientSuggestion[]> => {
+      const map = new Map<string, readonly RecipientSuggestion[]>();
+      const candidates = extractNamedRecipientCandidates(text)
+        .filter(
+          (name) =>
+            !dismissed.has(candidateDismissKey(name)) &&
+            !isCandidateAlreadyCovered(name, recipients, ownIdentitiesList, ownName, accountEmail),
+        )
+        .slice(0, 5);
+      for (const candidateName of candidates) {
+        const cached = queryClient.getQueryData<RecipientSuggestion[]>([
+          'mail',
+          userID,
+          'recipient-suggestions',
+          candidateName,
+        ]);
+        if (cached !== undefined) {
+          map.set(normalizeForRecipientMatch(candidateName), cached);
+        }
+      }
+      return map;
+    },
+    [ownIdentitiesList, ownName, queryClient, userID],
+  );
+
+  const visibleSendChecks = useMemo(() => {
+    if (!sendChecksEnabled) return [];
+    if (pausedSend) {
+      const immediate = extractComposeAnalysis({
+        plain,
+        bodyHTML: fields.bodyHTML,
+        bodyText: fields.bodyText,
+        insertedShareURLs: insertedShareURLsRef.current,
+      });
+      const suggestions = readCachedSuggestionsForText(
+        immediate.text,
+        existingRecipients,
+        dismissedChecks,
+        account?.email,
+      );
+      for (const [k, v] of liveSuggestionsByCandidate) {
+        if (!suggestions.has(k)) suggestions.set(k, v);
+      }
+      return evaluateSendChecks({
+        enabled: true,
+        phase: pausedSend.kind,
+        plain,
+        bodyHTML: fields.bodyHTML,
+        bodyText: fields.bodyText,
+        subject: fields.subject,
+        existingRecipients,
+        ownIdentities: ownIdentitiesList,
+        ownName,
+        accountEmail: account?.email,
+        hasRegularAttachments: fields.attachments.length > 0,
+        hasPendingUploads,
+        hasFilledCalendarInvite,
+        insertedShareURLs: insertedShareURLsRef.current,
+        suggestionsByCandidate: suggestions,
+        dismissedKeys: dismissedChecks,
+        deliverAt: pausedSend.kind === 'schedule' ? pausedSend.deliverAt : undefined,
+        zone,
+      });
+    }
+    return evaluateSendChecks({
+      enabled: true,
+      phase: 'live',
+      plain: debouncedBody.plain,
+      bodyHTML: debouncedBody.bodyHTML,
+      bodyText: debouncedBody.bodyText,
+      subject: fields.subject,
+      existingRecipients,
+      ownIdentities: ownIdentitiesList,
+      ownName,
+      accountEmail: account?.email,
+      hasRegularAttachments: fields.attachments.length > 0 || currentBodyAttachmentSatisfied,
+      hasPendingUploads,
+      hasFilledCalendarInvite,
+      insertedShareURLs: insertedShareURLsRef.current,
+      suggestionsByCandidate: liveSuggestionsByCandidate,
+      dismissedKeys: dismissedChecks,
+      zone,
+    });
+  }, [
+    account?.email,
+    currentBodyAttachmentSatisfied,
+    debouncedBody.bodyHTML,
+    debouncedBody.bodyText,
+    debouncedBody.plain,
+    dismissedChecks,
+    existingRecipients,
+    fields.attachments.length,
+    fields.bodyHTML,
+    fields.bodyText,
+    fields.subject,
+    hasFilledCalendarInvite,
+    hasPendingUploads,
+    liveSuggestionsByCandidate,
+    ownIdentitiesList,
+    ownName,
+    pausedSend,
+    plain,
+    readCachedSuggestionsForText,
+    sendChecksEnabled,
+    zone,
+  ]);
+
+  useEffect(() => {
+    if (pausedSend && visibleSendChecks.length === 0) {
+      setPausedSend(null);
+    }
+  }, [pausedSend, visibleSendChecks.length]);
+
+  const send = useCallback(async (deliverAt?: Date, bypassChecks = false) => {
     if (sendingNow.current || draft.state.kind === 'conflict') return;
     const message = latest.current;
     const recipients = [...message.to, ...message.cc, ...message.bcc];
@@ -600,6 +877,49 @@ export function ComposeSheet({
     } else if (recipients.length === 0) {
       return setStatus({ text: 'Add at least one recipient.', error: true });
     }
+    if (!bypassChecks && sendChecksEnabled) {
+      const phase = deliverAt ? 'schedule' : 'send';
+      const immediate = extractComposeAnalysis({
+        plain: plainRef.current,
+        bodyHTML: message.bodyHTML,
+        bodyText: message.bodyText,
+        insertedShareURLs: insertedShareURLsRef.current,
+      });
+      const checks = evaluateSendChecks({
+        enabled: true,
+        phase,
+        plain: plainRef.current,
+        bodyHTML: message.bodyHTML,
+        bodyText: message.bodyText,
+        subject: message.subject,
+        existingRecipients: recipients,
+        ownIdentities: ownIdentitiesList,
+        ownName,
+        accountEmail: account.email,
+        hasRegularAttachments: message.attachments.length > 0,
+        hasPendingUploads: false,
+        hasFilledCalendarInvite:
+          message.calendarInvite !== null &&
+          hasFilledInviteDetails(message.calendarInvite, inviteBaselineRef.current),
+        insertedShareURLs: insertedShareURLsRef.current,
+        suggestionsByCandidate: readCachedSuggestionsForText(
+          immediate.text,
+          recipients,
+          dismissedChecksRef.current,
+          account.email,
+        ),
+        dismissedKeys: dismissedChecksRef.current,
+        deliverAt,
+        zone,
+      });
+      if (checks.length > 0) {
+        setDebouncedBody({ plain: plainRef.current, bodyHTML: message.bodyHTML, bodyText: message.bodyText });
+        setPausedSend(deliverAt ? { kind: 'schedule', deliverAt } : { kind: 'send' });
+        setPauseFocusTick((tick) => tick + 1);
+        return;
+      }
+    }
+    setPausedSend(null);
     sendingNow.current = true;
     // Docked or inline, the sheet closes at once and the toast takes over; a
     // send the server never takes reopens the message from the toast.
@@ -677,11 +997,82 @@ export function ComposeSheet({
       sendingNow.current = false;
       if (!docked) setBusy(false);
     }
-  }, [account, accountNote, calendarsState, done, draft, localWritableCalendars, mode, queryClient, session, setSending, userID]);
+  }, [account, accountNote, calendarsState, done, draft, localWritableCalendars, mode, ownIdentitiesList, ownName, queryClient, readCachedSuggestionsForText, sendChecksEnabled, session, setSending, userID, zone]);
+
+  const handlePrimarySubmit = useCallback(() => {
+    const paused = pausedSendRef.current;
+    if (paused?.kind === 'schedule') {
+      if (paused.deliverAt.getTime() <= Date.now()) {
+        setPausedSend(null);
+        setStatus({ text: 'That scheduled time has passed. Pick another time.', error: true });
+        return;
+      }
+      void send(paused.deliverAt, true);
+      return;
+    }
+    if (paused?.kind === 'send') {
+      void send(undefined, true);
+      return;
+    }
+    void send();
+  }, [send]);
 
   const schedule = useCallback((deliverAt: Date) => {
     void send(deliverAt);
   }, [send]);
+
+  const restoreFocusAfterCheckRemoval = useCallback(() => {
+    requestAnimationFrame(() => {
+      const strip = checkStripRef.current;
+      if (strip?.isConnected) {
+        const nextControl = strip.querySelector<HTMLElement>('button:not(:disabled)');
+        (nextControl ?? strip).focus();
+        return;
+      }
+      sendButtonRef.current?.focus();
+    });
+  }, []);
+
+  const handleCheckAttachFile = useCallback(() => {
+    attachInputRef.current?.click();
+  }, []);
+
+  const handleCheckAddRecipientToCc = useCallback((match: RecipientSuggestion) => {
+    const formatted = formatRecipient(match);
+    setShowCc(true);
+    setFields((value) => {
+      const addr = match.address.toLowerCase();
+      if (value.cc.some((entry) => addressOf(entry).toLowerCase() === addr)) return value;
+      return { ...value, cc: [...value.cc, formatted] };
+    });
+    setStatus((value) => (value?.error ? null : value));
+    restoreFocusAfterCheckRemoval();
+  }, [restoreFocusAfterCheckRemoval]);
+
+  const handleCheckAddSubject = useCallback(() => {
+    setPausedSend(null);
+    if (!metaShown) setShowMeta(true);
+    requestAnimationFrame(() => subjectInputRef.current?.focus());
+  }, [metaShown]);
+
+  const handleCheckEditMessage = useCallback(() => {
+    setPausedSend(null);
+    if (plainRef.current) {
+      plainBodyRef.current?.getElement()?.focus();
+    } else {
+      editorRef.current?.commands.focus();
+    }
+  }, []);
+
+  const handleCheckPickAnotherTime = useCallback(() => {
+    setPausedSend(null);
+    requestAnimationFrame(() => scheduleOpenMenuRef.current?.());
+  }, []);
+
+  const handleCheckDismiss = useCallback((dismissKey: string) => {
+    setDismissedChecks(recordSessionDismissal(session.key, dismissKey));
+    restoreFocusAfterCheckRemoval();
+  }, [restoreFocusAfterCheckRemoval, session.key]);
 
   const close = useCallback(async () => {
     if (closingNow.current) return;
@@ -807,7 +1198,7 @@ export function ComposeSheet({
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      void send();
+      handlePrimarySubmit();
       return;
     }
     if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
@@ -941,6 +1332,7 @@ export function ComposeSheet({
 
   const insertShareLink = useCallback((link: ShareLink) => {
     if (!link.url) return;
+    insertedShareURLsRef.current.add(link.url);
     const displayName = link.label || link.item_name || link.url;
     if (plainRef.current) {
       const entry = displayName === link.url ? link.url : `${displayName} <${link.url}>`;
@@ -1124,7 +1516,7 @@ export function ComposeSheet({
       {showBcc && <RecipientField userID={userID} label="Bcc" values={fields.bcc} onChange={(bcc) => update({ bcc })} autoFocus={fields.bcc.length === 0} />}
       <div className="compose-field" hidden={!metaShown}>
         <label className="compose-field-label" htmlFor={`${titleID}-subject`}>Subject</label>
-        <input id={`${titleID}-subject`} className="compose-subject" type="text" value={fields.subject}
+        <input ref={subjectInputRef} id={`${titleID}-subject`} className="compose-subject" type="text" value={fields.subject}
           onChange={(event) => update({ subject: event.target.value })} />
       </div>
       <span id={bodyLabelID} className="sr-only">Message</span>
@@ -1177,13 +1569,13 @@ export function ComposeSheet({
           autoFocus={replyKind !== undefined && fields.to.length > 0}
           onChange={(bodyText) => update(latest.current.plainText === null && latest.current.bodyHTML !== ''
             ? { bodyText, bodyHTML: '' }
-            : { bodyText })} onSubmit={() => void send()} />
+            : { bodyText })} onSubmit={handlePrimarySubmit} />
       ) : (
         <ComposeEditor key={editorKey} initialHTML={fields.bodyHTML} labelledBy={bodyLabelID}
           autoFocus={replyKind !== undefined && fields.to.length > 0}
           onChange={(bodyHTML) => update(latest.current.plainText === null && latest.current.bodyText !== ''
             ? { bodyHTML, bodyText: '' }
-            : { bodyHTML })} onSubmit={() => void send()}
+            : { bodyHTML })} onSubmit={handlePrimarySubmit}
           onEscape={() => handleEscape(mode === 'inline' ? inlineRef.current : dialogRef.current)}
           onImages={addImages} onReady={(editor) => { editorRef.current = editor; }}
           inlineImages={fields.inlineImages}
@@ -1203,26 +1595,42 @@ export function ComposeSheet({
         regularEncodedBytes={regularEncodedBytes}
         inlineRawBytes={inlineRawBytes}
       />
+      <SendChecksStrip
+        checks={visibleSendChecks}
+        paused={pausedSend !== null}
+        zone={zone}
+        disabled={busy}
+        stripRef={checkStripRef}
+        onAttachFile={handleCheckAttachFile}
+        onAddRecipientToCc={handleCheckAddRecipientToCc}
+        onAddSubject={handleCheckAddSubject}
+        onEditMessage={handleCheckEditMessage}
+        onPickAnotherTime={handleCheckPickAnotherTime}
+        onDismiss={handleCheckDismiss}
+      />
       <footer className="compose-footer">
         <div className="compose-send-split">
           <button
+            ref={sendButtonRef}
             type="button"
             className="primary-button"
-            title={`Send (${/Mac|iPhone|iPad/u.test(navigator.platform) ? '⌘↵' : 'Ctrl+Enter'})`}
+            title={`${pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'} (${/Mac|iPhone|iPad/u.test(navigator.platform) ? '⌘↵' : 'Ctrl+Enter'})`}
             disabled={!account || busy || draft.state.kind === 'conflict'}
-            onClick={() => void send()}
+            data-send-anyway={pausedSend ? pausedSend.kind : undefined}
+            onClick={handlePrimarySubmit}
           >
-            Send
+            {pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'}
           </button>
           <ScheduleMenu
             variant="split"
             zone={zone}
             disabled={!account || busy || draft.state.kind === 'conflict'}
+            openMenuRef={scheduleOpenMenuRef}
             onSchedule={schedule}
           />
         </div>
         <div className="compose-attach-actions">
-          <AttachButton onFiles={addFiles} disabled={busy} />
+          <AttachButton onFiles={addFiles} disabled={busy} inputRef={attachInputRef} />
           <ComposeDriveActions
             userID={userID}
             disabled={busy}

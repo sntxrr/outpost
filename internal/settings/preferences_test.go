@@ -1187,3 +1187,73 @@ func TestMailInlineImageSizePreference(t *testing.T) {
 		})
 	}
 }
+
+func TestMailSendChecksEnabledPreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-send-checks")
+	legacy := env.createWorkspace(t, "legacy-send-checks")
+	boolPtr := func(b bool) *bool { return &b }
+
+	// Fresh workspace defaults to true.
+	defaults, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences defaults: %v", err)
+	}
+	if !defaults.MailSendChecksEnabled {
+		t.Fatalf("default MailSendChecksEnabled = false, want true")
+	}
+
+	// Legacy stored preferences document without mail_send_checks_enabled inherits true without bumping ETag.
+	env.saveRawPreferences(t, legacy.WorkspaceID, `{"mail_layout":"right_split","mail_undo_send_seconds":5}`, 7)
+	legacyPrefs, err := env.svc.Preferences(ctx, legacy.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !legacyPrefs.MailSendChecksEnabled {
+		t.Errorf("legacy MailSendChecksEnabled = false, want true")
+	}
+	if legacyPrefs.ETag != preferenceETag(7) {
+		t.Errorf("legacy ETag = %q, want %q", legacyPrefs.ETag, preferenceETag(7))
+	}
+
+	// Explicit false persists across reload and survives unrelated patches.
+	updated, err := env.svc.UpdatePreferences(ctx, alice, defaults.ETag, PreferencePatch{
+		MailSendChecksEnabled: boolPtr(false),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(false): %v", err)
+	}
+	if updated.MailSendChecksEnabled {
+		t.Fatalf("updated MailSendChecksEnabled = true, want false")
+	}
+	reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(reload false): %v", err)
+	}
+	if reloaded.MailSendChecksEnabled {
+		t.Fatalf("reloaded MailSendChecksEnabled = true, want false")
+	}
+	strPtr := func(s string) *string { return &s }
+	afterUnrelated, err := env.svc.UpdatePreferences(ctx, alice, reloaded.ETag, PreferencePatch{
+		Mode: strPtr("dark"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(unrelated): %v", err)
+	}
+	if afterUnrelated.MailSendChecksEnabled {
+		t.Fatalf("unrelated patch reverted MailSendChecksEnabled to true")
+	}
+
+	// Explicit true re-enables and persists.
+	reenabled, err := env.svc.UpdatePreferences(ctx, alice, afterUnrelated.ETag, PreferencePatch{
+		MailSendChecksEnabled: boolPtr(true),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(true): %v", err)
+	}
+	if !reenabled.MailSendChecksEnabled {
+		t.Fatalf("reenabled MailSendChecksEnabled = false, want true")
+	}
+}
