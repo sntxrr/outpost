@@ -93,16 +93,35 @@ export function AttachmentChips({ attachments, uploads, onRemove, onDismissUploa
 
 // The note under the chips once the message nears what the account's mail
 // server accepts, and the reason Send fails once it is over.
-export function SizeWarning({ messageBytes, limitBytes }: { messageBytes: number; limitBytes: number }) {
-  if (limitBytes <= 0 || messageBytes < limitBytes * nearLimitShare) return null;
-  const over = messageBytes > limitBytes;
+export function SizeWarning({
+  messageBytes,
+  limitBytes,
+  estimated = false,
+  regularEncodedBytes = 0,
+  inlineRawBytes = 0,
+}: {
+  messageBytes: number;
+  limitBytes: number;
+  estimated?: boolean;
+  regularEncodedBytes?: number;
+  inlineRawBytes?: number;
+}) {
+  if (limitBytes <= 0) return null;
+  const rawInlineLimit = limitBytes * 2;
+  const rawDraftBytes = regularEncodedBytes + inlineRawBytes;
+  const overRawCap = inlineRawBytes > 0 && rawDraftBytes > rawInlineLimit;
+  const over = messageBytes > limitBytes || overRawCap;
+  if (!over && messageBytes < limitBytes * nearLimitShare) return null;
+  const sizeLabel = estimated ? `about ${formatSize(messageBytes)}` : formatSize(messageBytes);
   return (
     <p className="compose-size-warning" data-over={over ? '' : undefined} role="status" data-testid="compose-size-warning">
       <TriangleAlert size={14} aria-hidden="true" />
       <span>
-        {over
-          ? `This message is ${formatSize(messageBytes)}, more than the ${formatSize(limitBytes)} this account's mail server accepts. Remove an attachment to send it.`
-          : `This message is ${formatSize(messageBytes)} of the ${formatSize(limitBytes)} this account's mail server accepts.`}
+        {overRawCap && messageBytes <= limitBytes
+          ? `This draft's files and full-size inline images total ${formatSize(rawDraftBytes)}, above the ${formatSize(rawInlineLimit)} draft cap for this account. Remove an image or attachment to send it.`
+          : over
+            ? `This message is ${sizeLabel}, more than the ${formatSize(limitBytes)} this account's mail server accepts. ${estimated ? 'Resize an inline image or remove an attachment to send it.' : 'Remove an attachment to send it.'}`
+            : `This message is ${sizeLabel} of the ${formatSize(limitBytes)} this account's mail server accepts.`}
       </span>
     </p>
   );

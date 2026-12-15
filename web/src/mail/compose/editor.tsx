@@ -1,6 +1,6 @@
 import { Placeholder } from '@tiptap/extensions';
 import { EditorContent, Extension, useEditor, useEditorState, type Editor } from '@tiptap/react';
-import { TextSelection } from '@tiptap/pm/state';
+import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import {
   Bold,
@@ -23,7 +23,9 @@ import { EmojiPickerPopover } from '../../components/emoji';
 import { IconButton } from '../../components/ui/icon-button';
 import type { MailSignature } from '../api';
 import { EMOJI_INSERT_META, FloatingEmojiShortcodeMenu, resolveEmojiPickerFinalFocus, useTipTapEmojiShortcode } from './compose-emoji';
-import { InlineImage } from './inline-image';
+import type { ComposeInlineImage } from './drafts';
+import { InlineImage, type InlineImageSizePreset } from './inline-image';
+import { InlineImageBar, selectedInlineImage, type InlineImageBarHandle } from './inline-image-bar';
 import { Signature } from './signature-node';
 
 const allowedLink = /^(?:https?:\/\/|mailto:)/iu;
@@ -51,7 +53,12 @@ function imageFiles(data: DataTransfer | null): File[] {
 // Rich text only: StarterKit carries the Markdown input rules the ticket asks
 // for (**bold**, "- ", "> ", "# ", backticks), so typing Markdown formats as
 // you go and there is no raw-source mode.
-function extensions(onSubmit: () => void, onEscape: () => boolean, emojiExtension: Extension) {
+function extensions(
+  onSubmit: () => void,
+  onEscape: (editor: Editor) => boolean,
+  onEnterImageToolbar: (editor: Editor) => boolean,
+  emojiExtension: Extension,
+) {
   return [
     messageFormatting(),
     InlineImage,
@@ -69,7 +76,9 @@ function extensions(onSubmit: () => void, onEscape: () => boolean, emojiExtensio
           onSubmit();
           return true;
         },
-        Escape: () => onEscape(),
+        Enter: ({ editor }) => onEnterImageToolbar(editor),
+        Tab: ({ editor }) => onEnterImageToolbar(editor),
+        Escape: ({ editor }) => onEscape(editor),
       }),
     }),
   ];
@@ -82,6 +91,8 @@ export function ComposeEditor({
   onEscape,
   onImages,
   onReady,
+  inlineImages,
+  onPickInlineImagePreset,
   labelledBy,
   autoFocus = false,
   toolbarTrailing,
@@ -94,6 +105,8 @@ export function ComposeEditor({
   // draft and puts it back in the body with insertInlineImage.
   onImages?: (files: File[]) => void;
   onReady?: (editor: Editor | null) => void;
+  inlineImages?: readonly ComposeInlineImage[];
+  onPickInlineImagePreset?: (preset: InlineImageSizePreset) => void;
   labelledBy: string;
   // A reply starts with the cursor in the body, above the quote.
   autoFocus?: boolean;
@@ -103,6 +116,7 @@ export function ComposeEditor({
   const onSubmitRef = useRef(onSubmit);
   const onEscapeRef = useRef(onEscape);
   const onImagesRef = useRef(onImages);
+  const imageBarRef = useRef<InlineImageBarHandle>(null);
   useEffect(() => {
     onChangeRef.current = onChange;
     onSubmitRef.current = onSubmit;
@@ -116,7 +130,25 @@ export function ComposeEditor({
   const editor = useEditor({
     extensions: extensions(
       () => onSubmitRef.current(),
-      () => onEscapeRef.current?.() ?? false,
+      (current) => {
+        const selected = selectedInlineImage(current);
+        if (selected) {
+          const node = current.state.doc.nodeAt(selected.pos);
+          if (node) {
+            const after = Math.min(selected.pos + node.nodeSize, current.state.doc.content.size);
+            const nextSelection = TextSelection.near(current.state.doc.resolve(after));
+            if (!nextSelection.eq(current.state.selection)) {
+              current.view.dispatch(current.state.tr.setSelection(nextSelection));
+              return true;
+            }
+          }
+        }
+        return onEscapeRef.current?.() ?? false;
+      },
+      (current) => {
+        if (!selectedInlineImage(current)) return false;
+        return imageBarRef.current?.focusToolbar() ?? false;
+      },
       emojiShortcode.extension,
     ),
     content: initialHTML,
@@ -129,6 +161,28 @@ export function ComposeEditor({
         'aria-multiline': 'true',
         'aria-labelledby': labelledBy,
         'data-testid': 'compose-body',
+      },
+      handleDOMEvents: {
+        click: (view, event) => {
+          if (event.button !== 0) return false;
+          const target = event.target;
+          if (!(target instanceof HTMLImageElement) || !target.classList.contains('compose-inline-image')) {
+            return false;
+          }
+          let foundPos: number | null = null;
+          view.state.doc.descendants((node, pos) => {
+            if (foundPos !== null) return false;
+            if (node.type.name === 'inlineImage' && view.nodeDOM(pos) === target) {
+              foundPos = pos;
+              return false;
+            }
+            return true;
+          });
+          if (foundPos === null) return false;
+          view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, foundPos)));
+          view.focus();
+          return true;
+        },
       },
       handlePaste: (_view, event) => {
         const files = imageFiles(event.clipboardData);
@@ -165,6 +219,12 @@ export function ComposeEditor({
   return (
     <div className="compose-editor">
       <EditorContent editor={editor} className="compose-editor-scroll" />
+      <InlineImageBar
+        editor={editor}
+        inlineImages={inlineImages ?? []}
+        onPickPreset={onPickInlineImagePreset}
+        barHandleRef={imageBarRef}
+      />
       <FloatingEmojiShortcodeMenu
         controller={emojiShortcode.controller}
         anchorRect={emojiShortcode.anchorRect}

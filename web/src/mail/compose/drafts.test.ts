@@ -461,4 +461,65 @@ describe('calendar_invite draft serialization and restoration', () => {
     };
     expect(fieldsFromDraft(withInvite).calendarInvite).toEqual(withInvite.calendar_invite);
   });
+
+  it('preserves inline image natural dimensions, content type, and animated flag in fieldsFromDraft', () => {
+    const draftWithImages: MailDraft = {
+      id: 'drf_img',
+      account_id: 'acc_1',
+      identity_id: '',
+      to: [],
+      cc: [],
+      bcc: [],
+      subject: 'Photos',
+      body_html: '<img src="/api/v1/mail/drafts/drf_img/attachments/att_1" width="480" alt="">',
+      quote_html: '',
+      source_message_id: '',
+      source_kind: '',
+      attachments: [
+        {
+          id: 'att_1',
+          filename: 'photo.jpg',
+          content_type: 'image/jpeg',
+          size_bytes: 250_000,
+          inline: true,
+          content_url: '/api/v1/mail/drafts/drf_img/attachments/att_1',
+          width: 1600,
+          height: 1200,
+          animated: false,
+        },
+        {
+          id: 'att_2',
+          filename: 'loop.gif',
+          content_type: 'image/gif',
+          size_bytes: 90_000,
+          inline: true,
+          content_url: '/api/v1/mail/drafts/drf_img/attachments/att_2',
+          width: 400,
+          height: 300,
+          animated: true,
+        },
+      ],
+      plain_text: false,
+      etag: '"drf_img-1"',
+      created_at: '2026-12-09T00:00:00Z',
+      updated_at: '2026-12-09T00:00:00Z',
+    };
+    expect(fieldsFromDraft(draftWithImages).inlineImages).toEqual([
+      {
+        url: '/api/v1/mail/drafts/drf_img/attachments/att_1',
+        sizeBytes: 250_000,
+        contentType: 'image/jpeg',
+        width: 1600,
+        height: 1200,
+      },
+      {
+        url: '/api/v1/mail/drafts/drf_img/attachments/att_2',
+        sizeBytes: 90_000,
+        contentType: 'image/gif',
+        width: 400,
+        height: 300,
+        animated: true,
+      },
+    ]);
+  });
 });

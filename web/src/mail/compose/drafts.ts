@@ -31,6 +31,10 @@ export interface ComposeAttachment {
 export interface ComposeInlineImage {
   url: string;
   sizeBytes: number;
+  contentType?: string;
+  width?: number;
+  height?: number;
+  animated?: boolean;
 }
 
 // What the sheet edits. Recipients are the chip strings the user typed:
@@ -94,8 +98,7 @@ export function fieldsFromDraft(draft: MailDraft): ComposeFields {
       ? { messageID: draft.source_message_id, kind: draft.source_kind }
       : null,
     attachments: (draft.attachments ?? []).filter((file) => !file.inline).map(attachmentFromDraft),
-    inlineImages: (draft.attachments ?? []).filter((file) => file.inline)
-      .map((file) => ({ url: file.content_url, sizeBytes: file.size_bytes })),
+    inlineImages: (draft.attachments ?? []).filter((file) => file.inline).map(inlineImageFromDraft),
     plainText: draft.plain_text,
     bodyText: draft.body_text ?? '',
     calendarInvite: draft.calendar_invite ? { ...draft.calendar_invite } : null,
@@ -109,6 +112,17 @@ export function attachmentFromDraft(file: MailDraftAttachment): ComposeAttachmen
   };
 }
 
+export function inlineImageFromDraft(file: MailDraftAttachment): ComposeInlineImage {
+  return {
+    url: file.content_url,
+    sizeBytes: file.size_bytes,
+    contentType: file.content_type,
+    ...(file.width && file.width > 0 ? { width: file.width } : {}),
+    ...(file.height && file.height > 0 ? { height: file.height } : {}),
+    ...(file.animated ? { animated: true } : {}),
+  };
+}
+
 // keptFiles is the sheet's copy trimmed to the files that still exist, for
 // keeping it over a newer stored one. A file removed elsewhere is gone for
 // good. When the draft itself is gone (`stored` is null), its uploads went
@@ -117,11 +131,15 @@ export function attachmentFromDraft(file: MailDraftAttachment): ComposeAttachmen
 export function keptFiles(fields: ComposeFields, stored: MailDraft | null): ComposeFields {
   if (stored) {
     const ids = new Set((stored.attachments ?? []).map((file) => file.id));
-    const urls = new Set((stored.attachments ?? []).map((file) => file.content_url));
+    const storedInlineByURL = new Map(
+      (stored.attachments ?? []).filter((file) => file.inline).map((file) => [file.content_url, inlineImageFromDraft(file)]),
+    );
     return {
       ...fields,
       attachments: fields.attachments.filter((file) => !file.id || ids.has(file.id)),
-      inlineImages: fields.inlineImages.filter((image) => urls.has(image.url)),
+      inlineImages: fields.inlineImages
+        .filter((image) => storedInlineByURL.has(image.url))
+        .map((image) => storedInlineByURL.get(image.url) ?? image),
     };
   }
   let bodyHTML = fields.bodyHTML;
