@@ -65,6 +65,7 @@ type Preferences struct {
 	MailMarkReadOnMove                  bool                       `json:"mail_mark_read_on_move" doc:"Mark unread messages as read when moving them to another folder."`
 	MailUndoSendSeconds                 int                        `json:"mail_undo_send_seconds" enum:"0,5,10,30" doc:"Undo Send hold duration in seconds (0, 5, 10, or 30)."`
 	MailInlineImageSize                 string                     `json:"mail_inline_image_size" enum:"small,medium,large,original" doc:"Last-used inline image display size preset in the Email composer."`
+	MailSendChecksEnabled               bool                       `json:"mail_send_checks_enabled" doc:"Check drafts in Email Compose for forgotten attachments, named missing recipients, empty subjects, and different-day relative dates."`
 	MailBadgeMode                       string                     `json:"mail_badge_mode" enum:"count,dot,off" doc:"Deprecated synced alias for badge_mode."`
 	MailTabTitleCount                   bool                       `json:"mail_tab_title_count" doc:"Show the Unified Inbox unread count in the browser tab title."`
 	MailDesktopNotifications            bool                       `json:"mail_desktop_notifications" doc:"Allow desktop Email notifications while an Outpost tab is open and browser permission is granted."`
@@ -125,6 +126,7 @@ type PreferencePatch struct {
 	MailMarkReadOnMove                  *bool                       `json:"mail_mark_read_on_move,omitempty"`
 	MailUndoSendSeconds                 *int                        `json:"mail_undo_send_seconds,omitempty" enum:"0,5,10,30"`
 	MailInlineImageSize                 *string                     `json:"mail_inline_image_size,omitempty" enum:"small,medium,large,original"`
+	MailSendChecksEnabled               *bool                       `json:"mail_send_checks_enabled,omitempty"`
 	MailBadgeMode                       *string                     `json:"mail_badge_mode,omitempty" enum:"count,dot,off" doc:"Deprecated synced alias for badge_mode."`
 	MailTabTitleCount                   *bool                       `json:"mail_tab_title_count,omitempty"`
 	MailDesktopNotifications            *bool                       `json:"mail_desktop_notifications,omitempty"`
@@ -176,6 +178,7 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 		MailMarkReadOnMove:          false,
 		MailUndoSendSeconds:         5,
 		MailInlineImageSize:         "large",
+		MailSendChecksEnabled:       true,
 		MailBadgeMode:               "dot",
 		TasksAutoArchive:            "2w",
 		TasksDefaultTimedReminder:   "at_time",
@@ -544,6 +547,9 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 			default:
 				return fmt.Errorf("%w: invalid Mail inline image size", ErrValidation)
 			}
+		}
+		if patch.MailSendChecksEnabled != nil {
+			prefs.MailSendChecksEnabled = *patch.MailSendChecksEnabled
 		}
 		if patch.MailTabTitleCount != nil {
 			prefs.MailTabTitleCount = *patch.MailTabTitleCount

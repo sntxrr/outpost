@@ -1,5 +1,5 @@
 import { CalendarClock, ChevronDown } from 'lucide-react';
-import { useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { DatePicker } from '../../components/ui/date-picker';
 import { TimeCombobox } from '../../components/ui/time-combobox';
 import { useDateTimePreferences } from '../../lib/date-time';
@@ -20,6 +20,7 @@ interface ScheduleMenuProps {
   /** The current scheduled time when rescheduling an existing entry. */
   currentDeliverAt?: string;
   disabled?: boolean;
+  openMenuRef?: RefObject<(() => void) | null>;
   onSchedule: (deliverAt: Date) => void;
 }
 
@@ -32,6 +33,7 @@ export function ScheduleMenu({
   zone,
   currentDeliverAt,
   disabled = false,
+  openMenuRef,
   onSchedule,
 }: ScheduleMenuProps) {
   const menuID = useId();
@@ -51,6 +53,7 @@ export function ScheduleMenu({
   const customTimeRef = useRef('');
   const customTimeValidRef = useRef(true);
   const enterOnOpen = useRef(false);
+  const submittedCustomRef = useRef(false);
 
   const items = () =>
     Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
@@ -69,6 +72,14 @@ export function ScheduleMenu({
     enterOnOpen.current = true;
     triggerRef.current?.click();
   };
+
+  useEffect(() => {
+    if (!openMenuRef) return undefined;
+    openMenuRef.current = openFromKeyboard;
+    return () => {
+      openMenuRef.current = null;
+    };
+  });
 
   const choose = (deliverAt: Date) => {
     close();
@@ -103,6 +114,7 @@ export function ScheduleMenu({
       setCustomError('Pick a time in the future.');
       return;
     }
+    submittedCustomRef.current = true;
     dialogRef.current?.close();
     onSchedule(deliverAt);
   };
@@ -229,7 +241,25 @@ export function ScheduleMenu({
         onKeyDown={(event) => {
           if (event.key === 'Escape') event.stopPropagation();
         }}
-        onClose={() => triggerRef.current?.focus()}
+        onClose={() => {
+          const submitted = submittedCustomRef.current;
+          submittedCustomRef.current = false;
+          if (!submitted || !isSplit) {
+            triggerRef.current?.focus();
+            return;
+          }
+          // If submitCustom triggered a hard validation error (leaving the composer
+          // open without pausing on Send checks), restore focus to the schedule trigger
+          // instead of letting dialog.close() drop focus on document.body.
+          queueMicrotask(() => {
+            if (
+              triggerRef.current?.isConnected &&
+              (!document.activeElement || document.activeElement === document.body)
+            ) {
+              triggerRef.current.focus();
+            }
+          });
+        }}
       >
         <form
           key={customSession}

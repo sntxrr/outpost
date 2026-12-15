@@ -11096,6 +11096,7 @@ export interface components {
             mail_mark_read_on_archive?: boolean;
             mail_mark_read_on_move?: boolean;
             mail_mark_read_on_trash?: boolean;
+            mail_send_checks_enabled?: boolean;
             /** @description Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes. */
             mail_startup_account_id?: string;
             mail_tab_title_count?: boolean;
@@ -11237,6 +11238,8 @@ export interface components {
             mail_mark_read_on_move: boolean;
             /** @description Mark unread messages as read when moving them to Trash. */
             mail_mark_read_on_trash: boolean;
+            /** @description Check drafts in Email Compose for forgotten attachments, named missing recipients, empty subjects, and different-day relative dates. */
+            mail_send_checks_enabled: boolean;
             /** @description Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes. */
             mail_startup_account_id?: string;
             /** @description Show the Unified Inbox unread count in the browser tab title. */

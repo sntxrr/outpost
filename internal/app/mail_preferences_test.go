@@ -39,6 +39,9 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		if prefs.MailInlineImageSize != "large" {
 			t.Errorf("MailInlineImageSize = %q, want large", prefs.MailInlineImageSize)
 		}
+		if !prefs.MailSendChecksEnabled {
+			t.Errorf("MailSendChecksEnabled = false, want true")
+		}
 		if prefs.BadgeMode != "dot" {
 			t.Errorf("BadgeMode = %q, want dot", prefs.BadgeMode)
 		}
@@ -98,6 +101,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"mail_mark_read_delay":       "immediate",
 		"mail_undo_send_seconds":     0,
 		"mail_inline_image_size":     "small",
+		"mail_send_checks_enabled":   false,
 		"mail_badge_mode":            "count",
 		"mail_tab_title_count":       true,
 		"mail_desktop_notifications": true,
@@ -114,6 +118,7 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		updated.MailMarkReadDelay != "immediate" ||
 		updated.MailUndoSendSeconds != 0 ||
 		updated.MailInlineImageSize != "small" ||
+		updated.MailSendChecksEnabled ||
 		updated.BadgeMode != "count" ||
 		updated.MailBadgeMode != "count" ||
 		updated.TasksBadgeMode != "count" ||

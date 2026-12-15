@@ -1,5 +1,5 @@
 import { File as FileIcon, FileImage, Paperclip, TriangleAlert, X } from 'lucide-react';
-import { useCallback, useId, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useId, useRef, useState, type DragEvent, type RefObject } from 'react';
 import { formatSize } from '../../drive/views';
 import type { ComposeAttachment } from './drafts';
 import './attachments.css';
@@ -129,9 +129,18 @@ export function SizeWarning({
 
 // The paperclip button. It opens the computer's file picker; the files
 // chosen go straight to the draft.
-export function AttachButton({ onFiles, disabled }: { onFiles: (files: File[]) => void; disabled?: boolean }) {
+export function AttachButton({
+  onFiles,
+  disabled,
+  inputRef,
+}: {
+  onFiles: (files: File[]) => void;
+  disabled?: boolean;
+  inputRef?: RefObject<HTMLInputElement | null>;
+}) {
   const inputID = useId();
-  const input = useRef<HTMLInputElement>(null);
+  const localInput = useRef<HTMLInputElement>(null);
+  const input = inputRef ?? localInput;
   return (
     <>
       <input ref={input} id={inputID} type="file" multiple hidden data-testid="compose-attach-input"

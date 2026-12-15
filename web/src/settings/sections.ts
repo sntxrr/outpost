@@ -50,7 +50,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
   {
     label: 'Apps',
     sections: [
-      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe'] },
+      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks'] },
       { id: 'calendar', label: 'Calendar', icon: CalendarDays, to: '/settings/calendar',
         keywords: ['default calendar', 'birthdays', 'tasks', 'caldav', 'invites', 'invitations', 'auto-apply', 'import', 'ics', 'webcal', 'preferences'] },
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
@@ -85,6 +85,13 @@ export const settingsControls: SettingsControl[] = [
   { id: 'mail-rules', label: 'Rules', section: 'mail', hash: 'mail-rules', keywords: ['rules', 'mail rules', 'filters', 'auto-file', 'inbox rules', 'mailing list'] },
   { id: 'startup-inbox', label: 'Startup inbox', section: 'mail', hash: 'startup-inbox', keywords: ['startup inbox', 'default inbox', 'default from', 'from address', 'all inboxes'] },
   { id: 'undo-send', label: 'Undo send', section: 'mail', hash: 'undo-send', keywords: ['undo send', 'send delay', 'unsend'] },
+  {
+    id: 'mail-send-checks',
+    label: 'Send checks',
+    section: 'mail',
+    hash: 'mail-send-checks',
+    keywords: ['send checks', 'pre-send', 'guardrails', 'attachment', 'forgotten attachment', 'missing recipient', 'empty subject', 'schedule send', 'compose'],
+  },
   { id: 'mark-read-on-filing', label: 'Mark as read when filing', section: 'mail', hash: 'mark-read-on-filing', keywords: ['mark as read', 'mark read', 'unread', 'filing', 'trash', 'archive', 'move'] },
   { id: 'remote-images', label: 'Senders whose images always load', section: 'mail', hash: 'remote-images', keywords: ['images', 'remote content', 'pictures', 'senders', 'senders and lists'] },
   { id: 'unsubscribed-lists', label: 'Unsubscribed lists', section: 'mail', hash: 'unsubscribed-lists', keywords: ['unsubscribe', 'unsubscribed', 'mailing lists', 'newsletters', 'resubscribe', 'senders', 'senders and lists'] },

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { holdDraftKeeperDiscard, markDraftKeeperDiscarded } from './autosave';
 import { fieldsFromDraft, getDraft, type ComposeAttachment, type ComposeInlineImage, type DraftRef, type MailDraft, type MailDraftCalendarInvite } from './drafts';
+import { clearAllSessionDismissals, clearSessionDismissals } from './send-check-dismissals';
 
 export type ComposeView = 'docked' | 'minimized' | 'expanded';
 
@@ -202,6 +203,10 @@ export const useCompose = create<ComposeState>((set, get) => ({
       resolvedPlacement === 'docked' && seed.reply?.threadID
         ? { ...seed, reply: { ...seed.reply, threadID: '' } }
         : seed;
+    const currentSession = get().session;
+    if (currentSession) {
+      clearSessionDismissals(currentSession.key);
+    }
     set({
       session: { key: ++nextKey, seed: resolvedSeed, placement: resolvedPlacement },
       view: 'docked',
@@ -244,6 +249,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
     const matchedMessage = openMessageID !== null && Boolean(messageIDs?.includes(openMessageID));
     if (!matchedDraft && !matchedMessage) return;
     markDraftKeeperDiscarded(session.key);
+    clearSessionDismissals(session.key);
     set({
       session: null,
       view: 'docked',
@@ -256,19 +262,23 @@ export const useCompose = create<ComposeState>((set, get) => ({
   },
   close: (key) => {
     if (get().session?.key === key) {
+      clearSessionDismissals(key);
       set({ session: null, view: 'docked', activeDraftID: null, hasDraft: false, hasUnsavedChanges: false, flush: null });
     }
   },
-  reset: () => set({
-    session: null,
-    view: 'docked',
-    activeDraftID: null,
-    hasDraft: false,
-    hasUnsavedChanges: false,
-    flush: null,
-    capture: null,
-    sending: null,
-  }),
+  reset: () => {
+    clearAllSessionDismissals();
+    set({
+      session: null,
+      view: 'docked',
+      activeDraftID: null,
+      hasDraft: false,
+      hasUnsavedChanges: false,
+      flush: null,
+      capture: null,
+      sending: null,
+    });
+  },
   setView: (view) => set({ view }),
   setFlush: (flush) => set({ flush }),
   setCapture: (capture) => set({ capture }),
