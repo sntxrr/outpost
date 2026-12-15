@@ -3957,6 +3957,34 @@ export interface paths {
         patch: operations["updateMyMCPToken"];
         trace?: never;
     };
+    "/api/v1/me/notifications/dismissals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List dismissed Notification Bell and reminder items
+         * @description Returns the authenticated User's persisted Notification Bell and reminder dismissals scoped to their Workspace.
+         */
+        get: operations["listMyNotificationDismissals"];
+        /**
+         * Dismiss one or more Notification Bell or reminder items
+         * @description Idempotently upserts dismissals with revision and optional OS notification_tag, rejects non-dismissible admin:insecure-http, and emits item.changed events across open devices.
+         */
+        put: operations["upsertMyNotificationDismissals"];
+        post?: never;
+        /**
+         * Restore dismissed Notification Bell items
+         * @description Deletes the named Notification Bell dismissal item_ids for the authenticated User's Workspace so Restore dismissed only restores active Bell notices without resurrecting old Calendar or Task reminders.
+         */
+        delete: operations["deleteMyNotificationDismissals"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/oidc": {
         parameters: {
             query?: never;
@@ -7805,6 +7833,10 @@ export interface components {
              */
             threshold_bytes: number;
         };
+        DeleteNotificationDismissalsInputBody: {
+            /** @description Dismissed Notification Bell item IDs to restore. */
+            item_ids: string[] | null;
+        };
         Detail: {
             address?: components["schemas"]["Address"];
             /** @enum {string} */
@@ -10435,6 +10467,31 @@ export interface components {
             /** @enum {string} */
             location: "note_folder" | "same_folder" | "custom";
         };
+        NotificationDismissal: {
+            /**
+             * Format: date-time
+             * @description Timestamp when the item was dismissed (UTC RFC 3339).
+             */
+            dismissed_at: string;
+            /** @description Stable Notification Bell or reminder item identifier. */
+            item_id: string;
+            /** @description Optional OS/service worker notification tag closed across devices. */
+            notification_tag?: string;
+            /** @description Item revision token at dismissal time; changing revision resurfaces the item. */
+            revision: string;
+        };
+        NotificationDismissalInput: {
+            /** @description Stable Notification Bell or reminder item identifier. */
+            item_id: string;
+            /** @description Optional OS/service worker notification tag closed across devices. */
+            notification_tag?: string;
+            /** @description Item revision token at dismissal time. */
+            revision: string;
+        };
+        NotificationDismissalsOutputBody: {
+            /** @description Persisted Notification Bell and reminder dismissals for the authenticated User. */
+            items: components["schemas"]["NotificationDismissal"][];
+        };
         OAuthApplicationChoice: {
             id: string;
             name: string;
@@ -11250,6 +11307,8 @@ export interface components {
         PushNotificationDetail: {
             body: string;
             id: string;
+            /** @description True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared. */
+            resolved?: boolean;
             /** @description Stable notification tag for deduplication. */
             tag: string;
             /** @description Conversation/message ID, event ID, or task ID opened on click. */
@@ -11259,6 +11318,8 @@ export interface components {
             type: "mail" | "calendar_reminder" | "task_reminder";
             /** @description App-relative URL to open or focus when the notification is clicked. */
             url: string;
+            /** @description Authenticated User identifier owning this notification. */
+            user_id?: string;
         };
         ReauthorizeSyncConnectionRequest: {
             password: string;
@@ -13505,6 +13566,10 @@ export interface components {
             title?: string;
             /** @description Whole-list replacement of Waiting On blockers; omit to leave unchanged, pass an empty array to clear. */
             waiting_on?: components["schemas"]["TaskWaitingOnInput"][] | null;
+        };
+        UpsertNotificationDismissalsInputBody: {
+            /** @description Notification dismissals to upsert idempotently. */
+            items: components["schemas"]["NotificationDismissalInput"][] | null;
         };
         UserMCPCredential: {
             allowed_identity_ids: string[];
@@ -38439,6 +38504,119 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMyNotificationDismissals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDismissalsOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    upsertMyNotificationDismissals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertNotificationDismissalsInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDismissalsOutputBody"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteMyNotificationDismissals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteNotificationDismissalsInputBody"];
+            };
+        };
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
