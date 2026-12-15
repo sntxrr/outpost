@@ -318,6 +318,8 @@ test.describe('Admin Settings -> AI', () => {
     let cancelledJobID: string | null = null;
     let downloadActive = false;
 
+    let closed = false;
+
     await page.route('**/api/v1/admin/ai/embeddings', async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       let response;
@@ -325,11 +327,11 @@ test.describe('Admin Settings -> AI', () => {
       try {
         response = await route.fetch();
         body = await response.json();
-      } catch {
-        // Ignore in-flight poll cancellations during page close or query teardown.
-        return;
+      } catch (err) {
+        if (closed || page.isClosed()) return;
+        throw err;
       }
-      if (page.isClosed()) return;
+      if (closed || page.isClosed()) return;
       if (downloadActive) {
         body.status.download = {
           job_id: 'job_e2e_gemma_1',
@@ -341,8 +343,9 @@ test.describe('Admin Settings -> AI', () => {
       }
       try {
         await route.fulfill({ response, json: body });
-      } catch {
-        // Ignore if the request/page closed while fulfilling.
+      } catch (err) {
+        if (closed || page.isClosed()) return;
+        throw err;
       }
     });
 
@@ -413,6 +416,7 @@ test.describe('Admin Settings -> AI', () => {
       // before tearing down the page and its route interceptors.
       await expect(progress).toHaveCount(0);
     } finally {
+      closed = true;
       await page.unrouteAll({ behavior: 'ignoreErrors' });
     }
   });
