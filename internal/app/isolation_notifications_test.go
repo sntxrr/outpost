@@ -197,25 +197,33 @@ func TestNotificationDismissalsWorkspaceIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("Alice task reminder notification_tag = %q, want %q", byID[`task-reminder:["tsk_1","2027-03-10T10:00:00Z"]`].NotificationTag, taskTag)
 	}
 
-	// Revision resurface: when an item's revision changes ("warning" -> "exceeded"), the stored
-	// revision no longer matches; re-upserting with the new revision updates idempotently in place.
-	if byID["storage:workspace"].Revision == "exceeded" {
-		t.Fatal("expected storage:workspace revision to differ from escalated revision so it resurfaces")
-	}
-	upsertNotificationDismissalsHTTP(t, f.ti, f.aliceCookie, []settings.NotificationDismissalInput{
+	// Revision update replaces the stored revision in place (still one row for storage:workspace)
+	// and emits an upsert SSE signal.
+	updated := upsertNotificationDismissalsHTTP(t, f.ti, f.aliceCookie, []settings.NotificationDismissalInput{
 		{ItemID: "storage:workspace", Revision: "exceeded"},
 	})
+	if len(updated) != 1 || updated[0].Revision != "exceeded" {
+		t.Fatalf("expected updated storage:workspace revision=exceeded, got %+v", updated)
+	}
 	revEv := readWorkspaceEvent(t, aliceStream)
 	if revEv.Pillar != "notifications" || revEv.ResourceID != "storage:workspace" || revEv.Op != "upsert" {
 		t.Fatalf("expected Alice upsert SSE event on revision update, got %+v", revEv)
 	}
-	// Calling PUT again with the exact same revision succeeds idempotently without duplicating rows.
-	upsertNotificationDismissalsHTTP(t, f.ti, f.aliceCookie, []settings.NotificationDismissalInput{
+
+	// Re-upserting the exact same revision and tag is a true idempotent no-op:
+	// dismissed_at is preserved and no redundant item.changed SSE event is emitted.
+	reupserted := upsertNotificationDismissalsHTTP(t, f.ti, f.aliceCookie, []settings.NotificationDismissalInput{
 		{ItemID: "storage:workspace", Revision: "exceeded"},
 	})
-	_ = readWorkspaceEvent(t, aliceStream)
+	if len(reupserted) != 1 || !reupserted[0].DismissedAt.Equal(updated[0].DismissedAt) {
+		t.Fatalf("expected idempotent re-PUT to preserve dismissed_at (%v), got %+v", updated[0].DismissedAt, reupserted)
+	}
+	if afterReupsert := listNotificationDismissalsHTTP(t, f.ti, f.aliceCookie); len(afterReupsert) != 3 {
+		t.Fatalf("expected 3 total dismissal rows after idempotent re-PUT, got %+v", afterReupsert)
+	}
 
 	// DELETE accepts item_ids[] so Restore dismissed restores Bell notices without touching reminders.
+	// The next SSE event on Alice's stream must be this delete (proving the no-op re-PUT emitted nothing).
 	deleteNotificationDismissalsHTTP(t, f.ti, f.aliceCookie, []string{"storage:workspace"})
 	delEv := readWorkspaceEvent(t, aliceStream)
 	if delEv.Pillar != "notifications" || delEv.ResourceType != "notification_dismissal" || delEv.ResourceID != "storage:workspace" || delEv.Op != "delete" {
@@ -245,5 +253,24 @@ func TestNotificationDismissalsWorkspaceIsolationAndLifecycle(t *testing.T) {
 	}
 	if remainingAliceRows != 0 {
 		t.Fatalf("expected ON DELETE CASCADE to remove Alice's dismissals, got %d rows", remainingAliceRows)
+	}
+
+	// Deleting a Workspace directly also cascades its notification_dismissals rows.
+	upsertNotificationDismissalsHTTP(t, f.ti, f.bobCookie, []settings.NotificationDismissalInput{
+		{ItemID: "storage:workspace", Revision: "warning"},
+	})
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM workspaces WHERE id = ?`, f.bob.WorkspaceID); err != nil {
+		t.Fatalf("delete bob workspace: %v", err)
+	}
+	var remainingBobRows int
+	if err := f.ti.DB.Reader().QueryRowContext(
+		t.Context(),
+		`SELECT COUNT(*) FROM notification_dismissals WHERE workspace_id = ?`,
+		f.bob.WorkspaceID,
+	).Scan(&remainingBobRows); err != nil {
+		t.Fatalf("count remaining notification_dismissals after workspace delete: %v", err)
+	}
+	if remainingBobRows != 0 {
+		t.Fatalf("expected ON DELETE CASCADE on workspaces(id) to remove Bob's dismissals, got %d rows", remainingBobRows)
 	}
 }

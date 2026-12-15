@@ -1,4 +1,4 @@
-import { queryOptions, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { apiClient } from '../api/client';
 import { useCapabilities } from '../api/queries';
@@ -20,7 +20,14 @@ const serverPushTriggers: Record<WebPushPillar, boolean> = {
 };
 
 const openNotificationTargets = new Map<string, number>();
-const trackedTabNotifications = new Map<string, Set<Notification>>();
+
+interface TrackedTabNotification {
+  notification: Notification;
+  userID?: string;
+  shownAt: number;
+}
+
+const trackedTabNotifications = new Map<string, Set<TrackedTabNotification>>();
 
 /** Builds the service worker notification tag matching `/api/v1/push/notifications/{id}` for a Mail message. */
 export function mailNotificationTag(messageID: string | null | undefined): string | null {
@@ -88,7 +95,11 @@ export function parseOSNotificationTag(tag: string | null | undefined): ParsedOS
 }
 
 /** Tracks an in-tab Web Notification under its tag so cross-device dismiss/resolve can close it. */
-export function trackTabNotification(tag: string | null | undefined, notification: Notification): () => void {
+export function trackTabNotification(
+  tag: string | null | undefined,
+  notification: Notification,
+  userID?: string,
+): () => void {
   const key = tag?.trim();
   if (!key) return () => {};
   let bucket = trackedTabNotifications.get(key);
@@ -96,14 +107,15 @@ export function trackTabNotification(tag: string | null | undefined, notificatio
     bucket = new Set();
     trackedTabNotifications.set(key, bucket);
   }
-  bucket.add(notification);
+  const entry: TrackedTabNotification = { notification, userID, shownAt: Date.now() };
+  bucket.add(entry);
   let released = false;
   const release = () => {
     if (released) return;
     released = true;
     const current = trackedTabNotifications.get(key);
     if (!current) return;
-    current.delete(notification);
+    current.delete(entry);
     if (current.size === 0) trackedTabNotifications.delete(key);
   };
   const prevOnClose = notification.onclose;
@@ -114,21 +126,23 @@ export function trackTabNotification(tag: string | null | undefined, notificatio
   return release;
 }
 
-/** Closes any active in-tab Web Notifications matching `tags`. */
-export function closeTabNotifications(tags: Iterable<string | null | undefined>): void {
+/** Closes any active in-tab Web Notifications matching `tags` (scoped to `userID` when provided). */
+export function closeTabNotifications(tags: Iterable<string | null | undefined>, userID?: string): void {
   for (const raw of tags) {
     const tag = raw?.trim();
     if (!tag) continue;
     const bucket = trackedTabNotifications.get(tag);
     if (!bucket) continue;
-    trackedTabNotifications.delete(tag);
-    for (const n of [...bucket]) {
+    for (const entry of [...bucket]) {
+      if (userID && entry.userID && entry.userID !== userID) continue;
+      bucket.delete(entry);
       try {
-        n.close();
+        entry.notification.close();
       } catch {
         // Ignore close errors on already-closed notifications.
       }
     }
+    if (bucket.size === 0) trackedTabNotifications.delete(tag);
   }
 }
 
@@ -138,7 +152,10 @@ export function closeTabNotifications(tags: Iterable<string | null | undefined>)
  * reminder toast or receives a cross-device dismissal/resolution so the User
  * never sees stale or duplicate OS notifications.
  */
-export async function closeServiceWorkerNotifications(tags: Iterable<string | null | undefined>): Promise<void> {
+export async function closeServiceWorkerNotifications(
+  tags: Iterable<string | null | undefined>,
+  userID?: string,
+): Promise<void> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
   const uniqueTags = new Set<string>();
   for (const tag of tags) {
@@ -152,6 +169,8 @@ export async function closeServiceWorkerNotifications(tags: Iterable<string | nu
     await Promise.all([...uniqueTags].map(async (tag) => {
       const notifications = await registration.getNotifications({ tag });
       for (const n of notifications) {
+        const ownerID = readNotificationUserID(n);
+        if (userID && ownerID && ownerID !== userID) continue;
         n.close();
       }
     }));
@@ -161,11 +180,14 @@ export async function closeServiceWorkerNotifications(tags: Iterable<string | nu
 }
 
 /** Closes both tracked in-tab notifications and service worker notifications matching `tags`. */
-export async function closeNotificationsByTags(tags: Iterable<string | null | undefined>): Promise<void> {
+export async function closeNotificationsByTags(
+  tags: Iterable<string | null | undefined>,
+  userID?: string,
+): Promise<void> {
   const list = [...tags].map((t) => t?.trim()).filter((t): t is string => Boolean(t));
   if (list.length === 0) return;
-  closeTabNotifications(list);
-  await closeServiceWorkerNotifications(list);
+  closeTabNotifications(list, userID);
+  await closeServiceWorkerNotifications(list, userID);
 }
 
 /** Lists all currently open notifications owned by the active Outpost service worker. */
@@ -183,151 +205,163 @@ export async function listActiveServiceWorkerNotifications(): Promise<Notificati
 export type OSSweepKind = 'mail' | 'calendar' | 'task';
 
 export interface SweepStaleOSNotificationsOptions {
-  queryClient: QueryClient;
   userID: string;
-  dismissedTags: ReadonlySet<string>;
+  /** Maps dismissed `notification_tag` -> latest dismissal timestamp in epoch ms. */
+  dismissedAtByTag: ReadonlyMap<string, number>;
   kinds?: readonly OSSweepKind[];
 }
 
+function readNotificationData(n: Notification): Record<string, unknown> | null {
+  const raw = (n as { data?: unknown }).data;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+function readNotificationUserID(n: Notification): string {
+  const data = readNotificationData(n);
+  return typeof data?.user_id === 'string' ? data.user_id.trim() : '';
+}
+
+function readNotificationShownAt(n: Notification, fallbackShownAt?: number): number | null {
+  const data = readNotificationData(n);
+  if (typeof data?.shown_at === 'number' && Number.isFinite(data.shown_at) && data.shown_at > 0) {
+    return data.shown_at;
+  }
+  const ts = (n as { timestamp?: unknown }).timestamp;
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    return ts;
+  }
+  if (typeof fallbackShownAt === 'number' && Number.isFinite(fallbackShownAt) && fallbackShownAt > 0) {
+    return fallbackShownAt;
+  }
+  return null;
+}
+
+interface SweepCandidate {
+  notification: Notification;
+  tag: string;
+  shownAt: number | null;
+  tabEntry?: TrackedTabNotification;
+}
+
 /**
- * Inspects open service worker and in-tab OS notifications and closes any that
- * have been dismissed on another device or whose underlying Mail message,
- * Calendar event, or Task has already been resolved. Makes zero network calls
- * when no active OS notifications are open.
+ * Inspects open service worker and in-tab OS notifications belonging to `userID`
+ * and closes any that were dismissed AFTER being shown or whose underlying
+ * Mail message, Calendar event, or Task is already resolved. Uses the
+ * side-effect-free `/api/v1/push/notifications/{id}` endpoint (never fetching
+ * IMAP bodies or touching blobs) and makes zero network calls when no OS
+ * notifications are open.
  */
 export async function sweepStaleOSNotifications({
-  queryClient,
   userID,
-  dismissedTags,
+  dismissedAtByTag,
   kinds,
 }: SweepStaleOSNotificationsOptions): Promise<void> {
   const swNotifications = await listActiveServiceWorkerNotifications();
-  const byTag = new Map<string, Notification[]>();
-  const add = (tag: string | undefined, n: Notification) => {
-    const trimmed = tag?.trim();
-    if (!trimmed) return;
-    const bucket = byTag.get(trimmed);
-    if (bucket) bucket.push(n);
-    else byTag.set(trimmed, [n]);
+  const byTag = new Map<string, SweepCandidate[]>();
+  const add = (candidate: SweepCandidate) => {
+    const bucket = byTag.get(candidate.tag);
+    if (bucket) bucket.push(candidate);
+    else byTag.set(candidate.tag, [candidate]);
   };
-  for (const n of swNotifications) add(n.tag, n);
+
+  for (const n of swNotifications) {
+    const tag = n.tag?.trim();
+    if (!tag) continue;
+    const ownerID = readNotificationUserID(n);
+    if (ownerID && ownerID !== userID) continue;
+    add({ notification: n, tag, shownAt: readNotificationShownAt(n) });
+  }
   for (const [tag, bucket] of trackedTabNotifications) {
-    for (const n of bucket) add(tag, n);
+    for (const entry of bucket) {
+      if (entry.userID && entry.userID !== userID) continue;
+      add({
+        notification: entry.notification,
+        tag,
+        shownAt: readNotificationShownAt(entry.notification, entry.shownAt),
+        tabEntry: entry,
+      });
+    }
   }
   if (byTag.size === 0) return;
 
-  const closeTag = (tag: string) => {
-    const list = byTag.get(tag);
-    if (!list) return;
-    byTag.delete(tag);
-    for (const n of list) {
-      try {
-        n.close();
-      } catch {
-        // Ignore close errors.
+  const closeCandidate = (c: SweepCandidate) => {
+    try {
+      c.notification.close();
+    } catch {
+      // Ignore close errors.
+    }
+    if (c.tabEntry) {
+      const bucket = trackedTabNotifications.get(c.tag);
+      if (bucket) {
+        bucket.delete(c.tabEntry);
+        if (bucket.size === 0) trackedTabNotifications.delete(c.tag);
       }
     }
-    trackedTabNotifications.delete(tag);
   };
 
-  // 1. Immediately close any OS notification whose tag is in server dismissals.
-  for (const tag of [...byTag.keys()]) {
-    if (dismissedTags.has(tag)) {
-      closeTag(tag);
+  // 1. Close OS notifications dismissed AFTER they were shown so an older
+  //    dismissal row never silently hides a newer alarm or rescheduled task.
+  for (const [tag, candidates] of [...byTag]) {
+    const dismissedAt = dismissedAtByTag.get(tag);
+    if (dismissedAt === undefined) continue;
+    const remaining: SweepCandidate[] = [];
+    for (const c of candidates) {
+      if (c.shownAt === null || dismissedAt >= c.shownAt) {
+        closeCandidate(c);
+      } else {
+        remaining.push(c);
+      }
     }
+    if (remaining.length === 0) byTag.delete(tag);
+    else byTag.set(tag, remaining);
   }
   if (byTag.size === 0) return;
 
   const allowKind = (k: OSSweepKind) => !kinds || kinds.includes(k);
-  const mailChecks = new Map<string, string[]>();
-  const taskChecks = new Map<string, string[]>();
-  const calendarChecks = new Map<string, string[]>();
+  const checks = new Map<string, { type: 'mail' | 'calendar_reminder' | 'task_reminder'; id: string; occurrence?: string; tags: string[] }>();
 
   for (const tag of byTag.keys()) {
     const parsed = parseOSNotificationTag(tag);
     if (!parsed) continue;
     if (parsed.kind === 'mail' && allowKind('mail')) {
-      const tags = mailChecks.get(parsed.id) ?? [];
-      tags.push(tag);
-      mailChecks.set(parsed.id, tags);
+      const key = `mail:${parsed.id}`;
+      const existing = checks.get(key);
+      if (existing) existing.tags.push(tag);
+      else checks.set(key, { type: 'mail', id: parsed.id, tags: [tag] });
     } else if (parsed.kind === 'task' && allowKind('task')) {
-      const tags = taskChecks.get(parsed.id) ?? [];
-      tags.push(tag);
-      taskChecks.set(parsed.id, tags);
+      const key = `task_reminder:${parsed.id}`;
+      const existing = checks.get(key);
+      if (existing) existing.tags.push(tag);
+      else checks.set(key, { type: 'task_reminder', id: parsed.id, tags: [tag] });
     } else if (parsed.kind === 'calendar' && allowKind('calendar')) {
-      const tags = calendarChecks.get(parsed.eventID) ?? [];
-      tags.push(tag);
-      calendarChecks.set(parsed.eventID, tags);
+      const key = `calendar_reminder:${parsed.eventID}:${parsed.occurrence ?? ''}`;
+      const existing = checks.get(key);
+      if (existing) existing.tags.push(tag);
+      else checks.set(key, { type: 'calendar_reminder', id: parsed.eventID, occurrence: parsed.occurrence, tags: [tag] });
     }
   }
 
-  const cachedFolders = queryClient.getQueryData<readonly components['schemas']['MailFolderResource'][]>(['mail', userID, 'folders']);
-  const folderRoles = cachedFolders ? new Map(cachedFolders.map((f) => [f.id, f.role])) : null;
-
   const jobs: Promise<void>[] = [];
-
-  for (const [msgID, tags] of mailChecks) {
+  for (const check of checks.values()) {
     jobs.push((async () => {
       try {
-        const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
-          params: { path: { id: msgID } },
+        const res = await apiClient.GET('/api/v1/push/notifications/{id}', {
+          params: {
+            path: { id: check.id },
+            query: {
+              type: check.type,
+              ...(check.occurrence ? { occurrence: check.occurrence } : {}),
+            },
+          },
         });
-        if (res.response.status === 404) {
-          for (const tag of tags) closeTag(tag);
-          return;
-        }
-        if (!res.data) return;
-        const folderRole = folderRoles?.get(res.data.folder_id);
-        const movedOutOfInbox = folderRole !== undefined && folderRole !== 'inbox';
-        if (res.data.is_read || Boolean(res.data.snoozed_until) || movedOutOfInbox) {
-          for (const tag of tags) closeTag(tag);
-        }
-      } catch {
-        // Keep notification open on transient network failures.
-      }
-    })());
-  }
-
-  for (const [taskID, tags] of taskChecks) {
-    jobs.push((async () => {
-      try {
-        const res = await apiClient.GET('/api/v1/tasks/{id}', {
-          params: { path: { id: taskID } },
-        });
-        if (res.response.status === 404) {
-          for (const tag of tags) closeTag(tag);
-          return;
-        }
-        if (!res.data) return;
-        const resolved = Boolean(res.data.completed_at)
-          || Boolean(res.data.archived_at)
-          || Boolean(res.data.deleted_at)
-          || !res.data.due_date
-          || !res.data.reminder
-          || res.data.reminder.kind === 'none';
-        if (resolved) {
-          for (const tag of tags) closeTag(tag);
-        }
-      } catch {
-        // Keep notification open on transient network failures.
-      }
-    })());
-  }
-
-  for (const [eventID, tags] of calendarChecks) {
-    jobs.push((async () => {
-      try {
-        const res = await apiClient.GET('/api/v1/calendar/events/{id}', {
-          params: { path: { id: eventID } },
-        });
-        if (res.response.status === 404) {
-          for (const tag of tags) closeTag(tag);
-          return;
-        }
-        if (!res.data) return;
-        const noAlarms = (!res.data.alarm_offsets || res.data.alarm_offsets.length === 0) && !res.data.other_alarms;
-        if (noAlarms) {
-          for (const tag of tags) closeTag(tag);
+        if (res.response.status === 404 || res.data?.resolved === true) {
+          for (const tag of check.tags) {
+            const candidates = byTag.get(tag);
+            if (!candidates) continue;
+            byTag.delete(tag);
+            for (const c of candidates) closeCandidate(c);
+          }
         }
       } catch {
         // Keep notification open on transient network failures.

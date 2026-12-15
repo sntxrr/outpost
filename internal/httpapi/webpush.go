@@ -74,6 +74,8 @@ type PushNotificationDetail struct {
 	Body     string `json:"body"`
 	URL      string `json:"url" doc:"App-relative URL to open or focus when the notification is clicked."`
 	Tag      string `json:"tag" doc:"Stable notification tag for deduplication."`
+	UserID   string `json:"user_id,omitempty" doc:"Authenticated User identifier owning this notification."`
+	Resolved bool   `json:"resolved,omitempty" doc:"True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared."`
 }
 
 type getPushNotificationDetailOutput struct {
@@ -247,6 +249,23 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 		if body == "" {
 			body = "(no subject)"
 		}
+		resolved := msg.IsRead != 0 || msg.IsDraft != 0
+		if !resolved && msg.FolderID != "" {
+			if folder, ferr := store.Queries().GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
+				WorkspaceID: p.WorkspaceID,
+				ID:          msg.FolderID,
+			}); ferr == nil && folder.Role != "inbox" {
+				resolved = true
+			}
+		}
+		if !resolved && msg.ThreadID != "" {
+			if _, serr := store.Queries().GetMailSnoozeByThread(ctx, sqlcgen.GetMailSnoozeByThreadParams{
+				WorkspaceID: p.WorkspaceID,
+				ThreadID:    msg.ThreadID,
+			}); serr == nil {
+				resolved = true
+			}
+		}
 		return PushNotificationDetail{
 			Type:     webpush.EventTypeMail,
 			ID:       msg.ID,
@@ -255,6 +274,8 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 			Body:     body,
 			URL:      "/mail?message=" + url.QueryEscape(targetID),
 			Tag:      "outpost-mail-" + msg.ID,
+			UserID:   p.UserID,
+			Resolved: resolved,
 		}, nil
 
 	case id.IsValid(id.PrefixEvent, resourceID):
@@ -332,6 +353,8 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 			Body:     "Calendar reminder",
 			URL:      "/calendar?" + q.Encode(),
 			Tag:      tag,
+			UserID:   p.UserID,
+			Resolved: !strings.Contains(ev.Ical, "BEGIN:VALARM"),
 		}, nil
 
 	case id.IsValid(id.PrefixTask, resourceID):
@@ -353,6 +376,8 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 			title = "Untitled task"
 		}
 		ref := tasks.FormatRef(task.TaskNumber)
+		resolved := task.CompletedAt.Valid || task.ArchivedAt.Valid || task.DeletedAt.Valid ||
+			!task.DueDate.Valid || task.ReminderKind == "" || task.ReminderKind == "none"
 		return PushNotificationDetail{
 			Type:     webpush.EventTypeTaskReminder,
 			ID:       task.ID,
@@ -361,6 +386,8 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 			Body:     "Task reminder",
 			URL:      "/tasks/" + ref,
 			Tag:      "outpost-task-" + task.ID,
+			UserID:   p.UserID,
+			Resolved: resolved,
 		}, nil
 
 	default:

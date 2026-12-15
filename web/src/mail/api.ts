@@ -232,9 +232,9 @@ export function useMailMessage(userID: string, messageID: string | null) {
   useReportOpenNotificationTarget(query.data?.thread_id);
   useEffect(() => {
     if (messageID) {
-      void closeNotificationsByTags([mailNotificationTag(messageID)]);
+      void closeNotificationsByTags([mailNotificationTag(messageID)], userID);
     }
-  }, [messageID]);
+  }, [messageID, userID]);
   return query;
 }
 

@@ -11261,6 +11261,8 @@ export interface components {
         PushNotificationDetail: {
             body: string;
             id: string;
+            /** @description True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared. */
+            resolved?: boolean;
             /** @description Stable notification tag for deduplication. */
             tag: string;
             /** @description Conversation/message ID, event ID, or task ID opened on click. */
@@ -11270,6 +11272,8 @@ export interface components {
             type: "mail" | "calendar_reminder" | "task_reminder";
             /** @description App-relative URL to open or focus when the notification is clicked. */
             url: string;
+            /** @description Authenticated User identifier owning this notification. */
+            user_id?: string;
         };
         ReauthorizeSyncConnectionRequest: {
             password: string;

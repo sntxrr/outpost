@@ -15481,6 +15481,10 @@
           "id": {
             "type": "string"
           },
+          "resolved": {
+            "description": "True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared.",
+            "type": "boolean"
+          },
           "tag": {
             "description": "Stable notification tag for deduplication.",
             "type": "string"
@@ -15502,6 +15506,10 @@
           },
           "url": {
             "description": "App-relative URL to open or focus when the notification is clicked.",
+            "type": "string"
+          },
+          "user_id": {
+            "description": "Authenticated User identifier owning this notification.",
             "type": "string"
           }
         },

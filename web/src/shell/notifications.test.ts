@@ -20,6 +20,7 @@ import {
   isNotificationDismissible,
   publishTaskNotifications,
   readTaskNotificationsSnapshot,
+  staleDismissedIDsForLoadedSources,
   type NotificationItem,
   type TaskNotificationNotice,
 } from './notifications';
@@ -571,5 +572,26 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     expect(highestNotificationTone([sampleItems[3]!])).toBe('info');
     expect(highestNotificationTone([sampleItems[3]!, sampleItems[1]!])).toBe('warn');
     expect(highestNotificationTone(sampleItems)).toBe('error');
+  });
+
+  it('identifies stale Bell dismissals for loaded sources whose alerts cleared while preserving reminders and unloaded sources', () => {
+    const dismissed = {
+      'storage:workspace': 'warning',
+      'mail:acc_old': 'error:offline',
+      'calendar:["evt_1","","2027-03-10T09:45:00Z"]': '1804671900000',
+      'task-reminder:["tsk_1","2027-03-10T10:00:00Z"]': '1804672800000',
+    };
+    // Storage cleared (empty active items) -> only storage:workspace is stale; mail & reminders stay untouched.
+    expect(staleDismissedIDsForLoadedSources(dismissed, ['storage:workspace'], [])).toEqual(['storage:workspace']);
+    // When storage:workspace is still active at revision 'warning', nothing is stale.
+    expect(staleDismissedIDsForLoadedSources(dismissed, ['storage:workspace'], [sampleItems[1]!])).toEqual([]);
+    // When storage:workspace escalates to 'exceeded', the old 'warning' dismissal is stale.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissed,
+        ['storage:workspace'],
+        [{ ...sampleItems[1]!, revision: 'exceeded' }],
+      ),
+    ).toEqual(['storage:workspace']);
   });
 });

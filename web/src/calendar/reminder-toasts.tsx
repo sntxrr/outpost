@@ -36,7 +36,7 @@ const maxCatchUp = 60 * 60_000;
 
 const emptyReminders: readonly CalendarReminderEntry[] = [];
 const activeRemindersByUser = new Map<string, readonly CalendarReminderEntry[]>();
-const dismissHandlersByUser = new Map<string, (key: string) => void>();
+const clearLocalHandlersByUser = new Map<string, (key: string) => void>();
 const reminderListeners = new Set<() => void>();
 
 export function calendarReminderDismissalID(key: string): string {
@@ -59,9 +59,12 @@ export function useUnacknowledgedCalendarReminders(userID: string): readonly Cal
   );
 }
 
-/** Dismisses a Calendar reminder from both the live toast tray and the Notification Bell. */
-export function dismissCalendarReminder(userID: string, key: string) {
-  const handler = dismissHandlersByUser.get(userID);
+/**
+ * Clears a Calendar reminder from the local live toast tray and Bell snapshot
+ * immediately (persistence is handled by `upsertNotificationDismissals`).
+ */
+export function clearCalendarReminderLocal(userID: string, key: string) {
+  const handler = clearLocalHandlersByUser.get(userID);
   if (handler) {
     handler(key);
     return;
@@ -69,7 +72,7 @@ export function dismissCalendarReminder(userID: string, key: string) {
   const current = activeRemindersByUser.get(userID) ?? emptyReminders;
   const target = current.find((entry) => entry.key === key);
   if (target) {
-    void closeNotificationsByTags([calendarNotificationTag(target.reminder.event_id, target.reminder.recurrence_id)]);
+    void closeNotificationsByTags([calendarNotificationTag(target.reminder.event_id, target.reminder.recurrence_id)], userID);
   }
   publishActiveReminders(userID, current.filter((entry) => entry.key !== key));
 }
@@ -82,10 +85,10 @@ function title(reminder: Reminder) {
   return reminder.summary || 'Untitled event';
 }
 
-// Per-tab reload catch-up only (stores key -> due timestamp; never stores dismissals).
+// Per-browser reload & new-tab catch-up only (stores key -> due timestamp; never stores dismissals).
 function readSeenReminders(key: string): Map<string, number> {
   try {
-    const parsed: unknown = JSON.parse(sessionStorage.getItem(key) ?? '[]');
+    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
     if (!Array.isArray(parsed)) return new Map();
     const out = new Map<string, number>();
     for (const entry of parsed) {
@@ -101,10 +104,10 @@ function readSeenReminders(key: string): Map<string, number> {
 
 function writeSeenReminders(key: string, seen: Map<string, number>) {
   try {
-    if (seen.size === 0) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, JSON.stringify([...seen]));
+    if (seen.size === 0) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify([...seen]));
   } catch {
-    // In-memory state is still available when sessionStorage is disabled.
+    // In-memory state is still available when localStorage is disabled.
   }
 }
 
@@ -136,7 +139,7 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
   const notifications = useRef(new Map<string, Notification>());
 
   const dismissalsQuery = useQuery(notificationDismissalsQuery(userID));
-  const dismissalsReady = !dismissalsQuery.isPending;
+  const dismissalsReady = dismissalsQuery.data !== undefined;
   const dismissedMap = useMemo(
     () => dismissalsToRevisionMap(dismissalsQuery.data),
     [dismissalsQuery.data],
@@ -177,9 +180,8 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
     },
   });
 
-  const dismiss = useCallback((key: string, restoreFocus = false) => {
+  const clearLocal = useCallback((key: string, restoreFocus = false) => {
     const target = activeRef.current.find((toast) => toast.key === key);
-    const due = target?.due ?? seen.get(key);
     const tag = target ? calendarNotificationTag(target.reminder.event_id, target.reminder.recurrence_id) : null;
     if (seen.delete(key)) {
       writeSeenReminders(seenStorageKey, seen);
@@ -194,14 +196,7 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
     notifications.current.get(key)?.close();
     notifications.current.delete(key);
     if (tag) {
-      void closeNotificationsByTags([tag]);
-    }
-    if (due !== undefined) {
-      void upsertNotificationDismissals(queryClient, userID, [{
-        item_id: calendarReminderDismissalID(key),
-        revision: String(due),
-        ...(tag ? { notification_tag: tag } : {}),
-      }]);
+      void closeNotificationsByTags([tag], userID);
     }
     if (restoreFocus) {
       requestAnimationFrame(() => {
@@ -210,14 +205,27 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
         (next ?? (previous?.isConnected ? previous : document.getElementById('workspace-main')))?.focus();
       });
     }
-  }, [queryClient, seen, seenStorageKey, userID]);
+    return { target, tag };
+  }, [seen, seenStorageKey, userID]);
+
+  const dismiss = useCallback((key: string, restoreFocus = false) => {
+    const due = activeRef.current.find((toast) => toast.key === key)?.due ?? seen.get(key);
+    const { tag } = clearLocal(key, restoreFocus);
+    if (due !== undefined) {
+      void upsertNotificationDismissals(queryClient, userID, [{
+        item_id: calendarReminderDismissalID(key),
+        revision: String(due),
+        ...(tag ? { notification_tag: tag } : {}),
+      }]);
+    }
+  }, [clearLocal, queryClient, seen, userID]);
 
   useEffect(() => {
-    dismissHandlersByUser.set(userID, (key) => dismiss(key));
+    clearLocalHandlersByUser.set(userID, (key) => { clearLocal(key); });
     return () => {
-      dismissHandlersByUser.delete(userID);
+      clearLocalHandlersByUser.delete(userID);
     };
-  }, [userID, dismiss]);
+  }, [userID, clearLocal]);
 
   useEffect(() => {
     publishActiveReminders(userID, active);
@@ -263,9 +271,9 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
       setActive(kept);
     }
     if (tagsToClose.length > 0) {
-      void closeNotificationsByTags(tagsToClose);
+      void closeNotificationsByTags(tagsToClose, userID);
     }
-  }, [dismissalsReady, dismissedMap, seen, seenStorageKey]);
+  }, [dismissalsReady, dismissedMap, seen, seenStorageKey, userID]);
 
   useEffect(() => {
     if (!data || !dismissalsReady) return;
@@ -321,7 +329,7 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
         if (seen.delete(existing.key)) seenChanged = true;
         notifications.current.get(existing.key)?.close();
         notifications.current.delete(existing.key);
-        void closeNotificationsByTags([calendarNotificationTag(existing.reminder.event_id, existing.reminder.recurrence_id)]);
+        void closeNotificationsByTags([calendarNotificationTag(existing.reminder.event_id, existing.reminder.recurrence_id)], userID);
         activeChanged = true;
         continue;
       }
@@ -363,7 +371,7 @@ export function CalendarReminderToasts({ userID, timezone, desktop }: {
           tag: tag ?? undefined,
         });
         notification.onclose = () => notifications.current.delete(key);
-        trackTabNotification(tag, notification);
+        trackTabNotification(tag, notification, userID);
         notification.onclick = (event) => {
           event.preventDefault();
           window.focus();

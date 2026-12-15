@@ -2,6 +2,8 @@ package settings
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -119,6 +121,23 @@ func (s *Service) UpsertNotificationDismissals(
 		}
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		for _, in := range deduped {
+			existing, getErr := q.GetNotificationDismissal(ctx, sqlcgen.GetNotificationDismissalParams{
+				UserID:      p.UserID,
+				WorkspaceID: p.WorkspaceID,
+				ItemID:      in.ItemID,
+			})
+			if getErr == nil && existing.Revision == in.Revision && existing.NotificationTag == in.NotificationTag {
+				item, err := notificationDismissalFromRow(existing)
+				if err != nil {
+					return err
+				}
+				results = append(results, item)
+				continue
+			}
+			if getErr != nil && !errors.Is(getErr, sql.ErrNoRows) {
+				return fmt.Errorf("settings: get notification dismissal: %w", getErr)
+			}
+
 			row, err := q.UpsertNotificationDismissal(ctx, sqlcgen.UpsertNotificationDismissalParams{
 				UserID:          p.UserID,
 				WorkspaceID:     p.WorkspaceID,

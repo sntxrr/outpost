@@ -6,7 +6,7 @@
  * `/api/v1/me/notifications/dismissals`.
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useInstanceUsage, warningCounts } from '../admin/storage-queries';
 import { apiClient } from '../api/client';
 import { instanceQuery, useCapabilities } from '../api/queries';
@@ -14,12 +14,12 @@ import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import {
   calendarReminderTarget,
-  dismissCalendarReminder,
+  clearCalendarReminderLocal,
   useUnacknowledgedCalendarReminders,
   type CalendarReminderEntry,
 } from '../calendar/reminder-toasts';
 import {
-  dismissTaskReminder,
+  clearTaskReminderLocal,
   useUnacknowledgedTaskReminders,
   type TaskReminderEntry,
 } from '../tasks/reminder-toasts';
@@ -467,6 +467,32 @@ export function buildNotificationDismissalInputs(
   return out;
 }
 
+/**
+ * Returns dismissed item IDs belonging to loaded non-reminder Bell sources
+ * whose alert cleared or changed revision, so a future recurrence with the
+ * same revision surfaces again cleanly.
+ */
+export function staleDismissedIDsForLoadedSources(
+  dismissed: Readonly<Record<string, string>>,
+  loadedPrefixes: readonly string[],
+  currentItems: readonly NotificationItem[],
+): string[] {
+  if (loadedPrefixes.length === 0) return [];
+  const activeByID = new Map<string, string>();
+  for (const item of currentItems) {
+    if (!isNotificationDismissible(item)) continue;
+    activeByID.set(item.id, item.revision);
+  }
+  const stale: string[] = [];
+  for (const [id, rev] of Object.entries(dismissed)) {
+    const ownedByLoaded = loadedPrefixes.some((prefix) => id === prefix || id.startsWith(prefix));
+    if (ownedByLoaded && activeByID.get(id) !== rev) {
+      stale.push(id);
+    }
+  }
+  return stale;
+}
+
 function useOptionalMailAccounts(userID: string, enabled: boolean) {
   return useQuery({
     queryKey: mailAccountsKey(userID),
@@ -522,11 +548,16 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const taskReminders = useUnacknowledgedTaskReminders(userID);
   const taskNotices = useTaskNotificationsSnapshot(userID);
   const dismissalsQuery = useQuery(notificationDismissalsQuery(userID));
-  const dismissalsReady = !dismissalsQuery.isPending;
+  const dismissalsReady = dismissalsQuery.data !== undefined;
   const dismissed = useMemo(
     () => dismissalsToRevisionMap(dismissalsQuery.data),
     [dismissalsQuery.data],
   );
+  const prunedKeysRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    prunedKeysRef.current.clear();
+  }, [userID]);
 
   const allItems = useMemo(() => [
     ...buildMailApprovalNotifications(mailOutbox.data),
@@ -550,6 +581,40 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     adminStorage.data,
     instance.data,
   ]);
+
+  const loadedPrefixes = useMemo(() => {
+    const prefixes: string[] = [...taskNotices.loadedPrefixes];
+    if (workspaceStorage.isSuccess) prefixes.push('storage:workspace');
+    if (isAdmin && adminStorage.isSuccess) prefixes.push('storage:admin');
+    if (isAdmin && instance.isSuccess) prefixes.push('admin:insecure-http');
+    if (mailAccounts.isSuccess) prefixes.push('mail:');
+    if (mailOutbox.isSuccess) prefixes.push('mail-approval:');
+    if (syncConnections.isSuccess) prefixes.push('sync:');
+    return prefixes;
+  }, [
+    taskNotices.loadedPrefixes,
+    workspaceStorage.isSuccess,
+    isAdmin,
+    adminStorage.isSuccess,
+    instance.isSuccess,
+    mailAccounts.isSuccess,
+    mailOutbox.isSuccess,
+    syncConnections.isSuccess,
+  ]);
+
+  useEffect(() => {
+    if (!dismissalsQuery.isSuccess) return;
+    const stale = staleDismissedIDsForLoadedSources(dismissed, loadedPrefixes, allItems);
+    const toPrune = stale.filter((id) => {
+      const token = `${id}\0${dismissed[id] ?? ''}`;
+      if (prunedKeysRef.current.has(token)) return false;
+      prunedKeysRef.current.add(token);
+      return true;
+    });
+    if (toPrune.length > 0) {
+      void deleteNotificationDismissals(queryClient, userID, toPrune);
+    }
+  }, [allItems, dismissed, dismissalsQuery.isSuccess, loadedPrefixes, queryClient, userID]);
 
   const { active, dismissedCount, restorableIDs } = useMemo(() => {
     if (!dismissalsReady) {
@@ -578,18 +643,20 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     dismiss: (item: NotificationItem) => {
       if (!isNotificationDismissible(item)) return;
       if (item.calendarReminderKey) {
-        dismissCalendarReminder(userID, item.calendarReminderKey);
-        return;
-      }
-      if (item.taskReminderKey) {
-        dismissTaskReminder(userID, item.taskReminderKey);
-        return;
+        clearCalendarReminderLocal(userID, item.calendarReminderKey);
+      } else if (item.taskReminderKey) {
+        clearTaskReminderLocal(userID, item.taskReminderKey);
       }
       void upsertNotificationDismissals(queryClient, userID, buildNotificationDismissalInputs([item]));
     },
     dismissAll: () => {
       const inputs = buildNotificationDismissalInputs(active);
       if (inputs.length === 0) return;
+      for (const item of active) {
+        if (!isNotificationDismissible(item)) continue;
+        if (item.calendarReminderKey) clearCalendarReminderLocal(userID, item.calendarReminderKey);
+        else if (item.taskReminderKey) clearTaskReminderLocal(userID, item.taskReminderKey);
+      }
       void upsertNotificationDismissals(queryClient, userID, inputs);
     },
     restoreDismissed: () => {

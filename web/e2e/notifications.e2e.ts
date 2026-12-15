@@ -438,9 +438,25 @@ test('syncs Bell and reminder dismissals live across devices, keeps Restore dism
     await expect(tray2).toBeHidden();
     await expect(pop2.getByTestId(`notification-calendar-${event.id}`)).toHaveCount(0);
 
-    // Dismiss storage warning again on Device 1, then escalate storage to exceeded -> resurfaces on Device 2!
+    // Dismiss storage warning again on Device 1, clear storage back to normal (pruning the stale dismissal),
+    // then return to warning -> resurfaces automatically; then escalate to exceeded -> also resurfaces!
     await pop1.getByRole('button', { name: 'Dismiss Approaching storage threshold' }).click();
     await expect(pop2.getByTestId('notification-workspace-storage')).toHaveCount(0, { timeout: 10_000 });
+
+    await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(100_000, 'a'));
+    await device2.reload();
+    await expect.poll(async () => {
+      const resp = await context.request.get(origin + '/api/v1/me/notifications/dismissals');
+      const body = await resp.json() as { items: Array<{ item_id: string }> };
+      return body.items.some((item) => item.item_id === 'storage:workspace');
+    }).toBe(false);
+
+    await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(900_000, 'a'));
+    await device2.reload();
+    await bell2.click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toContainText('approaching your storage threshold', { timeout: 10_000 });
+    await pop2.getByRole('button', { name: 'Dismiss Approaching storage threshold' }).click();
+    await expect(pop2.getByTestId('notification-workspace-storage')).toHaveCount(0);
 
     await writeFile(join(userRoot, 'Files', 'archive.bin'), Buffer.alloc(1_050_000, 'a'));
     await device2.reload();

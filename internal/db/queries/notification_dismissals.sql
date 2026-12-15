@@ -4,6 +4,11 @@ FROM notification_dismissals
 WHERE user_id = ? AND workspace_id = ?
 ORDER BY dismissed_at DESC, item_id ASC;
 
+-- name: GetNotificationDismissal :one
+SELECT user_id, workspace_id, item_id, revision, notification_tag, dismissed_at
+FROM notification_dismissals
+WHERE user_id = ? AND workspace_id = ? AND item_id = ?;
+
 -- name: UpsertNotificationDismissal :one
 INSERT INTO notification_dismissals (
     user_id,

@@ -41,6 +41,32 @@ func (q *Queries) DeleteNotificationDismissalsBefore(ctx context.Context, dismis
 	return result.RowsAffected()
 }
 
+const getNotificationDismissal = `-- name: GetNotificationDismissal :one
+SELECT user_id, workspace_id, item_id, revision, notification_tag, dismissed_at
+FROM notification_dismissals
+WHERE user_id = ? AND workspace_id = ? AND item_id = ?
+`
+
+type GetNotificationDismissalParams struct {
+	UserID      string `json:"user_id"`
+	WorkspaceID string `json:"workspace_id"`
+	ItemID      string `json:"item_id"`
+}
+
+func (q *Queries) GetNotificationDismissal(ctx context.Context, arg GetNotificationDismissalParams) (NotificationDismissal, error) {
+	row := q.db.QueryRowContext(ctx, getNotificationDismissal, arg.UserID, arg.WorkspaceID, arg.ItemID)
+	var i NotificationDismissal
+	err := row.Scan(
+		&i.UserID,
+		&i.WorkspaceID,
+		&i.ItemID,
+		&i.Revision,
+		&i.NotificationTag,
+		&i.DismissedAt,
+	)
+	return i, err
+}
+
 const listNotificationDismissals = `-- name: ListNotificationDismissals :many
 SELECT user_id, workspace_id, item_id, revision, notification_tag, dismissed_at
 FROM notification_dismissals

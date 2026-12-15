@@ -176,12 +176,12 @@ function useNewMailNotifications({
         // When every message is in one conversation, the click opens it.
         const targets = new Set(fresh.map(target));
         const only = targets.size === 1 ? [...targets][0] : undefined;
-        showNotification(`${count} new messages`, 'New mail in All Inboxes', `outpost-mail-${runUserID}-batch`, () => open(only));
+        showNotification(`${count} new messages`, 'New mail in All Inboxes', `outpost-mail-${runUserID}-batch`, () => open(only), runUserID);
         return;
       }
       for (const m of fresh.reverse()) {
         const targetID = target(m);
-        showNotification(senderName(m), m.subject || '(no subject)', `outpost-mail-${m.id}`, () => open(targetID));
+        showNotification(senderName(m), m.subject || '(no subject)', `outpost-mail-${m.id}`, () => open(targetID), runUserID);
       }
     });
   }, [enabled, ready, revision, scope, userID, navigate]);
@@ -191,10 +191,10 @@ function senderName(m: MailMessageSummary): string {
   return m.from?.name || m.from?.address || 'New message';
 }
 
-function showNotification(title: string, body: string, tag: string, onOpen: () => void) {
+function showNotification(title: string, body: string, tag: string, onOpen: () => void, userID: string) {
   try {
     const notification = new Notification(title, { body, icon: NOTIFICATION_ICON_URL, tag });
-    trackTabNotification(tag, notification);
+    trackTabNotification(tag, notification, userID);
     notification.onclick = (event) => {
       event.preventDefault();
       notification.close();
