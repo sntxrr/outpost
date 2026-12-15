@@ -581,6 +581,20 @@ func (i *Instance) storeConfig(cfg *config.Config) {
 func (i *Instance) applyConfig(cfg *config.Config) {
 	prev := i.Config()
 	i.storeConfig(cfg)
+	if prev != nil && cfg != nil {
+		if h := i.MCP(); h != nil {
+			prevProv := prev.MCPProvenance()
+			nextProv := cfg.MCPProvenance()
+			if !cfg.MCP.Enabled && prev.MCP.Enabled {
+				h.DisconnectAll()
+			} else if prev.MCP.MaxTier != cfg.MCP.MaxTier ||
+				prev.MCP.AllowMailSend != cfg.MCP.AllowMailSend ||
+				prevProv.MaxTier.Locked != nextProv.MaxTier.Locked ||
+				prevProv.AllowMailSend.Locked != nextProv.AllowMailSend.Locked {
+				h.NotifyAllToolsChanged()
+			}
+		}
+	}
 	if prev != nil && cfg != nil &&
 		prev.AI.Embeddings == cfg.AI.Embeddings &&
 		prev.AIEmbeddingsModelPath() == cfg.AIEmbeddingsModelPath() {
@@ -877,6 +891,14 @@ func (i *Instance) Argon2Params() Argon2Params { return i.argon2 }
 // Handler returns the root HTTP handler for the Instance.
 func (i *Instance) Handler() http.Handler { return i.router.Handler }
 
+// MCP returns the Instance's built-in MCP Streamable HTTP handler.
+func (i *Instance) MCP() *mcp.Handler {
+	if i.router == nil {
+		return nil
+	}
+	return i.router.MCP
+}
+
 const (
 	// ShutdownGracePeriod is the time in-flight requests and jobs have to finish
 	// before shutdown interrupts them.
@@ -1025,6 +1047,9 @@ func (i *Instance) drain(srv *http.Server, metricsSrv *metricsServer) error {
 		if adminHub := i.AdminStream(); adminHub != nil {
 			adminHub.Shutdown()
 		}
+		if mcpHandler := i.MCP(); mcpHandler != nil {
+			mcpHandler.Shutdown()
+		}
 	}()
 	jobsDone := make(chan error, 1)
 	go func() {
@@ -1114,6 +1139,9 @@ func (i *Instance) Close() error {
 	}
 	if adminHub != nil {
 		adminHub.Shutdown()
+	}
+	if mcpHandler := i.MCP(); mcpHandler != nil {
+		mcpHandler.Shutdown()
 	}
 	if mgr != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -49,19 +49,22 @@ func (i *Instance) startCoreServices(
 		ProviderNetwork: i.opts.ProviderNetwork,
 	})
 	settingsSvc, err := settings.NewService(settings.Options{
-		Store:                   store,
-		Crypto:                  cryptoSvc,
-		Drive:                   driveSvc,
-		Clock:                   i.clock,
-		Config:                  i.Config,
-		ApplyConfig:             i.applyConfig,
-		ApplyAIEmbeddingsConfig: i.applyConfigWithEmbeddings,
-		Embeddings:              i.Embeddings,
-		ProviderNetwork:         i.opts.ProviderNetwork,
-		Logger:                  logging.WithSubsystem(i.logger, "settings"),
-		AuthorizeMutation:       i.authorizeMutation,
-		OnWorkspaceChange:       syncSvc.NotifyChange,
-		Mailer:                  mailerSvc,
+		Store:                     store,
+		Crypto:                    cryptoSvc,
+		Drive:                     driveSvc,
+		Clock:                     i.clock,
+		Config:                    i.Config,
+		ApplyConfig:               i.applyConfig,
+		ApplyAIEmbeddingsConfig:   i.applyConfigWithEmbeddings,
+		Embeddings:                i.Embeddings,
+		ProviderNetwork:           i.opts.ProviderNetwork,
+		Logger:                    logging.WithSubsystem(i.logger, "settings"),
+		AuthorizeMutation:         i.authorizeMutation,
+		OnWorkspaceChange:         syncSvc.NotifyChange,
+		OnMCPPolicyChanged:        func() { i.MCP().NotifyAllToolsChanged() },
+		OnMCPDisabled:             func() { i.MCP().DisconnectAll() },
+		OnMCPAccessTokensDisabled: func() { i.MCP().DisconnectAccessTokens() },
+		Mailer:                    mailerSvc,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("app: init settings service: %w", err)
@@ -97,16 +100,21 @@ func (i *Instance) startCoreServices(
 		OnSessionRevoked: func(tokenID string) {
 			sseHub.DisconnectToken(tokenID)
 			adminStream.DisconnectToken(tokenID)
+			i.MCP().DisconnectOAuthFamily(tokenID)
 		},
 		OnWorkspaceRevoked: func(workspaceID string) {
 			sseHub.DisconnectWorkspace(workspaceID)
 			adminStream.DisconnectWorkspace(workspaceID)
+			i.MCP().DisconnectWorkspace(workspaceID)
 			if svc := i.Mail(); svc != nil {
 				svc.RevokeWorkspace(workspaceID)
 			}
 		},
-		OnAdminRevoked:    adminStream.DisconnectWorkspace,
-		OnWorkspaceChange: syncSvc.NotifyChange,
+		OnAdminRevoked:         adminStream.DisconnectWorkspace,
+		OnWorkspaceChange:      syncSvc.NotifyChange,
+		OnMCPToolsChanged:      func(credID string) { i.MCP().NotifyCredentialToolsChanged(credID) },
+		OnMCPCredentialRevoked: func(credID string) { i.MCP().DisconnectCredential(credID) },
+		OnMCPWorkspaceDisabled: func(workspaceID string) { i.MCP().DisconnectWorkspace(workspaceID) },
 	})
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("app: init auth service: %w", err)

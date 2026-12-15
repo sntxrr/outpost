@@ -384,6 +384,11 @@ test.describe('User Settings -> Connected apps AI assistants (MCP)', () => {
     await expect(editDialog).toHaveCount(0);
     await expect(renamedOAuthRow).toContainText('Notes: Read/Write');
     await expect(renamedOAuthRow.getByTestId('mcp-muted-indicator')).toBeVisible();
+    const updatedNote = mcpSection.getByTestId('mcp-permissions-updated-note');
+    await expect(updatedNote).toBeVisible();
+    await expect(updatedNote).toContainText('Reconnect your assistant, or start a new chat, to see newly allowed tools.');
+    await updatedNote.getByTestId('mcp-permissions-updated-dismiss').click();
+    await expect(updatedNote).toHaveCount(0);
 
     // 4. Revoke the MCP Access Token via confirmation dialog.
     const tokenRow = mcpSection.getByTestId('mcp-credential-row').filter({ hasText: 'OpenClaw Worker' });

@@ -51,6 +51,8 @@ const userMCPTokensPath = '/api/v1/me/mcp/tokens' as const;
 const userMCPTokenByIDPath = '/api/v1/me/mcp/tokens/{id}' as const;
 const userMCPConnectionByIDPath = '/api/v1/me/mcp/connections/{id}' as const;
 
+export const MCP_RECONNECT_NOTE = 'Reconnect your assistant, or start a new chat, to see newly allowed tools.';
+
 export const MCP_TOKEN_EXPIRY_OPTIONS: readonly { value: MCPTokenExpiry; label: string }[] = [
   { value: '30d', label: '30 days' },
   { value: '90d', label: '90 days' },
@@ -566,9 +568,11 @@ export function EditMCPPermissionsDialog({
     >
       <form className="mcp-modal-form" aria-label={`Edit permissions for ${item.name}`} onSubmit={handleSubmit}>
         <div className="mcp-modal-body">
-          <p className="muted">
-            Changes apply on the next <code>/mcp</code> request without disconnecting or re-authorizing this{' '}
-            {item.kind === 'connection' ? 'assistant' : 'token'}.
+          <p className="muted" data-testid="mcp-edit-permissions-help">
+            Removed permissions take effect on the next <code>/mcp</code> request without disconnecting or
+            re-authorizing this {item.kind === 'connection' ? 'assistant' : 'token'}. Outpost notifies assistants
+            that listen for live tool updates when permissions change; other assistants may need you to reconnect or
+            start a new chat to see newly allowed tools.
           </p>
 
           <MCPPermissionMatrix
@@ -1212,6 +1216,34 @@ function MCPCredentialRow({
   );
 }
 
+export function MCPPermissionUpdatedNotice({
+  name,
+  onDismiss,
+}: {
+  name: string;
+  onDismiss?: () => void;
+}) {
+  return (
+    <div className="mcp-user-notice" role="status" data-testid="mcp-permissions-updated-note">
+      <Info size={16} aria-hidden="true" />
+      <p>
+        <strong>Updated permissions for {name}.</strong> {MCP_RECONNECT_NOTE}
+      </p>
+      {onDismiss && (
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Dismiss permission update notice"
+          data-testid="mcp-permissions-updated-dismiss"
+          onClick={onDismiss}
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function UserMCPSectionContent({
   userID,
   resource,
@@ -1242,6 +1274,7 @@ export function UserMCPSectionContent({
   const [editingItem, setEditingItem] = useState<UserMCPCredential | null>(null);
   const [renamingItem, setRenamingItem] = useState<UserMCPCredential | null>(null);
   const [revokingItem, setRevokingItem] = useState<UserMCPCredential | null>(null);
+  const [permissionEditedName, setPermissionEditedName] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createDraft, setCreateDraft] = useState<CreateMCPTokenDraft>(() => createInitialTokenDraft());
@@ -1298,6 +1331,7 @@ export function UserMCPSectionContent({
         updated = res.mcp;
       });
       if (!updated) return;
+      setPermissionEditedName(null);
       onResourceUpdated(updated);
       await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
       showToast({ message: 'AI assistants (MCP) turned off' });
@@ -1343,6 +1377,7 @@ export function UserMCPSectionContent({
         return;
       }
       await refreshAll();
+      setPermissionEditedName(item.name);
       showToast({ message: `Updated permissions for ${item.name}` });
     });
   }
@@ -1436,8 +1471,9 @@ export function UserMCPSectionContent({
         <h2 id="ai-assistants-title">AI assistants (MCP)</h2>
       </div>
       <p className="muted">
-        Connect external AI assistants to your Workspace over the Model Context Protocol (MCP) with live-editable
-        per-assistant permissions.
+        Connect external AI assistants to your Workspace over the Model Context Protocol (MCP) with per-assistant
+        permissions. Removed permissions take effect immediately; some assistants need a reconnect or a new chat to
+        see newly allowed tools.
       </p>
 
       <div className="mcp-user-toggle-wrap" data-testid="user-mcp-toggle-wrap">
@@ -1467,6 +1503,13 @@ export function UserMCPSectionContent({
                 Workspace tools until an Admin allows at least one App and tier.
               </p>
             </div>
+          )}
+
+          {permissionEditedName !== null && (
+            <MCPPermissionUpdatedNotice
+              name={permissionEditedName}
+              onDismiss={() => setPermissionEditedName(null)}
+            />
           )}
 
           <div className="mcp-user-list-header">
