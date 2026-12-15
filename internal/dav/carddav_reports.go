@@ -14,7 +14,7 @@ import (
 var addressDataName = cardDAVProperty("address-data").XMLName
 
 func (d cardDAVRequest) report(w http.ResponseWriter, r *http.Request) error {
-	doc, err := readDAVDocument(w, r)
+	doc, raw, err := d.readDAVDocument(w, r)
 	if err != nil {
 		return err
 	}
@@ -33,7 +33,7 @@ func (d cardDAVRequest) report(w http.ResponseWriter, r *http.Request) error {
 	case Property("sync-collection").XMLName:
 		if d.target.kind == davAddressBookResource {
 			handler = func(ctx context.Context, q *sqlcgen.Queries, book sqlcgen.AddressBook) (MultiStatus, error) {
-				return d.syncAddressBook(ctx, q, book, doc, r.Header.Get("Depth"))
+				return d.syncAddressBook(ctx, q, book, r, doc, raw)
 			}
 		}
 	}
@@ -136,9 +136,9 @@ func (d cardDAVRequest) multigetAddressBook(ctx context.Context, q *sqlcgen.Quer
 	return out, nil
 }
 
-func (d cardDAVRequest) syncAddressBook(ctx context.Context, q *sqlcgen.Queries, book sqlcgen.AddressBook, doc Element, depth string) (MultiStatus, error) {
+func (d cardDAVRequest) syncAddressBook(ctx context.Context, q *sqlcgen.Queries, book sqlcgen.AddressBook, r *http.Request, doc Element, raw []byte) (MultiStatus, error) {
 	var out MultiStatus
-	sync, err := readSyncCollection(doc, depth, cardReportProperties)
+	sync, err := d.parseSyncCollection(r, doc, raw, cardReportProperties)
 	if err != nil {
 		return out, err
 	}

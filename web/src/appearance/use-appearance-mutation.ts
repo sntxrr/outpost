@@ -222,14 +222,12 @@ export function createAppearanceMutationOptions(
       const preferences = requireData(result);
       queue.lastConfirmed = preferences;
 
+      await queryClient.cancelQueries({ queryKey });
       for (const key of keys) {
         if (queue.unsaved[key] === body[key]) {
           delete queue.unsaved[key];
         }
       }
-      publishQueue(queue);
-
-      await queryClient.cancelQueries({ queryKey });
       // Keep any newer optimistic choices made while this save was in flight
       // so the shell's preference effect does not flash an older value.
       const nextCached =
@@ -237,6 +235,7 @@ export function createAppearanceMutationOptions(
           ? { ...preferences, ...queue.unsaved }
           : preferences;
       queryClient.setQueryData(queryKey, nextCached);
+      publishQueue(queue);
       return preferences;
     },
     onError(error) {

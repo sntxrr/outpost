@@ -298,7 +298,7 @@ func (d calDAVRequest) readVirtualEvent(w http.ResponseWriter, r *http.Request) 
 	return nil
 }
 
-func (d calDAVRequest) reportVirtual(w http.ResponseWriter, r *http.Request, doc Element) error {
+func (d calDAVRequest) reportVirtual(w http.ResponseWriter, r *http.Request, doc Element, raw []byte) error {
 	var handler func(context.Context, *sqlcgen.Queries, virtualCalendar) (MultiStatus, error)
 	switch doc.XMLName {
 	case calDAVProperty("calendar-query").XMLName:
@@ -314,7 +314,7 @@ func (d calDAVRequest) reportVirtual(w http.ResponseWriter, r *http.Request, doc
 	case Property("sync-collection").XMLName:
 		if d.target.kind == davCalendarResource {
 			handler = func(ctx context.Context, q *sqlcgen.Queries, vcal virtualCalendar) (MultiStatus, error) {
-				return d.syncVirtualCalendar(ctx, q, vcal, doc, r.Header.Get("Depth"))
+				return d.syncVirtualCalendar(ctx, q, vcal, r, doc, raw)
 			}
 		}
 	}
@@ -471,9 +471,9 @@ func (d calDAVRequest) multigetVirtualCalendar(ctx context.Context, q *sqlcgen.Q
 	return out, nil
 }
 
-func (d calDAVRequest) syncVirtualCalendar(ctx context.Context, q *sqlcgen.Queries, vcal virtualCalendar, doc Element, depth string) (MultiStatus, error) {
+func (d calDAVRequest) syncVirtualCalendar(ctx context.Context, q *sqlcgen.Queries, vcal virtualCalendar, r *http.Request, doc Element, raw []byte) (MultiStatus, error) {
 	var out MultiStatus
-	syncReq, err := readSyncCollection(doc, depth, reportProperties)
+	syncReq, err := d.parseSyncCollection(r, doc, raw, reportProperties)
 	if err != nil {
 		return out, err
 	}

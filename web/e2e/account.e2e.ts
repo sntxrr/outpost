@@ -45,8 +45,11 @@ test('isolated Workspaces and shell behavior on deep-link reload', async ({ page
     await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
 
     await page.goto('/settings');
-    await expect((await openUserMenu(page)).getByTestId('admin-nav')).toBeVisible();
+    await expect(page.getByTestId('master-key-notice')).toBeVisible();
+    const adminMenu = await openUserMenu(page);
+    await expect(adminMenu.getByTestId('admin-nav')).toBeVisible();
     await page.keyboard.press('Escape');
+    await expect(adminMenu).toHaveCount(0);
     const appearance = { theme: 'cobalt', mode: 'dark', surface: 'flat' };
     for (const [key, value] of Object.entries(appearance)) {
       await page.getByTestId('appearance-' + key).locator(`input[value="${value}"]`).check();
@@ -57,8 +60,10 @@ test('isolated Workspaces and shell behavior on deep-link reload', async ({ page
     const userPage = await userContext.newPage();
     await userPage.goto('/settings');
     await expect(userPage.getByTestId('appearance-theme').getByRole('radio', { name: 'Graphite' })).toBeChecked();
-    await expect((await openUserMenu(userPage)).getByTestId('admin-nav')).toHaveCount(0);
+    const userMenu = await openUserMenu(userPage);
+    await expect(userMenu.getByTestId('admin-nav')).toHaveCount(0);
     await userPage.keyboard.press('Escape');
+    await expect(userMenu).toHaveCount(0);
     const otherUser = await profile(userPage);
     expect(adminProfile).toMatchObject({ email: admin.email, is_admin: true });
     expect(otherUser).toMatchObject({ email: regularUser.email, is_admin: false });

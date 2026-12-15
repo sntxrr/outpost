@@ -73,6 +73,32 @@ function legacyCopyText(text: string): boolean {
   }
 }
 
+const FOCUS_STEAL_GUARD_SELECTOR =
+  'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"], [role="textbox"], dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"]';
+
+export interface FocusTargetLike {
+  closest(selector: string): unknown;
+}
+
+export interface FocusContainerLike {
+  contains(target: unknown): boolean;
+}
+
+/**
+ * Returns false if the user has already moved focus into an interactive input,
+ * combobox, dialog, or menu outside this editor pane (for example opening the
+ * header search bar with Cmd/Ctrl+K while the lazy editor chunk finishes loading).
+ */
+export function shouldAutoFocusNoteTitle(
+  active: FocusTargetLike | null,
+  pane: FocusContainerLike | null,
+  doc?: { body?: unknown; documentElement?: unknown },
+): boolean {
+  if (!active || active === doc?.body || active === doc?.documentElement) return true;
+  if (pane && pane.contains(active)) return true;
+  return active.closest(FOCUS_STEAL_GUARD_SELECTOR) === null;
+}
+
 /** What the Notes page can ask of the open note. */
 export interface NoteEditorHandle {
   /** Saves pending edits; false when they could not be saved. */
@@ -162,6 +188,7 @@ export function NoteEditorPane({
   });
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
+  const paneRef = useRef<HTMLElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
   const confirmationRef = useRef<HTMLDialogElement | null>(null);
@@ -246,7 +273,9 @@ export function NoteEditorPane({
   useEffect(() => {
     // Wait for the body, so a title that lives in the body's heading is the one focused.
     if (!autoFocusTitle || !doc || !editorReady) return;
-    focusTitle();
+    if (shouldAutoFocusNoteTitle(document.activeElement, paneRef.current, document)) {
+      focusTitle();
+    }
     onTitleFocused?.();
   }, [autoFocusTitle, doc, editorReady, onTitleFocused]);
 
@@ -487,7 +516,7 @@ export function NoteEditorPane({
   }
 
   return (
-    <section className="work-surface notes-editor-surface" aria-label={doc.title} data-testid="note-editor-pane" tabIndex={-1}>
+    <section ref={paneRef} className="work-surface notes-editor-surface" aria-label={doc.title} data-testid="note-editor-pane" tabIndex={-1}>
       <PillarBar className="notes-editor-header">
         <div className="notes-editor-meta">
           {back && (

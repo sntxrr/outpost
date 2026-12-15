@@ -1,31 +1,36 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/xml"
 	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/logging"
 )
 
 const (
 	maxDAVReportMembers = 512
 	maxDAVReportData    = 16 << 20
+	maxDAVLogBodyBytes  = 4 << 10
 )
 
 var calendarDataName = calDAVProperty("calendar-data").XMLName
 
 func (d calDAVRequest) report(w http.ResponseWriter, r *http.Request) error {
-	doc, err := readDAVDocument(w, r)
+	doc, raw, err := d.readDAVDocument(w, r)
 	if err != nil {
 		return err
 	}
 	if d.isVirtualCalendar() {
-		return d.reportVirtual(w, r, doc)
+		return d.reportVirtual(w, r, doc, raw)
 	}
 	var handler func(context.Context, *sqlcgen.Queries, sqlcgen.Calendar) (MultiStatus, error)
 	switch doc.XMLName {
@@ -42,7 +47,7 @@ func (d calDAVRequest) report(w http.ResponseWriter, r *http.Request) error {
 	case Property("sync-collection").XMLName:
 		if d.target.kind == davCalendarResource {
 			handler = func(ctx context.Context, q *sqlcgen.Queries, cal sqlcgen.Calendar) (MultiStatus, error) {
-				return d.syncCalendar(ctx, q, cal, doc, r.Header.Get("Depth"))
+				return d.syncCalendar(ctx, q, cal, r, doc, raw)
 			}
 		}
 	}
@@ -66,19 +71,84 @@ func (d calDAVRequest) report(w http.ResponseWriter, r *http.Request) error {
 	return WriteXML(w, http.StatusMultiStatus, response)
 }
 
-func readDAVDocument(w http.ResponseWriter, r *http.Request) (Element, error) {
+func truncateDAVLogBody(raw []byte) (string, bool) {
+	if len(raw) <= maxDAVLogBodyBytes {
+		return string(raw), false
+	}
+	n := maxDAVLogBodyBytes
+	for n > maxDAVLogBodyBytes-utf8.UTFMax && !utf8.RuneStart(raw[n]) {
+		n--
+	}
+	if !utf8.RuneStart(raw[n]) {
+		n = maxDAVLogBodyBytes
+	}
+	return string(raw[:n]), true
+}
+
+// isSyncCollectionXML reports whether raw starts with a DAV sync-collection
+// root element, even when the rest of the document fails to parse. Other DAV
+// documents (PROPPATCH, queries, multigets) can carry private Workspace content
+// such as calendar names, search terms, or object hrefs and must not be logged.
+func isSyncCollectionXML(raw []byte) bool {
+	d := xml.NewDecoder(bytes.NewReader(raw))
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return false
+		}
+		if start, ok := tok.(xml.StartElement); ok {
+			return start.Name == Property("sync-collection").XMLName
+		}
+	}
+}
+
+func (d calDAVRequest) logDAVBadRequest(r *http.Request, op string, raw []byte, logBody bool, cause error) {
+	if d.handler == nil || d.handler.logger == nil {
+		return
+	}
+	attrs := []any{
+		"method", r.Method,
+		"op", op,
+		"depth", r.Header.Get("Depth"),
+		"body_bytes", len(raw),
+	}
+	if logBody {
+		body, truncated := truncateDAVLogBody(raw)
+		attrs = append(attrs, "body", body, "body_truncated", truncated)
+	}
+	if cause != nil {
+		attrs = append(attrs, "error", cause)
+	}
+	logging.FromContext(r.Context(), d.handler.logger).WarnContext(r.Context(), "DAV request rejected", attrs...)
+}
+
+func (d calDAVRequest) readDAVDocument(w http.ResponseWriter, r *http.Request) (Element, []byte, error) {
 	raw, err := readDAVBody(w, r, maxDAVPropertyBytes)
 	if err != nil {
-		return Element{}, err
+		var failure davFailure
+		if errors.As(err, &failure) && failure.status == http.StatusBadRequest {
+			op := failure.reason
+			if op == "" {
+				op = "read_body_failed"
+			}
+			d.logDAVBadRequest(r, op, nil, false, failure.cause)
+		}
+		return Element{}, nil, err
 	}
 	if r.Header.Get("Content-Type") != "" && !hasDAVMediaType(r, "application/xml", "text/xml") {
-		return Element{}, davFailure{status: http.StatusUnsupportedMediaType}
+		return Element{}, nil, davFailure{status: http.StatusUnsupportedMediaType}
 	}
 	doc, err := ReadElement(raw)
 	if err != nil {
-		return doc, davFailure{status: http.StatusBadRequest}
+		logBody := r.Method == "REPORT" && isSyncCollectionXML(raw)
+		var cause error
+		if logBody {
+			cause = err
+		}
+		d.logDAVBadRequest(r, "invalid_xml", raw, logBody, cause)
+		return doc, nil, davFailure{status: http.StatusBadRequest}
 	}
-	return doc, nil
+	return doc, raw, nil
 }
 
 // Report marshalling allows at most one property selection. The CalDAV and
@@ -92,7 +162,7 @@ func reportSelection(doc Element) (req PropertyRequest, children []Element, err 
 			continue
 		}
 		if seen {
-			return req, nil, davFailure{status: http.StatusBadRequest}
+			return req, nil, davFailure{status: http.StatusBadRequest, reason: "multiple_property_selections"}
 		}
 		req, seen = selection, true
 	}
@@ -234,12 +304,25 @@ type syncCollectionRequest struct {
 	limit int64
 }
 
+func hasChildElement(doc Element, name xml.Name) bool {
+	for _, child := range doc.Children {
+		if child.XMLName == name {
+			return true
+		}
+	}
+	return false
+}
+
 // readSyncCollection validates an RFC 6578 report body. selection reads the
-// property selection, including any protocol-specific data property.
+// property selection, including any protocol-specific data property. Depth 1
+// is treated as Depth 0, unknown child elements are ignored, and a missing
+// sync-level defaults to 1 for compatibility with Apple CoreDAV / iOS clients.
 func readSyncCollection(doc Element, depth string, selection func(Element) (PropertyRequest, []Element, error)) (syncCollectionRequest, error) {
 	var out syncCollectionRequest
-	if depth != "" && depth != "0" {
-		return out, davFailure{status: http.StatusBadRequest}
+	switch strings.TrimSpace(depth) {
+	case "", "0", "1":
+	default:
+		return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_invalid_depth"}
 	}
 	req, children, err := selection(doc)
 	if err != nil {
@@ -252,40 +335,79 @@ func readSyncCollection(doc Element, depth string, selection func(Element) (Prop
 		el := &children[i]
 		switch el.XMLName {
 		case Property("sync-token").XMLName:
-			if token == nil && len(el.Children) == 0 {
-				token = el
-				continue
+			if token != nil {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_duplicate_sync_token"}
 			}
+			if len(el.Children) != 0 {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_malformed_sync_token"}
+			}
+			token = el
 		case Property("sync-level").XMLName:
-			if level == nil && len(el.Children) == 0 {
-				level = el
-				continue
+			if level != nil {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_duplicate_sync_level"}
 			}
+			if len(el.Children) != 0 {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_malformed_sync_level"}
+			}
+			level = el
 		case Property("limit").XMLName:
-			if !limited && len(el.Children) == 1 && el.Children[0].XMLName == Property("nresults").XMLName &&
-				len(el.Children[0].Children) == 0 {
-				n, err := strconv.ParseInt(strings.TrimSpace(el.Children[0].Text), 10, 64)
-				if err == nil && n > 0 {
-					limited = true
-					limit = min(n, limit)
-					continue
-				}
+			if limited {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_duplicate_limit"}
 			}
+			if len(el.Children) != 1 || el.Children[0].XMLName != Property("nresults").XMLName || len(el.Children[0].Children) != 0 {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_malformed_limit"}
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(el.Children[0].Text), 10, 64)
+			if err != nil || n <= 0 {
+				return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_malformed_limit"}
+			}
+			limited = true
+			limit = min(n, limit)
+		default:
+			// Ignore unknown extension elements sent by DAV clients.
 		}
-		return out, davFailure{status: http.StatusBadRequest}
 	}
-	if token == nil || level == nil || !req.HasExplicitProperties() {
-		return out, davFailure{status: http.StatusBadRequest}
+	if token == nil {
+		return out, davFailure{status: http.StatusBadRequest, reason: "sync_collection_missing_sync_token"}
 	}
-	if v := strings.TrimSpace(level.Text); v != "1" && v != "infinite" {
+	if !req.HasExplicitProperties() {
+		reason := "sync_collection_missing_prop"
+		if req.PropName != nil {
+			reason = "sync_collection_unsupported_propname"
+		} else if hasChildElement(doc, Property("allprop").XMLName) {
+			reason = "sync_collection_unsupported_allprop"
+		}
+		return out, davFailure{status: http.StatusBadRequest, reason: reason}
+	}
+	levelText := "1"
+	if level != nil {
+		levelText = strings.TrimSpace(level.Text)
+	}
+	if levelText != "1" && levelText != "infinite" {
 		return out, davFailure{status: http.StatusForbidden, condition: Property("sync-traversal-supported")}
 	}
 	return syncCollectionRequest{props: req, token: strings.TrimSpace(token.Text), limit: limit}, nil
 }
 
-func (d calDAVRequest) syncCalendar(ctx context.Context, q *sqlcgen.Queries, cal sqlcgen.Calendar, doc Element, depth string) (MultiStatus, error) {
+func (d calDAVRequest) parseSyncCollection(r *http.Request, doc Element, raw []byte, selection func(Element) (PropertyRequest, []Element, error)) (syncCollectionRequest, error) {
+	req, err := readSyncCollection(doc, r.Header.Get("Depth"), selection)
+	if err != nil {
+		var failure davFailure
+		if errors.As(err, &failure) && failure.status == http.StatusBadRequest {
+			op := failure.reason
+			if op == "" {
+				op = "invalid_sync_collection"
+			}
+			d.logDAVBadRequest(r, op, raw, true, failure.cause)
+		}
+		return req, err
+	}
+	return req, nil
+}
+
+func (d calDAVRequest) syncCalendar(ctx context.Context, q *sqlcgen.Queries, cal sqlcgen.Calendar, r *http.Request, doc Element, raw []byte) (MultiStatus, error) {
 	var out MultiStatus
-	sync, err := readSyncCollection(doc, depth, reportProperties)
+	sync, err := d.parseSyncCollection(r, doc, raw, reportProperties)
 	if err != nil {
 		return out, err
 	}

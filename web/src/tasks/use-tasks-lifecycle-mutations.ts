@@ -4,8 +4,8 @@ import type { SelectionController } from '../components/selection';
 import { showToast } from '../components/ui/toast';
 import type { useArchiveColumnDone } from './api/columns';
 import {
-  restoreTaskRequest,
-  unarchiveTaskRequest,
+  undoRestoreTask,
+  undoUnarchiveTask,
   type useArchiveTask,
   type useBulkTasks,
   type useDeleteTask,
@@ -49,11 +49,15 @@ export function useTasksLifecycleMutations({
       if (total === 0) return;
       const parentRes = await runBatchedRequests(
         parents,
-        (taskID) => unarchiveTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          await undoUnarchiveTask(queryClient, userID, taskID, { skipIfMatch: true });
+        },
       );
       const subRes = await runBatchedRequests(
         subtasks,
-        (taskID) => unarchiveTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          await undoUnarchiveTask(queryClient, userID, taskID, { skipIfMatch: true });
+        },
       );
       void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
       const failed = parentRes.failed + subRes.failed;
@@ -79,11 +83,15 @@ export function useTasksLifecycleMutations({
       if (total === 0) return;
       const parentRes = await runBatchedRequests(
         parents,
-        (taskID) => restoreTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          await undoRestoreTask(queryClient, userID, taskID, { skipIfMatch: true });
+        },
       );
       const subRes = await runBatchedRequests(
         subtasks,
-        (taskID) => restoreTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          await undoRestoreTask(queryClient, userID, taskID, { skipIfMatch: true });
+        },
       );
       void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
       if (targets.some((t) => t.follow_event_deleted)) {

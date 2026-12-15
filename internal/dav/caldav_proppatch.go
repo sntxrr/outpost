@@ -32,7 +32,7 @@ type calendarPropertyEdit struct {
 }
 
 func (d calDAVRequest) proppatch(w http.ResponseWriter, r *http.Request) error {
-	doc, err := readDAVDocument(w, r)
+	doc, _, err := d.readDAVDocument(w, r)
 	if err != nil {
 		return err
 	}
