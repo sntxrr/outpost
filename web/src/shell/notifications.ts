@@ -25,6 +25,7 @@ import {
 } from '../tasks/reminder-toasts';
 import { mailAccountsKey, type MailAccount } from '../mail/accounts-query';
 import { useOutbox, type OutboxEntry } from '../mail/outbox/outbox-query';
+import { useMailRuleRuns, type MailRuleRun } from '../mail/rule-runs-query';
 import {
   deleteNotificationDismissals,
   dismissalsToRevisionMap,
@@ -45,9 +46,10 @@ export type NotificationGroupId = 'mail' | 'calendar' | 'tasks' | 'sync' | 'stor
 export type NotificationTone = 'info' | 'warn' | 'error';
 
 export type NotificationDestination =
-  | { to: '/mail'; search: { view: 'outbox' } }
+  | { to: '/mail'; search: { view?: 'outbox'; folder?: string } }
   | { to: '/calendar'; search: { date: string; view: 'agenda'; event: string; occurrence?: string } }
   | { to: '/tasks/$taskRef'; params: { taskRef: string } }
+  | { to: '/settings/mail'; hash?: string }
   | { to: '/settings/mail/$accountId'; params: { accountId: string }; hash?: string }
   | { to: '/settings/calendar-contacts/$connectionId'; params: { connectionId: string } }
   | { to: '/settings/storage' }
@@ -160,6 +162,46 @@ export function buildMailApprovalNotifications(entries?: readonly OutboxEntry[])
       actionLabel: 'Review in Outbox',
       destination: { to: '/mail', search: { view: 'outbox' } },
       testID: `notification-mail-approval-${entry.id}`,
+    });
+  }
+  return items;
+}
+
+export function buildMailRuleRunNotifications(runs?: readonly MailRuleRun[]): NotificationItem[] {
+  if (!runs?.length) return [];
+  const items: NotificationItem[] = [];
+  for (const run of runs) {
+    if (run.status !== 'completed' && run.status !== 'failed') continue;
+    const failed = run.status === 'failed';
+    const word = run.applied_count === 1 ? 'message' : 'messages';
+    const detail = failed
+      ? (run.applied_count > 0
+        ? `Stopped after applying to ${run.applied_count} ${word}. Run again from Rules if needed.`
+        : 'Could not finish running on Inbox. Try running it again from Rules.')
+      : run.applied_count === 0 && run.skipped_count === 0
+        ? 'No Inbox messages matched.'
+        : run.skipped_count > 0
+          ? `Applied to ${run.applied_count} ${word} (${run.skipped_count} skipped)`
+          : `Applied to ${run.applied_count} ${word}`;
+
+    const hasMoveDest = !failed && Boolean(run.dest_folder_id);
+    const destination: NotificationDestination = hasMoveDest
+      ? { to: '/mail', search: { folder: run.dest_folder_id } }
+      : { to: '/settings/mail', hash: 'mail-rules' };
+    const actionLabel = hasMoveDest
+      ? (run.dest_folder_name ? `Open ${run.dest_folder_name}` : 'Open folder')
+      : 'View rules';
+
+    items.push({
+      id: `mail-rule-run:${run.id}`,
+      revision: `${run.status}:${run.completed_at}`,
+      group: 'mail',
+      tone: failed ? 'error' : 'info',
+      title: failed ? `Rule "${run.rule_name}" failed` : `Rule "${run.rule_name}" finished`,
+      detail,
+      actionLabel,
+      destination,
+      testID: `notification-mail-rule-run-${run.id}`,
     });
   }
   return items;
@@ -540,6 +582,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const adminStorage = useInstanceUsage(userID, isAdmin);
   const mailAccounts = useOptionalMailAccounts(userID, Boolean(capabilities?.features.mail));
   const mailOutbox = useOutbox(userID, Boolean(capabilities?.features.mail));
+  const mailRuleRuns = useMailRuleRuns(userID, Boolean(capabilities?.features.mail));
   const syncConnections = useOptionalSyncConnections(
     userID,
     Boolean(capabilities?.features.calendar || capabilities?.features.contacts),
@@ -561,6 +604,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
 
   const allItems = useMemo(() => [
     ...buildMailApprovalNotifications(mailOutbox.data),
+    ...buildMailRuleRunNotifications(mailRuleRuns.data),
     ...buildCalendarReminderNotifications(calendarReminders),
     ...buildTaskReminderNotifications(taskReminders),
     ...buildTaskNoticeNotifications(taskNotices.notices),
@@ -571,6 +615,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     ...(isAdmin ? buildAdminSystemNotifications(instance.data) : []),
   ], [
     mailOutbox.data,
+    mailRuleRuns.data,
     calendarReminders,
     taskReminders,
     taskNotices.notices,
@@ -589,6 +634,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     if (isAdmin && instance.isSuccess) prefixes.push('admin:insecure-http');
     if (mailAccounts.isSuccess) prefixes.push('mail:');
     if (mailOutbox.isSuccess) prefixes.push('mail-approval:');
+    if (mailRuleRuns.isSuccess) prefixes.push('mail-rule-run:');
     if (syncConnections.isSuccess) prefixes.push('sync:');
     return prefixes;
   }, [
@@ -599,6 +645,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     instance.isSuccess,
     mailAccounts.isSuccess,
     mailOutbox.isSuccess,
+    mailRuleRuns.isSuccess,
     syncConnections.isSuccess,
   ]);
 

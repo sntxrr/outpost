@@ -1,7 +1,8 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { mailAccountsKey } from '../mail/accounts-query';
-import { applyMailCounts, mailFoldersKey, type MailFolder } from '../mail/api';
+import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
+import { mailRuleRunsKey } from '../mail/rule-runs-query';
 import { notificationDismissalsQueryKey, requestOSSweep } from '../notifications/dismissals';
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
@@ -95,7 +96,12 @@ function parseJSONObject(data: string): Record<string, unknown> | null {
 
 export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
   return {
-    mail(_eventName, _payload, context) {
+    mail(eventName, payload, context) {
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_rule_run') {
+        void context.queryClient.invalidateQueries({ queryKey: mailRuleRunsKey(context.userID) });
+        void context.queryClient.invalidateQueries({ queryKey: mailRulesKey(context.userID) });
+        return;
+      }
       context.queueMailRefresh();
       requestOSSweep(context.userID, ['mail']);
     },

@@ -24,6 +24,7 @@ import { useMailDensity, useMailLayout } from './reading-layout';
 import { MailReadingSplit, useStackedViewport } from './reading-split';
 import type { MailRuleInitialDraft } from './rule-dialog';
 import { buildMailRuleDraftFromMessage, type CreateRuleFromMessageRequest } from './rule-prefill';
+import type { MailRuleRunPreview } from './rule-run-dialog';
 import { ScheduledView } from './scheduled/scheduled-view';
 import type { MailPhoneScreen, MailSearchLink } from './search';
 import type { MailRouteView } from './search-query';
@@ -54,11 +55,17 @@ export function MailPage({
   onQueryChange: setFilter,
   openMessageID,
   onMessageOpened,
+  openFolderID,
+  onFolderOpened,
   phoneScreen,
   sort,
   onPhoneScreen,
 }: {
   userID: string;
+  /** Optional folder ID deep-link from the address bar (`?folder=mfl_...`). */
+  openFolderID?: string;
+  /** Clears `?folder=` after MailPage selects the target folder. */
+  onFolderOpened?: () => void;
   /** The view or phone screen from the address bar (`?view=`). */
   phoneScreen?: MailRouteView;
   /** Optional list ordering override (`newest` keeps pinned rows inline chronologically). */
@@ -77,13 +84,19 @@ export function MailPage({
   // on the configured startup inbox while returning within the session keeps
   // what the User picked.
   const [pickedSelection, setSelection] = useState<MailSelection | null>(
-    () => (restored !== undefined ? restored.selection : getSessionMailSelection(userID)),
+    () =>
+      openFolderID
+        ? { kind: 'folder', id: openFolderID }
+        : restored !== undefined
+          ? restored.selection
+          : getSessionMailSelection(userID),
   );
   const queryClient = useQueryClient();
   const mailTasks = useAddToTasksController(userID, null);
-  const [outboxOpen, setOutboxOpen] = useState(() => phoneScreen === 'outbox' || (restored?.outboxOpen ?? false));
+  const [outboxOpen, setOutboxOpen] = useState(() => !openFolderID && (phoneScreen === 'outbox' || (restored?.outboxOpen ?? false)));
   const [folderDialog, setFolderDialog] = useState<FolderDialogState | null>(null);
   const [ruleDialog, setRuleDialog] = useState<{ key: number; initial: MailRuleInitialDraft } | null>(null);
+  const [ruleRunPreview, setRuleRunPreview] = useState<MailRuleRunPreview | null>(null);
   const [pendingPrintRowID, setPendingPrintRowID] = useState<string | null>(null);
   const ruleDialogSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -112,6 +125,16 @@ export function MailPage({
     markReadDelay: view.markReadDelay,
     defaultViewKey: view.defaultViewKey,
   });
+
+  useEffect(() => {
+    if (!openFolderID) return;
+    const next: MailSelection = { kind: 'folder', id: openFolderID };
+    setSelection(next);
+    setSessionMailSelection(userID, next);
+    setOutboxOpen(false);
+    if (filter) setFilter('');
+    onFolderOpened?.();
+  }, [openFolderID, userID, filter, setFilter, onFolderOpened]);
 
   useEffect(() => {
     rememberMailView(viewCacheKey, { selection: pickedSelection, selectedMessageID: reading.selectedMessageID, outboxOpen });
@@ -307,6 +330,7 @@ export function MailPage({
     view.listInteractive &&
     folderDialog === null &&
     ruleDialog === null &&
+    ruleRunPreview === null &&
     triage.moveRows === null &&
     triage.snoozeRows === null &&
     triage.confirmDelete === null &&
@@ -320,6 +344,7 @@ export function MailPage({
       view.draftsOpen ||
       folderDialog !== null ||
       ruleDialog !== null ||
+      ruleRunPreview !== null ||
       triage.moveRows !== null ||
       triage.snoozeRows !== null,
     listPaneRef,
@@ -566,6 +591,9 @@ export function MailPage({
         onCloseFolderDialog={() => setFolderDialog(null)}
         ruleDialog={ruleDialog}
         onCloseRuleDialog={() => setRuleDialog(null)}
+        ruleRunPreview={ruleRunPreview}
+        onOpenRuleRunPreview={(preview) => setRuleRunPreview(preview)}
+        onCloseRuleRunPreview={() => setRuleRunPreview(null)}
         listPaneRef={listPaneRef}
         onClearSelectionAndReader={() => {
           rowSelection.clear();

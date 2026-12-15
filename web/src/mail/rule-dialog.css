@@ -144,9 +144,42 @@
     color: var(--status-warn);
   }
 
+  .mail-rule-options {
+    @apply grid gap-1;
+  }
+
   .mail-rule-dialog-footer {
     @apply flex flex-wrap items-center justify-end gap-2 pt-2;
     border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-rule-run-preview {
+    @apply grid gap-2 text-sm;
+  }
+
+  .mail-rule-run-summary,
+  .mail-rule-run-detail,
+  .mail-rule-run-note {
+    @apply m-0;
+  }
+
+  .mail-rule-run-summary {
+    color: var(--text-primary);
+  }
+
+  .mail-rule-run-detail,
+  .mail-rule-run-note {
+    @apply text-xs leading-relaxed;
+    color: var(--text-secondary);
+  }
+
+  .mail-rule-run-warning {
+    @apply m-0 inline-flex items-center gap-1.5 text-xs;
+    color: var(--status-warn);
+  }
+
+  .mail-rule-run-empty-body {
+    @apply grid gap-4 pt-2;
   }
 
   @media (forced-colors: active) {
@@ -160,7 +193,8 @@
       border: 1px solid ButtonText;
     }
 
-    .mail-rule-warning-text {
+    .mail-rule-warning-text,
+    .mail-rule-run-warning {
       color: CanvasText;
     }
   }

@@ -36,6 +36,32 @@ func (q *Queries) BackfillMailMessageListHeaders(ctx context.Context, arg Backfi
 	return err
 }
 
+const countMailInboxMessagesUpToLimit = `-- name: CountMailInboxMessagesUpToLimit :one
+SELECT COUNT(*) FROM (
+    SELECT 1
+    FROM mail_messages m
+    JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+    WHERE m.workspace_id = ?1
+      AND f.role = 'inbox'
+      AND m.is_draft = 0
+      AND (?2 = '' OR m.mail_account_id = ?2)
+    LIMIT ?3
+)
+`
+
+type CountMailInboxMessagesUpToLimitParams struct {
+	WorkspaceID   string      `json:"workspace_id"`
+	MailAccountID interface{} `json:"mail_account_id"`
+	ScanLimit     int64       `json:"scan_limit"`
+}
+
+func (q *Queries) CountMailInboxMessagesUpToLimit(ctx context.Context, arg CountMailInboxMessagesUpToLimitParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countMailInboxMessagesUpToLimit, arg.WorkspaceID, arg.MailAccountID, arg.ScanLimit)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countMailRules = `-- name: CountMailRules :one
 SELECT count(*)
 FROM mail_rules
@@ -125,6 +151,26 @@ func (q *Queries) CreateMailRule(ctx context.Context, arg CreateMailRuleParams) 
 	return i, err
 }
 
+const deleteIncompleteMailRuleRun = `-- name: DeleteIncompleteMailRuleRun :execrows
+DELETE FROM mail_rule_runs
+WHERE workspace_id = ?1
+  AND id = ?2
+  AND status IN ('queued', 'running')
+`
+
+type DeleteIncompleteMailRuleRunParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) DeleteIncompleteMailRuleRun(ctx context.Context, arg DeleteIncompleteMailRuleRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteIncompleteMailRuleRun, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMailRule = `-- name: DeleteMailRule :execrows
 DELETE FROM mail_rules
 WHERE workspace_id = ?1
@@ -146,6 +192,20 @@ func (q *Queries) DeleteMailRule(ctx context.Context, arg DeleteMailRuleParams) 
 	return result.RowsAffected()
 }
 
+const deleteMailRuleRunsBefore = `-- name: DeleteMailRuleRunsBefore :execrows
+DELETE FROM mail_rule_runs
+WHERE (completed_at IS NOT NULL AND completed_at < ?1)
+   OR (completed_at IS NULL AND created_at < ?1)
+`
+
+func (q *Queries) DeleteMailRuleRunsBefore(ctx context.Context, cutoff sql.NullString) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMailRuleRunsBefore, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMailRulesForAccount = `-- name: DeleteMailRulesForAccount :exec
 DELETE FROM mail_rules
 WHERE workspace_id = ?1
@@ -160,6 +220,64 @@ type DeleteMailRulesForAccountParams struct {
 func (q *Queries) DeleteMailRulesForAccount(ctx context.Context, arg DeleteMailRulesForAccountParams) error {
 	_, err := q.db.ExecContext(ctx, deleteMailRulesForAccount, arg.WorkspaceID, arg.MailAccountID)
 	return err
+}
+
+const failMailRuleRun = `-- name: FailMailRuleRun :execrows
+UPDATE mail_rule_runs
+SET status = 'failed',
+    completed_at = ?1
+WHERE workspace_id = ?2
+  AND id = ?3
+  AND status IN ('queued', 'running')
+`
+
+type FailMailRuleRunParams struct {
+	CompletedAt sql.NullString `json:"completed_at"`
+	WorkspaceID string         `json:"workspace_id"`
+	ID          string         `json:"id"`
+}
+
+func (q *Queries) FailMailRuleRun(ctx context.Context, arg FailMailRuleRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, failMailRuleRun, arg.CompletedAt, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const finishMailRuleRun = `-- name: FinishMailRuleRun :execrows
+UPDATE mail_rule_runs
+SET status = ?1,
+    applied_count = ?2,
+    skipped_count = ?3,
+    completed_at = ?4
+WHERE workspace_id = ?5
+  AND id = ?6
+  AND status IN ('queued', 'running')
+`
+
+type FinishMailRuleRunParams struct {
+	Status       string         `json:"status"`
+	AppliedCount int64          `json:"applied_count"`
+	SkippedCount int64          `json:"skipped_count"`
+	CompletedAt  sql.NullString `json:"completed_at"`
+	WorkspaceID  string         `json:"workspace_id"`
+	ID           string         `json:"id"`
+}
+
+func (q *Queries) FinishMailRuleRun(ctx context.Context, arg FinishMailRuleRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, finishMailRuleRun,
+		arg.Status,
+		arg.AppliedCount,
+		arg.SkippedCount,
+		arg.CompletedAt,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const getMailRule = `-- name: GetMailRule :one
@@ -193,6 +311,97 @@ func (q *Queries) GetMailRule(ctx context.Context, arg GetMailRuleParams) (MailR
 		&i.Version,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getMailRuleRun = `-- name: GetMailRuleRun :one
+SELECT id, workspace_id, rule_id, rule_name, dest_folder_id, status, applied_count, skipped_count, completed_at, created_at
+FROM mail_rule_runs
+WHERE workspace_id = ?1
+  AND id = ?2
+`
+
+type GetMailRuleRunParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) GetMailRuleRun(ctx context.Context, arg GetMailRuleRunParams) (MailRuleRun, error) {
+	row := q.db.QueryRowContext(ctx, getMailRuleRun, arg.WorkspaceID, arg.ID)
+	var i MailRuleRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RuleID,
+		&i.RuleName,
+		&i.DestFolderID,
+		&i.Status,
+		&i.AppliedCount,
+		&i.SkippedCount,
+		&i.CompletedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const insertMailRuleRun = `-- name: InsertMailRuleRun :one
+INSERT INTO mail_rule_runs (
+    id, workspace_id, rule_id, rule_name, dest_folder_id,
+    status, applied_count, skipped_count, completed_at, created_at
+) VALUES (
+    ?1,
+    ?2,
+    ?3,
+    ?4,
+    ?5,
+    ?6,
+    ?7,
+    ?8,
+    ?9,
+    ?10
+)
+RETURNING id, workspace_id, rule_id, rule_name, dest_folder_id, status, applied_count, skipped_count, completed_at, created_at
+`
+
+type InsertMailRuleRunParams struct {
+	ID           string         `json:"id"`
+	WorkspaceID  string         `json:"workspace_id"`
+	RuleID       sql.NullString `json:"rule_id"`
+	RuleName     string         `json:"rule_name"`
+	DestFolderID string         `json:"dest_folder_id"`
+	Status       string         `json:"status"`
+	AppliedCount int64          `json:"applied_count"`
+	SkippedCount int64          `json:"skipped_count"`
+	CompletedAt  sql.NullString `json:"completed_at"`
+	CreatedAt    string         `json:"created_at"`
+}
+
+func (q *Queries) InsertMailRuleRun(ctx context.Context, arg InsertMailRuleRunParams) (MailRuleRun, error) {
+	row := q.db.QueryRowContext(ctx, insertMailRuleRun,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.RuleID,
+		arg.RuleName,
+		arg.DestFolderID,
+		arg.Status,
+		arg.AppliedCount,
+		arg.SkippedCount,
+		arg.CompletedAt,
+		arg.CreatedAt,
+	)
+	var i MailRuleRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RuleID,
+		&i.RuleName,
+		&i.DestFolderID,
+		&i.Status,
+		&i.AppliedCount,
+		&i.SkippedCount,
+		&i.CompletedAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -336,6 +545,111 @@ func (q *Queries) ListMailInboxMessagesForRuleRun(ctx context.Context, arg ListM
 	return items, nil
 }
 
+const listMailInboxMessagesForRuleRunPage = `-- name: ListMailInboxMessagesForRuleRunPage :many
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND f.role = 'inbox'
+  AND m.is_draft = 0
+  AND (?2 = '' OR m.mail_account_id = ?2)
+  AND (
+    ?3 = ''
+    OR m.received_at < ?3
+    OR (m.received_at = ?3 AND m.id < ?4)
+  )
+ORDER BY m.received_at DESC, m.id DESC
+LIMIT ?5
+`
+
+type ListMailInboxMessagesForRuleRunPageParams struct {
+	WorkspaceID     string      `json:"workspace_id"`
+	MailAccountID   interface{} `json:"mail_account_id"`
+	AfterReceivedAt interface{} `json:"after_received_at"`
+	AfterID         string      `json:"after_id"`
+	PageLimit       int64       `json:"page_limit"`
+}
+
+func (q *Queries) ListMailInboxMessagesForRuleRunPage(ctx context.Context, arg ListMailInboxMessagesForRuleRunPageParams) ([]MailMessage, error) {
+	rows, err := q.db.QueryContext(ctx, listMailInboxMessagesForRuleRunPage,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.AfterReceivedAt,
+		arg.AfterID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MailMessage{}
+	for rows.Next() {
+		var i MailMessage
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.MailAccountID,
+			&i.FolderID,
+			&i.Uidvalidity,
+			&i.Uid,
+			&i.ThreadID,
+			&i.MessageIDHeader,
+			&i.InReplyTo,
+			&i.ReferencesJson,
+			&i.Subject,
+			&i.FromName,
+			&i.FromAddress,
+			&i.FromJson,
+			&i.ToJson,
+			&i.CcJson,
+			&i.BccJson,
+			&i.ReplyToJson,
+			&i.SentAt,
+			&i.ReceivedAt,
+			&i.SizeBytes,
+			&i.FlagsJson,
+			&i.IsRead,
+			&i.IsFlagged,
+			&i.IsAnswered,
+			&i.IsDraft,
+			&i.HasAttachments,
+			&i.BodyStructureJson,
+			&i.AttachmentsJson,
+			&i.Snippet,
+			&i.TextBody,
+			&i.HasHtml,
+			&i.RawBlobSha256,
+			&i.BodyFetched,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Modseq,
+			&i.ResurfacedAt,
+			&i.SortAt,
+			&i.PreMoveModseq,
+			&i.MoveModseqJson,
+			&i.AuthDmarcPass,
+			&i.AuthBimiSelector,
+			&i.PinnedAt,
+			&i.DraftBumpedAt,
+			&i.ListID,
+			&i.ListUnsubscribe,
+			&i.AuthSenderVerified,
+			&i.ArchivedText,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMailRules = `-- name: ListMailRules :many
 SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
 FROM mail_rules
@@ -380,6 +694,100 @@ func (q *Queries) ListMailRules(ctx context.Context, workspaceID string) ([]Mail
 		return nil, err
 	}
 	return items, nil
+}
+
+const listRecentMailRuleRuns = `-- name: ListRecentMailRuleRuns :many
+SELECT r.id, r.workspace_id, r.rule_id, r.rule_name, r.dest_folder_id,
+       r.status, r.applied_count, r.skipped_count, r.completed_at, r.created_at,
+       CAST(coalesce(f.id, '') AS TEXT) AS live_dest_folder_id,
+       CAST(coalesce(NULLIF(f.display_name, ''), f.imap_name, '') AS TEXT) AS live_dest_folder_name
+FROM mail_rule_runs r
+LEFT JOIN mail_folders f
+  ON f.id = r.dest_folder_id
+ AND f.workspace_id = r.workspace_id
+ AND f.selectable = 1
+WHERE r.workspace_id = ?1
+  AND r.status IN ('completed', 'failed')
+  AND r.completed_at IS NOT NULL
+ORDER BY r.completed_at DESC, r.id DESC
+LIMIT ?2
+`
+
+type ListRecentMailRuleRunsParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	PageLimit   int64  `json:"page_limit"`
+}
+
+type ListRecentMailRuleRunsRow struct {
+	ID                 string         `json:"id"`
+	WorkspaceID        string         `json:"workspace_id"`
+	RuleID             sql.NullString `json:"rule_id"`
+	RuleName           string         `json:"rule_name"`
+	DestFolderID       string         `json:"dest_folder_id"`
+	Status             string         `json:"status"`
+	AppliedCount       int64          `json:"applied_count"`
+	SkippedCount       int64          `json:"skipped_count"`
+	CompletedAt        sql.NullString `json:"completed_at"`
+	CreatedAt          string         `json:"created_at"`
+	LiveDestFolderID   string         `json:"live_dest_folder_id"`
+	LiveDestFolderName string         `json:"live_dest_folder_name"`
+}
+
+func (q *Queries) ListRecentMailRuleRuns(ctx context.Context, arg ListRecentMailRuleRunsParams) ([]ListRecentMailRuleRunsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentMailRuleRuns, arg.WorkspaceID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentMailRuleRunsRow{}
+	for rows.Next() {
+		var i ListRecentMailRuleRunsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.RuleID,
+			&i.RuleName,
+			&i.DestFolderID,
+			&i.Status,
+			&i.AppliedCount,
+			&i.SkippedCount,
+			&i.CompletedAt,
+			&i.CreatedAt,
+			&i.LiveDestFolderID,
+			&i.LiveDestFolderName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markMailRuleRunRunning = `-- name: MarkMailRuleRunRunning :execrows
+UPDATE mail_rule_runs
+SET status = 'running'
+WHERE workspace_id = ?1
+  AND id = ?2
+  AND status = 'queued'
+`
+
+type MarkMailRuleRunRunningParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) MarkMailRuleRunRunning(ctx context.Context, arg MarkMailRuleRunRunningParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markMailRuleRunRunning, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const nextMailRulePosition = `-- name: NextMailRulePosition :one
@@ -532,6 +940,32 @@ func (q *Queries) UpdateMailRulePosition(ctx context.Context, arg UpdateMailRule
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const updateMailRuleRunCounts = `-- name: UpdateMailRuleRunCounts :exec
+UPDATE mail_rule_runs
+SET applied_count = ?1,
+    skipped_count = ?2
+WHERE workspace_id = ?3
+  AND id = ?4
+  AND status IN ('queued', 'running')
+`
+
+type UpdateMailRuleRunCountsParams struct {
+	AppliedCount int64  `json:"applied_count"`
+	SkippedCount int64  `json:"skipped_count"`
+	WorkspaceID  string `json:"workspace_id"`
+	ID           string `json:"id"`
+}
+
+func (q *Queries) UpdateMailRuleRunCounts(ctx context.Context, arg UpdateMailRuleRunCountsParams) error {
+	_, err := q.db.ExecContext(ctx, updateMailRuleRunCounts,
+		arg.AppliedCount,
+		arg.SkippedCount,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	return err
 }
 
 const workspaceHasAnyMailDrafts = `-- name: WorkspaceHasAnyMailDrafts :one

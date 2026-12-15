@@ -3532,6 +3532,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/rules/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List recent completed or failed background Mail Rule runs in the Workspace */
+        get: operations["listMailRuleRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/rules/{id}": {
         parameters: {
             query?: never;
@@ -3559,7 +3576,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Preview or apply a single Mail Rule against current Inbox messages (up to 2,000 per run) */
+        /** Preview or apply a single Mail Rule against current Inbox messages (running in background when over 2,000) */
         post: operations["runMailRule"];
         delete?: never;
         options?: never;
@@ -10009,6 +10026,40 @@ export interface components {
             stop_processing: boolean;
             updated_at: string;
         };
+        MailRuleRunListOutputBody: {
+            items: components["schemas"]["MailRuleRunResource"][];
+        };
+        MailRuleRunResource: {
+            /**
+             * Format: int64
+             * @description Number of matching Inbox messages the rule was applied to.
+             */
+            applied_count: number;
+            /** @description Timestamp when the run completed or failed. */
+            completed_at: string;
+            /** @description Timestamp when the run was queued. */
+            created_at: string;
+            /** @description Destination Mail Folder identifier (mfl_...) for move_to_folder rules when the folder still exists. */
+            dest_folder_id?: string;
+            /** @description Display name of the destination Mail Folder when available. */
+            dest_folder_name?: string;
+            /** @description Background Mail Rule run identifier (mrr_...). */
+            id: string;
+            /** @description Mail Rule identifier (mrl_...), omitted if the rule was deleted. */
+            rule_id?: string;
+            /** @description Name of the Mail Rule when the run started. */
+            rule_name: string;
+            /**
+             * Format: int64
+             * @description Number of matching Inbox messages skipped.
+             */
+            skipped_count: number;
+            /**
+             * @description Terminal status of the background rule run.
+             * @enum {string}
+             */
+            status: "completed" | "failed";
+        };
         MailScheduledPage: {
             /** @description True when additional items exist beyond this page. */
             has_more: boolean;
@@ -11595,20 +11646,24 @@ export interface components {
         RunMailRuleResult: {
             /**
              * Format: int64
-             * @description Number of matching messages the rule was applied to (0 when dry_run is true).
+             * @description Number of matching messages the rule was applied to (0 when dry_run or background is true).
              */
             applied_count: number;
+            /** @description True when more than 2,000 Inbox messages exist and execution was queued as a durable background job. */
+            background: boolean;
             /**
              * Format: int64
-             * @description Number of scanned Inbox messages that matched the rule.
+             * @description Number of scanned Inbox messages that matched the rule (0 when queued in background).
              */
             matched_count: number;
+            /** @description Background Mail Rule run identifier (mrr_...) when background is true. */
+            run_id?: string;
             /**
              * Format: int64
              * @description Number of matching messages skipped because they were mid-move or had an unresolvable destination folder.
              */
             skipped_count: number;
-            /** @description True when more than 2,000 Inbox messages exist and only the newest 2,000 were scanned. */
+            /** @description True when more than 2,000 Inbox messages exist. */
             truncated: boolean;
         };
         S3JobActivity: {
@@ -35805,6 +35860,117 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailRuleListOutputBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMailRuleRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailRuleRunListOutputBody"];
                 };
             };
             /** @description Bad Request */

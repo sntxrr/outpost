@@ -83,6 +83,13 @@ type mailRuleListOutput struct {
 	}
 }
 
+type mailRuleRunListOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         struct {
+		Items []MailRuleRunResource `json:"items" nullable:"false"`
+	}
+}
+
 func registerRuleRoutes(deps RouteDeps) {
 	huma.Register(deps.AuthedAPI, mailOperation(
 		"listMailRules", http.MethodGet, mailRulesPath,
@@ -194,8 +201,25 @@ func registerRuleRoutes(deps RouteDeps) {
 	})
 
 	huma.Register(deps.AuthedAPI, mailOperation(
+		"listMailRuleRuns", http.MethodGet, mailRulesPath+"/runs",
+		"List recent completed or failed background Mail Rule runs in the Workspace",
+	), func(ctx context.Context, _ *struct{}) (*mailRuleRunListOutput, error) {
+		svc, principal, err := requireMailService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		items, err := svc.ListRuleRuns(ctx, principal.WorkspaceID)
+		if err != nil {
+			return nil, mapRuleError(ctx, deps, err)
+		}
+		out := &mailRuleRunListOutput{CacheControl: privateNoStore}
+		out.Body.Items = items
+		return out, nil
+	})
+
+	huma.Register(deps.AuthedAPI, mailOperation(
 		"runMailRule", http.MethodPost, mailRulesPath+"/{id}/run",
-		"Preview or apply a single Mail Rule against current Inbox messages (up to 2,000 per run)",
+		"Preview or apply a single Mail Rule against current Inbox messages (running in background when over 2,000)",
 	), func(ctx context.Context, in *runMailRuleInput) (*runMailRuleOutput, error) {
 		svc, principal, err := requireMailService(ctx, deps)
 		if err != nil {

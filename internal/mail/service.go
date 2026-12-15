@@ -148,6 +148,10 @@ type Service struct {
 	// executeArrivalRulesSavepoint before evaluating rules in the arrival
 	// commit savepoint, to exercise error isolation and atomic visibility.
 	beforeExecArrivalRules func(workspaceID string, messageIDs []string) error
+	// beforeRunRuleChunk is a test hook invoked before each chunk of
+	// mail.run_rule to exercise mid-run account removal and terminal failures
+	// deterministically without wall-clock sleeps (guarded by mu).
+	beforeRunRuleChunk func(ctx context.Context, workspaceID, runID string, chunkIndex int) error
 	// noListHeaders remembers cached raw blob SHAs already checked for List-Id /
 	// List-Unsubscribe and found to have neither, so repeat opens avoid disk I/O.
 	noListHeadersMu sync.Mutex
@@ -320,6 +324,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 		return err
 	}
 	if err := s.registerAutoApplyInviteJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerRuleJobs(mgr); err != nil {
 		return err
 	}
 	return s.registerTriageJobs(mgr)

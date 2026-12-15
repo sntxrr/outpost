@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 type ruleExecFixture struct {
@@ -776,26 +778,56 @@ func TestRulesExecRunNowTruncationCap2000(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry run 2001: %v", err)
 	}
-	if dry.MatchedCount != MaxRuleRunScanLimit || dry.AppliedCount != 0 || dry.SkippedCount != 0 || !dry.Truncated {
-		t.Fatalf("dry 2001 = %+v, want matched=2000 applied=0 skipped=0 truncated=true", dry)
+	if dry.MatchedCount != MaxRuleRunScanLimit || dry.AppliedCount != 0 || dry.SkippedCount != 0 || !dry.Truncated || dry.Background || dry.RunID != "" {
+		t.Fatalf("dry 2001 = %+v, want matched=2000 applied=0 skipped=0 truncated=true background=false run_id=''", dry)
 	}
 
-	firstRun, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, false)
-	if err != nil {
-		t.Fatalf("first apply 2001: %v", err)
+	// Register mail.run_rule and observe terminal job updates via channel (no sleeps).
+	updates := make(chan jobs.Job, 16)
+	f.jobs.SetOnJobUpdated(func(j jobs.Job) {
+		if j.Kind != KindRunRule || (j.Status != jobs.StatusSucceeded && j.Status != jobs.StatusFailed && j.Status != jobs.StatusCancelled) {
+			return
+		}
+		updates <- j
+	})
+	if err := f.svc.registerRuleJobs(f.jobs); err != nil {
+		t.Fatalf("registerRuleJobs: %v", err)
 	}
-	if firstRun.MatchedCount != MaxRuleRunScanLimit || firstRun.AppliedCount != MaxRuleRunScanLimit || firstRun.SkippedCount != 0 || !firstRun.Truncated {
-		t.Fatalf("firstRun = %+v, want matched=2000 applied=2000 skipped=0 truncated=true", firstRun)
+	if err := f.jobs.Start(t.Context()); err != nil {
+		t.Fatalf("jobs.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = f.jobs.Shutdown(context.Background()) })
+
+	var acctVersionBefore int64
+	if err := f.store.Reader().QueryRowContext(t.Context(),
+		`SELECT version FROM mail_accounts WHERE id = ?`, acct).Scan(&acctVersionBefore); err != nil {
+		t.Fatal(err)
 	}
 
-	// Second run processes the 1 remaining oldest message with truncated=false.
-	secondRun, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, false)
+	// Confirming on >2,000 Inbox enqueues background mail.run_rule and returns immediately.
+	bgRes, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, false)
 	if err != nil {
-		t.Fatalf("second apply: %v", err)
+		t.Fatalf("background apply 2001: %v", err)
 	}
-	if secondRun.MatchedCount != 1 || secondRun.AppliedCount != 1 || secondRun.SkippedCount != 0 || secondRun.Truncated {
-		t.Fatalf("secondRun = %+v, want matched=1 applied=1 skipped=0 truncated=false", secondRun)
+	if !bgRes.Truncated || !bgRes.Background || !id.IsValid(id.PrefixMailRuleRun, bgRes.RunID) {
+		t.Fatalf("bgRes = %+v, want truncated=true background=true valid mrr_ run_id", bgRes)
 	}
+
+	// Wait for mail.run_rule to finish all 2,001 messages in 200-message keyset chunks.
+	for {
+		select {
+		case j := <-updates:
+			if j.Kind == KindRunRule && j.Status == jobs.StatusSucceeded {
+				goto done
+			}
+			if j.Kind == KindRunRule && (j.Status == jobs.StatusFailed || j.Status == jobs.StatusCancelled) {
+				t.Fatalf("mail.run_rule unexpectedly finished with status %s (err=%v)", j.Status, j.LastError)
+			}
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for mail.run_rule: %v", t.Context().Err())
+		}
+	}
+done:
 
 	var archivedCount int64
 	if err := f.store.Reader().QueryRowContext(t.Context(),
@@ -805,6 +837,38 @@ func TestRulesExecRunNowTruncationCap2000(t *testing.T) {
 	}
 	if archivedCount != MaxRuleRunScanLimit+1 {
 		t.Fatalf("archived count = %d, want %d", archivedCount, MaxRuleRunScanLimit+1)
+	}
+
+	// mail_accounts.version must never be bumped by background rule execution.
+	var acctVersionAfter int64
+	if err := f.store.Reader().QueryRowContext(t.Context(),
+		`SELECT version FROM mail_accounts WHERE id = ?`, acct).Scan(&acctVersionAfter); err != nil {
+		t.Fatal(err)
+	}
+	if acctVersionAfter != acctVersionBefore {
+		t.Fatalf("mail_accounts.version bumped from %d to %d", acctVersionBefore, acctVersionAfter)
+	}
+
+	// mail_rule_runs row is persisted and readable via ListRuleRuns.
+	runs, err := f.svc.ListRuleRuns(t.Context(), f.wsID)
+	if err != nil {
+		t.Fatalf("ListRuleRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].ID != bgRes.RunID || runs[0].Status != "completed" ||
+		runs[0].AppliedCount != MaxRuleRunScanLimit+1 || runs[0].SkippedCount != 0 ||
+		runs[0].RuleName != "Archive bulk" || runs[0].DestFolderID != "" {
+		t.Fatalf("ListRuleRuns = %+v", runs)
+	}
+
+	// item.changed (pillar: "mail", resource_type: "mail_rule_run") was recorded in workspace_changes.
+	var changeCount int
+	if err := f.store.Reader().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM workspace_changes WHERE workspace_id = ? AND pillar = 'mail' AND resource_type = 'mail_rule_run' AND resource_id = ?`,
+		f.wsID, bgRes.RunID).Scan(&changeCount); err != nil {
+		t.Fatal(err)
+	}
+	if changeCount != 1 {
+		t.Fatalf("mail_rule_run workspace_changes count = %d, want 1", changeCount)
 	}
 }
 
@@ -984,4 +1048,433 @@ func TestRulesExecUnfetchedBodyNeverMatches(t *testing.T) {
 	if dryContains.MatchedCount != 1 {
 		t.Fatalf("dryContains.MatchedCount = %d, want 1 (only keepID)", dryContains.MatchedCount)
 	}
+}
+
+func seedBulkInboxMessages(t *testing.T, f *ruleExecFixture, acctID, inboxID string, count int, spec func(i int) (fromAddr, subject string, uidvalidity, uid int64)) {
+	t.Helper()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	tx, err := f.store.Writer().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(t.Context(),
+		`INSERT INTO mail_messages (
+			id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+			subject, from_address, received_at, sort_at, body_fetched, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	for i := 1; i <= count; i++ {
+		msgID := id.MustNew(id.PrefixMessage)
+		thrID := id.MustNew(id.PrefixThread)
+		fromAddr, subject, uidv, uid := spec(i)
+		ts := db.FormatTime(base.Add(time.Duration(i) * time.Second))
+		if _, err := stmt.ExecContext(t.Context(),
+			msgID, f.wsID, acctID, inboxID, uidv, uid, thrID, subject, fromAddr, ts, ts, ts, ts,
+		); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRulesExecBackgroundPaginationSkipAndDestFolder verifies >2,000 Inbox
+// keyset pagination across non-matching, matching, and mid-move skipped
+// messages (including matches older than the 2,000 newest cap), plus
+// ListRuleRuns behavior when the destination folder or rule is later deleted.
+func TestRulesExecBackgroundPaginationSkipAndDestFolder(t *testing.T) {
+	t.Parallel()
+	f := newRuleExecFixture(t)
+	acct := f.account("pop3", "Personal", "alice@pop.test")
+	inbox := f.folder(acct, "INBOX", RoleInbox, true)
+	receipts := f.folder(acct, "Receipts", "", true)
+
+	// 2,250 Inbox messages:
+	// - i = 1..50 (oldest, beyond newest 2,000): 48 matching + 2 mid-move skipped
+	// - i = 51..250 (also beyond newest 2,000): 20 matching (i%10==0) + 180 non-matching
+	// - i = 251..2250 (newest 2,000): 200 matching (i%10==0) + 1800 non-matching
+	const total = 2250
+	seedBulkInboxMessages(t, f, acct, inbox, total, func(i int) (string, string, int64, int64) {
+		if i <= 2 {
+			return "billing@vendor.test", fmt.Sprintf("Old mid-move receipt %d", i), 0, -int64(i)
+		}
+		if i <= 50 {
+			return "billing@vendor.test", fmt.Sprintf("Old receipt %d", i), 1, int64(i)
+		}
+		if i%10 == 0 {
+			return "billing@vendor.test", fmt.Sprintf("Recent receipt %d", i), 1, int64(i)
+		}
+		return "friend@example.test", fmt.Sprintf("Chat %d", i), 1, int64(i)
+	})
+
+	rule, err := f.svc.CreateRule(t.Context(), f.wsID, f.userID, CreateMailRuleParams{
+		Name:          "File receipts",
+		MailAccountID: acct,
+		MatchMode:     RuleMatchAll,
+		Conditions:    []MailRuleCondition{{Field: RuleFieldFrom, Operator: RuleOpContains, Value: "billing@vendor.test"}},
+		Actions:       []MailRuleAction{{Type: RuleActionMoveToFolder, FolderID: receipts}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry run reports only matches in newest 2,000 (200) and truncated=true.
+	dry, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry.MatchedCount != 200 || !dry.Truncated || dry.Background {
+		t.Fatalf("dry = %+v, want matched=200 truncated=true background=false", dry)
+	}
+
+	updates := make(chan jobs.Job, 16)
+	f.jobs.SetOnJobUpdated(func(j jobs.Job) {
+		if j.Kind != KindRunRule || (j.Status != jobs.StatusSucceeded && j.Status != jobs.StatusFailed && j.Status != jobs.StatusCancelled) {
+			return
+		}
+		updates <- j
+	})
+	if err := f.svc.registerRuleJobs(f.jobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.jobs.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.jobs.Shutdown(context.Background()) })
+
+	bg, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bg.Background || !bg.Truncated || !id.IsValid(id.PrefixMailRuleRun, bg.RunID) {
+		t.Fatalf("bg = %+v", bg)
+	}
+
+	for {
+		select {
+		case j := <-updates:
+			if j.Kind == KindRunRule && j.Status == jobs.StatusSucceeded {
+				goto finished
+			}
+			if j.Kind == KindRunRule && (j.Status == jobs.StatusFailed || j.Status == jobs.StatusCancelled) {
+				t.Fatalf("mail.run_rule failed: %s (%v)", j.Status, j.LastError)
+			}
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		}
+	}
+finished:
+
+	// 200 recent + 20 older (51..250) + 48 oldest (3..50) = 268 moved to Receipts; 2 old mid-move skipped.
+	var movedCount int64
+	if err := f.store.Reader().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM mail_messages WHERE workspace_id = ? AND folder_id = ?`, f.wsID, receipts).Scan(&movedCount); err != nil {
+		t.Fatal(err)
+	}
+	if movedCount != 268 {
+		t.Fatalf("movedCount = %d, want 268", movedCount)
+	}
+
+	runs, err := f.svc.ListRuleRuns(t.Context(), f.wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].AppliedCount != 268 || runs[0].SkippedCount != 2 ||
+		runs[0].DestFolderID != receipts || runs[0].DestFolderName != "Receipts" || runs[0].RuleID != rule.ID {
+		t.Fatalf("ListRuleRuns = %+v", runs)
+	}
+
+	// Deleting the rule sets rule_id to NULL (ON DELETE SET NULL) while keeping the run history.
+	if err := f.svc.DeleteRule(t.Context(), f.wsID, f.userID, rule.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	runsAfterRuleDel, err := f.svc.ListRuleRuns(t.Context(), f.wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsAfterRuleDel) != 1 || runsAfterRuleDel[0].RuleID != "" || runsAfterRuleDel[0].RuleName != "File receipts" {
+		t.Fatalf("ListRuleRuns after rule delete = %+v", runsAfterRuleDel)
+	}
+
+	// Deleting the destination folder clears live DestFolderID so Bell falls back to Settings -> Rules.
+	f.exec(`DELETE FROM mail_folders WHERE workspace_id = ? AND id = ?`, f.wsID, receipts)
+	runsAfterFolderDel, err := f.svc.ListRuleRuns(t.Context(), f.wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsAfterFolderDel) != 1 || runsAfterFolderDel[0].DestFolderID != "" {
+		t.Fatalf("ListRuleRuns after folder delete = %+v", runsAfterFolderDel)
+	}
+}
+
+// TestRulesExecBackgroundRunTerminalFailureAndBlockedAdminRetry proves that a
+// terminal mail.run_rule failure invokes RegisterOnFailed to mark the
+// mail_rule_runs row failed (preserving committed partial counts), emits
+// item.changed (pillar: "mail", resource_type: "mail_rule_run"), and blocks
+// raw Admin job retry with jobs.ErrJobNotRetryable.
+func TestRulesExecBackgroundRunTerminalFailureAndBlockedAdminRetry(t *testing.T) {
+	t.Parallel()
+	f := newRuleExecFixture(t)
+	syncSvc := wsync.NewService(f.store, f.clk)
+	f.svc.syncSvc = syncSvc
+
+	acct := f.account("pop3", "Personal", "alice@pop.test")
+	inbox := f.folder(acct, "INBOX", RoleInbox, true)
+	seedBulkInboxMessages(t, f, acct, inbox, MaxRuleRunScanLimit+5, func(i int) (string, string, int64, int64) {
+		return "news@vendor.test", fmt.Sprintf("News %d", i), 1, int64(i)
+	})
+
+	rule, err := f.svc.CreateRule(t.Context(), f.wsID, f.userID, CreateMailRuleParams{
+		Name:          "Mark news read",
+		MailAccountID: acct,
+		MatchMode:     RuleMatchAll,
+		Conditions:    []MailRuleCondition{{Field: RuleFieldFrom, Operator: RuleOpContains, Value: "news@vendor.test"}},
+		Actions:       []MailRuleAction{{Type: RuleActionMarkRead}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a permanent failure on chunk 1 (after chunk 0 commits 200 messages).
+	f.svc.mu.Lock()
+	f.svc.beforeRunRuleChunk = func(_ context.Context, _ string, _ string, chunkIndex int) error {
+		if chunkIndex == 1 {
+			return jobs.Permanent(errors.New("simulated unrecoverable failure"))
+		}
+		return nil
+	}
+	f.svc.mu.Unlock()
+
+	updates := make(chan jobs.Job, 16)
+	f.jobs.SetOnJobUpdated(func(j jobs.Job) {
+		if j.Kind != KindRunRule || (j.Status != jobs.StatusSucceeded && j.Status != jobs.StatusFailed && j.Status != jobs.StatusCancelled) {
+			return
+		}
+		updates <- j
+	})
+	if err := f.svc.registerRuleJobs(f.jobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.jobs.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.jobs.Shutdown(context.Background()) })
+
+	bg, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failedJob jobs.Job
+	for {
+		select {
+		case j := <-updates:
+			if j.Kind == KindRunRule && j.Status == jobs.StatusFailed {
+				failedJob = j
+				goto failed
+			}
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		}
+	}
+failed:
+	// Terminal failure hook marked mail_rule_runs failed with committed chunk 0 count (200).
+	runs, err := f.svc.ListRuleRuns(t.Context(), f.wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].ID != bg.RunID || runs[0].Status != "failed" ||
+		runs[0].AppliedCount != ruleRunChunkSize || runs[0].CompletedAt == "" {
+		t.Fatalf("ListRuleRuns after terminal failure = %+v", runs)
+	}
+
+	// item.changed (pillar: "mail", resource_type: "mail_rule_run") emitted.
+	var changeCount int
+	if err := f.store.Reader().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM workspace_changes WHERE workspace_id = ? AND pillar = 'mail' AND resource_type = 'mail_rule_run' AND resource_id = ?`,
+		f.wsID, bg.RunID).Scan(&changeCount); err != nil {
+		t.Fatal(err)
+	}
+	if changeCount != 1 {
+		t.Fatalf("mail_rule_run workspace_changes count = %d, want 1", changeCount)
+	}
+
+	// Raw Admin retry must be refused with ErrJobNotRetryable.
+	err = f.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, rerr := f.jobs.RetryJobTx(ctx, q, failedJob.ID)
+		return rerr
+	})
+	if !errors.Is(err, jobs.ErrJobNotRetryable) {
+		t.Fatalf("RetryJobTx(mail.run_rule) err = %v, want ErrJobNotRetryable", err)
+	}
+}
+
+// TestRulesExecAccountRemovalCancelsQueuedAndExitsMidRun verifies both queued
+// account-scoped mail.run_rule cancellation on DeleteAccount (leaving
+// all-accounts runs intact) and quiet exit when an account is removed mid-run.
+func TestRulesExecAccountRemovalCancelsQueuedAndExitsMidRun(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancels queued account-scoped job on account removal", func(t *testing.T) {
+		t.Parallel()
+		f := newRuleExecFixture(t)
+		acctA := f.account("pop3", "Account A", "a@example.test")
+		acctB := f.account("pop3", "Account B", "b@example.test")
+		inboxA := f.folder(acctA, "INBOX", RoleInbox, true)
+		inboxB := f.folder(acctB, "INBOX", RoleInbox, true)
+
+		seedBulkInboxMessages(t, f, acctA, inboxA, MaxRuleRunScanLimit+1, func(i int) (string, string, int64, int64) {
+			return "a-sender@vendor.test", fmt.Sprintf("A-%d", i), 1, int64(i)
+		})
+		seedBulkInboxMessages(t, f, acctB, inboxB, 5, func(i int) (string, string, int64, int64) {
+			return "b-sender@vendor.test", fmt.Sprintf("B-%d", i), 1, int64(i)
+		})
+
+		acctRule, err := f.svc.CreateRule(t.Context(), f.wsID, f.userID, CreateMailRuleParams{
+			Name:          "Acct A rule",
+			MailAccountID: acctA,
+			MatchMode:     RuleMatchAll,
+			Conditions:    []MailRuleCondition{{Field: RuleFieldFrom, Operator: RuleOpContains, Value: "a-sender@vendor.test"}},
+			Actions:       []MailRuleAction{{Type: RuleActionStar}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allAcctsRule, err := f.svc.CreateRule(t.Context(), f.wsID, f.userID, CreateMailRuleParams{
+			Name:          "All accounts rule",
+			MailAccountID: "",
+			MatchMode:     RuleMatchAll,
+			Conditions:    []MailRuleCondition{{Field: RuleFieldFrom, Operator: RuleOpContains, Value: "b-sender@vendor.test"}},
+			Actions:       []MailRuleAction{{Type: RuleActionStar}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Do not start f.jobs yet so both enqueued mail.run_rule jobs remain queued.
+		acctRun, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, acctRule.ID, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allRun, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, allAcctsRule.ID, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !acctRun.Background || !allRun.Background {
+			t.Fatalf("expected both runs to enqueue in background: acct=%+v all=%+v", acctRun, allRun)
+		}
+
+		// Removing Account A cancels Account A's queued mail.run_rule job and
+		// removes its incomplete mail_rule_runs row, while leaving the
+		// all-accounts job queued.
+		if err := f.svc.DeleteAccount(t.Context(), f.wsID, f.userID, acctA, ""); err != nil {
+			t.Fatalf("DeleteAccount(acctA): %v", err)
+		}
+
+		var acctJobStatus, allJobStatus string
+		if err := f.store.Reader().QueryRowContext(t.Context(),
+			`SELECT status FROM jobs WHERE workspace_id = ? AND kind = ? AND dedupe_key = ?`,
+			f.wsID, KindRunRule, KindRunRule+":"+acctRun.RunID).Scan(&acctJobStatus); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.Reader().QueryRowContext(t.Context(),
+			`SELECT status FROM jobs WHERE workspace_id = ? AND kind = ? AND dedupe_key = ?`,
+			f.wsID, KindRunRule, KindRunRule+":"+allRun.RunID).Scan(&allJobStatus); err != nil {
+			t.Fatal(err)
+		}
+		if acctJobStatus != string(jobs.StatusCancelled) {
+			t.Fatalf("account-scoped mail.run_rule job status = %q, want cancelled", acctJobStatus)
+		}
+		if allJobStatus != string(jobs.StatusQueued) {
+			t.Fatalf("all-accounts mail.run_rule job status = %q, want queued", allJobStatus)
+		}
+
+		var acctRunRowCount int
+		if err := f.store.Reader().QueryRowContext(t.Context(),
+			`SELECT COUNT(*) FROM mail_rule_runs WHERE id = ?`, acctRun.RunID).Scan(&acctRunRowCount); err != nil {
+			t.Fatal(err)
+		}
+		if acctRunRowCount != 0 {
+			t.Fatalf("incomplete mail_rule_runs row count = %d, want 0 after account removal", acctRunRowCount)
+		}
+	})
+
+	t.Run("exits quietly when target account is removed mid-run", func(t *testing.T) {
+		t.Parallel()
+		f := newRuleExecFixture(t)
+		acct := f.account("pop3", "Removed mid-run", "mid@example.test")
+		inbox := f.folder(acct, "INBOX", RoleInbox, true)
+		seedBulkInboxMessages(t, f, acct, inbox, MaxRuleRunScanLimit+1, func(i int) (string, string, int64, int64) {
+			return "mid@vendor.test", fmt.Sprintf("Mid-%d", i), 1, int64(i)
+		})
+
+		rule, err := f.svc.CreateRule(t.Context(), f.wsID, f.userID, CreateMailRuleParams{
+			Name:          "Mid-run rule",
+			MailAccountID: acct,
+			MatchMode:     RuleMatchAll,
+			Conditions:    []MailRuleCondition{{Field: RuleFieldFrom, Operator: RuleOpContains, Value: "mid@vendor.test"}},
+			Actions:       []MailRuleAction{{Type: RuleActionMarkRead}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		f.svc.mu.Lock()
+		f.svc.beforeRunRuleChunk = func(ctx context.Context, _ string, _ string, chunkIndex int) error {
+			if chunkIndex == 1 {
+				return f.svc.DeleteAccount(ctx, f.wsID, f.userID, acct, "")
+			}
+			return nil
+		}
+		f.svc.mu.Unlock()
+
+		updates := make(chan jobs.Job, 16)
+		f.jobs.SetOnJobUpdated(func(j jobs.Job) {
+			if j.Kind != KindRunRule || (j.Status != jobs.StatusSucceeded && j.Status != jobs.StatusFailed && j.Status != jobs.StatusCancelled) {
+				return
+			}
+			updates <- j
+		})
+		if err := f.svc.registerRuleJobs(f.jobs); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.jobs.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.jobs.Shutdown(context.Background()) })
+
+		bg, err := f.svc.RunRule(t.Context(), f.wsID, f.userID, rule.ID, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for {
+			select {
+			case j := <-updates:
+				if j.Kind == KindRunRule && j.Status == jobs.StatusSucceeded {
+					goto exited
+				}
+				if j.Kind == KindRunRule && j.Status == jobs.StatusFailed {
+					t.Fatalf("mail.run_rule failed instead of exiting quietly on mid-run account removal: %v", j.LastError)
+				}
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
+		}
+	exited:
+		runs, err := f.svc.ListRuleRuns(t.Context(), f.wsID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) != 0 {
+			t.Fatalf("expected zero completed/failed runs after mid-run account removal, got %+v (runID=%s)", runs, bg.RunID)
+		}
+	})
 }
