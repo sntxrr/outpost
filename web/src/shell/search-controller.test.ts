@@ -439,6 +439,33 @@ describe('SearchController', () => {
     expect(h.controller.getSnapshot().open).toBe(false);
     expect(h.controller.getSnapshot().search).toBe('');
 
+    // Enter with a stale highlightedEntry from a previous list falls back to the first enabled
+    // visible entry, while a live highlightedEntry in visibleEntries selects that exact item.
+    const staleEntry: SearchEntry = { id: 'stale-nav', label: 'Drive', kind: 'navigation', icon: Search, run: vi.fn() };
+    const runCreate1 = vi.fn();
+    const runCreate2 = vi.fn();
+    const create1: SearchEntry = { id: 'create-note', label: 'New note', kind: 'create', icon: Search, run: runCreate1 };
+    const create2: SearchEntry = { id: 'create-event', label: 'New event', kind: 'create', icon: Search, run: runCreate2 };
+
+    h.controller.handleFocusRequest({ scope: null, open: true });
+    h.controller.handleInputValueChange('create:note Q3', 'input-change');
+    const staleEnter = h.controller.handleKeyDown({
+      key: 'Enter', shiftKey: false, isComposing: false,
+      highlightedEntry: staleEntry, operatorEntries: [], visibleEntries: [create1, create2],
+    });
+    expect(staleEnter).toEqual({ preventDefault: true, stopPropagation: false, preventBaseUIHandler: true });
+    expect(runCreate1).toHaveBeenCalledTimes(1);
+    expect(staleEntry.run).not.toHaveBeenCalled();
+
+    h.controller.handleFocusRequest({ scope: null, open: true });
+    h.controller.handleInputValueChange('create:', 'input-change');
+    const liveEnter = h.controller.handleKeyDown({
+      key: 'Enter', shiftKey: false, isComposing: false,
+      highlightedEntry: create2, operatorEntries: [], visibleEntries: [create1, create2],
+    });
+    expect(liveEnter).toEqual({ preventDefault: true, stopPropagation: false, preventBaseUIHandler: true });
+    expect(runCreate2).toHaveBeenCalledTimes(1);
+
     // Phone overlay open, desktop resize dismissal, and close button clearing active search.
     h.setPhone(true);
     h.controller.openPhoneSearch();

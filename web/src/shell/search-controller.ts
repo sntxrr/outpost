@@ -682,10 +682,16 @@ export class SearchController {
       }
     }
 
-    if (key === 'Enter' && this.core.open && !highlightedEntry && (this.core.search.trim() !== '' || this.core.filters.length > 0) && visibleEntries.length > 0) {
-      const firstEnabled = visibleEntries.find((item) => !item.disabled);
-      if (firstEnabled) {
-        this.handleSelect(firstEnabled);
+    if (key === 'Enter' && this.core.open && (this.core.search.trim() !== '' || this.core.filters.length > 0) && visibleEntries.length > 0) {
+      // Match highlightedEntry against the current visibleEntries so a stale highlight from a
+      // previous list (before Base UI's autoHighlight re-runs) never drops Enter, and select
+      // directly so Enter never depends on Base UI's internal activeIndex catching up.
+      const highlighted = highlightedEntry
+        ? visibleEntries.find((item) => item.id === highlightedEntry.id && !item.disabled)
+        : undefined;
+      const target = highlighted ?? visibleEntries.find((item) => !item.disabled);
+      if (target) {
+        this.handleSelect(target);
         return { preventDefault: true, stopPropagation: false, preventBaseUIHandler: true };
       }
     }
