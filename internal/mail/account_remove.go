@@ -455,6 +455,17 @@ func cancelQueuedMailJobsForAccountTx(ctx context.Context, q *sqlcgen.Queries, w
 		}); err != nil {
 			return err
 		}
+		if job.Kind == KindRunRule {
+			var p runRuleJobPayload
+			if json.Unmarshal([]byte(job.PayloadJson), &p) == nil && p.RunID != "" {
+				if _, err := q.DeleteIncompleteMailRuleRun(ctx, sqlcgen.DeleteIncompleteMailRuleRunParams{
+					WorkspaceID: workspaceID,
+					ID:          p.RunID,
+				}); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -473,7 +484,7 @@ func queuedJobBelongsToAccount(
 	draftSet, outboxSet, snoozeSet, msgSet map[string]bool,
 ) bool {
 	switch job.Kind {
-	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages:
+	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule:
 		var p struct {
 			AccountID string `json:"account_id"`
 		}

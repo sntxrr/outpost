@@ -19,10 +19,12 @@ const (
 
 // RunMailRuleResult is returned by POST /api/v1/mail/rules/{id}/run.
 type RunMailRuleResult struct {
-	MatchedCount int64 `json:"matched_count" doc:"Number of scanned Inbox messages that matched the rule."`
-	AppliedCount int64 `json:"applied_count" doc:"Number of matching messages the rule was applied to (0 when dry_run is true)."`
-	SkippedCount int64 `json:"skipped_count" doc:"Number of matching messages skipped because they were mid-move or had an unresolvable destination folder."`
-	Truncated    bool  `json:"truncated" doc:"True when more than 2,000 Inbox messages exist and only the newest 2,000 were scanned."`
+	MatchedCount int64  `json:"matched_count" doc:"Number of scanned Inbox messages that matched the rule (0 when queued in background)."`
+	AppliedCount int64  `json:"applied_count" doc:"Number of matching messages the rule was applied to (0 when dry_run or background is true)."`
+	SkippedCount int64  `json:"skipped_count" doc:"Number of matching messages skipped because they were mid-move or had an unresolvable destination folder."`
+	Truncated    bool   `json:"truncated" doc:"True when more than 2,000 Inbox messages exist."`
+	Background   bool   `json:"background" doc:"True when more than 2,000 Inbox messages exist and execution was queued as a durable background job."`
+	RunID        string `json:"run_id,omitempty" doc:"Background Mail Rule run identifier (mrr_...) when background is true."`
 }
 
 // RuleMessageOutcome describes what rule execution did to one message.
@@ -534,11 +536,13 @@ func (s *Service) executeArrivalRulesSavepoint(ctx context.Context, workspaceID 
 	return spOut, nil
 }
 
-// RunRule scans up to MaxRuleRunScanLimit current RoleInbox messages for the
-// rule's target account(s). When dryRun is true it counts matches without
-// mutating messages or rule statistics; when dryRun is false it applies the
-// rule per message in bounded write transactions (ruleRunChunkSize per commit)
-// with skip-and-report semantics and emits SSE updates.
+// RunRule previews or applies a single Mail Rule against current RoleInbox
+// messages for the rule's target account(s). When dryRun is true it scans up
+// to MaxRuleRunScanLimit (2,000) newest Inbox messages without mutating
+// messages or rule statistics. When dryRun is false it runs synchronously in
+// 200-message chunks when 2,000 or fewer Inbox messages exist, or enqueues a
+// durable mail.run_rule background job walking all Inbox messages in
+// 200-message keyset-paginated chunks when more than 2,000 exist.
 func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID string, dryRun bool) (RunMailRuleResult, error) {
 	var (
 		out        RunMailRuleResult
@@ -553,6 +557,20 @@ func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID strin
 			return err
 		}
 		rule := ruleFromRow(row, nil)
+		if !dryRun {
+			count, err := q.CountMailInboxMessagesUpToLimit(ctx, sqlcgen.CountMailInboxMessagesUpToLimitParams{
+				WorkspaceID:   workspaceID,
+				MailAccountID: rule.MailAccountID,
+				ScanLimit:     MaxRuleRunScanLimit + 1,
+			})
+			if err != nil {
+				return err
+			}
+			if count > MaxRuleRunScanLimit {
+				out.Truncated = true
+				return nil
+			}
+		}
 		msgs, err := q.ListMailInboxMessagesForRuleRun(ctx, sqlcgen.ListMailInboxMessagesForRuleRunParams{
 			WorkspaceID:   workspaceID,
 			MailAccountID: rule.MailAccountID,
@@ -576,8 +594,14 @@ func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID strin
 		}
 		return nil
 	})
-	if err != nil || dryRun || len(matchedIDs) == 0 {
+	if err != nil || dryRun {
 		return out, err
+	}
+	if out.Truncated {
+		return s.enqueueBackgroundRuleRun(ctx, workspaceID, userID, ruleID)
+	}
+	if len(matchedIDs) == 0 {
+		return out, nil
 	}
 
 	// Reset MatchedCount and accumulate exact live counts across chunks so

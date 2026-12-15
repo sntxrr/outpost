@@ -1079,6 +1079,19 @@ type MailRule struct {
 	UpdatedAt      string         `json:"updated_at"`
 }
 
+type MailRuleRun struct {
+	ID           string         `json:"id"`
+	WorkspaceID  string         `json:"workspace_id"`
+	RuleID       sql.NullString `json:"rule_id"`
+	RuleName     string         `json:"rule_name"`
+	DestFolderID string         `json:"dest_folder_id"`
+	Status       string         `json:"status"`
+	AppliedCount int64          `json:"applied_count"`
+	SkippedCount int64          `json:"skipped_count"`
+	CompletedAt  sql.NullString `json:"completed_at"`
+	CreatedAt    string         `json:"created_at"`
+}
+
 type MailSearchArchiveState struct {
 	MailAccountID     string `json:"mail_account_id"`
 	WorkspaceID       string `json:"workspace_id"`

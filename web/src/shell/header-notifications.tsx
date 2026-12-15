@@ -144,6 +144,18 @@ function NotificationRow({
         </Link>
       );
       break;
+    case '/settings/mail':
+      link = (
+        <Link
+          to="/settings/mail"
+          hash={item.destination.hash}
+          className="notifications-item-link"
+          onClick={handleLinkClick}
+        >
+          {content}
+        </Link>
+      );
+      break;
     case '/settings/mail/$accountId':
       link = (
         <Link

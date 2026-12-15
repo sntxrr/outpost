@@ -2,6 +2,7 @@ import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
 import { type FormEvent, type RefObject, useId, useMemo, useRef, useState } from 'react';
 import { ActionError, SubmitButton } from '../account/controls';
 import { Dialog } from '../components/ui/dialog';
+import { showToast } from '../components/ui/toast';
 import { useMailAccounts } from './accounts-query';
 import {
   type MailFolder,
@@ -12,8 +13,10 @@ import {
   type MailRuleConditionField,
   type MailRuleConditionOperator,
   type MailRuleMatchMode,
+  type MailRuleRunResult,
   useCreateMailRule,
   useMailFolders,
+  useRunMailRule,
   useUpdateMailRule,
 } from './api';
 import './rule-dialog.css';
@@ -37,6 +40,8 @@ export interface MailRuleDialogProps {
   finalFocus?: RefObject<HTMLElement | null>;
   close: () => void;
   onSaved?: (saved: MailRule) => void;
+  /** Invoked when saved with "Also apply to existing Inbox messages" checked and preview needs confirmation. */
+  onRunPreview?: (saved: MailRule, preview: MailRuleRunResult) => void;
 }
 
 export const RULE_FIELD_OPTIONS: readonly { value: MailRuleConditionField; label: string }[] = [
@@ -122,6 +127,7 @@ export function MailRuleDialog({
   finalFocus,
   close,
   onSaved,
+  onRunPreview,
 }: MailRuleDialogProps) {
   const formID = useId();
   const nameRef = useRef<HTMLInputElement>(null);
@@ -131,6 +137,7 @@ export function MailRuleDialog({
   const foldersQuery = useMailFolders(userID);
   const createMutation = useCreateMailRule(userID);
   const updateMutation = useUpdateMailRule(userID);
+  const previewRunMutation = useRunMailRule(userID);
 
   const [initialETag] = useState(rule?.etag ?? '');
   const [name, setName] = useState(rule?.name ?? initial?.name ?? '');
@@ -178,6 +185,7 @@ export function MailRuleDialog({
   const [stopProcessing, setStopProcessing] = useState<boolean>(
     rule?.stop_processing ?? initial?.stop_processing ?? false,
   );
+  const [applyExisting, setApplyExisting] = useState(false);
   const [validationError, setValidationError] = useState<Error | null>(null);
 
   const accounts = accountsQuery.data ?? [];
@@ -212,7 +220,7 @@ export function MailRuleDialog({
   const hasMoveAction =
     selectedActions.move_to_folder || selectedActions.archive || selectedActions.trash;
 
-  const pending = createMutation.isPending || updateMutation.isPending;
+  const pending = createMutation.isPending || updateMutation.isPending || previewRunMutation.isPending;
   const serverError = createMutation.error ?? updateMutation.error;
   const displayError = validationError ?? (serverError instanceof Error ? serverError : null);
 
@@ -361,6 +369,44 @@ export function MailRuleDialog({
 
     setValidationError(null);
 
+    const isEdit = Boolean(rule);
+    const handleAfterSave = (saved: MailRule) => {
+      if (!applyExisting) {
+        onSaved?.(saved);
+        close();
+        return;
+      }
+      previewRunMutation.mutate(
+        { id: saved.id, dryRun: true },
+        {
+          onSuccess: (preview) => {
+            if (preview.matched_count === 0 && !preview.truncated) {
+              showToast({
+                message: isEdit
+                  ? `Saved rule "${saved.name}" · No existing Inbox messages matched`
+                  : `Created rule "${saved.name}" · No existing Inbox messages matched`,
+              });
+              close();
+              return;
+            }
+            onSaved?.(saved);
+            onRunPreview?.(saved, preview);
+            close();
+          },
+          onError: (err) => {
+            showToast({
+              tone: 'error',
+              message: isEdit
+                ? `Saved rule "${saved.name}", but could not check Inbox`
+                : `Created rule "${saved.name}", but could not check Inbox`,
+              detail: err instanceof Error ? err.message : undefined,
+            });
+            close();
+          },
+        },
+      );
+    };
+
     if (rule) {
       updateMutation.mutate(
         {
@@ -376,10 +422,7 @@ export function MailRuleDialog({
           },
         },
         {
-          onSuccess: (saved) => {
-            onSaved?.(saved);
-            close();
-          },
+          onSuccess: handleAfterSave,
         },
       );
     } else {
@@ -394,10 +437,7 @@ export function MailRuleDialog({
           stop_processing: stopProcessing,
         },
         {
-          onSuccess: (saved) => {
-            onSaved?.(saved);
-            close();
-          },
+          onSuccess: handleAfterSave,
         },
       );
     }
@@ -724,18 +764,35 @@ export function MailRuleDialog({
           </div>
         </section>
 
-        <label className="mail-rule-action-check">
-          <input
-            type="checkbox"
-            checked={stopProcessing}
-            data-testid="mail-rule-stop-processing"
-            onChange={(event) => {
-              clearErrors();
-              setStopProcessing(event.currentTarget.checked);
-            }}
-          />
-          <span>Stop processing more rules when this rule matches</span>
-        </label>
+        <div className="mail-rule-options">
+          <label className="mail-rule-action-check">
+            <input
+              type="checkbox"
+              checked={stopProcessing}
+              disabled={pending}
+              data-testid="mail-rule-stop-processing"
+              onChange={(event) => {
+                clearErrors();
+                setStopProcessing(event.currentTarget.checked);
+              }}
+            />
+            <span>Stop processing more rules when this rule matches</span>
+          </label>
+
+          <label className="mail-rule-action-check">
+            <input
+              type="checkbox"
+              checked={applyExisting}
+              disabled={pending}
+              data-testid="mail-rule-apply-existing"
+              onChange={(event) => {
+                clearErrors();
+                setApplyExisting(event.currentTarget.checked);
+              }}
+            />
+            <span>Also apply to existing Inbox messages</span>
+          </label>
+        </div>
 
         <ActionError error={displayError} />
 
@@ -744,7 +801,7 @@ export function MailRuleDialog({
             Cancel
           </button>
           <SubmitButton pending={pending} disabled={waitingOnFolders}>
-            {rule ? 'Save rule' : 'Create rule'}
+            {previewRunMutation.isPending ? 'Checking Inbox…' : rule ? 'Save rule' : 'Create rule'}
           </SubmitButton>
         </div>
       </form>

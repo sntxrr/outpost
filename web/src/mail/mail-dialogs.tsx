@@ -5,6 +5,7 @@ import { FolderDialog, MoveFolderPicker, type FolderDialogState } from './folder
 import { rowNoun, sharedFolderRole } from './mail-list-rows';
 import { usePrefetchMailMoveRecents } from './move-suggestions-api';
 import type { MailRuleInitialDraft } from './rule-dialog';
+import type { MailRuleRunPreview } from './rule-run-dialog';
 import { SnoozePickerDialog } from './snooze/snooze-menu';
 import { MailSourceDialog } from './source-dialog';
 import type { MailReadingController } from './use-mail-reading';
@@ -13,6 +14,10 @@ import type { MailViewData } from './use-mail-view-data';
 
 const MailRuleDialog = lazy(() =>
   import('./rule-dialog').then((mod) => ({ default: mod.MailRuleDialog })),
+);
+
+const MailRuleRunDialog = lazy(() =>
+  import('./rule-run-dialog').then((mod) => ({ default: mod.MailRuleRunDialog })),
 );
 
 interface MailDialogsProps {
@@ -25,6 +30,9 @@ interface MailDialogsProps {
   onCloseFolderDialog: () => void;
   ruleDialog: { key: number; initial: MailRuleInitialDraft } | null;
   onCloseRuleDialog: () => void;
+  ruleRunPreview: MailRuleRunPreview | null;
+  onOpenRuleRunPreview: (preview: MailRuleRunPreview) => void;
+  onCloseRuleRunPreview: () => void;
   listPaneRef: RefObject<HTMLElement | null>;
   onClearSelectionAndReader: () => void;
 }
@@ -39,6 +47,9 @@ export function MailDialogs({
   onCloseFolderDialog,
   ruleDialog,
   onCloseRuleDialog,
+  ruleRunPreview,
+  onOpenRuleRunPreview,
+  onCloseRuleRunPreview,
   listPaneRef,
   onClearSelectionAndReader,
 }: MailDialogsProps) {
@@ -147,6 +158,19 @@ export function MailDialogs({
             onSaved={(created) => {
               showToast({ message: `Created rule "${created.name}"` });
             }}
+            onRunPreview={(created, result) => {
+              onOpenRuleRunPreview({ rule: created, result });
+            }}
+          />
+        </Suspense>
+      )}
+      {ruleRunPreview && (
+        <Suspense fallback={null}>
+          <MailRuleRunDialog
+            userID={userID}
+            preview={ruleRunPreview}
+            folders={folders}
+            close={onCloseRuleRunPreview}
           />
         </Suspense>
       )}

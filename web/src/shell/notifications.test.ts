@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { components } from '../api/schema';
 import type { MailAccount } from '../mail/api';
 import type { OutboxEntry } from '../mail/outbox/outbox-query';
+import type { MailRuleRun } from '../mail/rule-runs-query';
 import {
   buildAdminStorageNotifications,
   buildAdminSystemNotifications,
   buildCalendarReminderNotifications,
   buildMailApprovalNotifications,
+  buildMailRuleRunNotifications,
   buildMailSyncNotifications,
   buildNotificationDismissalInputs,
   buildSyncConnectionNotifications,
@@ -593,5 +595,88 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
         [{ ...sampleItems[1]!, revision: 'exceeded' }],
       ),
     ).toEqual(['storage:workspace']);
+  });
+
+  it('builds dismissible Mail group notifications for completed and failed background rule runs', () => {
+    const runs: MailRuleRun[] = [
+      {
+        id: 'mrr_01',
+        rule_id: 'mrl_01',
+        rule_name: 'File receipts',
+        dest_folder_id: 'mfl_00000000-0000-7000-8000-000000000001',
+        dest_folder_name: 'Receipts',
+        status: 'completed',
+        applied_count: 248,
+        skipped_count: 2,
+        completed_at: '2026-12-15T12:00:00Z',
+        created_at: '2026-12-15T11:59:00Z',
+      },
+      {
+        id: 'mrr_02',
+        rule_name: 'Archive newsletters',
+        status: 'completed',
+        applied_count: 1,
+        skipped_count: 0,
+        completed_at: '2026-12-15T12:01:00Z',
+        created_at: '2026-12-15T12:00:00Z',
+      },
+      {
+        id: 'mrr_03',
+        rule_name: 'Zero matches',
+        status: 'completed',
+        applied_count: 0,
+        skipped_count: 0,
+        completed_at: '2026-12-15T12:02:00Z',
+        created_at: '2026-12-15T12:01:00Z',
+      },
+      {
+        id: 'mrr_04',
+        rule_name: 'Broken rule',
+        dest_folder_id: 'mfl_00000000-0000-7000-8000-000000000001',
+        dest_folder_name: 'Receipts',
+        status: 'failed',
+        applied_count: 200,
+        skipped_count: 0,
+        completed_at: '2026-12-15T12:03:00Z',
+        created_at: '2026-12-15T12:02:00Z',
+      },
+    ];
+
+    const items = buildMailRuleRunNotifications(runs);
+    expect(items).toHaveLength(4);
+    expect(items[0]).toMatchObject({
+      id: 'mail-rule-run:mrr_01',
+      revision: 'completed:2026-12-15T12:00:00Z',
+      group: 'mail',
+      tone: 'info',
+      title: 'Rule "File receipts" finished',
+      detail: 'Applied to 248 messages (2 skipped)',
+      actionLabel: 'Open Receipts',
+      destination: { to: '/mail', search: { folder: 'mfl_00000000-0000-7000-8000-000000000001' } },
+      testID: 'notification-mail-rule-run-mrr_01',
+    });
+    expect(isNotificationDismissible(items[0]!)).toBe(true);
+    expect(items[1]).toMatchObject({
+      id: 'mail-rule-run:mrr_02',
+      group: 'mail',
+      tone: 'info',
+      detail: 'Applied to 1 message',
+      actionLabel: 'View rules',
+      destination: { to: '/settings/mail', hash: 'mail-rules' },
+    });
+    expect(items[2]).toMatchObject({
+      id: 'mail-rule-run:mrr_03',
+      detail: 'No Inbox messages matched.',
+      destination: { to: '/settings/mail', hash: 'mail-rules' },
+    });
+    expect(items[3]).toMatchObject({
+      id: 'mail-rule-run:mrr_04',
+      group: 'mail',
+      tone: 'error',
+      title: 'Rule "Broken rule" failed',
+      detail: 'Stopped after applying to 200 messages. Run again from Rules if needed.',
+      actionLabel: 'View rules',
+      destination: { to: '/settings/mail', hash: 'mail-rules' },
+    });
   });
 });

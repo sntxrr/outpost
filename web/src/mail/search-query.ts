@@ -6,6 +6,7 @@ export type MailSearchHit = components['schemas']['MailSearchHit'];
 type SearchQuery = NonNullable<operations['searchMail']['parameters']['query']>;
 
 const messageIDPattern = /^(msg|thr)_[0-9a-f-]{36}$/;
+const folderIDPattern = /^mfl_[0-9a-f-]{36}$/;
 
 export async function searchMailRequest(query: SearchQuery, signal: AbortSignal) {
   return requireData(await apiClient.GET('/api/v1/mail/search', { params: { query }, signal }));
@@ -24,12 +25,13 @@ export type MailPhoneScreen = 'mailboxes' | 'message';
 export type MailRouteView = MailPhoneScreen | 'outbox';
 
 /**
- * Reads the Email search (?q=), a message to open (?message=) and the view
- * (?view=) from the address bar.
+ * Reads the Email search (?q=), a message to open (?message=), a folder to
+ * open (?folder=), and the view (?view=) from the address bar.
  */
-export function validateMailSearch({ q, message, view, sort }: Record<string, unknown>): {
+export function validateMailSearch({ q, message, folder, view, sort }: Record<string, unknown>): {
   q?: string;
   message?: string;
+  folder?: string;
   view?: MailRouteView;
   sort?: 'newest';
 } {
@@ -37,11 +39,13 @@ export function validateMailSearch({ q, message, view, sort }: Record<string, un
   const validated: {
     q?: string;
     message?: string;
+    folder?: string;
     view?: MailRouteView;
     sort?: 'newest';
   } = {
     q: typeof query === 'string' && query ? query.slice(0, 1024) : undefined,
     message: typeof message === 'string' && messageIDPattern.test(message) ? message : undefined,
+    folder: typeof folder === 'string' && folderIDPattern.test(folder) ? folder : undefined,
     view: view === 'mailboxes' || view === 'message' || view === 'outbox' ? view : undefined,
   };
   if (sort === 'newest') validated.sort = 'newest';

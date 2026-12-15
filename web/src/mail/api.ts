@@ -561,8 +561,8 @@ export function useRunMailRule(userID: string) {
         }),
       );
     },
-    onSuccess: (_result, variables) => {
-      if (variables.dryRun) return;
+    onSuccess: (result, variables) => {
+      if (variables.dryRun || result.background) return;
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'messages'] });

@@ -2,7 +2,8 @@ import { InfiniteQueryObserver, QueryClient, QueryObserver, type InfiniteData } 
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startAdminEventStream } from '../admin/events';
-import { mailFoldersKey, type MailFolder } from '../mail/api';
+import { mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
+import { mailRuleRunsKey } from '../mail/rule-runs-query';
 import { createWorkspaceEventDispatcher, type WorkspaceEventDispatcher } from './dispatcher';
 import { recordDriveQuerySeqValue } from './drive-seq';
 import {
@@ -1364,5 +1365,53 @@ describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up
     transport.latest().open();
     await vi.advanceTimersByTimeAsync(120);
     expect(listFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates only mail rule runs and rules on item.changed mail_rule_run without cancelling active message lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let messagesAborted = false;
+    let messagesDeferred = createDeferred<string>();
+    const messagesFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        messagesAborted = true;
+      });
+      return messagesDeferred.promise;
+    });
+    const ruleRunsFetch = vi.fn(async () => ['run-v1']);
+    const rulesFetch = vi.fn(async () => ['rule-v1']);
+
+    observeQuery(queryClient, mailRuleRunsKey(userID), ruleRunsFetch);
+    observeQuery(queryClient, mailRulesKey(userID), rulesFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    ruleRunsFetch.mockClear();
+    rulesFetch.mockClear();
+
+    // Start an in-flight active Mail message list fetch AFTER the stream is open.
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], messagesFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+
+    // Emit item.changed for mail_rule_run.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_rule_run',
+      resource_id: 'mrr_01',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(ruleRunsFetch).toHaveBeenCalledTimes(1);
+    expect(rulesFetch).toHaveBeenCalledTimes(1);
+    expect(messagesAborted).toBe(false);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+
+    messagesDeferred.resolve('messages-v1');
+    await vi.advanceTimersByTimeAsync(0);
   });
 });

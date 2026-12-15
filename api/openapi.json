@@ -11520,6 +11520,82 @@
         ],
         "type": "object"
       },
+      "MailRuleRunListOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MailRuleRunResource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "MailRuleRunResource": {
+        "additionalProperties": false,
+        "properties": {
+          "applied_count": {
+            "description": "Number of matching Inbox messages the rule was applied to.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "completed_at": {
+            "description": "Timestamp when the run completed or failed.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "Timestamp when the run was queued.",
+            "type": "string"
+          },
+          "dest_folder_id": {
+            "description": "Destination Mail Folder identifier (mfl_...) for move_to_folder rules when the folder still exists.",
+            "type": "string"
+          },
+          "dest_folder_name": {
+            "description": "Display name of the destination Mail Folder when available.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Background Mail Rule run identifier (mrr_...).",
+            "type": "string"
+          },
+          "rule_id": {
+            "description": "Mail Rule identifier (mrl_...), omitted if the rule was deleted.",
+            "type": "string"
+          },
+          "rule_name": {
+            "description": "Name of the Mail Rule when the run started.",
+            "type": "string"
+          },
+          "skipped_count": {
+            "description": "Number of matching Inbox messages skipped.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Terminal status of the background rule run.",
+            "enum": [
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "rule_name",
+          "status",
+          "applied_count",
+          "skipped_count",
+          "completed_at",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "MailScheduledPage": {
         "additionalProperties": false,
         "properties": {
@@ -16388,14 +16464,22 @@
         "additionalProperties": false,
         "properties": {
           "applied_count": {
-            "description": "Number of matching messages the rule was applied to (0 when dry_run is true).",
+            "description": "Number of matching messages the rule was applied to (0 when dry_run or background is true).",
             "format": "int64",
             "type": "integer"
           },
+          "background": {
+            "description": "True when more than 2,000 Inbox messages exist and execution was queued as a durable background job.",
+            "type": "boolean"
+          },
           "matched_count": {
-            "description": "Number of scanned Inbox messages that matched the rule.",
+            "description": "Number of scanned Inbox messages that matched the rule (0 when queued in background).",
             "format": "int64",
             "type": "integer"
+          },
+          "run_id": {
+            "description": "Background Mail Rule run identifier (mrr_...) when background is true.",
+            "type": "string"
           },
           "skipped_count": {
             "description": "Number of matching messages skipped because they were mid-move or had an unresolvable destination folder.",
@@ -16403,7 +16487,7 @@
             "type": "integer"
           },
           "truncated": {
-            "description": "True when more than 2,000 Inbox messages exist and only the newest 2,000 were scanned.",
+            "description": "True when more than 2,000 Inbox messages exist.",
             "type": "boolean"
           }
         },
@@ -16411,7 +16495,8 @@
           "matched_count",
           "applied_count",
           "skipped_count",
-          "truncated"
+          "truncated",
+          "background"
         ],
         "type": "object"
       },
@@ -54804,6 +54889,145 @@
         ]
       }
     },
+    "/api/v1/mail/rules/runs": {
+      "get": {
+        "operationId": "listMailRuleRuns",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailRuleRunListOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List recent completed or failed background Mail Rule runs in the Workspace",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/rules/{id}": {
       "delete": {
         "operationId": "deleteMailRule",
@@ -55288,7 +55512,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "Preview or apply a single Mail Rule against current Inbox messages (up to 2,000 per run)",
+        "summary": "Preview or apply a single Mail Rule against current Inbox messages (running in background when over 2,000)",
         "tags": [
           "Mail"
         ]
