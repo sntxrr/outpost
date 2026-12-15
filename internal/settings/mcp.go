@@ -476,6 +476,7 @@ func (s *Service) UpdateAdminMCP(ctx context.Context, p *authctx.Principal, patc
 	}
 
 	var result MCPAdminResource
+	var disabledInstance, disabledAccessTokens, policyChanged bool
 	err = s.WithOperationalSettingsLock(func() error {
 		var resolved *config.Config
 		var configChanged bool
@@ -573,6 +574,7 @@ func (s *Service) UpdateAdminMCP(ctx context.Context, p *authctx.Principal, patc
 						return err
 					}
 					result = buildMCPAdminResource(resolved, stored, afterCounts)
+					disabledInstance = true
 					return nil
 				}
 				// Already off with nothing to purge: pure no-op.
@@ -614,6 +616,7 @@ func (s *Service) UpdateAdminMCP(ctx context.Context, p *authctx.Principal, patc
 					return err
 				}
 				stored.accessTokensEnabled = false
+				disabledAccessTokens = true
 				auditSettingsUpdated = true
 				changedSettingsFields = append(changedSettingsFields, "access_tokens_enabled")
 			} else if patch.AccessTokensEnabled != nil && *patch.AccessTokensEnabled && !stored.accessTokensEnabled {
@@ -816,6 +819,7 @@ func (s *Service) UpdateAdminMCP(ctx context.Context, p *authctx.Principal, patc
 				}
 			}
 			if auditPermissionsUpdated {
+				policyChanged = true
 				effective := stored.ceiling.ApplyConfig(resolved.MCP, resolved.MCPProvenance())
 				if err := insertAuditLog(ctx, q, now, auditEntry{
 					WorkspaceID: p.WorkspaceID,
@@ -875,6 +879,18 @@ func (s *Service) UpdateAdminMCP(ctx context.Context, p *authctx.Principal, patc
 	})
 	if err != nil {
 		return MCPAdminResource{}, err
+	}
+	if disabledInstance {
+		if s.onMCPDisabled != nil {
+			s.onMCPDisabled()
+		}
+	} else {
+		if disabledAccessTokens && s.onMCPAccessTokensDisabled != nil {
+			s.onMCPAccessTokensDisabled()
+		}
+		if policyChanged && s.onMCPPolicyChanged != nil {
+			s.onMCPPolicyChanged()
+		}
 	}
 	return result, nil
 }
@@ -969,6 +985,9 @@ func (s *Service) DisableAdminMCP(ctx context.Context, p *authctx.Principal, con
 	})
 	if err != nil {
 		return MCPDisableResponse{}, err
+	}
+	if s.onMCPDisabled != nil {
+		s.onMCPDisabled()
 	}
 	return resp, nil
 }
@@ -1072,6 +1091,9 @@ func (s *Service) PurgeAdminMCP(ctx context.Context, p *authctx.Principal, confi
 	if err != nil {
 		return MCPDisableResponse{}, err
 	}
+	if s.onMCPDisabled != nil {
+		s.onMCPDisabled()
+	}
 	return resp, nil
 }
 
@@ -1147,6 +1169,9 @@ func (s *Service) DisableAdminMCPAccessTokens(ctx context.Context, p *authctx.Pr
 	})
 	if err != nil {
 		return MCPDisableAccessTokensResponse{}, err
+	}
+	if s.onMCPAccessTokensDisabled != nil {
+		s.onMCPAccessTokensDisabled()
 	}
 	return resp, nil
 }

@@ -2,17 +2,21 @@ package app_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
@@ -401,7 +405,8 @@ func TestMCPServerProtocolVersionsLiveFilteringAndOAuthToken(t *testing.T) {
 		}
 	}
 
-	// 2. MCP 2026-07-28 server/discover works statelessly.
+	// 2. MCP 2026-07-28 server/discover works statelessly and advertises listChanged: true
+	//    (deliverable via 2026-07-28 subscriptions/listen).
 	c2026 := m.client.WithProtocolVersion("2026-07-28")
 	discResp, discRPC := c2026.CallJSONRPC(t, "server/discover", map[string]any{
 		"_meta": mcp2026Meta("2026-07-28"),
@@ -411,6 +416,15 @@ func TestMCPServerProtocolVersionsLiveFilteringAndOAuthToken(t *testing.T) {
 	}
 	if ct := discResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("JSONResponse Content-Type = %q, want application/json", ct)
+	}
+	var discResult map[string]any
+	if err := json.Unmarshal(discRPC.Result, &discResult); err != nil {
+		t.Fatalf("unmarshal server/discover result: %v", err)
+	}
+	discCaps, _ := discResult["capabilities"].(map[string]any)
+	discToolsCap, _ := discCaps["tools"].(map[string]any)
+	if lc, _ := discToolsCap["listChanged"].(bool); !lc {
+		t.Fatalf("2026-07-28 server/discover tools.listChanged = %#v, want true", discToolsCap)
 	}
 
 	// 3. All-zero token permissions -> empty tools/list and CallToolResult{IsError: true} (never -32602).
@@ -980,5 +994,249 @@ func waitMCPEmbeddingIndexed(t *testing.T, ti *testutil.TestInstance, indexID in
 				return
 			}
 		}
+	}
+}
+
+type bearerRoundTripper struct {
+	base  http.RoundTripper
+	token string
+	host  string
+}
+
+func (b bearerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	if b.host != "" {
+		clone.Host = b.host
+	}
+	clone.Header.Set("Authorization", "Bearer "+b.token)
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
+func TestMCPServerToolListChangedNotifications(t *testing.T) {
+	t.Parallel()
+
+	fullCeiling := settings.MCPPermissions{
+		Mail:     settings.MCPMailPermissions{Read: true, Write: true, Delete: true, Send: true},
+		Drive:    settings.MCPAppPermissions{Read: true, Write: true, Delete: true},
+		Notes:    settings.MCPAppPermissions{Read: true, Write: true, Delete: true},
+		Calendar: settings.MCPAppPermissions{Read: true, Write: true, Delete: true},
+		Contacts: settings.MCPAppPermissions{Read: true, Write: true, Delete: true},
+		Tasks:    settings.MCPAppPermissions{Read: true, Write: true, Delete: true},
+	}
+	notesReadOnly := settings.MCPPermissions{
+		Notes: settings.MCPAppPermissions{Read: true},
+	}
+
+	tomlPath := filepath.Join(t.TempDir(), "outpost.toml")
+	if err := os.WriteFile(tomlPath, []byte(""), 0o600); err != nil {
+		t.Fatalf("write empty outpost.toml: %v", err)
+	}
+	m := setupMCPTestFixture(t, fullCeiling, notesReadOnly, testutil.WithTOMLPath(tomlPath))
+	headers := apiclient.SameOriginHeaders(m.ti)
+	stepUpAccount(t, m.ti, m.aliceCookie, isolationPassword)
+
+	// Create a second independent access token and an OAuth MCP connection to verify
+	// credential isolation and OAuth connection notification delivery.
+	tokB := createMCPTokenHTTP(t, m.isolationFixture, "Bystander Token", notesReadOnly, nil)
+	oauthConn := seedActiveMCPOAuthConnection(t, m.ti, m.alice.ID, m.alice.WorkspaceID, "Claude OAuth", notesReadOnly)
+
+	connect2026 := func(t *testing.T, name, bearer string) (*sdkmcp.ClientSession, chan struct{}) {
+		t.Helper()
+		acked := make(chan struct{}, 1)
+		changed := make(chan struct{}, 16)
+		c := sdkmcp.NewClient(&sdkmcp.Implementation{Name: name, Version: "1.0.0"}, &sdkmcp.ClientOptions{
+			ToolListChangedHandler: func(context.Context, *sdkmcp.ToolListChangedRequest) {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			},
+		})
+		c.AddReceivingMiddleware(func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+			return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+				if method == "notifications/subscriptions/acknowledged" {
+					select {
+					case acked <- struct{}{}:
+					default:
+					}
+				}
+				return next(ctx, method, req)
+			}
+		})
+		publicHost := ""
+		if cfg := m.ti.Instance.Config(); cfg != nil {
+			if pub := cfg.ParsedPublicURL(); pub != nil {
+				publicHost = pub.Host
+			}
+		}
+		transport := &sdkmcp.StreamableClientTransport{
+			Endpoint: m.ti.URL + "/mcp",
+			HTTPClient: &http.Client{
+				Transport: bearerRoundTripper{token: bearer, host: publicHost},
+			},
+		}
+		cs, err := c.Connect(t.Context(), transport, &sdkmcp.ClientSessionOptions{
+			ProtocolVersion: "2026-07-28",
+		})
+		if err != nil {
+			t.Fatalf("connect %s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+		select {
+		case <-acked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for subscriptions/acknowledged on %s", name)
+		}
+		return cs, changed
+	}
+
+	listToolNames := func(t *testing.T, cs *sdkmcp.ClientSession) []string {
+		t.Helper()
+		res, err := cs.ListTools(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("ListTools: %v", err)
+		}
+		names := make([]string, 0, len(res.Tools))
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
+		}
+		return names
+	}
+
+	waitNotify := func(t *testing.T, name string, ch chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for notifications/tools/list_changed on %s", name)
+		}
+	}
+
+	assertNoNotify := func(t *testing.T, name string, ch chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+			t.Fatalf("%s received unexpected notifications/tools/list_changed", name)
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+
+	csA, chA := connect2026(t, "token-a", m.tokenRaw)
+	csB, chB := connect2026(t, "token-b", tokB.Token)
+	csOAuth, chOAuth := connect2026(t, "oauth-c", oauthConn.accessToken)
+
+	// Sanity check initial tool lists: Notes:Read only (no trash_mail / mark_mail_spam).
+	if names := listToolNames(t, csA); slices.Contains(names, "trash_mail") || !slices.Contains(names, "list_notes") {
+		t.Fatalf("initial token-a tools = %v, want list_notes without trash_mail", names)
+	}
+
+	// 1. Editing access token A's permissions notifies ONLY token A; refetched tools/list includes trash_mail & mark_mail_spam.
+	tokenAPerms := settings.MCPPermissions{
+		Notes: settings.MCPAppPermissions{Read: true},
+		Mail:  settings.MCPMailPermissions{Delete: true, Send: true},
+	}
+	m.SetTokenPermissions(t, tokenAPerms)
+	waitNotify(t, "token-a", chA)
+	assertNoNotify(t, "token-b", chB)
+	assertNoNotify(t, "oauth-c", chOAuth)
+	if names := listToolNames(t, csA); !slices.Contains(names, "trash_mail") || !slices.Contains(names, "mark_mail_spam") || !slices.Contains(names, "send_email") {
+		t.Fatalf("token-a tools after grant = %v, want trash_mail, mark_mail_spam, send_email", names)
+	}
+
+	// Renaming token A without changing permissions does NOT emit a notification.
+	resp, body := doJSONReq(t, m.ti, http.MethodPatch, userMCPTokensPath+"/"+m.tokenID, map[string]any{
+		"label": "Renamed Token A",
+	}, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	assertNoNotify(t, "token-a", chA)
+
+	// 2. Editing OAuth MCP Connection permissions notifies ONLY the OAuth connection.
+	resp, body = doJSONReq(t, m.ti, http.MethodPatch, userMCPConnectionsPath+"/"+oauthConn.connectionID, map[string]any{
+		"permissions": settings.MCPPermissions{
+			Notes: settings.MCPAppPermissions{Read: true},
+			Mail:  settings.MCPMailPermissions{Delete: true},
+		},
+	}, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitNotify(t, "oauth-c", chOAuth)
+	assertNoNotify(t, "token-a", chA)
+	assertNoNotify(t, "token-b", chB)
+	if names := listToolNames(t, csOAuth); !slices.Contains(names, "trash_mail") || !slices.Contains(names, "mark_mail_spam") {
+		t.Fatalf("oauth-c tools after grant = %v, want trash_mail & mark_mail_spam", names)
+	}
+
+	// 3. Admin ceiling tightening (disabling Mail:Send) notifies ONLY token A (which had Mail:Send);
+	//    token B and oauth-c are unaffected and receive no spurious notification.
+	ceilingNoSend := fullCeiling
+	ceilingNoSend.Mail.Send = false
+	resp, body = doJSONReq(t, m.ti, http.MethodPatch, adminAIMCPPath, map[string]any{
+		"ceiling": ceilingNoSend,
+	}, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitNotify(t, "token-a", chA)
+	assertNoNotify(t, "token-b", chB)
+	assertNoNotify(t, "oauth-c", chOAuth)
+	if names := listToolNames(t, csA); slices.Contains(names, "send_email") || !slices.Contains(names, "trash_mail") {
+		t.Fatalf("token-a tools after disabling Mail:Send ceiling = %v, want send_email removed and trash_mail kept", names)
+	}
+
+	// Re-enabling Mail:Send in Admin ceiling unmutes token A's saved Mail:Send and notifies token A.
+	resp, body = doJSONReq(t, m.ti, http.MethodPatch, adminAIMCPPath, map[string]any{
+		"ceiling": fullCeiling,
+	}, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitNotify(t, "token-a", chA)
+	assertNoNotify(t, "token-b", chB)
+	if names := listToolNames(t, csA); !slices.Contains(names, "send_email") {
+		t.Fatalf("token-a tools after re-enabling Mail:Send ceiling = %v, want send_email restored", names)
+	}
+
+	// 4. [mcp] max_tier change to "read" notifies token A & oauth-c (both had Delete/Send),
+	//    while read-only token B is unaffected.
+	resp, body = doJSONReq(t, m.ti, http.MethodPatch, adminAIMCPPath, map[string]any{
+		"max_tier": "read",
+	}, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitNotify(t, "token-a", chA)
+	waitNotify(t, "oauth-c", chOAuth)
+	assertNoNotify(t, "token-b", chB)
+	if names := listToolNames(t, csA); slices.Contains(names, "trash_mail") || slices.Contains(names, "send_email") {
+		t.Fatalf("token-a tools under max_tier=read = %v, want delete/send tools removed", names)
+	}
+
+	// Clearing max_tier restores Delete/Send and notifies token A & oauth-c.
+	resp, body = doJSONReq(t, m.ti, http.MethodPatch, adminAIMCPPath, map[string]any{
+		"max_tier": "",
+	}, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitNotify(t, "token-a", chA)
+	waitNotify(t, "oauth-c", chOAuth)
+	if names := listToolNames(t, csA); !slices.Contains(names, "trash_mail") || !slices.Contains(names, "send_email") {
+		t.Fatalf("token-a tools after clearing max_tier = %v, want trash_mail & send_email restored", names)
+	}
+
+	// 5. [mcp] allow_mail_send config lock change via outpost.toml + ReloadConfig
+	//    notifies token A (which has Mail:Send) while leaving token B untouched.
+	if err := os.WriteFile(tomlPath, []byte("[mcp]\nallow_mail_send = false\n"), 0o600); err != nil {
+		t.Fatalf("write outpost.toml allow_mail_send=false: %v", err)
+	}
+	if err := m.ti.Instance.ReloadConfig(t.Context()); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	waitNotify(t, "token-a", chA)
+	assertNoNotify(t, "token-b", chB)
+	if names := listToolNames(t, csA); slices.Contains(names, "send_email") {
+		t.Fatalf("token-a tools after allow_mail_send=false reload = %v, want send_email removed", names)
+	}
+
+	// 6. Revoking token B closes its open listen stream cleanly and rejects subsequent calls.
+	resp, body = doJSONReq(t, m.ti, http.MethodDelete, userMCPTokensPath+"/"+tokB.ID, nil, m.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	if _, err := csB.ListTools(t.Context(), nil); err == nil {
+		t.Fatal("revoked token-b ListTools succeeded, want unauthorized error")
 	}
 }

@@ -147,7 +147,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 
 func normalizeMetricMethod(raw string) string {
 	switch strings.TrimSpace(raw) {
-	case "initialize", "server/discover", "tools/list", "tools/call", "ping", "notifications/initialized":
+	case "initialize", "server/discover", "subscriptions/listen", "tools/list", "tools/call", "ping", "notifications/initialized":
 		return strings.TrimSpace(raw)
 	default:
 		return "other"

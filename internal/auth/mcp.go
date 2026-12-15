@@ -1176,6 +1176,9 @@ func (s *Service) DisableUserMCP(ctx context.Context, p *authctx.Principal, conf
 	for _, fid := range revokedFamilies {
 		s.disconnectCredential(fid)
 	}
+	if s.onMCPWorkspaceDisabled != nil && p != nil {
+		s.onMCPWorkspaceDisabled(p.WorkspaceID)
+	}
 	return resp, nil
 }
 
@@ -1348,6 +1351,7 @@ func (s *Service) UpdateMCPAccessToken(ctx context.Context, p *authctx.Principal
 		}
 	}
 
+	effectivePermsChanged := false
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 			return err
@@ -1422,6 +1426,9 @@ func (s *Service) UpdateMCPAccessToken(ctx context.Context, p *authctx.Principal
 					return err
 				}
 				permsUpdated = true
+				if curPerms.Intersect(policy.ceiling) != nextPerms.Intersect(policy.ceiling) {
+					effectivePermsChanged = true
+				}
 			}
 		}
 
@@ -1459,13 +1466,16 @@ func (s *Service) UpdateMCPAccessToken(ctx context.Context, p *authctx.Principal
 		out = mcpAccessTokenResourceFromRow(updated, policy.ceiling, now)
 		return nil
 	})
+	if err == nil && effectivePermsChanged && s.onMCPToolsChanged != nil {
+		s.onMCPToolsChanged(tokenID)
+	}
 	return out, err
 }
 
 // RevokeMCPAccessToken permanently deletes a single MCP Access Token belonging
 // to p while preserving existing pending_approval Mail Outbox rows.
 func (s *Service) RevokeMCPAccessToken(ctx context.Context, p *authctx.Principal, tokenID, clientIP string) error {
-	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 			return err
 		}
@@ -1489,6 +1499,13 @@ func (s *Service) RevokeMCPAccessToken(ctx context.Context, p *authctx.Principal
 			ClientIP:    clientIP,
 		})
 	})
+	if err != nil {
+		return err
+	}
+	if s.onMCPCredentialRevoked != nil {
+		s.onMCPCredentialRevoked(tokenID)
+	}
+	return nil
 }
 
 // ListMCPConnections lists all OAuth MCP Connections owned by p.
@@ -1540,6 +1557,7 @@ func (s *Service) UpdateMCPConnection(ctx context.Context, p *authctx.Principal,
 		}
 	}
 
+	effectivePermsChanged := false
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 			return err
@@ -1614,6 +1632,9 @@ func (s *Service) UpdateMCPConnection(ctx context.Context, p *authctx.Principal,
 					return err
 				}
 				permsUpdated = true
+				if curPerms.Intersect(policy.ceiling) != nextPerms.Intersect(policy.ceiling) {
+					effectivePermsChanged = true
+				}
 			}
 		}
 
@@ -1661,6 +1682,9 @@ func (s *Service) UpdateMCPConnection(ctx context.Context, p *authctx.Principal,
 		}
 		return ErrNotFound
 	})
+	if err == nil && effectivePermsChanged && s.onMCPToolsChanged != nil {
+		s.onMCPToolsChanged(connID)
+	}
 	return out, err
 }
 
@@ -1702,6 +1726,9 @@ func (s *Service) RevokeMCPConnection(ctx context.Context, p *authctx.Principal,
 	}
 	for _, fid := range deletedFamilies {
 		s.disconnectCredential(fid)
+	}
+	if s.onMCPCredentialRevoked != nil {
+		s.onMCPCredentialRevoked(connID)
 	}
 	return nil
 }

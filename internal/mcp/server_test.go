@@ -135,7 +135,8 @@ func TestReceivingMiddlewareFilteringStampingAndPermissionDenied(t *testing.T) {
 		}
 	}
 
-	// 2. MCP 2026-07-28 server/discover works statelessly without initialize.
+	// 2. MCP 2026-07-28 server/discover works statelessly without initialize
+	//    and advertises tools.listChanged=true (deliverable via subscriptions/listen).
 	code, discResp := postStreamable(t, auth.MCPGrant{}, "2026-07-28", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -153,6 +154,12 @@ func TestReceivingMiddlewareFilteringStampingAndPermissionDenied(t *testing.T) {
 	}
 	if discResp["error"] != nil {
 		t.Fatalf("server/discover(2026-07-28) error = %#v", discResp["error"])
+	}
+	discResult, _ := discResp["result"].(map[string]any)
+	discCaps, _ := discResult["capabilities"].(map[string]any)
+	discToolsCap, _ := discCaps["tools"].(map[string]any)
+	if lc, _ := discToolsCap["listChanged"].(bool); !lc {
+		t.Fatalf("server/discover(2026-07-28) tools.listChanged = %#v, want true", discToolsCap)
 	}
 
 	// 3. tools/list with Notes:Read only hides get_agenda and test_notes_write, shows search (and Notes:Read tools).
@@ -361,5 +368,222 @@ func TestHandlerMaxBodySizeAndTimeoutEnforcement(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestTimeout {
 		t.Fatalf("stalled body status = %d, want 408", resp.StatusCode)
+	}
+}
+
+func TestSubscriptionsListenToolListChangedAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(Dependencies{
+		Clock:          clock.NewFake(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)),
+		HandlerTimeout: 200 * time.Millisecond,
+	})
+	t.Cleanup(h.Shutdown)
+
+	// Wrap h.streamable with synthetic per-credential auth headers so we exercise
+	// the full stateless 2026-07-28 subscriptions/listen + NotifyCredentialToolsChanged
+	// + DisconnectCredential + Shutdown lifecycle directly against *Handler.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		credID := r.Header.Get("X-Test-Cred")
+		wsID := r.Header.Get("X-Test-WS")
+		p := &authctx.Principal{
+			UserID:            "usr_" + wsID,
+			WorkspaceID:       wsID,
+			AuthKind:          authctx.AuthKindMCP,
+			MCPCredentialKind: authctx.MCPCredentialToken,
+			MCPCredentialID:   credID,
+		}
+		grant := auth.MCPGrant{
+			Effective: auth.MCPPermissions{Notes: auth.MCPAppPermissions{Read: true}},
+		}
+		body, ok := h.readBoundedBody(w, r, p, time.Now())
+		if !ok {
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if isSubscriptionsListenRequest(r, body) {
+			h.serveStreamableListen(w, r, p, grant, time.Now())
+			return
+		}
+		h.serveStreamableWithLimits(w, r, p, grant, time.Now())
+	}))
+	t.Cleanup(httpSrv.Close)
+
+	makeClient := func(t *testing.T, credID, wsID string) (*sdkmcp.ClientSession, chan struct{}, chan struct{}) {
+		t.Helper()
+		acked := make(chan struct{}, 1)
+		changed := make(chan struct{}, 8)
+		c := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-" + credID, Version: "1.0.0"}, &sdkmcp.ClientOptions{
+			ToolListChangedHandler: func(context.Context, *sdkmcp.ToolListChangedRequest) {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			},
+		})
+		c.AddReceivingMiddleware(func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+			return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+				if method == "notifications/subscriptions/acknowledged" {
+					select {
+					case acked <- struct{}{}:
+					default:
+					}
+				}
+				return next(ctx, method, req)
+			}
+		})
+		transport := &sdkmcp.StreamableClientTransport{
+			Endpoint: httpSrv.URL,
+			HTTPClient: &http.Client{
+				Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					clone := req.Clone(req.Context())
+					clone.Header.Set("X-Test-Cred", credID)
+					clone.Header.Set("X-Test-WS", wsID)
+					return http.DefaultTransport.RoundTrip(clone)
+				}),
+			},
+		}
+		cs, err := c.Connect(t.Context(), transport, &sdkmcp.ClientSessionOptions{
+			ProtocolVersion: mcpProtocolVersion20260728,
+		})
+		if err != nil {
+			t.Fatalf("connect %s: %v", credID, err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+		select {
+		case <-acked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for subscriptions/acknowledged on %s", credID)
+		}
+		return cs, acked, changed
+	}
+
+	_, _, chA := makeClient(t, "mct_a", "ws_a")
+	_, _, chB := makeClient(t, "mct_b", "ws_b")
+
+	// Wait slightly past HandlerTimeout (200ms) to confirm subscriptions/listen is
+	// exempt from the 30s RPC handler timeout and stays registered.
+	time.Sleep(250 * time.Millisecond)
+	if got := h.listeners.count(); got != 2 {
+		t.Fatalf("active listener count after HandlerTimeout = %d, want 2", got)
+	}
+
+	// 1. Targeted notification reaches only mct_a.
+	h.NotifyCredentialToolsChanged("mct_a")
+	select {
+	case <-chA:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tool list changed notification on mct_a")
+	}
+	select {
+	case <-chB:
+		t.Fatal("mct_b received unexpected tool list changed notification for mct_a")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. Broadcast notification reaches both mct_a and mct_b.
+	h.NotifyAllToolsChanged()
+	for _, tc := range []struct {
+		name string
+		ch   chan struct{}
+	}{
+		{"mct_a", chA},
+		{"mct_b", chB},
+	} {
+		select {
+		case <-tc.ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for broadcast notification on %s", tc.name)
+		}
+	}
+
+	// 3. DisconnectCredential tears down mct_a while leaving mct_b active.
+	h.DisconnectCredential("mct_a")
+	deadline := time.Now().Add(5 * time.Second)
+	for h.listeners.count() != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := h.listeners.count(); got != 1 {
+		t.Fatalf("active listener count after DisconnectCredential(mct_a) = %d, want 1", got)
+	}
+
+	h.NotifyAllToolsChanged()
+	select {
+	case <-chB:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mct_b should still receive notifications after mct_a disconnected")
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestTrafficLimiterSeparateListenConcurrency(t *testing.T) {
+	t.Parallel()
+
+	lim := newTrafficLimiter(clock.NewFake(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)))
+
+	// Fill all 4 listen slots for cred_1; a 5th listen is rejected, but normal
+	// RPC Acquire still has all 4 RPC concurrency slots available.
+	releases := make([]func(), 0, MaxListenersPerCredential)
+	for i := range MaxListenersPerCredential {
+		rel, ok, _, reason := lim.AcquireListen("cred_1", "ws_1")
+		if !ok {
+			t.Fatalf("AcquireListen #%d rejected unexpectedly: %s", i+1, reason)
+		}
+		releases = append(releases, rel)
+	}
+	if _, ok, retry, reason := lim.AcquireListen("cred_1", "ws_1"); ok || reason != "credential_concurrency" || retry < time.Second {
+		t.Fatalf("5th AcquireListen = (ok=%v, retry=%v, reason=%q), want rejected credential_concurrency", ok, retry, reason)
+	}
+
+	rpcReleases := make([]func(), 0, MaxConcurrentPerCredential)
+	for i := range MaxConcurrentPerCredential {
+		rel, ok, _, reason := lim.Acquire("cred_1", "ws_1")
+		if !ok {
+			t.Fatalf("RPC Acquire #%d starved by listeners: %s", i+1, reason)
+		}
+		rpcReleases = append(rpcReleases, rel)
+	}
+	for _, rel := range rpcReleases {
+		rel()
+	}
+	for _, rel := range releases {
+		rel()
+	}
+}
+
+func TestIsSubscriptionsListenRequest(t *testing.T) {
+	t.Parallel()
+
+	mkReq := func(protoHeader string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", nil)
+		if protoHeader != "" {
+			r.Header.Set("MCP-Protocol-Version", protoHeader)
+		}
+		return r
+	}
+
+	listenBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true}}}`)
+	listenMetaBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"notifications":{"toolsListChanged":true}}}`)
+	callBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+
+	if !isSubscriptionsListenRequest(mkReq("2026-07-28"), listenBody) {
+		t.Fatal("expected 2026-07-28 header subscriptions/listen to be detected")
+	}
+	if !isSubscriptionsListenRequest(mkReq(""), listenMetaBody) {
+		t.Fatal("expected 2026-07-28 _meta subscriptions/listen to be detected")
+	}
+	if isSubscriptionsListenRequest(mkReq("2025-11-25"), listenBody) {
+		t.Fatal("legacy protocol version subscriptions/listen must not bypass RPC timeout")
+	}
+	if isSubscriptionsListenRequest(mkReq("2026-07-28"), callBody) {
+		t.Fatal("tools/call must not be classified as subscriptions/listen")
+	}
+	if isSubscriptionsListenRequest(mkReq("2026-07-28"), []byte(`[`+string(listenBody)+`]`)) {
+		t.Fatal("JSON batch array must not be classified as subscriptions/listen")
 	}
 }

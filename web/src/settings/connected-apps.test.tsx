@@ -17,6 +17,8 @@ import {
   CreateMCPTokenDialog,
   EditMCPPermissionsDialog,
   formatOAuthOriginParts,
+  MCP_RECONNECT_NOTE,
+  MCPPermissionUpdatedNotice,
   MCPTokenCreatedDialog,
   summarizeAllowedIdentities,
   UserMCPDisableDialog,
@@ -405,6 +407,18 @@ describe('User MCP native <dialog> modals', () => {
     expect(html).toContain('data-testid="mcp-identities-removed-note"');
     expect(html).toContain('data-testid="mcp-outbox-reminder"');
     expect(html).toContain('Mail Outbox');
+    expect(html).toContain('data-testid="mcp-edit-permissions-help"');
+    expect(html).toContain('reconnect or start a new chat to see newly allowed tools');
+  });
+
+  it('renders the post-edit reconnect note in Connected apps with a dismiss action', () => {
+    const html = renderToStaticMarkup(
+      <MCPPermissionUpdatedNotice name="Personal Claude" onDismiss={() => {}} />,
+    );
+    expect(html).toContain('data-testid="mcp-permissions-updated-note"');
+    expect(html).toContain('Updated permissions for Personal Claude.');
+    expect(html).toContain(MCP_RECONNECT_NOTE);
+    expect(html).toContain('data-testid="mcp-permissions-updated-dismiss"');
   });
 
   it('renders Create access token dialog with 90d default expiry, all-unchecked matrix, Allow Read-only helper, and copy-once reveal dialog', () => {

@@ -64,29 +64,35 @@ type Options struct {
 	Embeddings              func() *embeddings.Service
 	ProviderNetwork         outbound.Network
 	Logger                  *slog.Logger
-	AuthorizeMutation       httpx.AuthorizeMutationFunc
-	OnWorkspaceChange       func(wsync.Change)
-	Mailer                  Mailer
+	AuthorizeMutation         httpx.AuthorizeMutationFunc
+	OnWorkspaceChange         func(wsync.Change)
+	OnMCPPolicyChanged        func()
+	OnMCPDisabled             func()
+	OnMCPAccessTokensDisabled func()
+	Mailer                    Mailer
 }
 
 // Service coordinates Instance operational settings, User preferences, storage
 // usage accounting, and storage threshold warning notifications.
 type Service struct {
-	store                   *db.Store
-	crypto                  *crypto.Service
-	drive                   DriveStorage
-	clock                   clock.Clock
-	cfgFn                   func() *config.Config
-	applyConfig             func(*config.Config)
-	applyAIEmbeddingsConfig func(context.Context, *config.Config, embeddings.ReconfigureOptions) error
-	embeddingsFn            func() *embeddings.Service
-	providerNetwork         outbound.Network
-	logger                  *slog.Logger
-	authorize               httpx.AuthorizeMutationFunc
-	onWorkspaceChange       func(wsync.Change)
-	mailer                  Mailer
-	jobs                    atomic.Pointer[jobs.Manager]
-	settingsMu              sync.Mutex
+	store                     *db.Store
+	crypto                    *crypto.Service
+	drive                     DriveStorage
+	clock                     clock.Clock
+	cfgFn                     func() *config.Config
+	applyConfig               func(*config.Config)
+	applyAIEmbeddingsConfig   func(context.Context, *config.Config, embeddings.ReconfigureOptions) error
+	embeddingsFn              func() *embeddings.Service
+	providerNetwork           outbound.Network
+	logger                    *slog.Logger
+	authorize                 httpx.AuthorizeMutationFunc
+	onWorkspaceChange         func(wsync.Change)
+	onMCPPolicyChanged        func()
+	onMCPDisabled             func()
+	onMCPAccessTokensDisabled func()
+	mailer                    Mailer
+	jobs                      atomic.Pointer[jobs.Manager]
+	settingsMu                sync.Mutex
 }
 
 // NewService constructs a settings Service.
@@ -127,9 +133,12 @@ func NewService(opts Options) (*Service, error) {
 		embeddingsFn:            opts.Embeddings,
 		providerNetwork:         opts.ProviderNetwork,
 		logger:                  logger,
-		authorize:               opts.AuthorizeMutation,
-		onWorkspaceChange:       opts.OnWorkspaceChange,
-		mailer:                  opts.Mailer,
+		authorize:                 opts.AuthorizeMutation,
+		onWorkspaceChange:         opts.OnWorkspaceChange,
+		onMCPPolicyChanged:        opts.OnMCPPolicyChanged,
+		onMCPDisabled:             opts.OnMCPDisabled,
+		onMCPAccessTokensDisabled: opts.OnMCPAccessTokensDisabled,
+		mailer:                    opts.Mailer,
 	}, nil
 }
 

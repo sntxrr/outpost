@@ -208,6 +208,9 @@ type Options struct {
 	OnWorkspaceRevoked     func(workspaceID string)
 	OnAdminRevoked         func(workspaceID string)
 	OnWorkspaceChange      func(wsync.Change)
+	OnMCPToolsChanged      func(credID string)
+	OnMCPCredentialRevoked func(credID string)
+	OnMCPWorkspaceDisabled func(workspaceID string)
 	OIDCHTTPClient         *http.Client
 	ProviderNetwork        outbound.Network
 	CIMDFetcher            *outbound.CIMDFetcher
@@ -265,11 +268,14 @@ type Service struct {
 	cimdFetcher          *outbound.CIMDFetcher
 	mcpLastTouchMu       sync.Mutex
 	mcpLastTouch         map[string]time.Time
-	onSessionRevoked     func(sessionID string)
-	onWorkspaceRevoked   func(workspaceID string)
-	onAdminRevoked       func(workspaceID string)
-	onWorkspaceChange    func(wsync.Change)
-	oidcHTTPClient       *http.Client
+	onSessionRevoked       func(sessionID string)
+	onWorkspaceRevoked     func(workspaceID string)
+	onAdminRevoked         func(workspaceID string)
+	onWorkspaceChange      func(wsync.Change)
+	onMCPToolsChanged      func(credID string)
+	onMCPCredentialRevoked func(credID string)
+	onMCPWorkspaceDisabled func(workspaceID string)
+	oidcHTTPClient         *http.Client
 	masterKeyDownloadsMu sync.Mutex
 	masterKeyDownloads   map[string]time.Time
 
@@ -344,11 +350,14 @@ func NewService(opts Options) (*Service, error) {
 		dcrLimiter:          NewMCPDCRRateLimiter(clk),
 		cimdFetcher:         cimdFetcher,
 		mcpLastTouch:        make(map[string]time.Time),
-		onSessionRevoked:    opts.OnSessionRevoked,
-		onWorkspaceRevoked:  opts.OnWorkspaceRevoked,
-		onAdminRevoked:      opts.OnAdminRevoked,
-		onWorkspaceChange:   opts.OnWorkspaceChange,
-		oidcHTTPClient:      oidcHTTPClient(opts.OIDCHTTPClient),
+		onSessionRevoked:       opts.OnSessionRevoked,
+		onWorkspaceRevoked:     opts.OnWorkspaceRevoked,
+		onAdminRevoked:         opts.OnAdminRevoked,
+		onWorkspaceChange:      opts.OnWorkspaceChange,
+		onMCPToolsChanged:      opts.OnMCPToolsChanged,
+		onMCPCredentialRevoked: opts.OnMCPCredentialRevoked,
+		onMCPWorkspaceDisabled: opts.OnMCPWorkspaceDisabled,
+		oidcHTTPClient:         oidcHTTPClient(opts.OIDCHTTPClient),
 	}
 	if opts.AccountEmailQueue != nil {
 		svc.SetAccountEmailQueue(opts.AccountEmailQueue)
