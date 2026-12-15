@@ -1246,6 +1246,15 @@ type NotesFtsEntry struct {
 	ItemID      string `json:"item_id"`
 }
 
+type NotificationDismissal struct {
+	UserID          string `json:"user_id"`
+	WorkspaceID     string `json:"workspace_id"`
+	ItemID          string `json:"item_id"`
+	Revision        string `json:"revision"`
+	NotificationTag string `json:"notification_tag"`
+	DismissedAt     string `json:"dismissed_at"`
+}
+
 type OauthApproval struct {
 	ApprovalHash            string `json:"approval_hash"`
 	ClientID                string `json:"client_id"`

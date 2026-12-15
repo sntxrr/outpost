@@ -1069,6 +1069,34 @@ describe('WorkspaceEventDispatcher — cross-Pillar invalidation, jobs, reconnec
     expect(notesListFetch).not.toHaveBeenCalled();
     expect(driveListFetch).not.toHaveBeenCalled();
   });
+
+  it('invalidates notification dismissals immediately on notifications item.changed without invalidating unrelated queries', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const dismissalsFetch = vi.fn(async () => []);
+    const driveListFetch = vi.fn(async () => ({ items: [] }));
+    observeQuery(queryClient, ['notifications', 'dismissals', userID], dismissalsFetch);
+    observeQuery(queryClient, ['drive', userID], driveListFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    dismissalsFetch.mockClear();
+    driveListFetch.mockClear();
+
+    conn.emit('item.changed', {
+      pillar: 'notifications',
+      resource_type: 'notification_dismissal',
+      resource_id: 'storage:workspace',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(dismissalsFetch).toHaveBeenCalledTimes(1);
+    expect(driveListFetch).not.toHaveBeenCalled();
+  });
 });
 
 describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up', () => {

@@ -1,6 +1,6 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useReportOpenNotificationTarget } from '../notifications/web-push';
+import { closeNotificationsByTags, mailNotificationTag, useReportOpenNotificationTarget } from '../notifications/web-push';
 import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
 import type { components, operations } from '../api/schema';
@@ -230,6 +230,11 @@ export function useMailMessage(userID: string, messageID: string | null) {
   });
   useReportOpenNotificationTarget(messageID);
   useReportOpenNotificationTarget(query.data?.thread_id);
+  useEffect(() => {
+    if (messageID) {
+      void closeNotificationsByTags([mailNotificationTag(messageID)]);
+    }
+  }, [messageID]);
   return query;
 }
 

@@ -8,22 +8,18 @@ import {
   buildCalendarReminderNotifications,
   buildMailApprovalNotifications,
   buildMailSyncNotifications,
+  buildNotificationDismissalInputs,
   buildSyncConnectionNotifications,
   buildTaskNoticeNotifications,
   buildTaskReminderNotifications,
   buildWorkspaceStorageNotifications,
   clearTaskNotifications,
-  dismissAllNotifications,
-  dismissNotification,
   filterDismissedNotifications,
   groupNotifications,
   highestNotificationTone,
   isNotificationDismissible,
-  pruneDismissedForLoadedSources,
   publishTaskNotifications,
-  readDismissedNotifications,
   readTaskNotificationsSnapshot,
-  restoreDismissedNotifications,
   type NotificationItem,
   type TaskNotificationNotice,
 } from './notifications';
@@ -435,20 +431,13 @@ describe('workspace notification builders', () => {
       loadedPrefixes: ['tasks:event-deleted:'],
     });
 
-    // Publishing empty list keeps the source marked loaded so stale dismissals prune.
+    // Publishing empty list clears notices while keeping the source registered.
     publishTaskNotifications(userID, 'event-deleted', []);
     const afterClear = readTaskNotificationsSnapshot(userID);
     expect(afterClear).toEqual({
       notices: [],
       loadedPrefixes: ['tasks:event-deleted:'],
     });
-    expect(
-      pruneDismissedForLoadedSources(
-        { 'tasks:event-deleted:tsk_22': '2', 'admin:insecure-http': 'insecure-http' },
-        afterClear.loadedPrefixes,
-        [],
-      ),
-    ).toEqual({ 'admin:insecure-http': 'insecure-http' });
 
     clearTaskNotifications(userID, 'event-deleted');
     expect(readTaskNotificationsSnapshot(userID)).toEqual({ notices: [], loadedPrefixes: [] });
@@ -522,7 +511,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     },
   ];
 
-  it('orders groups cleanly: Mail approvals, Calendar reminders, Tasks, Sync errors, Storage, Admin', () => {
+  it('orders groups cleanly: Mail, Calendar reminders, Tasks, Sync errors, Storage, Admin', () => {
     const mailApproval: NotificationItem = {
       id: 'mail-approval:obx_1',
       revision: '"obx_1-1":active',
@@ -535,7 +524,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     };
     const groups = groupNotifications([...sampleItems, mailApproval]);
     expect(groups.map((g) => [g.id, g.label])).toEqual([
-      ['mail', 'Mail approvals'],
+      ['mail', 'Mail'],
       ['calendar', 'Calendar reminders'],
       ['tasks', 'Tasks'],
       ['sync', 'Sync errors'],
@@ -544,7 +533,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     ]);
   });
 
-  it('filters dismissed items matching the same revision, ignores stale dismissals for non-dismissible items, and resurfaces escalated items', () => {
+  it('filters dismissed items matching the same revision, excludes reminders from restorable Bell notices, ignores non-dismissible items, and resurfaces escalated items', () => {
     const dismissed = {
       'admin:insecure-http': 'insecure-http',
       'storage:workspace': 'warning',
@@ -552,39 +541,29 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
       'task-reminder:tk1': '456',
       'tasks:event-deleted:tsk_9': 'v1',
     };
-    const { active, dismissedCount } = filterDismissedNotifications(sampleItems, dismissed);
+    const { active, dismissedCount, restorableIDs } = filterDismissedNotifications(sampleItems, dismissed);
     expect(dismissedCount).toBe(2);
+    expect(restorableIDs).toEqual(['storage:workspace', 'tasks:event-deleted:tsk_9']);
     expect(active.map((i) => i.id)).toEqual([
       'admin:insecure-http',
       'mail:acc_1',
       'calendar:k1',
-      'task-reminder:tk1',
     ]);
   });
 
-  it('refuses to dismiss non-dismissible notifications individually or via dismissAll', () => {
-    const userID = 'usr_non_dismissible_test';
-    restoreDismissedNotifications(userID);
+  it('excludes non-dismissible items when building server dismissal upsert payloads and preserves notification tags', () => {
     const insecureHTTP = sampleItems[0]!;
     const workspaceStorage = sampleItems[1]!;
+    const calendarItem: NotificationItem = {
+      ...sampleItems[3]!,
+      notificationTag: 'outpost-calendar-e1',
+    };
 
-    dismissNotification(userID, insecureHTTP);
-    expect(readDismissedNotifications(userID)).toEqual({});
-
-    dismissAllNotifications(userID, [insecureHTTP, workspaceStorage]);
-    expect(readDismissedNotifications(userID)).toEqual({
-      'storage:workspace': 'warning',
-    });
-
-    const { active, dismissedCount } = filterDismissedNotifications(
-      [insecureHTTP, workspaceStorage],
-      readDismissedNotifications(userID),
-    );
-    expect(dismissedCount).toBe(1);
-    expect(active.map((item) => item.id)).toEqual(['admin:insecure-http']);
-
-    restoreDismissedNotifications(userID);
-    expect(readDismissedNotifications(userID)).toEqual({});
+    expect(buildNotificationDismissalInputs([insecureHTTP])).toEqual([]);
+    expect(buildNotificationDismissalInputs([insecureHTTP, workspaceStorage, calendarItem])).toEqual([
+      { item_id: 'storage:workspace', revision: 'warning' },
+      { item_id: 'calendar:k1', revision: '123', notification_tag: 'outpost-calendar-e1' },
+    ]);
   });
 
   it('computes the highest attention tone across active alerts', () => {
@@ -592,49 +571,5 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     expect(highestNotificationTone([sampleItems[3]!])).toBe('info');
     expect(highestNotificationTone([sampleItems[3]!, sampleItems[1]!])).toBe('warn');
     expect(highestNotificationTone(sampleItems)).toBe('error');
-  });
-
-  it('prunes dismissed entries for cleared sources and legacy dismissals of non-dismissible alerts', () => {
-    const dismissed = {
-      'storage:workspace': 'warning',
-      'mail:acc_old': 'error:offline',
-      'admin:insecure-http': 'insecure-http',
-    };
-    // Only storage loaded (and cleared); mail/admin not loaded yet so their dismissals stay intact.
-    const afterStorageLoaded = pruneDismissedForLoadedSources(dismissed, ['storage:workspace'], []);
-    expect(afterStorageLoaded).toEqual({
-      'mail:acc_old': 'error:offline',
-      'admin:insecure-http': 'insecure-http',
-    });
-
-    // If a dismissible alert is still active with the same revision, nothing is pruned.
-    expect(
-      pruneDismissedForLoadedSources(
-        { 'storage:workspace': 'warning' },
-        ['storage:workspace'],
-        [sampleItems[1]!],
-      ),
-    ).toBeNull();
-
-    // A stale saved dismissal for a non-dismissible alert is pruned once its source loads.
-    expect(
-      pruneDismissedForLoadedSources(
-        { 'admin:insecure-http': 'insecure-http' },
-        ['admin:insecure-http'],
-        [sampleItems[0]!],
-      ),
-    ).toEqual({});
-
-    // Clearing mail-approval dismissals does not prune unrelated mail: sync dismissals, and vice versa.
-    expect(
-      pruneDismissedForLoadedSources(
-        {
-          'mail-approval:obx_done': '"obx_done-1":active',
-          'mail:acc_1': 'error:timeout',
-        },
-        ['mail-approval:'],
-        [],
-      ),
-    ).toEqual({ 'mail:acc_1': 'error:timeout' });
   });
 });

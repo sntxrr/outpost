@@ -5155,6 +5155,27 @@
         ],
         "type": "object"
       },
+      "DeleteNotificationDismissalsInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "item_ids": {
+            "description": "Dismissed Notification Bell item IDs to restore.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "item_ids"
+        ],
+        "type": "object"
+      },
       "Detail": {
         "additionalProperties": false,
         "properties": {
@@ -12832,6 +12853,77 @@
         },
         "required": [
           "location"
+        ],
+        "type": "object"
+      },
+      "NotificationDismissal": {
+        "additionalProperties": false,
+        "properties": {
+          "dismissed_at": {
+            "description": "Timestamp when the item was dismissed (UTC RFC 3339).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "item_id": {
+            "description": "Stable Notification Bell or reminder item identifier.",
+            "type": "string"
+          },
+          "notification_tag": {
+            "description": "Optional OS/service worker notification tag closed across devices.",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Item revision token at dismissal time; changing revision resurfaces the item.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "revision",
+          "dismissed_at"
+        ],
+        "type": "object"
+      },
+      "NotificationDismissalInput": {
+        "additionalProperties": false,
+        "properties": {
+          "item_id": {
+            "description": "Stable Notification Bell or reminder item identifier.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "notification_tag": {
+            "description": "Optional OS/service worker notification tag closed across devices.",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "revision": {
+            "description": "Item revision token at dismissal time.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "NotificationDismissalsOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Persisted Notification Bell and reminder dismissals for the authenticated User.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationDismissal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -21091,6 +21183,27 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpsertNotificationDismissalsInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Notification dismissals to upsert idempotently.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationDismissalInput"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
         "type": "object"
       },
       "UserMCPCredential": {
@@ -58134,6 +58247,178 @@
         "summary": "Update or rename an MCP Access Token",
         "tags": [
           "MCP"
+        ]
+      }
+    },
+    "/api/v1/me/notifications/dismissals": {
+      "delete": {
+        "description": "Deletes the named Notification Bell dismissal item_ids for the authenticated User's Workspace so Restore dismissed only restores active Bell notices without resurrecting old Calendar or Task reminders.",
+        "operationId": "deleteMyNotificationDismissals",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteNotificationDismissalsInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Restore dismissed Notification Bell items",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "get": {
+        "description": "Returns the authenticated User's persisted Notification Bell and reminder dismissals scoped to their Workspace.",
+        "operationId": "listMyNotificationDismissals",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDismissalsOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List dismissed Notification Bell and reminder items",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "put": {
+        "description": "Idempotently upserts dismissals with revision and optional OS notification_tag, rejects non-dismissible admin:insecure-http, and emits item.changed events across open devices.",
+        "operationId": "upsertMyNotificationDismissals",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertNotificationDismissalsInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDismissalsOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Dismiss one or more Notification Bell or reminder items",
+        "tags": [
+          "Notifications"
         ]
       }
     },

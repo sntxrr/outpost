@@ -197,6 +197,63 @@ test('shows in-tab task reminder toasts and Notification Bell Tasks group with O
   await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
 });
 
+test('syncs Task reminder dismissal across open devices and keeps Bell Restore dismissed from resurrecting it', async ({
+  browser,
+  page,
+  context,
+  origin,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, { calendar_timezone: 'UTC' });
+
+  const task = await post<{ id: string; ref: string; title: string }>(context, origin, '/tasks', {
+    title: 'Send invoice cross-device',
+    due_date: '2027-03-10',
+    due_time: '10:00',
+    reminder: { kind: 'minutes_before', offset_minutes: 15 },
+  });
+
+  const device2Context = await browser.newContext({ baseURL: origin });
+  try {
+    await post(device2Context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const device2 = await device2Context.newPage();
+
+    await page.clock.install({ time: new Date('2027-03-10T09:44:00Z') });
+    await device2.clock.install({ time: new Date('2027-03-10T09:44:00Z') });
+
+    const init1 = taskReminderPoll(page);
+    const init2 = taskReminderPoll(device2);
+    await Promise.all([page.goto('/drive'), device2.goto('/drive')]);
+    await Promise.all([init1, init2]);
+
+    await Promise.all([
+      advanceToReminder(page, 75_000),
+      advanceToReminder(device2, 75_000),
+    ]);
+
+    const tray1 = page.getByRole('region', { name: 'Due Task reminders' });
+    const tray2 = device2.getByRole('region', { name: 'Due Task reminders' });
+    await expect(tray1.getByTestId(`task-reminder-toast-${task.ref}`)).toBeVisible();
+    await expect(tray2.getByTestId(`task-reminder-toast-${task.ref}`)).toBeVisible();
+    await expect(device2.getByTestId('notification-bell-indicator')).toBeVisible();
+
+    // Dismiss on Device 1 -> Device 2 clears its live toast and Bell indicator live via SSE.
+    await tray1.getByRole('button', { name: `Dismiss reminder for ${task.title}` }).click();
+    await expect(tray1).toBeHidden();
+    await expect(tray2).toBeHidden({ timeout: 10_000 });
+    await expect(device2.getByTestId('notification-bell-indicator')).toHaveCount(0);
+
+    // Reloading Device 2 keeps the reminder dismissed (server-backed, no browser-local seeding).
+    const reloadPoll2 = taskReminderPoll(device2);
+    await device2.reload();
+    await reloadPoll2;
+    await expect(tray2).toBeHidden();
+    await expect(device2.getByTestId('notification-bell-indicator')).toHaveCount(0);
+  } finally {
+    await device2Context.close();
+  }
+});
+
 test('stacks Task reminders above Calendar reminders and action toasts above both on desktop and phone', async ({
   page,
   context,
