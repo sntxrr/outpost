@@ -14,15 +14,16 @@ import { formatSize } from '../../drive/views';
 import { useMailAccounts } from '../accounts-query';
 import { useMailSignatures, type MailSignature } from '../api';
 import { undoAndReopen } from '../outbox/outbox';
-import { AttachButton, AttachmentChips, encodedSize, messageLimit, SizeWarning, useFileDrop, type PendingUpload } from './attachments';
-import { attachFromDrive, attachmentFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite } from './drafts';
+import { AttachButton, AttachmentChips, messageLimit, SizeWarning, useFileDrop, type PendingUpload } from './attachments';
+import { attachFromDrive, attachmentFromDraft, inlineImageFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite } from './drafts';
 import { ComposeDriveActions } from './drive-attach';
 import { SaveConflict, SaveStatus, useAutosave, useDraft } from './autosave';
 import { ComposeEditor, SignatureMenu } from './editor';
 import { resolveEmojiPickerFinalFocus } from './compose-emoji';
 import { chosenIdentity, defaultFromAccountID, FromPicker, type FromChoice } from './from-picker';
 import { cannotSendReason, useMailIdentities, useOwnName } from '../identities';
-import { pinCursor } from './inline-image';
+import { estimateComposeMessageBytes, pinCursor, resolveDefaultInlineImageWidth, type InlineImageSizePreset } from './inline-image';
+import { persistInlineImageSize } from './inline-image-pref';
 import {
   defaultCalendarInvite,
   hasFilledInviteDetails,
@@ -175,6 +176,16 @@ export function ComposeSheet({
   const prefsQuery = useQuery(preferencesQuery(userID));
   const prefs = prefsQuery.data;
   const prefsSettled = prefsQuery.isSuccess || prefsQuery.isError;
+  const inlineImagePrefRef = useRef<InlineImageSizePreset>(prefs?.mail_inline_image_size ?? 'large');
+  useEffect(() => {
+    if (prefs?.mail_inline_image_size) {
+      inlineImagePrefRef.current = prefs.mail_inline_image_size;
+    }
+  }, [prefs?.mail_inline_image_size]);
+  const handlePickInlineImagePreset = useCallback((preset: InlineImageSizePreset) => {
+    inlineImagePrefRef.current = preset;
+    void persistInlineImageSize(queryClient, userID, preset);
+  }, [queryClient, userID]);
   const calendarsQueryResult = useQuery(calendarsQuery(userID));
   const calendarsState: CalendarsLoadState = calendarsQueryResult.isSuccess
     ? 'ready'
@@ -824,7 +835,7 @@ export function ComposeSheet({
     // Pasted or dropped images go where the cursor is now, in order, once
     // all of them are stored.
     const insert = inline && editorRef.current ? pinCursor(editorRef.current) : null;
-    const images: ({ src: string; alt: string } | null)[] = sending.map(() => null);
+    const images: ({ src: string; alt: string; width: number | null } | null)[] = sending.map(() => null);
     let waiting = sending.length;
     const settle = () => {
       waiting -= 1;
@@ -855,10 +866,15 @@ export function ComposeSheet({
         setUploads((list) => list.filter((item) => item.key !== key));
         const stored = outcome.attachment;
         if (inline) {
+          const inlineMeta = inlineImageFromDraft(stored);
           setFields((value) => ({
-            ...value, inlineImages: [...value.inlineImages, { url: stored.content_url, sizeBytes: stored.size_bytes }],
+            ...value, inlineImages: [...value.inlineImages, inlineMeta],
           }));
-          images[index] = { src: stored.content_url, alt: stored.filename };
+          images[index] = {
+            src: stored.content_url,
+            alt: '',
+            width: resolveDefaultInlineImageWidth(inlineImagePrefRef.current, inlineMeta.width),
+          };
           settle();
         } else {
           setFields((value) => ({ ...value, attachments: [...value.attachments, attachmentFromDraft(stored)] }));
@@ -894,10 +910,18 @@ export function ComposeSheet({
     if (!next) setEditorKey((key) => key + 1);
   }, []);
 
-  const shownImages = plain ? [] : fields.inlineImages.filter((image) => fields.bodyHTML.includes(image.url));
-  const messageBytes = [...fields.attachments, ...shownImages, ...uploads.filter((item) => !item.error)]
-    .reduce((sum, file) => sum + encodedSize(file.sizeBytes), 0) +
-    (plain ? fields.bodyText.length : fields.bodyHTML.length * 2) + fields.quoteHTML.length * 2;
+  const { messageBytes, hasEstimatedInlineImages, regularEncodedBytes, inlineRawBytes } = useMemo(
+    () => estimateComposeMessageBytes({
+      attachments: fields.attachments,
+      inlineImages: fields.inlineImages,
+      uploads,
+      plain,
+      bodyHTML: fields.bodyHTML,
+      bodyText: fields.bodyText,
+      quoteHTML: fields.quoteHTML,
+    }),
+    [fields.attachments, fields.bodyHTML, fields.bodyText, fields.inlineImages, fields.quoteHTML, plain, uploads],
+  );
   const limitBytes = messageLimit(account?.smtp_max_message_bytes, maxFileBytes);
 
   const attachDriveItem = useCallback(async (item: Item): Promise<DriveAttachOutcome> => {
@@ -1162,6 +1186,8 @@ export function ComposeSheet({
             : { bodyHTML })} onSubmit={() => void send()}
           onEscape={() => handleEscape(mode === 'inline' ? inlineRef.current : dialogRef.current)}
           onImages={addImages} onReady={(editor) => { editorRef.current = editor; }}
+          inlineImages={fields.inlineImages}
+          onPickInlineImagePreset={handlePickInlineImagePreset}
           toolbarTrailing={signatureMenu} />
       )}
       {fields.quoteHTML && (
@@ -1170,7 +1196,13 @@ export function ComposeSheet({
       )}
       <AttachmentChips attachments={fields.attachments} uploads={uploads} onRemove={removeAttachment}
         onDismissUpload={(key) => setUploads((list) => list.filter((upload) => upload.key !== key))} />
-      <SizeWarning messageBytes={messageBytes} limitBytes={limitBytes} />
+      <SizeWarning
+        messageBytes={messageBytes}
+        limitBytes={limitBytes}
+        estimated={hasEstimatedInlineImages}
+        regularEncodedBytes={regularEncodedBytes}
+        inlineRawBytes={inlineRawBytes}
+      />
       <footer className="compose-footer">
         <div className="compose-send-split">
           <button
@@ -1196,6 +1228,8 @@ export function ComposeSheet({
             disabled={busy}
             maxFileBytes={maxFileBytes}
             messageBytes={messageBytes}
+            regularEncodedBytes={regularEncodedBytes}
+            inlineRawBytes={inlineRawBytes}
             limitBytes={limitBytes}
             onAttachDriveItem={attachDriveItem}
             onInsertShareLink={insertShareLink}
