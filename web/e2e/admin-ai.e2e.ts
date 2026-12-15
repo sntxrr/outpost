@@ -318,10 +318,20 @@ test.describe('Admin Settings -> AI', () => {
     let cancelledJobID: string | null = null;
     let downloadActive = false;
 
+    let closed = false;
+
     await page.route('**/api/v1/admin/ai/embeddings', async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
-      const response = await route.fetch();
-      const body = await response.json();
+      let response;
+      let body;
+      try {
+        response = await route.fetch();
+        body = await response.json();
+      } catch (err) {
+        if (closed || page.isClosed()) return;
+        throw err;
+      }
+      if (closed || page.isClosed()) return;
       if (downloadActive) {
         body.status.download = {
           job_id: 'job_e2e_gemma_1',
@@ -331,7 +341,12 @@ test.describe('Admin Settings -> AI', () => {
           total_bytes: 333_447_168,
         };
       }
-      await route.fulfill({ response, json: body });
+      try {
+        await route.fulfill({ response, json: body });
+      } catch (err) {
+        if (closed || page.isClosed()) return;
+        throw err;
+      }
     });
 
     await page.route('**/api/v1/admin/ai/models/download', async (route) => {
@@ -360,41 +375,50 @@ test.describe('Admin Settings -> AI', () => {
       });
     });
 
-    await page.goto('/admin/ai');
-    await expect(page.getByTestId('admin-ai')).toBeVisible();
+    try {
+      await page.goto('/admin/ai');
+      await expect(page.getByTestId('admin-ai')).toBeVisible();
 
-    // Switch mode selector to Built-in helper to show curated catalog.
-    await page.locator('#ai-mode-built_in').check();
-    await expect(page.getByTestId('ai-builtin-panel')).toBeVisible();
+      // Switch mode selector to Built-in helper to show curated catalog.
+      await page.locator('#ai-mode-built_in').check();
+      await expect(page.getByTestId('ai-builtin-panel')).toBeVisible();
 
-    // Click Download on EmbeddingGemma -> native <dialog> opens with focus on the license checkbox.
-    await page.getByTestId('ai-download-embeddinggemma-300m-q8').click();
-    const dialog = page.getByTestId('ai-license-dialog');
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole('link', { name: 'Gemma Terms of Use' })).toBeVisible();
-    const checkbox = page.getByTestId('ai-license-checkbox');
-    const confirm = page.getByTestId('ai-license-confirm');
-    await expect(checkbox).toBeFocused();
-    await expect(confirm).toBeDisabled();
-    expect(downloadPayload).toBeNull();
+      // Click Download on EmbeddingGemma -> native <dialog> opens with focus on the license checkbox.
+      await page.getByTestId('ai-download-embeddinggemma-300m-q8').click();
+      const dialog = page.getByTestId('ai-license-dialog');
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole('link', { name: 'Gemma Terms of Use' })).toBeVisible();
+      const checkbox = page.getByTestId('ai-license-checkbox');
+      const confirm = page.getByTestId('ai-license-confirm');
+      await expect(checkbox).toBeFocused();
+      await expect(confirm).toBeDisabled();
+      expect(downloadPayload).toBeNull();
 
-    // Checking the license box enables confirm and submits accept_license: true.
-    await checkbox.check();
-    await expect(confirm).toBeEnabled();
-    await confirm.click();
+      // Checking the license box enables confirm and submits accept_license: true.
+      await checkbox.check();
+      await expect(confirm).toBeEnabled();
+      await confirm.click();
 
-    await expect(dialog).toBeHidden();
-    await expect.poll(() => downloadPayload).toEqual({
-      model_id: 'embeddinggemma-300m-q8',
-      accept_license: true,
-    });
+      await expect(dialog).toBeHidden();
+      await expect.poll(() => downloadPayload).toEqual({
+        model_id: 'embeddinggemma-300m-q8',
+        accept_license: true,
+      });
 
-    // Live download progress bar & Cancel button appear, and Cancel calls POST /api/v1/admin/jobs/{id}/cancel.
-    await expect(page.getByTestId('ai-download-progress-embeddinggemma-300m-q8')).toBeVisible();
-    const cancelBtn = page.getByTestId('ai-cancel-download-embeddinggemma-300m-q8');
-    await expect(cancelBtn).toBeVisible();
-    await cancelBtn.click();
-    await expect.poll(() => cancelledJobID).toBe('job_e2e_gemma_1');
+      // Live download progress bar & Cancel button appear, and Cancel calls POST /api/v1/admin/jobs/{id}/cancel.
+      const progress = page.getByTestId('ai-download-progress-embeddinggemma-300m-q8');
+      await expect(progress).toBeVisible();
+      const cancelBtn = page.getByTestId('ai-cancel-download-embeddinggemma-300m-q8');
+      await expect(cancelBtn).toBeVisible();
+      await cancelBtn.click();
+      await expect.poll(() => cancelledJobID).toBe('job_e2e_gemma_1');
+      // Wait for the post-cancel embeddings refetch to settle and clear the progress UI
+      // before tearing down the page and its route interceptors.
+      await expect(progress).toHaveCount(0);
+    } finally {
+      closed = true;
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+    }
   });
 });
 
