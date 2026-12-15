@@ -370,6 +370,9 @@ func (s *Service) assignThreads(ctx context.Context, q *sqlcgen.Queries, workspa
 		if err := repointSnoozesTx(ctx, q, workspaceID, old, to); err != nil {
 			return err
 		}
+		if err := s.repointFollowUpsTx(ctx, q, workspaceID, old, to, now); err != nil {
+			return err
+		}
 	}
 	assignedThreads := make([]string, 0, len(used))
 	for tid := range used {

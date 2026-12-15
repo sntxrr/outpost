@@ -2855,6 +2855,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/follow-ups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List active Follow-up Reminders grouped into Due and Waiting with counts */
+        get: operations["listMailFollowUps"];
+        put?: never;
+        /** Create or update a Follow-up Reminder retroactively on an already-sent message without moving it out of Sent */
+        post: operations["createMailFollowUp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail/follow-ups/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Count active Due and Waiting Follow-up Reminders */
+        get: operations["getMailFollowUpCounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail/follow-ups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one Follow-up Reminder by ID */
+        get: operations["getMailFollowUp"];
+        put?: never;
+        post?: never;
+        /** Cancel an active Follow-up Reminder */
+        delete: operations["cancelMailFollowUp"];
+        options?: never;
+        head?: never;
+        /** Reschedule an active Follow-up Reminder to a new future remind_at time */
+        patch: operations["rescheduleMailFollowUp"];
+        trace?: never;
+    };
+    "/api/v1/mail/follow-ups/{id}/done": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark an active Follow-up Reminder as done */
+        post: operations["completeMailFollowUp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/identities": {
         parameters: {
             query?: never;
@@ -7711,6 +7782,15 @@ export interface components {
             /** @description Folder (mfl_...) to create it inside. Omit for the top of the account. */
             parent_folder_id?: string;
         };
+        CreateMailFollowUpInputBody: {
+            /** @description Sent message identifier (msg_...) to arm a Follow-up Reminder on. */
+            message_id: string;
+            /**
+             * Format: date-time
+             * @description Future RFC 3339 timestamp when the Follow-up Reminder becomes due.
+             */
+            remind_at: string;
+        };
         CreateMailIdentityBody: {
             /** @description The Mail Account that sends as this address (mac_...). */
             account_id: string;
@@ -9234,6 +9314,21 @@ export interface components {
              */
             total_count: number;
         };
+        MailActiveFollowUp: {
+            /** @description Follow-up Reminder identifier (mfu_...). */
+            id: string;
+            /** @description RFC 3339 UTC timestamp when the reminder becomes due. */
+            remind_at: string;
+            /** @description Sent message identifier (msg_...), empty until the Sent copy is stored. */
+            sent_message_id?: string;
+            /**
+             * @description Active status: pending (waiting) or due.
+             * @enum {string}
+             */
+            status: "pending" | "due";
+            /** @description Conversation identifier (thr_...), empty while a brand-new IMAP Sent copy has not synced yet. */
+            thread_id?: string;
+        };
         MailAddress: {
             address: string;
             name?: string;
@@ -9273,6 +9368,8 @@ export interface components {
             account_id: string;
             /** @description Deduplicated drafts linked to this conversation, newest first. */
             drafts: components["schemas"]["MailThreadDraftResource"][];
+            /** @description Active (pending or due) Follow-up Reminder on this conversation, if any. */
+            follow_up?: components["schemas"]["MailActiveFollowUp"];
             id: string;
             messages: components["schemas"]["MailConversationMessage"][] | null;
             subject: string;
@@ -9412,6 +9509,8 @@ export interface components {
             /** @description Optional meeting invite to send with this draft. Omit to keep the existing invite on update; send null to remove it. */
             calendar_invite?: components["schemas"]["MailDraftCalendarInvite"] | null;
             cc?: components["schemas"]["MailAddress"][] | null;
+            /** @description Optional Follow-up Reminder to arm when this draft is sent. Omit to keep the existing follow-up on update; send null to clear it. */
+            follow_up?: components["schemas"]["MailFollowUpSpec"] | null;
             /** @description The Sending Identity on account_id to send as (sid_...). Leave it out to send as the account's own address. */
             identity_id?: string;
             /** @description Send body_text as text/plain only. Left out, a new draft takes the account's plain_text_default and a saved one keeps its mode. */
@@ -9464,6 +9563,8 @@ export interface components {
             cc: components["schemas"]["MailAddress"][] | null;
             created_at: string;
             etag: string;
+            /** @description Optional Follow-up Reminder armed on this draft. */
+            follow_up?: components["schemas"]["MailFollowUpSpec"];
             /** @description Draft identifier (drf_...). */
             id: string;
             /** @description The Sending Identity the draft sends as (sid_...). Empty, or one removed since, sends as the account's own address. */
@@ -9575,6 +9676,79 @@ export interface components {
             recent: string[];
             /** @description Up to 3 ranked custom folders for the selected mail. */
             suggested: components["schemas"]["MailFolderSuggestion"][];
+        };
+        MailFollowUpCounts: {
+            /**
+             * Format: int64
+             * @description Follow-up Reminders currently due for action.
+             */
+            due_count: number;
+            /**
+             * Format: int64
+             * @description Follow-up Reminders scheduled and waiting for a reply.
+             */
+            waiting_count: number;
+        };
+        MailFollowUpListResponse: {
+            /** @description Due Follow-up Reminders, oldest due first. */
+            due: components["schemas"]["MailFollowUpResource"][];
+            /**
+             * Format: int64
+             * @description Total Due Follow-up Reminders in scope.
+             */
+            due_count: number;
+            /** @description Pending Follow-up Reminders waiting for a reply, soonest first. */
+            waiting: components["schemas"]["MailFollowUpResource"][];
+            /**
+             * Format: int64
+             * @description Total Waiting Follow-up Reminders in scope.
+             */
+            waiting_count: number;
+        };
+        MailFollowUpResource: {
+            /** @description Mail Account identifier (mac_...). */
+            account_id: string;
+            created_at: string;
+            /** @description Follow-up Reminder identifier (mfu_...). */
+            id: string;
+            /** @description Normalized RFC 5322 Message-ID of the sent email. */
+            message_id_header?: string;
+            /** @description RFC 3339 UTC timestamp when a notification was sent, if any. */
+            notified_at?: string;
+            /** @description Outbox identifier (obx_...) when armed from Compose. */
+            outbox_id?: string;
+            /** @description RFC 3339 UTC timestamp when the reminder becomes due. */
+            remind_at: string;
+            /** @description When the tracked email was sent. */
+            sent_at?: string;
+            /** @description Sent message identifier (msg_...), empty until the Sent copy is stored. */
+            sent_message_id?: string;
+            /** @description Short plain-text preview of the tracked sent email. */
+            snippet?: string;
+            /**
+             * @description Reminder status: pending, due, done, or cancelled.
+             * @enum {string}
+             */
+            status: "pending" | "due" | "done" | "cancelled";
+            /** @description Subject of the tracked sent email. */
+            subject?: string;
+            /** @description Conversation identifier (thr_...), empty until the Sent copy syncs for brand-new IMAP sends. */
+            thread_id?: string;
+            /** @description Primary recipients of the tracked sent email. */
+            to: components["schemas"]["MailAddress"][];
+            updated_at: string;
+        };
+        MailFollowUpSpec: {
+            /**
+             * @description Relative follow-up offset (2d, 3d, 1w), computed from actual send time or Scheduled Send deliver_at. Mutually exclusive with remind_at.
+             * @enum {string}
+             */
+            preset?: "2d" | "3d" | "1w";
+            /**
+             * Format: date-time
+             * @description Fixed RFC 3339 follow-up reminder time. Must be after send time (or after deliver_at on Scheduled Send). Mutually exclusive with preset.
+             */
+            remind_at?: string;
         };
         MailHeader: {
             name: string;
@@ -9754,6 +9928,8 @@ export interface components {
             etag: string;
             flags: string[] | null;
             folder_id: string;
+            /** @description Active (pending or due) Follow-up Reminder on this sent message or its conversation, if any. */
+            follow_up?: components["schemas"]["MailActiveFollowUp"];
             from?: components["schemas"]["MailAddress"];
             from_list: components["schemas"]["MailAddress"][] | null;
             has_attachments: boolean;
@@ -9953,6 +10129,8 @@ export interface components {
             etag: string;
             /** @description Lowercased recipient addresses not yet seen in mail_correspondents for this Workspace. */
             first_time_recipients?: string[] | null;
+            /** @description Optional Follow-up Reminder armed for this outgoing message. */
+            follow_up?: components["schemas"]["MailFollowUpSpec"];
             /** @description Resolved From address and display name for the outgoing message. */
             from?: components["schemas"]["MailAddress"];
             /** @description True when one or more recipients have never been corresponded with in this Workspace. */
@@ -11724,12 +11902,21 @@ export interface components {
             /** @description Uniform confirmation message. */
             message: string;
         };
+        RescheduleMailFollowUpInputBody: {
+            /**
+             * Format: date-time
+             * @description New future RFC 3339 timestamp when the Follow-up Reminder becomes due.
+             */
+            remind_at: string;
+        };
         RescheduleMailScheduledInputBody: {
             /**
              * Format: date-time
              * @description New future RFC 3339 time when the message should be sent.
              */
             deliver_at: string;
+            /** @description Optional Follow-up Reminder update for this scheduled message. Omit to keep existing; send null to clear. */
+            follow_up?: components["schemas"]["MailFollowUpSpec"] | null;
         };
         ResetLink: {
             email_delivery: components["schemas"]["EmailDelivery"];
@@ -11956,6 +12143,8 @@ export interface components {
             account_id: string;
             /** @description Folders whose counts changed. */
             folders: components["schemas"]["MailFolderCounts"][] | null;
+            /** @description Optional Workspace-wide Follow-up Reminder counts when follow-up state changed. */
+            follow_ups?: components["schemas"]["MailFollowUpCounts"];
             /**
              * @description Always mail.
              * @enum {string}
@@ -12112,6 +12301,8 @@ export interface components {
              * @description Optional future RFC 3339 time to schedule the message to send later. Omit to send now with the User's Undo Send delay.
              */
             deliver_at?: string;
+            /** @description Optional Follow-up Reminder override for this send. Omit to use the draft's saved follow_up; send null to clear it. */
+            follow_up?: components["schemas"]["MailFollowUpSpec"] | null;
         };
         SenderPhoto: {
             /** @description Matched Contact identifier when source is contact. */
@@ -31138,6 +31329,807 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EmptyMailFolderResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMailFollowUps: {
+        parameters: {
+            query?: {
+                /** @description Optional Mail Account identifier (mac_...) to filter Follow-up Reminders to one account. */
+                account_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFollowUpListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createMailFollowUp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMailFollowUpInputBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    "Cache-Control"?: string;
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFollowUpResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getMailFollowUpCounts: {
+        parameters: {
+            query?: {
+                /** @description Optional Mail Account identifier (mac_...) to filter Follow-up Reminders to one account. */
+                account_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFollowUpCounts"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getMailFollowUp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Follow-up Reminder identifier (mfu_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFollowUpResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelMailFollowUp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Follow-up Reminder identifier (mfu_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rescheduleMailFollowUp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Follow-up Reminder identifier (mfu_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RescheduleMailFollowUpInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFollowUpResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    completeMailFollowUp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Follow-up Reminder identifier (mfu_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFollowUpResource"];
                 };
             };
             /** @description Bad Request */

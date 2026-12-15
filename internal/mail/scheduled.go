@@ -97,16 +97,40 @@ func (s *Service) ListScheduled(ctx context.Context, workspaceID string, params 
 	return out, err
 }
 
+// RescheduleOutboxOptions carries optional Follow-up Reminder overrides when
+// rescheduling a queued scheduled message.
+type RescheduleOutboxOptions struct {
+	FollowUp    *MailFollowUpSpec
+	FollowUpSet bool
+}
+
 // RescheduleOutbox changes when a queued scheduled message will send. It
 // updates both the Outbox row and its durable send job in one transaction; if
 // the delivery job is already running, it rolls back with ErrOutboxBusy so the
 // message is never lost or sent twice.
 func (s *Service) RescheduleOutbox(ctx context.Context, workspaceID, userID, outboxID, ifMatch string, deliverAt time.Time) (MailOutboxResource, error) {
+	return s.RescheduleOutboxWithOptions(ctx, workspaceID, userID, outboxID, ifMatch, deliverAt, RescheduleOutboxOptions{})
+}
+
+// RescheduleOutboxWithOptions changes when a queued scheduled message will send
+// and optionally updates or validates its armed Follow-up Reminder against the
+// new deliver_at time.
+func (s *Service) RescheduleOutboxWithOptions(ctx context.Context, workspaceID, userID, outboxID, ifMatch string, deliverAt time.Time, opts RescheduleOutboxOptions) (MailOutboxResource, error) {
 	if !id.IsValid(id.PrefixMailOutbox, outboxID) {
 		return MailOutboxResource{}, ErrOutboxNotFound
 	}
 	if s.jobs == nil {
 		return MailOutboxResource{}, errors.New("mail: job manager unavailable")
+	}
+	var (
+		overrideFollowUp *MailFollowUpSpec
+		err              error
+	)
+	if opts.FollowUpSet || opts.FollowUp != nil {
+		overrideFollowUp, err = normalizeFollowUpSpec(opts.FollowUp, ErrInvalidCompose)
+		if err != nil {
+			return MailOutboxResource{}, err
+		}
 	}
 	nowTime := s.clock.Now().UTC()
 	if deliverAt.IsZero() || !deliverAt.After(nowTime) {
@@ -120,7 +144,7 @@ func (s *Service) RescheduleOutbox(ctx context.Context, workspaceID, userID, out
 		out    MailOutboxResource
 		change wsync.Change
 	)
-	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		row, err := outboxForActionTx(ctx, q, workspaceID, userID, outboxID)
 		if err != nil {
 			return err
@@ -135,11 +159,19 @@ func (s *Service) RescheduleOutbox(ctx context.Context, workspaceID, userID, out
 		if row.Status != OutboxQueued || !row.Scheduled || row.Attempts > 0 {
 			return ErrOutboxNotScheduled
 		}
+		effectiveFollowUp := decodeFollowUpSpec(row.FollowUpJson)
+		if opts.FollowUpSet || opts.FollowUp != nil {
+			effectiveFollowUp = overrideFollowUp
+		}
+		if err := validateFollowUpForDelivery(effectiveFollowUp, target, nowTime, true); err != nil {
+			return err
+		}
 		updated, err := q.RescheduleMailOutbox(ctx, sqlcgen.RescheduleMailOutboxParams{
-			DeliverAt:   targetStr,
-			UpdatedAt:   nowStr,
-			WorkspaceID: workspaceID,
-			ID:          row.ID,
+			DeliverAt:    targetStr,
+			FollowUpJson: encodeFollowUpSpec(effectiveFollowUp),
+			UpdatedAt:    nowStr,
+			WorkspaceID:  workspaceID,
+			ID:           row.ID,
 		})
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrOutboxAlreadySent

@@ -821,6 +821,7 @@ type MailDraft struct {
 	IdentityID           string `json:"identity_id"`
 	ThreadID             string `json:"thread_id"`
 	CalendarInviteJson   string `json:"calendar_invite_json"`
+	FollowUpJson         string `json:"follow_up_json"`
 }
 
 type MailDraftAttachment struct {
@@ -890,6 +891,21 @@ type MailFolderRoleOverride struct {
 	FolderID      sql.NullString `json:"folder_id"`
 	CreatedAt     string         `json:"created_at"`
 	UpdatedAt     string         `json:"updated_at"`
+}
+
+type MailFollowUp struct {
+	ID              string `json:"id"`
+	WorkspaceID     string `json:"workspace_id"`
+	MailAccountID   string `json:"mail_account_id"`
+	ThreadID        string `json:"thread_id"`
+	SentMessageID   string `json:"sent_message_id"`
+	MessageIDHeader string `json:"message_id_header"`
+	OutboxID        string `json:"outbox_id"`
+	RemindAt        string `json:"remind_at"`
+	Status          string `json:"status"`
+	NotifiedAt      string `json:"notified_at"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 type MailFt struct {
@@ -1047,6 +1063,7 @@ type MailOutbox struct {
 	McpSourceKind               string `json:"mcp_source_kind"`
 	McpSourceID                 string `json:"mcp_source_id"`
 	McpSourceLabel              string `json:"mcp_source_label"`
+	FollowUpJson                string `json:"follow_up_json"`
 }
 
 type MailPop3Seen struct {

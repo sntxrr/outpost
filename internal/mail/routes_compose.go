@@ -37,10 +37,11 @@ type mailDraftBody struct {
 	SourceMessageID string `json:"source_message_id,omitempty" maxLength:"64" doc:"Creating a reply or forward: the message it answers (msg_...), from the reply seed. The server sets In-Reply-To and References from it. Ignored on update."`
 	SourceKind      string `json:"source_kind,omitempty" enum:"reply,reply_all,forward" doc:"Creating a reply or forward: which one. Ignored on update."`
 
-	Attachments    []DraftAttachmentRef   `json:"attachments,omitempty" maxItems:"100" doc:"The files to send, in order: uploads by id, and a forward's original files by source_part_id. Leave it out to keep the draft's files; an empty list removes them. Inline images are sent when body_html shows them."`
-	PlainText      *bool                  `json:"plain_text,omitempty" doc:"Send body_text as text/plain only. Left out, a new draft takes the account's plain_text_default and a saved one keeps its mode."`
-	BodyText       string                 `json:"body_text,omitempty" doc:"The body in plain-text mode."`
-	CalendarInvite OptionalCalendarInvite `json:"calendar_invite,omitempty" doc:"Optional meeting invite to send with this draft. Omit to keep the existing invite on update; send null to remove it."`
+	Attachments    []DraftAttachmentRef     `json:"attachments,omitempty" maxItems:"100" doc:"The files to send, in order: uploads by id, and a forward's original files by source_part_id. Leave it out to keep the draft's files; an empty list removes them. Inline images are sent when body_html shows them."`
+	PlainText      *bool                    `json:"plain_text,omitempty" doc:"Send body_text as text/plain only. Left out, a new draft takes the account's plain_text_default and a saved one keeps its mode."`
+	BodyText       string                   `json:"body_text,omitempty" doc:"The body in plain-text mode."`
+	CalendarInvite OptionalCalendarInvite   `json:"calendar_invite,omitempty" doc:"Optional meeting invite to send with this draft. Omit to keep the existing invite on update; send null to remove it."`
+	FollowUp       OptionalMailFollowUpSpec `json:"follow_up,omitempty" doc:"Optional Follow-up Reminder to arm when this draft is sent. Omit to keep the existing follow-up on update; send null to clear it."`
 }
 
 func attachmentRefsParam(refs []DraftAttachmentRef) *[]DraftAttachmentRef {
@@ -56,6 +57,7 @@ func (b mailDraftBody) params() DraftParams {
 		QuoteHTML: b.QuoteHTML, SourceMessageID: b.SourceMessageID, SourceKind: b.SourceKind,
 		Attachments: attachmentRefsParam(b.Attachments), PlainText: b.PlainText, BodyText: b.BodyText,
 		CalendarInvite: b.CalendarInvite.Value, CalendarInviteSet: b.CalendarInvite.Set,
+		FollowUp: b.FollowUp.Value, FollowUpSet: b.FollowUp.Set,
 	}
 }
 
@@ -90,7 +92,8 @@ type deleteMailDraftInput struct {
 }
 
 type sendMailDraftBody struct {
-	DeliverAt *time.Time `json:"deliver_at,omitempty" doc:"Optional future RFC 3339 time to schedule the message to send later. Omit to send now with the User's Undo Send delay."`
+	DeliverAt *time.Time               `json:"deliver_at,omitempty" doc:"Optional future RFC 3339 time to schedule the message to send later. Omit to send now with the User's Undo Send delay."`
+	FollowUp  OptionalMailFollowUpSpec `json:"follow_up,omitempty" doc:"Optional Follow-up Reminder override for this send. Omit to use the draft's saved follow_up; send null to clear it."`
 }
 
 type sendMailDraftInput struct {
@@ -342,11 +345,13 @@ func registerComposeRoutes(deps RouteDeps) {
 		if err != nil {
 			return nil, err
 		}
-		var deliverAt *time.Time
+		var opts SendDraftOptions
 		if in.Body != nil {
-			deliverAt = in.Body.DeliverAt
+			opts.ScheduleAt = in.Body.DeliverAt
+			opts.FollowUp = in.Body.FollowUp.Value
+			opts.FollowUpSet = in.Body.FollowUp.Set
 		}
-		o, _, err := svc.SendDraftAt(ctx, principal.WorkspaceID, principal.UserID, in.ID, in.IfMatch, in.IdempotencyKey, deliverAt)
+		o, _, err := svc.SendDraftWithOptions(ctx, principal.WorkspaceID, principal.UserID, in.ID, in.IfMatch, in.IdempotencyKey, opts)
 		if err != nil {
 			return nil, mapComposeError(ctx, deps, err)
 		}
@@ -495,6 +500,10 @@ func mapComposeError(ctx context.Context, deps RouteDeps, err error) error {
 		return newProblem(ctx, http.StatusUnprocessableEntity, "validation_failed", err.Error())
 	case errors.Is(err, ErrScheduleTimePassed):
 		return newProblem(ctx, http.StatusUnprocessableEntity, "mail_schedule_time_passed", err.Error())
+	case errors.Is(err, ErrFollowUpTimePassed):
+		return newProblem(ctx, http.StatusUnprocessableEntity, "mail_follow_up_time_passed", err.Error())
+	case errors.Is(err, ErrFollowUpTimeBeforeDeliverAt):
+		return newProblem(ctx, http.StatusUnprocessableEntity, "mail_follow_up_before_deliver_at", err.Error())
 	case errors.Is(err, ErrAttachmentTooLarge):
 		return newProblem(ctx, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 	case errors.Is(err, ErrMessageTooLarge):

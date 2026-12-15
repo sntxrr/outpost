@@ -26,7 +26,8 @@ type rescheduleMailScheduledInput struct {
 	ID      string `path:"id" doc:"Scheduled Outbox entry identifier (obx_...)."`
 	IfMatch string `header:"If-Match" required:"false" doc:"Optional ETag; when set, the schedule only changes if it still matches."`
 	Body    struct {
-		DeliverAt time.Time `json:"deliver_at" doc:"New future RFC 3339 time when the message should be sent."`
+		DeliverAt time.Time                `json:"deliver_at" doc:"New future RFC 3339 time when the message should be sent."`
+		FollowUp  OptionalMailFollowUpSpec `json:"follow_up,omitempty" doc:"Optional Follow-up Reminder update for this scheduled message. Omit to keep existing; send null to clear."`
 	}
 }
 
@@ -63,7 +64,10 @@ func registerScheduledRoutes(deps RouteDeps) {
 		if err != nil {
 			return nil, err
 		}
-		o, err := svc.RescheduleOutbox(ctx, principal.WorkspaceID, principal.UserID, in.ID, in.IfMatch, in.Body.DeliverAt)
+		o, err := svc.RescheduleOutboxWithOptions(ctx, principal.WorkspaceID, principal.UserID, in.ID, in.IfMatch, in.Body.DeliverAt, RescheduleOutboxOptions{
+			FollowUp:    in.Body.FollowUp.Value,
+			FollowUpSet: in.Body.FollowUp.Set,
+		})
 		if err != nil {
 			return nil, mapScheduledError(ctx, deps, err)
 		}

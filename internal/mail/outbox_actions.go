@@ -275,6 +275,14 @@ func (s *Service) UndoSend(ctx context.Context, workspaceID, userID, outboxID st
 				return nil, terr
 			}
 		}
+		restoredFollowUpJSON := row.FollowUpJson
+		if restoredFollowUpJSON == "" && saved.FollowUp != nil {
+			restoredFollowUpJSON = encodeFollowUpSpec(saved.FollowUp)
+		}
+		fuChanges, err := s.cancelFollowUpByOutboxTx(ctx, q, workspaceID, row.ID, now)
+		if err != nil {
+			return nil, err
+		}
 		draft, err := q.RestoreMailDraft(ctx, sqlcgen.RestoreMailDraftParams{
 			ID:                draftID,
 			WorkspaceID:       workspaceID,
@@ -304,6 +312,7 @@ func (s *Service) UndoSend(ctx context.Context, workspaceID, userID, outboxID st
 			IdentityID:           saved.IdentityID,
 			ThreadID:             threadID,
 			CalendarInviteJson:   encodeCalendarInvite(saved.CalendarInvite),
+			FollowUpJson:         restoredFollowUpJSON,
 			Version:              restoredVersion,
 			CreatedAt:            orNow(saved.CreatedAt, now),
 			UpdatedAt:            now,
@@ -344,7 +353,7 @@ func (s *Service) UndoSend(ctx context.Context, workspaceID, userID, outboxID st
 		if err != nil {
 			return nil, err
 		}
-		return []wsync.Change{change}, nil
+		return append([]wsync.Change{change}, fuChanges...), nil
 	})
 	if err != nil {
 		return MailDraftResource{}, err
@@ -394,6 +403,11 @@ func (s *Service) DiscardOutbox(ctx context.Context, workspaceID, userID, outbox
 			}
 		}
 		var extraChanges []wsync.Change
+		if fuChanges, ferr := s.cancelFollowUpByOutboxTx(ctx, q, workspaceID, row.ID, db.FormatTime(s.clock.Now().UTC())); ferr != nil {
+			return nil, ferr
+		} else if len(fuChanges) > 0 {
+			extraChanges = append(extraChanges, fuChanges...)
+		}
 		if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
 			if unsubID, uerr := q.DeletePendingMailUnsubscribeByOutboxID(ctx, sqlcgen.DeletePendingMailUnsubscribeByOutboxIDParams{
 				WorkspaceID: workspaceID,

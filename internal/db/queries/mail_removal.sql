@@ -31,6 +31,12 @@ FROM mail_snoozes
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND mail_account_id = sqlc.arg(mail_account_id);
 
+-- name: ListMailAccountFollowUpIDs :many
+SELECT id
+FROM mail_follow_ups
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND mail_account_id = sqlc.arg(mail_account_id);
+
 -- name: ListMailAccountMessageIDs :many
 SELECT id
 FROM mail_messages

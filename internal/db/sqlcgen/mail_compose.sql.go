@@ -23,7 +23,7 @@ WHERE workspace_id = ?4
   AND status = 'pending_approval'
   AND version = ?6
   AND smtp_accepted_at = ''
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type ApproveMailOutboxParams struct {
@@ -78,6 +78,7 @@ func (q *Queries) ApproveMailOutbox(ctx context.Context, arg ApproveMailOutboxPa
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -95,7 +96,7 @@ WHERE workspace_id = ?6
   AND draft_id = ?7
   AND status IN ('queued', 'sending', 'failed')
   AND smtp_accepted_at = ''
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type AttachRemoteDraftToUnsentOutboxParams struct {
@@ -152,6 +153,7 @@ func (q *Queries) AttachRemoteDraftToUnsentOutbox(ctx context.Context, arg Attac
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -219,15 +221,15 @@ const createMailDraft = `-- name: CreateMailDraft :one
 INSERT INTO mail_drafts (
     id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html,
     body_text, snippet, in_reply_to, references_json, source_message_id, source_kind, quote_html,
-    plain_text, identity_id, thread_id, calendar_invite_json, version, created_at, updated_at
+    plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json, version, created_at, updated_at
 ) VALUES (
     ?1, ?2, ?3,
     ?4, ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12,
     ?13, ?14, ?15, ?16,
-    ?17, ?18, ?19, 1, ?20, ?21
+    ?17, ?18, ?19, ?20, 1, ?21, ?22
 )
-RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 `
 
 type CreateMailDraftParams struct {
@@ -250,6 +252,7 @@ type CreateMailDraftParams struct {
 	IdentityID         string `json:"identity_id"`
 	ThreadID           string `json:"thread_id"`
 	CalendarInviteJson string `json:"calendar_invite_json"`
+	FollowUpJson       string `json:"follow_up_json"`
 	CreatedAt          string `json:"created_at"`
 	UpdatedAt          string `json:"updated_at"`
 }
@@ -275,6 +278,7 @@ func (q *Queries) CreateMailDraft(ctx context.Context, arg CreateMailDraftParams
 		arg.IdentityID,
 		arg.ThreadID,
 		arg.CalendarInviteJson,
+		arg.FollowUpJson,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -310,6 +314,7 @@ func (q *Queries) CreateMailDraft(ctx context.Context, arg CreateMailDraftParams
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -328,7 +333,7 @@ INSERT INTO mail_drafts (
     1, ?16, ?17, ?18, ?19, ?20,
     1, ?21, ?22
 )
-RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 `
 
 type CreateMailDraftFromRemoteParams struct {
@@ -413,6 +418,7 @@ func (q *Queries) CreateMailDraftFromRemote(ctx context.Context, arg CreateMailD
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -424,7 +430,7 @@ INSERT INTO mail_outbox (
     remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity,
     remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id,
     status, attempts, last_error, deliver_at, scheduled, smtp_accepted_at, sent_copy_state,
-    calendar_event_state, calendar_event_ical,
+    calendar_event_state, calendar_event_ical, follow_up_json,
     version, created_at, updated_at
 ) VALUES (
     ?1, ?2, ?3, ?4,
@@ -434,10 +440,10 @@ INSERT INTO mail_outbox (
     ?12, ?13, ?14,
     ?15, ?16, ?17,
     'queued', 0, '', ?18, ?19, '', 'pending',
-    ?20, ?21,
-    1, ?22, ?23
+    ?20, ?21, ?22,
+    1, ?23, ?24
 )
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type CreateMailOutboxParams struct {
@@ -462,6 +468,7 @@ type CreateMailOutboxParams struct {
 	Scheduled                   bool   `json:"scheduled"`
 	CalendarEventState          string `json:"calendar_event_state"`
 	CalendarEventIcal           string `json:"calendar_event_ical"`
+	FollowUpJson                string `json:"follow_up_json"`
 	CreatedAt                   string `json:"created_at"`
 	UpdatedAt                   string `json:"updated_at"`
 }
@@ -489,6 +496,7 @@ func (q *Queries) CreateMailOutbox(ctx context.Context, arg CreateMailOutboxPara
 		arg.Scheduled,
 		arg.CalendarEventState,
 		arg.CalendarEventIcal,
+		arg.FollowUpJson,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -526,6 +534,7 @@ func (q *Queries) CreateMailOutbox(ctx context.Context, arg CreateMailOutboxPara
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -551,7 +560,7 @@ INSERT INTO mail_outbox (
     ?12, ?13, ?14,
     1, ?15, ?16
 )
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type CreatePendingApprovalMailOutboxParams struct {
@@ -626,6 +635,7 @@ func (q *Queries) CreatePendingApprovalMailOutbox(ctx context.Context, arg Creat
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -671,7 +681,7 @@ const deleteDiscardableMailOutbox = `-- name: DeleteDiscardableMailOutbox :one
 DELETE FROM mail_outbox
 WHERE workspace_id = ?1 AND id = ?2
   AND ((status IN ('pending_approval', 'queued', 'failed') AND smtp_accepted_at = '') OR (status = 'failed' AND smtp_accepted_at <> ''))
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type DeleteDiscardableMailOutboxParams struct {
@@ -717,6 +727,7 @@ func (q *Queries) DeleteDiscardableMailOutbox(ctx context.Context, arg DeleteDis
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -758,7 +769,7 @@ const deleteUnsentMailOutbox = `-- name: DeleteUnsentMailOutbox :one
 DELETE FROM mail_outbox
 WHERE workspace_id = ?1 AND id = ?2
   AND status IN ('pending_approval', 'queued', 'failed') AND smtp_accepted_at = ''
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type DeleteUnsentMailOutboxParams struct {
@@ -802,6 +813,7 @@ func (q *Queries) DeleteUnsentMailOutbox(ctx context.Context, arg DeleteUnsentMa
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -922,7 +934,7 @@ func (q *Queries) EnqueueMailDraftRemoteDelete(ctx context.Context, arg EnqueueM
 }
 
 const findMailDraftByRemoteUID = `-- name: FindMailDraftByRemoteUID :one
-SELECT id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+SELECT id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 FROM mail_drafts
 WHERE workspace_id = ?1
   AND remote_account_id = ?2
@@ -980,12 +992,13 @@ func (q *Queries) FindMailDraftByRemoteUID(ctx context.Context, arg FindMailDraf
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
 
 const getLatestMailOutboxForDraft = `-- name: GetLatestMailOutboxForDraft :one
-SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 FROM mail_outbox
 WHERE workspace_id = ?1
   AND draft_id <> ''
@@ -1035,12 +1048,13 @@ func (q *Queries) GetLatestMailOutboxForDraft(ctx context.Context, arg GetLatest
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
 
 const getMailDraft = `-- name: GetMailDraft :one
-SELECT id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+SELECT id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 FROM mail_drafts
 WHERE workspace_id = ?1 AND id = ?2
 `
@@ -1084,12 +1098,13 @@ func (q *Queries) GetMailDraft(ctx context.Context, arg GetMailDraftParams) (Mai
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
 
 const getMailOutbox = `-- name: GetMailOutbox :one
-SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 FROM mail_outbox
 WHERE workspace_id = ?1 AND id = ?2
 `
@@ -1135,12 +1150,13 @@ func (q *Queries) GetMailOutbox(ctx context.Context, arg GetMailOutboxParams) (M
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
 
 const getMailOutboxByIdempotencyKey = `-- name: GetMailOutboxByIdempotencyKey :one
-SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 FROM mail_outbox
 WHERE workspace_id = ?1
   AND idempotency_key <> ''
@@ -1188,6 +1204,7 @@ func (q *Queries) GetMailOutboxByIdempotencyKey(ctx context.Context, arg GetMail
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -1283,7 +1300,7 @@ func (q *Queries) ListMailDraftRemoteDeletesForAccount(ctx context.Context, arg 
 }
 
 const listMailDrafts = `-- name: ListMailDrafts :many
-SELECT id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+SELECT id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 FROM mail_drafts
 WHERE workspace_id = ?1
 ORDER BY updated_at DESC, id DESC
@@ -1335,6 +1352,7 @@ func (q *Queries) ListMailDrafts(ctx context.Context, arg ListMailDraftsParams) 
 			&i.IdentityID,
 			&i.ThreadID,
 			&i.CalendarInviteJson,
+			&i.FollowUpJson,
 		); err != nil {
 			return nil, err
 		}
@@ -1350,7 +1368,7 @@ func (q *Queries) ListMailDrafts(ctx context.Context, arg ListMailDraftsParams) 
 }
 
 const listMailOutbox = `-- name: ListMailOutbox :many
-SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 FROM mail_outbox
 WHERE workspace_id = ?1
   AND status <> 'sent'
@@ -1406,6 +1424,7 @@ func (q *Queries) ListMailOutbox(ctx context.Context, arg ListMailOutboxParams) 
 			&i.McpSourceKind,
 			&i.McpSourceID,
 			&i.McpSourceLabel,
+			&i.FollowUpJson,
 		); err != nil {
 			return nil, err
 		}
@@ -1512,7 +1531,7 @@ WHERE workspace_id = ?2
   AND status IN ('queued', 'sending')
   -- A worker that lost its lease must not send what another already sent.
   AND smtp_accepted_at = ''
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type MarkMailOutboxSendingParams struct {
@@ -1557,6 +1576,7 @@ func (q *Queries) MarkMailOutboxSending(ctx context.Context, arg MarkMailOutboxS
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -1607,7 +1627,7 @@ SET synced_version = ?1,
         WHEN pending_sync_version = ?1 OR pending_sync_message_id = ?6 THEN ''
         ELSE pending_sync_message_id END
 WHERE workspace_id = ?7 AND id = ?8
-RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 `
 
 type RecordMailDraftSyncedParams struct {
@@ -1664,6 +1684,7 @@ func (q *Queries) RecordMailDraftSynced(ctx context.Context, arg RecordMailDraft
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -1695,7 +1716,7 @@ SET status = CASE WHEN smtp_accepted_at = '' THEN 'queued' ELSE 'sending' END,
     version = version + 1,
     updated_at = ?1
 WHERE workspace_id = ?2 AND id = ?3 AND status = 'failed'
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type RequeueFailedMailOutboxParams struct {
@@ -1742,6 +1763,7 @@ func (q *Queries) RequeueFailedMailOutbox(ctx context.Context, arg RequeueFailed
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -1751,7 +1773,7 @@ INSERT INTO mail_drafts (
     id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html,
     body_text, snippet, in_reply_to, references_json, source_message_id, source_kind, quote_html,
     synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id,
-    pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, version, created_at, updated_at
+    pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json, version, created_at, updated_at
 ) VALUES (
     ?1, ?2, ?3,
     ?4, ?5, ?6, ?7, ?8,
@@ -1759,9 +1781,9 @@ INSERT INTO mail_drafts (
     ?13, ?14, ?15,
     ?16, ?17, ?18,
     ?19, ?20, ?21,
-    ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+    ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
 )
-RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 `
 
 type RestoreMailDraftParams struct {
@@ -1791,6 +1813,7 @@ type RestoreMailDraftParams struct {
 	IdentityID           string `json:"identity_id"`
 	ThreadID             string `json:"thread_id"`
 	CalendarInviteJson   string `json:"calendar_invite_json"`
+	FollowUpJson         string `json:"follow_up_json"`
 	Version              int64  `json:"version"`
 	CreatedAt            string `json:"created_at"`
 	UpdatedAt            string `json:"updated_at"`
@@ -1827,6 +1850,7 @@ func (q *Queries) RestoreMailDraft(ctx context.Context, arg RestoreMailDraftPara
 		arg.IdentityID,
 		arg.ThreadID,
 		arg.CalendarInviteJson,
+		arg.FollowUpJson,
 		arg.Version,
 		arg.CreatedAt,
 		arg.UpdatedAt,
@@ -1863,6 +1887,7 @@ func (q *Queries) RestoreMailDraft(ctx context.Context, arg RestoreMailDraftPara
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -1877,7 +1902,7 @@ WHERE workspace_id = ?2
   AND id = ?3
   AND status = 'queued'
   AND (deliver_at > ?1 OR scheduled = TRUE)
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type SendMailOutboxNowParams struct {
@@ -1922,6 +1947,7 @@ func (q *Queries) SendMailOutboxNow(ctx context.Context, arg SendMailOutboxNowPa
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
@@ -2035,12 +2061,13 @@ SET mail_account_id = ?1,
     plain_text = ?10,
     identity_id = ?11,
     calendar_invite_json = ?12,
+    follow_up_json = ?13,
     version = version + 1,
-    updated_at = ?13
-WHERE workspace_id = ?14
-  AND id = ?15
-  AND version = ?16
-RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json
+    updated_at = ?14
+WHERE workspace_id = ?15
+  AND id = ?16
+  AND version = ?17
+RETURNING id, workspace_id, mail_account_id, to_json, cc_json, bcc_json, subject, body_html, in_reply_to, references_json, version, created_at, updated_at, source_message_id, source_kind, quote_html, body_text, snippet, synced_version, remote_account_id, remote_folder_name, remote_uidvalidity, remote_uid, remote_message_id, pending_sync_version, pending_sync_message_id, plain_text, identity_id, thread_id, calendar_invite_json, follow_up_json
 `
 
 type UpdateMailDraftParams struct {
@@ -2056,6 +2083,7 @@ type UpdateMailDraftParams struct {
 	PlainText          bool   `json:"plain_text"`
 	IdentityID         string `json:"identity_id"`
 	CalendarInviteJson string `json:"calendar_invite_json"`
+	FollowUpJson       string `json:"follow_up_json"`
 	UpdatedAt          string `json:"updated_at"`
 	WorkspaceID        string `json:"workspace_id"`
 	ID                 string `json:"id"`
@@ -2076,6 +2104,7 @@ func (q *Queries) UpdateMailDraft(ctx context.Context, arg UpdateMailDraftParams
 		arg.PlainText,
 		arg.IdentityID,
 		arg.CalendarInviteJson,
+		arg.FollowUpJson,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,
@@ -2113,6 +2142,7 @@ func (q *Queries) UpdateMailDraft(ctx context.Context, arg UpdateMailDraftParams
 		&i.IdentityID,
 		&i.ThreadID,
 		&i.CalendarInviteJson,
+		&i.FollowUpJson,
 	)
 	return i, err
 }
