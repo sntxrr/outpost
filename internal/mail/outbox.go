@@ -215,7 +215,8 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 			s.retryOutbox(ctx, row, err.Error())
 			return err
 		}
-		nowStr := db.FormatTime(s.clock.Now().UTC())
+		acceptedAt := s.clock.Now().UTC()
+		nowStr := db.FormatTime(acceptedAt)
 		row, err = s.updateOutbox(ctx, func(ctx context.Context, q *sqlcgen.Queries) (sqlcgen.MailOutbox, error) {
 			if err := q.MarkMailOutboxAccepted(ctx, sqlcgen.MarkMailOutboxAcceptedParams{
 				SmtpAcceptedAt: nowStr, UpdatedAt: nowStr, WorkspaceID: workspaceID, ID: row.ID,
@@ -240,6 +241,9 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 			}
 			latest, err := q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: workspaceID, ID: row.ID})
 			if err != nil {
+				return sqlcgen.MailOutbox{}, err
+			}
+			if err := s.createFollowUpOnSMTPAcceptTx(ctx, q, latest, acceptedAt, nowStr); err != nil {
 				return sqlcgen.MailOutbox{}, err
 			}
 			// Now that SMTP has accepted the message, queue removal of its

@@ -32,7 +32,7 @@ func (q *Queries) CountMailScheduled(ctx context.Context, arg CountMailScheduled
 }
 
 const listMailScheduled = `-- name: ListMailScheduled :many
-SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+SELECT id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 FROM mail_outbox
 WHERE workspace_id = ?1
   AND scheduled = 1
@@ -104,6 +104,7 @@ func (q *Queries) ListMailScheduled(ctx context.Context, arg ListMailScheduledPa
 			&i.McpSourceKind,
 			&i.McpSourceID,
 			&i.McpSourceLabel,
+			&i.FollowUpJson,
 		); err != nil {
 			return nil, err
 		}
@@ -121,27 +122,30 @@ func (q *Queries) ListMailScheduled(ctx context.Context, arg ListMailScheduledPa
 const rescheduleMailOutbox = `-- name: RescheduleMailOutbox :one
 UPDATE mail_outbox
 SET deliver_at = ?1,
+    follow_up_json = ?2,
     version = version + 1,
-    updated_at = ?2
-WHERE workspace_id = ?3
-  AND id = ?4
+    updated_at = ?3
+WHERE workspace_id = ?4
+  AND id = ?5
   AND scheduled = 1
   AND status = 'queued'
   AND attempts = 0
   AND smtp_accepted_at = ''
-RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label
+RETURNING id, workspace_id, mail_account_id, draft_id, idempotency_key, message_id_header, subject, envelope_from, recipients_json, raw_message, draft_json, status, attempts, last_error, deliver_at, smtp_accepted_at, sent_copy_state, version, created_at, updated_at, remote_draft_account_id, remote_draft_folder, remote_draft_uidvalidity, remote_draft_uid, remote_draft_message_id, remote_draft_pending_message_id, scheduled, calendar_event_state, calendar_event_ical, mcp_source_kind, mcp_source_id, mcp_source_label, follow_up_json
 `
 
 type RescheduleMailOutboxParams struct {
-	DeliverAt   string `json:"deliver_at"`
-	UpdatedAt   string `json:"updated_at"`
-	WorkspaceID string `json:"workspace_id"`
-	ID          string `json:"id"`
+	DeliverAt    string `json:"deliver_at"`
+	FollowUpJson string `json:"follow_up_json"`
+	UpdatedAt    string `json:"updated_at"`
+	WorkspaceID  string `json:"workspace_id"`
+	ID           string `json:"id"`
 }
 
 func (q *Queries) RescheduleMailOutbox(ctx context.Context, arg RescheduleMailOutboxParams) (MailOutbox, error) {
 	row := q.db.QueryRowContext(ctx, rescheduleMailOutbox,
 		arg.DeliverAt,
+		arg.FollowUpJson,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,
@@ -180,6 +184,7 @@ func (q *Queries) RescheduleMailOutbox(ctx context.Context, arg RescheduleMailOu
 		&i.McpSourceKind,
 		&i.McpSourceID,
 		&i.McpSourceLabel,
+		&i.FollowUpJson,
 	)
 	return i, err
 }

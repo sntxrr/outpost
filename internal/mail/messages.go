@@ -105,6 +105,7 @@ type MailMessageDetail struct {
 	References  []string             `json:"references"`
 	ListID      string                 `json:"list_id,omitempty" doc:"Normalized RFC 2919 List-Id header when present on the message."`
 	Unsubscribe MailMessageUnsubscribe `json:"unsubscribe" doc:"Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state."`
+	FollowUp    *MailActiveFollowUp    `json:"follow_up,omitempty" doc:"Active (pending or due) Follow-up Reminder on this sent message or its conversation, if any."`
 	Flags       []string               `json:"flags"`
 	TextBody    string               `json:"text_body"`
 	Attachments []MailAttachmentMeta `json:"attachments"`
@@ -377,6 +378,11 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 		return MailMessageDetail{}, err
 	}
 	detail.Unsubscribe = unsub
+	if activeFU, ferr := s.activeFollowUpForMessageTx(ctx, s.store.Queries(), workspaceID, row); ferr != nil {
+		return MailMessageDetail{}, ferr
+	} else {
+		detail.FollowUp = activeFU
+	}
 	if row.IsDraft == 0 && row.ThreadID != "" && row.DraftBumpedAt != "" {
 		var draftByThread map[string]threadDraftSummary
 		if err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {

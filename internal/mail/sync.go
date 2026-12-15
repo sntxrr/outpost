@@ -1364,7 +1364,15 @@ func (s *Service) commitMessageBatch(
 		if err := s.threadMessagesTx(ctx, q, workspaceID, accountID, stored); err != nil {
 			return err
 		}
+		if folder.Role == RoleSent {
+			if err := s.linkSentFollowUpsTx(ctx, q, workspaceID, accountID, stored, nowStr); err != nil {
+				return err
+			}
+		}
 		if err := s.wakeEarlyTx(ctx, q, workspaceID, folder.Role, stored, nowStr); err != nil {
+			return err
+		}
+		if err := s.cancelFollowUpsOnIncomingMessagesTx(ctx, q, workspaceID, accountID, folder.Role, stored, nowStr); err != nil {
 			return err
 		}
 
