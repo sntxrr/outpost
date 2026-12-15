@@ -270,6 +270,8 @@ interface ConversationReaderProps {
   focusMessageID?: string | null;
   /** Show messages whose only copies are in Trash or Spam (the User is looking at Trash or Spam). */
   includeTrash: boolean;
+  /** True when browsing a Sent folder or unified Sent view, so standalone sent messages render plainly. */
+  inSentView?: boolean;
   /** Changes each time the User opens a conversation, so reopening one marks it read again. */
   selectionSeq: number;
   markReadDelay: MarkReadDelay;
@@ -307,6 +309,7 @@ export function ConversationReader({
   threadID,
   focusMessageID,
   includeTrash,
+  inSentView = false,
   selectionSeq,
   markReadDelay,
   readArmed,
@@ -557,6 +560,7 @@ export function ConversationReader({
                   userID={userID}
                   threadID={threadID}
                   message={m}
+                  showSentStyling={Boolean(m.is_sent) && (messages.length >= 2 || !inSentView)}
                   focused={focusedMessage?.id === m.id}
                   open={!!openIDs[m.id]}
                   onToggle={(open) => {
@@ -578,6 +582,7 @@ function ConversationMessage({
   userID,
   threadID,
   message,
+  showSentStyling,
   focused,
   open,
   onToggle,
@@ -585,6 +590,7 @@ function ConversationMessage({
   userID: string;
   threadID: string;
   message: MailConversationMessage;
+  showSentStyling: boolean;
   focused?: boolean;
   open: boolean;
   onToggle: (open: boolean) => void;
@@ -596,6 +602,7 @@ function ConversationMessage({
       className="mail-conversation-message"
       data-message-id={message.id}
       data-unread={message.is_read ? 'false' : 'true'}
+      data-sent={showSentStyling ? 'true' : undefined}
       data-focused-message={focused ? 'true' : undefined}
       open={open}
       onToggle={(event) => onToggle(event.currentTarget.open)}
@@ -610,6 +617,11 @@ function ConversationMessage({
             <strong>{formatAddressDisplay(message.from)}</strong>
             {message.from?.name?.trim() && message.from.address && (
               <SenderAddress address={message.from.address} />
+            )}
+            {showSentStyling && (
+              <span className="mail-sent-pill" data-testid="mail-sent-pill">
+                Sent
+              </span>
             )}
           </span>
           {!open && message.snippet && <span className="mail-conversation-snippet">{message.snippet}</span>}

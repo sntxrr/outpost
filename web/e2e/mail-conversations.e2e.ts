@@ -368,3 +368,240 @@ test('bumps threads with saved drafts in Inbox with halftone/italic styling and 
   await expect(draftsView.getByText('Draft bump: Thursday evening works great.')).toBeVisible();
   await expect(draftsView.getByText('Standalone draft only')).toBeVisible();
 });
+
+test('styles sent messages distinctly in multi-message threads and outside Sent while keeping standalone Sent and spoofed Spam plain', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, { mail_mark_read_delay: 'manual' });
+  await fakeMail.createMailbox('Junk', { specialUse: ['\\Junk'] });
+
+  const me = fakeMail.username;
+  const aliasEmail = 'maya.work@studio.example';
+
+  // 1. Multi-message thread: Samira starts -> User replies in Sent (read/collapsed)
+  //    -> mailing-list echo from Sending Identity arrives in INBOX (unread/expanded).
+  await fakeMail.deliverMessage({
+    from: 'Samira Chen <samira@studio.example>',
+    to: [me],
+    subject: 'Studio remodel timeline',
+    body: 'Can we finalize the cabinetry drawings this week?',
+    headers: { 'Message-ID': '<remodel-1@studio.example>' },
+    date: hoursAgo(6),
+    flags: ['\\Seen'],
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'Sent',
+    from: `Maya Lin <${me}>`,
+    to: ['Samira Chen <samira@studio.example>'],
+    subject: 'Re: Studio remodel timeline',
+    body: 'I sent the revised measurements to the carpenter.',
+    headers: {
+      'Message-ID': '<remodel-2@studio.example>',
+      'In-Reply-To': '<remodel-1@studio.example>',
+      References: '<remodel-1@studio.example>',
+    },
+    date: hoursAgo(5),
+    flags: ['\\Seen'],
+  });
+  await fakeMail.deliverMessage({
+    from: `Maya Work <${aliasEmail}>`,
+    to: ['studio-list@studio.example'],
+    subject: 'Re: Studio remodel timeline',
+    body: 'List echo: contractor confirmed delivery for Friday morning.',
+    headers: {
+      'Message-ID': '<remodel-3@list.example>',
+      'In-Reply-To': '<remodel-2@studio.example>',
+      References: '<remodel-1@studio.example> <remodel-2@studio.example>',
+    },
+    date: hoursAgo(4),
+  });
+
+  // 2. Single-message self-sent thread sitting in INBOX (outside Sent): must style as Sent.
+  await fakeMail.deliverMessage({
+    from: `Maya Lin <${me}>`,
+    to: [me],
+    subject: 'Packing checklist note to self',
+    body: 'Bring tripod, gaffer tape, and spare batteries.',
+    headers: { 'Message-ID': '<self-note-1@studio.example>' },
+    date: hoursAgo(3),
+    flags: ['\\Seen'],
+  });
+
+  // 3. Standalone sent message in Sent only (1 message): plain inside Sent, distinct in All Mail.
+  await fakeMail.deliverMessage({
+    mailbox: 'Sent',
+    from: `Maya Lin <${me}>`,
+    to: ['vendor@printshop.example'],
+    subject: 'Print proof approval',
+    body: 'Approved for press run of 250 copies.',
+    headers: { 'Message-ID': '<standalone-sent-1@studio.example>' },
+    date: hoursAgo(2),
+    flags: ['\\Seen'],
+  });
+
+  // 4. Spoofed-From phishing email living exclusively in Spam: must never style as Sent.
+  await fakeMail.deliverMessage({
+    mailbox: 'Junk',
+    from: `Maya Lin <${me}>`,
+    to: [me],
+    subject: 'Spoofed urgent transfer',
+    body: 'Please wire funds immediately.',
+    headers: { 'Message-ID': '<spoofed-spam-1@bad.example>' },
+    date: hoursAgo(1),
+    flags: ['\\Seen'],
+  });
+
+  const acct = await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+  const createIdentityRes = await context.request.post(`${origin}/api/v1/mail/identities`, {
+    headers: { Origin: origin },
+    data: {
+      account_id: acct.id,
+      email: aliasEmail,
+      display_name: 'Maya Work',
+    },
+  });
+  await expect(createIdentityRes).toBeOK();
+
+  await page.goto('/mail');
+  const sidebar = page.getByTestId('mail-sidebar');
+  const listPane = page.getByTestId('mail-list-pane');
+  const readingPane = page.getByTestId('mail-reading-pane');
+
+  // Open the multi-message thread from Inbox.
+  const remodelRow = listPane.getByRole('button', { name: /Studio remodel timeline/ });
+  await expect(remodelRow).toBeVisible();
+  await remodelRow.click();
+  await expect(readingPane.getByRole('heading', { name: 'Studio remodel timeline', exact: true })).toBeVisible();
+
+  const cards = readingPane.locator('details.mail-conversation-message');
+  await expect(cards).toHaveCount(3);
+
+  // Index 0: expanded mailing-list echo from Sending Identity (is_sent=true).
+  const expandedSent = cards.nth(0);
+  await expect(expandedSent).toHaveJSProperty('open', true);
+  await expect(expandedSent).toHaveAttribute('data-sent', 'true');
+  await expect(expandedSent.locator('> summary .mail-conversation-from')).toContainText('Maya Work');
+  await expect(expandedSent.locator('> summary .mail-conversation-from')).toContainText(aliasEmail);
+  await expect(expandedSent.getByTestId('mail-sent-pill')).toHaveText('Sent');
+
+  // Index 1: collapsed Sent-folder reply (is_sent=true).
+  const collapsedSent = cards.nth(1);
+  await expect(collapsedSent).toHaveJSProperty('open', false);
+  await expect(collapsedSent).toHaveAttribute('data-sent', 'true');
+  await expect(collapsedSent.locator('> summary .mail-conversation-from')).toContainText('Maya Lin');
+  await expect(collapsedSent.locator('> summary .mail-conversation-from')).toContainText(me);
+  await expect(collapsedSent.getByTestId('mail-sent-pill')).toHaveText('Sent');
+
+  // Index 2: incoming message from Samira (is_sent=false).
+  const incoming = cards.nth(2);
+  await expect(incoming).not.toHaveAttribute('data-sent', 'true');
+  await expect(incoming.getByTestId('mail-sent-pill')).toHaveCount(0);
+
+  // Verify visual card contract: full width, solid border (never dashed), slim 3px leading edge, distinct tint.
+  const geometry = await readingPane.evaluate(() => {
+    const sentEl = document.querySelector<HTMLElement>('details.mail-conversation-message[data-sent="true"]');
+    const incomingEl = document.querySelector<HTMLElement>('details.mail-conversation-message:not([data-sent="true"])');
+    if (!sentEl || !incomingEl) return null;
+    const sentCS = getComputedStyle(sentEl);
+    const incomingCS = getComputedStyle(incomingEl);
+    return {
+      sentWidth: Math.round(sentEl.getBoundingClientRect().width),
+      incomingWidth: Math.round(incomingEl.getBoundingClientRect().width),
+      borderTopStyle: sentCS.borderTopStyle,
+      borderLeftStyle: sentCS.borderLeftStyle,
+      borderLeftWidth: sentCS.borderLeftWidth,
+      sentBg: sentCS.backgroundColor,
+      incomingBg: incomingCS.backgroundColor,
+    };
+  });
+  expect(geometry).not.toBeNull();
+  expect(Math.abs(geometry!.sentWidth - geometry!.incomingWidth)).toBeLessThanOrEqual(1);
+  expect(geometry!.borderTopStyle).toBe('solid');
+  expect(geometry!.borderLeftStyle).toBe('solid');
+  expect(geometry!.borderLeftWidth).toBe('3px');
+  expect(geometry!.sentBg).not.toBe(geometry!.incomingBg);
+
+  // Expanding the collapsed sent reply keeps sent card styling and pill intact.
+  await collapsedSent.locator('> summary').click();
+  await expect(collapsedSent).toHaveJSProperty('open', true);
+  await expect(collapsedSent).toHaveAttribute('data-sent', 'true');
+  await expect(collapsedSent.getByTestId('mail-sent-pill')).toHaveText('Sent');
+
+  // Single-message self-sent thread viewed outside Sent (Inbox) gets distinct Sent styling.
+  await listPane.getByRole('button', { name: /Packing checklist note to self/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Packing checklist note to self', exact: true })).toBeVisible();
+  const selfNoteCard = readingPane.locator('details.mail-conversation-message');
+  await expect(selfNoteCard).toHaveCount(1);
+  await expect(selfNoteCard).toHaveAttribute('data-sent', 'true');
+  await expect(selfNoteCard.getByTestId('mail-sent-pill')).toHaveText('Sent');
+
+  // Account Sent folder: standalone message renders plainly, while multi-message thread keeps Sent styling.
+  const accountNav = sidebar.getByRole('navigation', { name: 'Mail Accounts' });
+  await accountNav.getByRole('button', { name: /^Sent\b/u }).click();
+  await listPane.getByRole('button', { name: /Print proof approval/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Print proof approval', exact: true })).toBeVisible();
+  const standaloneInSent = readingPane.locator('details.mail-conversation-message');
+  await expect(standaloneInSent).toHaveCount(1);
+  await expect(standaloneInSent).not.toHaveAttribute('data-sent', 'true');
+  await expect(standaloneInSent.getByTestId('mail-sent-pill')).toHaveCount(0);
+
+  await listPane.getByRole('button', { name: /Studio remodel timeline/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Studio remodel timeline', exact: true })).toBeVisible();
+  await expect(readingPane.locator('details.mail-conversation-message[data-sent="true"]')).toHaveCount(2);
+
+  // Unified Sent view: standalone message also renders plainly.
+  const unifiedNav = sidebar.getByRole('navigation', { name: 'Unified views' });
+  await unifiedNav.getByRole('button', { name: /^Sent\b/u }).click();
+  await listPane.getByRole('button', { name: /Print proof approval/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Print proof approval', exact: true })).toBeVisible();
+  await expect(readingPane.locator('details.mail-conversation-message')).toHaveCount(1);
+  await expect(readingPane.locator('details.mail-conversation-message[data-sent="true"]')).toHaveCount(0);
+  await expect(readingPane.getByTestId('mail-sent-pill')).toHaveCount(0);
+
+  // All Mail (outside Sent): the same standalone sent message renders with Sent styling.
+  await unifiedNav.getByRole('button', { name: /^All Mail\b/u }).click();
+  await listPane.getByRole('button', { name: /Print proof approval/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Print proof approval', exact: true })).toBeVisible();
+  const standaloneInAllMail = readingPane.locator('details.mail-conversation-message');
+  await expect(standaloneInAllMail).toHaveCount(1);
+  await expect(standaloneInAllMail).toHaveAttribute('data-sent', 'true');
+  await expect(standaloneInAllMail.getByTestId('mail-sent-pill')).toHaveText('Sent');
+
+  // Spam folder: spoofed-From message exclusively in Spam renders plainly (never as Sent).
+  await accountNav.getByRole('button', { name: /^Spam\b/u }).click();
+  await listPane.getByRole('button', { name: /Spoofed urgent transfer/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Spoofed urgent transfer', exact: true })).toBeVisible();
+  await expect(readingPane.locator('details.mail-conversation-message')).toHaveCount(1);
+  await expect(readingPane.locator('details.mail-conversation-message[data-sent="true"]')).toHaveCount(0);
+  await expect(readingPane.getByTestId('mail-sent-pill')).toHaveCount(0);
+
+  // Narrow phone viewport (<768px) + forced-colors: sent card keeps solid 3px edge and visible Sent pill without overflow.
+  await accountNav.getByRole('button', { name: /^Inbox\b/u }).click();
+  await listPane.getByRole('button', { name: /Studio remodel timeline/ }).click();
+  await expect(readingPane.getByRole('heading', { name: 'Studio remodel timeline', exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ forcedColors: 'active' });
+  const phoneSent = readingPane.locator('details.mail-conversation-message[data-sent="true"]').first();
+  await expect(phoneSent).toBeVisible();
+  await expect(phoneSent.getByTestId('mail-sent-pill')).toBeVisible();
+  const phoneCheck = await phoneSent.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const pill = el.querySelector<HTMLElement>('[data-testid="mail-sent-pill"]');
+    const elRect = el.getBoundingClientRect();
+    const pillRect = pill?.getBoundingClientRect();
+    return {
+      borderLeftWidth: cs.borderLeftWidth,
+      borderLeftStyle: cs.borderLeftStyle,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      pillInsideCard: Boolean(pillRect && pillRect.right <= elRect.right + 1 && pillRect.width > 0),
+    };
+  });
+  expect(phoneCheck.borderLeftWidth).toBe('3px');
+  expect(phoneCheck.borderLeftStyle).toBe('solid');
+  expect(phoneCheck.overflowX).toBe(false);
+  expect(phoneCheck.pillInsideCard).toBe(true);
+});

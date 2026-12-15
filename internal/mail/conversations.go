@@ -77,11 +77,12 @@ type MailConversation struct {
 }
 
 // MailConversationMessage is one message of a conversation. Its fields come
-// from the copy in the Inbox, else the copy in Sent, else any copy; IsRead
-// and IsFlagged cover every copy.
+// from the copy in the Inbox, else the copy in Sent, else any copy; IsRead,
+// IsFlagged, and IsSent cover every copy.
 type MailConversationMessage struct {
 	MailMessageSummary
 	CopyIDs []string `json:"copy_ids" doc:"Every stored copy of this message (msg_...), one per folder it is in."`
+	IsSent  bool     `json:"is_sent" doc:"True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam."`
 }
 
 // ListConversationsParams filters and paginates GET /api/v1/mail/conversations.
@@ -211,6 +212,7 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 	}
 	var (
 		rows           []sqlcgen.ListMailConversationMessagesRow
+		ownAddrs       map[string]bool
 		drafts         []MailThreadDraftResource
 		draftAccountID string
 	)
@@ -253,6 +255,12 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		if len(rows) == 0 && len(drafts) == 0 {
 			return ErrConversationNotFound
 		}
+		if len(rows) > 0 {
+			ownAddrs, err = workspaceOwnAddressesTx(ctx, q, workspaceID)
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -260,12 +268,14 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 	}
 
 	type group struct {
-		best     sqlcgen.MailMessage
-		bestRank int
-		copies   []string
-		unread   bool
-		flagged  bool
-		pinnedAt string
+		best        sqlcgen.MailMessage
+		bestRank    int
+		copies      []string
+		unread      bool
+		flagged     bool
+		pinnedAt    string
+		hasSentCopy bool
+		ownNonSpam  bool
 	}
 	var order []string
 	groups := map[string]*group{}
@@ -289,6 +299,12 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		g.flagged = g.flagged || m.IsFlagged != 0
 		if m.PinnedAt > g.pinnedAt {
 			g.pinnedAt = m.PinnedAt
+		}
+		if r.FolderRole == RoleSent {
+			g.hasSentCopy = true
+		}
+		if r.FolderRole != RoleSpam && isOwnSender(m.FromAddress, ownAddrs) {
+			g.ownNonSpam = true
 		}
 	}
 	if len(order) == 0 && len(drafts) == 0 {
@@ -323,7 +339,11 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		sum.IsFlagged = g.flagged
 		sum.PinnedAt = g.pinnedAt
 		sum.IsPinned = g.pinnedAt != ""
-		conv.Messages = append(conv.Messages, MailConversationMessage{MailMessageSummary: sum, CopyIDs: g.copies})
+		conv.Messages = append(conv.Messages, MailConversationMessage{
+			MailMessageSummary: sum,
+			CopyIDs:            g.copies,
+			IsSent:             g.hasSentCopy || g.ownNonSpam,
+		})
 	}
 	if len(conv.Messages) > 0 {
 		conv.Subject = conv.Messages[len(conv.Messages)-1].Subject
@@ -331,6 +351,25 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		conv.Subject = conv.Drafts[0].Subject
 	}
 	return conv, nil
+}
+
+// workspaceOwnAddressesTx returns the lowercased set of email addresses owned
+// by the Workspace across every Mail Account and Sending Identity.
+func workspaceOwnAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) (map[string]bool, error) {
+	own, err := ownAddressesTx(ctx, q, workspaceID, "")
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := q.ListAllMailAccounts(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, acct := range accounts {
+		if addr := strings.ToLower(strings.TrimSpace(acct.Email)); addr != "" {
+			own[addr] = true
+		}
+	}
+	return own, nil
 }
 
 // listConversationDraftsTx returns deduplicated local Outpost drafts and

@@ -9088,6 +9088,10 @@
           "is_read": {
             "type": "boolean"
           },
+          "is_sent": {
+            "description": "True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam.",
+            "type": "boolean"
+          },
           "pinned_at": {
             "description": "When the message was pinned inside Outpost (empty when not pinned).",
             "type": "string"
@@ -9140,6 +9144,7 @@
         },
         "required": [
           "copy_ids",
+          "is_sent",
           "id",
           "account_id",
           "folder_id",
