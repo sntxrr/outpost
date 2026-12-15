@@ -489,12 +489,15 @@ describe('useAppearanceMutation shared queue & ETag serialization', () => {
     queryClient.setQueryData(preferencesQuery(userID).queryKey, initial);
 
     const cancelGate = createDeferred<void>();
+    const postPatchCancelStarted = createDeferred<void>();
     const origCancel = queryClient.cancelQueries.bind(queryClient);
-    let cancelCalls = 0;
+    let patchResolved = false;
+    let heldPostPatchCancel = false;
     vi.spyOn(queryClient, 'cancelQueries').mockImplementation((...args) => {
-      cancelCalls += 1;
-      // Hold the post-PATCH cancelQueries call to observe intermediate snapshots.
-      if (cancelCalls === 3) {
+      // Hold the first cancelQueries call after PATCH resolves to observe intermediate snapshots.
+      if (patchResolved && !heldPostPatchCancel) {
+        heldPostPatchCancel = true;
+        postPatchCancelStarted.resolve();
         return cancelGate.promise.then(() => origCancel(...args));
       }
       return origCancel(...args);
@@ -508,14 +511,17 @@ describe('useAppearanceMutation shared queue & ETag serialization', () => {
     });
 
     const caller = createCaller(queryClient, userID, {
-      patchPreferences: vi.fn(async () => okResult(confirmed)),
+      patchPreferences: vi.fn(async () => {
+        patchResolved = true;
+        return okResult(confirmed);
+      }),
       apply: vi.fn(),
       readApplied: () => normalizeAppearance(initial),
     });
 
     try {
       const p = caller.pick({ theme: 'cobalt' });
-      await vi.waitFor(() => expect(cancelCalls).toBe(3));
+      await postPatchCancelStarted.promise;
       // While post-PATCH cancelQueries is pending, resolved theme must still be cobalt (never flashed to graphite).
       const duringCancel = resolveChosenAppearance(
         queryClient.getQueryData<Preferences>(preferencesQuery(userID).queryKey),
