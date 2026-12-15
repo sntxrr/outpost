@@ -55,33 +55,39 @@ type MailHeader struct {
 	Value string `json:"value"`
 }
 
-// ListHeaders holds normalized RFC 2919 List-Id and RFC 2369 List-Unsubscribe
-// header values extracted from an RFC 5322 header block or message blob.
+// ListHeaders holds normalized RFC 2919 List-Id, RFC 2369 single-instance
+// List-Unsubscribe, RFC 8058 single-instance List-Unsubscribe-Post, and
+// RFC 3834 / Precedence auto_submitted_kind values extracted from an RFC 5322
+// header block or message blob.
 type ListHeaders struct {
-	ListID          string
-	ListUnsubscribe string
+	ListID              string
+	ListUnsubscribe     string
+	ListUnsubscribePost string
+	AutoSubmittedKind   string
 }
 
 // ParsedMIME holds the structured metadata, threading headers, plain-text body,
 // attachment inventory, and header list extracted from a raw RFC 5322 message.
 type ParsedMIME struct {
-	Subject         string
-	From            []MailAddress
-	To              []MailAddress
-	Cc              []MailAddress
-	Bcc             []MailAddress
-	ReplyTo         []MailAddress
-	Date            time.Time
-	MessageID       string
-	InReplyTo       string
-	References      []string
-	ListID          string
-	ListUnsubscribe string
-	TextBody        string
-	HasHTML         bool
-	Snippet         string
-	Attachments     []MailAttachmentMeta
-	Headers         []MailHeader
+	Subject             string
+	From                []MailAddress
+	To                  []MailAddress
+	Cc                  []MailAddress
+	Bcc                 []MailAddress
+	ReplyTo             []MailAddress
+	Date                time.Time
+	MessageID           string
+	InReplyTo           string
+	References          []string
+	ListID              string
+	ListUnsubscribe     string
+	ListUnsubscribePost string
+	AutoSubmittedKind   string
+	TextBody            string
+	HasHTML             bool
+	Snippet             string
+	Attachments         []MailAttachmentMeta
+	Headers             []MailHeader
 }
 
 // ParseMIME parses an RFC 5322 / MIME message using emersion/go-message.
@@ -95,7 +101,7 @@ type ParsedMIME struct {
 // intentionally lets Mail Rules ("body" conditions) match HTML-only messages
 // via TextBody as well.
 func ParseMIME(raw []byte) (ParsedMIME, error) {
-	var out ParsedMIME
+	out := ParsedMIME{AutoSubmittedKind: AutoSubmittedNone}
 	if len(raw) == 0 {
 		return out, nil
 	}
@@ -108,6 +114,8 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 			lh := ExtractListHeaders(raw)
 			out.ListID = lh.ListID
 			out.ListUnsubscribe = lh.ListUnsubscribe
+			out.ListUnsubscribePost = lh.ListUnsubscribePost
+			out.AutoSubmittedKind = lh.AutoSubmittedKind
 			return out, fmt.Errorf("mail: parse mime: %w", err)
 		}
 		mh := gomail.Header{Header: ent.Header}
@@ -271,6 +279,8 @@ func populateMIMEHeaders(out *ParsedMIME, h gomail.Header) {
 	listHeaders := extractListHeadersFromHeader(h)
 	out.ListID = listHeaders.ListID
 	out.ListUnsubscribe = listHeaders.ListUnsubscribe
+	out.ListUnsubscribePost = listHeaders.ListUnsubscribePost
+	out.AutoSubmittedKind = listHeaders.AutoSubmittedKind
 
 	fields := h.Fields()
 	for fields.Next() && len(out.Headers) < maxSourceHeaderRows {
@@ -285,11 +295,12 @@ func populateMIMEHeaders(out *ParsedMIME, h gomail.Header) {
 	}
 }
 
-// ExtractListHeaders parses List-Id and List-Unsubscribe from a raw RFC 5322
-// header block or full message blob without parsing the message body.
+// ExtractListHeaders parses List-Id, single-instance List-Unsubscribe,
+// single-instance List-Unsubscribe-Post, and auto_submitted_kind from a raw
+// RFC 5322 header block or full message blob without parsing the message body.
 func ExtractListHeaders(raw []byte) ListHeaders {
 	if len(raw) == 0 {
-		return ListHeaders{}
+		return ListHeaders{AutoSubmittedKind: AutoSubmittedNone}
 	}
 	// Ensure a terminating blank line so header-only blocks (such as IMAP
 	// BODY.PEEK[HEADER] without a trailing CRLF) terminate cleanly.
@@ -299,26 +310,63 @@ func ExtractListHeaders(raw []byte) ListHeaders {
 		mh := gomail.Header{Header: message.Header{Header: tpHeader}}
 		return extractListHeadersFromHeader(mh)
 	}
-	// If any header line was malformed, still read whatever headers were parsed,
-	// and fill any missing values with a tolerant header-block scan.
-	out := extractListHeadersFromHeader(gomail.Header{Header: message.Header{Header: tpHeader}})
-	if out.ListID == "" || out.ListUnsubscribe == "" {
-		fallback := scanListHeadersFallback(raw)
-		if out.ListID == "" {
-			out.ListID = fallback.ListID
-		}
-		if out.ListUnsubscribe == "" {
-			out.ListUnsubscribe = fallback.ListUnsubscribe
-		}
-	}
-	return out
+	// If any header line was malformed, scan the raw header block tolerantly so
+	// cardinality of List-Unsubscribe / List-Unsubscribe-Post and auto-submitted
+	// headers are still evaluated across the full header section.
+	return scanListHeadersFallback(raw)
 }
 
 func extractListHeadersFromHeader(h gomail.Header) ListHeaders {
-	return ListHeaders{
-		ListID:          readDecodedHeader(h, "List-Id"),
-		ListUnsubscribe: readDecodedHeader(h, "List-Unsubscribe"),
+	out := ListHeaders{
+		ListID:            readDecodedHeader(h, "List-Id"),
+		AutoSubmittedKind: AutoSubmittedNone,
 	}
+
+	var (
+		unsubCount int
+		unsubRaw   string
+	)
+	for f := h.FieldsByKey("List-Unsubscribe"); f.Next(); {
+		unsubCount++
+		if unsubCount == 1 {
+			unsubRaw = f.Value()
+		}
+	}
+
+	var (
+		postCount int
+		postRaw   string
+	)
+	for f := h.FieldsByKey("List-Unsubscribe-Post"); f.Next(); {
+		postCount++
+		if postCount == 1 {
+			postRaw = f.Value()
+		}
+	}
+
+	// Enforce cardinality <= 1 on List-Unsubscribe and List-Unsubscribe-Post
+	// to close RFC 6376 §5.4.2 header-prepending attacks.
+	if unsubCount == 1 {
+		parsed := ParseListUnsubscribeValue(unsubRaw)
+		out.ListUnsubscribe = parsed.CanonicalHeader()
+		if postCount == 1 {
+			out.ListUnsubscribePost = ParseListUnsubscribePostValue(postRaw)
+		}
+	} else if unsubCount == 0 && postCount == 1 {
+		out.ListUnsubscribePost = ParseListUnsubscribePostValue(postRaw)
+	}
+
+	var autoHeaders []rawHeader
+	for _, key := range []string{"Auto-Submitted", "X-Autoreply", "Precedence"} {
+		for f := h.FieldsByKey(key); f.Next(); {
+			autoHeaders = append(autoHeaders, rawHeader{
+				name:  key,
+				value: f.Value(),
+			})
+		}
+	}
+	out.AutoSubmittedKind = extractAutoSubmittedKindFromHeaders(autoHeaders)
+	return out
 }
 
 func readDecodedHeader(h gomail.Header, key string) string {
@@ -349,7 +397,7 @@ func normalizeListHeaderValue(val string) string {
 }
 
 func scanListHeadersFallback(raw []byte) ListHeaders {
-	var out ListHeaders
+	out := ListHeaders{AutoSubmittedKind: AutoSubmittedNone}
 	headerBlock := raw
 	if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx >= 0 {
 		headerBlock = raw[:idx]
@@ -357,17 +405,37 @@ func scanListHeadersFallback(raw []byte) ListHeaders {
 		headerBlock = raw[:idx]
 	}
 	lines := strings.Split(strings.ReplaceAll(string(headerBlock), "\r\n", "\n"), "\n")
-	var currentKey string
-	var currentVal strings.Builder
+	var (
+		currentKey  string
+		currentVal  strings.Builder
+		unsubCount  int
+		unsubRaw    string
+		postCount   int
+		postRaw     string
+		autoHeaders []rawHeader
+	)
 	flush := func() {
 		if currentKey == "" {
 			return
 		}
+		val := currentVal.String()
 		switch {
 		case strings.EqualFold(currentKey, "List-Id") && out.ListID == "":
-			out.ListID = normalizeListHeaderValue(decodeRFC2047(currentVal.String()))
-		case strings.EqualFold(currentKey, "List-Unsubscribe") && out.ListUnsubscribe == "":
-			out.ListUnsubscribe = normalizeListHeaderValue(decodeRFC2047(currentVal.String()))
+			out.ListID = normalizeListHeaderValue(decodeRFC2047(val))
+		case strings.EqualFold(currentKey, "List-Unsubscribe"):
+			unsubCount++
+			if unsubCount == 1 {
+				unsubRaw = val
+			}
+		case strings.EqualFold(currentKey, "List-Unsubscribe-Post"):
+			postCount++
+			if postCount == 1 {
+				postRaw = val
+			}
+		case strings.EqualFold(currentKey, "Auto-Submitted"),
+			strings.EqualFold(currentKey, "X-Autoreply"),
+			strings.EqualFold(currentKey, "Precedence"):
+			autoHeaders = append(autoHeaders, rawHeader{name: currentKey, value: val})
 		}
 		currentKey = ""
 		currentVal.Reset()
@@ -392,6 +460,15 @@ func scanListHeadersFallback(raw []byte) ListHeaders {
 		currentVal.WriteString(strings.TrimSpace(v))
 	}
 	flush()
+	if unsubCount == 1 {
+		out.ListUnsubscribe = ParseListUnsubscribeValue(unsubRaw).CanonicalHeader()
+		if postCount == 1 {
+			out.ListUnsubscribePost = ParseListUnsubscribePostValue(postRaw)
+		}
+	} else if unsubCount == 0 && postCount == 1 {
+		out.ListUnsubscribePost = ParseListUnsubscribePostValue(postRaw)
+	}
+	out.AutoSubmittedKind = extractAutoSubmittedKindFromHeaders(autoHeaders)
 	return out
 }
 

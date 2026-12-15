@@ -222,7 +222,7 @@ INSERT INTO mail_messages (
     is_read, is_flagged, is_answered, is_draft, has_attachments,
     body_structure_json, attachments_json, snippet, text_body, has_html,
     raw_blob_sha256, body_fetched, auth_dmarc_pass, auth_bimi_selector, auth_sender_verified,
-    list_id, list_unsubscribe,
+    list_id, list_unsubscribe, list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind,
     version, created_at, updated_at, sort_at
 ) VALUES (
     sqlc.arg(id), sqlc.arg(workspace_id), sqlc.arg(mail_account_id), sqlc.arg(folder_id),
@@ -234,7 +234,7 @@ INSERT INTO mail_messages (
     sqlc.arg(is_read), sqlc.arg(is_flagged), sqlc.arg(is_answered), sqlc.arg(is_draft), sqlc.arg(has_attachments),
     sqlc.arg(body_structure_json), sqlc.arg(attachments_json), sqlc.arg(snippet), sqlc.arg(text_body), sqlc.arg(has_html),
     sqlc.arg(raw_blob_sha256), sqlc.arg(body_fetched), sqlc.arg(auth_dmarc_pass), sqlc.arg(auth_bimi_selector), sqlc.arg(auth_sender_verified),
-    sqlc.arg(list_id), sqlc.arg(list_unsubscribe),
+    sqlc.arg(list_id), sqlc.arg(list_unsubscribe), sqlc.arg(list_unsubscribe_post), sqlc.arg(list_unsubscribe_dkim_ok), sqlc.arg(list_key), COALESCE(NULLIF(sqlc.arg(auto_submitted_kind), ''), 'none'),
     1, sqlc.arg(created_at), sqlc.arg(updated_at), sqlc.arg(received_at)
 )
 ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
@@ -274,6 +274,10 @@ ON CONFLICT(folder_id, uidvalidity, uid) DO UPDATE SET
     auth_sender_verified = excluded.auth_sender_verified,
     list_id = CASE WHEN excluded.list_id <> '' THEN excluded.list_id ELSE mail_messages.list_id END,
     list_unsubscribe = CASE WHEN excluded.list_unsubscribe <> '' THEN excluded.list_unsubscribe ELSE mail_messages.list_unsubscribe END,
+    list_unsubscribe_post = CASE WHEN excluded.list_unsubscribe_post <> '' THEN excluded.list_unsubscribe_post ELSE mail_messages.list_unsubscribe_post END,
+    list_unsubscribe_dkim_ok = excluded.list_unsubscribe_dkim_ok,
+    list_key = CASE WHEN excluded.list_key <> '' THEN excluded.list_key ELSE mail_messages.list_key END,
+    auto_submitted_kind = CASE WHEN excluded.auto_submitted_kind <> 'none' THEN excluded.auto_submitted_kind ELSE mail_messages.auto_submitted_kind END,
     version = version + 1,
     updated_at = excluded.updated_at
 RETURNING *;

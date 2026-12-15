@@ -129,6 +129,21 @@ func (s *Service) SendOutboxNow(ctx context.Context, workspaceID, userID, outbox
 			if row, err = q.RequeueFailedMailOutbox(ctx, sqlcgen.RequeueFailedMailOutboxParams{Now: now, WorkspaceID: workspaceID, ID: row.ID}); err != nil {
 				return err
 			}
+			if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+				if unsubID, uerr := q.RequeueMailUnsubscribeByOutboxID(ctx, sqlcgen.RequeueMailUnsubscribeByOutboxIDParams{
+					UpdatedAt:   now,
+					WorkspaceID: workspaceID,
+					OutboxID:    row.ID,
+				}); uerr == nil {
+					if uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, workspaceID, unsubID, row.MailAccountID, wsync.OpUpsert); cerr != nil {
+						return cerr
+					} else {
+						db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+					}
+				} else if !errors.Is(uerr, sql.ErrNoRows) {
+					return uerr
+				}
+			}
 		default:
 			out = outboxFromRow(row)
 			return nil
@@ -187,6 +202,9 @@ func (s *Service) UndoSend(ctx context.Context, workspaceID, userID, outboxID st
 	changes, err := s.removeOutbox(ctx, workspaceID, userID, outboxID, false, func(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.MailOutbox) ([]wsync.Change, error) {
 		if IsCalendarOutboxKey(row.IdempotencyKey) {
 			return nil, ErrOutboxCalendar
+		}
+		if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+			return nil, ErrOutboxUnsubscribe
 		}
 		var saved outboxDraft
 		if err := json.Unmarshal([]byte(row.DraftJson), &saved); err != nil {
@@ -375,7 +393,22 @@ func (s *Service) DiscardOutbox(ctx context.Context, workspaceID, userID, outbox
 				return nil, err
 			}
 		}
-		return nil, nil
+		var extraChanges []wsync.Change
+		if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+			if unsubID, uerr := q.DeletePendingMailUnsubscribeByOutboxID(ctx, sqlcgen.DeletePendingMailUnsubscribeByOutboxIDParams{
+				WorkspaceID: workspaceID,
+				OutboxID:    row.ID,
+			}); uerr == nil {
+				uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, workspaceID, unsubID, row.MailAccountID, wsync.OpDelete)
+				if cerr != nil {
+					return nil, cerr
+				}
+				extraChanges = append(extraChanges, uch)
+			} else if !errors.Is(uerr, sql.ErrNoRows) {
+				return nil, uerr
+			}
+		}
+		return extraChanges, nil
 	})
 	if err != nil {
 		return err

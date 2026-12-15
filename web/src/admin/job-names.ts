@@ -26,6 +26,7 @@ const JOB_NAMES: Record<string, string> = {
   'mail.sync_account': 'Sync a mail account',
   'mail.sync_draft': 'Save a draft to the mail server',
   'mail.sync_inbox': 'Sync an inbox',
+  'mail.unsubscribe_post': 'Unsubscribe from a mailing list',
   'mail.wake_snooze': 'Bring back snoozed email',
   'maintenance.auto_archive_tasks': 'Auto-archive finished tasks',
   'maintenance.download_ai_model': 'Download AI model',

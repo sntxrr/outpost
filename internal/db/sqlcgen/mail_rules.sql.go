@@ -13,23 +13,44 @@ import (
 const backfillMailMessageListHeaders = `-- name: BackfillMailMessageListHeaders :exec
 UPDATE mail_messages
 SET list_id = CASE WHEN list_id = '' THEN ?1 ELSE list_id END,
-    list_unsubscribe = CASE WHEN list_unsubscribe = '' THEN ?2 ELSE list_unsubscribe END
-WHERE workspace_id = ?3
-  AND id = ?4
-  AND (list_id = '' OR list_unsubscribe = '')
+    list_unsubscribe = CASE WHEN list_unsubscribe = '' OR list_key = '' THEN ?2 ELSE list_unsubscribe END,
+    list_unsubscribe_post = CASE WHEN list_unsubscribe_post = '' OR list_key = '' THEN ?3 ELSE list_unsubscribe_post END,
+    list_unsubscribe_dkim_ok = CASE WHEN list_key = '' THEN ?4 ELSE list_unsubscribe_dkim_ok END,
+    list_key = CASE WHEN list_key = '' THEN ?5 ELSE list_key END,
+    auto_submitted_kind = CASE WHEN auto_submitted_kind = 'none' OR list_key = '' THEN COALESCE(NULLIF(?6, ''), 'none') ELSE auto_submitted_kind END,
+    auth_dmarc_pass = CASE WHEN auth_dmarc_pass = 0 AND list_key = '' THEN ?7 ELSE auth_dmarc_pass END,
+    auth_bimi_selector = CASE WHEN auth_bimi_selector = '' AND list_key = '' THEN ?8 ELSE auth_bimi_selector END,
+    auth_sender_verified = CASE WHEN auth_sender_verified = 0 AND list_key = '' THEN ?9 ELSE auth_sender_verified END
+WHERE workspace_id = ?10
+  AND id = ?11
+  AND (list_id = '' OR list_unsubscribe = '' OR list_key = '')
 `
 
 type BackfillMailMessageListHeadersParams struct {
-	ListID          string `json:"list_id"`
-	ListUnsubscribe string `json:"list_unsubscribe"`
-	WorkspaceID     string `json:"workspace_id"`
-	ID              string `json:"id"`
+	ListID                string      `json:"list_id"`
+	ListUnsubscribe       string      `json:"list_unsubscribe"`
+	ListUnsubscribePost   string      `json:"list_unsubscribe_post"`
+	ListUnsubscribeDkimOk int64       `json:"list_unsubscribe_dkim_ok"`
+	ListKey               string      `json:"list_key"`
+	AutoSubmittedKind     interface{} `json:"auto_submitted_kind"`
+	AuthDmarcPass         int64       `json:"auth_dmarc_pass"`
+	AuthBimiSelector      string      `json:"auth_bimi_selector"`
+	AuthSenderVerified    int64       `json:"auth_sender_verified"`
+	WorkspaceID           string      `json:"workspace_id"`
+	ID                    string      `json:"id"`
 }
 
 func (q *Queries) BackfillMailMessageListHeaders(ctx context.Context, arg BackfillMailMessageListHeadersParams) error {
 	_, err := q.db.ExecContext(ctx, backfillMailMessageListHeaders,
 		arg.ListID,
 		arg.ListUnsubscribe,
+		arg.ListUnsubscribePost,
+		arg.ListUnsubscribeDkimOk,
+		arg.ListKey,
+		arg.AutoSubmittedKind,
+		arg.AuthDmarcPass,
+		arg.AuthBimiSelector,
+		arg.AuthSenderVerified,
 		arg.WorkspaceID,
 		arg.ID,
 	)
@@ -454,7 +475,7 @@ func (q *Queries) ListEnabledMailRules(ctx context.Context, workspaceID string) 
 }
 
 const listMailInboxMessagesForRuleRun = `-- name: ListMailInboxMessagesForRuleRun :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -531,6 +552,10 @@ func (q *Queries) ListMailInboxMessagesForRuleRun(ctx context.Context, arg ListM
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
 		); err != nil {
 			return nil, err
 		}
@@ -546,7 +571,7 @@ func (q *Queries) ListMailInboxMessagesForRuleRun(ctx context.Context, arg ListM
 }
 
 const listMailInboxMessagesForRuleRunPage = `-- name: ListMailInboxMessagesForRuleRunPage :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -636,6 +661,10 @@ func (q *Queries) ListMailInboxMessagesForRuleRunPage(ctx context.Context, arg L
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
 		); err != nil {
 			return nil, err
 		}

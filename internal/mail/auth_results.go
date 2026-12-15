@@ -33,9 +33,10 @@ var authAddressParser = netmail.AddressParser{
 // time. Unmatched or sender-injected Authentication-Results headers are
 // ignored so a sender cannot forge DMARC, BIMI, or verified-sender status.
 type TrustedAuthResult struct {
-	DMARCPass      bool
-	BIMISelector   string
-	SenderVerified bool
+	DMARCPass             bool
+	BIMISelector          string
+	SenderVerified        bool
+	ListUnsubscribeDKIMOK bool
 }
 
 // AuthservMatcher matches RFC 8601 Authentication-Results authserv-id values
@@ -204,9 +205,11 @@ func ParseTrustedAuthResults(raw []byte, trusted AuthservMatcher) TrustedAuthRes
 
 	foundDMARC, dmarcPass := evaluateDMARC(parsed.results, fromDomain)
 	senderVerified := evaluateSenderVerified(parsed.results, fromDomain, foundDMARC && dmarcPass)
+	listUnsubDKIMOK := evaluateListUnsubscribeDKIM(headers, parsed.results)
 	if !foundDMARC || !dmarcPass {
 		return TrustedAuthResult{
-			SenderVerified: senderVerified,
+			SenderVerified:        senderVerified,
+			ListUnsubscribeDKIMOK: listUnsubDKIMOK,
 		}
 	}
 
@@ -225,10 +228,227 @@ func ParseTrustedAuthResults(raw []byte, trusted AuthservMatcher) TrustedAuthRes
 	}
 
 	return TrustedAuthResult{
-		DMARCPass:      true,
-		BIMISelector:   bimiSelector,
-		SenderVerified: true,
+		DMARCPass:             true,
+		BIMISelector:          bimiSelector,
+		SenderVerified:        true,
+		ListUnsubscribeDKIMOK: listUnsubDKIMOK,
 	}
+}
+
+type dkimSignature struct {
+	d          string
+	i          string
+	s          string
+	b          string
+	coversBoth bool
+}
+
+// evaluateListUnsubscribeDKIM reports whether the message has single-instance
+// List-Unsubscribe (with a valid https:// URI) and single-instance
+// List-Unsubscribe-Post: List-Unsubscribe=One-Click headers covered by a
+// passing DKIM signature correlated against the single topmost trusted
+// Authentication-Results header.
+func evaluateListUnsubscribeDKIM(headers []rawHeader, results []authResEntry) bool {
+	var (
+		unsubCount int
+		unsubVal   string
+		postCount  int
+		postVal    string
+		sigs       []dkimSignature
+	)
+	for _, h := range headers {
+		switch {
+		case strings.EqualFold(h.name, "List-Unsubscribe"):
+			unsubCount++
+			if unsubCount > 1 || h.truncated {
+				return false
+			}
+			unsubVal = h.value
+		case strings.EqualFold(h.name, "List-Unsubscribe-Post"):
+			postCount++
+			if postCount > 1 || h.truncated {
+				return false
+			}
+			postVal = h.value
+		case strings.EqualFold(h.name, "DKIM-Signature"):
+			if h.truncated {
+				// Fail closed if any DKIM-Signature header was truncated so we
+				// never miscorrelate against a partial signature list.
+				return false
+			}
+			if sig, ok := parseDKIMSignatureHeader(h.value); ok {
+				sigs = append(sigs, sig)
+			}
+		}
+	}
+	if unsubCount != 1 || postCount != 1 || len(sigs) == 0 {
+		return false
+	}
+	if ParseListUnsubscribePostValue(postVal) != ListUnsubscribePostOneClick {
+		return false
+	}
+	if ParseListUnsubscribeValue(unsubVal).HTTPSURL == "" {
+		return false
+	}
+
+	for _, r := range results {
+		if r.method != "dkim" || r.result != "pass" {
+			continue
+		}
+		var (
+			dCount, iCount, sCount, bCount int
+			dVal, iVal, sVal, bVal         string
+		)
+		for _, p := range r.props {
+			if p.ptype != "header" {
+				continue
+			}
+			switch p.property {
+			case "d":
+				dCount++
+				dVal = p.value
+			case "i":
+				iCount++
+				iVal = p.value
+			case "s":
+				sCount++
+				sVal = p.value
+			case "b":
+				bCount++
+				bVal = stripAllWhitespace(p.value)
+			}
+		}
+		if dCount > 1 || iCount > 1 || sCount > 1 || bCount > 1 {
+			continue
+		}
+		if dCount == 0 && iCount == 0 {
+			// Require at least header.d or header.i to correlate against a signature.
+			continue
+		}
+		var normD string
+		if dCount == 1 {
+			d, ok := normalizeDomain(dVal)
+			if !ok {
+				continue
+			}
+			normD = d
+		}
+		sVal = strings.ToLower(strings.TrimSpace(sVal))
+		iVal = strings.TrimSpace(iVal)
+
+		matched := 0
+		allCover := true
+		for _, sig := range sigs {
+			if !dkimSignatureMatchesAuthProp(sig, normD, iVal, sVal, bVal) {
+				continue
+			}
+			matched++
+			if !sig.coversBoth {
+				allCover = false
+			}
+		}
+		if matched > 0 && allCover {
+			return true
+		}
+	}
+	return false
+}
+
+func dkimSignatureMatchesAuthProp(sig dkimSignature, propD, propI, propS, propB string) bool {
+	if propD != "" && sig.d != propD {
+		return false
+	}
+	if propI != "" {
+		if sig.i != "" {
+			if !strings.EqualFold(sig.i, propI) {
+				return false
+			}
+		} else {
+			// RFC 6376 §3.5: when i= is omitted, its default is "@" + d=.
+			if !strings.EqualFold("@"+sig.d, propI) {
+				return false
+			}
+		}
+	}
+	if propS != "" && !strings.EqualFold(sig.s, propS) {
+		return false
+	}
+	if propB != "" && (sig.b == "" || !strings.HasPrefix(sig.b, propB)) {
+		return false
+	}
+	return true
+}
+
+// parseDKIMSignatureHeader parses the tag-list of a raw DKIM-Signature header
+// (RFC 6376 §3.5) to extract d=, i=, s=, b=, and whether h= covers both
+// list-unsubscribe and list-unsubscribe-post.
+func parseDKIMSignatureHeader(val string) (dkimSignature, bool) {
+	var (
+		out      dkimSignature
+		seenTags = make(map[string]bool, 12)
+		hasV     bool
+		hasH     bool
+	)
+	for _, part := range strings.Split(val, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			return dkimSignature{}, false
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		if k == "" || seenTags[k] {
+			return dkimSignature{}, false
+		}
+		seenTags[k] = true
+		switch k {
+		case "v":
+			if v != "1" {
+				return dkimSignature{}, false
+			}
+			hasV = true
+		case "d":
+			d, ok := normalizeDomain(v)
+			if !ok {
+				return dkimSignature{}, false
+			}
+			out.d = d
+		case "i":
+			out.i = strings.TrimSpace(v)
+		case "s":
+			s := strings.ToLower(strings.TrimSpace(v))
+			if s == "" {
+				return dkimSignature{}, false
+			}
+			out.s = s
+		case "b":
+			b := stripAllWhitespace(v)
+			if b == "" {
+				return dkimSignature{}, false
+			}
+			out.b = b
+		case "h":
+			hasH = true
+			var hasUnsub, hasPost bool
+			for _, field := range strings.Split(v, ":") {
+				name := strings.ToLower(strings.TrimSpace(field))
+				switch name {
+				case "list-unsubscribe":
+					hasUnsub = true
+				case "list-unsubscribe-post":
+					hasPost = true
+				}
+			}
+			out.coversBoth = hasUnsub && hasPost
+		}
+	}
+	if !hasV || !hasH || out.d == "" || out.s == "" || out.b == "" {
+		return dkimSignature{}, false
+	}
+	return out, true
 }
 
 // evaluateSenderVerified reports whether the single topmost trusted
