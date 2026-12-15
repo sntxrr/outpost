@@ -4,9 +4,8 @@ import type { SelectionController } from '../components/selection';
 import { showToast } from '../components/ui/toast';
 import type { useArchiveColumnDone } from './api/columns';
 import {
-  restoreTaskRequest,
-  unarchiveTaskRequest,
-  updateDetailTask,
+  undoRestoreTask,
+  undoUnarchiveTask,
   type useArchiveTask,
   type useBulkTasks,
   type useDeleteTask,
@@ -51,15 +50,13 @@ export function useTasksLifecycleMutations({
       const parentRes = await runBatchedRequests(
         parents,
         async (taskID) => {
-          const restored = await unarchiveTaskRequest(taskID, { skipIfMatch: true });
-          updateDetailTask(queryClient, userID, restored);
+          await undoUnarchiveTask(queryClient, userID, taskID, { skipIfMatch: true });
         },
       );
       const subRes = await runBatchedRequests(
         subtasks,
         async (taskID) => {
-          const restored = await unarchiveTaskRequest(taskID, { skipIfMatch: true });
-          updateDetailTask(queryClient, userID, restored);
+          await undoUnarchiveTask(queryClient, userID, taskID, { skipIfMatch: true });
         },
       );
       void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
@@ -87,15 +84,13 @@ export function useTasksLifecycleMutations({
       const parentRes = await runBatchedRequests(
         parents,
         async (taskID) => {
-          const restored = await restoreTaskRequest(taskID, { skipIfMatch: true });
-          updateDetailTask(queryClient, userID, restored);
+          await undoRestoreTask(queryClient, userID, taskID, { skipIfMatch: true });
         },
       );
       const subRes = await runBatchedRequests(
         subtasks,
         async (taskID) => {
-          const restored = await restoreTaskRequest(taskID, { skipIfMatch: true });
-          updateDetailTask(queryClient, userID, restored);
+          await undoRestoreTask(queryClient, userID, taskID, { skipIfMatch: true });
         },
       );
       void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });

@@ -5,8 +5,9 @@ import { invalidateTaskSurfaces } from '../tasks/api/cache';
 import { formatDueDate } from '../tasks/api/format';
 import {
   patchTaskRequest,
-  restoreTaskRequest,
-  unarchiveTaskRequest,
+  undoRestoreTask,
+  undoUnarchiveTask,
+  updateDetailTask,
   useArchiveTask,
   useBulkTasks,
   useDeleteTask,
@@ -100,7 +101,7 @@ export function useWorkbenchTaskActions(userID: string, today: string) {
           action: {
             label: 'Undo',
             run: () => {
-              void unarchiveTaskRequest(archived.id, { skipIfMatch: true })
+              void undoUnarchiveTask(queryClient, userID, archived.id, { skipIfMatch: true })
                 .then(() => {
                   invalidateTaskSurfaces(queryClient, userID, {
                     tags: true,
@@ -160,7 +161,7 @@ export function useWorkbenchTaskActions(userID: string, today: string) {
           action: {
             label: 'Undo',
             run: () => {
-              void restoreTaskRequest(target.id, { skipIfMatch: true })
+              void undoRestoreTask(queryClient, userID, target.id, { skipIfMatch: true })
                 .then(() => {
                   invalidateTaskSurfaces(queryClient, userID, {
                     tags: true,
@@ -210,7 +211,8 @@ export function useWorkbenchTaskActions(userID: string, today: string) {
                 due_date: prevDueDate,
                 due_time: prevDueTime,
               })
-                .then(() => {
+                .then((restored) => {
+                  updateDetailTask(queryClient, userID, restored);
                   void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
                 })
                 .catch((err) => {

@@ -24,6 +24,25 @@ export function updateDetailTask(queryClient: QueryClient, userID: string, updat
   );
 }
 
+export function syncRestoredTaskDetail(queryClient: QueryClient, userID: string, restored: Task): void {
+  const subtasksByID = new Map((restored.subtasks ?? []).map((sub) => [sub.id, sub]));
+  queryClient.setQueriesData<Task>(
+    { queryKey: ['tasks', userID, 'detail'] },
+    (prev) => {
+      if (!prev) return prev;
+      if (prev.id === restored.id) return mergeTaskSubtasks(prev, restored);
+      const updatedSub = subtasksByID.get(prev.id);
+      return updatedSub ? mergeTaskSubtasks(prev, updatedSub) : prev;
+    },
+  );
+  if (subtasksByID.size === 0) {
+    queryClient.removeQueries({
+      queryKey: ['tasks', userID, 'detail'],
+      predicate: (query) => (query.state.data as Task | undefined)?.parent_id === restored.id,
+    });
+  }
+}
+
 function applyTaskOrSubtaskUpdate(item: Task, updated: Task): Task {
   if (item.id === updated.id) {
     return mergeTaskSubtasks(item, updated);
@@ -302,6 +321,30 @@ export async function restoreTaskRequest(
   );
 }
 
+export async function undoUnarchiveTask(
+  queryClient: QueryClient,
+  userID: string,
+  taskID: string,
+  options?: { etag?: string; skipIfMatch?: boolean },
+  requestFn: typeof unarchiveTaskRequest = unarchiveTaskRequest,
+): Promise<Task> {
+  const restored = await requestFn(taskID, options);
+  syncRestoredTaskDetail(queryClient, userID, restored);
+  return restored;
+}
+
+export async function undoRestoreTask(
+  queryClient: QueryClient,
+  userID: string,
+  taskID: string,
+  options?: { etag?: string; skipIfMatch?: boolean },
+  requestFn: typeof restoreTaskRequest = restoreTaskRequest,
+): Promise<Task> {
+  const restored = await requestFn(taskID, options);
+  syncRestoredTaskDetail(queryClient, userID, restored);
+  return restored;
+}
+
 export function useUnarchiveTask(userID: string) {
   const queryClient = useQueryClient();
   return useMutation({
@@ -315,7 +358,7 @@ export function useUnarchiveTask(userID: string) {
       skipIfMatch?: boolean;
     }): Promise<Task> => unarchiveTaskRequest(taskID, { etag, skipIfMatch }),
     onSuccess: (updated) => {
-      updateDetailTask(queryClient, userID, updated);
+      syncRestoredTaskDetail(queryClient, userID, updated);
       invalidateTaskSurfaces(queryClient, userID, {
         tags: true,
         eventDeletedNotices: Boolean(updated.follow_event_deleted),
@@ -337,7 +380,7 @@ export function useRestoreTask(userID: string) {
       skipIfMatch?: boolean;
     }): Promise<Task> => restoreTaskRequest(taskID, { etag, skipIfMatch }),
     onSuccess: (updated) => {
-      updateDetailTask(queryClient, userID, updated);
+      syncRestoredTaskDetail(queryClient, userID, updated);
       invalidateTaskSurfaces(queryClient, userID, {
         tags: true,
         eventDeletedNotices: Boolean(updated.follow_event_deleted),

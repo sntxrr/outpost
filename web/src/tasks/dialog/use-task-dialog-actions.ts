@@ -3,8 +3,7 @@ import { useCallback, useMemo } from 'react';
 import { APIError } from '../../api/result';
 import { showToast } from '../../components/ui/toast';
 import {
-  restoreTaskRequest,
-  updateDetailTask,
+  undoRestoreTask,
   useDeleteTask,
   useKeepTaskAfterEventDeleted,
   useMoveTask,
@@ -132,9 +131,8 @@ export function useTaskDialogActions({
           action: {
             label: 'Undo',
             run: () => {
-              void restoreTaskRequest(snapshot.id, { skipIfMatch: true })
-                .then((restored) => {
-                  updateDetailTask(queryClient, userID, restored);
+              void undoRestoreTask(queryClient, userID, snapshot.id, { skipIfMatch: true })
+                .then(() => {
                   void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
                   void queryClient.invalidateQueries({ queryKey: ['tags', userID] });
                   if (snapshot.follow_event_deleted) {
