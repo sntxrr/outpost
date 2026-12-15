@@ -4,6 +4,7 @@ import { APIError } from '../../api/result';
 import { showToast } from '../../components/ui/toast';
 import {
   restoreTaskRequest,
+  updateDetailTask,
   useDeleteTask,
   useKeepTaskAfterEventDeleted,
   useMoveTask,
@@ -132,7 +133,8 @@ export function useTaskDialogActions({
             label: 'Undo',
             run: () => {
               void restoreTaskRequest(snapshot.id, { skipIfMatch: true })
-                .then(() => {
+                .then((restored) => {
+                  updateDetailTask(queryClient, userID, restored);
                   void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
                   void queryClient.invalidateQueries({ queryKey: ['tags', userID] });
                   if (snapshot.follow_event_deleted) {

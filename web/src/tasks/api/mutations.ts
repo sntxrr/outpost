@@ -17,7 +17,7 @@ function mergeTaskSubtasks(prev: Task, updated: Task): Task {
   return { ...updated, subtasks: updated.subtasks ?? prev.subtasks };
 }
 
-function updateDetailTask(queryClient: QueryClient, userID: string, updated: Task): void {
+export function updateDetailTask(queryClient: QueryClient, userID: string, updated: Task): void {
   queryClient.setQueriesData<Task>(
     { queryKey: ['tasks', userID, 'detail'] },
     (prev) => (prev && prev.id === updated.id ? mergeTaskSubtasks(prev, updated) : prev),

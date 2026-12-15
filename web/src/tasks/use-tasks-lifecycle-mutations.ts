@@ -6,6 +6,7 @@ import type { useArchiveColumnDone } from './api/columns';
 import {
   restoreTaskRequest,
   unarchiveTaskRequest,
+  updateDetailTask,
   type useArchiveTask,
   type useBulkTasks,
   type useDeleteTask,
@@ -49,11 +50,17 @@ export function useTasksLifecycleMutations({
       if (total === 0) return;
       const parentRes = await runBatchedRequests(
         parents,
-        (taskID) => unarchiveTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          const restored = await unarchiveTaskRequest(taskID, { skipIfMatch: true });
+          updateDetailTask(queryClient, userID, restored);
+        },
       );
       const subRes = await runBatchedRequests(
         subtasks,
-        (taskID) => unarchiveTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          const restored = await unarchiveTaskRequest(taskID, { skipIfMatch: true });
+          updateDetailTask(queryClient, userID, restored);
+        },
       );
       void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
       const failed = parentRes.failed + subRes.failed;
@@ -79,11 +86,17 @@ export function useTasksLifecycleMutations({
       if (total === 0) return;
       const parentRes = await runBatchedRequests(
         parents,
-        (taskID) => restoreTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          const restored = await restoreTaskRequest(taskID, { skipIfMatch: true });
+          updateDetailTask(queryClient, userID, restored);
+        },
       );
       const subRes = await runBatchedRequests(
         subtasks,
-        (taskID) => restoreTaskRequest(taskID, { skipIfMatch: true }),
+        async (taskID) => {
+          const restored = await restoreTaskRequest(taskID, { skipIfMatch: true });
+          updateDetailTask(queryClient, userID, restored);
+        },
       );
       void queryClient.invalidateQueries({ queryKey: ['tasks', userID] });
       if (targets.some((t) => t.follow_event_deleted)) {
