@@ -1,9 +1,10 @@
-import { BookUser, Copy, PenSquare } from 'lucide-react';
-import { createContext, Fragment, useContext, useState, type ReactNode } from 'react';
+import { BookUser, Copy, Crown, PenSquare } from 'lucide-react';
+import { createContext, Fragment, useContext, useMemo, useState, type ReactNode } from 'react';
 import { LazyBoundary, lazyComponent } from '../../components/ui/lazy-boundary';
 import { Menu, MenuItem, MenuTrigger } from '../../components/ui/menu';
 import { openCompose } from '../compose/store';
 import { formatRecipient } from '../compose/recipient-suggestions';
+import { buildVIPEmailSet, isAddressVIP, useMailVIPs, useToggleMailVIP } from '../vips-api';
 import './people.css';
 
 const LazyAddContactSheet = lazyComponent(() =>
@@ -52,6 +53,10 @@ export function MailPerson({ userID, person, children }: {
   const [adding, setAdding] = useState(false);
   const address = person.address?.trim() ?? '';
   const name = person.name?.trim() ?? '';
+  const vipsQuery = useMailVIPs(userID, address !== '');
+  const toggleVIP = useToggleMailVIP(userID);
+  const vipEmailSet = useMemo(() => buildVIPEmailSet(vipsQuery.data), [vipsQuery.data]);
+  const isVIP = isAddressVIP(vipEmailSet, address);
   if (!address) return <>{children ?? name}</>;
   // The recipient lines read as before, Name <address>; the sender line
   // passes its own label.
@@ -71,6 +76,14 @@ export function MailPerson({ userID, person, children }: {
         </MenuItem>
         <MenuItem className="menu-item" onClick={() => scoped ? scoped({ name, address }) : setAdding(true)}>
           <BookUser size={15} aria-hidden="true" />Add to Contacts…
+        </MenuItem>
+        <MenuItem
+          className="menu-item"
+          disabled={toggleVIP.isPending}
+          onClick={() => toggleVIP.mutate({ addresses: [address], remove: isVIP })}
+        >
+          <Crown size={15} aria-hidden="true" />
+          {isVIP ? 'Remove from VIP' : 'Mark as VIP'}
         </MenuItem>
       </Menu>
       {adding && (

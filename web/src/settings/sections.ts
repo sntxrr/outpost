@@ -50,7 +50,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
   {
     label: 'Apps',
     sections: [
-      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'invites', 'notifications', 'newsletters', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks'] },
+      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'vip', 'vips', 'invites', 'notifications', 'newsletters', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks'] },
       { id: 'calendar', label: 'Calendar', icon: CalendarDays, to: '/settings/calendar',
         keywords: ['default calendar', 'birthdays', 'tasks', 'caldav', 'invites', 'invitations', 'auto-apply', 'import', 'ics', 'webcal', 'preferences'] },
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
@@ -87,6 +87,13 @@ export const settingsControls: SettingsControl[] = [
     section: 'mail',
     hash: 'mail-views',
     keywords: ['mail views', 'views', 'built-in views', 'vip', 'invites', 'notifications', 'newsletters', 'purchases', 'sidebar', 'hide views'],
+  },
+  {
+    id: 'mail-vips',
+    label: 'Manage VIPs',
+    section: 'mail',
+    hash: 'mail-vips',
+    keywords: ['vip', 'vips', 'manage vips', 'vip senders', 'important senders', 'mail views'],
   },
   { id: 'mail-signatures', label: 'Signatures', section: 'mail', hash: 'mail-signatures', keywords: ['signature', 'signatures', 'email signature', 'sign-off', 'footer'] },
   { id: 'mail-rules', label: 'Rules', section: 'mail', hash: 'mail-rules', keywords: ['rules', 'mail rules', 'filters', 'auto-file', 'inbox rules', 'mailing list'] },

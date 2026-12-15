@@ -386,8 +386,22 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 	}
 	if viewMap, verr := activeViewsForMessagesTx(ctx, s.store.Queries(), workspaceID, []string{row.ID}); verr != nil {
 		return MailMessageDetail{}, verr
-	} else if len(viewMap[row.ID]) > 0 {
-		detail.Views = viewMap[row.ID]
+	} else {
+		folderRole := ""
+		if f, ferr := s.store.Queries().GetMailFolder(ctx, sqlcgen.GetMailFolderParams{WorkspaceID: workspaceID, ID: row.FolderID}); ferr == nil {
+			folderRole = f.Role
+		}
+		if verr := appendLiveVIPViewsTx(ctx, s.store.Queries(), workspaceID, viewMap, []vipMessageCandidate{{
+			messageID:   row.ID,
+			fromAddress: row.FromAddress,
+			folderRole:  folderRole,
+			isDraft:     row.IsDraft != 0,
+		}}); verr != nil {
+			return MailMessageDetail{}, verr
+		}
+		if len(viewMap[row.ID]) > 0 {
+			detail.Views = viewMap[row.ID]
+		}
 	}
 	if row.IsDraft == 0 && row.ThreadID != "" && row.DraftBumpedAt != "" {
 		var draftByThread map[string]threadDraftSummary

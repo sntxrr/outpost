@@ -191,12 +191,15 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	// Overlapping invite + newsletter message for detail exposure check.
 	overlapID, overlapThr := seedMsg(acct1.ID, folders1["INBOX"].ID, "", "Community Event", "RSVP", "chair@club.test", "<https://club.test/unsub>", true, false, false, false, -6*time.Minute, mail.MailViewInvites, mail.MailViewNewsletters)
 
-	// 1. GET /api/v1/mail/views returns all 3 built-in views with accurate live unread counts.
+	// 1. GET /api/v1/mail/views returns all 4 built-in views (VIP first) with accurate live unread counts.
 	resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	viewList := decodeIsolation[mail.MailViewListResponse](t, raw)
-	if len(viewList.Items) != 3 {
-		t.Fatalf("views count = %d, want 3: %+v", len(viewList.Items), viewList.Items)
+	if len(viewList.Items) != 4 {
+		t.Fatalf("views count = %d, want 4: %+v", len(viewList.Items), viewList.Items)
+	}
+	if viewList.Items[0].ID != mail.MailViewVIP || viewList.Items[0].SupportsOverrides {
+		t.Fatalf("first view = %+v, want vip with SupportsOverrides=false", viewList.Items[0])
 	}
 	byID := map[string]mail.MailViewResource{}
 	for _, v := range viewList.Items {
@@ -227,14 +230,14 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	filteredViews := decodeIsolation[mail.MailViewListResponse](t, raw)
-	if len(filteredViews.Items) != 2 {
-		t.Fatalf("views after hiding newsletters = %+v, want 2 items", filteredViews.Items)
+	if len(filteredViews.Items) != 3 {
+		t.Fatalf("views after hiding newsletters = %+v, want 3 items", filteredViews.Items)
 	}
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"?include_hidden=true", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	allViews := decodeIsolation[mail.MailViewListResponse](t, raw)
-	if len(allViews.Items) != 3 {
-		t.Fatalf("views with include_hidden=true = %+v, want 3 items", allViews.Items)
+	if len(allViews.Items) != 4 {
+		t.Fatalf("views with include_hidden=true = %+v, want 4 items", allViews.Items)
 	}
 	for _, v := range allViews.Items {
 		if v.ID == mail.MailViewNewsletters && !v.Hidden {

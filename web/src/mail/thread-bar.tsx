@@ -3,6 +3,7 @@ import {
   CalendarPlus,
   Clock,
   Code2,
+  Crown,
   Ellipsis,
   Filter,
   FolderInput,
@@ -70,6 +71,10 @@ interface MailThreadBarProps {
   onMailViews?: () => void;
   /** Where the Mail Views action sits on desktop: `menu-only` in the reader `⋯` overflow (default), or `inline` in the bulk selection bar. */
   mailViewsPlacement?: 'menu-only' | 'inline';
+  /** One-click Mark as VIP / Remove from VIP action for the targeted sender(s). */
+  vipAction?: { isVIP: boolean; onToggle: () => void };
+  /** Where the VIP toggle sits on desktop: `menu-only` in the reader `⋯` overflow (default), or `inline` in the bulk selection bar. */
+  vipPlacement?: 'menu-only' | 'inline';
   /** Direct one-click removal when viewing a Mail View that accepts overrides. */
   removeFromView?: { name: string; onRemove: () => void };
   /** Opens the shared Mail Rule dialog pre-filled from the active message. */
@@ -113,6 +118,7 @@ type DesktopActionID =
   | 'delete_secondary'
   | 'print'
   | 'mail_views'
+  | 'vip'
   | 'remove_from_view'
   | 'create_rule'
   | 'view_source';
@@ -166,6 +172,8 @@ function MailDesktopBar({
   onAddToCalendar,
   onMailViews,
   mailViewsPlacement = 'menu-only',
+  vipAction,
+  vipPlacement = 'menu-only',
   removeFromView,
   onCreateRule,
   onViewSource,
@@ -430,6 +438,30 @@ function MailDesktopBar({
           },
         ]
       : []),
+    ...(vipAction && vipPlacement === 'inline'
+      ? [
+          {
+            id: 'vip' as const,
+            group: 'mark' as const,
+            renderInline: () => (
+              <IconButton
+                icon={Crown}
+                label={vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
+                aria-pressed={vipAction.isVIP}
+                data-testid="mail-bar-vip"
+                aria-disabled={pending || undefined}
+                onClick={() => !pending && vipAction.onToggle()}
+              />
+            ),
+            renderMenuItem: () => (
+              <MenuItem key="vip" className="menu-item" disabled={pending} onClick={vipAction.onToggle}>
+                <Crown size={16} strokeWidth={1.5} aria-hidden="true" />
+                {vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
+              </MenuItem>
+            ),
+          },
+        ]
+      : []),
   );
 
   if (hasSpam) {
@@ -474,6 +506,20 @@ function MailDesktopBar({
         <MenuItem key="mail_views" className="menu-item" disabled={pending} onClick={onMailViews}>
           <Layers size={16} strokeWidth={1.5} aria-hidden="true" />
           Mail views…
+        </MenuItem>
+      ),
+    });
+  }
+
+  if (vipAction && vipPlacement !== 'inline') {
+    actions.push({
+      id: 'vip',
+      group: 'secondary',
+      tier: 'menu-only',
+      renderMenuItem: () => (
+        <MenuItem key="vip" className="menu-item" disabled={pending} onClick={vipAction.onToggle}>
+          <Crown size={16} strokeWidth={1.5} aria-hidden="true" />
+          {vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
         </MenuItem>
       ),
     });
@@ -545,6 +591,8 @@ function MailDesktopBar({
       Boolean(onPrint),
       Boolean(onMailViews),
       mailViewsPlacement,
+      Boolean(vipAction),
+      vipPlacement,
       Boolean(removeFromView),
       Boolean(onCreateRule),
       Boolean(onViewSource),
@@ -759,6 +807,7 @@ function MailPhoneBar({
   addToTasksPhoneItems,
   onAddToCalendar,
   onMailViews,
+  vipAction,
   removeFromView,
   onCreateRule,
   onViewSource,
@@ -858,6 +907,12 @@ function MailPhoneBar({
           <MenuItem className="menu-item" disabled={pending} onClick={onMailViews}>
             <Layers size={16} strokeWidth={1.5} aria-hidden="true" />
             Mail views…
+          </MenuItem>
+        )}
+        {vipAction && (
+          <MenuItem className="menu-item" disabled={pending} onClick={vipAction.onToggle}>
+            <Crown size={16} strokeWidth={1.5} aria-hidden="true" />
+            {vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
           </MenuItem>
         )}
         {removeFromView && (

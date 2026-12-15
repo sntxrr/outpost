@@ -200,8 +200,8 @@ test('Views sidebar sits beneath All Mail before Accounts, persists collapse, li
   });
   expect(sectionOrder).toEqual({ uBeforeV: true, vBeforeA: true });
 
-  // Built-in views render dynamically in fixed order.
-  await expect(viewsList.locator('.mail-nav-label')).toHaveText(['Invites', 'Notifications', 'Newsletters']);
+  // Built-in views render dynamically in fixed order (VIP first).
+  await expect(viewsList.locator('.mail-nav-label')).toHaveText(['VIP', 'Invites', 'Notifications', 'Newsletters']);
 
   // Inbox stays 100% faithful to upstream INBOX and has zero view pills.
   const listPane = page.getByTestId('mail-list-pane');
@@ -650,6 +650,7 @@ test.describe('Mail Views on <768px phone Mailboxes', () => {
     await expect(viewsSection).toBeVisible();
     await expect(viewsSection.getByTestId('mail-views-settings-link')).toBeVisible();
     await expect(viewsSection.getByTestId('mail-views-list').locator('.mail-nav-label')).toHaveText([
+      'VIP',
       'Invites',
       'Notifications',
       'Newsletters',
@@ -678,4 +679,229 @@ test.describe('Mail Views on <768px phone Mailboxes', () => {
     await expect(newsRow).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
   });
+});
+
+test('VIP Mail View: Manage VIPs autocomplete, live Contact expansion/trash/restore, subtle Inbox indicator, and one-click toggles from all four surfaces', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, {
+    mail_mark_read_delay: 'manual',
+    badge_mode: 'count',
+  });
+
+  // Create a Contact with two email addresses to verify live multi-email expansion and trash/restore.
+  const book = await post<{ id: string }>(context, origin, '/address-books', { name: 'Team' });
+  const ada = await post<{ id: string; etag: string }>(context, origin, `/address-books/${book.id}/contacts`, {
+    first_name: 'Ada',
+    last_name: 'Lovelace',
+    organization: 'Analytical Engines',
+    details: [
+      { line: -1, kind: 'EMAIL', label: 'Work', value: 'ada@work.example' },
+      { line: -1, kind: 'EMAIL', label: 'Personal', value: 'ada@home.example' },
+    ],
+  });
+
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    from: 'Ada Lovelace <ada@work.example>',
+    to: [fakeMail.username],
+    subject: 'Board deck review',
+    body: 'Please review the Q4 board deck before Friday.',
+    headers: { 'Message-ID': '<vip-ada-work@work.example>' },
+    date: hoursAgo(5),
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    from: 'Ada Personal <ada@home.example>',
+    to: [fakeMail.username],
+    subject: 'Weekend mountain hike',
+    body: 'Trailhead at 8am sharp!',
+    headers: { 'Message-ID': '<vip-ada-home@home.example>' },
+    date: hoursAgo(4),
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    from: 'Sam Writer <sam@studio.example>',
+    to: [fakeMail.username],
+    subject: 'Draft chapter notes',
+    body: 'Sharing notes for chapter three.',
+    flags: ['\\Seen'],
+    headers: { 'Message-ID': '<vip-sam@studio.example>' },
+    date: hoursAgo(3),
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    from: 'Taylor Host <taylor@events.example>',
+    to: [fakeMail.username],
+    subject: 'Friday dinner plans',
+    body: 'Table for four at 7:30pm.',
+    flags: ['\\Seen'],
+    headers: { 'Message-ID': '<vip-taylor@events.example>' },
+    date: hoursAgo(2),
+  });
+
+  await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+
+  await page.goto('/mail');
+  const sidebar = page.getByTestId('mail-sidebar');
+  const viewsSection = sidebar.getByTestId('mail-views-section');
+  const listPane = page.getByTestId('mail-list-pane');
+  const readingPane = page.getByTestId('mail-reading-pane');
+
+  // 1) VIP appears first in Views and Cmd/Ctrl+K; empty state offers Manage VIPs button.
+  await expect(viewsSection.getByTestId('mail-views-list').locator('.mail-nav-label')).toHaveText([
+    'VIP',
+    'Invites',
+    'Notifications',
+    'Newsletters',
+  ]);
+  await page.keyboard.press('Control+k');
+  const searchInput = page.getByTestId('header-search-input');
+  const dropdown = page.getByTestId('header-search-dropdown');
+  await searchInput.fill('VIP');
+  await dropdown.getByRole('option', { name: /VIP.*Email · Views/ }).click();
+  await expect(listPane.getByRole('heading', { name: 'VIP', exact: true })).toBeVisible();
+  await expect(listPane.getByTestId('mail-vip-empty')).toBeVisible();
+  await expect(listPane.getByTestId('mail-vip-header-manage')).toBeVisible();
+
+  // 2) Open Manage VIPs from empty state, pick Ada Lovelace Contact via autocomplete.
+  await listPane.getByTestId('mail-vip-empty-manage').click();
+  const dialog = page.getByTestId('mail-vips-dialog');
+  await expect(dialog).toBeVisible();
+  await dialog.getByTestId('mail-vips-input').fill('Ada');
+  const adaOption = dialog.getByTestId('mail-vip-suggestion').filter({ hasText: 'Ada Lovelace' }).first();
+  await expect(adaOption).toBeVisible();
+  await adaOption.click();
+  await expect(dialog.getByTestId('mail-vip-row')).toHaveCount(1);
+  await expect(dialog.getByTestId('mail-vip-row')).toContainText('Ada Lovelace');
+
+  // Verify dialog renders cleanly across desktop/phone, Light/Dark, and all 3 Surface styles.
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ] as const) {
+    await page.setViewportSize(viewport);
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate(
+          ([s, m]) => {
+            document.documentElement.dataset.surface = s;
+            document.documentElement.dataset.mode = m;
+          },
+          [surface, mode] as const,
+        );
+        await expect(dialog).toBeVisible();
+        const metrics = await dialog.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return {
+            left: rect.left,
+            right: rect.right,
+            viewportWidth: window.innerWidth,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+          };
+        });
+        expect(metrics.left, `vip-dialog ${viewport.width}px ${surface}/${mode} left`).toBeGreaterThanOrEqual(-0.5);
+        expect(metrics.right, `vip-dialog ${viewport.width}px ${surface}/${mode} right`).toBeLessThanOrEqual(
+          metrics.viewportWidth + 0.5,
+        );
+        expect(
+          metrics.scrollWidth - metrics.clientWidth,
+          `vip-dialog ${viewport.width}px ${surface}/${mode} internal overflow`,
+        ).toBeLessThanOrEqual(1);
+        expect(metrics.docOverflow, `vip-dialog ${viewport.width}px ${surface}/${mode} doc overflow`).toBeLessThanOrEqual(
+          1,
+        );
+      }
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  // Both of Ada's email addresses resolve immediately in VIP view + unread badge = 2.
+  const boardRow = listPane.locator('.mail-message-row', { hasText: 'Board deck review' });
+  const hikeRow = listPane.locator('.mail-message-row', { hasText: 'Weekend mountain hike' });
+  await expect(boardRow).toBeVisible();
+  await expect(hikeRow).toBeVisible();
+  await expect(viewsSection.getByTestId('mail-view-badge-count-vip')).toHaveText('2');
+
+  // 3) Trashing Ada's Contact stops VIP matching live; restoring resumes it immediately.
+  const trashResp = await context.request.delete(`${origin}/api/v1/contacts/${ada.id}`, {
+    headers: { Origin: origin, 'If-Match': ada.etag },
+  });
+  expect(trashResp.status()).toBe(204);
+  await expect(listPane.getByTestId('mail-vip-empty')).toBeVisible();
+  await expect(viewsSection.getByTestId('mail-view-badge-count-vip')).toHaveCount(0);
+
+  const restoreResp = await context.request.post(`${origin}/api/v1/contacts/trash/${ada.id}/restore`, {
+    headers: { Origin: origin },
+  });
+  expect(restoreResp.status()).toBe(200);
+  await expect(boardRow).toBeVisible();
+  await expect(hikeRow).toBeVisible();
+  await expect(viewsSection.getByTestId('mail-view-badge-count-vip')).toHaveText('2');
+
+  // 4) Switch to Inbox -> subtle VIP indicator appears ONLY beside VIP senders (zero view pills).
+  await sidebar.getByRole('navigation', { name: 'Mail Accounts' }).getByRole('button', { name: /^Inbox\b/ }).click();
+  await expect(listPane.locator('[data-mail-view-pill]')).toHaveCount(0);
+  const inboxBoardRow = listPane.locator('.mail-message-row', { hasText: 'Board deck review' });
+  const inboxSamRow = listPane.locator('.mail-message-row', { hasText: 'Draft chapter notes' });
+  const inboxTaylorRow = listPane.locator('.mail-message-row', { hasText: 'Friday dinner plans' });
+  await expect(inboxBoardRow.getByTestId('mail-vip-indicator')).toBeVisible();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+  await expect(inboxTaylorRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+
+  // 5a) Sender popover one-click Mark as VIP / Remove from VIP.
+  await inboxSamRow.click();
+  await expect(readingPane.getByRole('heading', { name: 'Draft chapter notes' })).toBeVisible();
+  await readingPane.getByRole('button', { name: /^to me/ }).click();
+  await page.getByTestId('mail-message-details').getByRole('button', { name: 'Sam Writer <sam@studio.example>', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Mark as VIP', exact: true }).click();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toBeVisible();
+  await page.getByTestId('mail-message-details').getByRole('button', { name: 'Sam Writer <sam@studio.example>', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Remove from VIP', exact: true }).click();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // 5b) Message right-click menu one-click Mark as VIP / Remove from VIP.
+  await inboxSamRow.click({ button: 'right' });
+  const ctxMenu = page.locator('.mail-context-menu');
+  await expect(ctxMenu).toBeVisible();
+  await ctxMenu.getByRole('menuitem', { name: 'Mark as VIP', exact: true }).click();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toBeVisible();
+  await inboxSamRow.click({ button: 'right' });
+  await ctxMenu.getByRole('menuitem', { name: 'Remove from VIP', exact: true }).click();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+
+  // 5c) Bulk selection bar one-click Mark as VIP / Remove from VIP.
+  await inboxSamRow.click();
+  await inboxTaylorRow.click({ modifiers: ['ControlOrMeta'] });
+  const bulkBar = page.getByTestId('mail-bulk-bar');
+  await expect(bulkBar).toBeVisible();
+  await bulkBar.getByRole('button', { name: 'Mark as VIP', exact: true }).click();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toBeVisible();
+  await expect(inboxTaylorRow.getByTestId('mail-vip-indicator')).toBeVisible();
+  await inboxSamRow.click();
+  await inboxTaylorRow.click({ modifiers: ['ControlOrMeta'] });
+  await expect(bulkBar).toBeVisible();
+  await bulkBar.getByRole('button', { name: 'Remove from VIP', exact: true }).click();
+  await expect(inboxSamRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+  await expect(inboxTaylorRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+
+  // 5d) Reading-pane ⋯ overflow menu one-click Mark as VIP / Remove from VIP.
+  await inboxTaylorRow.click();
+  await expect(readingPane.getByRole('heading', { name: 'Friday dinner plans' })).toBeVisible();
+  const readerBar = readingPane.getByTestId('mail-thread-bar');
+  await readerBar.getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Mark as VIP', exact: true }).click();
+  await expect(inboxTaylorRow.getByTestId('mail-vip-indicator')).toBeVisible();
+  await readerBar.getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Remove from VIP', exact: true }).click();
+  await expect(inboxTaylorRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
 });

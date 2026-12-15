@@ -400,6 +400,7 @@ func RegisterRoutes(deps RouteDeps) {
 	registerUnsubscribeRoutes(deps)
 	registerFollowUpRoutes(deps)
 	registerViewRoutes(deps)
+	registerVIPRoutes(deps)
 	registerScheduledRoutes(deps)
 }
 

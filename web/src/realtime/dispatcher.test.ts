@@ -20,6 +20,7 @@ import {
   mailViewsKey,
   type MailViewResource,
 } from '../mail/views-api';
+import { mailVIPsKey } from '../mail/vips-api';
 import { createWorkspaceEventDispatcher, type WorkspaceEventDispatcher } from './dispatcher';
 import { recordDriveQuerySeqValue } from './drive-seq';
 import {
@@ -1703,6 +1704,123 @@ describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up
 
     messagesDeferred.resolve('messages-v1');
     conversationsDeferred.resolve('conversations-v1');
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('handles item.changed mail_vip and contacts changes with targeted VIP invalidation without cancelling active Inbox lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let inboxAborted = false;
+    const inboxDeferred = createDeferred<string>();
+    const inboxFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        inboxAborted = true;
+      });
+      return inboxDeferred.promise;
+    });
+
+    let cachedVIPs: { items: Array<{ id: string; kind: 'contact' | 'email' }>; resolved_emails: string[] } = {
+      items: [],
+      resolved_emails: [],
+    };
+    const vipsFetch = vi.fn(async () => cachedVIPs);
+    const viewsFetch = vi.fn(async () => []);
+    const vipMsgsFetch = vi.fn(async () => ({ items: [] }));
+    const vipConvsFetch = vi.fn(async () => ({ items: [] }));
+    const invitesMsgsFetch = vi.fn(async () => ({ items: [] }));
+    const convDetailFetch = vi.fn(async () => ({ id: 'thr_open' }));
+
+    observeQuery(queryClient, mailVIPsKey(userID), vipsFetch);
+    observeQuery(queryClient, mailViewsKey(userID, false), viewsFetch);
+    observeQuery(queryClient, mailViewMessagesKey(userID, 'vip', {}), vipMsgsFetch);
+    observeQuery(queryClient, mailViewConversationsKey(userID, 'vip', {}), vipConvsFetch);
+    observeQuery(queryClient, mailViewMessagesKey(userID, 'invites', {}), invitesMsgsFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversation', 'thr_open'], convDetailFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    vipsFetch.mockClear();
+    viewsFetch.mockClear();
+    vipMsgsFetch.mockClear();
+    vipConvsFetch.mockClear();
+    invitesMsgsFetch.mockClear();
+    convDetailFetch.mockClear();
+
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], inboxFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(inboxFetch).toHaveBeenCalledTimes(1);
+
+    // 1. item.changed (mail_vip) refreshes VIPs + VIP view + views list without cancelling Inbox or touching Invites.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_vip',
+      resource_id: 'mvp_1',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(1);
+    expect(viewsFetch).toHaveBeenCalledTimes(1);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(1);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(1);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+    expect(invitesMsgsFetch).not.toHaveBeenCalled();
+    expect(inboxAborted).toBe(false);
+    expect(inboxFetch).toHaveBeenCalledTimes(1);
+
+    // 2. Contact changes skip mail VIP refetches when the Workspace has no Contact-linked VIPs.
+    conn.emit('item.changed', {
+      pillar: 'contacts',
+      resource_type: 'contact',
+      resource_id: 'cnt_unrelated',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(1);
+    expect(viewsFetch).toHaveBeenCalledTimes(1);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(1);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(1);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+
+    // 2b. contact_trash changes (e.g. restoring a trashed Contact VIP when active items are empty) still refresh VIPs.
+    conn.emit('item.changed', {
+      pillar: 'contacts',
+      resource_type: 'contact_trash',
+      resource_id: 'cnt_restored',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(2);
+    expect(viewsFetch).toHaveBeenCalledTimes(2);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(2);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(2);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+
+    // 3. When a Contact VIP exists, Contact changes refresh VIP list + VIP views without refetching open mail details.
+    cachedVIPs = {
+      items: [{ id: 'mvp_1', kind: 'contact' }],
+      resolved_emails: ['ada@example.test'],
+    };
+    queryClient.setQueryData(mailVIPsKey(userID), cachedVIPs);
+    conn.emit('item.changed', {
+      pillar: 'contacts',
+      resource_type: 'contact',
+      resource_id: 'cnt_1',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(3);
+    expect(viewsFetch).toHaveBeenCalledTimes(3);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(3);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(3);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+    expect(invitesMsgsFetch).not.toHaveBeenCalled();
+    expect(inboxAborted).toBe(false);
+
+    inboxDeferred.resolve('inbox-v1');
     await vi.advanceTimersByTimeAsync(0);
   });
 });
