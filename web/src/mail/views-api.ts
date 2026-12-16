@@ -83,41 +83,31 @@ export function isFolderRoleEligibleForMailViews(folderRole: string | undefined)
   return !folderRole || !EXCLUDED_MAIL_VIEW_ROLES.has(folderRole);
 }
 
+const BUILT_IN_MAIL_VIEW_META: Readonly<
+  Record<string, { icon: LucideIcon; description: string }>
+> = {
+  vip: { icon: Crown, description: 'Messages from your VIP senders.' },
+  invites: { icon: Calendar, description: 'Calendar invitations and event updates.' },
+  notifications: {
+    icon: Bell,
+    description: 'Automated alerts, security notices, and account updates.',
+  },
+  newsletters: { icon: Newspaper, description: 'Mailing lists, digests, and subscriptions.' },
+  purchases: {
+    icon: ShoppingBag,
+    description: 'Receipts, invoices, order confirmations, and deliveries.',
+  },
+};
+
 /** Icon for a Built-in or Rule-backed Mail View, used in the sidebar and Cmd/Ctrl+K. */
 export function mailViewIcon(view: Pick<MailViewResource, 'id' | 'kind'>): LucideIcon {
   if (view.kind === 'rule') return Filter;
-  switch (view.id) {
-    case 'vip':
-      return Crown;
-    case 'invites':
-      return Calendar;
-    case 'notifications':
-      return Bell;
-    case 'newsletters':
-      return Newspaper;
-    case 'purchases':
-      return ShoppingBag;
-    default:
-      return Filter;
-  }
+  return BUILT_IN_MAIL_VIEW_META[view.id]?.icon ?? Filter;
 }
 
 /** Human-readable description for Built-in Mail Views in User Settings -> Mail -> Mail views. */
 export function mailViewDescription(viewID: string): string {
-  switch (viewID) {
-    case 'vip':
-      return 'Messages from your VIP senders.';
-    case 'invites':
-      return 'Calendar invitations and event updates.';
-    case 'notifications':
-      return 'Automated alerts, security notices, and account updates.';
-    case 'newsletters':
-      return 'Mailing lists, digests, and subscriptions.';
-    case 'purchases':
-      return 'Receipts, invoices, order confirmations, and deliveries.';
-    default:
-      return 'Filtered mail view.';
-  }
+  return BUILT_IN_MAIL_VIEW_META[viewID]?.description ?? 'Filtered mail view.';
 }
 
 export type MailViewNavBadge =
@@ -434,6 +424,17 @@ export async function undoMailViewOverrideRequest(
   };
 }
 
+function invalidateMailViewQueriesWithDependents(
+  queryClient: QueryClient,
+  userID: string,
+  viewID: string,
+) {
+  invalidateMailViewQueries(queryClient, userID, viewID);
+  if (viewID === 'purchases') {
+    invalidateMailViewQueries(queryClient, userID, 'notifications');
+  }
+}
+
 export function useApplyMailViewOverride(userID: string) {
   const queryClient = useQueryClient();
   return useMutation({
@@ -469,10 +470,7 @@ export function useApplyMailViewOverride(userID: string) {
       }
     },
     onSettled: (_data, _error, req) => {
-      invalidateMailViewQueries(queryClient, userID, req.viewID);
-      if (req.viewID === 'purchases') {
-        invalidateMailViewQueries(queryClient, userID, 'notifications');
-      }
+      invalidateMailViewQueriesWithDependents(queryClient, userID, req.viewID);
     },
   });
 }
@@ -490,10 +488,7 @@ export function useUndoMailViewOverride(userID: string) {
       senderFeedback?: readonly MailPurchaseSenderFeedbackPreviousState[];
     }) => undoMailViewOverrideRequest(viewID, items, senderFeedback),
     onSettled: (_data, _error, req) => {
-      invalidateMailViewQueries(queryClient, userID, req.viewID);
-      if (req.viewID === 'purchases') {
-        invalidateMailViewQueries(queryClient, userID, 'notifications');
-      }
+      invalidateMailViewQueriesWithDependents(queryClient, userID, req.viewID);
     },
   });
 }
@@ -504,8 +499,7 @@ export function useResetPurchasesLearning(userID: string) {
     mutationFn: async (): Promise<ResetPurchasesLearningResult> =>
       requireData(await apiClient.POST('/api/v1/mail/purchases/reset-learning')),
     onSuccess: () => {
-      invalidateMailViewQueries(queryClient, userID, 'purchases');
-      invalidateMailViewQueries(queryClient, userID, 'notifications');
+      invalidateMailViewQueriesWithDependents(queryClient, userID, 'purchases');
     },
   });
 }

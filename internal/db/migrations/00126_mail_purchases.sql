@@ -2,7 +2,7 @@
 -- Purchases Built-in Mail View: persist pre-learning two-track base scores and
 -- classification kind on mail_messages, store exact-sender per-Workspace
 -- feedback learning in mail_purchase_sender_feedback, and reset any prior
--- mail_views_backfill_state rows so existing pre-#959 accounts run one local
+-- mail_views_backfill_state rows so existing accounts run one local
 -- zero-IMAP-fetch pass to score Purchases.
 
 ALTER TABLE mail_messages
@@ -28,7 +28,7 @@ CREATE INDEX idx_mail_messages_workspace_from_norm
     WHERE is_draft = 0;
 
 -- Trigger a one-time local zero-IMAP-fetch Views backfill for any existing
--- accounts whose pre-#959 backfill already ran before Purchases existed.
+-- accounts whose backfill already ran before Purchases existed.
 UPDATE mail_views_backfill_state
 SET status = 'pending',
     processed_count = 0,

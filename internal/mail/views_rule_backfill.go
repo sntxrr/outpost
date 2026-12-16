@@ -177,24 +177,17 @@ func (s *Service) enqueueLowerRuleViewBackfillsTx(
 	return enqueued, nil
 }
 
-func (s *Service) ruleViewBackfillSettings() (batchSize int, sliceBudget, deferDelay time.Duration, maxBatches int, beforeBatch func(context.Context, string, string, int) error) {
+func (s *Service) ruleViewBackfillSettings() (int, time.Duration, time.Duration, int, func(context.Context, string, string, int) error) {
 	s.mu.Lock()
-	batchSize = s.ruleViewBackfillBatchSize
-	sliceBudget = s.ruleViewBackfillSliceBudget
-	deferDelay = s.ruleViewBackfillDeferDelay
-	maxBatches = s.ruleViewBackfillMaxBatchesPerSlice
-	beforeBatch = s.beforeRuleViewBackfillBatch
+	raw := backfillTuning{
+		batchSize:   s.ruleViewBackfillBatchSize,
+		sliceBudget: s.ruleViewBackfillSliceBudget,
+		deferDelay:  s.ruleViewBackfillDeferDelay,
+		maxBatches:  s.ruleViewBackfillMaxBatchesPerSlice,
+		beforeBatch: s.beforeRuleViewBackfillBatch,
+	}
 	s.mu.Unlock()
-	if batchSize <= 0 {
-		batchSize = defaultRuleViewBackfillBatchSize
-	}
-	if sliceBudget <= 0 {
-		sliceBudget = defaultRuleViewBackfillSliceBudget
-	}
-	if deferDelay <= 0 {
-		deferDelay = defaultRuleViewBackfillDeferDelay
-	}
-	return batchSize, sliceBudget, deferDelay, maxBatches, beforeBatch
+	return resolveBackfillTuning(raw, defaultRuleViewBackfillBatchSize, defaultRuleViewBackfillSliceBudget, defaultRuleViewBackfillDeferDelay)
 }
 
 // runMailRuleViewBackfillJob scans local active non-Trash/Spam/Drafts mail for

@@ -1187,7 +1187,7 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	_ = s.Close()
 
 	// Finish walking to HEAD after verifying mail_purchases migration resets
-	// any pre-#959 completed mail_views_backfill_state rows to pending.
+	// any previously completed mail_views_backfill_state rows to pending.
 	s = migrateBefore("mail_purchases")
 	const purchAcctID = "mac_01950000-0000-7000-8000-000000000099"
 	mustExec(s, `INSERT INTO mail_accounts (

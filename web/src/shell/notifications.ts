@@ -32,6 +32,7 @@ import {
   dismissalsToRevisionMap,
   notificationDismissalsQuery,
   upsertNotificationDismissals,
+  type NotificationDismissal,
   type NotificationDismissalInput,
 } from '../notifications/dismissals';
 import { calendarNotificationTag, mailFollowUpNotificationTag, taskNotificationTag } from '../notifications/web-push';
@@ -548,28 +549,46 @@ export function buildNotificationDismissalInputs(
   return out;
 }
 
+export interface LoadedBellSource {
+  readonly prefix: string;
+  readonly updatedAt: number;
+}
+
 /**
- * Returns dismissed item IDs belonging to loaded non-reminder Bell sources
- * whose alert cleared or changed revision, so a future recurrence with the
- * same revision surfaces again cleanly.
+ * Returns dismissed item IDs belonging to loaded state-based Bell sources
+ * (storage/sync alerts) whose alert genuinely cleared after the dismissal was
+ * recorded, so a future recurrence with the same revision surfaces again cleanly.
+ *
+ * Event-scoped items (Follow-up Reminders, Mail approvals, Mail rule runs,
+ * Calendar/Task reminders, Task notices) are never client-pruned so a stale
+ * device cannot undo a fresh dismissal made on another device. Revision
+ * mismatches are also never pruned here because `filterDismissedNotifications`
+ * already resurfaces changed revisions without risking clobbering a newer
+ * dismissal from another device.
  */
 export function staleDismissedIDsForLoadedSources(
-  dismissed: Readonly<Record<string, string>>,
-  loadedPrefixes: readonly string[],
+  dismissals: readonly Pick<NotificationDismissal, 'item_id' | 'dismissed_at'>[],
+  loadedSources: readonly LoadedBellSource[],
   currentItems: readonly NotificationItem[],
 ): string[] {
-  if (loadedPrefixes.length === 0) return [];
-  const activeByID = new Map<string, string>();
+  if (loadedSources.length === 0 || dismissals.length === 0) return [];
+  const activeIDs = new Set<string>();
   for (const item of currentItems) {
     if (!isNotificationDismissible(item)) continue;
-    activeByID.set(item.id, item.revision);
+    activeIDs.add(item.id);
   }
   const stale: string[] = [];
-  for (const [id, rev] of Object.entries(dismissed)) {
-    const ownedByLoaded = loadedPrefixes.some((prefix) => id === prefix || id.startsWith(prefix));
-    if (ownedByLoaded && activeByID.get(id) !== rev) {
-      stale.push(id);
+  for (const row of dismissals) {
+    if (activeIDs.has(row.item_id)) continue;
+    const source = loadedSources.find(
+      (entry) => row.item_id === entry.prefix || row.item_id.startsWith(entry.prefix),
+    );
+    if (!source) continue;
+    const dismissedAt = Date.parse(row.dismissed_at);
+    if (Number.isFinite(dismissedAt) && source.updatedAt < dismissedAt) {
+      continue;
     }
+    stale.push(row.item_id);
   }
   return stale;
 }
@@ -672,33 +691,36 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     instance.data,
   ]);
 
-  const loadedPrefixes = useMemo(() => {
-    const prefixes: string[] = [...taskNotices.loadedPrefixes];
-    if (workspaceStorage.isSuccess) prefixes.push('storage:workspace');
-    if (isAdmin && adminStorage.isSuccess) prefixes.push('storage:admin');
-    if (isAdmin && instance.isSuccess) prefixes.push('admin:insecure-http');
-    if (mailAccounts.isSuccess) prefixes.push('mail:');
-    if (mailOutbox.isSuccess) prefixes.push('mail-approval:');
-    if (mailFollowUps.isSuccess) prefixes.push('mail-follow-up:');
-    if (mailRuleRuns.isSuccess) prefixes.push('mail-rule-run:');
-    if (syncConnections.isSuccess) prefixes.push('sync:');
-    return prefixes;
+  const loadedStateSources = useMemo<LoadedBellSource[]>(() => {
+    const sources: LoadedBellSource[] = [];
+    if (workspaceStorage.isSuccess && workspaceStorage.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'storage:workspace', updatedAt: workspaceStorage.dataUpdatedAt });
+    }
+    if (isAdmin && adminStorage.isSuccess && adminStorage.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'storage:admin', updatedAt: adminStorage.dataUpdatedAt });
+    }
+    if (mailAccounts.isSuccess && mailAccounts.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'mail:', updatedAt: mailAccounts.dataUpdatedAt });
+    }
+    if (syncConnections.isSuccess && syncConnections.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'sync:', updatedAt: syncConnections.dataUpdatedAt });
+    }
+    return sources;
   }, [
-    taskNotices.loadedPrefixes,
     workspaceStorage.isSuccess,
+    workspaceStorage.dataUpdatedAt,
     isAdmin,
     adminStorage.isSuccess,
-    instance.isSuccess,
+    adminStorage.dataUpdatedAt,
     mailAccounts.isSuccess,
-    mailOutbox.isSuccess,
-    mailFollowUps.isSuccess,
-    mailRuleRuns.isSuccess,
+    mailAccounts.dataUpdatedAt,
     syncConnections.isSuccess,
+    syncConnections.dataUpdatedAt,
   ]);
 
   useEffect(() => {
-    if (!dismissalsQuery.isSuccess) return;
-    const stale = staleDismissedIDsForLoadedSources(dismissed, loadedPrefixes, allItems);
+    if (!dismissalsQuery.isSuccess || !dismissalsQuery.data) return;
+    const stale = staleDismissedIDsForLoadedSources(dismissalsQuery.data, loadedStateSources, allItems);
     const toPrune = stale.filter((id) => {
       const token = `${id}\0${dismissed[id] ?? ''}`;
       if (prunedKeysRef.current.has(token)) return false;
@@ -708,7 +730,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     if (toPrune.length > 0) {
       void deleteNotificationDismissals(queryClient, userID, toPrune);
     }
-  }, [allItems, dismissed, dismissalsQuery.isSuccess, loadedPrefixes, queryClient, userID]);
+  }, [allItems, dismissed, dismissalsQuery.data, dismissalsQuery.isSuccess, loadedStateSources, queryClient, userID]);
 
   const { active, dismissedCount, restorableIDs } = useMemo(() => {
     if (!dismissalsReady) {

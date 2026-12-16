@@ -140,24 +140,42 @@ func (s *Service) enqueueViewsBackfillTx(ctx context.Context, q *sqlcgen.Queries
 	return err
 }
 
-func (s *Service) viewsBackfillSettings() (batchSize int, sliceBudget, deferDelay time.Duration, maxBatches int, beforeBatch func(context.Context, string, string, int) error) {
+type backfillTuning struct {
+	batchSize   int
+	sliceBudget time.Duration
+	deferDelay  time.Duration
+	maxBatches  int
+	beforeBatch func(context.Context, string, string, int) error
+}
+
+func resolveBackfillTuning(
+	raw backfillTuning,
+	defaultBatchSize int,
+	defaultSliceBudget, defaultDeferDelay time.Duration,
+) (int, time.Duration, time.Duration, int, func(context.Context, string, string, int) error) {
+	if raw.batchSize <= 0 {
+		raw.batchSize = defaultBatchSize
+	}
+	if raw.sliceBudget <= 0 {
+		raw.sliceBudget = defaultSliceBudget
+	}
+	if raw.deferDelay <= 0 {
+		raw.deferDelay = defaultDeferDelay
+	}
+	return raw.batchSize, raw.sliceBudget, raw.deferDelay, raw.maxBatches, raw.beforeBatch
+}
+
+func (s *Service) viewsBackfillSettings() (int, time.Duration, time.Duration, int, func(context.Context, string, string, int) error) {
 	s.mu.Lock()
-	batchSize = s.viewsBackfillBatchSize
-	sliceBudget = s.viewsBackfillSliceBudget
-	deferDelay = s.viewsBackfillDeferDelay
-	maxBatches = s.viewsBackfillMaxBatchesPerSlice
-	beforeBatch = s.beforeViewsBackfillBatch
+	raw := backfillTuning{
+		batchSize:   s.viewsBackfillBatchSize,
+		sliceBudget: s.viewsBackfillSliceBudget,
+		deferDelay:  s.viewsBackfillDeferDelay,
+		maxBatches:  s.viewsBackfillMaxBatchesPerSlice,
+		beforeBatch: s.beforeViewsBackfillBatch,
+	}
 	s.mu.Unlock()
-	if batchSize <= 0 {
-		batchSize = defaultViewsBackfillBatchSize
-	}
-	if sliceBudget <= 0 {
-		sliceBudget = defaultViewsBackfillSliceBudget
-	}
-	if deferDelay <= 0 {
-		deferDelay = defaultViewsBackfillDeferDelay
-	}
-	return batchSize, sliceBudget, deferDelay, maxBatches, beforeBatch
+	return resolveBackfillTuning(raw, defaultViewsBackfillBatchSize, defaultViewsBackfillSliceBudget, defaultViewsBackfillDeferDelay)
 }
 
 // runMailViewsBackfillJob runs strictly locally over stored mail_messages for

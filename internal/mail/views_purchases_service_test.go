@@ -636,7 +636,7 @@ func TestPurchasesShippingToggleRapidConvergenceAndReconcile(t *testing.T) {
 	}
 
 	// Force small batch size (1) and deterministically flip preference mid-run
-	// (false -> true) using channels (zero time.Sleep!) to prove rapid-toggle convergence!
+	// (false -> true) synchronized with channels to prove rapid-toggle convergence.
 	enteredBatch1 := make(chan struct{})
 	releaseBatch1 := make(chan struct{})
 	h.svc.mu.Lock()
@@ -763,7 +763,7 @@ func TestPurchasesBackfillZeroIMAPFetches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1) Cached blob on disk with raw-HTML schema.org Order (pre-#959 purchase_base_score=0).
+	// 1) Cached blob on disk with raw-HTML schema.org Order (unscored purchase_base_score=0).
 	bs, err := h.svc.BlobStore()
 	if err != nil {
 		t.Fatal(err)

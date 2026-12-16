@@ -577,25 +577,59 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     expect(highestNotificationTone(sampleItems)).toBe('error');
   });
 
-  it('identifies stale Bell dismissals for loaded sources whose alerts cleared while preserving reminders and unloaded sources', () => {
-    const dismissed = {
-      'storage:workspace': 'warning',
-      'mail:acc_old': 'error:offline',
-      'calendar:["evt_1","","2027-03-10T09:45:00Z"]': '1804671900000',
-      'task-reminder:["tsk_1","2027-03-10T10:00:00Z"]': '1804672800000',
-    };
-    // Storage cleared (empty active items) -> only storage:workspace is stale; mail & reminders stay untouched.
-    expect(staleDismissedIDsForLoadedSources(dismissed, ['storage:workspace'], [])).toEqual(['storage:workspace']);
-    // When storage:workspace is still active at revision 'warning', nothing is stale.
-    expect(staleDismissedIDsForLoadedSources(dismissed, ['storage:workspace'], [sampleItems[1]!])).toEqual([]);
-    // When storage:workspace escalates to 'exceeded', the old 'warning' dismissal is stale.
+  it('prunes cleared state-based Bell dismissals only when loaded data is newer, and never prunes event items or revision changes', () => {
+    const t0 = Date.parse('2026-12-15T12:00:00Z');
+    const t1 = Date.parse('2026-12-15T12:00:05Z');
+    const t2 = Date.parse('2026-12-15T12:00:10Z');
+    const dismissals = [
+      { item_id: 'storage:workspace', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail:acc_old', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail-follow-up:mfu_1', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail-approval:mob_1', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail-rule-run:mrr_1', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'calendar:["evt_1","","2027-03-10T09:45:00Z"]', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'task-reminder:["tsk_1","2027-03-10T10:00:00Z"]', dismissed_at: '2026-12-15T12:00:05Z' },
+    ];
+    // Storage cleared and freshly loaded after dismissal -> only storage:workspace is pruned; event items stay untouched.
     expect(
       staleDismissedIDsForLoadedSources(
-        dismissed,
-        ['storage:workspace'],
-        [{ ...sampleItems[1]!, revision: 'exceeded' }],
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t2 }],
+        [],
       ),
     ).toEqual(['storage:workspace']);
+    // Stale source cache (fetched BEFORE another device's dismissal) must NOT delete that dismissal.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t0 }],
+        [],
+      ),
+    ).toEqual([]);
+    // Exact timestamp match (same-second fetch after dismissal) is safe to prune.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t1 }],
+        [],
+      ),
+    ).toEqual(['storage:workspace']);
+    // When storage:workspace is still active (even at an escalated revision), do not delete the dismissal row;
+    // revision mismatch resurfaces via filterDismissedNotifications without racing a newer dismissal on another device.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t2 }],
+        [sampleItems[1]!],
+      ),
+    ).toEqual([]);
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t2 }],
+        [{ ...sampleItems[1]!, revision: 'exceeded' }],
+      ),
+    ).toEqual([]);
   });
 
   it('builds dismissible Mail group notifications for completed and failed background rule runs', () => {
