@@ -75,7 +75,24 @@ func newInboxScopeFixture(t *testing.T, now time.Time, extraFolders ...string) *
 
 func (f *inboxScopeFixture) deliver(t *testing.T, mailbox, subject string, headers map[string]string, flags ...imap.Flag) {
 	t.Helper()
-	date := f.now.Add(-time.Hour)
+	f.deliverAt(t, f.now.Add(-time.Hour), mailbox, subject, headers, flags...)
+}
+
+// deliverReply files a newer reply to subject's message into mailbox, so the
+// two share a conversation that spans both folders.
+func (f *inboxScopeFixture) deliverReply(t *testing.T, mailbox, subject string, headers map[string]string) {
+	t.Helper()
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	parent := "<" + strings.ReplaceAll(subject, " ", "-") + "@example.test>"
+	headers["In-Reply-To"] = parent
+	headers["References"] = parent
+	f.deliverAt(t, f.now.Add(-30*time.Minute), mailbox, "Re: "+subject, headers)
+}
+
+func (f *inboxScopeFixture) deliverAt(t *testing.T, date time.Time, mailbox, subject string, headers map[string]string, flags ...imap.Flag) {
+	t.Helper()
 	if headers == nil {
 		headers = map[string]string{}
 	}
@@ -125,6 +142,17 @@ func (f *inboxScopeFixture) msgID(t *testing.T, subject string) string {
 	return mid
 }
 
+func (f *inboxScopeFixture) threadID(t *testing.T, subject string) string {
+	t.Helper()
+	var tid string
+	if err := f.h.store.Reader().QueryRowContext(t.Context(),
+		`SELECT thread_id FROM mail_messages WHERE workspace_id = ? AND subject = ?`, f.h.wsID, subject,
+	).Scan(&tid); err != nil {
+		t.Fatalf("threadID(%q): %v", subject, err)
+	}
+	return tid
+}
+
 func (f *inboxScopeFixture) folderID(t *testing.T, imapName string) string {
 	t.Helper()
 	var fid string
@@ -151,7 +179,7 @@ func (f *inboxScopeFixture) subjects(t *testing.T, viewID string) []string {
 	return out
 }
 
-// canMoveToInbox lists each conversation in viewID by subject with its
+// canMoveToInbox lists each conversation in viewID by thread ID with its
 // CanMoveToInbox flag.
 func (f *inboxScopeFixture) canMoveToInbox(t *testing.T, viewID string) map[string]bool {
 	t.Helper()
@@ -161,7 +189,7 @@ func (f *inboxScopeFixture) canMoveToInbox(t *testing.T, viewID string) map[stri
 	}
 	out := make(map[string]bool, len(page.Items))
 	for _, it := range page.Items {
-		out[it.Subject] = it.CanMoveToInbox
+		out[it.ID] = it.CanMoveToInbox
 	}
 	return out
 }
@@ -201,6 +229,10 @@ func TestBuiltInViewsShowInboxMailOnly(t *testing.T) {
 	f.deliver(t, "INBOX", "Inbox Digest", newsletter())
 	f.deliver(t, "Archive", "Archived Digest", newsletter())
 	f.deliver(t, "Projects", "Filed Digest", newsletter())
+	// A conversation whose newer reply was archived: it stays in the view through
+	// its Inbox message, and its archived reply can't be moved to Inbox from here.
+	f.deliver(t, "INBOX", "Weekly Thread", newsletter())
+	f.deliverReply(t, "Archive", "Weekly Thread", newsletter())
 	f.connect(t)
 	// Keep archived mail unread so the count change below comes from the folder
 	// scope, not from Archive marking the message read.
@@ -214,25 +246,35 @@ func TestBuiltInViewsShowInboxMailOnly(t *testing.T) {
 	}
 
 	// Unread newsletters outside Inbox are neither listed nor counted.
-	if got := f.subjects(t, MailViewNewsletters); !slices.Equal(got, []string{"Inbox Digest"}) {
-		t.Fatalf("newsletters = %v, want [Inbox Digest]", got)
+	if got := f.subjects(t, MailViewNewsletters); !slices.Equal(got, []string{"Inbox Digest", "Weekly Thread"}) {
+		t.Fatalf("newsletters = %v, want [Inbox Digest Weekly Thread]", got)
 	}
-	if got := f.unread(t, MailViewNewsletters); got != 1 {
-		t.Fatalf("newsletters unread = %d, want 1", got)
+	if got := f.unread(t, MailViewNewsletters); got != 2 {
+		t.Fatalf("newsletters unread = %d, want 2", got)
 	}
-	if got := f.canMoveToInbox(t, MailViewNewsletters); got["Inbox Digest"] {
-		t.Fatalf("built-in view CanMoveToInbox = %v, want false for every row", got)
+	weeklyThread := f.threadID(t, "Weekly Thread")
+	if f.threadID(t, "Re: Weekly Thread") != weeklyThread {
+		t.Fatal("the archived reply did not join its Inbox message's conversation")
+	}
+	conversations := f.canMoveToInbox(t, MailViewNewsletters)
+	if _, ok := conversations[weeklyThread]; !ok || len(conversations) != 2 {
+		t.Fatalf("newsletters conversations = %v, want Inbox Digest and Weekly Thread", conversations)
+	}
+	for tid, can := range conversations {
+		if can {
+			t.Fatalf("built-in view CanMoveToInbox[%s] = true, want false for every row", tid)
+		}
 	}
 
 	// Archiving takes the message out of the view and its count.
 	inboxID := f.folderID(t, "INBOX")
 	digestID := f.msgID(t, "Inbox Digest")
 	f.act(t, MessageActionParams{Action: ActionArchive, MessageIDs: []string{digestID}, FolderID: inboxID})
-	if got := f.subjects(t, MailViewNewsletters); len(got) != 0 {
-		t.Fatalf("newsletters after archive = %v, want empty", got)
+	if got := f.subjects(t, MailViewNewsletters); !slices.Equal(got, []string{"Weekly Thread"}) {
+		t.Fatalf("newsletters after archive = %v, want [Weekly Thread]", got)
 	}
-	if got := f.unread(t, MailViewNewsletters); got != 0 {
-		t.Fatalf("newsletters unread after archive = %d, want 0", got)
+	if got := f.unread(t, MailViewNewsletters); got != 1 {
+		t.Fatalf("newsletters unread after archive = %d, want 1 (Weekly Thread)", got)
 	}
 
 	// Archived mail can't be added to or removed from a built-in view by hand.
@@ -243,15 +285,21 @@ func TestBuiltInViewsShowInboxMailOnly(t *testing.T) {
 		}); !errors.Is(err, ErrInvalidMailView) {
 			t.Fatalf("ApplyViewOverride(%s, archived) = %v, want ErrInvalidMailView", action, err)
 		}
+		// The same holds for its conversation, rather than a success that changed nothing.
+		if _, err := f.h.svc.ApplyViewOverride(t.Context(), f.h.wsID, f.h.userID, ApplyViewOverrideParams{
+			ViewID: MailViewNewsletters, Action: action, ConversationIDs: []string{f.threadID(t, "Inbox Digest")},
+		}); !errors.Is(err, ErrInvalidMailView) {
+			t.Fatalf("ApplyViewOverride(%s, archived conversation) = %v, want ErrInvalidMailView", action, err)
+		}
 	}
 
 	// Moving it back to Inbox brings it back, with its count.
 	f.act(t, MessageActionParams{Action: ActionMove, MessageIDs: []string{archivedID}, DestinationFolderID: inboxID})
-	if got := f.subjects(t, MailViewNewsletters); !slices.Equal(got, []string{"Inbox Digest"}) {
-		t.Fatalf("newsletters after move back = %v, want [Inbox Digest]", got)
+	if got := f.subjects(t, MailViewNewsletters); !slices.Equal(got, []string{"Inbox Digest", "Weekly Thread"}) {
+		t.Fatalf("newsletters after move back = %v, want [Inbox Digest Weekly Thread]", got)
 	}
-	if got := f.unread(t, MailViewNewsletters); got != 1 {
-		t.Fatalf("newsletters unread after move back = %d, want 1", got)
+	if got := f.unread(t, MailViewNewsletters); got != 2 {
+		t.Fatalf("newsletters unread after move back = %d, want 2", got)
 	}
 
 	// A manual remove made in Inbox still holds after a trip through Archive.
@@ -263,8 +311,8 @@ func TestBuiltInViewsShowInboxMailOnly(t *testing.T) {
 	}
 	f.act(t, MessageActionParams{Action: ActionArchive, MessageIDs: []string{restoredID}, FolderID: inboxID})
 	f.act(t, MessageActionParams{Action: ActionMove, MessageIDs: []string{f.msgID(t, "Inbox Digest")}, DestinationFolderID: inboxID})
-	if got := f.subjects(t, MailViewNewsletters); len(got) != 0 {
-		t.Fatalf("newsletters after remove + archive round trip = %v, want empty", got)
+	if got := f.subjects(t, MailViewNewsletters); !slices.Equal(got, []string{"Weekly Thread"}) {
+		t.Fatalf("newsletters after remove + archive round trip = %v, want [Weekly Thread]", got)
 	}
 }
 
@@ -277,6 +325,9 @@ func TestRuleViewsShowInboxPlusFolderTheRuleFilesInto(t *testing.T) {
 	f.deliver(t, "Archive", "Acme Invoice Archived", nil)
 	f.deliver(t, "Sent", "Acme Invoice Sent", nil, imap.FlagSeen)
 	f.deliver(t, "Trash", "Acme Invoice Trashed", nil)
+	// A conversation in Inbox whose newer reply is filed in Projects, outside the view.
+	f.deliver(t, "INBOX", "Acme Invoice Thread", nil)
+	f.deliverReply(t, "Projects", "Acme Invoice Thread", nil)
 	f.connect(t)
 
 	match := []MailRuleCondition{{Field: RuleFieldSubject, Operator: RuleOpContains, Value: "Acme Invoice"}}
@@ -294,14 +345,25 @@ func TestRuleViewsShowInboxPlusFolderTheRuleFilesInto(t *testing.T) {
 	}
 
 	// A rule that files mail into Receipts shows Inbox plus Receipts, nothing else.
-	if got, want := f.subjects(t, moveRule.ID), []string{"Acme Invoice Filed", "Acme Invoice Inbox"}; !slices.Equal(got, want) {
+	if got, want := f.subjects(t, moveRule.ID), []string{"Acme Invoice Filed", "Acme Invoice Inbox", "Acme Invoice Thread"}; !slices.Equal(got, want) {
 		t.Fatalf("move rule view = %v, want %v", got, want)
 	}
-	if got := f.unread(t, moveRule.ID); got != 2 {
-		t.Fatalf("move rule view unread = %d, want 2 (Inbox + Receipts)", got)
+	if got := f.unread(t, moveRule.ID); got != 3 {
+		t.Fatalf("move rule view unread = %d, want 3 (Inbox + Receipts)", got)
 	}
-	if got := f.canMoveToInbox(t, moveRule.ID); !got["Acme Invoice Filed"] || got["Acme Invoice Inbox"] {
-		t.Fatalf("move rule CanMoveToInbox = %v, want true for the Receipts row only", got)
+	filedThread := f.threadID(t, "Acme Invoice Filed")
+	mixedThread := f.threadID(t, "Acme Invoice Thread")
+	if f.threadID(t, "Re: Acme Invoice Thread") != mixedThread {
+		t.Fatal("the Projects reply did not join its Inbox message's conversation")
+	}
+	got := f.canMoveToInbox(t, moveRule.ID)
+	if len(got) != 3 {
+		t.Fatalf("move rule conversations = %v, want 3", got)
+	}
+	for tid, can := range got {
+		if want := tid == filedThread; can != want {
+			t.Fatalf("move rule CanMoveToInbox[%s] = %v, want %v (true for the Receipts row only, not for a reply in Projects)", tid, can, want)
+		}
 	}
 
 	// Overrides work on mail in Receipts and are refused for mail in other folders.
@@ -310,8 +372,8 @@ func TestRuleViewsShowInboxPlusFolderTheRuleFilesInto(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ApplyViewOverride(remove, Receipts): %v", err)
 	}
-	if got := f.subjects(t, moveRule.ID); !slices.Equal(got, []string{"Acme Invoice Inbox"}) {
-		t.Fatalf("move rule view after manual remove = %v, want [Acme Invoice Inbox]", got)
+	if got, want := f.subjects(t, moveRule.ID), []string{"Acme Invoice Inbox", "Acme Invoice Thread"}; !slices.Equal(got, want) {
+		t.Fatalf("move rule view after manual remove = %v, want %v", got, want)
 	}
 	for _, subject := range []string{"Acme Invoice Elsewhere", "Acme Invoice Archived"} {
 		if _, err := f.h.svc.ApplyViewOverride(t.Context(), f.h.wsID, f.h.userID, ApplyViewOverrideParams{
@@ -319,6 +381,34 @@ func TestRuleViewsShowInboxPlusFolderTheRuleFilesInto(t *testing.T) {
 		}); !errors.Is(err, ErrInvalidMailView) {
 			t.Fatalf("ApplyViewOverride(remove, %s) = %v, want ErrInvalidMailView", subject, err)
 		}
+	}
+
+	// Pointing the rule at another folder changes what its view shows straight
+	// away, and tells other devices the view changed.
+	viewChanges := func() int {
+		t.Helper()
+		var n int
+		if err := f.h.store.Reader().QueryRowContext(t.Context(),
+			`SELECT count(*) FROM workspace_changes WHERE workspace_id = ? AND resource_type = 'mail_view' AND resource_id = ?`,
+			f.h.wsID, moveRule.ID,
+		).Scan(&n); err != nil {
+			t.Fatalf("count mail_view changes: %v", err)
+		}
+		return n
+	}
+	changesBefore := viewChanges()
+	projectsID := f.folderID(t, "Projects")
+	moveRule, err = f.h.svc.UpdateRule(t.Context(), f.h.wsID, f.h.userID, moveRule.ID, moveRule.ETag, UpdateMailRulePatch{
+		Actions: &[]MailRuleAction{{Type: RuleActionMoveToFolder, FolderID: projectsID}},
+	})
+	if err != nil {
+		t.Fatalf("UpdateRule(actions): %v", err)
+	}
+	if got := viewChanges(); got != changesBefore+1 {
+		t.Fatalf("mail_view changes after editing only the rule's actions = %d, want %d", got, changesBefore+1)
+	}
+	if got, want := f.subjects(t, moveRule.ID), []string{"Acme Invoice Elsewhere", "Acme Invoice Inbox", "Acme Invoice Thread", "Re: Acme Invoice Thread"}; !slices.Equal(got, want) {
+		t.Fatalf("move rule view after retargeting to Projects = %v, want %v", got, want)
 	}
 
 	// A rule that archives shows Inbox plus Archive.
@@ -333,10 +423,10 @@ func TestRuleViewsShowInboxPlusFolderTheRuleFilesInto(t *testing.T) {
 	if j := f.h.waitJobTerminal(t, KindRuleViewBackfill); j.Status != jobs.StatusSucceeded {
 		t.Fatalf("archive rule backfill = %s, want succeeded", j.Status)
 	}
-	if got, want := f.subjects(t, archiveRule.ID), []string{"Acme Invoice Archived", "Acme Invoice Inbox"}; !slices.Equal(got, want) {
+	if got, want := f.subjects(t, archiveRule.ID), []string{"Acme Invoice Archived", "Acme Invoice Inbox", "Acme Invoice Thread"}; !slices.Equal(got, want) {
 		t.Fatalf("archive rule view = %v, want %v", got, want)
 	}
-	if got := f.unread(t, archiveRule.ID); got != 2 {
-		t.Fatalf("archive rule view unread = %d, want 2 (Inbox + Archive)", got)
+	if got := f.unread(t, archiveRule.ID); got != 3 {
+		t.Fatalf("archive rule view unread = %d, want 3 (Inbox + Archive)", got)
 	}
 }

@@ -92,6 +92,10 @@ describe('Mail Views helpers', () => {
 
     // Without the rule loaded the rows leave; the refetch restores any that stayed.
     expect(mailViewKeepsMovedRows(rule, 'move', receipts, undefined)).toBe(false);
+    // A move into Inbox keeps rows in every view, with or without the rule loaded.
+    const inbox = { id: 'mfl_inbox', role: 'inbox' };
+    expect(mailViewKeepsMovedRows('newsletters', 'move', inbox, undefined)).toBe(true);
+    expect(mailViewKeepsMovedRows(rule, 'move', inbox, undefined)).toBe(true);
   });
 
   it('parses and patches mail.counts_updated.views in place for both enabled and include_hidden caches', () => {

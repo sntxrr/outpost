@@ -25,6 +25,8 @@ export interface MailActionRequest {
   view?: MailView;
   /** Active Mail View ID when acting from inside a Mail View. */
   mailViewID?: string;
+  /** Inside a Mail View: whether the moved rows stay in it (mailViewKeepsMovedRows). */
+  staysInMailView?: boolean;
   destinationFolderID?: string;
 }
 
@@ -76,11 +78,15 @@ export function useMailAction(userID: string) {
           : undefined;
       const movesToTrashOrSpam =
         req.action === 'move' && (destFolder?.role === 'trash' || destFolder?.role === 'spam');
-      const keepInActiveList =
-        (req.action === 'archive' ||
-          req.action === 'move_to_inbox' ||
-          (req.action === 'move' && !movesToTrashOrSpam)) &&
-        (req.view === 'all_mail' || req.view === 'flagged' || Boolean(req.mailViewID));
+      // Mail Views show Inbox mail (plus a Rule-backed view's own folder), so
+      // there the caller says whether the rows stay; All Mail and Starred keep
+      // every row that isn't trashed or marked spam.
+      const keepInActiveList = req.mailViewID
+        ? Boolean(req.staysInMailView)
+        : (req.action === 'archive' ||
+            req.action === 'move_to_inbox' ||
+            (req.action === 'move' && !movesToTrashOrSpam)) &&
+          (req.view === 'all_mail' || req.view === 'flagged');
       if (keepInActiveList) {
         return;
       }
@@ -89,7 +95,8 @@ export function useMailAction(userID: string) {
         req.action === 'trash' ||
         req.action === 'spam' ||
         req.action === 'delete' ||
-        movesToTrashOrSpam;
+        movesToTrashOrSpam ||
+        Boolean(req.mailViewID);
       for (const queryKey of [
         ['mail', userID, 'conversations'] as const,
         ['mail', userID, 'messages'] as const,

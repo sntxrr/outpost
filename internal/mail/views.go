@@ -32,7 +32,7 @@ type MailViewResource struct {
 	Hidden              bool   `json:"hidden" doc:"True when a Built-in Mail View is hidden via the mail_hidden_views preference."`
 	SupportsOverrides   bool   `json:"supports_overrides" doc:"True when manual_add and manual_remove overrides are supported on this view."`
 	UnreadMessages      int64  `json:"unread_messages" doc:"Live unread message count in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder)."`
-	UnreadConversations int64  `json:"unread_conversations" doc:"Live distinct unread active conversation count in this view."`
+	UnreadConversations int64  `json:"unread_conversations" doc:"Live count of distinct unread conversations in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder)."`
 }
 
 // MailViewListResponse is returned by GET /api/v1/mail/views.
@@ -891,6 +891,10 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 		// only, so their rows never offer it.
 		if len(threadIDs) > 0 && isRuleView {
 			ruleRow, rerr := requireRuleTx(ctx, q, workspaceID, viewID)
+			if errors.Is(rerr, ErrRuleNotFound) {
+				// The rule was deleted after the view was resolved.
+				return ErrMailViewNotFound
+			}
 			if rerr != nil {
 				return rerr
 			}
@@ -907,6 +911,7 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 				}
 				for _, tr := range triageRows {
 					if tr.FolderRole != RoleInbox &&
+						tr.MailMessage.IsDraft == 0 &&
 						viewScope.shows(tr.MailMessage.FolderID, tr.FolderRole) &&
 						sc.holds(tr.MailMessage, tr.FolderRole) &&
 						moveSourceAllowed(ActionMoveToInbox, tr.FolderRole) {
@@ -1046,6 +1051,7 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 			}
 		}
 
+		conversationInView := false
 		for _, tid := range params.ConversationIDs {
 			resolvedTID, err := resolveThreadIDForOverrideTx(ctx, q, workspaceID, tid)
 			if err != nil {
@@ -1062,6 +1068,7 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 			if len(rows) == 0 {
 				continue
 			}
+			conversationInView = true
 			switch params.Action {
 			case MailViewOverrideAdd:
 				// Grouped Add targets the newest active eligible message in the thread.
@@ -1079,6 +1086,15 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 					addTarget(r.MailMessage)
 				}
 			}
+		}
+		// A conversation with no message the view can show (all of it archived
+		// or filed in another folder) cannot be changed here. Refuse it rather
+		// than answer success for a change that did nothing.
+		if len(params.ConversationIDs) > 0 && !conversationInView && len(params.MessageIDs) == 0 {
+			if isRuleView {
+				return fmt.Errorf("%w: only conversations in Inbox or in the folder this rule files mail into can be modified in its Mail View", ErrInvalidMailView)
+			}
+			return fmt.Errorf("%w: only conversations in Inbox can be modified in built-in Mail Views", ErrInvalidMailView)
 		}
 
 		type keyRef struct {

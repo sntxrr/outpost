@@ -12903,7 +12903,7 @@
             "type": "boolean"
           },
           "unread_conversations": {
-            "description": "Live distinct unread active conversation count in this view.",
+            "description": "Live count of distinct unread conversations in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder).",
             "format": "int64",
             "type": "integer"
           },
@@ -60997,7 +60997,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List keyset-paginated active conversations in a Mail View with optional All Mail filter chips",
+        "summary": "List keyset-paginated conversations in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips",
         "tags": [
           "Mail"
         ]
@@ -61214,7 +61214,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List keyset-paginated active messages in a Mail View with optional All Mail filter chips",
+        "summary": "List keyset-paginated messages in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips",
         "tags": [
           "Mail"
         ]

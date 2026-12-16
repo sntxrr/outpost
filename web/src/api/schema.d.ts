@@ -3941,7 +3941,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List keyset-paginated active conversations in a Mail View with optional All Mail filter chips */
+        /** List keyset-paginated conversations in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips */
         get: operations["listMailViewConversations"];
         put?: never;
         post?: never;
@@ -3958,7 +3958,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List keyset-paginated active messages in a Mail View with optional All Mail filter chips */
+        /** List keyset-paginated messages in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips */
         get: operations["listMailViewMessages"];
         put?: never;
         post?: never;
@@ -10819,7 +10819,7 @@ export interface components {
             supports_overrides: boolean;
             /**
              * Format: int64
-             * @description Live distinct unread active conversation count in this view.
+             * @description Live count of distinct unread conversations in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder).
              */
             unread_conversations: number;
             /**

@@ -665,6 +665,9 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 			fields.conditionsJSON != current.ConditionsJson ||
 			fields.stopProcessing != current.StopProcessing
 		viewDisplayChanged := effectiveRuleViewName(fields.viewName, fields.name) != effectiveRuleViewName(current.ViewName, current.Name)
+		// The rule's actions decide which folders its view shows besides
+		// Inbox, so changing them changes the view's rows and unread count.
+		viewScopeChanged := fields.actionsJSON != current.ActionsJson
 		enabledChanged := fields.enabled != current.Enabled
 		turnedViewOn := !currentShowAsView && fields.showAsView
 		turnedViewOff := currentShowAsView && !fields.showAsView
@@ -702,7 +705,7 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 				}
 				wakeBackjob = true
 			}
-			if enabledChanged || turnedViewOn || viewDisplayChanged || matchingFieldsChanged {
+			if enabledChanged || turnedViewOn || viewDisplayChanged || matchingFieldsChanged || viewScopeChanged {
 				op := wsync.OpUpsert
 				if !fields.enabled {
 					op = wsync.OpDelete

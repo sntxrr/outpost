@@ -108,7 +108,7 @@ func registerViewRoutes(deps RouteDeps) {
 		"listMailViewMessages",
 		http.MethodGet,
 		mailViewsPath+"/{id}/messages",
-		"List keyset-paginated active messages in a Mail View with optional All Mail filter chips",
+		"List keyset-paginated messages in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips",
 	), func(ctx context.Context, in *listMailViewMessagesInput) (*listMailViewMessagesOutput, error) {
 		svc, principal, err := requireMailService(ctx, deps)
 		if err != nil {
@@ -133,7 +133,7 @@ func registerViewRoutes(deps RouteDeps) {
 		"listMailViewConversations",
 		http.MethodGet,
 		mailViewsPath+"/{id}/conversations",
-		"List keyset-paginated active conversations in a Mail View with optional All Mail filter chips",
+		"List keyset-paginated conversations in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips",
 	), func(ctx context.Context, in *listMailViewConversationsInput) (*listMailViewConversationsOutput, error) {
 		svc, principal, err := requireMailService(ctx, deps)
 		if err != nil {

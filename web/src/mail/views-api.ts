@@ -116,10 +116,10 @@ export function mailViewKeepsMovedRows(
   ruleActions: readonly MailViewRuleAction[] | undefined,
 ): boolean {
   if (action === 'move_to_inbox') return true;
+  if (action === 'move' && destination?.role === 'inbox') return true;
   if (!viewID.startsWith('mrl_') || !ruleActions) return false;
   if (action === 'archive') return ruleActions.some((a) => a.type === 'archive');
   if (action !== 'move' || !destination) return false;
-  if (destination.role === 'inbox') return true;
   if (destination.role === 'trash' || destination.role === 'spam' || destination.role === 'drafts') return false;
   return ruleActions.some(
     (a) =>

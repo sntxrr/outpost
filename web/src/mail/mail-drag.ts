@@ -89,7 +89,9 @@ export function evaluateMailViewDrop(
   const scopeRole = ctx.fromSearch
     ? undefined
     : ctx.fromFolderRole ??
-      (ctx.fromUnifiedView === 'drafts' || ctx.fromUnifiedView === 'sent' ? ctx.fromUnifiedView : undefined);
+      (ctx.fromUnifiedView === 'drafts' || ctx.fromUnifiedView === 'sent' || ctx.fromUnifiedView === 'snoozed'
+        ? ctx.fromUnifiedView
+        : undefined);
   const ineligible = ctx.rows.some(
     (row) => row.id.startsWith('drf_') || !isFolderRoleEligibleForMailViews(row.folderRole ?? scopeRole),
   );

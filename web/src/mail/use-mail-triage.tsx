@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useRef, useState, type DragEvent } from 'react';
 import type { SelectionController } from '../components/selection';
 import { closeToast, showToast } from '../components/ui/toast';
-import { mailRulesKey, type MailFolder, type MailMessageDetail, type MailRule } from './api';
+import { useMailRules, type MailFolder, type MailMessageDetail } from './api';
 import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import {
@@ -93,6 +93,9 @@ export function useMailTriage({
   const actions = useMemo(() => availableActions(actionScopeRole), [actionScopeRole]);
 
   const mailAction = useMailAction(userID);
+  // A Rule-backed view keeps rows moved into the folder its rule files mail
+  // into, so its rule's actions decide whether moved rows stay on screen.
+  const mailRules = useMailRules(userID, selection.kind === 'mail_view' && selection.id.startsWith('mrl_'));
   const applyViewOverride = useApplyMailViewOverride(userID);
   const undoViewOverride = useUndoMailViewOverride(userID);
   const queryClient = useQueryClient();
@@ -291,18 +294,20 @@ export function useMailTriage({
     const ids = rows.map((row) => row.id);
     const before = undoPoint(ids);
     const destination = action === 'move' ? folders.find((f) => f.id === destinationFolderID) : undefined;
+    const staysInMailView =
+      selection.kind === 'mail_view' &&
+      mailViewKeepsMovedRows(
+        selection.id,
+        action,
+        destination,
+        mailRules.data?.find((r) => r.id === selection.id)?.actions,
+      );
     const staysInMixedList =
       !searchActive &&
       ((selection.kind === 'unified' &&
         (selection.id === 'all_mail' || selection.id === 'flagged') &&
         action === 'move_to_inbox') ||
-        (selection.kind === 'mail_view' &&
-          mailViewKeepsMovedRows(
-            selection.id,
-            action,
-            destination,
-            queryClient.getQueryData<MailRule[]>(mailRulesKey(userID))?.find((r) => r.id === selection.id)?.actions,
-          )));
+        staysInMailView);
     if (movingActions.has(action)) {
       if (staysInMixedList) {
         if (selecting) rowSelection.clear();
@@ -322,6 +327,7 @@ export function useMailTriage({
             : undefined
         : undefined,
       mailViewID: !searchActive && selection.kind === 'mail_view' ? selection.id : undefined,
+      staysInMailView,
       destinationFolderID,
     }).then((result) => {
       if (action === 'delete' || !movingActions.has(action)) return;

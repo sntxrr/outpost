@@ -269,4 +269,14 @@ describe('evaluateMailViewDrop', () => {
       });
     }
   });
+
+  it('refuses conversation rows dragged from the unified Snoozed view, which carry no folder role', () => {
+    const ctx: MailDragContext = {
+      rows: [makeRow({ id: 'thr_1', folderRole: undefined })],
+      fromUnifiedView: 'snoozed',
+      fromSearch: false,
+      allowedActions: availableActions('snoozed'),
+    };
+    expect(evaluateMailViewDrop(ctx, newslettersView)).toMatchObject({ status: 'invalid', reason: 'ineligible-view' });
+  });
 });
