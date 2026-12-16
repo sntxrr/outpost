@@ -63971,6 +63971,12 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Outpost-Latest-Seq": {
+                "schema": {
+                  "description": "Latest workspace_changes sequence number visible in this preferences snapshot.",
+                  "type": "string"
+                }
               }
             }
           },
@@ -64035,6 +64041,12 @@
             "headers": {
               "ETag": {
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Outpost-Latest-Seq": {
+                "schema": {
+                  "description": "Latest workspace_changes sequence number visible in this preferences snapshot.",
                   "type": "string"
                 }
               }
@@ -64133,6 +64145,12 @@
             "headers": {
               "ETag": {
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Outpost-Latest-Seq": {
+                "schema": {
+                  "description": "Latest workspace_changes sequence number visible in this preferences snapshot.",
                   "type": "string"
                 }
               }

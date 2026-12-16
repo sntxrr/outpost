@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { EventSourceMessage } from 'eventsource-parser/stream';
+import { preferencesQuery } from '../api/queries';
 import { mailAccountsKey } from '../mail/accounts-query';
 import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
 import { applyMailFollowUpCounts, invalidateFollowUpQueries } from '../mail/follow-ups-api';
@@ -15,7 +16,7 @@ import { notificationDismissalsQueryKey, requestOSSweep } from '../notifications
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
 import { hasFlaggedEventDeletedNotices } from '../tasks/api/cache';
-import { getDriveQuerySeq, subscribeDriveQuerySeq } from './drive-seq';
+import { getQuerySeq, subscribeQuerySeq } from '../api/query-seq';
 import {
   connectEvents,
   startEventStream,
@@ -51,6 +52,7 @@ export interface PillarEventContext {
   queueTasksRefresh: () => void;
   queueEventDeletedNoticesRefresh: () => void;
   queueEventDeletedNoticesIfFlagged: () => void;
+  queuePreferencesRefresh: () => void;
   invalidateStorageUsage: () => void;
   notifyNoteRefresh: (signal: NoteRefreshSignal) => void;
 }
@@ -198,6 +200,13 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
       void context.queryClient.invalidateQueries({ queryKey: ['tags'] });
       requestOSSweep(context.userID, ['task']);
     },
+    settings(eventName, payload, context) {
+      if (eventName === 'item.changed' && payload.resource_type === 'preferences') {
+        context.queuePreferencesRefresh();
+        return;
+      }
+      void context.queryClient.invalidateQueries({ queryKey: ['settings'] });
+    },
   };
 }
 
@@ -332,11 +341,22 @@ export function createWorkspaceEventDispatcher(
     });
     const tasks = coalescedRefresher(queryClient, ['tasks'], { preservePagination: true });
     const eventDeletedNotices = coalescedRefresher(queryClient, ['task-event-deleted-notices', userID]);
+    const preferencesKey = preferencesQuery(userID).queryKey;
+    const preferences = coalescedRefresher(queryClient, preferencesKey);
     // Reconciliation and folder operations can emit batches of item changes.
     const storageUsage = coalescedRefresher(queryClient, storageUsageKey(userID), { delayMs: storageUsageRefreshDelayMs });
     let searchRefresh: ReturnType<typeof setTimeout> | undefined;
-    let initialOpenDriveSeq: bigint | undefined;
+    let initialOpenSeq: bigint | undefined;
     let active = true;
+
+    function isPreferencesQueryKey(queryKey: readonly unknown[]) {
+      return (
+        queryKey.length === preferencesKey.length
+        && queryKey[0] === preferencesKey[0]
+        && queryKey[1] === preferencesKey[1]
+        && queryKey[2] === preferencesKey[2]
+      );
+    }
 
     function triggerDriveInitialCatchUp() {
       drive.queue();
@@ -344,48 +364,70 @@ export function createWorkspaceEventDispatcher(
       void queryClient.invalidateQueries({ queryKey: ['drive', 'preview-version-check'] });
     }
 
-    // Catches Drive queries that were still in-flight when the initial SSE
-    // stream opened and resolved with an older Workspace sequence snapshot.
-    const unsubDriveSeq = subscribeDriveQuerySeq(queryClient, (queryKey, observedSeq) => {
-      if (!active || initialOpenDriveSeq === undefined) return;
-      if (queryKey[0] !== 'drive' || queryKey[1] !== userID) return;
-      if (observedSeq >= initialOpenDriveSeq) return;
-      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-      if (query && query.getObserversCount() === 0) {
-        void queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
-      } else {
-        triggerDriveInitialCatchUp();
+    // Catches Drive and preferences queries that were still in-flight when the
+    // initial SSE stream opened and resolved with an older Workspace sequence snapshot.
+    const unsubQuerySeq = subscribeQuerySeq(queryClient, (queryKey, observedSeq) => {
+      if (!active || initialOpenSeq === undefined) return;
+      if (observedSeq >= initialOpenSeq) return;
+      if (queryKey[0] === 'drive' && queryKey[1] === userID) {
+        const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+        if (query && query.getObserversCount() === 0) {
+          void queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
+        } else {
+          triggerDriveInitialCatchUp();
+        }
+        return;
+      }
+      if (isPreferencesQueryKey(queryKey)) {
+        const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+        if (query && query.getObserversCount() === 0) {
+          void queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
+        } else {
+          preferences.queue();
+        }
       }
     });
 
-    function catchUpDriveOnInitialOpen(latestSeq: bigint) {
-      initialOpenDriveSeq = latestSeq;
-      let hasStaleActive = false;
-      const staleInactiveHashes = new Set<string>();
+    function catchUpOnInitialOpen(latestSeq: bigint) {
+      initialOpenSeq = latestSeq;
+      let hasStaleActiveDrive = false;
+      const staleInactiveDriveHashes = new Set<string>();
       for (const query of queryClient.getQueryCache().findAll({ queryKey: ['drive', userID] })) {
-        const observedSeq = getDriveQuerySeq(queryClient, query.queryHash);
+        const observedSeq = getQuerySeq(queryClient, query.queryHash);
         if (observedSeq === undefined || observedSeq >= latestSeq) continue;
         if (query.getObserversCount() > 0) {
-          hasStaleActive = true;
+          hasStaleActiveDrive = true;
           break;
         }
-        staleInactiveHashes.add(query.queryHash);
+        staleInactiveDriveHashes.add(query.queryHash);
       }
-      if (hasStaleActive) {
+      if (hasStaleActiveDrive) {
         triggerDriveInitialCatchUp();
-      } else if (staleInactiveHashes.size > 0) {
+      } else if (staleInactiveDriveHashes.size > 0) {
         void queryClient.invalidateQueries({
           queryKey: ['drive', userID],
           refetchType: 'none',
-          predicate: (query) => staleInactiveHashes.has(query.queryHash),
+          predicate: (query) => staleInactiveDriveHashes.has(query.queryHash),
         });
+      }
+
+      const prefQuery = queryClient.getQueryCache().find({ queryKey: preferencesKey, exact: true });
+      if (prefQuery) {
+        const observedSeq = getQuerySeq(queryClient, prefQuery.queryHash);
+        if (observedSeq !== undefined && observedSeq < latestSeq) {
+          if (prefQuery.getObserversCount() > 0) {
+            preferences.queue();
+          } else {
+            void queryClient.invalidateQueries({ queryKey: preferencesKey, exact: true, refetchType: 'none' });
+          }
+        }
       }
     }
 
     function cleanupResources() {
       active = false;
-      initialOpenDriveSeq = undefined;
-      unsubDriveSeq();
+      initialOpenSeq = undefined;
+      unsubQuerySeq();
       clearTimeout(searchRefresh);
       searchRefresh = undefined;
       birthdays.stop();
@@ -394,6 +436,7 @@ export function createWorkspaceEventDispatcher(
       mailAccounts.stop();
       tasks.stop();
       eventDeletedNotices.stop();
+      preferences.stop();
       storageUsage.stop();
     }
 
@@ -403,6 +446,7 @@ export function createWorkspaceEventDispatcher(
       mail.queue();
       tasks.queue();
       eventDeletedNotices.queue();
+      preferences.queue();
       storageUsage.queue();
       void queryClient.invalidateQueries({
         refetchType: 'active',
@@ -412,6 +456,7 @@ export function createWorkspaceEventDispatcher(
           && queryKey[0] !== 'mail'
           && queryKey[0] !== 'tasks'
           && queryKey[0] !== 'task-event-deleted-notices'
+          && !isPreferencesQueryKey(queryKey)
           && queryKey[0] !== 'storage-usage',
       });
       requestOSSweep(userID);
@@ -430,6 +475,7 @@ export function createWorkspaceEventDispatcher(
       queueTasksRefresh: tasks.queue,
       queueEventDeletedNoticesRefresh: eventDeletedNotices.queue,
       queueEventDeletedNoticesIfFlagged,
+      queuePreferencesRefresh: preferences.queue,
       invalidateStorageUsage: storageUsage.queue,
       notifyNoteRefresh,
     };
@@ -531,7 +577,7 @@ export function createWorkspaceEventDispatcher(
       if (!active) return;
       switch (event) {
         case 'resync.required':
-          initialOpenDriveSeq = undefined;
+          initialOpenSeq = undefined;
           refreshAll();
           notifyNoteRefresh({ reconnect: true });
           break;
@@ -556,25 +602,26 @@ export function createWorkspaceEventDispatcher(
       status(next) {
         if (!active) return;
         if (next !== 'connected') {
-          initialOpenDriveSeq = undefined;
+          initialOpenSeq = undefined;
         }
         setStatus(next);
       },
       opened(reconnected, info?: EventStreamOpenInfo) {
         if (!active) return;
         if (reconnected) {
-          initialOpenDriveSeq = undefined;
+          initialOpenSeq = undefined;
           refreshAll();
         } else {
-          // Only refetch Drive on initial open if a query observed an older
-          // Workspace change sequence than the newly registered SSE stream.
-          // If the stream omitted X-Outpost-Latest-Seq (degraded server or
-          // header-stripping proxy), fall back to queueIfStarted so changes in
-          // the startup window are never missed.
+          // Only refetch Drive and preferences on initial open if a query
+          // observed an older Workspace change sequence than the newly
+          // registered SSE stream. If the stream omitted X-Outpost-Latest-Seq
+          // (degraded server or header-stripping proxy), fall back to
+          // queueIfStarted so changes in the startup window are never missed.
           if (info?.latestSeq !== undefined) {
-            catchUpDriveOnInitialOpen(info.latestSeq);
+            catchUpOnInitialOpen(info.latestSeq);
           } else {
             drive.queueIfStarted();
+            preferences.queueIfStarted();
           }
           // A query that already started may have missed a change before the stream opened.
           birthdays.queueIfStarted();

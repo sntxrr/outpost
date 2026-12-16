@@ -2,9 +2,11 @@ package app_test
 
 import (
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/tumbleweedlabs/outpost/internal/settings"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 func TestMailPreferencesHTTP(t *testing.T) {
@@ -290,5 +292,41 @@ func TestMailPreferencesHTTP(t *testing.T) {
 	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
 	if got := getPrefs(f.bobCookie).MailStartupAccountID; got != "" {
 		t.Fatalf("Bob saved Alice's Mail Account ID: %q", got)
+	}
+}
+
+func TestPreferencesLatestSeqHeader(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+	const path = "/api/v1/me/preferences"
+
+	parseSeq := func(resp *http.Response) int64 {
+		t.Helper()
+		raw := resp.Header.Get(wsync.HeaderLatestSeq)
+		seq, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("%s = %q (%v)", wsync.HeaderLatestSeq, raw, err)
+		}
+		return seq
+	}
+
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, path, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	seqBefore := parseSeq(resp)
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, path, map[string]any{
+		"mode": "dark",
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	seqAfterPatch := parseSeq(resp)
+	if seqAfterPatch <= seqBefore {
+		t.Fatalf("PATCH %s = %d, want > %d", wsync.HeaderLatestSeq, seqAfterPatch, seqBefore)
+	}
+
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, path, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	seqAfterGet := parseSeq(resp)
+	if seqAfterGet != seqAfterPatch {
+		t.Fatalf("GET %s = %d, want %d", wsync.HeaderLatestSeq, seqAfterGet, seqAfterPatch)
 	}
 }

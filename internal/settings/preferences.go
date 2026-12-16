@@ -90,6 +90,7 @@ type Preferences struct {
 	Shortcuts                           map[string]string          `json:"shortcuts"`
 	ETag                                string                     `json:"etag"`
 	UpdatedAt                           *time.Time                 `json:"updated_at,omitempty"`
+	LatestSeq                           int64                      `json:"-"`
 }
 
 type PreferencePatch struct {
@@ -314,7 +315,20 @@ func preferenceETag(revision int64) string {
 }
 
 func (s *Service) Preferences(ctx context.Context, workspaceID string) (Preferences, error) {
-	prefs, _, err := readPreferences(ctx, s.store.Queries(), workspaceID)
+	var prefs Preferences
+	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		prefs, _, err = readPreferences(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
+		latestSeq, err := wsync.LatestSeqTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
+		prefs.LatestSeq = latestSeq
+		return nil
+	})
 	return prefs, err
 }
 
@@ -748,7 +762,11 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 			WorkspaceID: p.WorkspaceID, Pillar: "settings", ResourceType: "preferences", ResourceID: p.UserID,
 			Op: wsync.OpUpsert, ETag: prefs.ETag,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		prefs.LatestSeq = change.Seq
+		return nil
 	})
 	if err == nil && s.onWorkspaceChange != nil {
 		s.onWorkspaceChange(change)
