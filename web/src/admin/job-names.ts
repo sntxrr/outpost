@@ -20,6 +20,7 @@ const JOB_NAMES: Record<string, string> = {
   'mail.cleanup_draft': 'Remove a sent draft',
   'mail.delete_messages': 'Delete messages',
   'mail.move_messages': 'Move messages',
+  'mail.reconcile_purchases': 'Update Purchases mail view',
   'mail.run_rule': 'Run a mail rule',
   'mail.send': 'Send an email',
   'mail.store_flags': 'Update read and flagged marks',

@@ -52,6 +52,11 @@ type Mailer interface {
 	Send(ctx context.Context, msg mailer.Message) (mailer.SendResult, error)
 }
 
+// PreferencesChangedHook runs inside UpdatePreferences's SQLite write
+// transaction right after preferences are saved, allowing downstream pillars
+// (such as Mail) to enqueue deduped background reconciliation jobs atomically.
+type PreferencesChangedHook func(ctx context.Context, q *sqlcgen.Queries, workspaceID string, prev, next Preferences) error
+
 // Options configures the Instance operational settings Service.
 type Options struct {
 	Store                   *db.Store
@@ -66,6 +71,7 @@ type Options struct {
 	Logger                  *slog.Logger
 	AuthorizeMutation         httpx.AuthorizeMutationFunc
 	OnWorkspaceChange         func(wsync.Change)
+	OnPreferencesChanged      PreferencesChangedHook
 	OnMCPPolicyChanged        func()
 	OnMCPDisabled             func()
 	OnMCPAccessTokensDisabled func()
@@ -87,6 +93,8 @@ type Service struct {
 	logger                    *slog.Logger
 	authorize                 httpx.AuthorizeMutationFunc
 	onWorkspaceChange         func(wsync.Change)
+	onPreferencesChangedMu    sync.RWMutex
+	onPreferencesChanged      []PreferencesChangedHook
 	onMCPPolicyChanged        func()
 	onMCPDisabled             func()
 	onMCPAccessTokensDisabled func()
@@ -122,7 +130,7 @@ func NewService(opts Options) (*Service, error) {
 		}
 		cfgFn = func() *config.Config { return defCfg }
 	}
-	return &Service{
+	svc := &Service{
 		store:                   opts.Store,
 		crypto:                  opts.Crypto,
 		drive:                   opts.Drive,
@@ -139,7 +147,33 @@ func NewService(opts Options) (*Service, error) {
 		onMCPDisabled:             opts.OnMCPDisabled,
 		onMCPAccessTokensDisabled: opts.OnMCPAccessTokensDisabled,
 		mailer:                    opts.Mailer,
-	}, nil
+	}
+	if opts.OnPreferencesChanged != nil {
+		svc.onPreferencesChanged = []PreferencesChangedHook{opts.OnPreferencesChanged}
+	}
+	return svc, nil
+}
+
+// RegisterOnPreferencesChanged appends a transactional hook invoked inside
+// UpdatePreferences's SQLite write transaction after preferences are saved.
+func (s *Service) RegisterOnPreferencesChanged(hook PreferencesChangedHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.onPreferencesChangedMu.Lock()
+	s.onPreferencesChanged = append(s.onPreferencesChanged, hook)
+	s.onPreferencesChangedMu.Unlock()
+}
+
+func (s *Service) preferencesChangedHooks() []PreferencesChangedHook {
+	s.onPreferencesChangedMu.RLock()
+	defer s.onPreferencesChangedMu.RUnlock()
+	if len(s.onPreferencesChanged) == 0 {
+		return nil
+	}
+	hooks := make([]PreferencesChangedHook, len(s.onPreferencesChanged))
+	copy(hooks, s.onPreferencesChanged)
+	return hooks
 }
 
 // WithOperationalSettingsLock runs fn while holding the single Instance

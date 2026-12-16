@@ -74,6 +74,7 @@ type Preferences struct {
 	MailInviteCalendarID                string                     `json:"mail_invite_calendar_id,omitempty" doc:"Last Calendar chosen when answering an email invitation."`
 	MailStartupAccountID                string                     `json:"mail_startup_account_id,omitempty" doc:"Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes."`
 	MailHiddenViews                     []string                   `json:"mail_hidden_views" nullable:"false" doc:"Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases)."`
+	MailPurchasesIncludeShipping        bool                       `json:"mail_purchases_include_shipping" doc:"Include shipping and delivery updates in the Purchases built-in Mail View (when false, pure shipping updates route to Notifications)."`
 	TasksAutoArchive                    string                     `json:"tasks_auto_archive" enum:"1w,2w,1m,never" doc:"Auto-archive finished tasks in Done after this duration, or never."`
 	TasksDefaultTimedReminder           string                     `json:"tasks_default_timed_reminder" enum:"none,at_time,5m,15m,30m,60m,1d" doc:"Default reminder for new tasks with a due time."`
 	TasksDefaultDateReminder            string                     `json:"tasks_default_date_reminder" enum:"none,on_day,day_before" doc:"Default reminder for new date-only tasks."`
@@ -138,6 +139,7 @@ type PreferencePatch struct {
 	MailInviteCalendarID                *string                     `json:"mail_invite_calendar_id,omitempty" maxLength:"64" doc:"Calendar ID for email invitations. An empty string clears the saved choice."`
 	MailStartupAccountID                *string                     `json:"mail_startup_account_id,omitempty" maxLength:"64" doc:"Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes."`
 	MailHiddenViews                     []string                    `json:"mail_hidden_views,omitempty" nullable:"false" maxItems:"10" doc:"Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views."`
+	MailPurchasesIncludeShipping        *bool                       `json:"mail_purchases_include_shipping,omitempty" doc:"Include shipping and delivery updates in the Purchases built-in Mail View."`
 	TasksAutoArchive                    *string                     `json:"tasks_auto_archive,omitempty" enum:"1w,2w,1m,never"`
 	TasksDefaultTimedReminder           *string                     `json:"tasks_default_timed_reminder,omitempty" enum:"none,at_time,5m,15m,30m,60m,1d"`
 	TasksDefaultDateReminder            *string                     `json:"tasks_default_date_reminder,omitempty" enum:"none,on_day,day_before"`
@@ -186,8 +188,9 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 		MailInlineImageSize:         "large",
 		MailSendChecksEnabled:       true,
 		MailSuggestFollowUp:         true,
-		MailBadgeMode:               "dot",
-		MailHiddenViews:             []string{},
+		MailBadgeMode:                "dot",
+		MailHiddenViews:              []string{},
+		MailPurchasesIncludeShipping: true,
 		TasksAutoArchive:            "2w",
 		TasksDefaultTimedReminder:   "at_time",
 		TasksDefaultDateReminder:    "none",
@@ -351,6 +354,7 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 		if ifMatch != "" && !matchesPreferences(ifMatch, prefs.ETag) {
 			return &PreferenceConflict{ETag: prefs.ETag, UpdatedAt: prefs.UpdatedAt}
 		}
+		prevPrefs := prefs
 		prevBirthdaysEnabled := prefs.CalendarBirthdaysEnabled
 		prevBirthdaysDAVExposed := prefs.CalendarBirthdaysDAVExposed
 		prevTasksEnabled := prefs.CalendarTasksEnabled
@@ -604,6 +608,9 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 			}
 			prefs.MailHiddenViews = hidden
 		}
+		if patch.MailPurchasesIncludeShipping != nil {
+			prefs.MailPurchasesIncludeShipping = *patch.MailPurchasesIncludeShipping
+		}
 		if patch.TasksAutoArchive != nil {
 			switch *patch.TasksAutoArchive {
 			case "1w", "2w", "1m", "never":
@@ -729,6 +736,11 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 		}
 		if prefs.CalendarTasksEnabled != prevTasksEnabled || prefs.CalendarTasksDAVExposed != prevTasksDAVExposed || prefs.CalendarTimezone != prevCalendarTimezone {
 			if _, err := virtualdav.RotateEpochTx(ctx, q, p.WorkspaceID, virtualdav.KindTasks, nowStr); err != nil {
+				return err
+			}
+		}
+		for _, hook := range s.preferencesChangedHooks() {
+			if err := hook(ctx, q, p.WorkspaceID, prevPrefs, prefs); err != nil {
 				return err
 			}
 		}

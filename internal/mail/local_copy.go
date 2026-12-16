@@ -121,7 +121,7 @@ func headersOnlyParts(bs imap.BodyStructure) (attachments []MailAttachmentMeta, 
 		attachments = append(attachments, MailAttachmentMeta{
 			ID:          attID,
 			PartID:      strconv.Itoa(i + 1),
-			Filename:    leaf.Filename(),
+			Filename:    bodyStructurePartFilename(leaf),
 			ContentType: ct,
 			SizeBytes:   size,
 			ContentID:   trimAngleBrackets(leaf.ID),
@@ -526,6 +526,43 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 			if atts == nil {
 				atts = []MailAttachmentMeta{}
 			}
+			var existingFrom, existingSubject, existingListID, existingListUnsub, existingBodyStruct string
+			if existing, gerr := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
+				WorkspaceID: workspaceID,
+				ID:          it.body.messageID,
+			}); gerr == nil {
+				existingFrom = existing.FromAddress
+				existingSubject = existing.Subject
+				existingListID = existing.ListID
+				existingListUnsub = existing.ListUnsubscribe
+				existingBodyStruct = existing.BodyStructureJson
+			}
+			scoreFrom := existingFrom
+			if len(it.parsed.From) > 0 && strings.TrimSpace(it.parsed.From[0].Address) != "" {
+				scoreFrom = it.parsed.From[0].Address
+			}
+			scoreSubject := it.parsed.Subject
+			if scoreSubject == "" {
+				scoreSubject = existingSubject
+			}
+			scoreListID := it.parsed.ListID
+			if scoreListID == "" {
+				scoreListID = existingListID
+			}
+			scoreListUnsub := it.parsed.ListUnsubscribe
+			if scoreListUnsub == "" {
+				scoreListUnsub = existingListUnsub
+			}
+			purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+				FromAddress:       scoreFrom,
+				Subject:           scoreSubject,
+				TextBody:          it.parsed.TextBody,
+				ListID:            scoreListID,
+				ListUnsubscribe:   scoreListUnsub,
+				Attachments:       atts,
+				BodyStructureJSON: existingBodyStruct,
+				Schema:            it.parsed.PurchaseSchema,
+			})
 			n, err := q.SetMailMessageBody(ctx, sqlcgen.SetMailMessageBodyParams{
 				Snippet:               it.parsed.Snippet,
 				TextBody:              it.parsed.TextBody,
@@ -543,6 +580,9 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 				ListKey:               it.listKey,
 				AutoSubmittedKind:     normalizeAutoSubmittedKind(it.parsed.AutoSubmittedKind),
 				HasCalendarInvite:     boolToInt64(it.parsed.HasCalendarInvite),
+				PurchaseBaseScore:     int64(purchaseRes.PurchaseBaseScore),
+				ShippingBaseScore:     int64(purchaseRes.ShippingBaseScore),
+				PurchaseKind:          purchaseRes.PurchaseKind,
 				UpdatedAt:             nowStr,
 				WorkspaceID:           workspaceID,
 				ID:                    it.body.messageID,

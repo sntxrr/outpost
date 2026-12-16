@@ -64,10 +64,11 @@ type ListViewConversationsParams struct {
 
 // ApplyViewOverrideParams applies a manual override to messages or conversations in one Mail View.
 type ApplyViewOverrideParams struct {
-	ViewID          string
-	Action          string
-	MessageIDs      []string
-	ConversationIDs []string
+	ViewID              string
+	Action              string
+	MessageIDs          []string
+	ConversationIDs     []string
+	SkipLearningSenders []string
 }
 
 // MailViewOverridePreviousState captures the prior override state of one
@@ -79,13 +80,22 @@ type MailViewOverridePreviousState struct {
 	PreviousOverride string `json:"previous_override" enum:",manual_add,manual_remove" doc:"Override stored before this action (empty when automatic classification applied)."`
 }
 
+// MailPurchaseSenderFeedbackPreviousState captures the prior exact-sender
+// Purchases learning bias level so Undo can restore both bias_level and
+// auto memberships cleanly.
+type MailPurchaseSenderFeedbackPreviousState struct {
+	SenderAddress     string `json:"sender_address" maxLength:"320" doc:"Normalized exact sender email address whose Purchases learning bias changed."`
+	PreviousBiasLevel int    `json:"previous_bias_level" minimum:"-2" maximum:"2" doc:"Bias level (-2..+2, 0 for neutral) stored before this action."`
+}
+
 // MailViewOverrideResult is returned by POST /api/v1/mail/views/{id}/overrides
 // and POST /api/v1/mail/views/{id}/overrides/undo.
 type MailViewOverrideResult struct {
-	ViewID     string                          `json:"view_id" doc:"Mail View identifier that was updated."`
-	Action     string                          `json:"action" enum:"manual_add,manual_remove,clear,undo" doc:"Applied override action."`
-	MessageIDs []string                        `json:"message_ids" nullable:"false" doc:"Every active message (msg_...) whose view membership was updated."`
-	Previous   []MailViewOverridePreviousState `json:"previous" nullable:"false" doc:"Per-message previous override states for Undo."`
+	ViewID                 string                                    `json:"view_id" doc:"Mail View identifier that was updated."`
+	Action                 string                                    `json:"action" enum:"manual_add,manual_remove,clear,undo" doc:"Applied override action."`
+	MessageIDs             []string                                  `json:"message_ids" nullable:"false" doc:"Every active message (msg_...) whose view membership was updated."`
+	Previous               []MailViewOverridePreviousState           `json:"previous" nullable:"false" doc:"Per-message previous override states for Undo."`
+	SenderFeedbackPrevious []MailPurchaseSenderFeedbackPreviousState `json:"sender_feedback_previous,omitempty" doc:"Prior exact-sender Purchases learning bias levels for Undo."`
 }
 
 // UndoViewOverrideItem names one prior override state to restore via Undo.
@@ -98,8 +108,9 @@ type UndoViewOverrideItem struct {
 
 // UndoViewOverrideParams restores prior override states for one Mail View.
 type UndoViewOverrideParams struct {
-	ViewID string
-	Items  []UndoViewOverrideItem
+	ViewID         string
+	Items          []UndoViewOverrideItem
+	SenderFeedback []MailPurchaseSenderFeedbackPreviousState
 }
 
 // ensureMessageViewOverrideKey returns msg.ViewOverrideKey, computing it from
@@ -189,12 +200,35 @@ func (s *Service) classifyAndSyncMessageViewsWithRulesTx(
 	builtInExcluded := isViewExcludedFolderRole(folderRole)
 	autoSet := make(map[string]bool, len(builtInMaterializedViewIDs)+len(enabledRules))
 	if !builtInExcluded {
+		includeShipping, perr := readMailPurchasesIncludeShippingTx(ctx, q, workspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		biasLevel, ferr := getPurchaseSenderFeedbackTx(ctx, q, workspaceID, msg.FromAddress)
+		if ferr != nil {
+			return nil, ferr
+		}
+		autoPurchases, shippingToNotif := EvaluatePurchaseDecision(
+			msg.FromAddress,
+			int(msg.PurchaseBaseScore),
+			int(msg.ShippingBaseScore),
+			biasLevel,
+			includeShipping,
+		)
+		switch overrideByView[MailViewPurchases] {
+		case MailViewSourceManualAdd:
+			shippingToNotif = false
+		case MailViewSourceManualRemove:
+			autoPurchases = false
+		}
 		autoList := ClassifyBuiltInViews(BuiltInViewClassificationInput{
-			HasCalendarInvite: msg.HasCalendarInvite != 0,
-			FromAddress:       msg.FromAddress,
-			ListID:            msg.ListID,
-			ListUnsubscribe:   msg.ListUnsubscribe,
-			AutoSubmittedKind: msg.AutoSubmittedKind,
+			HasCalendarInvite:             msg.HasCalendarInvite != 0,
+			FromAddress:                   msg.FromAddress,
+			ListID:                        msg.ListID,
+			ListUnsubscribe:               msg.ListUnsubscribe,
+			AutoSubmittedKind:             msg.AutoSubmittedKind,
+			AutoMatchedPurchases:          autoPurchases,
+			ShippingRoutedToNotifications: shippingToNotif,
 		})
 		for _, vid := range autoList {
 			autoSet[vid] = true
@@ -297,6 +331,160 @@ func readHiddenMailViewsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID 
 		}
 		return hidden, nil
 	}
+}
+
+func readMailPurchasesIncludeShippingTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) (bool, error) {
+	row, err := q.GetPreferences(ctx, workspaceID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case err != nil:
+		return false, err
+	default:
+		var doc struct {
+			MailPurchasesIncludeShipping *bool `json:"mail_purchases_include_shipping"`
+		}
+		if json.Unmarshal([]byte(row.Document), &doc) == nil && doc.MailPurchasesIncludeShipping != nil {
+			return *doc.MailPurchasesIncludeShipping, nil
+		}
+		return true, nil
+	}
+}
+
+func getPurchaseSenderFeedbackTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, fromAddr string) (int, error) {
+	sender := normalizePurchaseFeedbackSender(fromAddr)
+	if sender == "" {
+		return 0, nil
+	}
+	row, err := q.GetMailPurchaseSenderFeedback(ctx, sqlcgen.GetMailPurchaseSenderFeedbackParams{
+		WorkspaceID:   workspaceID,
+		SenderAddress: sender,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int(row.BiasLevel), nil
+}
+
+// syncPurchasesAndNotificationsForMessageTx re-evaluates ONLY Purchases and
+// Notifications memberships for one active incoming message using its stored
+// base scores, includeShipping, and preloaded feedbackMap, preserving every
+// manual_add and manual_remove override in mail_view_overrides.
+func (s *Service) syncPurchasesAndNotificationsForMessageTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	workspaceID string,
+	msg sqlcgen.MailMessage,
+	includeShipping bool,
+	feedbackMap map[string]int,
+	nowStr string,
+) ([]string, error) {
+	overrideKey := ensureMessageViewOverrideKey(msg)
+	if overrideKey == "" {
+		return nil, nil
+	}
+	overrides, err := q.ListMailViewOverridesForKey(ctx, sqlcgen.ListMailViewOverridesForKeyParams{
+		WorkspaceID:     workspaceID,
+		MailAccountID:   msg.MailAccountID,
+		ViewOverrideKey: overrideKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	overrideByView := make(map[string]string, len(overrides))
+	for _, ov := range overrides {
+		overrideByView[ov.ViewID] = ov.Action
+	}
+
+	sender := normalizePurchaseFeedbackSender(msg.FromAddress)
+	biasLevel := 0
+	if feedbackMap != nil {
+		biasLevel = feedbackMap[sender]
+	} else if sender != "" {
+		var ferr error
+		biasLevel, ferr = getPurchaseSenderFeedbackTx(ctx, q, workspaceID, sender)
+		if ferr != nil {
+			return nil, ferr
+		}
+	}
+
+	autoPurchases, shippingToNotif := EvaluatePurchaseDecision(
+		msg.FromAddress,
+		int(msg.PurchaseBaseScore),
+		int(msg.ShippingBaseScore),
+		biasLevel,
+		includeShipping,
+	)
+	switch overrideByView[MailViewPurchases] {
+	case MailViewSourceManualAdd:
+		shippingToNotif = false
+	case MailViewSourceManualRemove:
+		autoPurchases = false
+	}
+	autoList := ClassifyBuiltInViews(BuiltInViewClassificationInput{
+		HasCalendarInvite:             msg.HasCalendarInvite != 0,
+		FromAddress:                   msg.FromAddress,
+		ListID:                        msg.ListID,
+		ListUnsubscribe:               msg.ListUnsubscribe,
+		AutoSubmittedKind:             msg.AutoSubmittedKind,
+		AutoMatchedPurchases:          autoPurchases,
+		ShippingRoutedToNotifications: shippingToNotif,
+	})
+	autoSet := make(map[string]bool, len(autoList))
+	for _, vid := range autoList {
+		autoSet[vid] = true
+	}
+
+	existingRows, err := q.ListMailViewMembershipsForMessage(ctx, sqlcgen.ListMailViewMembershipsForMessageParams{
+		WorkspaceID: workspaceID,
+		MessageID:   msg.ID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	existingByView := make(map[string]string, len(existingRows))
+	for _, row := range existingRows {
+		existingByView[row.ViewID] = row.Source
+	}
+
+	var changed []string
+	for _, vid := range []string{MailViewPurchases, MailViewNotifications} {
+		desired := ""
+		if action, hasOverride := overrideByView[vid]; hasOverride {
+			desired = action
+		} else if autoSet[vid] {
+			desired = MailViewSourceAuto
+		}
+		current := existingByView[vid]
+		if desired == current {
+			continue
+		}
+		if desired == "" {
+			if _, err := q.DeleteMailViewMembership(ctx, sqlcgen.DeleteMailViewMembershipParams{
+				WorkspaceID: workspaceID,
+				ViewID:      vid,
+				MessageID:   msg.ID,
+			}); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := q.UpsertMailViewMembership(ctx, sqlcgen.UpsertMailViewMembershipParams{
+				WorkspaceID: workspaceID,
+				ViewID:      vid,
+				MessageID:   msg.ID,
+				Source:      desired,
+				CreatedAt:   nowStr,
+				UpdatedAt:   nowStr,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		changed = append(changed, vid)
+	}
+	return changed, nil
 }
 
 // ListViews returns the Workspace's Mail Views (Built-in Mail Views in fixed
@@ -780,11 +968,12 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 	}
 
 	var (
-		res    MailViewOverrideResult
-		change wsync.Change
+		res     MailViewOverrideResult
+		changes []wsync.Change
 	)
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changes = changes[:0]
 		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
 			return err
 		}
@@ -878,6 +1067,58 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 		updatedMsgIDs := make([]string, 0, len(targets))
 		updatedMsgSet := make(map[string]bool, len(targets))
 		previous := make([]MailViewOverridePreviousState, 0, len(targets))
+		touchedViewSet := map[string]bool{viewID: true}
+
+		// Exact-sender Purchases feedback learning (1 step per unique sender per bulk action).
+		var senderFeedbackPrev []MailPurchaseSenderFeedbackPreviousState
+		var updatedSenders []string
+		updatedSenderBias := map[string]int{}
+		if viewID == MailViewPurchases && (params.Action == MailViewOverrideAdd || params.Action == MailViewOverrideRemove) {
+			skipSenders := make(map[string]bool, len(params.SkipLearningSenders))
+			for _, rawSender := range params.SkipLearningSenders {
+				if norm := normalizePurchaseFeedbackSender(rawSender); norm != "" {
+					skipSenders[norm] = true
+				}
+			}
+			seenSenders := make(map[string]bool, len(targets))
+			for _, msg := range targets {
+				sender := normalizePurchaseFeedbackSender(msg.FromAddress)
+				if sender == "" || seenSenders[sender] || skipSenders[sender] {
+					continue
+				}
+				seenSenders[sender] = true
+				curBias, ferr := getPurchaseSenderFeedbackTx(ctx, q, workspaceID, sender)
+				if ferr != nil {
+					return ferr
+				}
+				nextBias := NextPurchaseFeedbackBias(sender, curBias, params.Action)
+				senderFeedbackPrev = append(senderFeedbackPrev, MailPurchaseSenderFeedbackPreviousState{
+					SenderAddress:     sender,
+					PreviousBiasLevel: curBias,
+				})
+				if nextBias != curBias {
+					if nextBias == 0 {
+						if _, derr := q.DeleteMailPurchaseSenderFeedback(ctx, sqlcgen.DeleteMailPurchaseSenderFeedbackParams{
+							WorkspaceID:   workspaceID,
+							SenderAddress: sender,
+						}); derr != nil {
+							return derr
+						}
+					} else {
+						if uerr := q.UpsertMailPurchaseSenderFeedback(ctx, sqlcgen.UpsertMailPurchaseSenderFeedbackParams{
+							WorkspaceID:   workspaceID,
+							SenderAddress: sender,
+							BiasLevel:     int64(nextBias),
+							UpdatedAt:     nowStr,
+						}); uerr != nil {
+							return uerr
+						}
+					}
+					updatedSenders = append(updatedSenders, sender)
+					updatedSenderBias[sender] = nextBias
+				}
+			}
+		}
 
 		enabledViewRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
 		if err != nil {
@@ -955,8 +1196,12 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 				if cp.MailMessage.IsDraft != 0 || isExcludedRole(cp.FolderRole) {
 					continue
 				}
-				if _, err := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, cp.MailMessage, cp.FolderRole, enabledViewRules, nowStr); err != nil {
-					return err
+				changedViews, cerr := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, cp.MailMessage, cp.FolderRole, enabledViewRules, nowStr)
+				if cerr != nil {
+					return cerr
+				}
+				for _, vid := range changedViews {
+					touchedViewSet[vid] = true
 				}
 				if !updatedMsgSet[cp.MailMessage.ID] {
 					updatedMsgSet[cp.MailMessage.ID] = true
@@ -965,30 +1210,70 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 			}
 		}
 
-		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
-			WorkspaceID:  workspaceID,
-			Pillar:       "mail",
-			ResourceType: "mail_view",
-			ResourceID:   viewID,
-			Op:           wsync.OpUpsert,
-		})
-		if err != nil {
-			return err
+		// Immediate local auto re-score for each sender whose Purchases learning
+		// bias changed (never overwriting per-message manual overrides).
+		if len(updatedSenders) > 0 {
+			includeShipping, perr := readMailPurchasesIncludeShippingTx(ctx, q, workspaceID)
+			if perr != nil {
+				return perr
+			}
+			for _, sender := range updatedSenders {
+				senderRows, serr := q.ListActiveIncomingMailMessagesBySender(ctx, sqlcgen.ListActiveIncomingMailMessagesBySenderParams{
+					WorkspaceID:   workspaceID,
+					SenderAddress: sender,
+				})
+				if serr != nil {
+					return serr
+				}
+				for _, sr := range senderRows {
+					changedViews, cerr := s.syncPurchasesAndNotificationsForMessageTx(
+						ctx, q, workspaceID, sr.MailMessage, includeShipping, updatedSenderBias, nowStr,
+					)
+					if cerr != nil {
+						return cerr
+					}
+					for _, vid := range changedViews {
+						touchedViewSet[vid] = true
+					}
+					if len(changedViews) > 0 && !updatedMsgSet[sr.MailMessage.ID] {
+						updatedMsgSet[sr.MailMessage.ID] = true
+						updatedMsgIDs = append(updatedMsgIDs, sr.MailMessage.ID)
+					}
+				}
+			}
 		}
-		change = ch
+
+		for _, vid := range sortedKeys(touchedViewSet) {
+			ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if err != nil {
+				return err
+			}
+			changes = append(changes, ch)
+		}
 		res = MailViewOverrideResult{
-			ViewID:     viewID,
-			Action:     params.Action,
-			MessageIDs: updatedMsgIDs,
-			Previous:   previous,
+			ViewID:                 viewID,
+			Action:                 params.Action,
+			MessageIDs:             updatedMsgIDs,
+			Previous:               previous,
+			SenderFeedbackPrevious: senderFeedbackPrev,
 		}
 		return nil
 	})
 	if err != nil {
 		return MailViewOverrideResult{}, err
 	}
-	if s.syncSvc != nil && change.Seq != 0 {
-		s.syncSvc.NotifyChange(change)
+	if s.syncSvc != nil {
+		for _, ch := range changes {
+			if ch.Seq != 0 {
+				s.syncSvc.NotifyChange(ch)
+			}
+		}
 	}
 	s.publishViewCounts(ctx, workspaceID, singleOverrideAccountID(res.Previous))
 	return res, nil
@@ -1031,17 +1316,24 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 		}
 	}
 
+	for _, fb := range params.SenderFeedback {
+		if fb.PreviousBiasLevel < -2 || fb.PreviousBiasLevel > 2 {
+			return MailViewOverrideResult{}, fmt.Errorf("%w: invalid previous_bias_level %d", ErrInvalidMailView, fb.PreviousBiasLevel)
+		}
+	}
+
 	isExcludedRole := isViewExcludedFolderRole
 	if isRuleView {
 		isExcludedRole = isRuleViewExcludedFolderRole
 	}
 
 	var (
-		res    MailViewOverrideResult
-		change wsync.Change
+		res     MailViewOverrideResult
+		changes []wsync.Change
 	)
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changes = changes[:0]
 		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
 			return err
 		}
@@ -1057,11 +1349,19 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 		updatedMsgIDs := make([]string, 0, len(params.Items))
 		updatedMsgSet := make(map[string]bool, len(params.Items))
 		previous := make([]MailViewOverridePreviousState, 0, len(params.Items))
+		touchedViewSet := map[string]bool{viewID: true}
 
 		enabledViewRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
 		if err != nil {
 			return err
 		}
+
+		type undoneCopy struct {
+			msg        sqlcgen.MailMessage
+			folderRole string
+		}
+		var undoneCopies []undoneCopy
+		undoneSenders := make(map[string]bool, len(params.Items))
 
 		for _, it := range params.Items {
 			var accountID, overrideKey, repMsgID string
@@ -1074,6 +1374,9 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 					accountID = msg.MailAccountID
 					overrideKey = ensureMessageViewOverrideKey(msg)
 					repMsgID = msg.ID
+					if s := normalizePurchaseFeedbackSender(msg.FromAddress); s != "" {
+						undoneSenders[s] = true
+					}
 					if msg.ViewOverrideKey == "" && overrideKey != "" {
 						if err := q.BackfillMailMessageViewColumns(ctx, sqlcgen.BackfillMailMessageViewColumnsParams{
 							ViewOverrideKey:   overrideKey,
@@ -1166,43 +1469,138 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 				return err
 			}
 			for _, cp := range copies {
+				if s := normalizePurchaseFeedbackSender(cp.MailMessage.FromAddress); s != "" {
+					undoneSenders[s] = true
+				}
 				if cp.MailMessage.IsDraft != 0 || isExcludedRole(cp.FolderRole) {
 					continue
 				}
-				if _, err := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, cp.MailMessage, cp.FolderRole, enabledViewRules, nowStr); err != nil {
-					return err
+				undoneCopies = append(undoneCopies, undoneCopy{msg: cp.MailMessage, folderRole: cp.FolderRole})
+			}
+		}
+
+		// Restore prior Purchases sender feedback bias ONLY for senders belonging to
+		// messages actually undone in this request.
+		var restoredSenders []string
+		restoredSenderBias := map[string]int{}
+		var senderFeedbackPrev []MailPurchaseSenderFeedbackPreviousState
+		if viewID == MailViewPurchases && len(params.SenderFeedback) > 0 {
+			seenSenders := make(map[string]bool, len(params.SenderFeedback))
+			for _, fb := range params.SenderFeedback {
+				sender := normalizePurchaseFeedbackSender(fb.SenderAddress)
+				if sender == "" || seenSenders[sender] || !undoneSenders[sender] {
+					continue
 				}
-				if !updatedMsgSet[cp.MailMessage.ID] {
-					updatedMsgSet[cp.MailMessage.ID] = true
-					updatedMsgIDs = append(updatedMsgIDs, cp.MailMessage.ID)
+				seenSenders[sender] = true
+				curBias, ferr := getPurchaseSenderFeedbackTx(ctx, q, workspaceID, sender)
+				if ferr != nil {
+					return ferr
+				}
+				senderFeedbackPrev = append(senderFeedbackPrev, MailPurchaseSenderFeedbackPreviousState{
+					SenderAddress:     sender,
+					PreviousBiasLevel: curBias,
+				})
+				wantBias := ClampPurchaseFeedbackBias(sender, fb.PreviousBiasLevel)
+				if wantBias == 0 {
+					if _, derr := q.DeleteMailPurchaseSenderFeedback(ctx, sqlcgen.DeleteMailPurchaseSenderFeedbackParams{
+						WorkspaceID:   workspaceID,
+						SenderAddress: sender,
+					}); derr != nil {
+						return derr
+					}
+				} else {
+					if uerr := q.UpsertMailPurchaseSenderFeedback(ctx, sqlcgen.UpsertMailPurchaseSenderFeedbackParams{
+						WorkspaceID:   workspaceID,
+						SenderAddress: sender,
+						BiasLevel:     int64(wantBias),
+						UpdatedAt:     nowStr,
+					}); uerr != nil {
+						return uerr
+					}
+				}
+				restoredSenders = append(restoredSenders, sender)
+				restoredSenderBias[sender] = wantBias
+			}
+		}
+
+		for _, uc := range undoneCopies {
+			changedViews, cerr := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, uc.msg, uc.folderRole, enabledViewRules, nowStr)
+			if cerr != nil {
+				return cerr
+			}
+			for _, vid := range changedViews {
+				touchedViewSet[vid] = true
+			}
+			if !updatedMsgSet[uc.msg.ID] {
+				updatedMsgSet[uc.msg.ID] = true
+				updatedMsgIDs = append(updatedMsgIDs, uc.msg.ID)
+			}
+		}
+
+		// Re-score all local active incoming messages for senders whose Purchases
+		// feedback bias was restored by Undo.
+		if len(restoredSenders) > 0 {
+			includeShipping, perr := readMailPurchasesIncludeShippingTx(ctx, q, workspaceID)
+			if perr != nil {
+				return perr
+			}
+			for _, sender := range restoredSenders {
+				senderRows, serr := q.ListActiveIncomingMailMessagesBySender(ctx, sqlcgen.ListActiveIncomingMailMessagesBySenderParams{
+					WorkspaceID:   workspaceID,
+					SenderAddress: sender,
+				})
+				if serr != nil {
+					return serr
+				}
+				for _, sr := range senderRows {
+					changedViews, cerr := s.syncPurchasesAndNotificationsForMessageTx(
+						ctx, q, workspaceID, sr.MailMessage, includeShipping, restoredSenderBias, nowStr,
+					)
+					if cerr != nil {
+						return cerr
+					}
+					for _, vid := range changedViews {
+						touchedViewSet[vid] = true
+					}
+					if len(changedViews) > 0 && !updatedMsgSet[sr.MailMessage.ID] {
+						updatedMsgSet[sr.MailMessage.ID] = true
+						updatedMsgIDs = append(updatedMsgIDs, sr.MailMessage.ID)
+					}
 				}
 			}
 		}
 
-		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
-			WorkspaceID:  workspaceID,
-			Pillar:       "mail",
-			ResourceType: "mail_view",
-			ResourceID:   viewID,
-			Op:           wsync.OpUpsert,
-		})
-		if err != nil {
-			return err
+		for _, vid := range sortedKeys(touchedViewSet) {
+			ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if err != nil {
+				return err
+			}
+			changes = append(changes, ch)
 		}
-		change = ch
 		res = MailViewOverrideResult{
-			ViewID:     viewID,
-			Action:     "undo",
-			MessageIDs: updatedMsgIDs,
-			Previous:   previous,
+			ViewID:                 viewID,
+			Action:                 "undo",
+			MessageIDs:             updatedMsgIDs,
+			Previous:               previous,
+			SenderFeedbackPrevious: senderFeedbackPrev,
 		}
 		return nil
 	})
 	if err != nil {
 		return MailViewOverrideResult{}, err
 	}
-	if s.syncSvc != nil && change.Seq != 0 {
-		s.syncSvc.NotifyChange(change)
+	if s.syncSvc != nil {
+		for _, ch := range changes {
+			if ch.Seq != 0 {
+				s.syncSvc.NotifyChange(ch)
+			}
+		}
 	}
 	s.publishViewCounts(ctx, workspaceID, singleOverrideAccountID(res.Previous))
 	return res, nil

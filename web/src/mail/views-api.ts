@@ -8,7 +8,9 @@ export type MailViewResource = components['schemas']['MailViewResource'];
 export type MailViewCounts = components['schemas']['MailViewCounts'];
 export type MailViewOverrideResult = components['schemas']['MailViewOverrideResult'];
 export type MailViewOverridePreviousState = components['schemas']['MailViewOverridePreviousState'];
+export type MailPurchaseSenderFeedbackPreviousState = components['schemas']['MailPurchaseSenderFeedbackPreviousState'];
 export type UndoViewOverrideItem = components['schemas']['UndoViewOverrideItem'];
+export type ResetPurchasesLearningResult = components['schemas']['ResetPurchasesLearningResult'];
 export type MailViewOverrideAction = 'manual_add' | 'manual_remove' | 'clear';
 export type MailViewBadgeMode = 'count' | 'dot' | 'off';
 
@@ -332,11 +334,17 @@ type Page = { items?: { id: string }[] | null };
 
 export class MailViewOverridePartialError extends Error {
   readonly partialPrevious: MailViewOverridePreviousState[];
+  readonly partialSenderFeedback: MailPurchaseSenderFeedbackPreviousState[];
 
-  constructor(cause: unknown, partialPrevious: MailViewOverridePreviousState[]) {
+  constructor(
+    cause: unknown,
+    partialPrevious: MailViewOverridePreviousState[],
+    partialSenderFeedback: MailPurchaseSenderFeedbackPreviousState[] = [],
+  ) {
     super(cause instanceof Error ? cause.message : 'Some items could not be updated.');
     this.name = 'MailViewOverridePartialError';
     this.partialPrevious = partialPrevious;
+    this.partialSenderFeedback = partialSenderFeedback;
   }
 }
 
@@ -345,10 +353,13 @@ export async function applyMailViewOverrideRequest(
 ): Promise<MailViewOverrideResult> {
   const allMessageIDs: string[] = [];
   const allPrevious: MailViewOverridePreviousState[] = [];
+  const earliestSenderFeedback = new Map<string, MailPurchaseSenderFeedbackPreviousState>();
+  const learnedSenders = new Set<string>();
   for (let start = 0; start < req.rowIDs.length; start += MAX_OVERRIDE_IDS) {
     const batch = req.rowIDs.slice(start, start + MAX_OVERRIDE_IDS);
     const conversationIDs = batch.filter((id) => id.startsWith('thr_'));
     const messageIDs = batch.filter((id) => !id.startsWith('thr_'));
+    const skipLearningSenders = learnedSenders.size > 0 ? Array.from(learnedSenders).slice(0, 1000) : undefined;
     try {
       const result = requireData(
         await apiClient.POST('/api/v1/mail/views/{id}/overrides', {
@@ -357,42 +368,63 @@ export async function applyMailViewOverrideRequest(
             action: req.action,
             message_ids: messageIDs.length ? messageIDs : undefined,
             conversation_ids: conversationIDs.length ? conversationIDs : undefined,
+            skip_learning_senders: skipLearningSenders,
           },
         }),
       );
       allMessageIDs.push(...(result.message_ids ?? []));
       allPrevious.push(...(result.previous ?? []));
+      for (const fb of result.sender_feedback_previous ?? []) {
+        learnedSenders.add(fb.sender_address);
+        if (!earliestSenderFeedback.has(fb.sender_address)) {
+          earliestSenderFeedback.set(fb.sender_address, fb);
+        }
+      }
     } catch (error) {
       if (allPrevious.length > 0) {
-        throw new MailViewOverridePartialError(error, allPrevious);
+        throw new MailViewOverridePartialError(error, allPrevious, Array.from(earliestSenderFeedback.values()));
       }
       throw error;
     }
   }
+  const senderFeedbackPrevious = Array.from(earliestSenderFeedback.values());
   return {
     view_id: req.viewID,
     action: req.action,
     message_ids: allMessageIDs,
     previous: allPrevious,
+    sender_feedback_previous: senderFeedbackPrevious.length > 0 ? senderFeedbackPrevious : undefined,
   };
 }
 
 export async function undoMailViewOverrideRequest(
   viewID: string,
   items: readonly UndoViewOverrideItem[],
+  senderFeedback?: readonly MailPurchaseSenderFeedbackPreviousState[],
 ): Promise<MailViewOverrideResult> {
   const allMessageIDs: string[] = [];
   const allPrevious: MailViewOverridePreviousState[] = [];
+  const pendingFeedback = new Map<string, MailPurchaseSenderFeedbackPreviousState>();
+  for (const fb of senderFeedback ?? []) {
+    pendingFeedback.set(fb.sender_address, fb);
+  }
   for (let start = 0; start < items.length; start += MAX_OVERRIDE_IDS) {
     const batch = items.slice(start, start + MAX_OVERRIDE_IDS);
+    const batchFeedback = pendingFeedback.size > 0 ? Array.from(pendingFeedback.values()).slice(0, MAX_OVERRIDE_IDS) : undefined;
     const result = requireData(
       await apiClient.POST('/api/v1/mail/views/{id}/overrides/undo', {
         params: { path: { id: viewID } },
-        body: { items: batch },
+        body: {
+          items: batch,
+          sender_feedback: batchFeedback,
+        },
       }),
     );
     allMessageIDs.push(...(result.message_ids ?? []));
     allPrevious.push(...(result.previous ?? []));
+    for (const restored of result.sender_feedback_previous ?? []) {
+      pendingFeedback.delete(restored.sender_address);
+    }
   }
   return {
     view_id: viewID,
@@ -438,6 +470,9 @@ export function useApplyMailViewOverride(userID: string) {
     },
     onSettled: (_data, _error, req) => {
       invalidateMailViewQueries(queryClient, userID, req.viewID);
+      if (req.viewID === 'purchases') {
+        invalidateMailViewQueries(queryClient, userID, 'notifications');
+      }
     },
   });
 }
@@ -445,10 +480,32 @@ export function useApplyMailViewOverride(userID: string) {
 export function useUndoMailViewOverride(userID: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ viewID, items }: { viewID: string; items: readonly UndoViewOverrideItem[] }) =>
-      undoMailViewOverrideRequest(viewID, items),
+    mutationFn: ({
+      viewID,
+      items,
+      senderFeedback,
+    }: {
+      viewID: string;
+      items: readonly UndoViewOverrideItem[];
+      senderFeedback?: readonly MailPurchaseSenderFeedbackPreviousState[];
+    }) => undoMailViewOverrideRequest(viewID, items, senderFeedback),
     onSettled: (_data, _error, req) => {
       invalidateMailViewQueries(queryClient, userID, req.viewID);
+      if (req.viewID === 'purchases') {
+        invalidateMailViewQueries(queryClient, userID, 'notifications');
+      }
+    },
+  });
+}
+
+export function useResetPurchasesLearning(userID: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (): Promise<ResetPurchasesLearningResult> =>
+      requireData(await apiClient.POST('/api/v1/mail/purchases/reset-learning')),
+    onSuccess: () => {
+      invalidateMailViewQueries(queryClient, userID, 'purchases');
+      invalidateMailViewQueries(queryClient, userID, 'notifications');
     },
   });
 }

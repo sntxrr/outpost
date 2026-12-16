@@ -3528,6 +3528,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail/purchases/reset-learning": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear exact-sender Purchases learning feedback for this Workspace and reconcile automatic Purchases memberships while preserving per-message manual overrides */
+        post: operations["resetMailPurchasesLearning"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/recipient-suggestions": {
         parameters: {
             query?: never;
@@ -6900,6 +6917,8 @@ export interface components {
             conversation_ids?: string[] | null;
             /** @description Message identifiers (msg_...) to update. */
             message_ids?: string[] | null;
+            /** @description Normalized sender addresses already learned in an earlier batch of the same bulk action. */
+            skip_learning_senders?: string[] | null;
         };
         ApproveMailOutboxBody: {
             /** @description The Outbox entry's current ETag (alternative to sending If-Match). */
@@ -10325,6 +10344,15 @@ export interface components {
             to?: components["schemas"]["MailAddress"][] | null;
             updated_at: string;
         };
+        MailPurchaseSenderFeedbackPreviousState: {
+            /**
+             * Format: int64
+             * @description Bias level (-2..+2, 0 for neutral) stored before this action.
+             */
+            previous_bias_level: number;
+            /** @description Normalized exact sender email address whose Purchases learning bias changed. */
+            sender_address: string;
+        };
         MailRemoteImageSenderResource: {
             /** @description Sender email address, lowercased. */
             address: string;
@@ -10770,6 +10798,8 @@ export interface components {
             message_ids: string[];
             /** @description Per-message previous override states for Undo. */
             previous: components["schemas"]["MailViewOverridePreviousState"][];
+            /** @description Prior exact-sender Purchases learning bias levels for Undo. */
+            sender_feedback_previous?: components["schemas"]["MailPurchaseSenderFeedbackPreviousState"][] | null;
             /** @description Mail View identifier that was updated. */
             view_id: string;
         };
@@ -11525,6 +11555,8 @@ export interface components {
             mail_mark_read_on_archive?: boolean;
             mail_mark_read_on_move?: boolean;
             mail_mark_read_on_trash?: boolean;
+            /** @description Include shipping and delivery updates in the Purchases built-in Mail View. */
+            mail_purchases_include_shipping?: boolean;
             mail_send_checks_enabled?: boolean;
             /** @description Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes. */
             mail_startup_account_id?: string;
@@ -11672,6 +11704,8 @@ export interface components {
             mail_mark_read_on_move: boolean;
             /** @description Mark unread messages as read when moving them to Trash. */
             mail_mark_read_on_trash: boolean;
+            /** @description Include shipping and delivery updates in the Purchases built-in Mail View (when false, pure shipping updates route to Notifications). */
+            mail_purchases_include_shipping: boolean;
             /** @description Check drafts in Email Compose for forgotten attachments, named missing recipients, empty subjects, and different-day relative dates. */
             mail_send_checks_enabled: boolean;
             /** @description Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes. */
@@ -12187,6 +12221,15 @@ export interface components {
             /** @enum {string} */
             kind: "password" | "totp";
             url: string;
+        };
+        ResetPurchasesLearningResult: {
+            /**
+             * Format: int64
+             * @description Number of learned sender feedback entries removed for this Workspace.
+             */
+            cleared_senders: number;
+            /** @description True when a background reconciliation job was enqueued to re-evaluate automatic Purchases memberships. */
+            queued: boolean;
         };
         ResolveItemLinkInputBody: {
             /** @description Optional Calendar occurrence civil date YYYY-MM-DD (?date=). */
@@ -14106,6 +14149,8 @@ export interface components {
         UndoMailViewOverrideInputBody: {
             /** @description Prior override states returned by POST /api/v1/mail/views/{id}/overrides to restore. */
             items: components["schemas"]["UndoViewOverrideItem"][] | null;
+            /** @description Optional prior exact-sender Purchases learning bias levels to restore. */
+            sender_feedback?: components["schemas"]["MailPurchaseSenderFeedbackPreviousState"][] | null;
         };
         UndoViewOverrideItem: {
             /** @description Optional Mail Account identifier (mac_...) fallback if the message moved externally. */
@@ -36828,6 +36873,117 @@ export interface operations {
             };
         };
     };
+    resetMailPurchasesLearning: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetPurchasesLearningResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     suggestMailRecipients: {
         parameters: {
             query?: {
@@ -40104,7 +40260,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                /** @description Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID). */
                 id: string;
             };
             cookie?: never;
@@ -40231,7 +40387,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                /** @description Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID). */
                 id: string;
             };
             cookie?: never;
@@ -40345,7 +40501,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                /** @description Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID). */
                 id: string;
             };
             cookie?: never;
@@ -40463,7 +40619,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID). */
+                /** @description Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID). */
                 id: string;
             };
             cookie?: never;

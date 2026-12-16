@@ -129,6 +129,38 @@ func (q *Queries) CountUnreadMailViews(ctx context.Context, workspaceID string) 
 	return items, nil
 }
 
+const deleteAllMailPurchaseSenderFeedback = `-- name: DeleteAllMailPurchaseSenderFeedback :execrows
+DELETE FROM mail_purchase_sender_feedback
+WHERE workspace_id = ?1
+`
+
+func (q *Queries) DeleteAllMailPurchaseSenderFeedback(ctx context.Context, workspaceID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteAllMailPurchaseSenderFeedback, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteMailPurchaseSenderFeedback = `-- name: DeleteMailPurchaseSenderFeedback :execrows
+DELETE FROM mail_purchase_sender_feedback
+WHERE workspace_id = ?1
+  AND sender_address = ?2
+`
+
+type DeleteMailPurchaseSenderFeedbackParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	SenderAddress string `json:"sender_address"`
+}
+
+func (q *Queries) DeleteMailPurchaseSenderFeedback(ctx context.Context, arg DeleteMailPurchaseSenderFeedbackParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMailPurchaseSenderFeedback, arg.WorkspaceID, arg.SenderAddress)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMailViewAutoMembership = `-- name: DeleteMailViewAutoMembership :execrows
 DELETE FROM mail_view_memberships
 WHERE workspace_id = ?1
@@ -271,6 +303,30 @@ func (q *Queries) DeleteStaleRuleViewAutoMemberships(ctx context.Context, arg De
 	return result.RowsAffected()
 }
 
+const getMailPurchaseSenderFeedback = `-- name: GetMailPurchaseSenderFeedback :one
+SELECT workspace_id, sender_address, bias_level, updated_at
+FROM mail_purchase_sender_feedback
+WHERE workspace_id = ?1
+  AND sender_address = ?2
+`
+
+type GetMailPurchaseSenderFeedbackParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	SenderAddress string `json:"sender_address"`
+}
+
+func (q *Queries) GetMailPurchaseSenderFeedback(ctx context.Context, arg GetMailPurchaseSenderFeedbackParams) (MailPurchaseSenderFeedback, error) {
+	row := q.db.QueryRowContext(ctx, getMailPurchaseSenderFeedback, arg.WorkspaceID, arg.SenderAddress)
+	var i MailPurchaseSenderFeedback
+	err := row.Scan(
+		&i.WorkspaceID,
+		&i.SenderAddress,
+		&i.BiasLevel,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getMailViewMembershipSource = `-- name: GetMailViewMembershipSource :one
 SELECT source
 FROM mail_view_memberships
@@ -354,6 +410,112 @@ func (q *Queries) GetMailViewsBackfillState(ctx context.Context, arg GetMailView
 	return i, err
 }
 
+const listActiveIncomingMailMessagesBySender = `-- name: ListActiveIncomingMailMessagesBySender :many
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind, f.role AS folder_role
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.is_draft = 0
+  AND m.from_address <> ''
+  AND lower(trim(m.from_address)) = ?2
+  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+ORDER BY m.sort_at DESC, m.id DESC
+`
+
+type ListActiveIncomingMailMessagesBySenderParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	SenderAddress string `json:"sender_address"`
+}
+
+type ListActiveIncomingMailMessagesBySenderRow struct {
+	MailMessage MailMessage `json:"mail_message"`
+	FolderRole  string      `json:"folder_role"`
+}
+
+func (q *Queries) ListActiveIncomingMailMessagesBySender(ctx context.Context, arg ListActiveIncomingMailMessagesBySenderParams) ([]ListActiveIncomingMailMessagesBySenderRow, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveIncomingMailMessagesBySender, arg.WorkspaceID, arg.SenderAddress)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveIncomingMailMessagesBySenderRow{}
+	for rows.Next() {
+		var i ListActiveIncomingMailMessagesBySenderRow
+		if err := rows.Scan(
+			&i.MailMessage.ID,
+			&i.MailMessage.WorkspaceID,
+			&i.MailMessage.MailAccountID,
+			&i.MailMessage.FolderID,
+			&i.MailMessage.Uidvalidity,
+			&i.MailMessage.Uid,
+			&i.MailMessage.ThreadID,
+			&i.MailMessage.MessageIDHeader,
+			&i.MailMessage.InReplyTo,
+			&i.MailMessage.ReferencesJson,
+			&i.MailMessage.Subject,
+			&i.MailMessage.FromName,
+			&i.MailMessage.FromAddress,
+			&i.MailMessage.FromJson,
+			&i.MailMessage.ToJson,
+			&i.MailMessage.CcJson,
+			&i.MailMessage.BccJson,
+			&i.MailMessage.ReplyToJson,
+			&i.MailMessage.SentAt,
+			&i.MailMessage.ReceivedAt,
+			&i.MailMessage.SizeBytes,
+			&i.MailMessage.FlagsJson,
+			&i.MailMessage.IsRead,
+			&i.MailMessage.IsFlagged,
+			&i.MailMessage.IsAnswered,
+			&i.MailMessage.IsDraft,
+			&i.MailMessage.HasAttachments,
+			&i.MailMessage.BodyStructureJson,
+			&i.MailMessage.AttachmentsJson,
+			&i.MailMessage.Snippet,
+			&i.MailMessage.TextBody,
+			&i.MailMessage.HasHtml,
+			&i.MailMessage.RawBlobSha256,
+			&i.MailMessage.BodyFetched,
+			&i.MailMessage.Version,
+			&i.MailMessage.CreatedAt,
+			&i.MailMessage.UpdatedAt,
+			&i.MailMessage.Modseq,
+			&i.MailMessage.ResurfacedAt,
+			&i.MailMessage.SortAt,
+			&i.MailMessage.PreMoveModseq,
+			&i.MailMessage.MoveModseqJson,
+			&i.MailMessage.AuthDmarcPass,
+			&i.MailMessage.AuthBimiSelector,
+			&i.MailMessage.PinnedAt,
+			&i.MailMessage.DraftBumpedAt,
+			&i.MailMessage.ListID,
+			&i.MailMessage.ListUnsubscribe,
+			&i.MailMessage.AuthSenderVerified,
+			&i.MailMessage.ArchivedText,
+			&i.MailMessage.ListUnsubscribePost,
+			&i.MailMessage.ListUnsubscribeDkimOk,
+			&i.MailMessage.ListKey,
+			&i.MailMessage.AutoSubmittedKind,
+			&i.MailMessage.HasCalendarInvite,
+			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
+			&i.FolderRole,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listActiveMailViewIDsForMessages = `-- name: ListActiveMailViewIDsForMessages :many
 SELECT v.message_id, v.view_id
 FROM mail_view_memberships v
@@ -425,7 +587,7 @@ func (q *Queries) ListActiveMailViewIDsForMessages(ctx context.Context, arg List
 
 const listActiveThreadMessagesForView = `-- name: ListActiveThreadMessagesForView :many
 SELECT
-    m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key,
+    m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind,
     f.role AS folder_role,
     CAST(coalesce(v.source, '') AS TEXT) AS membership_source
 FROM mail_messages m
@@ -526,6 +688,9 @@ func (q *Queries) ListActiveThreadMessagesForView(ctx context.Context, arg ListA
 			&i.MailMessage.AutoSubmittedKind,
 			&i.MailMessage.HasCalendarInvite,
 			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
 			&i.FolderRole,
 			&i.MembershipSource,
 		); err != nil {
@@ -591,7 +756,7 @@ func (q *Queries) ListMailAccountsNeedingViewsBackfill(ctx context.Context) ([]L
 }
 
 const listMailMessagesByViewOverrideKey = `-- name: ListMailMessagesByViewOverrideKey :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, f.role AS folder_role
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind, f.role AS folder_role
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -677,6 +842,9 @@ func (q *Queries) ListMailMessagesByViewOverrideKey(ctx context.Context, arg Lis
 			&i.MailMessage.AutoSubmittedKind,
 			&i.MailMessage.HasCalendarInvite,
 			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
 			&i.FolderRole,
 		); err != nil {
 			return nil, err
@@ -692,8 +860,155 @@ func (q *Queries) ListMailMessagesByViewOverrideKey(ctx context.Context, arg Lis
 	return items, nil
 }
 
+const listMailPurchaseSenderFeedback = `-- name: ListMailPurchaseSenderFeedback :many
+SELECT workspace_id, sender_address, bias_level, updated_at
+FROM mail_purchase_sender_feedback
+WHERE workspace_id = ?1
+ORDER BY sender_address ASC
+`
+
+func (q *Queries) ListMailPurchaseSenderFeedback(ctx context.Context, workspaceID string) ([]MailPurchaseSenderFeedback, error) {
+	rows, err := q.db.QueryContext(ctx, listMailPurchaseSenderFeedback, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MailPurchaseSenderFeedback{}
+	for rows.Next() {
+		var i MailPurchaseSenderFeedback
+		if err := rows.Scan(
+			&i.WorkspaceID,
+			&i.SenderAddress,
+			&i.BiasLevel,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMailPurchasesReconcileBatch = `-- name: ListMailPurchasesReconcileBatch :many
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind, f.role AS folder_role, CAST(m.rowid AS INTEGER) AS message_rowid
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND m.is_draft = 0
+  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND (
+      CAST(?2 AS INTEGER) = 0
+      OR m.rowid < CAST(?2 AS INTEGER)
+  )
+ORDER BY m.rowid DESC
+LIMIT ?3
+`
+
+type ListMailPurchasesReconcileBatchParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	CursorRowid int64  `json:"cursor_rowid"`
+	BatchLimit  int64  `json:"batch_limit"`
+}
+
+type ListMailPurchasesReconcileBatchRow struct {
+	MailMessage  MailMessage `json:"mail_message"`
+	FolderRole   string      `json:"folder_role"`
+	MessageRowid int64       `json:"message_rowid"`
+}
+
+func (q *Queries) ListMailPurchasesReconcileBatch(ctx context.Context, arg ListMailPurchasesReconcileBatchParams) ([]ListMailPurchasesReconcileBatchRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMailPurchasesReconcileBatch, arg.WorkspaceID, arg.CursorRowid, arg.BatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailPurchasesReconcileBatchRow{}
+	for rows.Next() {
+		var i ListMailPurchasesReconcileBatchRow
+		if err := rows.Scan(
+			&i.MailMessage.ID,
+			&i.MailMessage.WorkspaceID,
+			&i.MailMessage.MailAccountID,
+			&i.MailMessage.FolderID,
+			&i.MailMessage.Uidvalidity,
+			&i.MailMessage.Uid,
+			&i.MailMessage.ThreadID,
+			&i.MailMessage.MessageIDHeader,
+			&i.MailMessage.InReplyTo,
+			&i.MailMessage.ReferencesJson,
+			&i.MailMessage.Subject,
+			&i.MailMessage.FromName,
+			&i.MailMessage.FromAddress,
+			&i.MailMessage.FromJson,
+			&i.MailMessage.ToJson,
+			&i.MailMessage.CcJson,
+			&i.MailMessage.BccJson,
+			&i.MailMessage.ReplyToJson,
+			&i.MailMessage.SentAt,
+			&i.MailMessage.ReceivedAt,
+			&i.MailMessage.SizeBytes,
+			&i.MailMessage.FlagsJson,
+			&i.MailMessage.IsRead,
+			&i.MailMessage.IsFlagged,
+			&i.MailMessage.IsAnswered,
+			&i.MailMessage.IsDraft,
+			&i.MailMessage.HasAttachments,
+			&i.MailMessage.BodyStructureJson,
+			&i.MailMessage.AttachmentsJson,
+			&i.MailMessage.Snippet,
+			&i.MailMessage.TextBody,
+			&i.MailMessage.HasHtml,
+			&i.MailMessage.RawBlobSha256,
+			&i.MailMessage.BodyFetched,
+			&i.MailMessage.Version,
+			&i.MailMessage.CreatedAt,
+			&i.MailMessage.UpdatedAt,
+			&i.MailMessage.Modseq,
+			&i.MailMessage.ResurfacedAt,
+			&i.MailMessage.SortAt,
+			&i.MailMessage.PreMoveModseq,
+			&i.MailMessage.MoveModseqJson,
+			&i.MailMessage.AuthDmarcPass,
+			&i.MailMessage.AuthBimiSelector,
+			&i.MailMessage.PinnedAt,
+			&i.MailMessage.DraftBumpedAt,
+			&i.MailMessage.ListID,
+			&i.MailMessage.ListUnsubscribe,
+			&i.MailMessage.AuthSenderVerified,
+			&i.MailMessage.ArchivedText,
+			&i.MailMessage.ListUnsubscribePost,
+			&i.MailMessage.ListUnsubscribeDkimOk,
+			&i.MailMessage.ListKey,
+			&i.MailMessage.AutoSubmittedKind,
+			&i.MailMessage.HasCalendarInvite,
+			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
+			&i.FolderRole,
+			&i.MessageRowid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMailRuleViewBackfillBatch = `-- name: ListMailRuleViewBackfillBatch :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, f.role AS folder_role, CAST(m.rowid AS INTEGER) AS message_rowid
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind, f.role AS folder_role, CAST(m.rowid AS INTEGER) AS message_rowid
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -792,6 +1107,9 @@ func (q *Queries) ListMailRuleViewBackfillBatch(ctx context.Context, arg ListMai
 			&i.MailMessage.AutoSubmittedKind,
 			&i.MailMessage.HasCalendarInvite,
 			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
 			&i.FolderRole,
 			&i.MessageRowid,
 		); err != nil {
@@ -809,7 +1127,7 @@ func (q *Queries) ListMailRuleViewBackfillBatch(ctx context.Context, arg ListMai
 }
 
 const listMailViewConversationHeadsBefore = `-- name: ListMailViewConversationHeadsBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 JOIN mail_view_memberships v
   ON v.workspace_id = m.workspace_id
@@ -941,6 +1259,9 @@ func (q *Queries) ListMailViewConversationHeadsBefore(ctx context.Context, arg L
 			&i.AutoSubmittedKind,
 			&i.HasCalendarInvite,
 			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -997,7 +1318,7 @@ func (q *Queries) ListMailViewMembershipsForMessage(ctx context.Context, arg Lis
 }
 
 const listMailViewMessagesBefore = `-- name: ListMailViewMessagesBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 JOIN mail_view_memberships v
   ON v.workspace_id = m.workspace_id
@@ -1108,6 +1429,9 @@ func (q *Queries) ListMailViewMessagesBefore(ctx context.Context, arg ListMailVi
 			&i.AutoSubmittedKind,
 			&i.HasCalendarInvite,
 			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -1166,7 +1490,7 @@ func (q *Queries) ListMailViewOverridesForKey(ctx context.Context, arg ListMailV
 }
 
 const listMailViewsBackfillBatch = `-- name: ListMailViewsBackfillBatch :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, f.role AS folder_role
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind, f.role AS folder_role
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -1264,6 +1588,9 @@ func (q *Queries) ListMailViewsBackfillBatch(ctx context.Context, arg ListMailVi
 			&i.MailMessage.AutoSubmittedKind,
 			&i.MailMessage.HasCalendarInvite,
 			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
 			&i.FolderRole,
 		); err != nil {
 			return nil, err
@@ -1294,6 +1621,62 @@ func (q *Queries) MailWorkspaceActive(ctx context.Context, workspaceID string) (
 	var active int64
 	err := row.Scan(&active)
 	return active, err
+}
+
+const updateMailMessagePurchaseScores = `-- name: UpdateMailMessagePurchaseScores :exec
+UPDATE mail_messages
+SET purchase_base_score = ?1,
+    shipping_base_score = ?2,
+    purchase_kind = COALESCE(NULLIF(?3, ''), 'none')
+WHERE workspace_id = ?4
+  AND id = ?5
+`
+
+type UpdateMailMessagePurchaseScoresParams struct {
+	PurchaseBaseScore int64       `json:"purchase_base_score"`
+	ShippingBaseScore int64       `json:"shipping_base_score"`
+	PurchaseKind      interface{} `json:"purchase_kind"`
+	WorkspaceID       string      `json:"workspace_id"`
+	ID                string      `json:"id"`
+}
+
+func (q *Queries) UpdateMailMessagePurchaseScores(ctx context.Context, arg UpdateMailMessagePurchaseScoresParams) error {
+	_, err := q.db.ExecContext(ctx, updateMailMessagePurchaseScores,
+		arg.PurchaseBaseScore,
+		arg.ShippingBaseScore,
+		arg.PurchaseKind,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	return err
+}
+
+const upsertMailPurchaseSenderFeedback = `-- name: UpsertMailPurchaseSenderFeedback :exec
+INSERT INTO mail_purchase_sender_feedback (
+    workspace_id, sender_address, bias_level, updated_at
+) VALUES (
+    ?1, ?2, ?3, ?4
+)
+ON CONFLICT(workspace_id, sender_address) DO UPDATE SET
+    bias_level = excluded.bias_level,
+    updated_at = excluded.updated_at
+`
+
+type UpsertMailPurchaseSenderFeedbackParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	SenderAddress string `json:"sender_address"`
+	BiasLevel     int64  `json:"bias_level"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+func (q *Queries) UpsertMailPurchaseSenderFeedback(ctx context.Context, arg UpsertMailPurchaseSenderFeedbackParams) error {
+	_, err := q.db.ExecContext(ctx, upsertMailPurchaseSenderFeedback,
+		arg.WorkspaceID,
+		arg.SenderAddress,
+		arg.BiasLevel,
+		arg.UpdatedAt,
+	)
+	return err
 }
 
 const upsertMailViewMembership = `-- name: UpsertMailViewMembership :exec

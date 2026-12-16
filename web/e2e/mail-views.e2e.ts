@@ -201,7 +201,13 @@ test('Views sidebar sits beneath All Mail before Accounts, persists collapse, li
   expect(sectionOrder).toEqual({ uBeforeV: true, vBeforeA: true });
 
   // Built-in views render dynamically in fixed order (VIP first).
-  await expect(viewsList.locator('.mail-nav-label')).toHaveText(['VIP', 'Invites', 'Notifications', 'Newsletters']);
+  await expect(viewsList.locator('.mail-nav-label')).toHaveText([
+    'VIP',
+    'Invites',
+    'Notifications',
+    'Newsletters',
+    'Purchases',
+  ]);
 
   // Inbox stays 100% faithful to upstream INBOX and has zero view pills.
   const listPane = page.getByTestId('mail-list-pane');
@@ -654,6 +660,7 @@ test.describe('Mail Views on <768px phone Mailboxes', () => {
       'Invites',
       'Notifications',
       'Newsletters',
+      'Purchases',
     ]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
 
@@ -758,6 +765,7 @@ test('VIP Mail View: Manage VIPs autocomplete, live Contact expansion/trash/rest
     'Invites',
     'Notifications',
     'Newsletters',
+    'Purchases',
   ]);
   await page.keyboard.press('Control+k');
   const searchInput = page.getByTestId('header-search-input');
@@ -904,4 +912,246 @@ test('VIP Mail View: Manage VIPs autocomplete, live Contact expansion/trash/rest
   await readerBar.getByRole('button', { name: 'More actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Remove from VIP', exact: true }).click();
   await expect(inboxTaylorRow.getByTestId('mail-vip-indicator')).toHaveCount(0);
+});
+
+function buildHTMLRaw({
+  from,
+  to,
+  subject,
+  messageID,
+  date,
+  html,
+  extraHeaders = [],
+}: {
+  from: string;
+  to: string;
+  subject: string;
+  messageID: string;
+  date: string;
+  html: string;
+  extraHeaders?: string[];
+}): string {
+  return [
+    `From: ${from}`,
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    `Message-ID: ${messageID}`,
+    `Date: ${new Date(date).toUTCString()}`,
+    ...extraHeaders,
+    'MIME-Version: 1.0',
+    'Content-Type: text/html; charset="utf-8"',
+    '',
+    html,
+    '',
+  ].join('\r\n');
+}
+
+test('Purchases Mail View: two-track classifier, Notifications suppression, shipping opt-out, exact-sender learning & Undo, and Reset Purchases learning', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, {
+    mail_mark_read_delay: 'manual',
+    badge_mode: 'count',
+  });
+
+  // 1) Auto-matched receipt with schema.org Order from noreply@ (must be in Purchases and suppressed from Notifications).
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    subject: 'Your order #1042 is confirmed',
+    body: '',
+    date: hoursAgo(6),
+    raw: buildHTMLRaw({
+      from: 'Acme Store <noreply@acmestore.example>',
+      to: fakeMail.username,
+      subject: 'Your order #1042 is confirmed',
+      messageID: '<purch-order-1@acmestore.example>',
+      date: hoursAgo(6),
+      html: `<html><head><script type="application/ld+json">{"@context":"http://schema.org","@type":"Order","orderNumber":"1042","price":"89.50","priceCurrency":"USD"}</script></head><body><p>Thanks for your purchase of $89.50.</p></body></html>`,
+    }),
+  });
+
+  // 2) Auto-matched pure shipping update with schema.org ParcelDelivery (in Purchases by default; moves to Notifications when shipping toggle is turned off).
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    subject: 'Your package is out for delivery',
+    body: '',
+    date: hoursAgo(5),
+    raw: buildHTMLRaw({
+      from: 'FastShip <shipping@fastship.example>',
+      to: fakeMail.username,
+      subject: 'Your package is out for delivery',
+      messageID: '<purch-ship-1@fastship.example>',
+      date: hoursAgo(5),
+      html: `<html><head><script type="application/ld+json">{"@context":"http://schema.org","@type":"ParcelDelivery","trackingNumber":"1Z999AA10123456784"}</script></head><body><p>Tracking number 1Z999AA10123456784 is on a delivery truck.</p></body></html>`,
+    }),
+  });
+
+  // 3) Promo email with Gmail PromotionCard (must NOT match Purchases).
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    subject: 'Flash sale: 40% off your cart today!',
+    body: '',
+    date: hoursAgo(4),
+    raw: buildHTMLRaw({
+      from: 'Deals <deals@promo.example>',
+      to: fakeMail.username,
+      subject: 'Flash sale: 40% off your cart today!',
+      messageID: '<purch-promo-1@promo.example>',
+      date: hoursAgo(4),
+      html: `<html><head><script type="application/ld+json">{"@context":"http://schema.org","@type":"PromotionCard","headline":"40% Off Everything"}</script></head><body><p>Hurry, limited time offer!</p></body></html>`,
+    }),
+  });
+
+  // 4 & 5) Two borderline messages (score ~45: billing/orders sender +25, soft receipt/summary cue +20)
+  // from the same merchant so manual add teaches +1 (+25 -> 70 >= 60) and pulls in sibling #2 automatically.
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    from: 'Craft Shop <orders@craftshop.example>',
+    to: [fakeMail.username],
+    subject: 'Craft Shop statement #1',
+    body: 'Thanks for visiting our workshop. Reference #A1.',
+    headers: { 'Message-ID': '<purch-craft-1@craftshop.example>' },
+    date: hoursAgo(3),
+  });
+  await fakeMail.deliverMessage({
+    mailbox: 'INBOX',
+    from: 'Craft Shop <orders@craftshop.example>',
+    to: [fakeMail.username],
+    subject: 'Craft Shop statement #2',
+    body: 'Thanks for visiting our workshop. Reference #A2.',
+    headers: { 'Message-ID': '<purch-craft-2@craftshop.example>' },
+    date: hoursAgo(2),
+  });
+
+  await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+
+  await page.goto('/mail');
+  const sidebar = page.getByTestId('mail-sidebar');
+  const viewsSection = sidebar.getByTestId('mail-views-section');
+  const listPane = page.getByTestId('mail-list-pane');
+
+  // Verify fixed order includes Purchases 5th, with unread count 2 (Order + Shipping).
+  await expect(viewsSection.getByTestId('mail-views-list').locator('.mail-nav-label')).toHaveText([
+    'VIP',
+    'Invites',
+    'Notifications',
+    'Newsletters',
+    'Purchases',
+  ]);
+  await expect(viewsSection.getByTestId('mail-view-badge-count-purchases')).toHaveText('2');
+
+  // Open Purchases: contains Order + Shipping, excludes Promo and borderline Craft Shop statements.
+  await viewsSection.locator('[data-mail-view="purchases"]').click();
+  await expect(listPane.getByRole('heading', { name: 'Purchases', exact: true })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your order #1042 is confirmed' })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your package is out for delivery' })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Flash sale: 40% off' })).toHaveCount(0);
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Craft Shop statement #1' })).toHaveCount(0);
+
+  // Notifications must NOT contain the auto-matched noreply@ Order or the active Shipping message.
+  await viewsSection.locator('[data-mail-view="notifications"]').click();
+  await expect(listPane.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your order #1042 is confirmed' })).toHaveCount(0);
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your package is out for delivery' })).toHaveCount(0);
+
+  // Exact-sender learning + Undo: in Inbox, open Craft Shop statement #1, press `l` -> add to Purchases.
+  await sidebar.getByRole('navigation', { name: 'Mail Accounts' }).getByRole('button', { name: /^Inbox\b/ }).click();
+  await expect(listPane.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  await listPane.locator('.mail-message-row', { hasText: 'Craft Shop statement #1' }).click();
+  await page.keyboard.press('l');
+  const picker = page.getByTestId('mail-views-picker');
+  await expect(picker).toBeVisible();
+  const purchasesOpt = picker.locator('[data-mail-view-option="purchases"]');
+  await expect(purchasesOpt).toHaveAttribute('data-member-state', 'none');
+  await purchasesOpt.click();
+
+  // Both Craft Shop statements now belong to Purchases (count becomes 4)!
+  await expect(viewsSection.getByTestId('mail-view-badge-count-purchases')).toHaveText('4');
+
+  // Click Undo on the toast -> restores BOTH prior sender bias (0) AND membership (count returns to 2)!
+  const undoToast = page.locator('[data-testid="toast"]', { hasText: 'Purchases' });
+  await expect(undoToast).toBeVisible();
+  await undoToast.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(viewsSection.getByTestId('mail-view-badge-count-purchases')).toHaveText('2');
+
+  // Re-add Craft Shop statement #1 so manual_add + learned bias are active before testing Settings controls.
+  await listPane.locator('.mail-message-row', { hasText: 'Craft Shop statement #1' }).click();
+  await page.keyboard.press('l');
+  await expect(picker).toBeVisible();
+  await expect(purchasesOpt).toHaveAttribute('data-member-state', 'none');
+  await purchasesOpt.click();
+  await expect(viewsSection.getByTestId('mail-view-badge-count-purchases')).toHaveText('4');
+
+  // Open User Settings -> Mail -> Mail views via gear icon.
+  await viewsSection.getByTestId('mail-views-settings-link').click();
+  await expect(page.getByTestId('mail-views-settings')).toBeVisible();
+  const shippingSetting = page.getByTestId('mail-purchases-shipping-setting');
+  const resetSetting = page.getByTestId('mail-purchases-reset-setting');
+  await expect(shippingSetting).toBeVisible();
+  await expect(resetSetting).toBeVisible();
+
+  // Check Settings controls fit cleanly across light/dark and all 3 Surface styles on desktop and phone.
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ] as const) {
+    await page.setViewportSize(viewport);
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate(
+          ([s, m]) => {
+            document.documentElement.dataset.surface = s;
+            document.documentElement.dataset.mode = m;
+          },
+          [surface, mode] as const,
+        );
+        await expect(shippingSetting).toBeVisible();
+        await expect(resetSetting).toBeVisible();
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+          `purchases-settings ${viewport.width}px ${surface}/${mode} overflow`,
+        ).toBeLessThanOrEqual(1);
+      }
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.surface = 'inset';
+    document.documentElement.dataset.mode = 'light';
+  });
+
+  // Toggle "Include shipping & delivery updates in Purchases" OFF.
+  const shippingSwitch = shippingSetting.getByRole('switch');
+  await expect(shippingSwitch).toBeChecked();
+  await shippingSwitch.click();
+  await expect(shippingSwitch).not.toBeChecked();
+
+  // Click "Reset Purchases learning" -> confirm in dialog.
+  await page.getByTestId('settings-reset-purchases-learning-button').click();
+  const confirmDialog = page.getByTestId('reset-purchases-learning-dialog');
+  await expect(confirmDialog).toBeVisible();
+  await confirmDialog.getByRole('button', { name: 'Reset learning', exact: true }).click();
+  await expect(confirmDialog).toHaveCount(0);
+  await expect(page.getByTestId('mail-purchases-reset-status')).toBeVisible();
+
+  // Return to /mail:
+  // - Purchases now has 2 unread: Order #1042 (receipt) + Craft Shop statement #1 (preserved manual_add)!
+  // - Craft Shop statement #2 (auto-boosted by learning) was removed by Reset Purchases learning!
+  // - FastShip shipping update moved from Purchases to Notifications!
+  await page.goto('/mail');
+  await expect(viewsSection.getByTestId('mail-view-badge-count-purchases')).toHaveText('2');
+  await expect(viewsSection.getByTestId('mail-view-badge-count-notifications')).toHaveText('1');
+
+  await viewsSection.locator('[data-mail-view="purchases"]').click();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your order #1042 is confirmed' })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Craft Shop statement #1' })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Craft Shop statement #2' })).toHaveCount(0);
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your package is out for delivery' })).toHaveCount(0);
+
+  await viewsSection.locator('[data-mail-view="notifications"]').click();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Your package is out for delivery' })).toBeVisible();
 });

@@ -373,14 +373,17 @@ SET snippet = ?1,
     list_key = CASE WHEN mail_messages.list_key = '' THEN ?14 ELSE mail_messages.list_key END,
     auto_submitted_kind = CASE WHEN mail_messages.auto_submitted_kind = 'none' OR mail_messages.list_key = '' THEN COALESCE(NULLIF(?15, ''), 'none') ELSE mail_messages.auto_submitted_kind END,
     has_calendar_invite = MAX(mail_messages.has_calendar_invite, ?16),
+    purchase_base_score = ?17,
+    shipping_base_score = ?18,
+    purchase_kind = COALESCE(NULLIF(?19, ''), 'none'),
     body_fetched = 1,
     archived_text = 0,
     version = version + 1,
-    updated_at = ?17
-WHERE workspace_id = ?18
-  AND id = ?19
-  AND uidvalidity = ?20
-  AND uid = ?21
+    updated_at = ?20
+WHERE workspace_id = ?21
+  AND id = ?22
+  AND uidvalidity = ?23
+  AND uid = ?24
 `
 
 type SetMailMessageBodyParams struct {
@@ -400,6 +403,9 @@ type SetMailMessageBodyParams struct {
 	ListKey               string      `json:"list_key"`
 	AutoSubmittedKind     interface{} `json:"auto_submitted_kind"`
 	HasCalendarInvite     interface{} `json:"has_calendar_invite"`
+	PurchaseBaseScore     int64       `json:"purchase_base_score"`
+	ShippingBaseScore     int64       `json:"shipping_base_score"`
+	PurchaseKind          interface{} `json:"purchase_kind"`
 	UpdatedAt             string      `json:"updated_at"`
 	WorkspaceID           string      `json:"workspace_id"`
 	ID                    string      `json:"id"`
@@ -428,6 +434,9 @@ func (q *Queries) SetMailMessageBody(ctx context.Context, arg SetMailMessageBody
 		arg.ListKey,
 		arg.AutoSubmittedKind,
 		arg.HasCalendarInvite,
+		arg.PurchaseBaseScore,
+		arg.ShippingBaseScore,
+		arg.PurchaseKind,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,

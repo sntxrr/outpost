@@ -1280,41 +1280,51 @@ func (s *Service) commitMessageBatch(
 			}
 
 			viewOverrideKey := ComputeViewOverrideKey(msgIDHeader, fromAddr, toList, m.overrideSentAt, subject, inReplyTo)
+			purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+				FromAddress:       fromAddr,
+				Subject:           subject,
+				TextBody:          m.parsed.TextBody,
+				ListID:            m.parsed.ListID,
+				ListUnsubscribe:   m.parsed.ListUnsubscribe,
+				Attachments:       atts,
+				BodyStructureJSON: m.bodyStructJSON,
+				Schema:            m.parsed.PurchaseSchema,
+			})
 			row, err := q.UpsertMailMessage(ctx, sqlcgen.UpsertMailMessageParams{
-				ID:                 stableID,
-				WorkspaceID:        workspaceID,
-				MailAccountID:      accountID,
-				FolderID:           folderID,
-				Uidvalidity:        m.uidValidity,
-				Uid:                m.uid,
-				ThreadID:           threadID,
-				MessageIDHeader:    msgIDHeader,
-				InReplyTo:          inReplyTo,
-				ReferencesJson:     mustMarshalJSON(refs),
-				Subject:            subject,
-				FromName:           fromName,
-				FromAddress:        fromAddr,
-				FromJson:           mustMarshalJSON(fromList),
-				ToJson:             mustMarshalJSON(toList),
-				CcJson:             mustMarshalJSON(ccList),
-				BccJson:            mustMarshalJSON(bccList),
-				ReplyToJson:        mustMarshalJSON(replyToList),
-				SentAt:             m.sentAt,
-				ReceivedAt:         m.receivedAt,
-				SizeBytes:          m.sizeBytes,
-				FlagsJson:          mustMarshalJSON(flags),
-				IsRead:             boolToInt64(m.isRead),
-				IsFlagged:          boolToInt64(m.isFlagged),
-				IsAnswered:         boolToInt64(m.isAnswered),
-				IsDraft:            boolToInt64(m.isDraft),
-				HasAttachments:     boolToInt64(len(atts) > 0),
-				BodyStructureJson:  m.bodyStructJSON,
-				AttachmentsJson:    mustMarshalJSON(atts),
-				Snippet:            m.parsed.Snippet,
-				TextBody:           m.parsed.TextBody,
-				HasHtml:            boolToInt64(m.parsed.HasHTML),
-				RawBlobSha256:      m.blob.SHA256,
-				BodyFetched:        boolToInt64(m.bodyFetched),
+				ID:                    stableID,
+				WorkspaceID:           workspaceID,
+				MailAccountID:         accountID,
+				FolderID:              folderID,
+				Uidvalidity:           m.uidValidity,
+				Uid:                   m.uid,
+				ThreadID:              threadID,
+				MessageIDHeader:       msgIDHeader,
+				InReplyTo:             inReplyTo,
+				ReferencesJson:        mustMarshalJSON(refs),
+				Subject:               subject,
+				FromName:              fromName,
+				FromAddress:           fromAddr,
+				FromJson:              mustMarshalJSON(fromList),
+				ToJson:                mustMarshalJSON(toList),
+				CcJson:                mustMarshalJSON(ccList),
+				BccJson:               mustMarshalJSON(bccList),
+				ReplyToJson:           mustMarshalJSON(replyToList),
+				SentAt:                m.sentAt,
+				ReceivedAt:            m.receivedAt,
+				SizeBytes:             m.sizeBytes,
+				FlagsJson:             mustMarshalJSON(flags),
+				IsRead:                boolToInt64(m.isRead),
+				IsFlagged:             boolToInt64(m.isFlagged),
+				IsAnswered:            boolToInt64(m.isAnswered),
+				IsDraft:               boolToInt64(m.isDraft),
+				HasAttachments:        boolToInt64(len(atts) > 0),
+				BodyStructureJson:     m.bodyStructJSON,
+				AttachmentsJson:       mustMarshalJSON(atts),
+				Snippet:               m.parsed.Snippet,
+				TextBody:              m.parsed.TextBody,
+				HasHtml:               boolToInt64(m.parsed.HasHTML),
+				RawBlobSha256:         m.blob.SHA256,
+				BodyFetched:           boolToInt64(m.bodyFetched),
 				AuthDmarcPass:         boolToInt64(m.auth.DMARCPass),
 				AuthBimiSelector:      m.auth.BIMISelector,
 				AuthSenderVerified:    boolToInt64(m.auth.SenderVerified),
@@ -1326,6 +1336,9 @@ func (s *Service) commitMessageBatch(
 				AutoSubmittedKind:     normalizeAutoSubmittedKind(m.parsed.AutoSubmittedKind),
 				HasCalendarInvite:     boolToInt64(m.parsed.HasCalendarInvite),
 				ViewOverrideKey:       viewOverrideKey,
+				PurchaseBaseScore:     int64(purchaseRes.PurchaseBaseScore),
+				ShippingBaseScore:     int64(purchaseRes.ShippingBaseScore),
+				PurchaseKind:          purchaseRes.PurchaseKind,
 				CreatedAt:             nowStr,
 				UpdatedAt:             nowStr,
 			})
@@ -1605,6 +1618,37 @@ func encodeBodyStructure(bs imap.BodyStructure) string {
 	return string(b)
 }
 
+// bodyStructurePartFilename extracts the attachment filename from an IMAP
+// BODYSTRUCTURE single part, checking Content-Disposition filename parameters
+// case-insensitively (including RFC 2231 filename*) before falling back to
+// Content-Type name parameters.
+func bodyStructurePartFilename(v *imap.BodyStructureSinglePart) string {
+	if v == nil {
+		return ""
+	}
+	if fn := strings.TrimSpace(v.Filename()); fn != "" {
+		return fn
+	}
+	if disp := v.Disposition(); disp != nil && len(disp.Params) > 0 {
+		for k, val := range disp.Params {
+			if strings.EqualFold(k, "filename") && strings.TrimSpace(val) != "" {
+				return strings.TrimSpace(val)
+			}
+		}
+		for k, val := range disp.Params {
+			if strings.EqualFold(k, "filename*") && strings.TrimSpace(val) != "" {
+				return strings.TrimSpace(val)
+			}
+		}
+	}
+	for k, val := range v.Params {
+		if (strings.EqualFold(k, "name") || strings.EqualFold(k, "filename")) && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
 func buildBodyStructureNode(bs imap.BodyStructure) bodyStructureNode {
 	switch v := bs.(type) {
 	case *imap.BodyStructureSinglePart:
@@ -1614,7 +1658,7 @@ func buildBodyStructureNode(bs imap.BodyStructure) bodyStructureNode {
 			Params:   v.Params,
 			Encoding: v.Encoding,
 			Size:     v.Size,
-			Filename: v.Filename(),
+			Filename: bodyStructurePartFilename(v),
 		}
 		if disp := v.Disposition(); disp != nil {
 			node.Disposition = strings.ToLower(disp.Value)

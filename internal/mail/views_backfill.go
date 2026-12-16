@@ -354,11 +354,13 @@ func (s *Service) runMailViewsBackfillJob(ctx context.Context, rc jobs.RunContex
 			}
 		}
 
-		// Compute calendar invite flags outside WriteTx (reading local cached
-		// blobs only when structure JSON is absent; never IMAP).
+		// Compute calendar invite flags and Purchases base scores outside WriteTx
+		// (reading local cached blobs only when available on disk; never IMAP).
 		type preparedRow struct {
 			msgID             string
 			hasCalendarInvite int64
+			purchase          PurchaseClassificationResult
+			hasRawHTML        bool
 		}
 		prepared := make([]preparedRow, 0, len(rows))
 		for _, r := range rows {
@@ -367,25 +369,49 @@ func (s *Service) runMailViewsBackfillJob(ctx context.Context, rc jobs.RunContex
 			}
 			m := r.MailMessage
 			hasInvite := m.HasCalendarInvite
-			if hasInvite == 0 {
-				if attachmentsOrBodyStructureHasCalendarPart(m.AttachmentsJson, m.BodyStructureJson) {
-					hasInvite = 1
-				} else if bs != nil && m.BodyFetched != 0 && m.RawBlobSha256 != "" &&
-					(m.BodyStructureJson == "" || m.BodyStructureJson == "{}") {
+			if hasInvite == 0 && attachmentsOrBodyStructureHasCalendarPart(m.AttachmentsJson, m.BodyStructureJson) {
+				hasInvite = 1
+			}
+			var (
+				schemaSignals PurchaseSchemaSignals
+				hasRawHTML    bool
+			)
+			if bs != nil && m.BodyFetched != 0 && m.ArchivedText == 0 && m.RawBlobSha256 != "" {
+				needCalFromBlob := hasInvite == 0 && (m.BodyStructureJson == "" || m.BodyStructureJson == "{}")
+				needHTMLFromBlob := m.HasHtml != 0 || needCalFromBlob
+				if needHTMLFromBlob {
 					release := s.holdBlob(workspaceID, m.RawBlobSha256)
 					raw, getErr := bs.Get(workspaceID, m.RawBlobSha256)
 					release()
 					if getErr == nil && len(raw) > 0 {
-						parsed, _ := ParseMIME(raw)
-						if parsed.HasCalendarInvite {
-							hasInvite = 1
+						if rawHTML, ok := findHTMLBody(raw); ok {
+							schemaSignals = ExtractPurchaseSchemaSignals(rawHTML)
+							hasRawHTML = true
+						}
+						if needCalFromBlob {
+							parsed, _ := ParseMIME(raw)
+							if parsed.HasCalendarInvite {
+								hasInvite = 1
+							}
 						}
 					}
 				}
 			}
+			purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+				FromAddress:       m.FromAddress,
+				Subject:           m.Subject,
+				TextBody:          m.TextBody,
+				ListID:            m.ListID,
+				ListUnsubscribe:   m.ListUnsubscribe,
+				AttachmentsJSON:   m.AttachmentsJson,
+				BodyStructureJSON: m.BodyStructureJson,
+				Schema:            schemaSignals,
+			})
 			prepared = append(prepared, preparedRow{
 				msgID:             m.ID,
 				hasCalendarInvite: hasInvite,
+				purchase:          purchaseRes,
+				hasRawHTML:        hasRawHTML,
 			})
 		}
 
@@ -467,6 +493,43 @@ func (s *Service) runMailViewsBackfillJob(ctx context.Context, rc jobs.RunContex
 					}
 					msg.ViewOverrideKey = overrideKey
 					msg.HasCalendarInvite = hasInvite
+				}
+				wantPurchaseScore := int64(pr.purchase.PurchaseBaseScore)
+				wantShippingScore := int64(pr.purchase.ShippingBaseScore)
+				wantKind := pr.purchase.PurchaseKind
+				if !pr.hasRawHTML {
+					// When the backfill did not inspect a raw HTML blob (e.g. archived_text=1
+					// or unfetched body), never downgrade scores that were already computed
+					// with raw-HTML schema.org signals during ingest or search_all_mail.
+					if msg.PurchaseBaseScore > wantPurchaseScore {
+						wantPurchaseScore = msg.PurchaseBaseScore
+					}
+					if msg.ShippingBaseScore > wantShippingScore {
+						wantShippingScore = msg.ShippingBaseScore
+					}
+					wantKind = PurchaseKindNone
+					switch {
+					case wantPurchaseScore >= PurchasesScoreThreshold:
+						wantKind = PurchaseKindReceipt
+					case wantShippingScore >= PurchasesScoreThreshold:
+						wantKind = PurchaseKindShipping
+					}
+				}
+				if msg.PurchaseBaseScore != wantPurchaseScore ||
+					msg.ShippingBaseScore != wantShippingScore ||
+					msg.PurchaseKind != wantKind {
+					if err := q.UpdateMailMessagePurchaseScores(ctx, sqlcgen.UpdateMailMessagePurchaseScoresParams{
+						PurchaseBaseScore: wantPurchaseScore,
+						ShippingBaseScore: wantShippingScore,
+						PurchaseKind:      wantKind,
+						WorkspaceID:       workspaceID,
+						ID:                msg.ID,
+					}); err != nil {
+						return err
+					}
+					msg.PurchaseBaseScore = wantPurchaseScore
+					msg.ShippingBaseScore = wantShippingScore
+					msg.PurchaseKind = wantKind
 				}
 				if msg.IsDraft != 0 || isRuleViewExcludedFolderRole(live.FolderRole) {
 					continue

@@ -334,3 +334,67 @@ WHERE workspace_id = sqlc.arg(workspace_id)
   AND kind = 'maintenance.mail_rule_view_backfill'
   AND dedupe_key = sqlc.arg(dedupe_key)
   AND status = 'queued';
+
+-- name: UpdateMailMessagePurchaseScores :exec
+UPDATE mail_messages
+SET purchase_base_score = sqlc.arg(purchase_base_score),
+    shipping_base_score = sqlc.arg(shipping_base_score),
+    purchase_kind = COALESCE(NULLIF(sqlc.arg(purchase_kind), ''), 'none')
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND id = sqlc.arg(id);
+
+-- name: GetMailPurchaseSenderFeedback :one
+SELECT *
+FROM mail_purchase_sender_feedback
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND sender_address = sqlc.arg(sender_address);
+
+-- name: ListMailPurchaseSenderFeedback :many
+SELECT *
+FROM mail_purchase_sender_feedback
+WHERE workspace_id = sqlc.arg(workspace_id)
+ORDER BY sender_address ASC;
+
+-- name: UpsertMailPurchaseSenderFeedback :exec
+INSERT INTO mail_purchase_sender_feedback (
+    workspace_id, sender_address, bias_level, updated_at
+) VALUES (
+    sqlc.arg(workspace_id), sqlc.arg(sender_address), sqlc.arg(bias_level), sqlc.arg(updated_at)
+)
+ON CONFLICT(workspace_id, sender_address) DO UPDATE SET
+    bias_level = excluded.bias_level,
+    updated_at = excluded.updated_at;
+
+-- name: DeleteMailPurchaseSenderFeedback :execrows
+DELETE FROM mail_purchase_sender_feedback
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND sender_address = sqlc.arg(sender_address);
+
+-- name: DeleteAllMailPurchaseSenderFeedback :execrows
+DELETE FROM mail_purchase_sender_feedback
+WHERE workspace_id = sqlc.arg(workspace_id);
+
+-- name: ListActiveIncomingMailMessagesBySender :many
+SELECT sqlc.embed(m), f.role AS folder_role
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.is_draft = 0
+  AND m.from_address <> ''
+  AND lower(trim(m.from_address)) = sqlc.arg(sender_address)
+  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+ORDER BY m.sort_at DESC, m.id DESC;
+
+-- name: ListMailPurchasesReconcileBatch :many
+SELECT sqlc.embed(m), f.role AS folder_role, CAST(m.rowid AS INTEGER) AS message_rowid
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND m.is_draft = 0
+  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND (
+      CAST(sqlc.arg(cursor_rowid) AS INTEGER) = 0
+      OR m.rowid < CAST(sqlc.arg(cursor_rowid) AS INTEGER)
+  )
+ORDER BY m.rowid DESC
+LIMIT sqlc.arg(batch_limit);

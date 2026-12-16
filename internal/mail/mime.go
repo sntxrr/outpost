@@ -86,6 +86,7 @@ type ParsedMIME struct {
 	TextBody            string
 	HasHTML             bool
 	HasCalendarInvite   bool
+	PurchaseSchema      PurchaseSchemaSignals
 	Snippet             string
 	Attachments         []MailAttachmentMeta
 	Headers             []MailHeader
@@ -134,7 +135,9 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 		}
 		if ct == "text/html" {
 			out.HasHTML = true
-			out.TextBody = extractHTMLTextBody(string(bodyBytes))
+			rawHTML := string(bodyBytes)
+			out.PurchaseSchema = ExtractPurchaseSchemaSignals(rawHTML)
+			out.TextBody = extractHTMLTextBody(rawHTML)
 		} else {
 			out.TextBody = normalizeTextBody(string(bodyBytes))
 		}
@@ -241,6 +244,9 @@ func ParseMIME(raw []byte) (ParsedMIME, error) {
 		}
 	}
 
+	if htmlFallback != "" {
+		out.PurchaseSchema = ExtractPurchaseSchemaSignals(htmlFallback)
+	}
 	if strings.TrimSpace(out.TextBody) == "" && htmlFallback != "" {
 		out.TextBody = extractHTMLTextBody(htmlFallback)
 	}
