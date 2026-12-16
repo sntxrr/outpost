@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { holdDraftKeeperDiscard, markDraftKeeperDiscarded } from './autosave';
-import { fieldsFromDraft, getDraft, type ComposeAttachment, type ComposeInlineImage, type DraftRef, type MailDraft, type MailDraftCalendarInvite } from './drafts';
+import { fieldsFromDraft, getDraft, type ComposeAttachment, type ComposeInlineImage, type DraftRef, type MailDraft, type MailDraftCalendarInvite, type MailFollowUpSpec } from './drafts';
 import { clearAllSessionDismissals, clearSessionDismissals } from './send-check-dismissals';
 
 export type ComposeView = 'docked' | 'minimized' | 'expanded';
@@ -43,6 +43,7 @@ export interface ComposeSeed {
   plainText?: boolean | null;
   bodyText?: string;
   calendarInvite?: MailDraftCalendarInvite | null;
+  followUp?: MailFollowUpSpec | null;
   // When true (e.g. from + New → Meeting invite), opens Compose with the invite
   // strip active using the default local writable calendar and next whole hour.
   startWithInvite?: boolean;

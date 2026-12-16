@@ -534,3 +534,209 @@ test('on a <768px phone, Mailboxes renders Follow-ups between Snoozed and Schedu
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBe(0);
 });
+
+test('Compose Send split-button arming, reload persistence, Scheduled Send conflict prompt, Undo Send restore, and local Suggested Follow-Up chip', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await connectSendingAccount(context, origin, fakeMail, { undoSendSeconds: 10 });
+  await setPreferences(context, origin, {
+    calendar_timezone: 'America/New_York',
+    calendar_time_format: '24h',
+    mail_suggest_follow_up: true,
+  });
+
+  await page.goto('/mail');
+  await expect(page.getByTestId('mail-list-pane')).toBeVisible();
+
+  // 1. Open Compose: plain "?" question must NOT trigger the suggestion chip,
+  //    while an explicit reply ask triggers the quiet chip after ~800ms debounce.
+  await page.getByRole('button', { name: 'Compose' }).click();
+  const sheet = page.getByTestId('compose-sheet');
+  await expect(sheet).toBeVisible();
+
+  await sheet.getByRole('combobox', { name: 'To' }).fill('alex@partner.example');
+  await sheet.getByRole('combobox', { name: 'To' }).press('Enter');
+  await sheet.getByLabel('Subject').fill('Q4 timeline check');
+  const editor = sheet.getByRole('textbox', { name: 'Message' });
+  await editor.click();
+  await editor.fill('How are you doing this week?');
+
+  // Explicitly type a reply ask and confirm the chip appears, then verify Set + Remove.
+  await expect(sheet.getByTestId('compose-follow-up-suggestion')).toHaveCount(0);
+  await editor.fill('Please confirm if this schedule works for you.');
+  const suggestion = sheet.getByTestId('compose-follow-up-suggestion');
+  await expect(suggestion).toBeVisible();
+  await expect(suggestion).toContainText(/Follow up .+ if no reply\?/);
+
+  // Clicking Set arms the removable clock pill and hides the suggestion chip.
+  await suggestion.getByTestId('compose-follow-up-suggestion-set').click();
+  await expect(suggestion).toHaveCount(0);
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toBeVisible();
+
+  // Removing the pill clears it; dismissing the suggestion chip hides it for this session.
+  await sheet.getByTestId('compose-follow-up-remove').click();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toHaveCount(0);
+  await expect(suggestion).toBeVisible();
+  await suggestion.getByTestId('compose-follow-up-suggestion-dismiss').click();
+  await expect(suggestion).toHaveCount(0);
+
+  // 2. Open Send split-button menu -> verify Follow up presets & 9:00 AM custom default.
+  await sheet.getByTestId('compose-schedule-send').click();
+  const splitMenu = page.getByRole('menu', { name: 'Schedule send' });
+  await expect(splitMenu).toBeVisible();
+  await expect(splitMenu.getByTestId('compose-follow-up-preset-2d')).toBeVisible();
+  await expect(splitMenu.getByTestId('compose-follow-up-preset-3d')).toBeVisible();
+  await expect(splitMenu.getByTestId('compose-follow-up-preset-1w')).toBeVisible();
+  await splitMenu.getByTestId('compose-follow-up-custom').click();
+
+  const fuDialog = page.getByTestId('compose-follow-up-dialog');
+  await expect(fuDialog).toBeVisible();
+  await expect(fuDialog.getByTestId('compose-follow-up-custom-time')).toHaveValue('09:00');
+  await fuDialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(fuDialog).toBeHidden();
+
+  // Arm "2 days" preset, close Compose (saves draft), reload page, and reopen from Drafts.
+  await sheet.getByTestId('compose-schedule-send').click();
+  await splitMenu.getByTestId('compose-follow-up-preset-2d').click();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toContainText('Follow up in 2 days if no reply');
+
+  await sheet.getByRole('button', { name: 'Close' }).click();
+  await expect(sheet).toBeHidden();
+
+  await page.reload();
+  await page.getByRole('navigation', { name: 'Unified views' }).getByRole('button', { name: /^Drafts/ }).click();
+  await page.getByTestId('mail-drafts-view').getByRole('button', { name: /Q4 timeline check/ }).click();
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toContainText('Follow up in 2 days if no reply');
+
+  // 3. Undo Send cancels the pending send and restores the armed pill on the reopened draft.
+  await sheet.getByRole('button', { name: 'Send', exact: true }).click();
+  const toast = page.getByTestId('compose-notice');
+  await expect(toast.getByTestId('send-undo')).toBeVisible();
+  await toast.getByTestId('send-undo').click();
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toContainText('Follow up in 2 days if no reply');
+
+  // 4. Fixed follow-up date earlier than Scheduled Send deliver_at prompts for a later date.
+  await sheet.getByTestId('compose-schedule-send').click();
+  await splitMenu.getByTestId('compose-follow-up-custom').click();
+  await expect(fuDialog).toBeVisible();
+  // Default is tomorrow 09:00, which is strictly earlier than "Next week".
+  await fuDialog.getByTestId('compose-follow-up-submit').click();
+  await expect(fuDialog).toBeHidden();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toContainText('09:00');
+
+  await sheet.getByTestId('compose-schedule-send').click();
+  await splitMenu.getByRole('menuitem', { name: /^Next week/ }).click();
+  await expect(fuDialog).toBeVisible();
+  await expect(fuDialog.getByTestId('compose-follow-up-dialog-reason')).toContainText('before the scheduled send time');
+
+  // Accept the updated post-deliver_at follow-up time -> schedules cleanly.
+  await fuDialog.getByTestId('compose-follow-up-submit').click();
+  await expect(fuDialog).toBeHidden();
+  await expect(toast).toContainText('Message scheduled for');
+
+  // Undo Scheduled Send restores the reopened draft with the updated armed pill.
+  await toast.getByTestId('send-undo').click();
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toBeVisible();
+});
+
+test('due follow-ups surface in the Mail Notification Bell (dismissing leaves thread in Due) and Settings + Ctrl+K wire both follow-up toggles', async ({
+  page,
+  context,
+  origin,
+  dataDir,
+  fakeMail,
+}) => {
+  await connectSendingAccount(context, origin, fakeMail, { undoSendSeconds: 0 });
+  await setPreferences(context, origin, {
+    calendar_timezone: 'America/New_York',
+    calendar_time_format: '24h',
+    mail_suggest_follow_up: true,
+  });
+
+  // Send a message with a 2-day follow-up armed via Compose so it creates a real mail_follow_ups row.
+  await page.goto('/mail');
+  await page.getByRole('button', { name: 'Compose' }).click();
+  const sheet = page.getByTestId('compose-sheet');
+  await expect(sheet).toBeVisible();
+  await sheet.getByRole('combobox', { name: 'To' }).fill('samira@studio.example');
+  await sheet.getByRole('combobox', { name: 'To' }).press('Enter');
+  await sheet.getByLabel('Subject').fill('Bell follow-up alert');
+  await sheet.getByRole('textbox', { name: 'Message' }).click();
+  await sheet.getByRole('textbox', { name: 'Message' }).fill('Checking in on the revised scope.');
+  await sheet.getByTestId('compose-schedule-send').click();
+  await page.getByRole('menu', { name: 'Schedule send' }).getByTestId('compose-follow-up-preset-2d').click();
+  await expect(sheet.getByTestId('compose-follow-up-pill')).toContainText('2 days');
+  await sheet.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(sheet).toBeHidden();
+
+  // Wait for the sent follow-up row to exist, then mark it due in SQLite.
+  let followUpID = '';
+  await expect
+    .poll(async () => {
+      const res = await context.request.get(`${origin}/api/v1/mail/follow-ups`);
+      if (!res.ok()) return '';
+      const list = (await res.json()) as components['schemas']['MailFollowUpListResponse'];
+      const match = [...list.due, ...list.waiting].find((item) => item.subject === 'Bell follow-up alert');
+      followUpID = match?.id ?? '';
+      return followUpID;
+    })
+    .not.toBe('');
+
+  markFollowUpDueInDB(dataDir, followUpID);
+  await page.goto('/drive');
+
+  // 1. Due follow-up appears in the Workspace Header Notification Bell under 'Mail'.
+  const bell = page.getByTestId('notification-bell');
+  await expect(bell).toHaveAttribute('data-count', '1');
+  await bell.click();
+
+  const mailGroup = page.getByTestId('notifications-group-mail');
+  await expect(mailGroup).toBeVisible();
+  const bellItem = mailGroup.getByTestId(`notification-mail-follow-up-${followUpID}`);
+  await expect(bellItem).toBeVisible();
+  await expect(bellItem).toContainText('Bell follow-up alert');
+
+  // Clicking the Bell item deep-links to Follow-ups.
+  await bellItem.locator('a').click();
+  await expect(page).toHaveURL(/\/mail\?.*view=follow_ups/);
+  const dueSection = page.getByTestId('mail-follow-ups-due');
+  await expect(dueSection.getByTestId('mail-follow-up-row').filter({ hasText: 'Bell follow-up alert' })).toBeVisible();
+
+  // Dismissing the Bell entry clears it from the Bell while leaving the thread in Due.
+  await bell.click();
+  await expect(bellItem).toBeVisible();
+  await bellItem.getByRole('button', { name: 'Dismiss Bell follow-up alert' }).click();
+  await expect(bellItem).toHaveCount(0);
+  await expect(bell).toHaveAttribute('data-count', '0');
+  await expect(dueSection.getByTestId('mail-follow-up-row').filter({ hasText: 'Bell follow-up alert' })).toBeVisible();
+
+  // 2. User Settings -> Mail -> Reading & sending (#mail-suggest-follow-up) controls the Compose chip.
+  await page.goto('/settings/mail#mail-suggest-follow-up');
+  const suggestSetting = page.getByTestId('mail-suggest-follow-up-setting');
+  await expect(suggestSetting).toBeVisible();
+  const suggestSwitch = suggestSetting.getByRole('switch', { name: 'Suggest follow-up reminders' });
+  await expect(suggestSwitch).toBeChecked();
+  await suggestSwitch.click();
+  await expect(suggestSwitch).not.toBeChecked();
+
+  // 3. User Settings -> Notifications (#badge-settings copy + #mail-followup-notifications toggle).
+  await page.goto('/settings/notifications#mail-followup-notifications');
+  await expect(page.getByTestId('badge-settings')).toContainText('Mail Views and Follow-ups');
+  const followUpNotifSetting = page.getByTestId('mail-followup-notifications-setting');
+  await expect(followUpNotifSetting).toBeVisible();
+  await expect(followUpNotifSetting.getByRole('switch', { name: 'Follow-up reminders' })).toBeVisible();
+
+  // 4. Ctrl+K finds both new Settings anchors.
+  const searchBox = page.getByRole('combobox', { name: /search/i });
+  await searchBox.click();
+  await searchBox.fill('Suggest follow-up');
+  await expect(page.getByRole('option', { name: /Suggest follow-up reminders/i }).first()).toBeVisible();
+  await searchBox.fill('Follow-up reminders');
+  await expect(page.getByRole('option', { name: /Follow-up reminders/i }).first()).toBeVisible();
+});

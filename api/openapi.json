@@ -15305,6 +15305,9 @@
           "mail_desktop_notifications": {
             "type": "boolean"
           },
+          "mail_followup_desktop_notifications": {
+            "type": "boolean"
+          },
           "mail_hidden_views": {
             "description": "Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views.",
             "items": {
@@ -15359,6 +15362,9 @@
             "description": "Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes.",
             "maxLength": 64,
             "type": "string"
+          },
+          "mail_suggest_follow_up": {
+            "type": "boolean"
           },
           "mail_tab_title_count": {
             "type": "boolean"
@@ -15666,6 +15672,10 @@
             "description": "Allow desktop Email notifications while an Outpost tab is open and browser permission is granted.",
             "type": "boolean"
           },
+          "mail_followup_desktop_notifications": {
+            "description": "Allow desktop notifications when a Mail Follow-up Reminder becomes due.",
+            "type": "boolean"
+          },
           "mail_hidden_views": {
             "description": "Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases).",
             "items": {
@@ -15724,6 +15734,10 @@
           "mail_startup_account_id": {
             "description": "Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes.",
             "type": "string"
+          },
+          "mail_suggest_follow_up": {
+            "description": "Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask.",
+            "type": "boolean"
           },
           "mail_tab_title_count": {
             "description": "Show the Unified Inbox unread count in the browser tab title.",
@@ -15921,9 +15935,11 @@
           "mail_undo_send_seconds",
           "mail_inline_image_size",
           "mail_send_checks_enabled",
+          "mail_suggest_follow_up",
           "mail_badge_mode",
           "mail_tab_title_count",
           "mail_desktop_notifications",
+          "mail_followup_desktop_notifications",
           "mail_hidden_views",
           "tasks_auto_archive",
           "tasks_default_timed_reminder",
@@ -16479,7 +16495,7 @@
             "type": "string"
           },
           "resolved": {
-            "description": "True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared.",
+            "description": "True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared.",
             "type": "boolean"
           },
           "tag": {
@@ -16487,7 +16503,7 @@
             "type": "string"
           },
           "target_id": {
-            "description": "Conversation/message ID, event ID, or task ID opened on click.",
+            "description": "Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click.",
             "type": "string"
           },
           "title": {
@@ -16496,6 +16512,7 @@
           "type": {
             "enum": [
               "mail",
+              "mail_followup",
               "calendar_reminder",
               "task_reminder"
             ],
@@ -70287,12 +70304,12 @@
         "operationId": "getPushNotificationDetail",
         "parameters": [
           {
-            "description": "Opaque Outpost resource ID from the push payload (msg_..., evt_..., or tsk_...).",
+            "description": "Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Opaque Outpost resource ID from the push payload (msg_..., evt_..., or tsk_...).",
+              "description": "Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...).",
               "type": "string"
             }
           },
@@ -70305,6 +70322,7 @@
               "description": "Optional event type hint from the push payload.",
               "enum": [
                 "mail",
+                "mail_followup",
                 "calendar_reminder",
                 "task_reminder"
               ],

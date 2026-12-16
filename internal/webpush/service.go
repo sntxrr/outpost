@@ -29,6 +29,7 @@ import (
 
 const (
 	EventTypeMail             = "mail"
+	EventTypeMailFollowUp     = "mail_followup"
 	EventTypeCalendarReminder = "calendar_reminder"
 	EventTypeTaskReminder     = "task_reminder"
 
@@ -83,6 +84,11 @@ func (p Payload) Validate() error {
 	switch p.Type {
 	case EventTypeMail:
 		if !id.IsValid(id.PrefixMessage, p.ID) || p.Occurrence != "" {
+			return ErrInvalidPayload
+		}
+		return nil
+	case EventTypeMailFollowUp:
+		if !id.IsValid(id.PrefixMailFollowUp, p.ID) || p.Occurrence != "" {
 			return ErrInvalidPayload
 		}
 		return nil
@@ -541,6 +547,29 @@ func (s *Service) NotifyNewMail(ctx context.Context, workspaceID string, message
 		}
 	}
 	return total, nil
+}
+
+// NotifyMailFollowUp queues zero-content Web Push delivery jobs for one due
+// Follow-up Reminder (mfu_...) in workspaceID. Deduplication includes remindAt
+// so a rescheduled follow-up still notifies when its new wake time arrives.
+// Returns 0 without error when Web Push is off or the Workspace has no active
+// subscriptions.
+func (s *Service) NotifyMailFollowUp(ctx context.Context, workspaceID, followUpID, remindAt string) (int, error) {
+	if !s.Enabled() || s.jobs == nil {
+		return 0, nil
+	}
+	payload := Payload{
+		Type: EventTypeMailFollowUp,
+		ID:   followUpID,
+	}
+	if err := payload.Validate(); err != nil {
+		return 0, err
+	}
+	dedupeKey := "mail_followup:" + followUpID
+	if trimmed := strings.TrimSpace(remindAt); trimmed != "" {
+		dedupeKey += ":" + trimmed
+	}
+	return s.EnqueueNotification(ctx, workspaceID, payload, dedupeKey)
 }
 
 func (s *Service) enqueueForSubscriptions(

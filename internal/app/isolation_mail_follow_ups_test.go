@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
 
 const (
@@ -245,5 +247,72 @@ func TestMailFollowUpsWorkspaceListIsolation(t *testing.T) {
 	}
 	if c := getMailFollowUpCountsHTTP(t, f, f.adminCookie, ""); c.WaitingCount != 0 || c.DueCount != 0 {
 		t.Fatalf("Admin counts = %+v, want 0/0", c)
+	}
+}
+
+// TestMailFollowUpPushNotificationIsolation verifies
+// GET /api/v1/push/notifications/{id}?type=mail_followup enforces
+// authentication, strict Workspace isolation (including Admins), type matching,
+// and resolved status purely from SQLite.
+func TestMailFollowUpPushNotificationIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	aliceFU := createAliceFollowUpForIsolation(t, f, "Alice Push FU", "alice-push-fu@example.test", "Confidential Q4 Proposal")
+	detailURL := pushNotificationsPath + "/" + aliceFU.ID + "?type=mail_followup"
+
+	// 1. Unauthenticated request is rejected with 401.
+	resp, raw := doJSONReq(t, f.ti, http.MethodGet, detailURL, nil, nil, nil)
+	assertAccountStatus(t, resp, raw, http.StatusUnauthorized, "unauthenticated")
+
+	// 2. Foreign Workspaces (Bob and Admin) receive 404.
+	for _, foreign := range []*http.Cookie{f.bobCookie, f.adminCookie} {
+		resp, raw = doJSONReq(t, f.ti, http.MethodGet, detailURL, nil, foreign, nil)
+		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+	}
+
+	// 3. Type mismatch returns 404 even for the owning Workspace.
+	for _, wrongType := range []string{"mail", "calendar_reminder", "task_reminder"} {
+		resp, raw = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+aliceFU.ID+"?type="+wrongType, nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+	}
+
+	// 4. Owner gets 200; pending follow-up reports resolved=true until due.
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, detailURL, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
+	wantURL := "/mail?view=follow_ups&message=" + aliceFU.ThreadID
+	if detail.Type != webpush.EventTypeMailFollowUp ||
+		detail.ID != aliceFU.ID ||
+		detail.TargetID != aliceFU.ThreadID ||
+		detail.Title != "Follow up: Confidential Q4 Proposal" ||
+		detail.URL != wantURL ||
+		detail.Tag != "outpost-mail-followup-"+aliceFU.ID ||
+		detail.UserID != f.alice.ID ||
+		!detail.Resolved {
+		t.Fatalf("pending push detail = %+v", detail)
+	}
+
+	// 5. Mark due -> resolved becomes false; mark done -> resolved returns to true.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+		`UPDATE mail_follow_ups SET status = 'due' WHERE workspace_id = ? AND id = ?`,
+		f.alice.WorkspaceID, aliceFU.ID,
+	); err != nil {
+		t.Fatalf("mark follow-up due: %v", err)
+	}
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, detailURL, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	dueDetail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
+	if dueDetail.Resolved {
+		t.Fatalf("due follow-up detail reported resolved=true: %+v", dueDetail)
+	}
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailFollowUpsPath+"/"+aliceFU.ID+"/done", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, detailURL, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	doneDetail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
+	if !doneDetail.Resolved {
+		t.Fatalf("done follow-up detail reported resolved=false: %+v", doneDetail)
 	}
 }

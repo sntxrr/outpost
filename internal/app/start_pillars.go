@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
@@ -140,6 +143,54 @@ func (i *Instance) startMail(
 				}
 				if _, nerr := webpushSvc.NotifyNewMail(notifyCtx, wsID, byWorkspace[wsID]); nerr != nil {
 					i.logger.WarnContext(notifyCtx, "webpush: enqueue new mail notifications", "workspace_id", wsID, "count", len(byWorkspace[wsID]), "error", nerr)
+				}
+			}
+		},
+		OnFollowUpDue: func(notifyCtx context.Context, ev mail.FollowUpDueEvent) {
+			if ev.WorkspaceID == "" || ev.FollowUpID == "" || !webpushSvc.Enabled() {
+				return
+			}
+			prefs, perr := settingsSvc.Preferences(notifyCtx, ev.WorkspaceID)
+			if perr != nil {
+				i.logger.WarnContext(notifyCtx, "webpush: load preferences for follow-up reminder", "workspace_id", ev.WorkspaceID, "error", perr)
+				return
+			}
+			if !prefs.MailFollowUpDesktopNotifications {
+				return
+			}
+			enqueued, nerr := webpushSvc.NotifyMailFollowUp(notifyCtx, ev.WorkspaceID, ev.FollowUpID, ev.RemindAt)
+			if nerr != nil {
+				i.logger.WarnContext(notifyCtx, "webpush: enqueue follow-up notification", "workspace_id", ev.WorkspaceID, "follow_up_id", ev.FollowUpID, "error", nerr)
+				return
+			}
+			if enqueued > 0 {
+				nowStr := db.FormatTime(i.clock.Now().UTC())
+				wantRemindAt := ev.RemindAt
+				if parsed, terr := time.Parse(time.RFC3339Nano, ev.RemindAt); terr == nil {
+					wantRemindAt = db.FormatTime(parsed.UTC())
+				}
+				if serr := store.WriteTx(notifyCtx, func(txCtx context.Context, q *sqlcgen.Queries) error {
+					current, gerr := q.GetMailFollowUp(txCtx, sqlcgen.GetMailFollowUpParams{
+						WorkspaceID: ev.WorkspaceID,
+						ID:          ev.FollowUpID,
+					})
+					if errors.Is(gerr, sql.ErrNoRows) {
+						return nil
+					}
+					if gerr != nil {
+						return gerr
+					}
+					if current.Status != mail.FollowUpStatusDue || (wantRemindAt != "" && current.RemindAt != wantRemindAt) {
+						return nil
+					}
+					return q.SetMailFollowUpNotifiedAt(txCtx, sqlcgen.SetMailFollowUpNotifiedAtParams{
+						NotifiedAt:  nowStr,
+						UpdatedAt:   current.UpdatedAt,
+						WorkspaceID: ev.WorkspaceID,
+						ID:          ev.FollowUpID,
+					})
+				}); serr != nil {
+					i.logger.WarnContext(notifyCtx, "webpush: record follow-up notified_at", "workspace_id", ev.WorkspaceID, "follow_up_id", ev.FollowUpID, "error", serr)
 				}
 			}
 		},

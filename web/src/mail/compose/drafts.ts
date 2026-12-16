@@ -10,6 +10,7 @@ import { withoutSignatureHTML, withoutSignatureText, type SignatureContent } fro
 
 export type MailDraft = components['schemas']['MailDraftResource'];
 export type MailDraftCalendarInvite = components['schemas']['MailDraftCalendarInvite'];
+export type MailFollowUpSpec = components['schemas']['MailFollowUpSpec'];
 export type MailOutboxEntry = components['schemas']['MailOutboxResource'];
 export type MailReplySeed = components['schemas']['MailReplySeed'];
 type MailAddress = components['schemas']['MailAddress'];
@@ -65,6 +66,9 @@ export interface ComposeFields {
   // Optional meeting invitation attached to the draft ("Outlook flow").
   // null means no invite; non-null means an invite is attached and sent on Send.
   calendarInvite: MailDraftCalendarInvite | null;
+  // Optional Follow-up Reminder armed on this draft.
+  // null means no follow-up; non-null arms a reminder on send/schedule.
+  followUp: MailFollowUpSpec | null;
 }
 
 // The stored draft the sheet is writing to, and the version it last saw.
@@ -102,6 +106,7 @@ export function fieldsFromDraft(draft: MailDraft): ComposeFields {
     plainText: draft.plain_text,
     bodyText: draft.body_text ?? '',
     calendarInvite: draft.calendar_invite ? { ...draft.calendar_invite } : null,
+    followUp: draft.follow_up ? { ...draft.follow_up } : null,
   };
 }
 
@@ -165,7 +170,7 @@ export function isBlank(fields: ComposeFields, signature?: SignatureContent): bo
     : strippedHTML.replace(/<[^>]*>/gu, '').trim() ||
       (fields.plainText === null ? withoutSignatureText(fields.bodyText, signature).trim() : '');
   return fields.to.length + fields.cc.length + fields.bcc.length === 0 && !fields.subject.trim() && !text &&
-    !fields.quoteHTML && fields.attachments.length === 0 && !fields.calendarInvite && !/<img\b/u.test(strippedHTML);
+    !fields.quoteHTML && fields.attachments.length === 0 && !fields.calendarInvite && !fields.followUp && !/<img\b/u.test(strippedHTML);
 }
 
 // Whether a current-session new-message composer is blank (or holds only the
@@ -274,6 +279,9 @@ export function draftBody(fields: ComposeFields) {
     // Tri-state API contract: explicit null clears an existing invite on PUT;
     // sending the invite object creates/updates it.
     calendar_invite: fields.calendarInvite ? cleanDraftCalendarInvite(fields.calendarInvite) : null,
+    // Tri-state API contract: explicit null clears an existing follow-up on PUT;
+    // sending the spec object sets/updates it.
+    follow_up: fields.followUp ? { ...fields.followUp } : null,
   };
 }
 

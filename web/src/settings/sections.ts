@@ -50,7 +50,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
   {
     label: 'Apps',
     sections: [
-      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'vip', 'vips', 'invites', 'notifications', 'newsletters', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks'] },
+      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'vip', 'vips', 'invites', 'notifications', 'newsletters', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks', 'follow-up', 'follow up'] },
       { id: 'calendar', label: 'Calendar', icon: CalendarDays, to: '/settings/calendar',
         keywords: ['default calendar', 'birthdays', 'tasks', 'caldav', 'invites', 'invitations', 'auto-apply', 'import', 'ics', 'webcal', 'preferences'] },
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
@@ -65,7 +65,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
     sections: [
       { id: 'date-time', label: 'Date & time', icon: Clock, to: '/settings/date-time',
         keywords: ['date format', 'time format', 'time zone', 'timezone', 'week start', 'monday', 'sunday', '24 hour', '12 hour', 'iso', 'mdy', 'dmy', 'ymd', 'clock', 'utc'] },
-      { id: 'notifications', label: 'Notifications', icon: Bell, to: '/settings/notifications', keywords: ['reminders', 'alerts', 'badge'] },
+      { id: 'notifications', label: 'Notifications', icon: Bell, to: '/settings/notifications', keywords: ['reminders', 'alerts', 'badge', 'follow-up', 'follow up'] },
       { id: 'storage', label: 'Storage', icon: HardDrive, to: '/settings/storage', keywords: ['space', 'quota', 'usage', 'disk'] },
       { id: 'shortcuts', label: 'Keyboard shortcuts', icon: Keyboard, to: '/settings/shortcuts', keywords: ['keys', 'hotkeys', 'keybindings'] },
     ],
@@ -106,6 +106,13 @@ export const settingsControls: SettingsControl[] = [
     hash: 'mail-send-checks',
     keywords: ['send checks', 'pre-send', 'guardrails', 'attachment', 'forgotten attachment', 'missing recipient', 'empty subject', 'schedule send', 'compose'],
   },
+  {
+    id: 'mail-suggest-follow-up',
+    label: 'Suggest follow-up reminders',
+    section: 'mail',
+    hash: 'mail-suggest-follow-up',
+    keywords: ['follow-up', 'follow up', 'follow-ups', 'suggest follow-up', 'reminder', 'reminders', 'compose', 'deadline'],
+  },
   { id: 'mark-read-on-filing', label: 'Mark as read when filing', section: 'mail', hash: 'mark-read-on-filing', keywords: ['mark as read', 'mark read', 'unread', 'filing', 'trash', 'archive', 'move'] },
   { id: 'remote-images', label: 'Senders whose images always load', section: 'mail', hash: 'remote-images', keywords: ['images', 'remote content', 'pictures', 'senders', 'senders and lists'] },
   { id: 'unsubscribed-lists', label: 'Unsubscribed lists', section: 'mail', hash: 'unsubscribed-lists', keywords: ['unsubscribe', 'unsubscribed', 'mailing lists', 'newsletters', 'resubscribe', 'senders', 'senders and lists'] },
@@ -131,6 +138,13 @@ export const settingsControls: SettingsControl[] = [
   { id: 'calendar-subscription', label: 'Subscribe to a calendar', section: 'calendar-contacts', hash: 'calendar-subscription', keywords: ['ics', 'ical', 'webcal', 'feed', 'subscription'] },
   { id: 'calendar-reminders', label: 'Calendar reminders', section: 'notifications', hash: 'calendar-reminders', keywords: ['reminders', 'desktop notifications'] },
   { id: 'mail-notifications', label: 'Mail notifications', section: 'notifications', hash: 'mail-notifications', keywords: ['new mail', 'unread badge', 'tab title'] },
+  {
+    id: 'mail-followup-notifications',
+    label: 'Follow-up reminders',
+    section: 'notifications',
+    hash: 'mail-followup-notifications',
+    keywords: ['follow-up', 'follow up', 'follow-ups', 'mail follow-up', 'desktop notifications', 'reminders'],
+  },
   { id: 'tasks-auto-archive', label: 'Auto-archive finished tasks', section: 'tasks', hash: 'tasks-auto-archive', keywords: ['tasks', 'done', 'auto-archive', 'archive'] },
   { id: 'tasks-default-timed-reminder', label: 'Default reminder for timed tasks', section: 'tasks', hash: 'tasks-default-timed-reminder', keywords: ['tasks', 'reminder', 'timed', 'due time'] },
   { id: 'tasks-default-date-reminder', label: 'Default reminder for date-only tasks', section: 'tasks', hash: 'tasks-default-date-reminder', keywords: ['tasks', 'reminder', 'date-only', 'all-day'] },

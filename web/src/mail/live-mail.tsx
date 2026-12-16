@@ -5,13 +5,16 @@ import { apiClient } from '../api/client';
 import { preferencesQuery } from '../api/queries';
 import { requireData } from '../api/result';
 import {
+  isOpenNotificationTarget,
+  mailFollowUpNotificationTag,
   NOTIFICATION_ICON_URL,
   trackTabNotification,
-  useHasActiveWebPush,
   useRespondOpenNotificationTargets,
+  useWebPushState,
 } from '../notifications/web-push';
 import { useMailAccounts } from './accounts-query';
 import { type MailMessageSummary, useMailFolders } from './api';
+import { type MailFollowUp, useMailFollowUps } from './follow-ups-api';
 import { useMailShellSlots } from './shell-slots';
 import { allInboxesUnread } from './unified-nav';
 
@@ -54,14 +57,20 @@ export function MailLiveHost({ userID }: { userID: string }) {
   }, [unread, badgeMode, hasAuthWarning, prefs?.mail_tab_title_count]);
 
   useRespondOpenNotificationTargets();
-  const hasActiveWebPush = useHasActiveWebPush(userID, 'mail');
+  const webPush = useWebPushState(userID, 'mail');
 
   useNewMailNotifications({
     userID,
     ready: unread !== undefined,
     revision: foldersQuery.dataUpdatedAt,
     scope: allInboxesAccounts,
-    enabled: prefs?.mail_desktop_notifications === true && !hasActiveWebPush,
+    enabled: prefs?.mail_desktop_notifications === true && !webPush.active,
+    grouping: prefs?.mail_conversation_grouping ?? true,
+  });
+
+  useDueFollowUpNotifications({
+    userID,
+    enabled: prefs?.mail_followup_desktop_notifications === true && webPush.ready && !webPush.active,
     grouping: prefs?.mail_conversation_grouping ?? true,
   });
   return null;
@@ -185,6 +194,91 @@ function useNewMailNotifications({
       }
     });
   }, [enabled, ready, revision, scope, userID, navigate]);
+}
+
+function formatFollowUpRecipientSummary(item: MailFollowUp): string {
+  const labels = (item.to ?? [])
+    .map((person) => person.name?.trim() || person.address?.trim() || '')
+    .filter(Boolean);
+  if (labels.length === 0) return '';
+  if (labels.length === 1) return labels[0]!;
+  return `${labels[0]} +${labels.length - 1} more`;
+}
+
+/**
+ * In-tab desktop Notification fallback for newly due Mail Follow-up Reminders
+ * when `mail_followup_desktop_notifications` is enabled and Web Push is not
+ * active for this browser session.
+ */
+function useDueFollowUpNotifications({
+  userID,
+  enabled,
+  grouping,
+}: {
+  userID: string;
+  enabled: boolean;
+  grouping: boolean;
+}) {
+  const navigate = useNavigate();
+  const followUpsQuery = useMailFollowUps(userID, enabled);
+  const knownRef = useRef<{ userID: string; keys: Set<string> } | null>(null);
+
+  useEffect(() => {
+    if (!enabled) {
+      knownRef.current = null;
+      return;
+    }
+    if (!followUpsQuery.isSuccess) return;
+    const due = followUpsQuery.data?.due ?? [];
+    const currentKeys = due.map((item) => `${item.id}:${item.remind_at}`);
+    const seen = knownRef.current?.userID === userID ? knownRef.current : null;
+    if (!seen) {
+      knownRef.current = { userID, keys: new Set(currentKeys) };
+      return;
+    }
+    const fresh: MailFollowUp[] = [];
+    for (let idx = 0; idx < due.length; idx++) {
+      const key = currentKeys[idx]!;
+      if (!seen.keys.has(key)) {
+        seen.keys.add(key);
+        fresh.push(due[idx]!);
+      }
+    }
+    if (fresh.length === 0) return;
+    if (!window.isSecureContext || window.Notification?.permission !== 'granted') return;
+
+    for (const item of fresh) {
+      const targetID = grouping && item.thread_id
+        ? item.thread_id
+        : item.sent_message_id || item.thread_id || undefined;
+      if (
+        document.visibilityState === 'visible' &&
+        document.hasFocus() &&
+        isOpenNotificationTarget(item.id, targetID)
+      ) {
+        continue;
+      }
+      const subject = item.subject?.trim() || '';
+      const title = subject ? `Follow up: ${subject}` : 'Follow-up reminder';
+      const snippet = item.snippet?.trim() || '';
+      const recipient = formatFollowUpRecipientSummary(item);
+      const body = snippet || (recipient ? `No reply from ${recipient}` : 'No reply yet');
+      const tag = mailFollowUpNotificationTag(item.id) ?? `outpost-mail-followup-${item.id}`;
+      showNotification(
+        title,
+        body,
+        tag,
+        () => {
+          window.focus();
+          void navigate({
+            to: '/mail',
+            search: targetID ? { view: 'follow_ups', message: targetID } : { view: 'follow_ups' },
+          });
+        },
+        userID,
+      );
+    }
+  }, [enabled, followUpsQuery.data, followUpsQuery.isSuccess, grouping, navigate, userID]);
 }
 
 function senderName(m: MailMessageSummary): string {

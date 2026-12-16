@@ -144,6 +144,7 @@ function emptyFields(patch: Partial<ComposeFields> = {}): ComposeFields {
     plainText: null,
     bodyText: '',
     calendarInvite: null,
+    followUp: null,
     ...patch,
   };
 }
@@ -521,5 +522,34 @@ describe('calendar_invite draft serialization and restoration', () => {
         animated: true,
       },
     ]);
+  });
+
+  it('round-trips follow_up spec in fieldsFromDraft, draftBody, and isBlank', () => {
+    expect(draftBody(emptyFields({ followUp: null })).follow_up).toBeNull();
+    expect(draftBody(emptyFields({ followUp: { preset: '3d' } })).follow_up).toEqual({ preset: '3d' });
+    expect(isBlank(emptyFields({ followUp: { preset: '2d' } }))).toBe(false);
+
+    const draftWithFollowUp: MailDraft = {
+      id: 'drf_fu',
+      account_id: 'mac_1',
+      identity_id: '',
+      to: [{ address: 'alex@partner.example' }],
+      cc: [],
+      bcc: [],
+      subject: 'Proposal',
+      body_html: '<p>Hello</p>',
+      quote_html: '',
+      source_message_id: '',
+      source_kind: '',
+      attachments: [],
+      plain_text: false,
+      follow_up: { remind_at: '2026-12-20T14:00:00Z' },
+      etag: '"drf_fu-1"',
+      created_at: '2026-12-15T00:00:00Z',
+      updated_at: '2026-12-15T00:00:00Z',
+    };
+    expect(fieldsFromDraft(draftWithFollowUp).followUp).toEqual({
+      remind_at: '2026-12-20T14:00:00Z',
+    });
   });
 });

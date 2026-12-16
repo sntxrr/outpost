@@ -8,6 +8,7 @@ import {
   buildAdminSystemNotifications,
   buildCalendarReminderNotifications,
   buildMailApprovalNotifications,
+  buildMailFollowUpNotifications,
   buildMailRuleRunNotifications,
   buildMailSyncNotifications,
   buildNotificationDismissalInputs,
@@ -678,5 +679,63 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
       actionLabel: 'View rules',
       destination: { to: '/settings/mail', hash: 'mail-rules' },
     });
+  });
+
+  it('builds due Follow-up Reminder entries in the Mail group with Follow-ups deep-link and OS notification tag', () => {
+    const dueItems: components['schemas']['MailFollowUpResource'][] = [
+      {
+        id: 'mfu_01',
+        account_id: 'mac_1',
+        thread_id: 'thr_1',
+        sent_message_id: 'msg_1',
+        remind_at: '2026-12-16T14:00:00Z',
+        status: 'due',
+        subject: 'Q4 contract review',
+        to: [{ name: 'Alex Rivera', address: 'alex@partner.example' }],
+        created_at: '2026-12-14T14:00:00Z',
+        updated_at: '2026-12-16T14:00:00Z',
+      },
+      {
+        id: 'mfu_pending',
+        account_id: 'mac_1',
+        thread_id: 'thr_2',
+        sent_message_id: 'msg_2',
+        remind_at: '2026-12-20T14:00:00Z',
+        status: 'pending',
+        subject: 'Still waiting',
+        to: [{ address: 'bob@partner.example' }],
+        created_at: '2026-12-14T14:00:00Z',
+        updated_at: '2026-12-14T14:00:00Z',
+      },
+    ];
+
+    const grouped = buildMailFollowUpNotifications(dueItems, true);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]).toMatchObject({
+      id: 'mail-follow-up:mfu_01',
+      revision: '2026-12-16T14:00:00Z:due',
+      group: 'mail',
+      tone: 'info',
+      title: 'Q4 contract review',
+      detail: 'Follow-up due · No reply from Alex Rivera',
+      actionLabel: 'Open follow-up',
+      destination: { to: '/mail', search: { view: 'follow_ups', message: 'thr_1' } },
+      testID: 'notification-mail-follow-up-mfu_01',
+      notificationTag: 'outpost-mail-followup-mfu_01',
+    });
+
+    const ungrouped = buildMailFollowUpNotifications(dueItems, false);
+    expect(ungrouped[0]?.destination).toEqual({
+      to: '/mail',
+      search: { view: 'follow_ups', message: 'msg_1' },
+    });
+
+    expect(buildNotificationDismissalInputs(grouped)).toEqual([
+      {
+        item_id: 'mail-follow-up:mfu_01',
+        revision: '2026-12-16T14:00:00Z:due',
+        notification_tag: 'outpost-mail-followup-mfu_01',
+      },
+    ]);
   });
 });
