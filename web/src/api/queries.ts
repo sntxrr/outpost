@@ -1,4 +1,5 @@
 import { queryOptions, useQuery, type QueryClient } from '@tanstack/react-query';
+import { recordQuerySeq } from './query-seq';
 import { apiClient } from './client';
 import { requireData } from './result';
 
@@ -26,9 +27,10 @@ export const instanceQuery = queryOptions({
 export const preferencesQuery = (userID: string) => queryOptions({
   queryKey: ['settings', 'preferences', userID],
   staleTime: 30_000,
-  queryFn: async ({ signal }) => {
-    const { data } = await apiClient.GET('/api/v1/me/preferences', { signal });
+  queryFn: async ({ client, queryKey, signal }) => {
+    const { data, response } = await apiClient.GET('/api/v1/me/preferences', { signal });
     if (!data) throw new Error('Could not load appearance preferences.');
+    recordQuerySeq(response, { client, queryKey, signal });
     return data;
   },
 });

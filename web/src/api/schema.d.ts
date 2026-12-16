@@ -42374,6 +42374,7 @@ export interface operations {
             200: {
                 headers: {
                     ETag?: string;
+                    "X-Outpost-Latest-Seq"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -42410,6 +42411,7 @@ export interface operations {
             200: {
                 headers: {
                     ETag?: string;
+                    "X-Outpost-Latest-Seq"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -42473,6 +42475,7 @@ export interface operations {
             200: {
                 headers: {
                     ETag?: string;
+                    "X-Outpost-Latest-Seq"?: string;
                     [name: string]: unknown;
                 };
                 content: {

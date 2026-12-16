@@ -1444,3 +1444,44 @@ func TestMailPurchasesIncludeShippingPreferenceAndHook(t *testing.T) {
 		t.Fatalf("unexpected hookCalls = %+v", hookCalls)
 	}
 }
+
+func TestPreferencesLatestSeq(t *testing.T) {
+	t.Parallel()
+	env := newPrefTestEnv(t)
+	ctx := context.Background()
+	alice := env.createWorkspace(t, "alice")
+	bob := env.createWorkspace(t, "bob")
+
+	initial, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(alice initial): %v", err)
+	}
+	if initial.LatestSeq != 0 {
+		t.Fatalf("initial.LatestSeq = %d, want 0", initial.LatestSeq)
+	}
+
+	dark := "dark"
+	updated, err := env.svc.UpdatePreferences(ctx, alice, initial.ETag, PreferencePatch{Mode: &dark}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(alice): %v", err)
+	}
+	if updated.LatestSeq <= initial.LatestSeq {
+		t.Fatalf("updated.LatestSeq = %d, want > %d", updated.LatestSeq, initial.LatestSeq)
+	}
+
+	reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(alice reloaded): %v", err)
+	}
+	if reloaded.LatestSeq != updated.LatestSeq {
+		t.Fatalf("reloaded.LatestSeq = %d, want %d", reloaded.LatestSeq, updated.LatestSeq)
+	}
+
+	bobPrefs, err := env.svc.Preferences(ctx, bob.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(bob): %v", err)
+	}
+	if bobPrefs.LatestSeq != 0 {
+		t.Fatalf("bobPrefs.LatestSeq = %d, want 0 (Workspace isolation)", bobPrefs.LatestSeq)
+	}
+}

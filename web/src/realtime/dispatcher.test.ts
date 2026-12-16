@@ -2,6 +2,7 @@ import { InfiniteQueryObserver, QueryClient, QueryObserver, type InfiniteData } 
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startAdminEventStream } from '../admin/events';
+import { preferencesQuery } from '../api/queries';
 import { mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
 import {
   mailFollowUpCountsKey,
@@ -23,6 +24,7 @@ import {
 import { mailVIPsKey } from '../mail/vips-api';
 import { createWorkspaceEventDispatcher, type WorkspaceEventDispatcher } from './dispatcher';
 import { recordDriveQuerySeqValue } from './drive-seq';
+import { recordQuerySeqValue } from '../api/query-seq';
 import {
   createEventStreamConnector,
   StreamAuthError,
@@ -1822,5 +1824,168 @@ describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up
 
     inboxDeferred.resolve('inbox-v1');
     await vi.advanceTimersByTimeAsync(0);
+  });
+});
+
+describe('WorkspaceEventDispatcher — preferences live refresh & sequence-gated initial SSE catch-up', () => {
+  it('cancels an in-flight initial preferences fetch (data === undefined) when item.changed arrives', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const prefKey = preferencesQuery(userID).queryKey;
+    const staleInitial = createDeferred<string>();
+    const signals: AbortSignal[] = [];
+    let calls = 0;
+
+    const observer = observeQuery(queryClient, prefKey, async ({ signal }) => {
+      calls += 1;
+      signals.push(signal);
+      if (calls === 1) {
+        return await staleInitial.promise;
+      }
+      return 'dark-mode';
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    expect(observer.getCurrentResult().data).toBeUndefined();
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open({ latestSeq: 10n });
+
+    // Another tab updates preferences while this tab's initial GET is still in flight.
+    conn.emit('item.changed', {
+      pillar: 'settings',
+      resource_type: 'preferences',
+      resource_id: userID,
+    });
+
+    await vi.advanceTimersByTimeAsync(120);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(calls).toBe(2);
+    expect(observer.getCurrentResult().data).toBe('dark-mode');
+
+    // Resolving the aborted stale request afterward must not clobber fresh preferences.
+    staleInitial.resolve('light-mode');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observer.getCurrentResult().data).toBe('dark-mode');
+  });
+
+  it('skips initial preferences refetch when completed or in-flight preferences match the SSE sequence', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const prefKey = preferencesQuery(userID).queryKey;
+    const inFlightDeferred = createDeferred<string>();
+    const signals: AbortSignal[] = [];
+    const fetchPrefs = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signals.push(signal);
+      const value = await inFlightDeferred.promise;
+      recordQuerySeqValue(queryClient, prefKey, 42n, { signal });
+      return value;
+    });
+
+    observeQuery(queryClient, prefKey, fetchPrefs);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchPrefs).toHaveBeenCalledTimes(1);
+
+    dispatcher.start();
+    transport.latest().open({ latestSeq: 42n });
+    await vi.advanceTimersByTimeAsync(250);
+
+    // Pre-load in-flight preferences GET must NOT be canceled before its sequence is known.
+    expect(fetchPrefs).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Resolving at the matching sequence must not trigger a redundant refetch.
+    inFlightDeferred.resolve('light-mode');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetchPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it('catches up completed preferences when SSE opens at a newer sequence', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const prefKey = preferencesQuery(userID).queryKey;
+    let calls = 0;
+    const fetchPrefs = vi.fn(async () => {
+      calls += 1;
+      recordQuerySeqValue(queryClient, prefKey, calls === 1 ? 10n : 11n);
+      return calls === 1 ? 'system-mode' : 'dark-mode';
+    });
+
+    const observer = observeQuery(queryClient, prefKey, fetchPrefs);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchPrefs).toHaveBeenCalledTimes(1);
+    expect(observer.getCurrentResult().data).toBe('system-mode');
+
+    // Another tab updated preferences (seq 11) before this tab's SSE stream registered.
+    dispatcher.start();
+    transport.latest().open({ latestSeq: 11n });
+    await vi.advanceTimersByTimeAsync(120);
+
+    expect(fetchPrefs).toHaveBeenCalledTimes(2);
+    expect(observer.getCurrentResult().data).toBe('dark-mode');
+
+    // Once caught up to seq 11, no further refetches occur.
+    await vi.advanceTimersByTimeAsync(300);
+    expect(fetchPrefs).toHaveBeenCalledTimes(2);
+  });
+
+  it('catches up an in-flight preferences query that resolves with an older sequence than initial SSE open', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const prefKey = preferencesQuery(userID).queryKey;
+    const staleResponse = createDeferred<string>();
+    let calls = 0;
+
+    const observer = observeQuery(queryClient, prefKey, async ({ signal }) => {
+      calls += 1;
+      if (calls === 1) {
+        const value = await staleResponse.promise;
+        recordQuerySeqValue(queryClient, prefKey, 10n, { signal });
+        return value;
+      }
+      recordQuerySeqValue(queryClient, prefKey, 11n, { signal });
+      return 'dark-mode';
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    dispatcher.start();
+    transport.latest().open({ latestSeq: 11n });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(calls).toBe(1);
+
+    staleResponse.resolve('system-mode');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observer.getCurrentResult().data).toBe('system-mode');
+
+    await vi.advanceTimersByTimeAsync(120);
+    expect(calls).toBe(2);
+    expect(observer.getCurrentResult().data).toBe('dark-mode');
+  });
+
+  it('falls back to queueIfStarted when initial SSE open omits X-Outpost-Latest-Seq', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const prefKey = preferencesQuery(userID).queryKey;
+    let calls = 0;
+    const observer = observeQuery(queryClient, prefKey, async () => {
+      calls += 1;
+      return `v${calls}`;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    dispatcher.start();
+    transport.latest().open();
+    await vi.advanceTimersByTimeAsync(120);
+
+    expect(calls).toBe(2);
+    expect(observer.getCurrentResult().data).toBe('v2');
   });
 });

@@ -1,15 +1,9 @@
 import { EventSourceParserStream, type EventSourceMessage } from 'eventsource-parser/stream';
+import { LATEST_SEQ_HEADER, parseLatestSeq } from '../api/query-seq';
+
+export { LATEST_SEQ_HEADER, parseLatestSeq };
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'closed';
-
-export const LATEST_SEQ_HEADER = 'X-Outpost-Latest-Seq';
-
-export function parseLatestSeq(raw: string | null | undefined): bigint | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!/^\d+$/u.test(trimmed)) return undefined;
-  return BigInt(trimmed);
-}
 
 export interface EventStreamOpenInfo {
   readonly latestSeq?: bigint;

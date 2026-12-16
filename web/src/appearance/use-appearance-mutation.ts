@@ -10,6 +10,7 @@ import { apiClient } from '../api/client';
 import { preferencesQuery } from '../api/queries';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
+import { recordQuerySeq } from '../api/query-seq';
 import { bootstrapAppearance, themeIDs, type Appearance, type ModePref } from './theme';
 import { applyAppearance, readAppliedAppearance } from './use-appearance';
 
@@ -235,6 +236,7 @@ export function createAppearanceMutationOptions(
           ? { ...preferences, ...queue.unsaved }
           : preferences;
       queryClient.setQueryData(queryKey, nextCached);
+      recordQuerySeq(result.response, { client: queryClient, queryKey });
       publishQueue(queue);
       return preferences;
     },
