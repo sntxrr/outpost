@@ -1250,8 +1250,10 @@ export function ComposeSheet({
   }, [done, draft, isReopenedDraft, session.key, session.seed.reply]);
 
   function handleEscape(root: HTMLElement | null): boolean {
-    // Nested popovers or modal dialogs (Schedule send, Drive picker) own their Escape.
-    if (root?.querySelector(':popover-open, dialog[open]')) return false;
+    // Nested popovers or modal dialogs (Schedule send, Drive picker, Emoji picker) own their Escape.
+    if (root?.querySelector(':popover-open, dialog[open]') || document.querySelector('.emoji-picker-popover')) {
+      return false;
+    }
     if (plainWarning) {
       setPlainWarning(null);
       return true;

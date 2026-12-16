@@ -282,7 +282,8 @@ func TestMailFollowUpPushNotificationIsolation(t *testing.T) {
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
 	wantURL := "/mail?view=follow_ups&message=" + aliceFU.ThreadID
-	if detail.Type != webpush.EventTypeMailFollowUp ||
+	if detail.Type != webpush.EventTypeMail ||
+		detail.EventType != webpush.EventTypeMailFollowUp ||
 		detail.ID != aliceFU.ID ||
 		detail.TargetID != aliceFU.ThreadID ||
 		detail.Title != "Follow up: Confidential Q4 Proposal" ||
