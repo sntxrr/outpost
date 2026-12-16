@@ -289,6 +289,7 @@ test('User menu switches Light, Dark, and System appearance with keyboard nav, p
     await tab2.setViewportSize({ width: 1440, height: 900 });
     await tab2.emulateMedia({ colorScheme: 'light' });
     await tab2.goto('/contacts');
+    await expect(tab2.getByRole('button', { name: 'User menu', exact: true })).toBeVisible();
     await expect(tab2.locator('html')).toHaveAttribute('data-mode', 'light');
 
     const menu1 = await openUserMenu(page);

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
+	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -11,8 +12,9 @@ import (
 )
 
 type preferencesOutput struct {
-	ETag string `header:"ETag"`
-	Body settings.Preferences
+	ETag      string `header:"ETag"`
+	LatestSeq string `header:"X-Outpost-Latest-Seq" doc:"Latest workspace_changes sequence number visible in this preferences snapshot."`
+	Body      settings.Preferences
 }
 
 type patchPreferencesInput struct {
@@ -70,7 +72,11 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapSettingsError(ctx, deps.Logger, err)
 		}
-		return &preferencesOutput{ETag: prefs.ETag, Body: prefs}, nil
+		return &preferencesOutput{
+			ETag:      prefs.ETag,
+			LatestSeq: strconv.FormatInt(prefs.LatestSeq, 10),
+			Body:      prefs,
+		}, nil
 	})
 	patchOp := accountOperation("patchMyPreferences", http.MethodPatch, path, "Patch User preferences", "Preferences")
 	patchOp.Errors = []int{http.StatusNotFound, http.StatusPreconditionFailed, http.StatusUnprocessableEntity}
@@ -138,5 +144,9 @@ func updatePreferences(ctx context.Context, deps Dependencies, ifMatch string, p
 	if err != nil {
 		return nil, mapSettingsError(ctx, deps.Logger, err)
 	}
-	return &preferencesOutput{ETag: prefs.ETag, Body: prefs}, nil
+	return &preferencesOutput{
+		ETag:      prefs.ETag,
+		LatestSeq: strconv.FormatInt(prefs.LatestSeq, 10),
+		Body:      prefs,
+	}, nil
 }
