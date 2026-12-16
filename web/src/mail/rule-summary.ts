@@ -1,4 +1,4 @@
-import type { MailFolder, MailRuleAction, MailRuleCondition } from './api';
+import type { MailFolder, MailRule, MailRuleAction, MailRuleCondition } from './api';
 
 function operatorPhrase(op: MailRuleCondition['operator']): string {
   switch (op) {
@@ -65,4 +65,25 @@ export function summarizeMailRuleActions(
   foldersByID: ReadonlyMap<string, Pick<MailFolder, 'display_name' | 'imap_name'>>,
 ): string {
   return actions.map((action) => summarizeMailRuleAction(action, foldersByID)).join(', ');
+}
+
+export function effectiveMailRuleViewName(
+  rule: Pick<MailRule, 'name' | 'view_name'>,
+): string {
+  const custom = rule.view_name?.trim();
+  return custom ? custom : rule.name;
+}
+
+export function summarizeMailRuleOutcome(
+  rule: Pick<MailRule, 'name' | 'actions' | 'show_as_view' | 'view_name'>,
+  foldersByID: ReadonlyMap<string, Pick<MailFolder, 'display_name' | 'imap_name'>>,
+): string {
+  const parts: string[] = [];
+  if (rule.actions.length > 0) {
+    parts.push(summarizeMailRuleActions(rule.actions, foldersByID));
+  }
+  if (rule.show_as_view) {
+    parts.push(`Show as view "${effectiveMailRuleViewName(rule)}"`);
+  }
+  return parts.join(' · ');
 }

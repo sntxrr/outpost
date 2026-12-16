@@ -24,6 +24,7 @@ WHERE workspace_id = sqlc.arg(workspace_id);
 INSERT INTO mail_rules (
     id, workspace_id, mail_account_id, name, enabled, position,
     match_mode, conditions_json, actions_json, stop_processing,
+    show_as_view, view_name,
     match_count, last_matched_at, version, created_at, updated_at
 ) VALUES (
     sqlc.arg(id),
@@ -36,6 +37,8 @@ INSERT INTO mail_rules (
     sqlc.arg(conditions_json),
     sqlc.arg(actions_json),
     sqlc.arg(stop_processing),
+    sqlc.arg(show_as_view),
+    sqlc.arg(view_name),
     0,
     NULL,
     1,
@@ -53,6 +56,8 @@ SET mail_account_id = sqlc.arg(mail_account_id),
     conditions_json = sqlc.arg(conditions_json),
     actions_json = sqlc.arg(actions_json),
     stop_processing = sqlc.arg(stop_processing),
+    show_as_view = sqlc.arg(show_as_view),
+    view_name = sqlc.arg(view_name),
     version = version + 1,
     updated_at = sqlc.arg(updated_at)
 WHERE workspace_id = sqlc.arg(workspace_id)
@@ -85,6 +90,20 @@ FROM mail_rules
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND enabled = 1
 ORDER BY position ASC, id ASC;
+
+-- name: ListEnabledRuleViews :many
+SELECT id, name, view_name, position
+FROM mail_rules
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND enabled = 1
+  AND show_as_view = 1
+ORDER BY position ASC, id ASC;
+
+-- name: ListMailAccountRules :many
+SELECT id, show_as_view
+FROM mail_rules
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND mail_account_id = sqlc.arg(mail_account_id);
 
 -- name: RecordMailRuleMatches :exec
 UPDATE mail_rules

@@ -118,17 +118,56 @@ func ensureMessageViewOverrideKey(msg sqlcgen.MailMessage) string {
 	)
 }
 
-// classifyAndSyncMessageViewsTx evaluates built-in Mail Views for one active
-// message inside the caller's write transaction, honoring any surviving
-// mail_view_overrides rows keyed by (workspace_id, mail_account_id, view_override_key).
-// It returns the list of view_ids whose membership state changed.
+func loadEnabledRulesForViewsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]MailRuleResource, error) {
+	rows, err := q.ListEnabledMailRules(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make([]MailRuleResource, len(rows))
+	for i, row := range rows {
+		out[i] = ruleFromRow(row, nil)
+	}
+	return out, nil
+}
+
+// classifyAndSyncMessageViewsTx evaluates built-in Mail Views (on active
+// incoming folders) and enabled Rule-backed Mail Views (on active
+// non-Trash/Spam/Drafts folders) for one message inside the caller's write
+// transaction, honoring surviving mail_view_overrides rows keyed by
+// (workspace_id, mail_account_id, view_override_key).
 func (s *Service) classifyAndSyncMessageViewsTx(
 	ctx context.Context,
 	q *sqlcgen.Queries,
 	workspaceID string,
 	msg sqlcgen.MailMessage,
+	folderRole string,
 	nowStr string,
 ) ([]string, error) {
+	if msg.IsDraft != 0 || isRuleViewExcludedFolderRole(folderRole) {
+		return nil, nil
+	}
+	enabledRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, msg, folderRole, enabledRules, nowStr)
+}
+
+func (s *Service) classifyAndSyncMessageViewsWithRulesTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	workspaceID string,
+	msg sqlcgen.MailMessage,
+	folderRole string,
+	enabledRules []MailRuleResource,
+	nowStr string,
+) ([]string, error) {
+	if msg.IsDraft != 0 || isRuleViewExcludedFolderRole(folderRole) {
+		return nil, nil
+	}
 	overrideKey := ensureMessageViewOverrideKey(msg)
 	if overrideKey == "" {
 		return nil, nil
@@ -147,16 +186,22 @@ func (s *Service) classifyAndSyncMessageViewsTx(
 		overrideByView[ov.ViewID] = ov.Action
 	}
 
-	autoList := ClassifyBuiltInViews(BuiltInViewClassificationInput{
-		HasCalendarInvite: msg.HasCalendarInvite != 0,
-		FromAddress:       msg.FromAddress,
-		ListID:            msg.ListID,
-		ListUnsubscribe:   msg.ListUnsubscribe,
-		AutoSubmittedKind: msg.AutoSubmittedKind,
-	})
-	autoSet := make(map[string]bool, len(autoList))
-	for _, vid := range autoList {
-		autoSet[vid] = true
+	builtInExcluded := isViewExcludedFolderRole(folderRole)
+	autoSet := make(map[string]bool, len(builtInMaterializedViewIDs)+len(enabledRules))
+	if !builtInExcluded {
+		autoList := ClassifyBuiltInViews(BuiltInViewClassificationInput{
+			HasCalendarInvite: msg.HasCalendarInvite != 0,
+			FromAddress:       msg.FromAddress,
+			ListID:            msg.ListID,
+			ListUnsubscribe:   msg.ListUnsubscribe,
+			AutoSubmittedKind: msg.AutoSubmittedKind,
+		})
+		for _, vid := range autoList {
+			autoSet[vid] = true
+		}
+	}
+	for _, ruleViewID := range evaluateRuleViewsForMessage(enabledRules, msg) {
+		autoSet[ruleViewID] = true
 	}
 
 	existingRows, err := q.ListMailViewMembershipsForMessage(ctx, sqlcgen.ListMailViewMembershipsForMessageParams{
@@ -171,13 +216,24 @@ func (s *Service) classifyAndSyncMessageViewsTx(
 		existingByView[row.ViewID] = row.Source
 	}
 
-	candidateViews := make([]string, 0, len(builtInMaterializedViewIDs)+len(overrideByView))
-	seen := make(map[string]bool, len(builtInMaterializedViewIDs)+len(overrideByView))
-	for _, vid := range builtInMaterializedViewIDs {
-		seen[vid] = true
-		candidateViews = append(candidateViews, vid)
+	candidateViews := make([]string, 0, len(builtInMaterializedViewIDs)+len(enabledRules)+len(overrideByView))
+	seen := make(map[string]bool, len(builtInMaterializedViewIDs)+len(enabledRules)+len(overrideByView))
+	if !builtInExcluded {
+		for _, vid := range builtInMaterializedViewIDs {
+			seen[vid] = true
+			candidateViews = append(candidateViews, vid)
+		}
+	}
+	for _, rule := range enabledRules {
+		if rule.Enabled && rule.ShowAsView && !seen[rule.ID] {
+			seen[rule.ID] = true
+			candidateViews = append(candidateViews, rule.ID)
+		}
 	}
 	for vid := range overrideByView {
+		if builtInExcluded && !id.IsValid(id.PrefixMailRule, vid) {
+			continue
+		}
 		if !seen[vid] {
 			seen[vid] = true
 			candidateViews = append(candidateViews, vid)
@@ -243,18 +299,24 @@ func readHiddenMailViewsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID 
 	}
 }
 
-// ListViews returns the Workspace's Mail Views with live unread message and
-// conversation counts. When includeHidden is false, built-in views listed in
-// the user's mail_hidden_views preference are omitted.
+// ListViews returns the Workspace's Mail Views (Built-in Mail Views in fixed
+// order followed by enabled Rule-backed Mail Views in position ASC) with live
+// unread message and conversation counts. When includeHidden is false, built-in
+// views listed in the user's mail_hidden_views preference are omitted.
 func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidden bool) (MailViewListResponse, error) {
 	var (
 		countRows []sqlcgen.CountUnreadMailViewsRow
+		ruleViews []sqlcgen.ListEnabledRuleViewsRow
 		vipCounts sqlcgen.CountUnreadVIPMailRow
 		hidden    map[string]bool
 	)
 	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var err error
 		countRows, err = q.CountUnreadMailViews(ctx, workspaceID)
+		if err != nil {
+			return err
+		}
+		ruleViews, err = q.ListEnabledRuleViews(ctx, workspaceID)
 		if err != nil {
 			return err
 		}
@@ -283,7 +345,7 @@ func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidd
 		byView[r.ViewID] = r
 	}
 
-	items := make([]MailViewResource, 0, 1+len(builtInMaterializedViewIDs))
+	items := make([]MailViewResource, 0, 1+len(builtInMaterializedViewIDs)+len(ruleViews))
 	if vipHidden := hidden[MailViewVIP]; includeHidden || !vipHidden {
 		items = append(items, MailViewResource{
 			ID:                  MailViewVIP,
@@ -311,20 +373,37 @@ func (s *Service) ListViews(ctx context.Context, workspaceID string, includeHidd
 			UnreadConversations: counts.UnreadConversations,
 		})
 	}
+	for _, rv := range ruleViews {
+		counts := byView[rv.ID]
+		items = append(items, MailViewResource{
+			ID:                  rv.ID,
+			Kind:                MailViewKindRule,
+			Name:                effectiveRuleViewName(rv.ViewName, rv.Name),
+			Hidden:              false,
+			SupportsOverrides:   true,
+			UnreadMessages:      counts.UnreadMessages,
+			UnreadConversations: counts.UnreadConversations,
+		})
+	}
 	return MailViewListResponse{Items: items}, nil
 }
 
 // listViewCounts returns live unread counts for all built-in views (VIP +
-// materialized views) in workspaceID, including zero counts so open clients
-// decrement badges to 0.
+// materialized views) and enabled Rule-backed views in workspaceID, including
+// zero counts so open clients decrement badges to 0.
 func (s *Service) listViewCounts(ctx context.Context, workspaceID string) ([]sse.MailViewCounts, error) {
 	var (
 		rows      []sqlcgen.CountUnreadMailViewsRow
+		ruleViews []sqlcgen.ListEnabledRuleViewsRow
 		vipCounts sqlcgen.CountUnreadVIPMailRow
 	)
 	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var err error
 		rows, err = q.CountUnreadMailViews(ctx, workspaceID)
+		if err != nil {
+			return err
+		}
+		ruleViews, err = q.ListEnabledRuleViews(ctx, workspaceID)
 		if err != nil {
 			return err
 		}
@@ -350,7 +429,7 @@ func (s *Service) listViewCounts(ctx context.Context, workspaceID string) ([]sse
 	for _, r := range rows {
 		byView[r.ViewID] = r
 	}
-	out := make([]sse.MailViewCounts, 0, 1+len(builtInMaterializedViewIDs))
+	out := make([]sse.MailViewCounts, 0, 1+len(builtInMaterializedViewIDs)+len(ruleViews))
 	out = append(out, sse.MailViewCounts{
 		ViewID:              MailViewVIP,
 		UnreadMessages:      vipCounts.UnreadMessages,
@@ -360,6 +439,14 @@ func (s *Service) listViewCounts(ctx context.Context, workspaceID string) ([]sse
 		c := byView[viewID]
 		out = append(out, sse.MailViewCounts{
 			ViewID:              viewID,
+			UnreadMessages:      c.UnreadMessages,
+			UnreadConversations: c.UnreadConversations,
+		})
+	}
+	for _, rv := range ruleViews {
+		c := byView[rv.ID]
+		out = append(out, sse.MailViewCounts{
+			ViewID:              rv.ID,
 			UnreadMessages:      c.UnreadMessages,
 			UnreadConversations: c.UnreadConversations,
 		})
@@ -385,29 +472,51 @@ func (s *Service) publishViewCounts(ctx context.Context, workspaceID, accountID 
 	})
 }
 
+func requireEnabledRuleViewTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, viewID string) error {
+	row, err := requireRuleTx(ctx, q, workspaceID, viewID)
+	if errors.Is(err, ErrRuleNotFound) {
+		return ErrMailViewNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if !row.Enabled || row.ShowAsView == 0 {
+		return ErrMailViewNotFound
+	}
+	return nil
+}
+
 func (s *Service) resolveViewListFilter(
 	ctx context.Context,
 	workspaceID, viewID, accountID, cursor string,
-) (normViewID, normAccountID, beforeSortAt, beforeID string, err error) {
+) (normViewID, normAccountID, beforeSortAt, beforeID string, isRuleView bool, err error) {
 	normViewID = strings.TrimSpace(viewID)
-	if !isValidBuiltInListViewID(normViewID) {
-		return "", "", "", "", ErrMailViewNotFound
+	switch {
+	case isValidBuiltInListViewID(normViewID):
+		isRuleView = false
+	case id.IsValid(id.PrefixMailRule, normViewID):
+		if err := requireEnabledRuleViewTx(ctx, s.store.Queries(), workspaceID, normViewID); err != nil {
+			return "", "", "", "", false, err
+		}
+		isRuleView = true
+	default:
+		return "", "", "", "", false, ErrMailViewNotFound
 	}
 	normAccountID = strings.TrimSpace(accountID)
 	if normAccountID != "" {
 		if _, err := s.GetAccount(ctx, workspaceID, normAccountID); err != nil {
-			return "", "", "", "", err
+			return "", "", "", "", false, err
 		}
 	}
 	beforeSortAt, beforeID = firstPageReceivedAt, firstPageID
 	if strings.TrimSpace(cursor) != "" {
 		c, cerr := pagination.DecodeCursor(cursor)
 		if cerr != nil || !id.IsValid(id.PrefixMessage, c.ID) || strings.HasPrefix(c.Timestamp, pinnedCursorPrefix) {
-			return "", "", "", "", fmt.Errorf("%w: invalid pagination cursor", ErrInvalidMailView)
+			return "", "", "", "", false, fmt.Errorf("%w: invalid pagination cursor", ErrInvalidMailView)
 		}
 		beforeSortAt, beforeID = c.Timestamp, c.ID
 	}
-	return normViewID, normAccountID, beforeSortAt, beforeID, nil
+	return normViewID, normAccountID, beforeSortAt, beforeID, isRuleView, nil
 }
 
 // ListViewMessages returns a keyset-paginated slice of active messages
@@ -418,7 +527,7 @@ func (s *Service) ListViewMessages(ctx context.Context, workspaceID string, para
 	if err != nil {
 		return pagination.Page[MailMessageSummary]{}, fmt.Errorf("%w: %v", ErrInvalidMailView, err)
 	}
-	viewID, accountID, beforeSortAt, beforeID, err := s.resolveViewListFilter(ctx, workspaceID, params.ViewID, params.AccountID, params.Cursor)
+	viewID, accountID, beforeSortAt, beforeID, isRuleView, err := s.resolveViewListFilter(ctx, workspaceID, params.ViewID, params.AccountID, params.Cursor)
 	if err != nil {
 		return pagination.Page[MailMessageSummary]{}, err
 	}
@@ -454,6 +563,7 @@ func (s *Service) ListViewMessages(ctx context.Context, workspaceID string, para
 				ViewID:            viewID,
 				WorkspaceID:       workspaceID,
 				AccountID:         accountID,
+				ExcludeSent:       boolToInt64(!isRuleView),
 				OnlyUnread:        boolToInt64(params.Unread),
 				OnlyStarred:       boolToInt64(params.Starred),
 				OnlyHasAttachment: boolToInt64(params.HasAttachment),
@@ -509,7 +619,7 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 	if err != nil {
 		return pagination.Page[MailConversationSummary]{}, fmt.Errorf("%w: %v", ErrInvalidMailView, err)
 	}
-	viewID, accountID, beforeSortAt, beforeID, err := s.resolveViewListFilter(ctx, workspaceID, params.ViewID, params.AccountID, params.Cursor)
+	viewID, accountID, beforeSortAt, beforeID, isRuleView, err := s.resolveViewListFilter(ctx, workspaceID, params.ViewID, params.AccountID, params.Cursor)
 	if err != nil {
 		return pagination.Page[MailConversationSummary]{}, err
 	}
@@ -548,6 +658,7 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 				ViewID:            viewID,
 				WorkspaceID:       workspaceID,
 				AccountID:         accountID,
+				ExcludeSent:       boolToInt64(!isRuleView),
 				OnlyUnread:        boolToInt64(params.Unread),
 				OnlyStarred:       boolToInt64(params.Starred),
 				OnlyHasAttachment: boolToInt64(params.HasAttachment),
@@ -636,7 +747,12 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 	if viewID == MailViewVIP {
 		return MailViewOverrideResult{}, fmt.Errorf("%w: VIP is managed via VIP senders, not manual message overrides", ErrInvalidMailView)
 	}
-	if !isValidMaterializedBuiltInViewID(viewID) {
+	isRuleView := false
+	switch {
+	case isValidMaterializedBuiltInViewID(viewID):
+	case id.IsValid(id.PrefixMailRule, viewID):
+		isRuleView = true
+	default:
 		return MailViewOverrideResult{}, ErrMailViewNotFound
 	}
 	switch params.Action {
@@ -658,6 +774,11 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 		}
 	}
 
+	isExcludedRole := isViewExcludedFolderRole
+	if isRuleView {
+		isExcludedRole = isRuleViewExcludedFolderRole
+	}
+
 	var (
 		res    MailViewOverrideResult
 		change wsync.Change
@@ -669,6 +790,11 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 		}
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
+		}
+		if isRuleView {
+			if err := requireEnabledRuleViewTx(ctx, q, workspaceID, viewID); err != nil {
+				return err
+			}
 		}
 
 		var targets []sqlcgen.MailMessage
@@ -698,7 +824,10 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 				if !ok {
 					return ErrMessageNotFound
 				}
-				if g.MailMessage.IsDraft != 0 || isViewExcludedFolderRole(g.FolderRole) {
+				if g.MailMessage.IsDraft != 0 || isExcludedRole(g.FolderRole) {
+					if isRuleView {
+						return fmt.Errorf("%w: messages in Trash, Spam, or Drafts cannot be modified in Rule-backed Mail Views", ErrInvalidMailView)
+					}
 					return fmt.Errorf("%w: messages in Trash, Spam, Drafts, or Sent cannot be modified in incoming Mail Views", ErrInvalidMailView)
 				}
 				addTarget(g.MailMessage)
@@ -714,6 +843,7 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 				ViewID:      viewID,
 				WorkspaceID: workspaceID,
 				ThreadID:    resolvedTID,
+				ExcludeSent: boolToInt64(!isRuleView),
 			})
 			if err != nil {
 				return err
@@ -748,6 +878,11 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 		updatedMsgIDs := make([]string, 0, len(targets))
 		updatedMsgSet := make(map[string]bool, len(targets))
 		previous := make([]MailViewOverridePreviousState, 0, len(targets))
+
+		enabledViewRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
 
 		for _, msg := range targets {
 			overrideKey := ensureMessageViewOverrideKey(msg)
@@ -817,10 +952,10 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 				return err
 			}
 			for _, cp := range copies {
-				if cp.MailMessage.IsDraft != 0 || isViewExcludedFolderRole(cp.FolderRole) {
+				if cp.MailMessage.IsDraft != 0 || isExcludedRole(cp.FolderRole) {
 					continue
 				}
-				if _, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, cp.MailMessage, nowStr); err != nil {
+				if _, err := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, cp.MailMessage, cp.FolderRole, enabledViewRules, nowStr); err != nil {
 					return err
 				}
 				if !updatedMsgSet[cp.MailMessage.ID] {
@@ -866,7 +1001,12 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 	if viewID == MailViewVIP {
 		return MailViewOverrideResult{}, fmt.Errorf("%w: VIP is managed via VIP senders, not manual message overrides", ErrInvalidMailView)
 	}
-	if !isValidMaterializedBuiltInViewID(viewID) {
+	isRuleView := false
+	switch {
+	case isValidMaterializedBuiltInViewID(viewID):
+	case id.IsValid(id.PrefixMailRule, viewID):
+		isRuleView = true
+	default:
 		return MailViewOverrideResult{}, ErrMailViewNotFound
 	}
 	if len(params.Items) == 0 {
@@ -891,6 +1031,11 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 		}
 	}
 
+	isExcludedRole := isViewExcludedFolderRole
+	if isRuleView {
+		isExcludedRole = isRuleViewExcludedFolderRole
+	}
+
 	var (
 		res    MailViewOverrideResult
 		change wsync.Change
@@ -903,10 +1048,20 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
+		if isRuleView {
+			if err := requireEnabledRuleViewTx(ctx, q, workspaceID, viewID); err != nil {
+				return err
+			}
+		}
 
 		updatedMsgIDs := make([]string, 0, len(params.Items))
 		updatedMsgSet := make(map[string]bool, len(params.Items))
 		previous := make([]MailViewOverridePreviousState, 0, len(params.Items))
+
+		enabledViewRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
 
 		for _, it := range params.Items {
 			var accountID, overrideKey, repMsgID string
@@ -1011,10 +1166,10 @@ func (s *Service) UndoViewOverride(ctx context.Context, workspaceID, userID stri
 				return err
 			}
 			for _, cp := range copies {
-				if cp.MailMessage.IsDraft != 0 || isViewExcludedFolderRole(cp.FolderRole) {
+				if cp.MailMessage.IsDraft != 0 || isExcludedRole(cp.FolderRole) {
 					continue
 				}
-				if _, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, cp.MailMessage, nowStr); err != nil {
+				if _, err := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, cp.MailMessage, cp.FolderRole, enabledViewRules, nowStr); err != nil {
 					return err
 				}
 				if !updatedMsgSet[cp.MailMessage.ID] {
@@ -1111,6 +1266,7 @@ func activeViewsForMessagesTx(ctx context.Context, q *sqlcgen.Queries, workspace
 	unique := slices.Clone(messageIDs)
 	slices.Sort(unique)
 	unique = slices.Compact(unique)
+	hasRuleView := false
 	for _, chunk := range chunks(unique) {
 		rows, err := q.ListActiveMailViewIDsForMessages(ctx, sqlcgen.ListActiveMailViewIDsForMessagesParams{
 			WorkspaceID: workspaceID,
@@ -1120,11 +1276,62 @@ func activeViewsForMessagesTx(ctx context.Context, q *sqlcgen.Queries, workspace
 			return nil, err
 		}
 		for _, r := range rows {
+			if id.IsValid(id.PrefixMailRule, r.ViewID) {
+				hasRuleView = true
+			}
 			out[r.MessageID] = append(out[r.MessageID], r.ViewID)
 		}
 	}
+	var ruleRank map[string]int
+	if hasRuleView {
+		rvRows, err := q.ListEnabledRuleViews(ctx, workspaceID)
+		if err != nil {
+			return nil, err
+		}
+		ruleRank = make(map[string]int, len(rvRows))
+		for i, rv := range rvRows {
+			ruleRank[rv.ID] = i
+		}
+	}
 	for mid, vids := range out {
-		out[mid] = sortMailViewIDs(vids)
+		out[mid] = sortMailViewIDsWithRuleRank(vids, ruleRank)
 	}
 	return out, nil
+}
+
+func sortMailViewIDsWithRuleRank(ids []string, ruleRank map[string]int) []string {
+	if len(ids) <= 1 {
+		return ids
+	}
+	builtInRank := func(viewID string) int {
+		switch viewID {
+		case MailViewVIP:
+			return 0
+		case MailViewInvites:
+			return 1
+		case MailViewNotifications:
+			return 2
+		case MailViewNewsletters:
+			return 3
+		case MailViewPurchases:
+			return 4
+		default:
+			return 5
+		}
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		ra, rb := builtInRank(a), builtInRank(b)
+		if ra != rb {
+			return ra - rb
+		}
+		if ra == 5 && ruleRank != nil {
+			pa, oka := ruleRank[a]
+			pb, okb := ruleRank[b]
+			if oka && okb && pa != pb {
+				return pa - pb
+			}
+		}
+		return strings.Compare(a, b)
+	})
+	return slices.Compact(ids)
 }

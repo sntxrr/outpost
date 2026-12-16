@@ -4672,12 +4672,11 @@
         "additionalProperties": false,
         "properties": {
           "actions": {
-            "description": "Between 1 and 6 actions to perform when the rule matches.",
+            "description": "0 to 6 actions to perform when the rule matches (at least 1 required unless show_as_view is true).",
             "items": {
               "$ref": "#/components/schemas/MailRuleAction"
             },
             "maxItems": 6,
-            "minItems": 1,
             "type": [
               "array",
               "null"
@@ -4718,16 +4717,24 @@
             "minLength": 1,
             "type": "string"
           },
+          "show_as_view": {
+            "description": "When true, matching active mail is shown as a Rule-backed Mail View in Views.",
+            "type": "boolean"
+          },
           "stop_processing": {
             "description": "Stop evaluating lower-priority rules when this rule matches.",
             "type": "boolean"
+          },
+          "view_name": {
+            "description": "Optional display name for the Rule-backed Mail View (defaults to rule name when blank; up to 100 characters after trimming).",
+            "maxLength": 256,
+            "type": "string"
           }
         },
         "required": [
           "name",
           "match_mode",
-          "conditions",
-          "actions"
+          "conditions"
         ],
         "type": "object"
       },
@@ -11938,11 +11945,19 @@
             "format": "int64",
             "type": "integer"
           },
+          "show_as_view": {
+            "description": "When true, matching active mail is shown as a Rule-backed Mail View in Views.",
+            "type": "boolean"
+          },
           "stop_processing": {
             "description": "Stop evaluating lower-priority rules when this rule matches.",
             "type": "boolean"
           },
           "updated_at": {
+            "type": "string"
+          },
+          "view_name": {
+            "description": "Optional display name for the Rule-backed Mail View (defaults to the rule name when blank).",
             "type": "string"
           }
         },
@@ -11956,6 +11971,8 @@
           "conditions",
           "actions",
           "stop_processing",
+          "show_as_view",
+          "view_name",
           "match_count",
           "last_matched_at",
           "missing_folder",
@@ -22186,12 +22203,11 @@
         "additionalProperties": false,
         "properties": {
           "actions": {
-            "description": "Replacement action list (1 to 6 items).",
+            "description": "Replacement action list (0 to 6 items; at least 1 required unless show_as_view is true).",
             "items": {
               "$ref": "#/components/schemas/MailRuleAction"
             },
             "maxItems": 6,
-            "minItems": 1,
             "type": "array"
           },
           "conditions": {
@@ -22225,9 +22241,18 @@
             "maxLength": 256,
             "type": "string"
           },
+          "show_as_view": {
+            "description": "Updated show_as_view flag.",
+            "type": "boolean"
+          },
           "stop_processing": {
             "description": "Updated stop_processing flag.",
             "type": "boolean"
+          },
+          "view_name": {
+            "description": "Updated optional display name for the Rule-backed Mail View.",
+            "maxLength": 256,
+            "type": "string"
           }
         },
         "type": "object"

@@ -7,6 +7,7 @@ package sqlcgen
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 )
 
@@ -58,6 +59,30 @@ func (q *Queries) BackfillMailMessageViewColumns(ctx context.Context, arg Backfi
 	return err
 }
 
+const cancelQueuedRuleViewBackfillJob = `-- name: CancelQueuedRuleViewBackfillJob :execrows
+UPDATE jobs
+SET status = 'cancelled',
+    updated_at = ?1
+WHERE workspace_id = ?2
+  AND kind = 'maintenance.mail_rule_view_backfill'
+  AND dedupe_key = ?3
+  AND status = 'queued'
+`
+
+type CancelQueuedRuleViewBackfillJobParams struct {
+	UpdatedAt   string         `json:"updated_at"`
+	WorkspaceID sql.NullString `json:"workspace_id"`
+	DedupeKey   sql.NullString `json:"dedupe_key"`
+}
+
+func (q *Queries) CancelQueuedRuleViewBackfillJob(ctx context.Context, arg CancelQueuedRuleViewBackfillJobParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, cancelQueuedRuleViewBackfillJob, arg.UpdatedAt, arg.WorkspaceID, arg.DedupeKey)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const countUnreadMailViews = `-- name: CountUnreadMailViews :many
 SELECT
     v.view_id,
@@ -70,7 +95,8 @@ WHERE v.workspace_id = ?1
   AND v.source IN ('auto', 'manual_add')
   AND m.is_read = 0
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (f.role <> 'sent' OR substr(v.view_id, 1, 4) = 'mrl_')
 GROUP BY v.view_id
 `
 
@@ -146,6 +172,25 @@ func (q *Queries) DeleteMailViewMembership(ctx context.Context, arg DeleteMailVi
 	return result.RowsAffected()
 }
 
+const deleteMailViewMembershipsForView = `-- name: DeleteMailViewMembershipsForView :execrows
+DELETE FROM mail_view_memberships
+WHERE workspace_id = ?1
+  AND view_id = ?2
+`
+
+type DeleteMailViewMembershipsForViewParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ViewID      string `json:"view_id"`
+}
+
+func (q *Queries) DeleteMailViewMembershipsForView(ctx context.Context, arg DeleteMailViewMembershipsForViewParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMailViewMembershipsForView, arg.WorkspaceID, arg.ViewID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMailViewOverride = `-- name: DeleteMailViewOverride :execrows
 DELETE FROM mail_view_overrides
 WHERE workspace_id = ?1
@@ -172,6 +217,79 @@ func (q *Queries) DeleteMailViewOverride(ctx context.Context, arg DeleteMailView
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const deleteMailViewOverridesForView = `-- name: DeleteMailViewOverridesForView :execrows
+DELETE FROM mail_view_overrides
+WHERE workspace_id = ?1
+  AND view_id = ?2
+`
+
+type DeleteMailViewOverridesForViewParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ViewID      string `json:"view_id"`
+}
+
+func (q *Queries) DeleteMailViewOverridesForView(ctx context.Context, arg DeleteMailViewOverridesForViewParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMailViewOverridesForView, arg.WorkspaceID, arg.ViewID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteStaleRuleViewAutoMemberships = `-- name: DeleteStaleRuleViewAutoMemberships :execrows
+DELETE FROM mail_view_memberships
+WHERE mail_view_memberships.workspace_id = ?1
+  AND mail_view_memberships.view_id = ?2
+  AND mail_view_memberships.source = 'auto'
+  AND EXISTS (
+      SELECT 1
+      FROM mail_messages m
+      JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+      WHERE m.workspace_id = mail_view_memberships.workspace_id
+        AND m.id = mail_view_memberships.message_id
+        AND (
+            m.is_draft <> 0
+            OR f.role IN ('trash', 'spam', 'drafts')
+            OR (?3 <> '' AND m.mail_account_id <> ?3)
+        )
+  )
+`
+
+type DeleteStaleRuleViewAutoMembershipsParams struct {
+	WorkspaceID   string      `json:"workspace_id"`
+	ViewID        string      `json:"view_id"`
+	MailAccountID interface{} `json:"mail_account_id"`
+}
+
+func (q *Queries) DeleteStaleRuleViewAutoMemberships(ctx context.Context, arg DeleteStaleRuleViewAutoMembershipsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteStaleRuleViewAutoMemberships, arg.WorkspaceID, arg.ViewID, arg.MailAccountID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const getMailViewMembershipSource = `-- name: GetMailViewMembershipSource :one
+SELECT source
+FROM mail_view_memberships
+WHERE workspace_id = ?1
+  AND view_id = ?2
+  AND message_id = ?3
+`
+
+type GetMailViewMembershipSourceParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ViewID      string `json:"view_id"`
+	MessageID   string `json:"message_id"`
+}
+
+func (q *Queries) GetMailViewMembershipSource(ctx context.Context, arg GetMailViewMembershipSourceParams) (string, error) {
+	row := q.db.QueryRowContext(ctx, getMailViewMembershipSource, arg.WorkspaceID, arg.ViewID, arg.MessageID)
+	var source string
+	err := row.Scan(&source)
+	return source, err
 }
 
 const getMailViewOverride = `-- name: GetMailViewOverride :one
@@ -245,7 +363,19 @@ WHERE v.workspace_id = ?1
   AND v.message_id IN (/*SLICE:message_ids*/?)
   AND v.source IN ('auto', 'manual_add')
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (f.role <> 'sent' OR substr(v.view_id, 1, 4) = 'mrl_')
+  AND (
+      substr(v.view_id, 1, 4) <> 'mrl_'
+      OR EXISTS (
+          SELECT 1
+          FROM mail_rules r
+          WHERE r.workspace_id = v.workspace_id
+            AND r.id = v.view_id
+            AND r.enabled = 1
+            AND r.show_as_view = 1
+      )
+  )
 ORDER BY v.message_id ASC, v.view_id ASC
 `
 
@@ -307,7 +437,8 @@ LEFT JOIN mail_view_memberships v
 WHERE m.workspace_id = ?2
   AND m.thread_id = ?3
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (CAST(?4 AS INTEGER) = 0 OR f.role <> 'sent')
 ORDER BY m.sort_at DESC, m.id DESC
 `
 
@@ -315,6 +446,7 @@ type ListActiveThreadMessagesForViewParams struct {
 	ViewID      string `json:"view_id"`
 	WorkspaceID string `json:"workspace_id"`
 	ThreadID    string `json:"thread_id"`
+	ExcludeSent int64  `json:"exclude_sent"`
 }
 
 type ListActiveThreadMessagesForViewRow struct {
@@ -324,7 +456,12 @@ type ListActiveThreadMessagesForViewRow struct {
 }
 
 func (q *Queries) ListActiveThreadMessagesForView(ctx context.Context, arg ListActiveThreadMessagesForViewParams) ([]ListActiveThreadMessagesForViewRow, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveThreadMessagesForView, arg.ViewID, arg.WorkspaceID, arg.ThreadID)
+	rows, err := q.db.QueryContext(ctx, listActiveThreadMessagesForView,
+		arg.ViewID,
+		arg.WorkspaceID,
+		arg.ThreadID,
+		arg.ExcludeSent,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -555,6 +692,122 @@ func (q *Queries) ListMailMessagesByViewOverrideKey(ctx context.Context, arg Lis
 	return items, nil
 }
 
+const listMailRuleViewBackfillBatch = `-- name: ListMailRuleViewBackfillBatch :many
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, f.role AS folder_role, CAST(m.rowid AS INTEGER) AS message_rowid
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = ?1
+  AND (?2 = '' OR m.mail_account_id = ?2)
+  AND m.is_draft = 0
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (
+      CAST(?3 AS INTEGER) = 0
+      OR m.rowid < CAST(?3 AS INTEGER)
+  )
+ORDER BY m.rowid DESC
+LIMIT ?4
+`
+
+type ListMailRuleViewBackfillBatchParams struct {
+	WorkspaceID   string      `json:"workspace_id"`
+	MailAccountID interface{} `json:"mail_account_id"`
+	CursorRowid   int64       `json:"cursor_rowid"`
+	BatchLimit    int64       `json:"batch_limit"`
+}
+
+type ListMailRuleViewBackfillBatchRow struct {
+	MailMessage  MailMessage `json:"mail_message"`
+	FolderRole   string      `json:"folder_role"`
+	MessageRowid int64       `json:"message_rowid"`
+}
+
+func (q *Queries) ListMailRuleViewBackfillBatch(ctx context.Context, arg ListMailRuleViewBackfillBatchParams) ([]ListMailRuleViewBackfillBatchRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMailRuleViewBackfillBatch,
+		arg.WorkspaceID,
+		arg.MailAccountID,
+		arg.CursorRowid,
+		arg.BatchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailRuleViewBackfillBatchRow{}
+	for rows.Next() {
+		var i ListMailRuleViewBackfillBatchRow
+		if err := rows.Scan(
+			&i.MailMessage.ID,
+			&i.MailMessage.WorkspaceID,
+			&i.MailMessage.MailAccountID,
+			&i.MailMessage.FolderID,
+			&i.MailMessage.Uidvalidity,
+			&i.MailMessage.Uid,
+			&i.MailMessage.ThreadID,
+			&i.MailMessage.MessageIDHeader,
+			&i.MailMessage.InReplyTo,
+			&i.MailMessage.ReferencesJson,
+			&i.MailMessage.Subject,
+			&i.MailMessage.FromName,
+			&i.MailMessage.FromAddress,
+			&i.MailMessage.FromJson,
+			&i.MailMessage.ToJson,
+			&i.MailMessage.CcJson,
+			&i.MailMessage.BccJson,
+			&i.MailMessage.ReplyToJson,
+			&i.MailMessage.SentAt,
+			&i.MailMessage.ReceivedAt,
+			&i.MailMessage.SizeBytes,
+			&i.MailMessage.FlagsJson,
+			&i.MailMessage.IsRead,
+			&i.MailMessage.IsFlagged,
+			&i.MailMessage.IsAnswered,
+			&i.MailMessage.IsDraft,
+			&i.MailMessage.HasAttachments,
+			&i.MailMessage.BodyStructureJson,
+			&i.MailMessage.AttachmentsJson,
+			&i.MailMessage.Snippet,
+			&i.MailMessage.TextBody,
+			&i.MailMessage.HasHtml,
+			&i.MailMessage.RawBlobSha256,
+			&i.MailMessage.BodyFetched,
+			&i.MailMessage.Version,
+			&i.MailMessage.CreatedAt,
+			&i.MailMessage.UpdatedAt,
+			&i.MailMessage.Modseq,
+			&i.MailMessage.ResurfacedAt,
+			&i.MailMessage.SortAt,
+			&i.MailMessage.PreMoveModseq,
+			&i.MailMessage.MoveModseqJson,
+			&i.MailMessage.AuthDmarcPass,
+			&i.MailMessage.AuthBimiSelector,
+			&i.MailMessage.PinnedAt,
+			&i.MailMessage.DraftBumpedAt,
+			&i.MailMessage.ListID,
+			&i.MailMessage.ListUnsubscribe,
+			&i.MailMessage.AuthSenderVerified,
+			&i.MailMessage.ArchivedText,
+			&i.MailMessage.ListUnsubscribePost,
+			&i.MailMessage.ListUnsubscribeDkimOk,
+			&i.MailMessage.ListKey,
+			&i.MailMessage.AutoSubmittedKind,
+			&i.MailMessage.HasCalendarInvite,
+			&i.MailMessage.ViewOverrideKey,
+			&i.FolderRole,
+			&i.MessageRowid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMailViewConversationHeadsBefore = `-- name: ListMailViewConversationHeadsBefore :many
 SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key
 FROM mail_messages m
@@ -567,11 +820,12 @@ JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?2
   AND (?3 = '' OR m.mail_account_id = ?3)
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
-  AND (CAST(?4 AS INTEGER) = 0 OR m.is_read = 0)
-  AND (CAST(?5 AS INTEGER) = 0 OR m.is_flagged = 1)
-  AND (CAST(?6 AS INTEGER) = 0 OR m.has_attachments = 1)
-  AND (m.sort_at, m.id) < (?7, ?8)
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (CAST(?4 AS INTEGER) = 0 OR f.role <> 'sent')
+  AND (CAST(?5 AS INTEGER) = 0 OR m.is_read = 0)
+  AND (CAST(?6 AS INTEGER) = 0 OR m.is_flagged = 1)
+  AND (CAST(?7 AS INTEGER) = 0 OR m.has_attachments = 1)
+  AND (m.sort_at, m.id) < (?8, ?9)
   AND NOT EXISTS (
       SELECT 1
       FROM mail_messages n
@@ -586,20 +840,22 @@ WHERE m.workspace_id = ?2
         AND n.thread_id = m.thread_id
         AND (?3 = '' OR n.mail_account_id = ?3)
         AND n.is_draft = 0
-        AND nf.role NOT IN ('trash', 'spam', 'drafts', 'sent')
-        AND (CAST(?4 AS INTEGER) = 0 OR n.is_read = 0)
-        AND (CAST(?5 AS INTEGER) = 0 OR n.is_flagged = 1)
-        AND (CAST(?6 AS INTEGER) = 0 OR n.has_attachments = 1)
+        AND nf.role NOT IN ('trash', 'spam', 'drafts')
+        AND (CAST(?4 AS INTEGER) = 0 OR nf.role <> 'sent')
+        AND (CAST(?5 AS INTEGER) = 0 OR n.is_read = 0)
+        AND (CAST(?6 AS INTEGER) = 0 OR n.is_flagged = 1)
+        AND (CAST(?7 AS INTEGER) = 0 OR n.has_attachments = 1)
         AND (n.sort_at, n.id) > (m.sort_at, m.id)
   )
 ORDER BY m.sort_at DESC, m.id DESC
-LIMIT ?9
+LIMIT ?10
 `
 
 type ListMailViewConversationHeadsBeforeParams struct {
 	ViewID            string      `json:"view_id"`
 	WorkspaceID       string      `json:"workspace_id"`
 	AccountID         interface{} `json:"account_id"`
+	ExcludeSent       int64       `json:"exclude_sent"`
 	OnlyUnread        int64       `json:"only_unread"`
 	OnlyStarred       int64       `json:"only_starred"`
 	OnlyHasAttachment int64       `json:"only_has_attachment"`
@@ -613,6 +869,7 @@ func (q *Queries) ListMailViewConversationHeadsBefore(ctx context.Context, arg L
 		arg.ViewID,
 		arg.WorkspaceID,
 		arg.AccountID,
+		arg.ExcludeSent,
 		arg.OnlyUnread,
 		arg.OnlyStarred,
 		arg.OnlyHasAttachment,
@@ -751,19 +1008,21 @@ JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?2
   AND (?3 = '' OR m.mail_account_id = ?3)
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
-  AND (CAST(?4 AS INTEGER) = 0 OR m.is_read = 0)
-  AND (CAST(?5 AS INTEGER) = 0 OR m.is_flagged = 1)
-  AND (CAST(?6 AS INTEGER) = 0 OR m.has_attachments = 1)
-  AND (m.sort_at, m.id) < (?7, ?8)
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (CAST(?4 AS INTEGER) = 0 OR f.role <> 'sent')
+  AND (CAST(?5 AS INTEGER) = 0 OR m.is_read = 0)
+  AND (CAST(?6 AS INTEGER) = 0 OR m.is_flagged = 1)
+  AND (CAST(?7 AS INTEGER) = 0 OR m.has_attachments = 1)
+  AND (m.sort_at, m.id) < (?8, ?9)
 ORDER BY m.sort_at DESC, m.id DESC
-LIMIT ?9
+LIMIT ?10
 `
 
 type ListMailViewMessagesBeforeParams struct {
 	ViewID            string      `json:"view_id"`
 	WorkspaceID       string      `json:"workspace_id"`
 	AccountID         interface{} `json:"account_id"`
+	ExcludeSent       int64       `json:"exclude_sent"`
 	OnlyUnread        int64       `json:"only_unread"`
 	OnlyStarred       int64       `json:"only_starred"`
 	OnlyHasAttachment int64       `json:"only_has_attachment"`
@@ -777,6 +1036,7 @@ func (q *Queries) ListMailViewMessagesBefore(ctx context.Context, arg ListMailVi
 		arg.ViewID,
 		arg.WorkspaceID,
 		arg.AccountID,
+		arg.ExcludeSent,
 		arg.OnlyUnread,
 		arg.OnlyStarred,
 		arg.OnlyHasAttachment,
@@ -1017,6 +1277,23 @@ func (q *Queries) ListMailViewsBackfillBatch(ctx context.Context, arg ListMailVi
 		return nil, err
 	}
 	return items, nil
+}
+
+const mailWorkspaceActive = `-- name: MailWorkspaceActive :one
+SELECT CAST(EXISTS (
+    SELECT 1
+    FROM workspaces w
+    JOIN users u ON u.id = w.user_id
+    WHERE w.id = ?1
+      AND u.status = 'active'
+) AS INTEGER) AS active
+`
+
+func (q *Queries) MailWorkspaceActive(ctx context.Context, workspaceID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, mailWorkspaceActive, workspaceID)
+	var active int64
+	err := row.Scan(&active)
+	return active, err
 }
 
 const upsertMailViewMembership = `-- name: UpsertMailViewMembership :exec

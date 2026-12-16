@@ -11,6 +11,7 @@ import (
 	"github.com/emersion/go-imap/v2"
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
 
 const (
@@ -83,7 +84,7 @@ type BuiltInViewClassificationInput struct {
 }
 
 // isViewExcludedFolderRole reports whether messages in a folder with role are
-// excluded from active incoming Mail Views (Trash, Spam, Drafts, Sent).
+// excluded from active incoming Built-in Mail Views (Trash, Spam, Drafts, Sent).
 func isViewExcludedFolderRole(role string) bool {
 	switch role {
 	case RoleTrash, RoleSpam, RoleDrafts, RoleSent:
@@ -91,6 +92,75 @@ func isViewExcludedFolderRole(role string) bool {
 	default:
 		return false
 	}
+}
+
+// isRuleViewExcludedFolderRole reports whether messages in a folder with role
+// are excluded from Rule-backed Mail Views (Trash, Spam, Drafts).
+func isRuleViewExcludedFolderRole(role string) bool {
+	switch role {
+	case RoleTrash, RoleSpam, RoleDrafts:
+		return true
+	default:
+		return false
+	}
+}
+
+// evaluateRuleViewsForMessage evaluates enabled Mail Rules in priority order
+// (assumed sorted by position ASC, id ASC) against msg without mutating Inbox,
+// returning the rule IDs of matching show_as_view rules while honoring
+// mail_account_id and stop_processing.
+func evaluateRuleViewsForMessage(enabledRules []MailRuleResource, msg sqlcgen.MailMessage) []string {
+	if len(enabledRules) == 0 {
+		return nil
+	}
+	evalMsg := ruleEvalMessageFromRow(msg)
+	var matched []string
+	for _, rule := range enabledRules {
+		if !rule.Enabled {
+			continue
+		}
+		if !MatchesRuleAccount(rule.MailAccountID, msg.MailAccountID) {
+			continue
+		}
+		if !MatchRuleConditions(rule.MatchMode, rule.Conditions, evalMsg) {
+			continue
+		}
+		if rule.ShowAsView {
+			matched = append(matched, rule.ID)
+		}
+		if rule.StopProcessing {
+			break
+		}
+	}
+	return matched
+}
+
+// ruleMatchesForBackfill reports whether targetRule matches msg during
+// maintenance.mail_rule_view_backfill, honoring mail_account_id and any
+// higher-priority enabled stop_processing rule positioned before targetRule.
+func ruleMatchesForBackfill(enabledRules []MailRuleResource, targetRule MailRuleResource, msg sqlcgen.MailMessage) bool {
+	if !MatchesRuleAccount(targetRule.MailAccountID, msg.MailAccountID) {
+		return false
+	}
+	evalMsg := ruleEvalMessageFromRow(msg)
+	for _, rule := range enabledRules {
+		if rule.ID == targetRule.ID {
+			break
+		}
+		if rule.Position > targetRule.Position || (rule.Position == targetRule.Position && rule.ID > targetRule.ID) {
+			break
+		}
+		if !rule.Enabled {
+			continue
+		}
+		if !MatchesRuleAccount(rule.MailAccountID, msg.MailAccountID) {
+			continue
+		}
+		if MatchRuleConditions(rule.MatchMode, rule.Conditions, evalMsg) && rule.StopProcessing {
+			return false
+		}
+	}
+	return MatchRuleConditions(targetRule.MatchMode, targetRule.Conditions, evalMsg)
 }
 
 func isValidMaterializedBuiltInViewID(viewID string) bool {

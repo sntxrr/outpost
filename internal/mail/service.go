@@ -198,6 +198,13 @@ type Service struct {
 	viewsBackfillMaxBatchesPerSlice int
 	beforeViewsBackfillBatch        func(ctx context.Context, workspaceID, accountID string, batchIndex int) error
 
+	// Tuning and test hooks for maintenance.mail_rule_view_backfill (guarded by mu).
+	ruleViewBackfillBatchSize          int
+	ruleViewBackfillSliceBudget        time.Duration
+	ruleViewBackfillDeferDelay         time.Duration
+	ruleViewBackfillMaxBatchesPerSlice int
+	beforeRuleViewBackfillBatch        func(ctx context.Context, workspaceID, ruleID string, batchIndex int) error
+
 	// Tuning and hooks for maintenance.mail_search_archive_purge and backfill (guarded by mu).
 	searchArchivePurgeBatchSize             int
 	searchArchivePurgeSliceBudget           time.Duration
@@ -388,6 +395,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 		return err
 	}
 	if err := s.registerViewsBackfillJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerRuleViewBackfillJobs(mgr); err != nil {
 		return err
 	}
 	return s.registerTriageJobs(mgr)

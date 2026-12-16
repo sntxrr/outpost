@@ -110,6 +110,10 @@ var startupColumns = []startupColumn{
 		tableFrom: "mail_identities", columnFrom: "mail_signatures"},
 	{table: "mail_identities", column: "reply_signature_id", definition: "TEXT NOT NULL DEFAULT ''",
 		tableFrom: "mail_identities", columnFrom: "mail_signatures"},
+	{table: "mail_rules", column: "show_as_view", definition: "INTEGER NOT NULL DEFAULT 0 CHECK (show_as_view IN (0, 1))",
+		tableFrom: "mail_rules", columnFrom: "mail_rule_views"},
+	{table: "mail_rules", column: "view_name", definition: "TEXT NOT NULL DEFAULT ''",
+		tableFrom: "mail_rules", columnFrom: "mail_rule_views"},
 	// Every Contact read sorts or returns by them. A plain stand-in is
 	// enough while an older schema is populated; the real keys come with
 	// the upgrade.
@@ -207,7 +211,7 @@ var startupTables = []startupTable{
 	{table: "mail_signatures", from: "mail_signatures",
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, name TEXT NOT NULL, body_html TEXT NOT NULL DEFAULT '', body_text TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, id))"},
 	{table: "mail_rules", from: "mail_rules",
-		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, position INTEGER NOT NULL, match_mode TEXT NOT NULL CHECK (match_mode IN ('all', 'any')), conditions_json TEXT NOT NULL, actions_json TEXT NOT NULL, stop_processing BOOLEAN NOT NULL DEFAULT FALSE, match_count INTEGER NOT NULL DEFAULT 0, last_matched_at TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"},
+		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, position INTEGER NOT NULL, match_mode TEXT NOT NULL CHECK (match_mode IN ('all', 'any')), conditions_json TEXT NOT NULL, actions_json TEXT NOT NULL, stop_processing BOOLEAN NOT NULL DEFAULT FALSE, match_count INTEGER NOT NULL DEFAULT 0, last_matched_at TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, show_as_view INTEGER NOT NULL DEFAULT 0 CHECK (show_as_view IN (0, 1)), view_name TEXT NOT NULL DEFAULT '')"},
 	{table: "mail_unsubscribes", from: "mail_unsubscribes", resourceType: "mail_unsubscribe",
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE, list_key TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '', method TEXT NOT NULL CHECK (method IN ('one_click_post', 'mailto', 'manual_web')), status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')), unsubscribed_at TEXT NOT NULL DEFAULT '', target_url TEXT NOT NULL DEFAULT '', outbox_id TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, mail_account_id, list_key))"},
 	{table: "mail_view_memberships", from: "mail_views", resourceType: "mail_view",

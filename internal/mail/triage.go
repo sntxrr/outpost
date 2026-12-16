@@ -219,6 +219,22 @@ type triageRun struct {
 	// unseen names messages a move brings back unread, so the move job
 	// clears their read flag on the server too.
 	unseen map[string]bool
+	// enabledViewRules caches workspace enabled rules across messages in a batch.
+	enabledViewRulesLoaded bool
+	enabledViewRules       []MailRuleResource
+}
+
+func (r *triageRun) classifyMessageViews(ctx context.Context, msg sqlcgen.MailMessage, folderRole string) error {
+	if !r.enabledViewRulesLoaded {
+		rules, err := loadEnabledRulesForViewsTx(ctx, r.q, r.ws)
+		if err != nil {
+			return err
+		}
+		r.enabledViewRules = rules
+		r.enabledViewRulesLoaded = true
+	}
+	_, err := r.s.classifyAndSyncMessageViewsWithRulesTx(ctx, r.q, r.ws, msg, folderRole, r.enabledViewRules, r.nowStr)
+	return err
 }
 
 // ActOnMessages applies an action locally at once, records the change and
@@ -581,10 +597,10 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 		if n == 0 {
 			continue
 		}
-		if !isViewExcludedFolderRole(dest.Role) && m.IsDraft == 0 {
+		if !isRuleViewExcludedFolderRole(dest.Role) && m.IsDraft == 0 {
 			movedMsg := m
 			movedMsg.FolderID = dest.ID
-			if _, err := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedMsg, r.nowStr); err != nil {
+			if err := r.classifyMessageViews(ctx, movedMsg, dest.Role); err != nil {
 				return err
 			}
 		}
@@ -1449,10 +1465,10 @@ func (r *triageRun) applyRuleActions(ctx context.Context, specs []ruleMessageAct
 					results[i] = ruleMessageApplyResult{Skipped: true}
 					continue
 				}
-				if m.IsDraft == 0 && !isViewExcludedFolderRole(dest.Role) {
+				if m.IsDraft == 0 && !isRuleViewExcludedFolderRole(dest.Role) {
 					movedRow := m
 					movedRow.FolderID = dest.ID
-					if _, verr := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedRow, r.nowStr); verr != nil {
+					if verr := r.classifyMessageViews(ctx, movedRow, dest.Role); verr != nil {
 						return nil, verr
 					}
 				}
@@ -1509,10 +1525,10 @@ func (r *triageRun) applyRuleActions(ctx context.Context, specs []ruleMessageAct
 				results[i] = ruleMessageApplyResult{Skipped: true}
 				continue
 			}
-			if m.IsDraft == 0 && !isViewExcludedFolderRole(dest.Role) {
+			if m.IsDraft == 0 && !isRuleViewExcludedFolderRole(dest.Role) {
 				movedRow := m
 				movedRow.FolderID = dest.ID
-				if _, verr := r.s.classifyAndSyncMessageViewsTx(ctx, r.q, r.ws, movedRow, r.nowStr); verr != nil {
+				if verr := r.classifyMessageViews(ctx, movedRow, dest.Role); verr != nil {
 					return nil, verr
 				}
 			}

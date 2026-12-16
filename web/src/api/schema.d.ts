@@ -7937,8 +7937,8 @@ export interface components {
             reply_to?: string;
         };
         CreateMailRuleBody: {
-            /** @description Between 1 and 6 actions to perform when the rule matches. */
-            actions: components["schemas"]["MailRuleAction"][] | null;
+            /** @description 0 to 6 actions to perform when the rule matches (at least 1 required unless show_as_view is true). */
+            actions?: components["schemas"]["MailRuleAction"][] | null;
             /** @description Between 1 and 20 matching conditions. */
             conditions: components["schemas"]["MailRuleCondition"][] | null;
             /** @description Whether the rule runs automatically on incoming mail (defaults to true). */
@@ -7952,8 +7952,12 @@ export interface components {
             match_mode: "all" | "any";
             /** @description User-chosen name for the rule (up to 100 characters after trimming). */
             name: string;
+            /** @description When true, matching active mail is shown as a Rule-backed Mail View in Views. */
+            show_as_view?: boolean;
             /** @description Stop evaluating lower-priority rules when this rule matches. */
             stop_processing?: boolean;
+            /** @description Optional display name for the Rule-backed Mail View (defaults to rule name when blank; up to 100 characters after trimming). */
+            view_name?: string;
         };
         CreateMailSignatureBody: {
             /** @description The signature as HTML. It is cleaned like a composed body. */
@@ -10458,9 +10462,13 @@ export interface components {
              * @description Zero-based evaluation priority order.
              */
             position: number;
+            /** @description When true, matching active mail is shown as a Rule-backed Mail View in Views. */
+            show_as_view: boolean;
             /** @description Stop evaluating lower-priority rules when this rule matches. */
             stop_processing: boolean;
             updated_at: string;
+            /** @description Optional display name for the Rule-backed Mail View (defaults to the rule name when blank). */
+            view_name: string;
         };
         MailRuleRunListOutputBody: {
             items: components["schemas"]["MailRuleRunResource"][];
@@ -14202,7 +14210,7 @@ export interface components {
             is_read?: boolean;
         };
         UpdateMailRuleBody: {
-            /** @description Replacement action list (1 to 6 items). */
+            /** @description Replacement action list (0 to 6 items; at least 1 required unless show_as_view is true). */
             actions?: components["schemas"]["MailRuleAction"][];
             /** @description Replacement condition list (1 to 20 items). */
             conditions?: components["schemas"]["MailRuleCondition"][];
@@ -14217,8 +14225,12 @@ export interface components {
             match_mode?: "all" | "any";
             /** @description Updated rule name (up to 100 characters after trimming). */
             name?: string;
+            /** @description Updated show_as_view flag. */
+            show_as_view?: boolean;
             /** @description Updated stop_processing flag. */
             stop_processing?: boolean;
+            /** @description Updated optional display name for the Rule-backed Mail View. */
+            view_name?: string;
         };
         UpdateMailSignatureBody: {
             /** @description Updated signature HTML. An empty value clears the body. */

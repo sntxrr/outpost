@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -132,6 +133,7 @@ func ruleEvalMessageFromRow(m sqlcgen.MailMessage) RuleEvalMessage {
 type ruleMessagePlan struct {
 	MatchedRuleIDs   []string
 	EffectiveRuleIDs []string
+	ViewOnlyRuleIDs  []string
 	MarkRead         bool
 	Star             bool
 	Pin              bool
@@ -211,6 +213,8 @@ func planRuleActionsForMessage(rules []MailRuleResource, msg sqlcgen.MailMessage
 		}
 		if ruleHasAction {
 			plan.EffectiveRuleIDs = append(plan.EffectiveRuleIDs, rule.ID)
+		} else if rule.ShowAsView && len(rule.Actions) == 0 {
+			plan.ViewOnlyRuleIDs = append(plan.ViewOnlyRuleIDs, rule.ID)
 		}
 		if rule.StopProcessing || movedOutOfInbox {
 			break
@@ -245,6 +249,15 @@ func executePlannedRulesTx(
 	specs := make([]ruleMessageActionSpec, 0, len(messages))
 	entries := make([]pendingEntry, 0, len(messages))
 
+	ruleMatchCounts := make(map[string]int64)
+	var ruleOrder []string
+	recordMatchedRule := func(ruleID string) {
+		if _, seen := ruleMatchCounts[ruleID]; !seen {
+			ruleOrder = append(ruleOrder, ruleID)
+		}
+		ruleMatchCounts[ruleID]++
+	}
+
 	for i, m := range messages {
 		plan := planRuleActionsForMessage(rules, m, folders, includeDisabled)
 		outcome := RuleMessageOutcome{
@@ -259,7 +272,21 @@ func executePlannedRulesTx(
 
 		out.MatchedCount++
 
-		if m.Uidvalidity == 0 || !plan.hasAnyExecutableAction() {
+		if !plan.hasAnyExecutableAction() {
+			for _, ruleID := range plan.ViewOnlyRuleIDs {
+				recordMatchedRule(ruleID)
+			}
+			if len(plan.ViewOnlyRuleIDs) == 0 || plan.MoveSkipped {
+				outcome.Skipped = true
+				out.SkippedCount++
+			}
+			out.Outcomes[i] = outcome
+			continue
+		}
+		if m.Uidvalidity == 0 {
+			for _, ruleID := range plan.ViewOnlyRuleIDs {
+				recordMatchedRule(ruleID)
+			}
 			outcome.Skipped = true
 			out.SkippedCount++
 			out.Outcomes[i] = outcome
@@ -282,11 +309,12 @@ func executePlannedRulesTx(
 		return RuleExecBatchResult{}, err
 	}
 
-	ruleMatchCounts := make(map[string]int64)
-	var ruleOrder []string
 	for j, res := range applyResults {
 		entry := entries[j]
 		o := &out.Outcomes[entry.outcomeIdx]
+		for _, ruleID := range entry.plan.ViewOnlyRuleIDs {
+			recordMatchedRule(ruleID)
+		}
 		if res.Skipped || !res.Applied {
 			o.Skipped = true
 			out.SkippedCount++
@@ -306,10 +334,7 @@ func executePlannedRulesTx(
 		out.AppliedCount++
 
 		for _, ruleID := range entry.plan.EffectiveRuleIDs {
-			if _, seen := ruleMatchCounts[ruleID]; !seen {
-				ruleOrder = append(ruleOrder, ruleID)
-			}
-			ruleMatchCounts[ruleID]++
+			recordMatchedRule(ruleID)
 		}
 	}
 
@@ -557,6 +582,9 @@ func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID strin
 			return err
 		}
 		rule := ruleFromRow(row, nil)
+		if len(rule.Actions) == 0 {
+			return fmt.Errorf("%w: this rule has no Inbox actions to run", ErrInvalidRule)
+		}
 		if !dryRun {
 			count, err := q.CountMailInboxMessagesUpToLimit(ctx, sqlcgen.CountMailInboxMessagesUpToLimitParams{
 				WorkspaceID:   workspaceID,

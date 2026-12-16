@@ -139,6 +139,31 @@
     color: var(--text-secondary);
   }
 
+  .mail-rule-view-block {
+    @apply grid gap-2;
+  }
+
+  .mail-rule-view-name-field {
+    @apply grid gap-1.5 ps-6;
+  }
+
+  .mail-rule-view-name-field label {
+    @apply text-xs font-medium;
+    color: var(--text-primary);
+  }
+
+  .mail-rule-optional {
+    @apply font-normal;
+    color: var(--text-secondary);
+  }
+
+  .mail-rule-view-name-field input {
+    @apply min-h-9 w-full min-w-0 rounded-md px-2.5 py-1.5 text-sm;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+  }
+
   .mail-rule-warning-text {
     @apply m-0 flex items-center gap-1.5 text-xs font-medium;
     color: var(--status-warn);
@@ -189,6 +214,7 @@
 
     .mail-rule-condition-row :is(select, input),
     .mail-rule-folder-picker select,
+    .mail-rule-view-name-field input,
     .mail-rule-match-toggle select {
       border: 1px solid ButtonText;
     }
