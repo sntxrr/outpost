@@ -39,12 +39,13 @@ const (
 	MailViewOverrideClear  = "clear"
 )
 
-// builtInMaterializedViewIDs lists the built-in views materialized by #954 in
-// canonical display order.
+// builtInMaterializedViewIDs lists the materialized Built-in Mail Views in
+// canonical display order (VIP resolves live ahead of Invites).
 var builtInMaterializedViewIDs = []string{
 	MailViewInvites,
 	MailViewNotifications,
 	MailViewNewsletters,
+	MailViewPurchases,
 }
 
 var builtInViewNames = map[string]string{
@@ -75,12 +76,13 @@ var automatedSenderLocalParts = map[string]struct{}{
 // BuiltInViewClassificationInput carries the message fields needed to evaluate
 // built-in Mail View auto-memberships deterministically with zero I/O.
 type BuiltInViewClassificationInput struct {
-	HasCalendarInvite    bool
-	FromAddress          string
-	ListID               string
-	ListUnsubscribe      string
-	AutoSubmittedKind    string
-	AutoMatchedPurchases bool
+	HasCalendarInvite             bool
+	FromAddress                   string
+	ListID                        string
+	ListUnsubscribe               string
+	AutoSubmittedKind             string
+	AutoMatchedPurchases          bool
+	ShippingRoutedToNotifications bool
 }
 
 // isViewExcludedFolderRole reports whether messages in a folder with role are
@@ -165,7 +167,7 @@ func ruleMatchesForBackfill(enabledRules []MailRuleResource, targetRule MailRule
 
 func isValidMaterializedBuiltInViewID(viewID string) bool {
 	switch viewID {
-	case MailViewInvites, MailViewNotifications, MailViewNewsletters:
+	case MailViewInvites, MailViewNotifications, MailViewNewsletters, MailViewPurchases:
 		return true
 	default:
 		return false
@@ -275,12 +277,12 @@ func ClassifyBuiltInViews(in BuiltInViewClassificationInput) []string {
 		autoKind != AutoSubmittedGenerated &&
 		!isAutoLocal
 
-	matchedNotifications := (isAutoLocal || autoKind == AutoSubmittedGenerated || autoKind == AutoSubmittedBulk) &&
+	matchedNotifications := (isAutoLocal || autoKind == AutoSubmittedGenerated || autoKind == AutoSubmittedBulk || in.ShippingRoutedToNotifications) &&
 		!matchedInvites &&
 		!matchedNewsletters &&
 		!in.AutoMatchedPurchases
 
-	out := make([]string, 0, 3)
+	out := make([]string, 0, 4)
 	if matchedInvites {
 		out = append(out, MailViewInvites)
 	}
@@ -290,6 +292,9 @@ func ClassifyBuiltInViews(in BuiltInViewClassificationInput) []string {
 	if matchedNewsletters {
 		out = append(out, MailViewNewsletters)
 	}
+	if in.AutoMatchedPurchases {
+		out = append(out, MailViewPurchases)
+	}
 	return out
 }
 
@@ -298,7 +303,7 @@ func ClassifyBuiltInViews(in BuiltInViewClassificationInput) []string {
 // the full message body.
 func bodyStructureHasCalendarPart(bs imap.BodyStructure) bool {
 	for _, leaf := range bodyStructureLeaves(bs) {
-		if calendarPartType(strings.ToLower(leaf.MediaType()), leaf.Filename()) {
+		if calendarPartType(strings.ToLower(leaf.MediaType()), bodyStructurePartFilename(leaf)) {
 			return true
 		}
 	}

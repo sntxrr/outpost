@@ -1186,6 +1186,44 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	_ = s.Close()
 
+	// Finish walking to HEAD after verifying mail_purchases migration resets
+	// any pre-#959 completed mail_views_backfill_state rows to pending.
+	s = migrateBefore("mail_purchases")
+	const purchAcctID = "mac_01950000-0000-7000-8000-000000000099"
+	mustExec(s, `INSERT INTO mail_accounts (
+		id, workspace_id, provider, protocol, name, email,
+		imap_host, imap_port, imap_security, imap_username,
+		created_at, updated_at
+	) VALUES (?, ?, 'generic', 'imap', 'Pre-959', 'pre959@example.test',
+		'imap.example.test', 993, 'tls', 'pre959@example.test', ?, ?)`,
+		purchAcctID, wsID, now, now)
+	mustExec(s, `INSERT INTO mail_views_backfill_state (
+		mail_account_id, workspace_id, status, processed_count,
+		cursor_received_at, cursor_message_id, updated_at
+	) VALUES (?, ?, 'completed', 42, ?, 'msg_cursor_old', ?)`,
+		purchAcctID, wsID, now, now)
+	_ = s.Close()
+
+	s = migrateThrough("mail_purchases")
+	var bfStatus, bfCursorAt, bfCursorID string
+	var bfProcessed int64
+	if err := s.Reader().QueryRowContext(ctx, `SELECT status, processed_count, cursor_received_at, cursor_message_id FROM mail_views_backfill_state WHERE mail_account_id = ?`, purchAcctID).
+		Scan(&bfStatus, &bfProcessed, &bfCursorAt, &bfCursorID); err != nil {
+		t.Fatalf("read mail_views_backfill_state after mail_purchases: %v", err)
+	}
+	if bfStatus != "pending" || bfProcessed != 0 || bfCursorAt != "" || bfCursorID != "" {
+		t.Fatalf("mail_views_backfill_state after mail_purchases = (%q, %d, %q, %q), want (pending, 0, '', '')",
+			bfStatus, bfProcessed, bfCursorAt, bfCursorID)
+	}
+	if _, err := s.Writer().ExecContext(ctx,
+		`INSERT INTO mail_purchase_sender_feedback (workspace_id, sender_address, bias_level, updated_at) VALUES (?, 'bad@example.test', 0, ?)`,
+		wsID, now,
+	); err == nil {
+		t.Fatal("expected CHECK constraint failure for bias_level = 0")
+	}
+	mustExec(s, `INSERT INTO mail_purchase_sender_feedback (workspace_id, sender_address, bias_level, updated_at) VALUES (?, 'ok@example.test', 1, ?)`, wsID, now)
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {

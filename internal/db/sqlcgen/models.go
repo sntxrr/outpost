@@ -1010,6 +1010,9 @@ type MailMessage struct {
 	AutoSubmittedKind     string `json:"auto_submitted_kind"`
 	HasCalendarInvite     int64  `json:"has_calendar_invite"`
 	ViewOverrideKey       string `json:"view_override_key"`
+	PurchaseBaseScore     int64  `json:"purchase_base_score"`
+	ShippingBaseScore     int64  `json:"shipping_base_score"`
+	PurchaseKind          string `json:"purchase_kind"`
 }
 
 type MailMessageRef struct {
@@ -1078,6 +1081,13 @@ type MailPop3Seen struct {
 	DownloadedAt    string `json:"downloaded_at"`
 	DeleteRequested bool   `json:"delete_requested"`
 	ServerDeletedAt string `json:"server_deleted_at"`
+}
+
+type MailPurchaseSenderFeedback struct {
+	WorkspaceID   string `json:"workspace_id"`
+	SenderAddress string `json:"sender_address"`
+	BiasLevel     int64  `json:"bias_level"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 type MailRemoteImageSender struct {

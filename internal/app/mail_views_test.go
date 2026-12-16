@@ -107,6 +107,24 @@ func init() {
 		out = append(out, f.getAdmin(t, adminJobsAPIPath+"?status=succeeded")...)
 		return out
 	})
+
+	registerAdminContentCheck("admin_mail_purchases_reconcile_jobs", func(t *testing.T, f adminContentFixture) []byte {
+		pResp, pRaw := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me/preferences", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, pResp, pRaw, http.StatusOK, "")
+		prefs := decodeIsolation[settings.Preferences](t, pRaw)
+		headers := sameOriginHeaders(f.ti)
+		headers["If-Match"] = prefs.ETag
+		resp, body := doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/me/preferences", map[string]any{
+			"mail_purchases_include_shipping": false,
+		}, f.aliceCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+		var out []byte
+		out = append(out, f.getAdmin(t, adminJobsAPIPath)...)
+		out = append(out, '\n')
+		out = append(out, f.getAdmin(t, adminJobsAPIPath+"?status=succeeded")...)
+		return out
+	})
 }
 
 func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
@@ -211,12 +229,24 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	// Overlapping invite + newsletter message for detail exposure check.
 	overlapID, overlapThr := seedMsg(acct1.ID, folders1["INBOX"].ID, "", "Community Event", "RSVP", "chair@club.test", "<https://club.test/unsub>", true, false, false, false, -6*time.Minute, mail.MailViewInvites, mail.MailViewNewsletters)
 
-	// 1. GET /api/v1/mail/views returns all 4 built-in views (VIP first) with accurate live unread counts.
+	// 1. GET /api/v1/mail/views returns all 5 built-in views in fixed order
+	//    (VIP -> Invites -> Notifications -> Newsletters -> Purchases) with accurate live unread counts.
 	resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	viewList := decodeIsolation[mail.MailViewListResponse](t, raw)
-	if len(viewList.Items) != 4 {
-		t.Fatalf("views count = %d, want 4: %+v", len(viewList.Items), viewList.Items)
+	gotOrder := make([]string, 0, len(viewList.Items))
+	for _, v := range viewList.Items {
+		gotOrder = append(gotOrder, v.ID)
+	}
+	wantOrder := []string{
+		mail.MailViewVIP,
+		mail.MailViewInvites,
+		mail.MailViewNotifications,
+		mail.MailViewNewsletters,
+		mail.MailViewPurchases,
+	}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("views order = %v, want %v", gotOrder, wantOrder)
 	}
 	if viewList.Items[0].ID != mail.MailViewVIP || viewList.Items[0].SupportsOverrides {
 		t.Fatalf("first view = %+v, want vip with SupportsOverrides=false", viewList.Items[0])
@@ -250,14 +280,14 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	filteredViews := decodeIsolation[mail.MailViewListResponse](t, raw)
-	if len(filteredViews.Items) != 3 {
-		t.Fatalf("views after hiding newsletters = %+v, want 3 items", filteredViews.Items)
+	if len(filteredViews.Items) != 4 {
+		t.Fatalf("views after hiding newsletters = %+v, want 4 items", filteredViews.Items)
 	}
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"?include_hidden=true", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	allViews := decodeIsolation[mail.MailViewListResponse](t, raw)
-	if len(allViews.Items) != 4 {
-		t.Fatalf("views with include_hidden=true = %+v, want 4 items", allViews.Items)
+	if len(allViews.Items) != 5 {
+		t.Fatalf("views with include_hidden=true = %+v, want 5 items", allViews.Items)
 	}
 	for _, v := range allViews.Items {
 		if v.ID == mail.MailViewNewsletters && !v.Hidden {
@@ -582,5 +612,173 @@ func TestRuleBackedMailViewsHTTPAndSSE(t *testing.T) {
 	}
 	if acctVersionAfter != acctVersionBefore {
 		t.Fatalf("mail_accounts.version bumped from %d to %d during Rule-backed Mail View lifecycle", acctVersionBefore, acctVersionAfter)
+	}
+}
+
+func TestMailPurchasesResetLearningAndIsolationHTTP(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	aliceAcct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Alice Purchases",
+		"email":         "alice-purch@example.test",
+		"imap_host":     "pop.example.test",
+		"imap_port":     995,
+		"imap_security": "tls",
+		"imap_username": "alice-purch@example.test",
+		"imap_password": "secret",
+	})
+	bobAcct := createMailAccountHTTP(t, f, f.bobCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Bob Purchases",
+		"email":         "bob-purch@example.test",
+		"imap_host":     "pop.example.test",
+		"imap_port":     995,
+		"imap_security": "tls",
+		"imap_username": "bob-purch@example.test",
+		"imap_password": "secret",
+	})
+
+	aliceFolders := listMailFoldersHTTP(t, f, f.aliceCookie, aliceAcct.ID)
+	bobFolders := listMailFoldersHTTP(t, f, f.bobCookie, bobAcct.ID)
+	now := f.ti.Clock.Now().UTC()
+	nowStr := db.FormatTime(now)
+
+	seedMsg := func(wsID, acctID, folderID string, uid int64, fromAddr, subject string, purchaseScore int64) string {
+		t.Helper()
+		mid := id.MustNew(id.PrefixMessage)
+		tid := id.MustNew(id.PrefixThread)
+		ts := db.FormatTime(now.Add(time.Duration(uid) * time.Minute))
+		key := "purch-" + mid + "@example.test"
+		if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `
+			INSERT INTO mail_messages (
+				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+				message_id_header, view_override_key, subject, from_name, from_address, from_json, to_json,
+				sent_at, received_at, sort_at, is_read, body_fetched,
+				purchase_base_score, shipping_base_score, purchase_kind, created_at, updated_at
+			) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'Vendor', ?, '[]', '[]', ?, ?, ?, 0, 1, ?, 0, 'none', ?, ?)`,
+			mid, wsID, acctID, folderID, uid, tid, key, key, subject, fromAddr, ts, ts, ts, purchaseScore, nowStr, nowStr,
+		); err != nil {
+			t.Fatalf("seedMsg: %v", err)
+		}
+		return mid
+	}
+
+	// Both Alice and Bob have borderline messages (score=45) from the same merchant address.
+	aliceMsg1 := seedMsg(f.alice.WorkspaceID, aliceAcct.ID, aliceFolders["INBOX"].ID, 1, "orders@artisan.example", "Artisan #1", 45)
+	aliceMsg2 := seedMsg(f.alice.WorkspaceID, aliceAcct.ID, aliceFolders["INBOX"].ID, 2, "orders@artisan.example", "Artisan #2", 45)
+	bobMsg1 := seedMsg(f.bob.WorkspaceID, bobAcct.ID, bobFolders["INBOX"].ID, 1, "orders@artisan.example", "Bob Artisan #1", 45)
+	bobMsg2 := seedMsg(f.bob.WorkspaceID, bobAcct.ID, bobFolders["INBOX"].ID, 2, "orders@artisan.example", "Bob Artisan #2", 45)
+
+	// Alice manually adds aliceMsg1 to Purchases -> bias=+1 (+25), so aliceMsg2 auto-matches too!
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/purchases/overrides", map[string]any{
+		"action":      mail.MailViewOverrideAdd,
+		"message_ids": []string{aliceMsg1},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	aliceOv := decodeIsolation[mail.MailViewOverrideResult](t, raw)
+	if len(aliceOv.SenderFeedbackPrevious) != 1 || aliceOv.SenderFeedbackPrevious[0].SenderAddress != "orders@artisan.example" || aliceOv.SenderFeedbackPrevious[0].PreviousBiasLevel != 0 {
+		t.Fatalf("Alice SenderFeedbackPrevious = %+v", aliceOv.SenderFeedbackPrevious)
+	}
+
+	// Bob also teaches Purchases for orders@artisan.example in Bob's Workspace.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/purchases/overrides", map[string]any{
+		"action":      mail.MailViewOverrideAdd,
+		"message_ids": []string{bobMsg1},
+	}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	// Undo restores Alice's bias AND memberships, then re-apply so we can test reset-learning.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/purchases/overrides/undo", map[string]any{
+		"items": []map[string]any{{
+			"account_id":        aliceOv.Previous[0].AccountID,
+			"message_id":        aliceOv.Previous[0].MessageID,
+			"view_override_key": aliceOv.Previous[0].ViewOverrideKey,
+			"previous_override": aliceOv.Previous[0].PreviousOverride,
+		}},
+		"sender_feedback": []map[string]any{{
+			"sender_address":      aliceOv.SenderFeedbackPrevious[0].SenderAddress,
+			"previous_bias_level": aliceOv.SenderFeedbackPrevious[0].PreviousBiasLevel,
+		}},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/purchases/messages", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	afterUndo := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
+	if len(afterUndo.Items) != 0 {
+		t.Fatalf("Alice Purchases after undo = %d, want 0", len(afterUndo.Items))
+	}
+
+	// Re-apply Alice manual add so Alice has both bias=+1 and manual_add on aliceMsg1.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/purchases/overrides", map[string]any{
+		"action":      mail.MailViewOverrideAdd,
+		"message_ids": []string{aliceMsg1},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	// Open Alice's SSE stream before calling reset-learning so we wait deterministically for reconciliation.
+	stream := openMailSSE(t, f, f.aliceCookie)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/mail/purchases/reset-learning", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	resetRes := decodeIsolation[mail.ResetPurchasesLearningResult](t, raw)
+	if resetRes.ClearedSenders != 1 {
+		t.Fatalf("reset-learning ClearedSenders = %d, want 1", resetRes.ClearedSenders)
+	}
+
+	// Wait deterministically via SSE for mail.reconcile_purchases to finish and drop Alice's unread count to 1
+	// (aliceMsg1 manual_add preserved, aliceMsg2 auto removed).
+	for {
+		select {
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for reset-learning reconciliation SSE")
+		case err := <-stream.errCh:
+			t.Fatalf("SSE error: %v", err)
+		case frame, ok := <-stream.events:
+			if !ok {
+				t.Fatal("SSE closed unexpectedly")
+			}
+			if frame.Event != sse.EventMailCountsUpdated {
+				continue
+			}
+			var ev sse.MailCountsUpdatedEvent
+			if json.Unmarshal([]byte(frame.Data), &ev) == nil {
+				for _, vc := range ev.Views {
+					if vc.ViewID == mail.MailViewPurchases && vc.UnreadMessages == 1 {
+						goto aliceReconciled
+					}
+				}
+			}
+		}
+	}
+aliceReconciled:
+
+	// Alice: aliceMsg1 manual_add preserved, aliceMsg2 auto removed, 0 sender feedback rows.
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/purchases/messages", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	aliceAfterReset := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
+	if len(aliceAfterReset.Items) != 1 || aliceAfterReset.Items[0].ID != aliceMsg1 {
+		t.Fatalf("Alice Purchases after reset-learning = %+v, want [%s] (manual_add preserved, %s removed)", aliceAfterReset.Items, aliceMsg1, aliceMsg2)
+	}
+
+	// Cross-Workspace isolation: Bob's sender feedback and BOTH Bob messages in Purchases must be untouched!
+	var bobBias int64
+	if err := f.ti.DB.Reader().QueryRowContext(
+		t.Context(),
+		`SELECT bias_level FROM mail_purchase_sender_feedback WHERE workspace_id = ? AND sender_address = 'orders@artisan.example'`,
+		f.bob.WorkspaceID,
+	).Scan(&bobBias); err != nil {
+		t.Fatalf("Bob sender feedback missing after Alice reset-learning: %v", err)
+	}
+	if bobBias != 1 {
+		t.Fatalf("Bob bias_level = %d, want 1", bobBias)
+	}
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/purchases/messages", nil, f.bobCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	bobAfterAliceReset := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
+	if len(bobAfterAliceReset.Items) != 2 {
+		t.Fatalf("Bob Purchases after Alice reset-learning = %d items, want 2 (%s and %s)", len(bobAfterAliceReset.Items), bobMsg1, bobMsg2)
 	}
 }

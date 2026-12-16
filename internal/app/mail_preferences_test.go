@@ -75,6 +75,9 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		if prefs.MailHiddenViews == nil || len(prefs.MailHiddenViews) != 0 {
 			t.Errorf("MailHiddenViews = %#v, want empty non-nil slice", prefs.MailHiddenViews)
 		}
+		if !prefs.MailPurchasesIncludeShipping {
+			t.Errorf("MailPurchasesIncludeShipping = false, want true")
+		}
 	}
 
 	// Fresh User gets all Mail defaults.
@@ -117,9 +120,10 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"mail_desktop_notifications":          true,
 		"mail_followup_desktop_notifications": true,
 		"calendar_default_id":        cal.ID,
-		"mail_invite_calendar_id":    cal.ID,
-		"mail_startup_account_id":    acct.ID,
-		"mail_hidden_views":          []string{"newsletters", "purchases"},
+		"mail_invite_calendar_id":         cal.ID,
+		"mail_startup_account_id":         acct.ID,
+		"mail_hidden_views":               []string{"newsletters", "purchases"},
+		"mail_purchases_include_shipping": false,
 	}, f.aliceCookie, headers)
 	assertAccountStatus(t, resp, body, 200, "")
 
@@ -143,8 +147,22 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		updated.MailStartupAccountID != acct.ID ||
 		len(updated.MailHiddenViews) != 2 ||
 		updated.MailHiddenViews[0] != "newsletters" ||
-		updated.MailHiddenViews[1] != "purchases" {
+		updated.MailHiddenViews[1] != "purchases" ||
+		updated.MailPurchasesIncludeShipping {
 		t.Fatalf("Mail preferences did not persist: %+v", updated)
+	}
+
+	// Flipping mail_purchases_include_shipping must atomically enqueue mail.reconcile_purchases for Alice's Workspace.
+	var reconcileCount int
+	if err := f.ti.DB.Reader().QueryRowContext(
+		t.Context(),
+		`SELECT COUNT(*) FROM jobs WHERE workspace_id = ? AND kind = 'mail.reconcile_purchases'`,
+		f.alice.WorkspaceID,
+	).Scan(&reconcileCount); err != nil {
+		t.Fatalf("count mail.reconcile_purchases jobs: %v", err)
+	}
+	if reconcileCount < 1 {
+		t.Fatalf("expected mail.reconcile_purchases job after flipping mail_purchases_include_shipping, got %d", reconcileCount)
 	}
 
 	// Exercise remaining valid enum values and clearing calendar_default_id, mail_invite_calendar_id, and mail_startup_account_id.

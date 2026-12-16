@@ -25,6 +25,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -728,6 +729,7 @@ type archiveExtractedText struct {
 	messageID string
 	textBody  string
 	snippet   string
+	schema    PurchaseSchemaSignals
 }
 
 type archiveDedupeKey struct {
@@ -1053,11 +1055,15 @@ func (s *Service) commitSearchArchiveBatch(
 		nextTotal        int64
 		progressJSON     []byte
 		nextAdmin        searchArchiveBackfillAdminProgress
+		viewChanges      []wsync.Change
+		viewsTouched     bool
 	)
 
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		batchStored = 0
 		progressAffected = 0
+		viewChanges = viewChanges[:0]
+		viewsTouched = false
 
 		if acct.HasState == 0 {
 			if _, err := q.InsertMailSearchArchiveStateGuarded(ctx, sqlcgen.InsertMailSearchArchiveStateGuardedParams{
@@ -1071,6 +1077,8 @@ func (s *Service) commitSearchArchiveBatch(
 			}
 		}
 
+		var storedIDs []string
+		schemaByID := make(map[string]PurchaseSchemaSignals, len(updates))
 		for _, u := range updates {
 			n, uerr := q.StoreArchivedMailMessageText(ctx, sqlcgen.StoreArchivedMailMessageTextParams{
 				TextBody:           u.textBody,
@@ -1086,6 +1094,73 @@ func (s *Service) commitSearchArchiveBatch(
 				return uerr
 			}
 			batchStored += n
+			if n > 0 {
+				storedIDs = append(storedIDs, u.messageID)
+				schemaByID[u.messageID] = u.schema
+			}
+		}
+		if len(storedIDs) > 0 {
+			liveRows, lerr := q.ListMailTriageMessagesByIDs(ctx, sqlcgen.ListMailTriageMessagesByIDsParams{
+				WorkspaceID: acct.WorkspaceID,
+				Ids:         storedIDs,
+			})
+			if lerr != nil {
+				return lerr
+			}
+			enabledViewRules, rerr := loadEnabledRulesForViewsTx(ctx, q, acct.WorkspaceID)
+			if rerr != nil {
+				return rerr
+			}
+			touchedViewSet := map[string]bool{}
+			for _, lr := range liveRows {
+				msg := lr.MailMessage
+				purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+					FromAddress:       msg.FromAddress,
+					Subject:           msg.Subject,
+					TextBody:          msg.TextBody,
+					ListID:            msg.ListID,
+					ListUnsubscribe:   msg.ListUnsubscribe,
+					AttachmentsJSON:   msg.AttachmentsJson,
+					BodyStructureJSON: msg.BodyStructureJson,
+					Schema:            schemaByID[msg.ID],
+				})
+				if err := q.UpdateMailMessagePurchaseScores(ctx, sqlcgen.UpdateMailMessagePurchaseScoresParams{
+					PurchaseBaseScore: int64(purchaseRes.PurchaseBaseScore),
+					ShippingBaseScore: int64(purchaseRes.ShippingBaseScore),
+					PurchaseKind:      purchaseRes.PurchaseKind,
+					WorkspaceID:       acct.WorkspaceID,
+					ID:                msg.ID,
+				}); err != nil {
+					return err
+				}
+				msg.PurchaseBaseScore = int64(purchaseRes.PurchaseBaseScore)
+				msg.ShippingBaseScore = int64(purchaseRes.ShippingBaseScore)
+				msg.PurchaseKind = purchaseRes.PurchaseKind
+				if msg.IsDraft != 0 || isRuleViewExcludedFolderRole(lr.FolderRole) {
+					continue
+				}
+				changedViews, cerr := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, acct.WorkspaceID, msg, lr.FolderRole, enabledViewRules, nowStr)
+				if cerr != nil {
+					return cerr
+				}
+				for _, vid := range changedViews {
+					touchedViewSet[vid] = true
+				}
+			}
+			for _, vid := range sortedKeys(touchedViewSet) {
+				vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+					WorkspaceID:  acct.WorkspaceID,
+					Pillar:       "mail",
+					ResourceType: "mail_view",
+					ResourceID:   vid,
+					Op:           wsync.OpUpsert,
+				})
+				if verr != nil {
+					return verr
+				}
+				viewChanges = append(viewChanges, vch)
+				viewsTouched = true
+			}
 		}
 
 		nextIndexed = prevIndexedCount + batchStored
@@ -1168,6 +1243,14 @@ func (s *Service) commitSearchArchiveBatch(
 
 	if batchStored > 0 {
 		s.wakeEmbeddingsDirtyWorker(ctx)
+	}
+	if s.syncSvc != nil {
+		for _, vch := range viewChanges {
+			s.syncSvc.NotifyChange(vch)
+		}
+	}
+	if viewsTouched {
+		s.publishViewCounts(ctx, acct.WorkspaceID, acct.ID)
 	}
 
 	if s.sse != nil {
@@ -1339,7 +1422,7 @@ func (s *Service) fetchSearchArchiveBatchIMAP(
 	// intra-batch duplicate siblings; if text is genuinely empty (e.g.
 	// image-only HTML), marks all copies as empty-skipped and remembers them
 	// so future post-completion wakes never re-fetch them.
-	markItemDone := func(it *archiveIMAPWorkItem, textBody, snippet string) {
+	markItemDone := func(it *archiveIMAPWorkItem, textBody, snippet string, schema PurchaseSchemaSignals) {
 		processed[it.primaryIdx] = true
 		for _, sib := range it.siblings {
 			processed[sib.idx] = true
@@ -1356,12 +1439,14 @@ func (s *Service) fetchSearchArchiveBatchIMAP(
 			messageID: it.row.ID,
 			textBody:  textBody,
 			snippet:   snippet,
+			schema:    schema,
 		}
 		for _, sib := range it.siblings {
 			extractedByIdx[sib.idx] = archiveExtractedText{
 				messageID: sib.row.ID,
 				textBody:  textBody,
 				snippet:   snippet,
+				schema:    schema,
 			}
 			*batchDeduped++
 		}
@@ -1468,21 +1553,24 @@ func (s *Service) fetchSearchArchiveBatchIMAP(
 					markItemSkippedOnly(it)
 					return
 				}
-				var textBody, snippet string
+				var (
+					textBody, snippet string
+					schema            PurchaseSchemaSignals
+				)
 				if isFull {
-					textBody, snippet = parseArchivedFullMessage(raw)
+					textBody, snippet, schema = parseArchivedFullMessageWithSchema(raw)
 				} else {
 					part := it.plan.primary
 					if useHTMLFallback {
 						part = *it.plan.htmlFallback
 					}
-					textBody, snippet = decodeArchiveTextPart(raw, part)
+					textBody, snippet, schema = decodeArchiveTextPartWithSchema(raw, part)
 				}
 				if !useHTMLFallback && strings.TrimSpace(textBody) == "" && it.plan.htmlFallback != nil {
 					htmlFallbacks = append(htmlFallbacks, it)
 					return
 				}
-				markItemDone(it, textBody, snippet)
+				markItemDone(it, textBody, snippet, schema)
 			}
 
 			for _, sg := range secOrder {
@@ -1991,8 +2079,13 @@ func sanitizeMIMEHeaderValue(v string) string {
 }
 
 func decodeArchiveTextPart(raw []byte, part archiveTextPart) (textBody, snippet string) {
+	textBody, snippet, _ = decodeArchiveTextPartWithSchema(raw, part)
+	return textBody, snippet
+}
+
+func decodeArchiveTextPartWithSchema(raw []byte, part archiveTextPart) (textBody, snippet string, schema PurchaseSchemaSignals) {
 	if len(raw) == 0 {
-		return "", ""
+		return "", "", schema
 	}
 
 	ct := part.contentType
@@ -2010,18 +2103,20 @@ func decodeArchiveTextPart(raw []byte, part archiveTextPart) (textBody, snippet 
 
 	decoded := readSyntheticMIMEPart(raw, formattedCT, encoding)
 	if len(decoded) == 0 {
-		return "", ""
+		return "", "", schema
 	}
 
 	if ct == "text/html" {
-		textBody = extractHTMLTextBody(string(decoded))
+		rawHTML := string(decoded)
+		schema = ExtractPurchaseSchemaSignals(rawHTML)
+		textBody = extractHTMLTextBody(rawHTML)
 	} else {
 		textBody = normalizeArchivedPlainText(string(decoded))
 	}
 	if textBody == "" {
-		return "", ""
+		return "", "", schema
 	}
-	return textBody, makeSnippet(textBody)
+	return textBody, makeSnippet(textBody), schema
 }
 
 func readSyntheticMIMEPart(raw []byte, contentType, encoding string) []byte {
@@ -2060,16 +2155,22 @@ func readSyntheticMIMEPart(raw []byte, contentType, encoding string) []byte {
 }
 
 func parseArchivedFullMessage(raw []byte) (textBody, snippet string) {
+	textBody, snippet, _ = parseArchivedFullMessageWithSchema(raw)
+	return textBody, snippet
+}
+
+func parseArchivedFullMessageWithSchema(raw []byte) (textBody, snippet string, schema PurchaseSchemaSignals) {
 	parsed, _ := ParseMIME(raw)
+	schema = parsed.PurchaseSchema
 	textBody = normalizeArchivedPlainText(parsed.TextBody)
 	if textBody == "" {
-		return "", ""
+		return "", "", schema
 	}
 	snippet = strings.ToValidUTF8(parsed.Snippet, "")
 	if snippet == "" {
 		snippet = makeSnippet(textBody)
 	}
-	return textBody, snippet
+	return textBody, snippet, schema
 }
 
 func normalizeArchivedPlainText(s string) string {

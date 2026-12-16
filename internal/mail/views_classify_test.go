@@ -356,7 +356,7 @@ func TestClassifyBuiltInViews(t *testing.T) {
 				AutoSubmittedKind:    AutoSubmittedGenerated,
 				AutoMatchedPurchases: true,
 			},
-			want: []string{},
+			want: []string{MailViewPurchases},
 		},
 	}
 

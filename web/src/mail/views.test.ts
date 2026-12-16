@@ -49,6 +49,7 @@ describe('Mail Views helpers', () => {
     expect(isMailViewOverrideTarget({ id: 'invites', supports_overrides: true })).toBe(true);
     expect(isMailViewOverrideTarget({ id: 'notifications', supports_overrides: true })).toBe(true);
     expect(isMailViewOverrideTarget({ id: 'newsletters', supports_overrides: true })).toBe(true);
+    expect(isMailViewOverrideTarget({ id: 'purchases', supports_overrides: true })).toBe(true);
     expect(isMailViewOverrideTarget({ id: 'mrl_01234567-89ab-cdef-0123-456789abcdef', supports_overrides: true })).toBe(true);
     expect(isMailViewOverrideTarget({ id: 'vip', supports_overrides: true })).toBe(false);
     expect(isMailViewOverrideTarget({ id: 'vip', supports_overrides: false })).toBe(false);
@@ -184,6 +185,7 @@ describe('Mail Views helpers', () => {
   it('validates ?mail_view= search params for Built-in and Rule-backed Mail View jumps', () => {
     expect(validateMailSearch({ mail_view: 'vip' }).mail_view).toBe('vip');
     expect(validateMailSearch({ mail_view: 'invites' }).mail_view).toBe('invites');
+    expect(validateMailSearch({ mail_view: 'purchases' }).mail_view).toBe('purchases');
     expect(validateMailSearch({ mail_view: 'mrl_01234567-89ab-cdef-0123-456789abcdef' }).mail_view).toBe(
       'mrl_01234567-89ab-cdef-0123-456789abcdef',
     );

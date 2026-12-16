@@ -198,6 +198,14 @@ func (i *Instance) startMail(
 	if err != nil {
 		return nil, fmt.Errorf("app: init mail service: %w", err)
 	}
+	if settingsSvc != nil {
+		settingsSvc.RegisterOnPreferencesChanged(func(prefCtx context.Context, q *sqlcgen.Queries, workspaceID string, prev, next settings.Preferences) error {
+			if prev.MailPurchasesIncludeShipping == next.MailPurchasesIncludeShipping {
+				return nil
+			}
+			return mailSvc.EnqueueReconcilePurchasesTx(prefCtx, q, workspaceID)
+		})
+	}
 	return mailSvc, nil
 }
 

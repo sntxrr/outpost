@@ -1,21 +1,24 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Crown } from 'lucide-react';
+import { Crown, RotateCcw } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { preferencesQuery } from '../api/queries';
+import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { SwitchRow, useSavedMarks } from '../components/ui/switch-row';
 import {
   mailViewDescription,
   mailViewsPrefixKey,
   useMailViews,
+  useResetPurchasesLearning,
 } from '../mail/views-api';
 import { useMailVIPs } from '../mail/vips-api';
 import { ManageVIPsDialog } from '../mail/vips-dialog';
 import { savePreferences } from './save-preferences';
 
 /**
- * Built-in Mail View visibility toggles (`mail_hidden_views`) in
- * User Settings -> Mail -> Mail views (`#mail-views`).
+ * Built-in Mail View visibility toggles (`mail_hidden_views`), Manage VIPs,
+ * and Purchases settings (`#mail-purchases-shipping`, `#mail-purchases-reset`)
+ * in User Settings -> Mail -> Mail views (`#mail-views`).
  */
 export function MailViewsSettings({ userID }: { userID: string }) {
   const queryClient = useQueryClient();
@@ -23,7 +26,10 @@ export function MailViewsSettings({ userID }: { userID: string }) {
   const { data: prefs } = useQuery(prefOptions);
   const viewsQuery = useMailViews(userID, { includeHidden: true });
   const vipsQuery = useMailVIPs(userID);
+  const resetPurchasesLearning = useResetPurchasesLearning(userID);
   const [manageVIPsOpen, setManageVIPsOpen] = useState(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
   const marks = useSavedMarks();
   const [draftHidden, setDraftHidden] = useState<string[] | null>(null);
   const draftHiddenRef = useRef<string[] | null>(null);
@@ -50,10 +56,32 @@ export function MailViewsSettings({ userID }: { userID: string }) {
     },
   });
 
+  const shippingToggle = useMutation({
+    scope: { id: `settings:mail-views:${userID}` },
+    mutationFn: async (includeShipping: boolean) => {
+      const current = queryClient.getQueryData(prefOptions.queryKey) ?? prefs;
+      if (!current) return;
+      await savePreferences(
+        queryClient,
+        userID,
+        await apiClient.PATCH('/api/v1/me/preferences', {
+          params: { header: { 'If-Match': current.etag } },
+          body: { mail_purchases_include_shipping: includeShipping },
+        }),
+        'Preferences changed in another session. Try again.',
+      );
+    },
+    onSuccess: () => {
+      marks.saved('mail_purchases_include_shipping');
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
+    },
+  });
+
   const builtInViews = (viewsQuery.data ?? []).filter((view) => view.kind === 'builtin');
   const savedHidden = prefs?.mail_hidden_views ?? [];
   const effectiveHidden = draftHidden ?? savedHidden;
   const hiddenSet = new Set(effectiveHidden);
+  const includeShipping = prefs?.mail_purchases_include_shipping ?? true;
 
   function toggleBuiltInView(viewID: string, visible: boolean) {
     const current = queryClient.getQueryData(prefOptions.queryKey) ?? prefs;
@@ -156,6 +184,76 @@ export function MailViewsSettings({ userID }: { userID: string }) {
         <ManageVIPsDialog
           userID={userID}
           onClose={() => setManageVIPsOpen(false)}
+        />
+      )}
+
+      <div
+        id="mail-purchases-shipping"
+        className="mail-purchases-setting-row"
+        data-testid="mail-purchases-shipping-setting"
+      >
+        <SwitchRow
+          label="Include shipping & delivery updates in Purchases"
+          description="Show shipping and delivery updates in Purchases. When off, pure shipping updates route to Notifications."
+          checked={includeShipping}
+          disabled={!prefs}
+          busy={shippingToggle.isPending}
+          saved={marks.count('mail_purchases_include_shipping')}
+          onChange={(next) => shippingToggle.mutate(next)}
+        />
+      </div>
+
+      {shippingToggle.error && (
+        <p role="alert" className="inline-error mt-1">
+          {shippingToggle.error.message}
+        </p>
+      )}
+
+      <div
+        id="mail-purchases-reset"
+        className="mail-views-action-row"
+        data-testid="mail-purchases-reset-setting"
+      >
+        <div className="mail-views-action-copy">
+          <span className="mail-views-action-title">Purchases learning</span>
+          <span className="muted mail-views-action-desc">
+            Clear sender corrections learned from moving mail in or out of Purchases. Individual manual overrides stay intact.
+          </span>
+          {resetNotice && (
+            <span role="status" className="muted mail-views-action-desc" data-testid="mail-purchases-reset-status">
+              {resetNotice}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="secondary-button mail-views-action-button"
+          data-testid="settings-reset-purchases-learning-button"
+          disabled={resetPurchasesLearning.isPending}
+          onClick={() => {
+            setResetNotice(null);
+            setConfirmResetOpen(true);
+          }}
+        >
+          <RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />
+          Reset Purchases learning
+        </button>
+      </div>
+
+      {confirmResetOpen && (
+        <ConfirmDialog
+          title="Reset Purchases learning?"
+          message="This clears learned sender preferences for Purchases and re-evaluates automatic Purchases sorting. Messages you manually added or removed keep their individual overrides."
+          confirmLabel="Reset learning"
+          testID="reset-purchases-learning-dialog"
+          pending={resetPurchasesLearning.isPending}
+          error={resetPurchasesLearning.error instanceof Error ? resetPurchasesLearning.error.message : undefined}
+          onConfirm={async () => {
+            await resetPurchasesLearning.mutateAsync();
+            setResetNotice('Purchases learning reset.');
+            marks.saved('mail_purchases_reset');
+          }}
+          close={() => setConfirmResetOpen(false)}
         />
       )}
     </section>

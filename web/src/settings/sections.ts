@@ -50,7 +50,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
   {
     label: 'Apps',
     sections: [
-      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'vip', 'vips', 'invites', 'notifications', 'newsletters', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks', 'follow-up', 'follow up'] },
+      { id: 'mail', label: 'Mail', icon: Mail, to: '/settings/mail', keywords: ['email', 'accounts', 'imap', 'smtp', 'views', 'mail views', 'vip', 'vips', 'invites', 'notifications', 'newsletters', 'purchases', 'receipts', 'shipping', 'signatures', 'rules', 'filters', 'senders', 'lists', 'unsubscribe', 'send checks', 'follow-up', 'follow up'] },
       { id: 'calendar', label: 'Calendar', icon: CalendarDays, to: '/settings/calendar',
         keywords: ['default calendar', 'birthdays', 'tasks', 'caldav', 'invites', 'invitations', 'auto-apply', 'import', 'ics', 'webcal', 'preferences'] },
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
@@ -94,6 +94,20 @@ export const settingsControls: SettingsControl[] = [
     section: 'mail',
     hash: 'mail-vips',
     keywords: ['vip', 'vips', 'manage vips', 'vip senders', 'important senders', 'mail views'],
+  },
+  {
+    id: 'mail-purchases-shipping',
+    label: 'Include shipping & delivery updates in Purchases',
+    section: 'mail',
+    hash: 'mail-purchases-shipping',
+    keywords: ['purchases', 'shipping', 'delivery', 'packages', 'tracking', 'receipts', 'mail views'],
+  },
+  {
+    id: 'mail-purchases-reset',
+    label: 'Reset Purchases learning',
+    section: 'mail',
+    hash: 'mail-purchases-reset',
+    keywords: ['purchases', 'reset', 'learning', 'feedback', 'receipts', 'classifier', 'mail views'],
   },
   { id: 'mail-signatures', label: 'Signatures', section: 'mail', hash: 'mail-signatures', keywords: ['signature', 'signatures', 'email signature', 'sign-off', 'footer'] },
   { id: 'mail-rules', label: 'Rules', section: 'mail', hash: 'mail-rules', keywords: ['rules', 'mail rules', 'filters', 'auto-file', 'inbox rules', 'mailing list'] },

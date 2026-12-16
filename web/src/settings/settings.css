@@ -389,25 +389,35 @@
     padding-block-start: 0.5rem;
   }
 
-  .mail-vips-setting-row {
+  .mail-vips-setting-row,
+  .mail-views-action-row {
     @apply flex flex-wrap items-center justify-between gap-3 pt-3;
     border-block-start: 1px solid var(--border-hairline);
   }
 
-  .mail-vips-setting-copy {
+  .mail-purchases-setting-row {
+    @apply pt-3;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-vips-setting-copy,
+  .mail-views-action-copy {
     @apply grid min-w-0 gap-0.5;
   }
 
-  .mail-vips-setting-title {
+  .mail-vips-setting-title,
+  .mail-views-action-title {
     @apply text-sm font-medium;
     color: var(--text-primary);
   }
 
-  .mail-vips-setting-desc {
+  .mail-vips-setting-desc,
+  .mail-views-action-desc {
     @apply text-xs;
   }
 
-  .mail-vips-settings-button {
+  .mail-vips-settings-button,
+  .mail-views-action-button {
     @apply inline-flex shrink-0 items-center gap-1.5;
   }
 

@@ -25,6 +25,7 @@ import {
   MailViewOverridePartialError,
   useApplyMailViewOverride,
   useUndoMailViewOverride,
+  type MailPurchaseSenderFeedbackPreviousState,
   type MailViewOverrideAction,
   type MailViewOverridePreviousState,
   type MailViewResource,
@@ -418,11 +419,12 @@ export function useMailTriage({
     view: Pick<MailViewResource, 'id' | 'name'>,
     previous: readonly MailViewOverridePreviousState[],
     before: UndoPoint,
+    senderFeedback?: readonly MailPurchaseSenderFeedbackPreviousState[],
   ) {
     if (previous.length === 0) return;
     const pending = showToast({ message: 'Undoing…', duration: 0 });
     try {
-      await undoViewOverride.mutateAsync({ viewID: view.id, items: previous });
+      await undoViewOverride.mutateAsync({ viewID: view.id, items: previous, senderFeedback });
     } catch (error) {
       showToast({
         id: pending,
@@ -476,7 +478,7 @@ export function useMailTriage({
             message,
             action: {
               label: 'Undo',
-              run: () => void runUndoMailViewOverride(view, result.previous, before),
+              run: () => void runUndoMailViewOverride(view, result.previous, before, result.sender_feedback_previous ?? undefined),
             },
           });
         } else {
@@ -491,7 +493,7 @@ export function useMailTriage({
             detail: error.message,
             action: {
               label: 'Undo',
-              run: () => void runUndoMailViewOverride(view, error.partialPrevious, before),
+              run: () => void runUndoMailViewOverride(view, error.partialPrevious, before, error.partialSenderFeedback),
             },
           });
           return;

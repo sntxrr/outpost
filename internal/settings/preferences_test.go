@@ -1348,3 +1348,99 @@ func TestMailHiddenViewsPreference(t *testing.T) {
 		t.Fatalf("legacy ETag = %q, want %q", gotLegacy.ETag, preferenceETag(9))
 	}
 }
+
+func TestMailPurchasesIncludeShippingPreferenceAndHook(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-purchases-shipping")
+
+	// Reflection check: Preferences and PreferencePatch expose MailPurchasesIncludeShipping with expected JSON tags.
+	pField, ok := reflect.TypeOf(Preferences{}).FieldByName("MailPurchasesIncludeShipping")
+	if !ok || pField.Tag.Get("json") != "mail_purchases_include_shipping" {
+		t.Fatalf("Preferences.MailPurchasesIncludeShipping field missing or bad json tag: %+v", pField)
+	}
+	patchField, ok := reflect.TypeOf(PreferencePatch{}).FieldByName("MailPurchasesIncludeShipping")
+	if !ok || patchField.Tag.Get("json") != "mail_purchases_include_shipping,omitempty" {
+		t.Fatalf("PreferencePatch.MailPurchasesIncludeShipping field missing or bad json tag: %+v", patchField)
+	}
+
+	// Default is true on fresh Workspace and legacy documents omitting the key.
+	defaults, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences defaults: %v", err)
+	}
+	if !defaults.MailPurchasesIncludeShipping {
+		t.Fatal("default MailPurchasesIncludeShipping = false, want true")
+	}
+	legacy := env.createWorkspace(t, "legacy-purchases-shipping")
+	env.saveRawPreferences(t, legacy.WorkspaceID, `{"theme":"nordic"}`, 4)
+	gotLegacy, err := env.svc.Preferences(ctx, legacy.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !gotLegacy.MailPurchasesIncludeShipping {
+		t.Fatal("legacy MailPurchasesIncludeShipping = false, want true")
+	}
+
+	// Transactional OnPreferencesChanged hook sees (prev, next) inside WriteTx
+	// and rolls back the preference save if it returns an error.
+	var hookCalls []struct {
+		ws   string
+		prev bool
+		next bool
+	}
+	var failHook bool
+	env.svc.RegisterOnPreferencesChanged(func(_ context.Context, q *sqlcgen.Queries, workspaceID string, prev, next Preferences) error {
+		if q == nil {
+			return errors.New("expected non-nil WriteTx Queries in OnPreferencesChanged")
+		}
+		if failHook {
+			return errors.New("simulated hook failure")
+		}
+		hookCalls = append(hookCalls, struct {
+			ws   string
+			prev bool
+			next bool
+		}{ws: workspaceID, prev: prev.MailPurchasesIncludeShipping, next: next.MailPurchasesIncludeShipping})
+		return nil
+	})
+
+	boolPtr := func(b bool) *bool { return &b }
+	failHook = true
+	if _, err := env.svc.UpdatePreferences(ctx, alice, defaults.ETag, PreferencePatch{
+		MailPurchasesIncludeShipping: boolPtr(false),
+	}, nil); err == nil {
+		t.Fatal("expected UpdatePreferences error when OnPreferencesChanged fails")
+	}
+	afterFail, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences after hook rollback: %v", err)
+	}
+	if !afterFail.MailPurchasesIncludeShipping {
+		t.Fatal("MailPurchasesIncludeShipping persisted despite hook rollback")
+	}
+
+	failHook = false
+	off, err := env.svc.UpdatePreferences(ctx, alice, afterFail.ETag, PreferencePatch{
+		MailPurchasesIncludeShipping: boolPtr(false),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(false): %v", err)
+	}
+	if off.MailPurchasesIncludeShipping {
+		t.Fatal("updated MailPurchasesIncludeShipping = true, want false")
+	}
+	on, err := env.svc.UpdatePreferences(ctx, alice, off.ETag, PreferencePatch{
+		MailPurchasesIncludeShipping: boolPtr(true),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(true): %v", err)
+	}
+	if !on.MailPurchasesIncludeShipping {
+		t.Fatal("reenabled MailPurchasesIncludeShipping = false, want true")
+	}
+	if len(hookCalls) != 2 || !hookCalls[0].prev || hookCalls[0].next || hookCalls[1].prev || !hookCalls[1].next {
+		t.Fatalf("unexpected hookCalls = %+v", hookCalls)
+	}
+}

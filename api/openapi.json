@@ -1523,6 +1523,17 @@
               "array",
               "null"
             ]
+          },
+          "skip_learning_senders": {
+            "description": "Normalized sender addresses already learned in an earlier batch of the same bulk action.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11602,6 +11613,28 @@
         ],
         "type": "object"
       },
+      "MailPurchaseSenderFeedbackPreviousState": {
+        "additionalProperties": false,
+        "properties": {
+          "previous_bias_level": {
+            "description": "Bias level (-2..+2, 0 for neutral) stored before this action.",
+            "format": "int64",
+            "maximum": 2,
+            "minimum": -2,
+            "type": "integer"
+          },
+          "sender_address": {
+            "description": "Normalized exact sender email address whose Purchases learning bias changed.",
+            "maxLength": 320,
+            "type": "string"
+          }
+        },
+        "required": [
+          "sender_address",
+          "previous_bias_level"
+        ],
+        "type": "object"
+      },
       "MailRemoteImageSenderResource": {
         "additionalProperties": false,
         "properties": {
@@ -12818,6 +12851,16 @@
               "$ref": "#/components/schemas/MailViewOverridePreviousState"
             },
             "type": "array"
+          },
+          "sender_feedback_previous": {
+            "description": "Prior exact-sender Purchases learning bias levels for Undo.",
+            "items": {
+              "$ref": "#/components/schemas/MailPurchaseSenderFeedbackPreviousState"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "view_id": {
             "description": "Mail View identifier that was updated.",
@@ -15372,6 +15415,10 @@
           "mail_mark_read_on_trash": {
             "type": "boolean"
           },
+          "mail_purchases_include_shipping": {
+            "description": "Include shipping and delivery updates in the Purchases built-in Mail View.",
+            "type": "boolean"
+          },
           "mail_send_checks_enabled": {
             "type": "boolean"
           },
@@ -15744,6 +15791,10 @@
             "description": "Mark unread messages as read when moving them to Trash.",
             "type": "boolean"
           },
+          "mail_purchases_include_shipping": {
+            "description": "Include shipping and delivery updates in the Purchases built-in Mail View (when false, pure shipping updates route to Notifications).",
+            "type": "boolean"
+          },
           "mail_send_checks_enabled": {
             "description": "Check drafts in Email Compose for forgotten attachments, named missing recipients, empty subjects, and different-day relative dates.",
             "type": "boolean"
@@ -15958,6 +16009,7 @@
           "mail_desktop_notifications",
           "mail_followup_desktop_notifications",
           "mail_hidden_views",
+          "mail_purchases_include_shipping",
           "tasks_auto_archive",
           "tasks_default_timed_reminder",
           "tasks_default_date_reminder",
@@ -17182,6 +17234,25 @@
           "url",
           "expires_at",
           "email_delivery"
+        ],
+        "type": "object"
+      },
+      "ResetPurchasesLearningResult": {
+        "additionalProperties": false,
+        "properties": {
+          "cleared_senders": {
+            "description": "Number of learned sender feedback entries removed for this Workspace.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "queued": {
+            "description": "True when a background reconciliation job was enqueued to re-evaluate automatic Purchases memberships.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cleared_senders",
+          "queued"
         ],
         "type": "object"
       },
@@ -21922,6 +21993,17 @@
             },
             "maxItems": 200,
             "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "sender_feedback": {
+            "description": "Optional prior exact-sender Purchases learning bias levels to restore.",
+            "items": {
+              "$ref": "#/components/schemas/MailPurchaseSenderFeedbackPreviousState"
+            },
+            "maxItems": 200,
             "type": [
               "array",
               "null"
@@ -56122,6 +56204,145 @@
         ]
       }
     },
+    "/api/v1/mail/purchases/reset-learning": {
+      "post": {
+        "operationId": "resetMailPurchasesLearning",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetPurchasesLearningResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Clear exact-sender Purchases learning feedback for this Workspace and reconcile automatic Purchases memberships while preserving per-message manual overrides",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/recipient-suggestions": {
       "get": {
         "operationId": "suggestMailRecipients",
@@ -60567,12 +60788,12 @@
         "operationId": "listMailViewConversations",
         "parameters": [
           {
-            "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+            "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+              "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
               "type": "string"
             }
           },
@@ -60784,12 +61005,12 @@
         "operationId": "listMailViewMessages",
         "parameters": [
           {
-            "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+            "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+              "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
               "type": "string"
             }
           },
@@ -61001,12 +61222,12 @@
         "operationId": "applyMailViewOverride",
         "parameters": [
           {
-            "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+            "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+              "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
               "type": "string"
             }
           }
@@ -61162,12 +61383,12 @@
         "operationId": "undoMailViewOverride",
         "parameters": [
           {
-            "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+            "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Mail View identifier (e.g. invites, notifications, newsletters, or backing rule ID).",
+              "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
               "type": "string"
             }
           }
