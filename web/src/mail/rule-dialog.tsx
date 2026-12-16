@@ -29,6 +29,8 @@ export interface MailRuleInitialDraft {
   conditions?: MailRuleCondition[];
   actions?: MailRuleAction[];
   stop_processing?: boolean;
+  show_as_view?: boolean;
+  view_name?: string;
 }
 
 export interface MailRuleDialogProps {
@@ -185,6 +187,12 @@ export function MailRuleDialog({
   const [stopProcessing, setStopProcessing] = useState<boolean>(
     rule?.stop_processing ?? initial?.stop_processing ?? false,
   );
+  const [showAsView, setShowAsView] = useState<boolean>(
+    rule?.show_as_view ?? initial?.show_as_view ?? false,
+  );
+  const [viewName, setViewName] = useState<string>(
+    rule?.view_name ?? initial?.view_name ?? '',
+  );
   const [applyExisting, setApplyExisting] = useState(false);
   const [validationError, setValidationError] = useState<Error | null>(null);
 
@@ -219,6 +227,8 @@ export function MailRuleDialog({
 
   const hasMoveAction =
     selectedActions.move_to_folder || selectedActions.archive || selectedActions.trash;
+  const hasAnyInboxAction =
+    hasMoveAction || selectedActions.mark_read || selectedActions.star || selectedActions.pin;
 
   const pending = createMutation.isPending || updateMutation.isPending || previewRunMutation.isPending;
   const serverError = createMutation.error ?? updateMutation.error;
@@ -362,16 +372,19 @@ export function MailRuleDialog({
     if (selectedActions.star) builtActions.push({ type: 'star' });
     if (selectedActions.pin) builtActions.push({ type: 'pin' });
 
-    if (builtActions.length === 0) {
-      setValidationError(new Error('Choose at least one action for this rule.'));
+    if (builtActions.length === 0 && !showAsView) {
+      setValidationError(new Error('Choose at least one action or check "Show matching mail as a view".'));
       return;
     }
+
+    const trimmedViewName = showAsView ? viewName.trim() : '';
 
     setValidationError(null);
 
     const isEdit = Boolean(rule);
+    const shouldPreviewInboxRun = applyExisting && builtActions.length > 0;
     const handleAfterSave = (saved: MailRule) => {
-      if (!applyExisting) {
+      if (!shouldPreviewInboxRun) {
         onSaved?.(saved);
         close();
         return;
@@ -419,6 +432,8 @@ export function MailRuleDialog({
             conditions: builtConditions,
             actions: builtActions,
             stop_processing: stopProcessing,
+            show_as_view: showAsView,
+            view_name: trimmedViewName,
           },
         },
         {
@@ -435,6 +450,8 @@ export function MailRuleDialog({
           conditions: builtConditions,
           actions: builtActions,
           stop_processing: stopProcessing,
+          show_as_view: showAsView,
+          view_name: trimmedViewName,
         },
         {
           onSuccess: handleAfterSave,
@@ -764,6 +781,56 @@ export function MailRuleDialog({
           </div>
         </section>
 
+        <section className="mail-rule-section" aria-labelledby={`${formID}-view-title`}>
+          <h3 id={`${formID}-view-title`} className="mail-rule-section-title">
+            Mail view
+          </h3>
+          <div className="mail-rule-view-block">
+            <label className="mail-rule-action-check">
+              <input
+                type="checkbox"
+                name="show_as_view"
+                checked={showAsView}
+                disabled={pending}
+                data-testid="mail-rule-show-as-view"
+                onChange={(event) => {
+                  clearErrors();
+                  setShowAsView(event.currentTarget.checked);
+                }}
+              />
+              <span>Show matching mail as a view</span>
+            </label>
+
+            {showAsView && (
+              <div className="mail-rule-view-name-field">
+                <label htmlFor={`${formID}-view-name`}>
+                  View name <span className="mail-rule-optional">(optional)</span>
+                </label>
+                <input
+                  id={`${formID}-view-name`}
+                  name="view_name"
+                  type="text"
+                  autoComplete="off"
+                  maxLength={100}
+                  disabled={pending}
+                  data-testid="mail-rule-view-name"
+                  aria-describedby={`${formID}-view-help`}
+                  value={viewName}
+                  placeholder={name.trim() || 'Same as rule name'}
+                  onChange={(event) => {
+                    clearErrors();
+                    setViewName(event.currentTarget.value);
+                  }}
+                />
+                <p id={`${formID}-view-help`} className="mail-rule-hint">
+                  Appears under Views in Mail and backfills existing mail locally without modifying
+                  Inbox.
+                </p>
+              </div>
+            )}
+          </div>
+        </section>
+
         <div className="mail-rule-options">
           <label className="mail-rule-action-check">
             <input
@@ -779,19 +846,21 @@ export function MailRuleDialog({
             <span>Stop processing more rules when this rule matches</span>
           </label>
 
-          <label className="mail-rule-action-check">
-            <input
-              type="checkbox"
-              checked={applyExisting}
-              disabled={pending}
-              data-testid="mail-rule-apply-existing"
-              onChange={(event) => {
-                clearErrors();
-                setApplyExisting(event.currentTarget.checked);
-              }}
-            />
-            <span>Also apply to existing Inbox messages</span>
-          </label>
+          {hasAnyInboxAction && (
+            <label className="mail-rule-action-check">
+              <input
+                type="checkbox"
+                checked={applyExisting}
+                disabled={pending}
+                data-testid="mail-rule-apply-existing"
+                onChange={(event) => {
+                  clearErrors();
+                  setApplyExisting(event.currentTarget.checked);
+                }}
+              />
+              <span>Also apply to existing Inbox messages</span>
+            </label>
+          )}
         </div>
 
         <ActionError error={displayError} />

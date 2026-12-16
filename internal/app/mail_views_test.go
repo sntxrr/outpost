@@ -87,6 +87,26 @@ func init() {
 
 		return f.getAdmin(t, adminJobsAPIPath)
 	})
+
+	registerAdminContentCheck("admin_mail_rule_view_backfill_jobs", func(t *testing.T, f adminContentFixture) []byte {
+		createResp, createBody := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/mail/rules", map[string]any{
+			"name":         f.markers.MailSubject,
+			"match_mode":   mail.RuleMatchAll,
+			"conditions":   []map[string]any{{"field": mail.RuleFieldSubject, "operator": mail.RuleOpContains, "value": f.markers.MailSubject}},
+			"actions":      []map[string]any{},
+			"show_as_view": true,
+			"view_name":    f.markers.MailAccountName,
+		}, f.aliceCookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, createResp, createBody, http.StatusCreated, "")
+
+		// Wait deterministically until the enqueued maintenance.mail_rule_view_backfill job finishes
+		// or is at least recorded in Admin jobs (checking both queued and succeeded views).
+		var out []byte
+		out = append(out, f.getAdmin(t, adminJobsAPIPath)...)
+		out = append(out, '\n')
+		out = append(out, f.getAdmin(t, adminJobsAPIPath+"?status=succeeded")...)
+		return out
+	})
 }
 
 func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
@@ -372,5 +392,195 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	}
 	if acct1VersionAfter != acct1VersionBefore {
 		t.Fatalf("mail_accounts.version bumped from %d to %d during Mail View operations", acct1VersionBefore, acct1VersionAfter)
+	}
+}
+
+func TestRuleBackedMailViewsHTTPAndSSE(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Alice Rule Views",
+		"email":         "alice-rv@example.test",
+		"imap_host":     "pop.example.test",
+		"imap_port":     995,
+		"imap_security": "tls",
+		"imap_username": "alice-rv@example.test",
+		"imap_password": "secret",
+	})
+	folders := listMailFoldersHTTP(t, f, f.aliceCookie, acct.ID)
+	now := f.ti.Clock.Now().UTC()
+	nowStr := db.FormatTime(now)
+
+	var acctVersionBefore int64
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(), `SELECT version FROM mail_accounts WHERE id = ?`, acct.ID).Scan(&acctVersionBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	seedMsg := func(uid int64, folderID, subject, fromAddr string) (string, string) {
+		t.Helper()
+		mid := id.MustNew(id.PrefixMessage)
+		tid := id.MustNew(id.PrefixThread)
+		ts := db.FormatTime(now.Add(time.Duration(uid) * time.Minute))
+		key := "rv-" + mid + "@example.test"
+		if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `
+			INSERT INTO mail_messages (
+				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+				message_id_header, view_override_key, subject, from_name, from_address, from_json, to_json,
+				sent_at, received_at, sort_at, is_read, body_fetched, created_at, updated_at
+			) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'Sender', ?, '[]', '[]', ?, ?, ?, 0, 1, ?, ?)
+		`, mid, f.alice.WorkspaceID, acct.ID, folderID, uid, tid, key, key, subject, fromAddr, ts, ts, ts, nowStr, nowStr); err != nil {
+			t.Fatalf("seedMsg: %v", err)
+		}
+		return mid, tid
+	}
+
+	matchMsgID, matchThrID := seedMsg(1, folders["INBOX"].ID, "Quarterly Invoice #9", "billing@acme.test")
+	sentMatchID, _ := seedMsg(2, folders["Sent"].ID, "Re: Quarterly Invoice #9", "alice-rv@example.test")
+	trashMatchID, _ := seedMsg(3, folders["Trash"].ID, "Quarterly Invoice Trashed", "billing@acme.test")
+	otherMsgID, _ := seedMsg(4, folders["INBOX"].ID, "Lunch Plans", "friend@example.test")
+	_ = trashMatchID
+
+	stream := openMailSSE(t, f, f.aliceCookie)
+
+	// 1. Create a view-only rule (0 actions, show_as_view=true, blank view_name defaults to rule name).
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/mail/rules", map[string]any{
+		"name":         "Quarterly Billing",
+		"match_mode":   mail.RuleMatchAll,
+		"conditions":   []map[string]any{{"field": mail.RuleFieldSubject, "operator": mail.RuleOpContains, "value": "Quarterly Invoice"}},
+		"actions":      []map[string]any{},
+		"show_as_view": true,
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	rule := decodeIsolation[mail.MailRuleResource](t, raw)
+	if !rule.ShowAsView || rule.ViewName != "" || len(rule.Actions) != 0 {
+		t.Fatalf("created rule = %+v, want show_as_view=true view_name='' actions=[]", rule)
+	}
+
+	// Wait deterministically via SSE for the backfill to emit mail.counts_updated.views with unread_messages=2
+	// (matchMsgID in Inbox + sentMatchID in Sent; Trash excluded).
+	waitForRuleViewCount := func(wantUnread int64) {
+		t.Helper()
+		for {
+			select {
+			case <-t.Context().Done():
+				t.Fatalf("timed out waiting for rule view %s unread=%d", rule.ID, wantUnread)
+			case err := <-stream.errCh:
+				t.Fatalf("SSE error: %v", err)
+			case frame, ok := <-stream.events:
+				if !ok {
+					t.Fatal("SSE closed")
+				}
+				if frame.Event != sse.EventMailCountsUpdated {
+					continue
+				}
+				var ev sse.MailCountsUpdatedEvent
+				if json.Unmarshal([]byte(frame.Data), &ev) == nil {
+					for _, vc := range ev.Views {
+						if vc.ViewID == rule.ID && vc.UnreadMessages == wantUnread {
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+	waitForRuleViewCount(2)
+
+	// 2. Verify GET /api/v1/mail/views lists the rule view after built-in views.
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	views := decodeIsolation[mail.MailViewListResponse](t, raw)
+	last := views.Items[len(views.Items)-1]
+	if last.ID != rule.ID || last.Kind != mail.MailViewKindRule || last.Name != "Quarterly Billing" || last.UnreadMessages != 2 {
+		t.Fatalf("last view = %+v, want rule view %s with unread=2", last, rule.ID)
+	}
+
+	// 3. List messages & conversations on /api/v1/mail/views/{mrl_id}/...
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/messages", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	msgPage := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
+	if len(msgPage.Items) != 2 {
+		t.Fatalf("rule view messages = %+v, want 2 (Inbox + Sent)", msgPage.Items)
+	}
+	gotIDs := []string{msgPage.Items[0].ID, msgPage.Items[1].ID}
+	if !slices.Contains(gotIDs, matchMsgID) || !slices.Contains(gotIDs, sentMatchID) {
+		t.Fatalf("rule view message IDs = %v, want %s and %s", gotIDs, matchMsgID, sentMatchID)
+	}
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/conversations", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	convPage := decodeIsolation[pagination.Page[mail.MailConversationSummary]](t, raw)
+	if len(convPage.Items) != 2 {
+		t.Fatalf("rule view conversations = %d, want 2", len(convPage.Items))
+	}
+
+	// Detail endpoint exposes rule view ID in message & conversation views.
+	detail := getMailMessageHTTP(t, f, f.aliceCookie, matchMsgID)
+	if !slices.Contains(detail.Views, rule.ID) {
+		t.Fatalf("message detail views = %v, missing %s", detail.Views, rule.ID)
+	}
+	cResp, cRaw := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/mail/conversations/"+matchThrID, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, cResp, cRaw, http.StatusOK, "")
+	convDetail := decodeIsolation[mail.MailConversation](t, cRaw)
+	if !slices.Contains(convDetail.Views, rule.ID) {
+		t.Fatalf("conversation detail views = %v, missing %s", convDetail.Views, rule.ID)
+	}
+
+	// 4. Manual override add + undo on rule view.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+rule.ID+"/overrides", map[string]any{
+		"action":      mail.MailViewOverrideAdd,
+		"message_ids": []string{otherMsgID},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	ov := decodeIsolation[mail.MailViewOverrideResult](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+rule.ID+"/overrides/undo", map[string]any{
+		"items": []map[string]any{{
+			"account_id":        ov.Previous[0].AccountID,
+			"message_id":        ov.Previous[0].MessageID,
+			"view_override_key": ov.Previous[0].ViewOverrideKey,
+			"previous_override": ov.Previous[0].PreviousOverride,
+		}},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	// 5. Disable hides rule view from GET /api/v1/mail/views and GET /messages (404), re-enable restores it,
+	//    and Delete removes it cleanly with zero mail_accounts.version bump.
+	headers := sameOriginHeaders(f.ti)
+	headers["If-Match"] = rule.ETag
+	resp, raw = doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/mail/rules/"+rule.ID, map[string]any{
+		"enabled": false,
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	rule = decodeIsolation[mail.MailRuleResource](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/messages", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+
+	headers["If-Match"] = rule.ETag
+	resp, raw = doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/mail/rules/"+rule.ID, map[string]any{
+		"enabled": true,
+	}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	rule = decodeIsolation[mail.MailRuleResource](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/messages", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	headers["If-Match"] = rule.ETag
+	resp, raw = doJSONReq(t, f.ti, http.MethodDelete, "/api/v1/mail/rules/"+rule.ID, nil, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, raw, http.StatusNoContent, "")
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/messages", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+
+	var acctVersionAfter int64
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(), `SELECT version FROM mail_accounts WHERE id = ?`, acct.ID).Scan(&acctVersionAfter); err != nil {
+		t.Fatal(err)
+	}
+	if acctVersionAfter != acctVersionBefore {
+		t.Fatalf("mail_accounts.version bumped from %d to %d during Rule-backed Mail View lifecycle", acctVersionBefore, acctVersionAfter)
 	}
 }

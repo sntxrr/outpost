@@ -12,6 +12,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -30,7 +31,7 @@ var (
 )
 
 // MailRuleResource is a Workspace-scoped Mail Rule (mrl_...) that matches
-// incoming messages in priority order and runs one or more actions.
+// incoming messages in priority order and runs actions and/or backs a Mail View.
 type MailRuleResource struct {
 	ID             string              `json:"id" doc:"Mail Rule identifier (mrl_...)."`
 	MailAccountID  string              `json:"mail_account_id" doc:"Target Mail Account identifier (mac_...), or empty string for all accounts."`
@@ -41,6 +42,8 @@ type MailRuleResource struct {
 	Conditions     []MailRuleCondition `json:"conditions" nullable:"false" doc:"Conditions evaluated against each message."`
 	Actions        []MailRuleAction    `json:"actions" nullable:"false" doc:"Actions applied when the rule matches."`
 	StopProcessing bool                `json:"stop_processing" doc:"Stop evaluating lower-priority rules when this rule matches."`
+	ShowAsView     bool                `json:"show_as_view" doc:"When true, matching active mail is shown as a Rule-backed Mail View in Views."`
+	ViewName       string              `json:"view_name" doc:"Optional display name for the Rule-backed Mail View (defaults to the rule name when blank)."`
 	MatchCount     int64               `json:"match_count" doc:"Total messages matched by this rule."`
 	LastMatchedAt  *string             `json:"last_matched_at" doc:"Timestamp of the most recent match, or null if never matched."`
 	MissingFolder  bool                `json:"missing_folder" doc:"True when a move_to_folder target folder no longer exists or cannot hold messages."`
@@ -58,6 +61,8 @@ type CreateMailRuleParams struct {
 	Conditions     []MailRuleCondition
 	Actions        []MailRuleAction
 	StopProcessing bool
+	ShowAsView     bool
+	ViewName       string
 }
 
 // UpdateMailRulePatch changes the fields of a Mail Rule that are set.
@@ -69,6 +74,15 @@ type UpdateMailRulePatch struct {
 	Conditions     *[]MailRuleCondition
 	Actions        *[]MailRuleAction
 	StopProcessing *bool
+	ShowAsView     *bool
+	ViewName       *string
+}
+
+func effectiveRuleViewName(viewName, ruleName string) string {
+	if trimmed := strings.TrimSpace(viewName); trimmed != "" {
+		return trimmed
+	}
+	return ruleName
 }
 
 func mailRuleETag(ruleID string, version int64) string {
@@ -83,6 +97,8 @@ type validatedRuleFields struct {
 	conditions     []MailRuleCondition
 	actions        []MailRuleAction
 	stopProcessing bool
+	showAsView     bool
+	viewName       string
 	conditionsJSON string
 	actionsJSON    string
 	moveFolderID   string
@@ -95,9 +111,11 @@ func validateRuleStructure(
 	conditions []MailRuleCondition,
 	actions []MailRuleAction,
 	stopProcessing bool,
+	showAsView bool,
+	viewName string,
 ) (validatedRuleFields, error) {
 	var out validatedRuleFields
-	if !utf8.ValidString(name) || !utf8.ValidString(mailAccountID) {
+	if !utf8.ValidString(name) || !utf8.ValidString(mailAccountID) || !utf8.ValidString(viewName) {
 		return out, fmt.Errorf("%w: the text is not valid UTF-8", ErrInvalidRule)
 	}
 	out.name = cleanHeaderText(name)
@@ -110,6 +128,13 @@ func validateRuleStructure(
 	out.mailAccountID = strings.TrimSpace(mailAccountID)
 	out.enabled = enabled
 	out.stopProcessing = stopProcessing
+	out.showAsView = showAsView
+	if showAsView {
+		out.viewName = cleanHeaderText(viewName)
+		if utf8.RuneCountInString(out.viewName) > maxRuleName {
+			return out, fmt.Errorf("%w: the view name is longer than %d characters", ErrInvalidRule, maxRuleName)
+		}
+	}
 
 	switch matchMode {
 	case RuleMatchAll, RuleMatchAny:
@@ -131,7 +156,14 @@ func validateRuleStructure(
 	}
 	out.conditions = normConds
 
-	if len(actions) < minRuleActions || len(actions) > maxRuleActions {
+	minActions := minRuleActions
+	if showAsView {
+		minActions = 0
+	}
+	if len(actions) < minActions || len(actions) > maxRuleActions {
+		if showAsView {
+			return out, fmt.Errorf("%w: a rule can have at most %d actions", ErrInvalidRule, maxRuleActions)
+		}
 		return out, fmt.Errorf("%w: a rule must have between %d and %d actions", ErrInvalidRule, minRuleActions, maxRuleActions)
 	}
 	seenActions := make(map[string]struct{}, len(actions))
@@ -352,6 +384,8 @@ func ruleFromRow(r sqlcgen.MailRule, foldersByID map[string]sqlcgen.MailFolder) 
 		Conditions:     conditions,
 		Actions:        actions,
 		StopProcessing: r.StopProcessing,
+		ShowAsView:     r.ShowAsView != 0,
+		ViewName:       r.ViewName,
 		MatchCount:     r.MatchCount,
 		LastMatchedAt:  lastMatchedAt,
 		MissingFolder:  ruleHasMissingFolder(r.MailAccountID, actions, foldersByID),
@@ -407,12 +441,23 @@ func (s *Service) CreateRule(ctx context.Context, workspaceID, userID string, in
 		in.Conditions,
 		in.Actions,
 		in.StopProcessing,
+		in.ShowAsView,
+		in.ViewName,
 	)
 	if err != nil {
 		return MailRuleResource{}, err
 	}
-	var out MailRuleResource
+	var (
+		out         MailRuleResource
+		viewChange  wsync.Change
+		emitCounts  bool
+		countsAcct  string
+		wakeBackjob bool
+	)
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		viewChange = wsync.Change{}
+		emitCounts = false
+		wakeBackjob = false
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -446,11 +491,34 @@ func (s *Service) CreateRule(ctx context.Context, workspaceID, userID string, in
 			ConditionsJson: fields.conditionsJSON,
 			ActionsJson:    fields.actionsJSON,
 			StopProcessing: fields.stopProcessing,
+			ShowAsView:     boolToInt64(fields.showAsView),
+			ViewName:       fields.viewName,
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		})
 		if err != nil {
 			return err
+		}
+		if fields.showAsView {
+			if err := s.enqueueRuleViewBackfillTx(ctx, q, workspaceID, row.ID, fields.mailAccountID); err != nil {
+				return err
+			}
+			wakeBackjob = true
+			if fields.enabled {
+				ch, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+					WorkspaceID:  workspaceID,
+					Pillar:       "mail",
+					ResourceType: "mail_view",
+					ResourceID:   row.ID,
+					Op:           wsync.OpUpsert,
+				})
+				if cerr != nil {
+					return cerr
+				}
+				viewChange = ch
+				emitCounts = true
+				countsAcct = fields.mailAccountID
+			}
 		}
 		foldersByID, err := workspaceFoldersByIDTx(ctx, q, workspaceID)
 		if err != nil {
@@ -459,13 +527,35 @@ func (s *Service) CreateRule(ctx context.Context, workspaceID, userID string, in
 		out = ruleFromRow(row, foldersByID)
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return MailRuleResource{}, err
+	}
+	if wakeBackjob && s.jobs != nil {
+		s.jobs.Wake()
+	}
+	if viewChange.Seq != 0 && s.syncSvc != nil {
+		s.syncSvc.NotifyChange(viewChange)
+	}
+	if emitCounts {
+		s.publishViewCounts(ctx, workspaceID, countsAcct)
+	}
+	return out, nil
 }
 
 // UpdateRule changes the patched fields of a Mail Rule. ifMatch must carry its current ETag.
 func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, ifMatch string, patch UpdateMailRulePatch) (MailRuleResource, error) {
-	var out MailRuleResource
+	var (
+		out         MailRuleResource
+		viewChange  wsync.Change
+		emitCounts  bool
+		countsAcct  string
+		wakeBackjob bool
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		viewChange = wsync.Change{}
+		emitCounts = false
+		countsAcct = ""
+		wakeBackjob = false
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -481,6 +571,7 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 			return &VersionConflictError{CurrentETag: currentETag}
 		}
 
+		currentShowAsView := current.ShowAsView != 0
 		mailAccountID := current.MailAccountID
 		name := current.Name
 		enabled := current.Enabled
@@ -488,6 +579,8 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 		conditions := decodeRuleConditions(current.ConditionsJson)
 		actions := decodeRuleActions(current.ActionsJson)
 		stopProcessing := current.StopProcessing
+		showAsView := currentShowAsView
+		viewName := current.ViewName
 
 		refsChanged := false
 		if patch.MailAccountID != nil {
@@ -513,8 +606,24 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 		if patch.StopProcessing != nil {
 			stopProcessing = *patch.StopProcessing
 		}
+		if patch.ShowAsView != nil {
+			showAsView = *patch.ShowAsView
+		}
+		if patch.ViewName != nil {
+			viewName = *patch.ViewName
+		}
 
-		fields, err := validateRuleStructure(mailAccountID, name, enabled, matchMode, conditions, actions, stopProcessing)
+		fields, err := validateRuleStructure(
+			mailAccountID,
+			name,
+			enabled,
+			matchMode,
+			conditions,
+			actions,
+			stopProcessing,
+			showAsView,
+			viewName,
+		)
 		if err != nil {
 			return err
 		}
@@ -528,6 +637,7 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 			}
 		}
 
+		nowStr := db.FormatTime(s.clock.Now().UTC())
 		row, err := q.UpdateMailRule(ctx, sqlcgen.UpdateMailRuleParams{
 			MailAccountID:  fields.mailAccountID,
 			Name:           fields.name,
@@ -536,7 +646,9 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 			ConditionsJson: fields.conditionsJSON,
 			ActionsJson:    fields.actionsJSON,
 			StopProcessing: fields.stopProcessing,
-			UpdatedAt:      db.FormatTime(s.clock.Now().UTC()),
+			ShowAsView:     boolToInt64(fields.showAsView),
+			ViewName:       fields.viewName,
+			UpdatedAt:      nowStr,
 			WorkspaceID:    workspaceID,
 			ID:             current.ID,
 			Version:        current.Version,
@@ -547,6 +659,83 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 		if err != nil {
 			return err
 		}
+
+		matchingFieldsChanged := fields.mailAccountID != current.MailAccountID ||
+			fields.matchMode != current.MatchMode ||
+			fields.conditionsJSON != current.ConditionsJson ||
+			fields.stopProcessing != current.StopProcessing
+		viewDisplayChanged := effectiveRuleViewName(fields.viewName, fields.name) != effectiveRuleViewName(current.ViewName, current.Name)
+		enabledChanged := fields.enabled != current.Enabled
+		turnedViewOn := !currentShowAsView && fields.showAsView
+		turnedViewOff := currentShowAsView && !fields.showAsView
+		reenabledRule := enabledChanged && fields.enabled
+		disabledRule := enabledChanged && !fields.enabled
+
+		switch {
+		case turnedViewOff:
+			// Unchecking show_as_view atomically cleans up memberships and overrides.
+			if err := cleanupRuleViewStateTx(ctx, q, workspaceID, current.ID, nowStr); err != nil {
+				return err
+			}
+			ch, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   current.ID,
+				Op:           wsync.OpDelete,
+			})
+			if cerr != nil {
+				return cerr
+			}
+			viewChange = ch
+			emitCounts = true
+			countsAcct = current.MailAccountID
+		case fields.showAsView:
+			// Enqueue deduped local backfill when turning show_as_view on, when
+			// re-enabling (to catch up mail received while disabled, preserving
+			// manual overrides), or when matching-relevant fields changed.
+			// Disabling a rule preserves saved memberships/overrides without running backfill.
+			shouldBackfill := !disabledRule && (turnedViewOn || reenabledRule || matchingFieldsChanged)
+			if shouldBackfill {
+				if err := s.enqueueRuleViewBackfillTx(ctx, q, workspaceID, row.ID, fields.mailAccountID); err != nil {
+					return err
+				}
+				wakeBackjob = true
+			}
+			if enabledChanged || turnedViewOn || viewDisplayChanged || matchingFieldsChanged {
+				op := wsync.OpUpsert
+				if !fields.enabled {
+					op = wsync.OpDelete
+				}
+				ch, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+					WorkspaceID:  workspaceID,
+					Pillar:       "mail",
+					ResourceType: "mail_view",
+					ResourceID:   row.ID,
+					Op:           op,
+				})
+				if cerr != nil {
+					return cerr
+				}
+				viewChange = ch
+				emitCounts = true
+				countsAcct = fields.mailAccountID
+			}
+		}
+
+		// If this rule's stop_processing behavior changed (or an enabled
+		// stop_processing rule changed its matching/enabled state), refresh
+		// lower-priority enabled rule-backed views so they respect stop_processing.
+		if (current.StopProcessing || fields.stopProcessing) && (matchingFieldsChanged || enabledChanged) {
+			enqueued, err := s.enqueueLowerRuleViewBackfillsTx(ctx, q, workspaceID, row.Position, row.ID)
+			if err != nil {
+				return err
+			}
+			if enqueued {
+				wakeBackjob = true
+			}
+		}
+
 		foldersByID, err := workspaceFoldersByIDTx(ctx, q, workspaceID)
 		if err != nil {
 			return err
@@ -554,12 +743,34 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 		out = ruleFromRow(row, foldersByID)
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return MailRuleResource{}, err
+	}
+	if wakeBackjob && s.jobs != nil {
+		s.jobs.Wake()
+	}
+	if viewChange.Seq != 0 && s.syncSvc != nil {
+		s.syncSvc.NotifyChange(viewChange)
+	}
+	if emitCounts {
+		s.publishViewCounts(ctx, workspaceID, countsAcct)
+	}
+	return out, nil
 }
 
 // DeleteRule removes a Mail Rule from workspaceID. ifMatch, when set, must match its current ETag.
 func (s *Service) DeleteRule(ctx context.Context, workspaceID, userID, ruleID, ifMatch string) error {
-	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	var (
+		viewChange  wsync.Change
+		emitCounts  bool
+		countsAcct  string
+		wakeBackjob bool
+	)
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		viewChange = wsync.Change{}
+		emitCounts = false
+		countsAcct = ""
+		wakeBackjob = false
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -570,6 +781,12 @@ func (s *Service) DeleteRule(ctx context.Context, workspaceID, userID, ruleID, i
 		currentETag := mailRuleETag(current.ID, current.Version)
 		if strings.TrimSpace(ifMatch) != "" && !etagMatches(ifMatch, currentETag) {
 			return &VersionConflictError{CurrentETag: currentETag}
+		}
+		nowStr := db.FormatTime(s.clock.Now().UTC())
+		if current.ShowAsView != 0 {
+			if err := cleanupRuleViewStateTx(ctx, q, workspaceID, current.ID, nowStr); err != nil {
+				return err
+			}
 		}
 		n, err := q.DeleteMailRule(ctx, sqlcgen.DeleteMailRuleParams{
 			WorkspaceID: workspaceID,
@@ -582,8 +799,45 @@ func (s *Service) DeleteRule(ctx context.Context, workspaceID, userID, ruleID, i
 		if n == 0 {
 			return &VersionConflictError{CurrentETag: currentETag}
 		}
+		if current.ShowAsView != 0 {
+			ch, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   current.ID,
+				Op:           wsync.OpDelete,
+			})
+			if cerr != nil {
+				return cerr
+			}
+			viewChange = ch
+			emitCounts = true
+			countsAcct = current.MailAccountID
+		}
+		if current.Enabled && current.StopProcessing {
+			enqueued, err := s.enqueueLowerRuleViewBackfillsTx(ctx, q, workspaceID, current.Position, current.ID)
+			if err != nil {
+				return err
+			}
+			if enqueued {
+				wakeBackjob = true
+			}
+		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if wakeBackjob && s.jobs != nil {
+		s.jobs.Wake()
+	}
+	if viewChange.Seq != 0 && s.syncSvc != nil {
+		s.syncSvc.NotifyChange(viewChange)
+	}
+	if emitCounts {
+		s.publishViewCounts(ctx, workspaceID, countsAcct)
+	}
+	return nil
 }
 
 // ReorderRules sets the priority positions of every Mail Rule in workspaceID
@@ -602,8 +856,16 @@ func (s *Service) ReorderRules(ctx context.Context, workspaceID, userID string, 
 		seen[rid] = struct{}{}
 	}
 
-	var out []MailRuleResource
+	var (
+		out         []MailRuleResource
+		viewChange  wsync.Change
+		emitCounts  bool
+		wakeBackjob bool
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		viewChange = wsync.Change{}
+		emitCounts = false
+		wakeBackjob = false
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
@@ -630,24 +892,72 @@ func (s *Service) ReorderRules(ctx context.Context, workspaceID, userID string, 
 		}
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		out = make([]MailRuleResource, 0, len(ruleIDs))
+		positionChanged := false
+		hasStopProcessing := false
+		var firstEnabledRuleViewID string
+		var enabledRuleViews []sqlcgen.MailRule
 		for pos, rid := range ruleIDs {
 			cur := existingByID[rid]
-			if cur.Position == int64(pos) {
-				out = append(out, ruleFromRow(cur, foldersByID))
-				continue
+			row := cur
+			if cur.Position != int64(pos) {
+				positionChanged = true
+				updated, err := q.UpdateMailRulePosition(ctx, sqlcgen.UpdateMailRulePositionParams{
+					Position:    int64(pos),
+					UpdatedAt:   nowStr,
+					WorkspaceID: workspaceID,
+					ID:          rid,
+				})
+				if err != nil {
+					return err
+				}
+				row = updated
 			}
-			updated, err := q.UpdateMailRulePosition(ctx, sqlcgen.UpdateMailRulePositionParams{
-				Position:    int64(pos),
-				UpdatedAt:   nowStr,
-				WorkspaceID: workspaceID,
-				ID:          rid,
+			if row.Enabled && row.StopProcessing {
+				hasStopProcessing = true
+			}
+			if row.Enabled && row.ShowAsView != 0 {
+				if firstEnabledRuleViewID == "" {
+					firstEnabledRuleViewID = row.ID
+				}
+				enabledRuleViews = append(enabledRuleViews, row)
+			}
+			out = append(out, ruleFromRow(row, foldersByID))
+		}
+		if positionChanged && firstEnabledRuleViewID != "" {
+			ch, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   firstEnabledRuleViewID,
+				Op:           wsync.OpUpsert,
 			})
-			if err != nil {
-				return err
+			if cerr != nil {
+				return cerr
 			}
-			out = append(out, ruleFromRow(updated, foldersByID))
+			viewChange = ch
+			emitCounts = true
+			if hasStopProcessing {
+				for _, rv := range enabledRuleViews {
+					if err := s.enqueueRuleViewBackfillTx(ctx, q, workspaceID, rv.ID, rv.MailAccountID); err != nil {
+						return err
+					}
+					wakeBackjob = true
+				}
+			}
 		}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	if wakeBackjob && s.jobs != nil {
+		s.jobs.Wake()
+	}
+	if viewChange.Seq != 0 && s.syncSvc != nil {
+		s.syncSvc.NotifyChange(viewChange)
+	}
+	if emitCounts {
+		s.publishViewCounts(ctx, workspaceID, "")
+	}
+	return out, nil
 }

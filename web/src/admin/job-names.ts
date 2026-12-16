@@ -32,6 +32,7 @@ const JOB_NAMES: Record<string, string> = {
   'maintenance.auto_archive_tasks': 'Auto-archive finished tasks',
   'maintenance.download_ai_model': 'Download AI model',
   'maintenance.mail_html_text_backfill': 'Extract text from HTML email',
+  'maintenance.mail_rule_view_backfill': 'Update a rule mail view',
   'maintenance.mail_search_archive_backfill': 'Index older mail for search',
   'maintenance.mail_search_archive_purge': 'Clear archived mail search text',
   'maintenance.mail_thread_backfill': 'Group mail into conversations',

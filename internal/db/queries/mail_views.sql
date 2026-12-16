@@ -41,7 +41,19 @@ WHERE v.workspace_id = sqlc.arg(workspace_id)
   AND v.message_id IN (sqlc.slice('message_ids'))
   AND v.source IN ('auto', 'manual_add')
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (f.role <> 'sent' OR substr(v.view_id, 1, 4) = 'mrl_')
+  AND (
+      substr(v.view_id, 1, 4) <> 'mrl_'
+      OR EXISTS (
+          SELECT 1
+          FROM mail_rules r
+          WHERE r.workspace_id = v.workspace_id
+            AND r.id = v.view_id
+            AND r.enabled = 1
+            AND r.show_as_view = 1
+      )
+  )
 ORDER BY v.message_id ASC, v.view_id ASC;
 
 -- name: ListMailViewOverridesForKey :many
@@ -99,7 +111,8 @@ WHERE v.workspace_id = sqlc.arg(workspace_id)
   AND v.source IN ('auto', 'manual_add')
   AND m.is_read = 0
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (f.role <> 'sent' OR substr(v.view_id, 1, 4) = 'mrl_')
 GROUP BY v.view_id;
 
 -- name: AccountHasAnyMailViewMemberships :one
@@ -124,7 +137,8 @@ JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(account_id) = '' OR m.mail_account_id = sqlc.arg(account_id))
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (CAST(sqlc.arg(exclude_sent) AS INTEGER) = 0 OR f.role <> 'sent')
   AND (CAST(sqlc.arg(only_unread) AS INTEGER) = 0 OR m.is_read = 0)
   AND (CAST(sqlc.arg(only_starred) AS INTEGER) = 0 OR m.is_flagged = 1)
   AND (CAST(sqlc.arg(only_has_attachment) AS INTEGER) = 0 OR m.has_attachments = 1)
@@ -144,7 +158,8 @@ JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(account_id) = '' OR m.mail_account_id = sqlc.arg(account_id))
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (CAST(sqlc.arg(exclude_sent) AS INTEGER) = 0 OR f.role <> 'sent')
   AND (CAST(sqlc.arg(only_unread) AS INTEGER) = 0 OR m.is_read = 0)
   AND (CAST(sqlc.arg(only_starred) AS INTEGER) = 0 OR m.is_flagged = 1)
   AND (CAST(sqlc.arg(only_has_attachment) AS INTEGER) = 0 OR m.has_attachments = 1)
@@ -163,7 +178,8 @@ WHERE m.workspace_id = sqlc.arg(workspace_id)
         AND n.thread_id = m.thread_id
         AND (sqlc.arg(account_id) = '' OR n.mail_account_id = sqlc.arg(account_id))
         AND n.is_draft = 0
-        AND nf.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+        AND nf.role NOT IN ('trash', 'spam', 'drafts')
+        AND (CAST(sqlc.arg(exclude_sent) AS INTEGER) = 0 OR nf.role <> 'sent')
         AND (CAST(sqlc.arg(only_unread) AS INTEGER) = 0 OR n.is_read = 0)
         AND (CAST(sqlc.arg(only_starred) AS INTEGER) = 0 OR n.is_flagged = 1)
         AND (CAST(sqlc.arg(only_has_attachment) AS INTEGER) = 0 OR n.has_attachments = 1)
@@ -186,7 +202,8 @@ LEFT JOIN mail_view_memberships v
 WHERE m.workspace_id = sqlc.arg(workspace_id)
   AND m.thread_id = sqlc.arg(thread_id)
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (CAST(sqlc.arg(exclude_sent) AS INTEGER) = 0 OR f.role <> 'sent')
 ORDER BY m.sort_at DESC, m.id DESC;
 
 -- name: GetMailViewsBackfillState :one
@@ -249,3 +266,71 @@ SET view_override_key = CASE WHEN view_override_key = '' THEN sqlc.arg(view_over
     has_calendar_invite = CASE WHEN has_calendar_invite = 0 THEN sqlc.arg(has_calendar_invite) ELSE has_calendar_invite END
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND id = sqlc.arg(id);
+
+-- name: DeleteMailViewMembershipsForView :execrows
+DELETE FROM mail_view_memberships
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND view_id = sqlc.arg(view_id);
+
+-- name: DeleteMailViewOverridesForView :execrows
+DELETE FROM mail_view_overrides
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND view_id = sqlc.arg(view_id);
+
+-- name: DeleteStaleRuleViewAutoMemberships :execrows
+DELETE FROM mail_view_memberships
+WHERE mail_view_memberships.workspace_id = sqlc.arg(workspace_id)
+  AND mail_view_memberships.view_id = sqlc.arg(view_id)
+  AND mail_view_memberships.source = 'auto'
+  AND EXISTS (
+      SELECT 1
+      FROM mail_messages m
+      JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+      WHERE m.workspace_id = mail_view_memberships.workspace_id
+        AND m.id = mail_view_memberships.message_id
+        AND (
+            m.is_draft <> 0
+            OR f.role IN ('trash', 'spam', 'drafts')
+            OR (sqlc.arg(mail_account_id) <> '' AND m.mail_account_id <> sqlc.arg(mail_account_id))
+        )
+  );
+
+-- name: ListMailRuleViewBackfillBatch :many
+SELECT sqlc.embed(m), f.role AS folder_role, CAST(m.rowid AS INTEGER) AS message_rowid
+FROM mail_messages m
+JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
+WHERE m.workspace_id = sqlc.arg(workspace_id)
+  AND (sqlc.arg(mail_account_id) = '' OR m.mail_account_id = sqlc.arg(mail_account_id))
+  AND m.is_draft = 0
+  AND f.role NOT IN ('trash', 'spam', 'drafts')
+  AND (
+      CAST(sqlc.arg(cursor_rowid) AS INTEGER) = 0
+      OR m.rowid < CAST(sqlc.arg(cursor_rowid) AS INTEGER)
+  )
+ORDER BY m.rowid DESC
+LIMIT sqlc.arg(batch_limit);
+
+-- name: GetMailViewMembershipSource :one
+SELECT source
+FROM mail_view_memberships
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND view_id = sqlc.arg(view_id)
+  AND message_id = sqlc.arg(message_id);
+
+-- name: MailWorkspaceActive :one
+SELECT CAST(EXISTS (
+    SELECT 1
+    FROM workspaces w
+    JOIN users u ON u.id = w.user_id
+    WHERE w.id = sqlc.arg(workspace_id)
+      AND u.status = 'active'
+) AS INTEGER) AS active;
+
+-- name: CancelQueuedRuleViewBackfillJob :execrows
+UPDATE jobs
+SET status = 'cancelled',
+    updated_at = sqlc.arg(updated_at)
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND kind = 'maintenance.mail_rule_view_backfill'
+  AND dedupe_key = sqlc.arg(dedupe_key)
+  AND status = 'queued';

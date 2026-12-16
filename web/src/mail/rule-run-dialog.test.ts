@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { jobName } from '../admin/job-names';
 import {
   formatMailRuleRunAppliedSummary,
   formatMailRuleRunMatchSummary,
 } from './rule-run-dialog';
+import {
+  effectiveMailRuleViewName,
+  summarizeMailRuleOutcome,
+} from './rule-summary';
 
 describe('MailRuleRunDialog summary formatting', () => {
   it('formats synchronous and truncated dry_run match summaries', () => {
@@ -52,5 +57,32 @@ describe('MailRuleRunDialog summary formatting', () => {
     ).toEqual({
       message: 'Applied "Receipts" to 5 messages (2 skipped)',
     });
+  });
+
+  it('formats Rule-backed Mail View summaries and Admin job label', () => {
+    const emptyFolders = new Map<string, { display_name: string; imap_name: string }>();
+    expect(effectiveMailRuleViewName({ name: 'Receipts', view_name: '' })).toBe('Receipts');
+    expect(effectiveMailRuleViewName({ name: 'Receipts', view_name: '  Tax Receipts  ' })).toBe('Tax Receipts');
+
+    expect(
+      summarizeMailRuleOutcome(
+        { name: 'Receipts', actions: [], show_as_view: true, view_name: '' },
+        emptyFolders,
+      ),
+    ).toBe('Show as view "Receipts"');
+
+    expect(
+      summarizeMailRuleOutcome(
+        {
+          name: 'Receipts',
+          actions: [{ type: 'archive' }],
+          show_as_view: true,
+          view_name: 'Tax Receipts',
+        },
+        emptyFolders,
+      ),
+    ).toBe('Archive · Show as view "Tax Receipts"');
+
+    expect(jobName('maintenance.mail_rule_view_backfill')).toBe('Update a rule mail view');
   });
 });
