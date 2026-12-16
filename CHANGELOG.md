@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.0.2-rc.3
+
+Third release candidate for v1.0.2. Adds the **Mail Client Upgrades** release
+(#942) — Mail Views (VIP, Invites, Notifications, Newsletters, Purchases, and
+Rule-backed Views), Follow-up Reminders, RFC 8058 One-Click Unsubscribe,
+Compose inline image sizing with 2× HiDPI downscaling, local Compose Send
+checks, hybrid Move picker suggestions, background Mail Rule Run-Now, and
+server-synced Notification Bell dismissals — plus live MCP
+`notifications/tools/list_changed` pushes and iOS CardDAV `sync-collection`
+fixes. See the [v1.0.2-rc.3 release notes](docs/releases/v1.0.2-rc.3.md) for
+full details and upgrade steps.
+
+- **Mail Views, VIPs, Rule-backed Views & Purchases (#942, PR #960):**
+  collapsible **Views** App Drawer section with live SSE unread counts,
+  move-resilient manual overrides (`L`, context menu, drag-and-drop),
+  sender-managed **VIPs** with live Contacts resolution (`V`), non-destructive
+  Rule-backed Mail Views with zero-IMAP local backfill, two-track **Purchases**
+  classification with sender learning and reset, and a reorganized 6-section
+  **User Settings → Mail**.
+- **Follow-up Reminders (#942, PR #960):** Compose follow-up arming with a
+  local smart nudge chip, retroactive sent-mail clock control (`H`), dedicated
+  **Follow-ups** view (**Due** / **Waiting**), lifted **Outbox**, early-reply
+  auto-cancellation across IMAP and POP3, Notification Bell alerts, and opt-in
+  zero-content `mail_followup` Web Push.
+- **One-Click Unsubscribe, inline image sizing, Send checks & Move suggestions (#942, PR #960):**
+  DKIM-correlated RFC 8058 one-click HTTPS `POST` and `mailto:` unsubscribe
+  with Undo, post-unsubscribe reader banner, and **Senders & lists** Settings;
+  contextual Compose inline image sizing bar (`Small`/`Medium`/`Large`/`Original`,
+  Alt text, Remove) with 2× HiDPI send-time downscaling and IMAP `\Drafts`
+  import; local deterministic Send checks (forgotten attachment, missing
+  mentioned recipient, empty subject); hybrid Move picker suggestions with
+  cross-device Recent folders; background `mail.run_rule` execution above 2,000
+  Inbox messages; server-synced Notification Bell dismissals with OS
+  notification closing; and subtle sent-message styling inside conversations.
+- **MCP live tool list notifications (#925, PR #926):** pushes
+  `notifications/tools/list_changed` over active MCP connections when Admin or
+  User permissions change.
+- **DAV, app & CI fixes (PR #924, PR #928):** accepts iOS `sync-collection`
+  requests across CardDAV and CalDAV (#922), syncs Task detail ETags on Undo
+  restore/unarchive (#923), fixes Notes/Search focus and resume races (#909,
+  #921), queues **New task** clicks while lazy `TasksPage` loads (#905),
+  removes an appearance-save cache flash (#919), and refreshes `README.md`,
+  screenshots, and CI `go-drive` sharding.
+
 ## v1.0.2-rc.2
 
 Second release candidate for v1.0.2. Adds Outpost's native built-in **MCP

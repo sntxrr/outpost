@@ -13,7 +13,7 @@ A self-hosted personal cloud for individuals, families, and small teams. Outpost
 **[User Guide (GitHub Wiki)](https://github.com/tumbleweedlabs/outpost/wiki)** · **[Install](https://github.com/tumbleweedlabs/outpost/wiki/Install)** · **[Changelog](CHANGELOG.md)** · **[Discussions](https://github.com/tumbleweedlabs/outpost/discussions)**
 
 > **Latest release:** [v1.0.1](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.1) — adds optional Pin-to-Dock mode for **Workbench** on wide monitors (`≥1440px`), restorable 30-day **Trash** bins for both **Calendar** and **Contacts**, and a Notes `@` Item Link search fix ([v1.0.1 release notes](docs/releases/v1.0.1.md)).
-> **Latest prerelease:** [v1.0.2-rc.2](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.2-rc.2) — adds hybrid **Semantic Search** across Notes, Drive, and Mail with a curated 4-model downloader in **Admin → Settings → AI**, **Universal Workspace Tags** with Drive tagging and `#tag` search pills, and a built-in **MCP server** at `/mcp` with 53 Workspace tools and human-in-the-loop safety walls ([v1.0.2-rc.1](docs/releases/v1.0.2-rc.1.md) · [v1.0.2-rc.2](docs/releases/v1.0.2-rc.2.md)).
+> **Latest prerelease:** [v1.0.2-rc.3](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.2-rc.3) — adds **Mail Views** (VIP, Invites, Notifications, Newsletters, Purchases, and Rule-backed Views), **Follow-up Reminders**, RFC 8058 **One-Click Unsubscribe**, Compose inline image sizing & Send checks, hybrid Move suggestions, synced Notification Bell dismissals, hybrid **Semantic Search** across Notes, Drive, and Mail, **Universal Workspace Tags**, and a built-in **MCP server** at `/mcp` with 53 Workspace tools and safety walls ([v1.0.2-rc.1](docs/releases/v1.0.2-rc.1.md) · [v1.0.2-rc.2](docs/releases/v1.0.2-rc.2.md) · [v1.0.2-rc.3](docs/releases/v1.0.2-rc.3.md)).
 
 ![Outpost workspace showing Notes alongside Mail, Calendar, Contacts, Tasks, and Drive](docs/images/outpost-workspace.png)
 
@@ -60,7 +60,7 @@ Outpost is built on open standards, fitting naturally into the world you already
     <tr>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-mail.png" alt="Outpost Mail showing Comfortable rows, Contacts avatars, Pin, linked tasks, and attachments" />
-        <p>An email client, not a mail server — no SMTP hosting or DNS records required. Connect Gmail, Microsoft 365, Fastmail, iCloud, Proton Mail Bridge, or any IMAP/POP3/SMTP account, with Mail Rules, multiple Signatures, thread-connected drafts, mail-first meeting invites, full-history mail search, Outbox approvals for AI assistants, pinning, snoozing, scheduled send, Contacts avatars, and linked tasks.</p>
+        <p>An email client, not a mail server — no SMTP hosting or DNS records required. Connect Gmail, Microsoft 365, Fastmail, iCloud, Proton Mail Bridge, or any IMAP/POP3/SMTP account, with Mail Views (VIP, Invites, Notifications, Newsletters, Purchases, and Rule-backed Views), Follow-up Reminders, One-Click Unsubscribe, Mail Rules, multiple Signatures, inline image sizing, Compose Send checks, smart Move suggestions, thread-connected drafts, mail-first meeting invites, full-history mail search, Outbox approvals for AI assistants, pinning, snoozing, scheduled send, Contacts avatars, and linked tasks.</p>
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-calendar.png" alt="Outpost Calendar showing a multi-calendar Week view with Birthdays and Tasks overlays" />
