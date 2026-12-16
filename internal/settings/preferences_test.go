@@ -1091,3 +1091,356 @@ func TestMailFilingMarkReadPreferencesDefaultsAndPatch(t *testing.T) {
 			partial.MailMarkReadOnTrash, partial.MailMarkReadOnArchive, partial.MailMarkReadOnMove)
 	}
 }
+
+func TestMailInlineImageSizePreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-inline-size")
+	strPtr := func(s string) *string { return &s }
+
+	// OpenAPI enum tags on Preferences and PreferencePatch stay aligned.
+	for _, typ := range []reflect.Type{reflect.TypeOf(Preferences{}), reflect.TypeOf(PreferencePatch{})} {
+		field, ok := typ.FieldByName("MailInlineImageSize")
+		if !ok {
+			t.Fatalf("%s.MailInlineImageSize field not found", typ.Name())
+		}
+		if got := field.Tag.Get("enum"); got != "small,medium,large,original" {
+			t.Errorf("%s.MailInlineImageSize enum = %q, want small,medium,large,original", typ.Name(), got)
+		}
+	}
+
+	// Fresh workspace defaults to "large".
+	got, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(default): %v", err)
+	}
+	if got.MailInlineImageSize != "large" {
+		t.Fatalf("default MailInlineImageSize = %q, want large", got.MailInlineImageSize)
+	}
+
+	// All four valid presets round-trip through SQLite and advance ETag.
+	for _, want := range []string{"small", "medium", "original", "large"} {
+		updated, err := env.svc.UpdatePreferences(ctx, alice, got.ETag, PreferencePatch{
+			MailInlineImageSize: strPtr(want),
+		}, nil)
+		if err != nil {
+			t.Fatalf("UpdatePreferences(%q): %v", want, err)
+		}
+		if updated.MailInlineImageSize != want {
+			t.Fatalf("updated MailInlineImageSize = %q, want %q", updated.MailInlineImageSize, want)
+		}
+		reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+		if err != nil {
+			t.Fatalf("Preferences(reload %q): %v", want, err)
+		}
+		if reloaded.MailInlineImageSize != want {
+			t.Fatalf("reloaded MailInlineImageSize = %q, want %q", reloaded.MailInlineImageSize, want)
+		}
+		got = reloaded
+	}
+
+	// Invalid values are rejected without mutating saved state.
+	got, err = env.svc.UpdatePreferences(ctx, alice, got.ETag, PreferencePatch{
+		MailInlineImageSize: strPtr("small"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(small): %v", err)
+	}
+	for _, bad := range []string{"", "tiny", "LARGE", "640", "full"} {
+		if _, err := env.svc.UpdatePreferences(ctx, alice, got.ETag, PreferencePatch{
+			MailInlineImageSize: strPtr(bad),
+		}, nil); !errors.Is(err, ErrValidation) {
+			t.Errorf("UpdatePreferences(%q) err = %v, want ErrValidation", bad, err)
+		}
+	}
+	afterInvalid, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(after invalid): %v", err)
+	}
+	if afterInvalid.MailInlineImageSize != "small" {
+		t.Fatalf("invalid patch mutated MailInlineImageSize to %q, want small", afterInvalid.MailInlineImageSize)
+	}
+
+	// Legacy/corrupt documents fall back to "large" without bumping ETag.
+	for _, tc := range []struct {
+		slug string
+		doc  string
+	}{
+		{"missing-inline-size", `{"theme":"nordic"}`},
+		{"empty-inline-size", `{"theme":"nordic","mail_inline_image_size":""}`},
+		{"unknown-inline-size", `{"theme":"nordic","mail_inline_image_size":"huge"}`},
+	} {
+		t.Run(tc.slug, func(t *testing.T) {
+			ws := env.createWorkspace(t, tc.slug)
+			env.saveRawPreferences(t, ws.WorkspaceID, tc.doc, 6)
+			prefs, err := env.svc.Preferences(ctx, ws.WorkspaceID)
+			if err != nil {
+				t.Fatalf("Preferences(%s): %v", tc.slug, err)
+			}
+			if prefs.MailInlineImageSize != "large" {
+				t.Errorf("%s: MailInlineImageSize = %q, want large", tc.slug, prefs.MailInlineImageSize)
+			}
+			if prefs.ETag != preferenceETag(6) {
+				t.Errorf("%s: ETag = %q, want %q", tc.slug, prefs.ETag, preferenceETag(6))
+			}
+		})
+	}
+}
+
+func TestMailSendChecksEnabledPreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-send-checks")
+	legacy := env.createWorkspace(t, "legacy-send-checks")
+	boolPtr := func(b bool) *bool { return &b }
+
+	// Fresh workspace defaults to true.
+	defaults, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences defaults: %v", err)
+	}
+	if !defaults.MailSendChecksEnabled {
+		t.Fatalf("default MailSendChecksEnabled = false, want true")
+	}
+
+	// Legacy stored preferences document without mail_send_checks_enabled inherits true without bumping ETag.
+	env.saveRawPreferences(t, legacy.WorkspaceID, `{"mail_layout":"right_split","mail_undo_send_seconds":5}`, 7)
+	legacyPrefs, err := env.svc.Preferences(ctx, legacy.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !legacyPrefs.MailSendChecksEnabled {
+		t.Errorf("legacy MailSendChecksEnabled = false, want true")
+	}
+	if legacyPrefs.ETag != preferenceETag(7) {
+		t.Errorf("legacy ETag = %q, want %q", legacyPrefs.ETag, preferenceETag(7))
+	}
+
+	// Explicit false persists across reload and survives unrelated patches.
+	updated, err := env.svc.UpdatePreferences(ctx, alice, defaults.ETag, PreferencePatch{
+		MailSendChecksEnabled: boolPtr(false),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(false): %v", err)
+	}
+	if updated.MailSendChecksEnabled {
+		t.Fatalf("updated MailSendChecksEnabled = true, want false")
+	}
+	reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(reload false): %v", err)
+	}
+	if reloaded.MailSendChecksEnabled {
+		t.Fatalf("reloaded MailSendChecksEnabled = true, want false")
+	}
+	strPtr := func(s string) *string { return &s }
+	afterUnrelated, err := env.svc.UpdatePreferences(ctx, alice, reloaded.ETag, PreferencePatch{
+		Mode: strPtr("dark"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(unrelated): %v", err)
+	}
+	if afterUnrelated.MailSendChecksEnabled {
+		t.Fatalf("unrelated patch reverted MailSendChecksEnabled to true")
+	}
+
+	// Explicit true re-enables and persists.
+	reenabled, err := env.svc.UpdatePreferences(ctx, alice, afterUnrelated.ETag, PreferencePatch{
+		MailSendChecksEnabled: boolPtr(true),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(true): %v", err)
+	}
+	if !reenabled.MailSendChecksEnabled {
+		t.Fatalf("reenabled MailSendChecksEnabled = false, want true")
+	}
+}
+
+func TestMailHiddenViewsPreference(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-hidden-views")
+
+	// Reflection check: Preferences and PreferencePatch expose MailHiddenViews with expected JSON tags.
+	pField, ok := reflect.TypeOf(Preferences{}).FieldByName("MailHiddenViews")
+	if !ok || pField.Tag.Get("json") != "mail_hidden_views" {
+		t.Fatalf("Preferences.MailHiddenViews field missing or bad json tag: %+v", pField)
+	}
+	patchField, ok := reflect.TypeOf(PreferencePatch{}).FieldByName("MailHiddenViews")
+	if !ok || patchField.Tag.Get("json") != "mail_hidden_views,omitempty" {
+		t.Fatalf("PreferencePatch.MailHiddenViews field missing or bad json tag: %+v", patchField)
+	}
+
+	// Fresh workspace defaults to empty non-nil slice.
+	defaults, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences defaults: %v", err)
+	}
+	if defaults.MailHiddenViews == nil || len(defaults.MailHiddenViews) != 0 {
+		t.Fatalf("default MailHiddenViews = %#v, want empty non-nil slice", defaults.MailHiddenViews)
+	}
+
+	// Valid slugs persist and deduplicate in order; unrelated patches preserve them.
+	allValid := []string{"vip", "invites", "notifications", "newsletters", "purchases", "invites"}
+	updated, err := env.svc.UpdatePreferences(ctx, alice, defaults.ETag, PreferencePatch{
+		MailHiddenViews: allValid,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(all valid): %v", err)
+	}
+	wantAll := []string{"vip", "invites", "notifications", "newsletters", "purchases"}
+	if !slices.Equal(updated.MailHiddenViews, wantAll) {
+		t.Fatalf("updated MailHiddenViews = %v, want %v", updated.MailHiddenViews, wantAll)
+	}
+
+	strPtr := func(s string) *string { return &s }
+	afterUnrelated, err := env.svc.UpdatePreferences(ctx, alice, updated.ETag, PreferencePatch{
+		Mode: strPtr("dark"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(unrelated): %v", err)
+	}
+	if !slices.Equal(afterUnrelated.MailHiddenViews, wantAll) {
+		t.Fatalf("unrelated patch mutated MailHiddenViews to %v", afterUnrelated.MailHiddenViews)
+	}
+
+	// Explicit empty slice clears back to [].
+	empty := []string{}
+	cleared, err := env.svc.UpdatePreferences(ctx, alice, afterUnrelated.ETag, PreferencePatch{
+		MailHiddenViews: empty,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(clear): %v", err)
+	}
+	if cleared.MailHiddenViews == nil || len(cleared.MailHiddenViews) != 0 {
+		t.Fatalf("cleared MailHiddenViews = %#v, want []", cleared.MailHiddenViews)
+	}
+
+	// Invalid slugs are rejected with ErrValidation without mutating stored value.
+	for _, bad := range [][]string{
+		{"unknown"},
+		{"invites", "social"},
+		{""},
+		{"NEWSLETTERS"},
+	} {
+		badCopy := bad
+		if _, err := env.svc.UpdatePreferences(ctx, alice, cleared.ETag, PreferencePatch{
+			MailHiddenViews: badCopy,
+		}, nil); !errors.Is(err, ErrValidation) {
+			t.Fatalf("UpdatePreferences(%v) err = %v, want ErrValidation", bad, err)
+		}
+	}
+
+	// Legacy / corrupt documents sanitize unknown entries on read without bumping ETag.
+	legacy := env.createWorkspace(t, "legacy-hidden-views")
+	env.saveRawPreferences(t, legacy.WorkspaceID, `{"theme":"nordic","mail_hidden_views":["newsletters","stale_slug","newsletters","vip"]}`, 9)
+	gotLegacy, err := env.svc.Preferences(ctx, legacy.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !slices.Equal(gotLegacy.MailHiddenViews, []string{"newsletters", "vip"}) {
+		t.Fatalf("legacy MailHiddenViews = %v, want [newsletters vip]", gotLegacy.MailHiddenViews)
+	}
+	if gotLegacy.ETag != preferenceETag(9) {
+		t.Fatalf("legacy ETag = %q, want %q", gotLegacy.ETag, preferenceETag(9))
+	}
+}
+
+func TestMailPurchasesIncludeShippingPreferenceAndHook(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newPrefTestEnv(t)
+	alice := env.createWorkspace(t, "alice-purchases-shipping")
+
+	// Reflection check: Preferences and PreferencePatch expose MailPurchasesIncludeShipping with expected JSON tags.
+	pField, ok := reflect.TypeOf(Preferences{}).FieldByName("MailPurchasesIncludeShipping")
+	if !ok || pField.Tag.Get("json") != "mail_purchases_include_shipping" {
+		t.Fatalf("Preferences.MailPurchasesIncludeShipping field missing or bad json tag: %+v", pField)
+	}
+	patchField, ok := reflect.TypeOf(PreferencePatch{}).FieldByName("MailPurchasesIncludeShipping")
+	if !ok || patchField.Tag.Get("json") != "mail_purchases_include_shipping,omitempty" {
+		t.Fatalf("PreferencePatch.MailPurchasesIncludeShipping field missing or bad json tag: %+v", patchField)
+	}
+
+	// Default is true on fresh Workspace and legacy documents omitting the key.
+	defaults, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences defaults: %v", err)
+	}
+	if !defaults.MailPurchasesIncludeShipping {
+		t.Fatal("default MailPurchasesIncludeShipping = false, want true")
+	}
+	legacy := env.createWorkspace(t, "legacy-purchases-shipping")
+	env.saveRawPreferences(t, legacy.WorkspaceID, `{"theme":"nordic"}`, 4)
+	gotLegacy, err := env.svc.Preferences(ctx, legacy.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !gotLegacy.MailPurchasesIncludeShipping {
+		t.Fatal("legacy MailPurchasesIncludeShipping = false, want true")
+	}
+
+	// Transactional OnPreferencesChanged hook sees (prev, next) inside WriteTx
+	// and rolls back the preference save if it returns an error.
+	var hookCalls []struct {
+		ws   string
+		prev bool
+		next bool
+	}
+	var failHook bool
+	env.svc.RegisterOnPreferencesChanged(func(_ context.Context, q *sqlcgen.Queries, workspaceID string, prev, next Preferences) error {
+		if q == nil {
+			return errors.New("expected non-nil WriteTx Queries in OnPreferencesChanged")
+		}
+		if failHook {
+			return errors.New("simulated hook failure")
+		}
+		hookCalls = append(hookCalls, struct {
+			ws   string
+			prev bool
+			next bool
+		}{ws: workspaceID, prev: prev.MailPurchasesIncludeShipping, next: next.MailPurchasesIncludeShipping})
+		return nil
+	})
+
+	boolPtr := func(b bool) *bool { return &b }
+	failHook = true
+	if _, err := env.svc.UpdatePreferences(ctx, alice, defaults.ETag, PreferencePatch{
+		MailPurchasesIncludeShipping: boolPtr(false),
+	}, nil); err == nil {
+		t.Fatal("expected UpdatePreferences error when OnPreferencesChanged fails")
+	}
+	afterFail, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences after hook rollback: %v", err)
+	}
+	if !afterFail.MailPurchasesIncludeShipping {
+		t.Fatal("MailPurchasesIncludeShipping persisted despite hook rollback")
+	}
+
+	failHook = false
+	off, err := env.svc.UpdatePreferences(ctx, alice, afterFail.ETag, PreferencePatch{
+		MailPurchasesIncludeShipping: boolPtr(false),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(false): %v", err)
+	}
+	if off.MailPurchasesIncludeShipping {
+		t.Fatal("updated MailPurchasesIncludeShipping = true, want false")
+	}
+	on, err := env.svc.UpdatePreferences(ctx, alice, off.ETag, PreferencePatch{
+		MailPurchasesIncludeShipping: boolPtr(true),
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(true): %v", err)
+	}
+	if !on.MailPurchasesIncludeShipping {
+		t.Fatal("reenabled MailPurchasesIncludeShipping = false, want true")
+	}
+	if len(hookCalls) != 2 || !hookCalls[0].prev || hookCalls[0].next || hookCalls[1].prev || !hookCalls[1].next {
+		t.Fatalf("unexpected hookCalls = %+v", hookCalls)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -19,10 +20,12 @@ const (
 
 // RunMailRuleResult is returned by POST /api/v1/mail/rules/{id}/run.
 type RunMailRuleResult struct {
-	MatchedCount int64 `json:"matched_count" doc:"Number of scanned Inbox messages that matched the rule."`
-	AppliedCount int64 `json:"applied_count" doc:"Number of matching messages the rule was applied to (0 when dry_run is true)."`
-	SkippedCount int64 `json:"skipped_count" doc:"Number of matching messages skipped because they were mid-move or had an unresolvable destination folder."`
-	Truncated    bool  `json:"truncated" doc:"True when more than 2,000 Inbox messages exist and only the newest 2,000 were scanned."`
+	MatchedCount int64  `json:"matched_count" doc:"Number of scanned Inbox messages that matched the rule (0 when queued in background)."`
+	AppliedCount int64  `json:"applied_count" doc:"Number of matching messages the rule was applied to (0 when dry_run or background is true)."`
+	SkippedCount int64  `json:"skipped_count" doc:"Number of matching messages skipped because they were mid-move or had an unresolvable destination folder."`
+	Truncated    bool   `json:"truncated" doc:"True when more than 2,000 Inbox messages exist."`
+	Background   bool   `json:"background" doc:"True when more than 2,000 Inbox messages exist and execution was queued as a durable background job."`
+	RunID        string `json:"run_id,omitempty" doc:"Background Mail Rule run identifier (mrr_...) when background is true."`
 }
 
 // RuleMessageOutcome describes what rule execution did to one message.
@@ -130,6 +133,7 @@ func ruleEvalMessageFromRow(m sqlcgen.MailMessage) RuleEvalMessage {
 type ruleMessagePlan struct {
 	MatchedRuleIDs   []string
 	EffectiveRuleIDs []string
+	ViewOnlyRuleIDs  []string
 	MarkRead         bool
 	Star             bool
 	Pin              bool
@@ -209,6 +213,8 @@ func planRuleActionsForMessage(rules []MailRuleResource, msg sqlcgen.MailMessage
 		}
 		if ruleHasAction {
 			plan.EffectiveRuleIDs = append(plan.EffectiveRuleIDs, rule.ID)
+		} else if rule.ShowAsView && len(rule.Actions) == 0 {
+			plan.ViewOnlyRuleIDs = append(plan.ViewOnlyRuleIDs, rule.ID)
 		}
 		if rule.StopProcessing || movedOutOfInbox {
 			break
@@ -243,6 +249,15 @@ func executePlannedRulesTx(
 	specs := make([]ruleMessageActionSpec, 0, len(messages))
 	entries := make([]pendingEntry, 0, len(messages))
 
+	ruleMatchCounts := make(map[string]int64)
+	var ruleOrder []string
+	recordMatchedRule := func(ruleID string) {
+		if _, seen := ruleMatchCounts[ruleID]; !seen {
+			ruleOrder = append(ruleOrder, ruleID)
+		}
+		ruleMatchCounts[ruleID]++
+	}
+
 	for i, m := range messages {
 		plan := planRuleActionsForMessage(rules, m, folders, includeDisabled)
 		outcome := RuleMessageOutcome{
@@ -257,7 +272,21 @@ func executePlannedRulesTx(
 
 		out.MatchedCount++
 
-		if m.Uidvalidity == 0 || !plan.hasAnyExecutableAction() {
+		if !plan.hasAnyExecutableAction() {
+			for _, ruleID := range plan.ViewOnlyRuleIDs {
+				recordMatchedRule(ruleID)
+			}
+			if len(plan.ViewOnlyRuleIDs) == 0 || plan.MoveSkipped {
+				outcome.Skipped = true
+				out.SkippedCount++
+			}
+			out.Outcomes[i] = outcome
+			continue
+		}
+		if m.Uidvalidity == 0 {
+			for _, ruleID := range plan.ViewOnlyRuleIDs {
+				recordMatchedRule(ruleID)
+			}
 			outcome.Skipped = true
 			out.SkippedCount++
 			out.Outcomes[i] = outcome
@@ -280,11 +309,12 @@ func executePlannedRulesTx(
 		return RuleExecBatchResult{}, err
 	}
 
-	ruleMatchCounts := make(map[string]int64)
-	var ruleOrder []string
 	for j, res := range applyResults {
 		entry := entries[j]
 		o := &out.Outcomes[entry.outcomeIdx]
+		for _, ruleID := range entry.plan.ViewOnlyRuleIDs {
+			recordMatchedRule(ruleID)
+		}
 		if res.Skipped || !res.Applied {
 			o.Skipped = true
 			out.SkippedCount++
@@ -304,10 +334,7 @@ func executePlannedRulesTx(
 		out.AppliedCount++
 
 		for _, ruleID := range entry.plan.EffectiveRuleIDs {
-			if _, seen := ruleMatchCounts[ruleID]; !seen {
-				ruleOrder = append(ruleOrder, ruleID)
-			}
-			ruleMatchCounts[ruleID]++
+			recordMatchedRule(ruleID)
 		}
 	}
 
@@ -534,11 +561,13 @@ func (s *Service) executeArrivalRulesSavepoint(ctx context.Context, workspaceID 
 	return spOut, nil
 }
 
-// RunRule scans up to MaxRuleRunScanLimit current RoleInbox messages for the
-// rule's target account(s). When dryRun is true it counts matches without
-// mutating messages or rule statistics; when dryRun is false it applies the
-// rule per message in bounded write transactions (ruleRunChunkSize per commit)
-// with skip-and-report semantics and emits SSE updates.
+// RunRule previews or applies a single Mail Rule against current RoleInbox
+// messages for the rule's target account(s). When dryRun is true it scans up
+// to MaxRuleRunScanLimit (2,000) newest Inbox messages without mutating
+// messages or rule statistics. When dryRun is false it runs synchronously in
+// 200-message chunks when 2,000 or fewer Inbox messages exist, or enqueues a
+// durable mail.run_rule background job walking all Inbox messages in
+// 200-message keyset-paginated chunks when more than 2,000 exist.
 func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID string, dryRun bool) (RunMailRuleResult, error) {
 	var (
 		out        RunMailRuleResult
@@ -553,6 +582,23 @@ func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID strin
 			return err
 		}
 		rule := ruleFromRow(row, nil)
+		if len(rule.Actions) == 0 {
+			return fmt.Errorf("%w: this rule has no Inbox actions to run", ErrInvalidRule)
+		}
+		if !dryRun {
+			count, err := q.CountMailInboxMessagesUpToLimit(ctx, sqlcgen.CountMailInboxMessagesUpToLimitParams{
+				WorkspaceID:   workspaceID,
+				MailAccountID: rule.MailAccountID,
+				ScanLimit:     MaxRuleRunScanLimit + 1,
+			})
+			if err != nil {
+				return err
+			}
+			if count > MaxRuleRunScanLimit {
+				out.Truncated = true
+				return nil
+			}
+		}
 		msgs, err := q.ListMailInboxMessagesForRuleRun(ctx, sqlcgen.ListMailInboxMessagesForRuleRunParams{
 			WorkspaceID:   workspaceID,
 			MailAccountID: rule.MailAccountID,
@@ -576,8 +622,14 @@ func (s *Service) RunRule(ctx context.Context, workspaceID, userID, ruleID strin
 		}
 		return nil
 	})
-	if err != nil || dryRun || len(matchedIDs) == 0 {
+	if err != nil || dryRun {
 		return out, err
+	}
+	if out.Truncated {
+		return s.enqueueBackgroundRuleRun(ctx, workspaceID, userID, ruleID)
+	}
+	if len(matchedIDs) == 0 {
+		return out, nil
 	}
 
 	// Reset MatchedCount and accumulate exact live counts across chunks so

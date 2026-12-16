@@ -2,8 +2,14 @@ import { useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
-import { mailFoldersKey, type MailView } from './api';
+import { mailFoldersKey, type MailFolder, type MailView } from './api';
+import { invalidateMoveSuggestions, recordCachedRecentMoveFolder } from './move-suggestions-api';
 import type { MovedMessage } from './undo';
+import {
+  mailViewConversationsPrefixKey,
+  mailViewMessagesPrefixKey,
+  mailViewsPrefixKey,
+} from './views-api';
 
 export type MailMessageAction = components['schemas']['MailMessageActionRequest']['action'];
 
@@ -17,6 +23,8 @@ export interface MailActionRequest {
   /** The folder or view the rows come from; it scopes conversations. */
   folderID?: string;
   view?: MailView;
+  /** Active Mail View ID when acting from inside a Mail View. */
+  mailViewID?: string;
   destinationFolderID?: string;
 }
 
@@ -60,20 +68,56 @@ export function useMailAction(userID: string) {
     },
     onMutate: async (req) => {
       if (!movingActions.has(req.action)) return;
-      if (
-        (req.action === 'archive' || req.action === 'move' || req.action === 'move_to_inbox') &&
-        (req.view === 'all_mail' || req.view === 'flagged')
-      ) {
+      const destFolder =
+        req.action === 'move' && req.destinationFolderID
+          ? queryClient
+              .getQueryData<MailFolder[]>(mailFoldersKey(userID))
+              ?.find((f) => f.id === req.destinationFolderID)
+          : undefined;
+      const movesToTrashOrSpam =
+        req.action === 'move' && (destFolder?.role === 'trash' || destFolder?.role === 'spam');
+      const keepInActiveList =
+        (req.action === 'archive' ||
+          req.action === 'move_to_inbox' ||
+          (req.action === 'move' && !movesToTrashOrSpam)) &&
+        (req.view === 'all_mail' || req.view === 'flagged' || Boolean(req.mailViewID));
+      if (keepInActiveList) {
         return;
       }
       const gone = new Set(req.rowIDs);
-      for (const kind of ['conversations', 'messages'] as const) {
-        await queryClient.cancelQueries({ queryKey: ['mail', userID, kind] });
-        queryClient.setQueriesData<InfiniteData<Page>>({ queryKey: ['mail', userID, kind] }, (data) =>
+      const removesFromViews =
+        req.action === 'trash' ||
+        req.action === 'spam' ||
+        req.action === 'delete' ||
+        movesToTrashOrSpam;
+      for (const queryKey of [
+        ['mail', userID, 'conversations'] as const,
+        ['mail', userID, 'messages'] as const,
+        ...(removesFromViews
+          ? [mailViewConversationsPrefixKey(userID), mailViewMessagesPrefixKey(userID)]
+          : []),
+      ]) {
+        await queryClient.cancelQueries({ queryKey });
+        queryClient.setQueriesData<InfiniteData<Page>>({ queryKey }, (data) =>
           data
             ? { ...data, pages: data.pages.map((p) => ({ ...p, items: (p.items ?? []).filter((it) => !gone.has(it.id)) })) }
             : data,
         );
+      }
+    },
+    onSuccess: (result, req) => {
+      if (
+        req.action === 'move' &&
+        req.destinationFolderID &&
+        result.moved.some((m) => typeof m.move_history_id === 'number' && m.move_history_id > 0)
+      ) {
+        const destFolder = queryClient
+          .getQueryData<MailFolder[]>(mailFoldersKey(userID))
+          ?.find((f) => f.id === req.destinationFolderID);
+        if (destFolder) {
+          recordCachedRecentMoveFolder(queryClient, userID, destFolder.account_id, destFolder.id);
+        }
+        invalidateMoveSuggestions(queryClient, userID);
       }
     },
     onSettled: () => {
@@ -82,6 +126,7 @@ export function useMailAction(userID: string) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'messages'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'message'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
     },
   });

@@ -60,12 +60,28 @@ type SyncStatusEvent struct {
 	Detail       string `json:"detail,omitempty" doc:"Optional short human-readable status message."`
 }
 
+// MailFollowUpCounts summarizes active Follow-up Reminders across a Workspace.
+type MailFollowUpCounts struct {
+	DueCount     int64 `json:"due_count" doc:"Follow-up Reminders currently due for action."`
+	WaitingCount int64 `json:"waiting_count" doc:"Follow-up Reminders scheduled and waiting for a reply."`
+}
+
+// MailViewCounts summarizes live unread counts for one Mail View across a Workspace.
+type MailViewCounts struct {
+	ViewID              string `json:"view_id" doc:"Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID)."`
+	UnreadMessages      int64  `json:"unread_messages" doc:"Unread active messages in this Mail View."`
+	UnreadConversations int64  `json:"unread_conversations" doc:"Distinct unread active conversations in this Mail View."`
+}
+
 // MailCountsUpdatedEvent is the SSE payload for event: mail.counts_updated.
-// It carries only folder IDs and counts, never message bodies or headers.
+// It carries only folder IDs and counts (plus optional Follow-up and Mail View counts),
+// never message bodies or headers.
 type MailCountsUpdatedEvent struct {
-	Pillar    string             `json:"pillar" enum:"mail" doc:"Always mail."`
-	AccountID string             `json:"account_id" doc:"Mail Account identifier (mac_...)."`
-	Folders   []MailFolderCounts `json:"folders" doc:"Folders whose counts changed."`
+	Pillar    string              `json:"pillar" enum:"mail" doc:"Always mail."`
+	AccountID string              `json:"account_id" doc:"Mail Account identifier (mac_...)."`
+	Folders   []MailFolderCounts  `json:"folders" doc:"Folders whose counts changed."`
+	FollowUps *MailFollowUpCounts `json:"follow_ups,omitempty" doc:"Optional Workspace-wide Follow-up Reminder counts when follow-up state changed."`
+	Views     []MailViewCounts    `json:"views,omitempty" doc:"Optional Workspace-wide Mail View unread counts when view memberships or read states changed."`
 }
 
 // MailFolderCounts is one folder's unread and total message counts.
@@ -435,11 +451,14 @@ func (h *Hub) PublishSyncStatus(workspaceID string, ev SyncStatusEvent) {
 	})
 }
 
-// PublishMailCountsUpdated sends folder counts for one Mail Account to the
-// owning Workspace's mail subscribers.
+// PublishMailCountsUpdated sends folder, follow-up, and/or Mail View counts
+// for one Mail Account to the owning Workspace's mail subscribers.
 func (h *Hub) PublishMailCountsUpdated(workspaceID string, ev MailCountsUpdatedEvent) {
-	if workspaceID == "" || len(ev.Folders) == 0 {
+	if workspaceID == "" || (len(ev.Folders) == 0 && ev.FollowUps == nil && len(ev.Views) == 0) {
 		return
+	}
+	if ev.Folders == nil {
+		ev.Folders = []MailFolderCounts{}
 	}
 	ev.Pillar = "mail"
 	h.deliver(workspaceID, "mail", outboundMessage{

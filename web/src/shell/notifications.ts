@@ -1,29 +1,41 @@
 /*
- * Client-side aggregation, grouping, and per-device dismissal for the Workspace
- * Header Notification Bell. Reads existing API queries (storage usage, Mail
- * accounts, DAV/provider sync connections, Instance notices, and unacknowledged
- * Calendar reminders) with no backend notification table.
+ * Client-side aggregation, grouping, and server-synced dismissal for the
+ * Workspace Header Notification Bell. Reads existing API queries (storage usage,
+ * Mail accounts, Mail outbox, DAV/provider sync connections, Instance notices,
+ * and unacknowledged Calendar/Task reminders) and backs dismissals with
+ * `/api/v1/me/notifications/dismissals`.
  */
-import { useQuery } from '@tanstack/react-query';
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useInstanceUsage, warningCounts } from '../admin/storage-queries';
 import { apiClient } from '../api/client';
-import { instanceQuery, useCapabilities } from '../api/queries';
+import { instanceQuery, preferencesQuery, useCapabilities } from '../api/queries';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import {
   calendarReminderTarget,
-  dismissCalendarReminder,
+  clearCalendarReminderLocal,
   useUnacknowledgedCalendarReminders,
   type CalendarReminderEntry,
 } from '../calendar/reminder-toasts';
 import {
-  dismissTaskReminder,
+  clearTaskReminderLocal,
   useUnacknowledgedTaskReminders,
   type TaskReminderEntry,
 } from '../tasks/reminder-toasts';
 import { mailAccountsKey, type MailAccount } from '../mail/accounts-query';
+import { useMailFollowUps, type MailFollowUp } from '../mail/follow-ups-query';
 import { useOutbox, type OutboxEntry } from '../mail/outbox/outbox-query';
+import { useMailRuleRuns, type MailRuleRun } from '../mail/rule-runs-query';
+import {
+  deleteNotificationDismissals,
+  dismissalsToRevisionMap,
+  notificationDismissalsQuery,
+  upsertNotificationDismissals,
+  type NotificationDismissal,
+  type NotificationDismissalInput,
+} from '../notifications/dismissals';
+import { calendarNotificationTag, mailFollowUpNotificationTag, taskNotificationTag } from '../notifications/web-push';
 import { reconnectHash } from '../settings/mail-reconnect-hash';
 import { useStorageUsage } from '../settings/storage-queries';
 import { syncConnectionsKey, syncConnectionStatus } from '../settings/sync-queries';
@@ -36,9 +48,10 @@ export type NotificationGroupId = 'mail' | 'calendar' | 'tasks' | 'sync' | 'stor
 export type NotificationTone = 'info' | 'warn' | 'error';
 
 export type NotificationDestination =
-  | { to: '/mail'; search: { view: 'outbox' } }
+  | { to: '/mail'; search: { view?: 'outbox' | 'follow_ups'; message?: string; folder?: string } }
   | { to: '/calendar'; search: { date: string; view: 'agenda'; event: string; occurrence?: string } }
   | { to: '/tasks/$taskRef'; params: { taskRef: string } }
+  | { to: '/settings/mail'; hash?: string }
   | { to: '/settings/mail/$accountId'; params: { accountId: string }; hash?: string }
   | { to: '/settings/calendar-contacts/$connectionId'; params: { connectionId: string } }
   | { to: '/settings/storage' }
@@ -57,6 +70,8 @@ export interface NotificationItem {
   testID?: string;
   calendarReminderKey?: string;
   taskReminderKey?: string;
+  /** Optional OS/service worker notification tag closed across devices on dismiss. */
+  notificationTag?: string;
   /** Defaults to true; false marks a persistent alert that cannot be dismissed. */
   dismissible?: boolean;
 }
@@ -89,7 +104,7 @@ export interface NotificationGroup {
 }
 
 const groupOrder: readonly { id: NotificationGroupId; label: string }[] = [
-  { id: 'mail', label: 'Mail approvals' },
+  { id: 'mail', label: 'Mail' },
   { id: 'calendar', label: 'Calendar reminders' },
   { id: 'tasks', label: 'Tasks' },
   { id: 'sync', label: 'Sync errors' },
@@ -149,6 +164,84 @@ export function buildMailApprovalNotifications(entries?: readonly OutboxEntry[])
       actionLabel: 'Review in Outbox',
       destination: { to: '/mail', search: { view: 'outbox' } },
       testID: `notification-mail-approval-${entry.id}`,
+    });
+  }
+  return items;
+}
+
+export function buildMailFollowUpNotifications(
+  dueItems?: readonly MailFollowUp[],
+  grouping = true,
+): NotificationItem[] {
+  if (!dueItems?.length) return [];
+  const items: NotificationItem[] = [];
+  for (const item of dueItems) {
+    if (item.status !== 'due') continue;
+    const recipients = (item.to ?? [])
+      .map((person) => person.name?.trim() || person.address?.trim() || '')
+      .filter(Boolean);
+    const recipientSummary = recipients.length === 0
+      ? ''
+      : recipients.length === 1
+        ? recipients[0]!
+        : `${recipients[0]} +${recipients.length - 1} more`;
+    const targetID = grouping && item.thread_id
+      ? item.thread_id
+      : item.sent_message_id || item.thread_id || undefined;
+    items.push({
+      id: `mail-follow-up:${item.id}`,
+      revision: `${item.remind_at}:${item.status}`,
+      group: 'mail',
+      tone: 'info',
+      title: item.subject?.trim() || '(no subject)',
+      detail: recipientSummary ? `Follow-up due · No reply from ${recipientSummary}` : 'Follow-up due · No reply yet',
+      actionLabel: 'Open follow-up',
+      destination: {
+        to: '/mail',
+        search: targetID ? { view: 'follow_ups', message: targetID } : { view: 'follow_ups' },
+      },
+      testID: `notification-mail-follow-up-${item.id}`,
+      notificationTag: mailFollowUpNotificationTag(item.id) ?? undefined,
+    });
+  }
+  return items;
+}
+
+export function buildMailRuleRunNotifications(runs?: readonly MailRuleRun[]): NotificationItem[] {
+  if (!runs?.length) return [];
+  const items: NotificationItem[] = [];
+  for (const run of runs) {
+    if (run.status !== 'completed' && run.status !== 'failed') continue;
+    const failed = run.status === 'failed';
+    const word = run.applied_count === 1 ? 'message' : 'messages';
+    const detail = failed
+      ? (run.applied_count > 0
+        ? `Stopped after applying to ${run.applied_count} ${word}. Run again from Rules if needed.`
+        : 'Could not finish running on Inbox. Try running it again from Rules.')
+      : run.applied_count === 0 && run.skipped_count === 0
+        ? 'No Inbox messages matched.'
+        : run.skipped_count > 0
+          ? `Applied to ${run.applied_count} ${word} (${run.skipped_count} skipped)`
+          : `Applied to ${run.applied_count} ${word}`;
+
+    const hasMoveDest = !failed && Boolean(run.dest_folder_id);
+    const destination: NotificationDestination = hasMoveDest
+      ? { to: '/mail', search: { folder: run.dest_folder_id } }
+      : { to: '/settings/mail', hash: 'mail-rules' };
+    const actionLabel = hasMoveDest
+      ? (run.dest_folder_name ? `Open ${run.dest_folder_name}` : 'Open folder')
+      : 'View rules';
+
+    items.push({
+      id: `mail-rule-run:${run.id}`,
+      revision: `${run.status}:${run.completed_at}`,
+      group: 'mail',
+      tone: failed ? 'error' : 'info',
+      title: failed ? `Rule "${run.rule_name}" failed` : `Rule "${run.rule_name}" finished`,
+      detail,
+      actionLabel,
+      destination,
+      testID: `notification-mail-rule-run-${run.id}`,
     });
   }
   return items;
@@ -276,6 +369,7 @@ export function buildCalendarReminderNotifications(reminders: readonly CalendarR
     destination: { to: '/calendar', search: calendarReminderTarget(reminder) },
     testID: `notification-calendar-${reminder.event_id}`,
     calendarReminderKey: key,
+    notificationTag: calendarNotificationTag(reminder.event_id, reminder.recurrence_id) ?? undefined,
   }));
 }
 
@@ -291,6 +385,7 @@ export function buildTaskReminderNotifications(reminders: readonly TaskReminderE
     destination: { to: '/tasks/$taskRef', params: { taskRef: reminder.ref } },
     testID: `notification-task-reminder-${reminder.task_id}`,
     taskReminderKey: key,
+    notificationTag: taskNotificationTag(reminder.task_id) ?? undefined,
   }));
 }
 
@@ -398,22 +493,19 @@ function useTaskNotificationsSnapshot(userID: string): TaskNotificationsSnapshot
 export function filterDismissedNotifications(
   items: readonly NotificationItem[],
   dismissed: Readonly<Record<string, string>>,
-): { active: NotificationItem[]; dismissedCount: number } {
+): { active: NotificationItem[]; dismissedCount: number; restorableIDs: string[] } {
   const active: NotificationItem[] = [];
-  let dismissedCount = 0;
+  const restorableIDs: string[] = [];
   for (const item of items) {
-    if (
-      isNotificationDismissible(item) &&
-      !item.calendarReminderKey &&
-      !item.taskReminderKey &&
-      dismissed[item.id] === item.revision
-    ) {
-      dismissedCount++;
+    if (isNotificationDismissible(item) && dismissed[item.id] === item.revision) {
+      if (!item.calendarReminderKey && !item.taskReminderKey) {
+        restorableIDs.push(item.id);
+      }
       continue;
     }
     active.push(item);
   }
-  return { active, dismissedCount };
+  return { active, dismissedCount: restorableIDs.length, restorableIDs };
 }
 
 export function groupNotifications(items: readonly NotificationItem[]): NotificationGroup[] {
@@ -441,160 +533,64 @@ export function highestNotificationTone(items: readonly NotificationItem[]): Not
   return tone;
 }
 
-/**
- * Drops stale dismissal entries belonging to loaded sources whose alert cleared
- * (or changed revision), so a future recurrence surfaces again. Returns null
- * when nothing needs pruning.
- */
-export function pruneDismissedForLoadedSources(
-  dismissed: Readonly<Record<string, string>>,
-  loadedPrefixes: readonly string[],
-  currentItems: readonly NotificationItem[],
-): Record<string, string> | null {
-  if (loadedPrefixes.length === 0) return null;
-  const activeByID = new Map<string, string>();
-  for (const item of currentItems) {
-    if (!isNotificationDismissible(item)) continue;
-    activeByID.set(item.id, item.revision);
-  }
-
-  let changed = false;
-  const next: Record<string, string> = {};
-  for (const [id, rev] of Object.entries(dismissed)) {
-    const ownedByLoaded = loadedPrefixes.some((prefix) => id === prefix || id.startsWith(prefix));
-    if (ownedByLoaded && activeByID.get(id) !== rev) {
-      changed = true;
-      continue;
-    }
-    next[id] = rev;
-  }
-  return changed ? next : null;
-}
-
-// Per-device dismissed alerts store (localStorage with in-memory fallback).
-const dismissedStoragePrefix = 'outpost.notifications.dismissed.';
-const dismissedCache = new Map<string, Record<string, string>>();
-const dismissedListeners = new Set<() => void>();
-const emptyDismissed: Record<string, string> = {};
-
-function storageKey(userID: string) {
-  return dismissedStoragePrefix + userID;
-}
-
-function parseDismissed(raw: string | null): Record<string, string> {
-  if (!raw) return emptyDismissed;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyDismissed;
-    const clean: Record<string, string> = {};
-    let hasEntries = false;
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'string') {
-        clean[key] = value;
-        hasEntries = true;
-      }
-    }
-    return hasEntries ? clean : emptyDismissed;
-  } catch {
-    return emptyDismissed;
-  }
-}
-
-function readDismissed(userID: string): Record<string, string> {
-  const cached = dismissedCache.get(userID);
-  if (cached) return cached;
-  let loaded = emptyDismissed;
-  try {
-    loaded = parseDismissed(localStorage.getItem(storageKey(userID)));
-  } catch {
-    loaded = emptyDismissed;
-  }
-  dismissedCache.set(userID, loaded);
-  return loaded;
-}
-
-function writeDismissed(userID: string, next: Record<string, string>) {
-  const value = Object.keys(next).length === 0 ? emptyDismissed : next;
-  dismissedCache.set(userID, value);
-  try {
-    if (value === emptyDismissed) localStorage.removeItem(storageKey(userID));
-    else localStorage.setItem(storageKey(userID), JSON.stringify(value));
-  } catch {
-    // In-memory cache still holds dismissals when storage is unavailable.
-  }
-  dismissedListeners.forEach((listener) => listener());
-}
-
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', (event) => {
-    if (event.key === null) {
-      dismissedCache.clear();
-      dismissedListeners.forEach((listener) => listener());
-      return;
-    }
-    if (!event.key.startsWith(dismissedStoragePrefix)) return;
-    const userID = event.key.slice(dismissedStoragePrefix.length);
-    dismissedCache.set(userID, parseDismissed(event.newValue));
-    dismissedListeners.forEach((listener) => listener());
-  });
-}
-
-function useDismissedNotifications(userID: string) {
-  return useSyncExternalStore(
-    (listener) => {
-      dismissedListeners.add(listener);
-      return () => dismissedListeners.delete(listener);
-    },
-    () => readDismissed(userID),
-  );
-}
-
-export function readDismissedNotifications(userID: string): Readonly<Record<string, string>> {
-  return readDismissed(userID);
-}
-
-export function dismissNotification(
-  userID: string,
-  item: Pick<NotificationItem, 'id' | 'revision' | 'calendarReminderKey' | 'taskReminderKey' | 'dismissible'>,
-) {
-  if (!isNotificationDismissible(item)) return;
-  if (item.calendarReminderKey) {
-    dismissCalendarReminder(userID, item.calendarReminderKey);
-    return;
-  }
-  if (item.taskReminderKey) {
-    dismissTaskReminder(userID, item.taskReminderKey);
-    return;
-  }
-  const current = readDismissed(userID);
-  if (current[item.id] === item.revision) return;
-  writeDismissed(userID, { ...current, [item.id]: item.revision });
-}
-
-export function dismissAllNotifications(userID: string, items: readonly NotificationItem[]) {
-  const next = { ...readDismissed(userID) };
-  let changed = false;
+/** Converts dismissible Notification Bell items into server dismissal upsert inputs. */
+export function buildNotificationDismissalInputs(
+  items: readonly Pick<NotificationItem, 'id' | 'revision' | 'notificationTag' | 'dismissible'>[],
+): NotificationDismissalInput[] {
+  const out: NotificationDismissalInput[] = [];
   for (const item of items) {
     if (!isNotificationDismissible(item)) continue;
-    if (item.calendarReminderKey) {
-      dismissCalendarReminder(userID, item.calendarReminderKey);
-      continue;
-    }
-    if (item.taskReminderKey) {
-      dismissTaskReminder(userID, item.taskReminderKey);
-      continue;
-    }
-    if (next[item.id] !== item.revision) {
-      next[item.id] = item.revision;
-      changed = true;
-    }
+    out.push({
+      item_id: item.id,
+      revision: item.revision,
+      ...(item.notificationTag ? { notification_tag: item.notificationTag } : {}),
+    });
   }
-  if (changed) writeDismissed(userID, next);
+  return out;
 }
 
-export function restoreDismissedNotifications(userID: string) {
-  if (Object.keys(readDismissed(userID)).length === 0) return;
-  writeDismissed(userID, emptyDismissed);
+export interface LoadedBellSource {
+  readonly prefix: string;
+  readonly updatedAt: number;
+}
+
+/**
+ * Returns dismissed item IDs belonging to loaded state-based Bell sources
+ * (storage/sync alerts) whose alert genuinely cleared after the dismissal was
+ * recorded, so a future recurrence with the same revision surfaces again cleanly.
+ *
+ * Event-scoped items (Follow-up Reminders, Mail approvals, Mail rule runs,
+ * Calendar/Task reminders, Task notices) are never client-pruned so a stale
+ * device cannot undo a fresh dismissal made on another device. Revision
+ * mismatches are also never pruned here because `filterDismissedNotifications`
+ * already resurfaces changed revisions without risking clobbering a newer
+ * dismissal from another device.
+ */
+export function staleDismissedIDsForLoadedSources(
+  dismissals: readonly Pick<NotificationDismissal, 'item_id' | 'dismissed_at'>[],
+  loadedSources: readonly LoadedBellSource[],
+  currentItems: readonly NotificationItem[],
+): string[] {
+  if (loadedSources.length === 0 || dismissals.length === 0) return [];
+  const activeIDs = new Set<string>();
+  for (const item of currentItems) {
+    if (!isNotificationDismissible(item)) continue;
+    activeIDs.add(item.id);
+  }
+  const stale: string[] = [];
+  for (const row of dismissals) {
+    if (activeIDs.has(row.item_id)) continue;
+    const source = loadedSources.find(
+      (entry) => row.item_id === entry.prefix || row.item_id.startsWith(entry.prefix),
+    );
+    if (!source) continue;
+    const dismissedAt = Date.parse(row.dismissed_at);
+    if (Number.isFinite(dismissedAt) && source.updatedAt < dismissedAt) {
+      continue;
+    }
+    stale.push(row.item_id);
+  }
+  return stale;
 }
 
 function useOptionalMailAccounts(userID: string, enabled: boolean) {
@@ -637,12 +633,17 @@ function useOptionalSyncConnections(userID: string, enabled: boolean) {
 }
 
 export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
+  const queryClient = useQueryClient();
   const { data: capabilities } = useCapabilities(userID);
+  const { data: prefs } = useQuery(preferencesQuery(userID));
   const instance = useQuery({ ...instanceQuery, enabled: isAdmin });
   const workspaceStorage = useStorageUsage(userID);
   const adminStorage = useInstanceUsage(userID, isAdmin);
   const mailAccounts = useOptionalMailAccounts(userID, Boolean(capabilities?.features.mail));
   const mailOutbox = useOutbox(userID, Boolean(capabilities?.features.mail));
+  const mailFollowUps = useMailFollowUps(userID, Boolean(capabilities?.features.mail));
+  const mailRuleRuns = useMailRuleRuns(userID, Boolean(capabilities?.features.mail));
+  const mailGrouping = prefs?.mail_conversation_grouping ?? true;
   const syncConnections = useOptionalSyncConnections(
     userID,
     Boolean(capabilities?.features.calendar || capabilities?.features.contacts),
@@ -650,10 +651,22 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const calendarReminders = useUnacknowledgedCalendarReminders(userID);
   const taskReminders = useUnacknowledgedTaskReminders(userID);
   const taskNotices = useTaskNotificationsSnapshot(userID);
-  const dismissed = useDismissedNotifications(userID);
+  const dismissalsQuery = useQuery(notificationDismissalsQuery(userID));
+  const dismissalsReady = dismissalsQuery.data !== undefined;
+  const dismissed = useMemo(
+    () => dismissalsToRevisionMap(dismissalsQuery.data),
+    [dismissalsQuery.data],
+  );
+  const prunedKeysRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    prunedKeysRef.current.clear();
+  }, [userID]);
 
   const allItems = useMemo(() => [
     ...buildMailApprovalNotifications(mailOutbox.data),
+    ...buildMailFollowUpNotifications(mailFollowUps.data?.due, mailGrouping),
+    ...buildMailRuleRunNotifications(mailRuleRuns.data),
     ...buildCalendarReminderNotifications(calendarReminders),
     ...buildTaskReminderNotifications(taskReminders),
     ...buildTaskNoticeNotifications(taskNotices.notices),
@@ -664,6 +677,9 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     ...(isAdmin ? buildAdminSystemNotifications(instance.data) : []),
   ], [
     mailOutbox.data,
+    mailFollowUps.data?.due,
+    mailGrouping,
+    mailRuleRuns.data,
     calendarReminders,
     taskReminders,
     taskNotices.notices,
@@ -675,35 +691,57 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     instance.data,
   ]);
 
-  const loadedPrefixes = useMemo(() => {
-    const prefixes: string[] = [...taskNotices.loadedPrefixes];
-    if (workspaceStorage.isSuccess) prefixes.push('storage:workspace');
-    if (isAdmin && adminStorage.isSuccess) prefixes.push('storage:admin');
-    if (isAdmin && instance.isSuccess) prefixes.push('admin:insecure-http');
-    if (mailAccounts.isSuccess) prefixes.push('mail:');
-    if (mailOutbox.isSuccess) prefixes.push('mail-approval:');
-    if (syncConnections.isSuccess) prefixes.push('sync:');
-    return prefixes;
+  const loadedStateSources = useMemo<LoadedBellSource[]>(() => {
+    const sources: LoadedBellSource[] = [];
+    if (workspaceStorage.isSuccess && workspaceStorage.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'storage:workspace', updatedAt: workspaceStorage.dataUpdatedAt });
+    }
+    if (isAdmin && adminStorage.isSuccess && adminStorage.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'storage:admin', updatedAt: adminStorage.dataUpdatedAt });
+    }
+    if (mailAccounts.isSuccess && mailAccounts.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'mail:', updatedAt: mailAccounts.dataUpdatedAt });
+    }
+    if (syncConnections.isSuccess && syncConnections.dataUpdatedAt > 0) {
+      sources.push({ prefix: 'sync:', updatedAt: syncConnections.dataUpdatedAt });
+    }
+    return sources;
   }, [
-    taskNotices.loadedPrefixes,
     workspaceStorage.isSuccess,
+    workspaceStorage.dataUpdatedAt,
     isAdmin,
     adminStorage.isSuccess,
-    instance.isSuccess,
+    adminStorage.dataUpdatedAt,
     mailAccounts.isSuccess,
-    mailOutbox.isSuccess,
+    mailAccounts.dataUpdatedAt,
     syncConnections.isSuccess,
+    syncConnections.dataUpdatedAt,
   ]);
 
   useEffect(() => {
-    const pruned = pruneDismissedForLoadedSources(dismissed, loadedPrefixes, allItems);
-    if (pruned) writeDismissed(userID, pruned);
-  }, [userID, dismissed, loadedPrefixes, allItems]);
+    if (!dismissalsQuery.isSuccess || !dismissalsQuery.data) return;
+    const stale = staleDismissedIDsForLoadedSources(dismissalsQuery.data, loadedStateSources, allItems);
+    const toPrune = stale.filter((id) => {
+      const token = `${id}\0${dismissed[id] ?? ''}`;
+      if (prunedKeysRef.current.has(token)) return false;
+      prunedKeysRef.current.add(token);
+      return true;
+    });
+    if (toPrune.length > 0) {
+      void deleteNotificationDismissals(queryClient, userID, toPrune);
+    }
+  }, [allItems, dismissed, dismissalsQuery.data, dismissalsQuery.isSuccess, loadedStateSources, queryClient, userID]);
 
-  const { active, dismissedCount } = useMemo(
-    () => filterDismissedNotifications(allItems, dismissed),
-    [allItems, dismissed],
-  );
+  const { active, dismissedCount, restorableIDs } = useMemo(() => {
+    if (!dismissalsReady) {
+      return {
+        active: allItems.filter((item) => !isNotificationDismissible(item)),
+        dismissedCount: 0,
+        restorableIDs: [] as string[],
+      };
+    }
+    return filterDismissedNotifications(allItems, dismissed);
+  }, [allItems, dismissed, dismissalsReady]);
   const dismissibleCount = useMemo(
     () => active.filter(isNotificationDismissible).length,
     [active],
@@ -718,8 +756,28 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     dismissibleCount,
     dismissedCount,
     tone,
-    dismiss: (item: NotificationItem) => dismissNotification(userID, item),
-    dismissAll: () => dismissAllNotifications(userID, active),
-    restoreDismissed: () => restoreDismissedNotifications(userID),
+    dismiss: (item: NotificationItem) => {
+      if (!isNotificationDismissible(item)) return;
+      if (item.calendarReminderKey) {
+        clearCalendarReminderLocal(userID, item.calendarReminderKey);
+      } else if (item.taskReminderKey) {
+        clearTaskReminderLocal(userID, item.taskReminderKey);
+      }
+      void upsertNotificationDismissals(queryClient, userID, buildNotificationDismissalInputs([item]));
+    },
+    dismissAll: () => {
+      const inputs = buildNotificationDismissalInputs(active);
+      if (inputs.length === 0) return;
+      for (const item of active) {
+        if (!isNotificationDismissible(item)) continue;
+        if (item.calendarReminderKey) clearCalendarReminderLocal(userID, item.calendarReminderKey);
+        else if (item.taskReminderKey) clearTaskReminderLocal(userID, item.taskReminderKey);
+      }
+      void upsertNotificationDismissals(queryClient, userID, inputs);
+    },
+    restoreDismissed: () => {
+      if (restorableIDs.length === 0) return;
+      void deleteNotificationDismissals(queryClient, userID, restorableIDs);
+    },
   };
 }

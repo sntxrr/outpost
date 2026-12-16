@@ -13,6 +13,7 @@ import {
   useUpdateMailMessagesRead,
   type MailAccount,
   type MailConversationMessage,
+  type MailFolder,
 } from './api';
 import { useAddMailToCalendar } from './add-to-calendar';
 import { MailAttachments } from './attachments';
@@ -22,6 +23,13 @@ import { recordRecentItem } from '../shell/recent-items';
 import { useReportOpenNotificationTarget } from '../notifications/web-push';
 import { AddToTasksMenu } from '../tasks/add-to-tasks';
 import { LinkedTasksList } from '../tasks/linked-tasks';
+import { MailFollowUpControl, type FollowUpControlHandle } from './follow-up-control';
+import {
+  followUpOwnerMessageID,
+  isSentMessageEligibleForFollowUp,
+  newestEligibleSentMessageID,
+  type MailActiveFollowUp,
+} from './follow-ups-api';
 import { MessageRecipients, SenderAddress } from './message-header';
 import { getDraft } from './compose/drafts';
 import { InlineReply, MessageReplyButtons, ReplyShortcuts, useInlineHost, useInlineReplyFor, type ReplySource } from './compose/reply';
@@ -31,6 +39,7 @@ import { formatAddressDisplay, formatFullDate, formatShortDate, senderInitial } 
 import { MailHTMLBody } from './html-body';
 import { MailInvitation } from './invitation';
 import { printReader } from './thread-bar';
+import { MailUnsubscribeControl, MailUnsubscribedBanner } from './unsubscribe';
 import './conversation-reader.css';
 import './draft-card.css';
 
@@ -270,13 +279,21 @@ interface ConversationReaderProps {
   focusMessageID?: string | null;
   /** Show messages whose only copies are in Trash or Spam (the User is looking at Trash or Spam). */
   includeTrash: boolean;
+  /** True when browsing a Sent folder or unified Sent view, so standalone sent messages render plainly. */
+  inSentView?: boolean;
   /** Changes each time the User opens a conversation, so reopening one marks it read again. */
   selectionSeq: number;
   markReadDelay: MarkReadDelay;
   /** False while the conversation was opened for the User (after Archive, or by j/k) and they have not acted on it yet. */
   readArmed: boolean;
   accountsByID: Map<string, MailAccount>;
+  folders: readonly MailFolder[];
+  zone: string;
   showAccount: boolean;
+  /** Shortcut key binding for Follow up (`h` by default), shown in the clock tooltip. */
+  followUpShortcut?: string;
+  /** Attached to the target sent message's follow-up trigger so the `h` shortcut opens it. */
+  followUpControlRef?: RefObject<FollowUpControlHandle | null>;
   /**
    * The conversation's toolbar, given this reader's read state and toggle
    * and a way to open the source.
@@ -307,11 +324,16 @@ export function ConversationReader({
   threadID,
   focusMessageID,
   includeTrash,
+  inSentView = false,
   selectionSeq,
   markReadDelay,
   readArmed,
   accountsByID,
+  folders,
+  zone,
   showAccount,
+  followUpShortcut,
+  followUpControlRef,
   bar,
   lead,
   barReplaced,
@@ -474,6 +496,62 @@ export function ConversationReader({
   }, [printWhenReady, conversationQuery.isPending, conversation, messages.length, onPrintHandled]);
 
   const account = conversation ? accountsByID.get(conversation.account_id) : undefined;
+  const folderRolesByID = useMemo(() => new Map(folders.map((f) => [f.id, f.role ?? ''])), [folders]);
+  const activeFollowUp = conversation?.follow_up ?? null;
+  const followUpOwnerID = useMemo(
+    () => followUpOwnerMessageID(messages, activeFollowUp),
+    [messages, activeFollowUp],
+  );
+  const followUpTargetMessageID = useMemo(() => {
+    const isEligible = (msgID: string | null | undefined) => {
+      if (!msgID) return false;
+      const msg = messages.find((m) => m.id === msgID);
+      if (!msg) return false;
+      return isSentMessageEligibleForFollowUp({
+        isDraft: msg.is_draft,
+        isSent: msg.is_sent,
+        folderRole: folderRolesByID.get(msg.folder_id),
+      });
+    };
+    const isEligibleOpen = (msgID: string | null | undefined) => Boolean(msgID && openIDs[msgID] && isEligible(msgID));
+    if (isEligibleOpen(activeMessageID)) return activeMessageID;
+    if (isEligibleOpen(focusedMessage?.id)) return focusedMessage!.id;
+    if (isEligibleOpen(followUpOwnerID)) return followUpOwnerID;
+    if (isEligibleOpen(newest?.id)) return newest!.id;
+    // Fall back to a collapsed eligible sent message (e.g. older sent message
+    // in a thread) so pressing `h` expands it and opens its follow-up menu.
+    if (isEligible(followUpOwnerID)) return followUpOwnerID;
+    return newestEligibleSentMessageID(messages, folderRolesByID);
+  }, [activeMessageID, focusedMessage, followUpOwnerID, folderRolesByID, messages, newest, openIDs]);
+
+  const innerFollowUpControlRef = useRef<FollowUpControlHandle | null>(null);
+  const pendingFollowUpOpenIDRef = useRef<string | null>(null);
+  const openTargetFollowUp = useCallback(() => {
+    if (!followUpTargetMessageID) return;
+    if (openIDs[followUpTargetMessageID] && innerFollowUpControlRef.current) {
+      innerFollowUpControlRef.current.open();
+      return;
+    }
+    pendingFollowUpOpenIDRef.current = followUpTargetMessageID;
+    setActiveMessageID(followUpTargetMessageID);
+    setOpenIDs((prev) => (prev[followUpTargetMessageID] ? prev : { ...prev, [followUpTargetMessageID]: true }));
+  }, [followUpTargetMessageID, openIDs]);
+
+  useEffect(() => {
+    if (!followUpControlRef) return;
+    followUpControlRef.current = followUpTargetMessageID ? { open: openTargetFollowUp } : null;
+    return () => {
+      followUpControlRef.current = null;
+    };
+  }, [followUpControlRef, followUpTargetMessageID, openTargetFollowUp]);
+
+  const attachInnerFollowUpRef = useCallback((handle: FollowUpControlHandle | null) => {
+    innerFollowUpControlRef.current = handle;
+    if (handle && pendingFollowUpOpenIDRef.current && pendingFollowUpOpenIDRef.current === followUpTargetMessageID) {
+      pendingFollowUpOpenIDRef.current = null;
+      handle.open();
+    }
+  }, [followUpTargetMessageID]);
 
   return (
     <article className="mail-reader">
@@ -551,22 +629,39 @@ export function ConversationReader({
           <ThreadDraftCards userID={userID} threadID={threadID} inlineHostID={threadID} drafts={drafts} />
 
           <ol ref={listRef} className="mail-conversation" aria-label="Messages, newest first">
-            {messages.map((m, index) => (
-              <li key={m.id}>
-                <ConversationMessage
-                  userID={userID}
-                  threadID={threadID}
-                  message={m}
-                  focused={focusedMessage?.id === m.id}
-                  open={!!openIDs[m.id]}
-                  onToggle={(open) => {
-                    if (open) setActiveMessageID(m.id);
-                    setOpenIDs((prev) => (prev[m.id] === open ? prev : { ...prev, [m.id]: open }));
-                  }}
-                />
-                {index === replyIndex && <InlineReply userID={userID} threadID={threadID} />}
-              </li>
-            ))}
+            {messages.map((m, index) => {
+              const folderRole = folderRolesByID.get(m.folder_id);
+              const canFollowUp = isSentMessageEligibleForFollowUp({
+                isDraft: m.is_draft,
+                isSent: m.is_sent,
+                folderRole,
+              });
+              const messageFollowUp =
+                canFollowUp && activeFollowUp && followUpOwnerID === m.id ? activeFollowUp : null;
+              return (
+                <li key={m.id}>
+                  <ConversationMessage
+                    userID={userID}
+                    threadID={threadID}
+                    message={m}
+                    showSentStyling={Boolean(m.is_sent) && (messages.length >= 2 || !inSentView)}
+                    canFollowUp={canFollowUp}
+                    followUp={messageFollowUp}
+                    zone={zone}
+                    followUpShortcut={followUpShortcut}
+                    followUpControlRef={followUpTargetMessageID === m.id ? attachInnerFollowUpRef : undefined}
+                    focused={focusedMessage?.id === m.id}
+                    open={!!openIDs[m.id]}
+                    onToggle={(open) => {
+                      if (Boolean(openIDs[m.id]) === open) return;
+                      if (open) setActiveMessageID(m.id);
+                      setOpenIDs((prev) => (prev[m.id] === open ? prev : { ...prev, [m.id]: open }));
+                    }}
+                  />
+                  {index === replyIndex && <InlineReply userID={userID} threadID={threadID} />}
+                </li>
+              );
+            })}
           </ol>
         </div>
       )}
@@ -578,6 +673,12 @@ function ConversationMessage({
   userID,
   threadID,
   message,
+  showSentStyling,
+  canFollowUp,
+  followUp,
+  zone,
+  followUpShortcut,
+  followUpControlRef,
   focused,
   open,
   onToggle,
@@ -585,6 +686,12 @@ function ConversationMessage({
   userID: string;
   threadID: string;
   message: MailConversationMessage;
+  showSentStyling: boolean;
+  canFollowUp: boolean;
+  followUp: MailActiveFollowUp | null;
+  zone: string;
+  followUpShortcut?: string;
+  followUpControlRef?: (handle: FollowUpControlHandle | null) => void;
   focused?: boolean;
   open: boolean;
   onToggle: (open: boolean) => void;
@@ -596,6 +703,7 @@ function ConversationMessage({
       className="mail-conversation-message"
       data-message-id={message.id}
       data-unread={message.is_read ? 'false' : 'true'}
+      data-sent={showSentStyling ? 'true' : undefined}
       data-focused-message={focused ? 'true' : undefined}
       open={open}
       onToggle={(event) => onToggle(event.currentTarget.open)}
@@ -610,6 +718,19 @@ function ConversationMessage({
             <strong>{formatAddressDisplay(message.from)}</strong>
             {message.from?.name?.trim() && message.from.address && (
               <SenderAddress address={message.from.address} />
+            )}
+            {showSentStyling && (
+              <span className="mail-sent-pill" data-testid="mail-sent-pill">
+                Sent
+              </span>
+            )}
+            {!open && followUp && (
+              <span
+                className="mail-follow-up-summary-pill"
+                data-status={followUp.status}
+              >
+                {followUp.status === 'due' ? 'Follow-up due' : 'Follow-up'}
+              </span>
             )}
           </span>
           {!open && message.snippet && <span className="mail-conversation-snippet">{message.snippet}</span>}
@@ -627,6 +748,11 @@ function ConversationMessage({
         <ConversationMessageBody
           userID={userID}
           messageID={message.id}
+          canFollowUp={canFollowUp}
+          followUp={followUp}
+          zone={zone}
+          followUpShortcut={followUpShortcut}
+          followUpControlRef={followUpControlRef}
           replies={<MessageReplyButtons userID={userID} threadID={threadID} message={message} />}
         />
       )}
@@ -635,7 +761,25 @@ function ConversationMessage({
 }
 
 /** A message's recipients, body and attachments, loaded once the User opens it. */
-function ConversationMessageBody({ userID, messageID, replies }: { userID: string; messageID: string; replies: ReactNode }) {
+function ConversationMessageBody({
+  userID,
+  messageID,
+  canFollowUp,
+  followUp,
+  zone,
+  followUpShortcut,
+  followUpControlRef,
+  replies,
+}: {
+  userID: string;
+  messageID: string;
+  canFollowUp: boolean;
+  followUp: MailActiveFollowUp | null;
+  zone: string;
+  followUpShortcut?: string;
+  followUpControlRef?: (handle: FollowUpControlHandle | null) => void;
+  replies: ReactNode;
+}) {
   const query = useMailMessage(userID, messageID);
   const addMailToCalendar = useAddMailToCalendar();
   const message = query.data;
@@ -656,8 +800,22 @@ function ConversationMessageBody({ userID, messageID, replies }: { userID: strin
   return (
     <div className="mail-conversation-content">
       <div className="mail-message-card-head">
-        <MessageRecipients userID={userID} message={message} />
+        <MessageRecipients
+          userID={userID}
+          message={message}
+          trailing={<MailUnsubscribeControl userID={userID} message={message} />}
+        />
         <div className="mail-message-head-actions">
+          {canFollowUp && (
+            <MailFollowUpControl
+              ref={followUpControlRef}
+              userID={userID}
+              messageID={message.id}
+              followUp={followUp}
+              zone={zone}
+              shortcut={followUpShortcut}
+            />
+          )}
           <AddToTasksMenu
             userID={userID}
             target={{ kind: 'email', id: message.id, title: message.subject || '(No subject)' }}
@@ -676,6 +834,7 @@ function ConversationMessageBody({ userID, messageID, replies }: { userID: strin
         </div>
       </div>
       <MailInvitation userID={userID} messageID={message.id} />
+      <MailUnsubscribedBanner userID={userID} message={message} />
 
       {message.has_html ? (
         <MailHTMLBody userID={userID} messageID={message.id} subject={message.subject} textBody={message.text_body} />

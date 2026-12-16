@@ -1,7 +1,15 @@
 package app_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
 	"maps"
 	"net/http"
 	"slices"
@@ -10,6 +18,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
+	vpxwebp "github.com/gen2brain/vpx/webp"
 
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mail/fakemail"
@@ -364,18 +373,82 @@ func TestMailDraftsSyncRetryLeavesOneCopyHTTP(t *testing.T) {
 	assertDraftsView(t, f.isolationFixture, f.aliceCookie, "draft", d.ID)
 }
 
-// TestMailDraftsOpenRemoteDraftWithAttachmentHTTP refuses to open a draft
-// whose attachments Outpost cannot keep, and leaves the provider's copy alone.
+func encodeTestRasterImages(t *testing.T) (pngData, jpgData, gifData, webpData []byte) {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 80, 60))
+	for y := range 60 {
+		for x := range 80 {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x * 3), G: uint8(y * 4), B: 180, A: 255})
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	pngData = append([]byte(nil), b.Bytes()...)
+
+	b.Reset()
+	if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	jpgData = append([]byte(nil), b.Bytes()...)
+
+	b.Reset()
+	pal := color.Palette{color.Black, color.White}
+	g := &gif.GIF{
+		Image: []*image.Paletted{
+			image.NewPaletted(image.Rect(0, 0, 40, 30), pal),
+			image.NewPaletted(image.Rect(0, 0, 40, 30), pal),
+		},
+		Delay: []int{10, 10},
+	}
+	if err := gif.EncodeAll(&b, g); err != nil {
+		t.Fatalf("gif.EncodeAll: %v", err)
+	}
+	gifData = append([]byte(nil), b.Bytes()...)
+
+	b.Reset()
+	if err := vpxwebp.Encode(&b, img, vpxwebp.EncodeOptions{Quality: 85, Method: 1, Threads: 1}); err != nil {
+		t.Fatalf("webp.Encode: %v", err)
+	}
+	webpData = append([]byte(nil), b.Bytes()...)
+	return pngData, jpgData, gifData, webpData
+}
+
+// TestMailDraftsOpenRemoteDraftWithAttachmentHTTP imports both bundled cid:
+// raster inline images (PNG, JPEG, GIF, WebP) and regular file attachments from
+// a remote IMAP draft, rewriting matched cid: <img src> to Outpost draft URLs,
+// preserving alt and custom pixel widths, and dropping external URLs, data:
+// SVGs, and unknown or non-raster cid: parts.
 func TestMailDraftsOpenRemoteDraftWithAttachmentHTTP(t *testing.T) {
 	t.Parallel()
 	f := newDraftsSyncFixture(t, fakemail.Options{})
+	pngData, jpgData, gifData, webpData := encodeTestRasterImages(t)
+
+	htmlBody := `<p>Route details:</p>` +
+		`<img src="cid:png1@example.test" alt="Trail map" width="375">` +
+		`<img src="cid:jpg1@example.test" alt="Camp" style="display:block; width: 512px; max-width: 100%">` +
+		`<img src="cid:gif1@example.test" alt="Wave" width="50%">` +
+		`<img src="cid:webp1@example.test" alt="Gear" width="99999">` +
+		`<img src="https://tracker.example.test/px.png" alt="tracker">` +
+		`<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="data-svg">` +
+		`<img src="cid:svg1@example.test" alt="cid-svg">` +
+		`<img src="cid:missing@example.test" alt="missing">`
 
 	raw := "From: Alice <alice@example.test>\r\nTo: Dan <dan@example.test>\r\nSubject: Route map\r\n" +
 		"Date: Mon, 30 Nov 2026 09:00:00 +0000\r\nMessage-ID: <phone-draft-2@example.test>\r\n" +
-		"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n" +
-		"--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nMap attached\r\n" +
-		"--b1\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=map.pdf\r\n" +
-		"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b1--\r\n"
+		"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=mix1\r\n\r\n" +
+		"--mix1\r\nContent-Type: multipart/related; boundary=rel1; type=\"text/html\"\r\n\r\n" +
+		"--rel1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + htmlBody + "\r\n" +
+		"--rel1\r\nContent-Type: image/png; name=\"trail.png\"\r\nContent-Disposition: inline; filename=\"trail.png\"\r\nContent-ID: <png1@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(pngData) + "\r\n" +
+		"--rel1\r\nContent-Type: image/jpeg; name=\"camp.jpg\"\r\nContent-Disposition: inline; filename=\"camp.jpg\"\r\nContent-ID: <jpg1@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(jpgData) + "\r\n" +
+		"--rel1\r\nContent-Type: image/gif; name=\"wave.gif\"\r\nContent-Disposition: inline; filename=\"wave.gif\"\r\nContent-ID: <gif1@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(gifData) + "\r\n" +
+		"--rel1\r\nContent-Type: image/webp; name=\"gear.webp\"\r\nContent-Disposition: inline; filename=\"gear.webp\"\r\nContent-ID: <webp1@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(webpData) + "\r\n" +
+		"--rel1\r\nContent-Type: image/svg+xml; name=\"bad.svg\"\r\nContent-Disposition: inline; filename=\"bad.svg\"\r\nContent-ID: <svg1@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte("<svg onload=alert(1)></svg>")) + "\r\n" +
+		"--rel1--\r\n" +
+		"--mix1\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=map.pdf\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n" +
+		"--mix1\r\nContent-Type: text/csv; name=\"waypoints.csv\"\r\nContent-Disposition: inline; filename=\"waypoints.csv\"\r\n\r\nlat,lon\r\n1,2\r\n--mix1--\r\n"
 	if _, err := f.box.Deliver("Drafts", []byte(raw), fakemail.WithFlags(imap.FlagDraft, imap.FlagSeen)); err != nil {
 		t.Fatal(err)
 	}
@@ -383,12 +456,113 @@ func TestMailDraftsOpenRemoteDraftWithAttachmentHTTP(t *testing.T) {
 	item := assertDraftsView(t, f.isolationFixture, f.aliceCookie, "message", "")
 
 	resp, body := doJSONReq(t, f.ti, http.MethodPost, mailMessagesPath+"/"+item.ID+"/draft", nil, f.aliceCookie, f.headers())
-	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "validation_failed")
-	if !strings.Contains(string(body), "attachments") {
-		t.Fatalf("refusal does not mention attachments: %s", body)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	d := decodeIsolation[mail.MailDraftResource](t, body)
+
+	if len(d.Attachments) != 6 {
+		t.Fatalf("imported attachments count = %d (%+v), want 6 (4 raster inline + map.pdf + inline waypoints.csv)", len(d.Attachments), d.Attachments)
 	}
-	assertDraftsView(t, f.isolationFixture, f.aliceCookie, "message", item.ID)
-	f.assertOneRemoteDraft(t, "phone-draft-2@example.test", "map.pdf")
+	byName := map[string]mail.MailDraftAttachment{}
+	for _, a := range d.Attachments {
+		byName[a.Filename] = a
+	}
+	if a := byName["waypoints.csv"]; a.Inline || a.ContentType != "text/csv" || a.SizeBytes == 0 {
+		t.Fatalf("waypoints.csv = %+v, want regular text/csv attachment", a)
+	}
+	if a := byName["trail.png"]; !a.Inline || a.Width != 80 || a.Height != 60 || a.Animated {
+		t.Fatalf("trail.png = %+v, want inline 80x60 static", a)
+	}
+	if a := byName["camp.jpg"]; !a.Inline || a.Width != 80 || a.Height != 60 || a.Animated {
+		t.Fatalf("camp.jpg = %+v, want inline 80x60 static", a)
+	}
+	if a := byName["wave.gif"]; !a.Inline || a.Width != 40 || a.Height != 30 || !a.Animated {
+		t.Fatalf("wave.gif = %+v, want inline 40x30 animated", a)
+	}
+	if a := byName["gear.webp"]; !a.Inline || a.Width != 80 || a.Height != 60 || a.Animated {
+		t.Fatalf("gear.webp = %+v, want inline 80x60 static", a)
+	}
+	if a := byName["map.pdf"]; a.Inline || a.ContentType != "application/pdf" || a.SizeBytes != 9 {
+		t.Fatalf("map.pdf = %+v, want regular PDF attachment", a)
+	}
+
+	// Verify matched cid: rewritten to Outpost URLs with preserved alt and custom widths.
+	for _, want := range []string{
+		`src="` + byName["trail.png"].ContentURL + `" alt="Trail map" width="375"/>`,
+		`src="` + byName["camp.jpg"].ContentURL + `" alt="Camp" width="512"/>`,
+		`src="` + byName["wave.gif"].ContentURL + `" alt="Wave"/>`,
+		`src="` + byName["gear.webp"].ContentURL + `" alt="Gear"/>`,
+	} {
+		if !strings.Contains(d.BodyHTML, want) {
+			t.Errorf("imported body_html missing %q:\n%s", want, d.BodyHTML)
+		}
+	}
+	// Verify external URLs, data: SVGs, non-raster cid: SVGs, and unknown cid: dropped.
+	for _, forbid := range []string{"tracker.example.test", "data:image/svg", "svg1@example.test", "missing@example.test", "bad.svg", `width="50%"`, `width="99999"`} {
+		if strings.Contains(d.BodyHTML, forbid) {
+			t.Errorf("imported body_html leaked %q:\n%s", forbid, d.BodyHTML)
+		}
+	}
+	// Verify the imported bytes are downloadable from their Outpost draft URLs.
+	getResp, gotPDF := doJSONReq(t, f.ti, http.MethodGet, byName["map.pdf"].ContentURL, nil, f.aliceCookie, nil)
+	if getResp.StatusCode != http.StatusOK || string(gotPDF) != "%PDF-1.4\n" {
+		t.Fatalf("GET imported map.pdf = (%d, %q)", getResp.StatusCode, gotPDF)
+	}
+	assertDraftsView(t, f.isolationFixture, f.aliceCookie, "draft", d.ID)
+}
+
+// TestMailDraftsOpenRemoteDraftEnforcesUploadAndCountCapsHTTP verifies that
+// importing a remote IMAP draft enforces per-file upload limits (413) and the
+// 100-attachment count limit (422) with clear errors, leaving the remote draft
+// intact.
+func TestMailDraftsOpenRemoteDraftEnforcesUploadAndCountCapsHTTP(t *testing.T) {
+	t.Parallel()
+	f := newComposeFixtureWith(t, fakemail.Options{}, nil,
+		testutil.WithEnv(map[string]string{"OUTPOST_DRIVE_MAX_SIMPLE_UPLOAD_BYTES": "2048"}))
+	if err := f.box.CreateMailbox("Drafts", imap.MailboxAttrDrafts); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single attachment exceeding the 2048-byte per-file upload limit -> 413 payload_too_large.
+	oversized := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("X"), 3000))
+	rawBig := "From: Alice <alice@example.test>\r\nSubject: Too big\r\n" +
+		"Date: Mon, 30 Nov 2026 09:00:00 +0000\r\nMessage-ID: <remote-big@example.test>\r\n" +
+		"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n" +
+		"--b1\r\nContent-Type: text/plain\r\n\r\nBody\r\n" +
+		"--b1\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"huge.bin\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" + oversized + "\r\n--b1--\r\n"
+	if _, err := f.box.Deliver("Drafts", []byte(rawBig), fakemail.WithFlags(imap.FlagDraft, imap.FlagSeen)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 101 attachments exceeding the 100-file draft limit -> 422 validation_failed.
+	var many strings.Builder
+	many.WriteString("From: Alice <alice@example.test>\r\nSubject: Too many\r\n" +
+		"Date: Mon, 30 Nov 2026 09:01:00 +0000\r\nMessage-ID: <remote-many@example.test>\r\n" +
+		"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b2\r\n\r\n" +
+		"--b2\r\nContent-Type: text/plain\r\n\r\nBody\r\n")
+	for i := range 101 {
+		fmt.Fprintf(&many, "--b2\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"f%d.txt\"\r\n\r\nhi\r\n", i)
+	}
+	many.WriteString("--b2--\r\n")
+	if _, err := f.box.Deliver("Drafts", []byte(many.String()), fakemail.WithFlags(imap.FlagDraft, imap.FlagSeen)); err != nil {
+		t.Fatal(err)
+	}
+
+	triggerMailSyncAndWaitSSE(t, f.isolationFixture, f.stream, f.aliceCookie, f.account.ID, "succeeded")
+	page := draftsViewHTTP(t, f.isolationFixture, f.aliceCookie)
+	bySubj := map[string]mail.MailDraftsViewItem{}
+	for _, it := range page.Items {
+		bySubj[it.Subject] = it
+	}
+
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, mailMessagesPath+"/"+bySubj["Too big"].ID+"/draft", nil, f.aliceCookie, f.headers())
+	assertAccountStatus(t, resp, body, http.StatusRequestEntityTooLarge, "payload_too_large")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, mailMessagesPath+"/"+bySubj["Too many"].ID+"/draft", nil, f.aliceCookie, f.headers())
+	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "validation_failed")
+	if !strings.Contains(string(body), "100") {
+		t.Fatalf("count cap error does not mention 100-file limit: %s", body)
+	}
 }
 
 // TestMailDraftsCleanupKeepsOtherDeletedMailHTTP removes a discarded draft on

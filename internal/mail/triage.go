@@ -73,12 +73,15 @@ func folderRoleTitle(role string) string {
 
 // MessageActionParams names what to act on and how.
 type MessageActionParams struct {
-	Action              string
-	MessageIDs          []string
-	ConversationIDs     []string
-	FolderID            string
-	View                string
-	DestinationFolderID string
+	Action               string
+	MessageIDs           []string
+	ConversationIDs      []string
+	FolderID             string
+	View                 string
+	DestinationFolderID  string
+	IsUndo               bool
+	RevertMoveHistoryIDs []int64
+	SkipMoveHistory      bool
 }
 
 // MailMessageActionResult lists the messages an action changed.
@@ -89,10 +92,11 @@ type MailMessageActionResult struct {
 
 // MovedMessage records where a moved message was before the move.
 type MovedMessage struct {
-	MessageID    string `json:"message_id" doc:"The stored message (msg_...) that moved. It keeps this ID in its new folder."`
-	FromFolderID string `json:"from_folder_id" doc:"The folder (mfld_...) the message was in before the move."`
-	WasUnread    bool   `json:"was_unread" doc:"The message was unread before the move."`
-	WasFlagged   bool   `json:"was_flagged,omitempty" doc:"The message was flagged before the move."`
+	MessageID     string `json:"message_id" doc:"The stored message (msg_...) that moved. It keeps this ID in its new folder."`
+	FromFolderID  string `json:"from_folder_id" doc:"The folder (mfld_...) the message was in before the move."`
+	WasUnread     bool   `json:"was_unread" doc:"The message was unread before the move."`
+	WasFlagged    bool   `json:"was_flagged,omitempty" doc:"The message was flagged before the move."`
+	MoveHistoryID int64  `json:"move_history_id,omitempty" doc:"Recorded mail_move_history entry ID when this move was recorded as a manual move, passed back on Undo."`
 }
 
 // triageScope is the folder or unified view the User is looking at.
@@ -215,6 +219,22 @@ type triageRun struct {
 	// unseen names messages a move brings back unread, so the move job
 	// clears their read flag on the server too.
 	unseen map[string]bool
+	// enabledViewRules caches workspace enabled rules across messages in a batch.
+	enabledViewRulesLoaded bool
+	enabledViewRules       []MailRuleResource
+}
+
+func (r *triageRun) classifyMessageViews(ctx context.Context, msg sqlcgen.MailMessage, folderRole string) error {
+	if !r.enabledViewRulesLoaded {
+		rules, err := loadEnabledRulesForViewsTx(ctx, r.q, r.ws)
+		if err != nil {
+			return err
+		}
+		r.enabledViewRules = rules
+		r.enabledViewRulesLoaded = true
+	}
+	_, err := r.s.classifyAndSyncMessageViewsWithRulesTx(ctx, r.q, r.ws, msg, folderRole, r.enabledViewRules, r.nowStr)
+	return err
 }
 
 // ActOnMessages applies an action locally at once, records the change and
@@ -282,12 +302,13 @@ func (s *Service) ActOnMessages(ctx context.Context, workspaceID, userID string,
 }
 
 // noteMove remembers where a message was before this run moved it.
-func (r *triageRun) noteMove(m sqlcgen.MailMessage) {
+func (r *triageRun) noteMove(m sqlcgen.MailMessage, historyID int64) {
 	r.moved = append(r.moved, MovedMessage{
-		MessageID:    m.ID,
-		FromFolderID: m.FolderID,
-		WasUnread:    m.IsRead == 0,
-		WasFlagged:   m.IsFlagged != 0,
+		MessageID:     m.ID,
+		FromFolderID:  m.FolderID,
+		WasUnread:     m.IsRead == 0,
+		WasFlagged:    m.IsFlagged != 0,
+		MoveHistoryID: historyID,
 	})
 }
 
@@ -499,6 +520,11 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 	groups := map[string]*moveJobPayload{}
 	var order []string
 	var movedThreads []string
+	var trashedMsgIDs []string
+	var trashedThreadIDs []string
+	wantRecordHistory := p.Action == ActionMove && !p.IsUndo && !p.SkipMoveHistory
+	historyAccounts := map[string]bool{}
+	var undoneMessages []sqlcgen.MailMessage
 	for _, row := range rows {
 		m := row.m
 		if !row.explicit && !sc.holds(m, row.role) {
@@ -521,12 +547,28 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 			return ErrMessageMoving
 		}
 		markRead, clearFlag := filingFlagChanges(p.Action, dest.Role, prefs)
+		recordThisMove := wantRecordHistory && isRecordableMoveDestRole(dest.Role)
 		if local, err := r.localAccount(ctx, m.MailAccountID); err != nil || local != nil {
+			var moved bool
 			if err == nil {
-				err = r.moveLocal(ctx, m, dest, markRead, clearFlag)
+				moved, err = r.moveLocal(ctx, m, dest, markRead, clearFlag, recordThisMove)
 			}
 			if err != nil {
 				return err
+			}
+			if moved {
+				if recordThisMove {
+					historyAccounts[m.MailAccountID] = true
+				}
+				if p.IsUndo {
+					undoneMessages = append(undoneMessages, m)
+				}
+				if dest.Role == RoleTrash {
+					trashedMsgIDs = append(trashedMsgIDs, m.ID)
+					if m.ThreadID != "" {
+						trashedThreadIDs = append(trashedThreadIDs, m.ThreadID)
+					}
+				}
 			}
 			if m.ThreadID != "" {
 				movedThreads = append(movedThreads, m.ThreadID)
@@ -555,10 +597,34 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 		if n == 0 {
 			continue
 		}
+		if !isRuleViewExcludedFolderRole(dest.Role) && m.IsDraft == 0 {
+			movedMsg := m
+			movedMsg.FolderID = dest.ID
+			if err := r.classifyMessageViews(ctx, movedMsg, dest.Role); err != nil {
+				return err
+			}
+		}
 		if m.ThreadID != "" {
 			movedThreads = append(movedThreads, m.ThreadID)
 		}
-		r.noteMove(m)
+		if dest.Role == RoleTrash {
+			trashedMsgIDs = append(trashedMsgIDs, m.ID)
+			if m.ThreadID != "" {
+				trashedThreadIDs = append(trashedThreadIDs, m.ThreadID)
+			}
+		}
+		var historyID int64
+		if recordThisMove {
+			historyID, err = recordManualMoveHistoryTx(ctx, r.q, r.ws, m, dest.ID, r.nowStr)
+			if err != nil {
+				return err
+			}
+			historyAccounts[m.MailAccountID] = true
+		}
+		if p.IsUndo {
+			undoneMessages = append(undoneMessages, m)
+		}
+		r.noteMove(m, historyID)
 		version, err := r.applyMoveLocalFlags(ctx, m, markRead, clearFlag)
 		if err != nil {
 			return err
@@ -585,14 +651,36 @@ func (r *triageRun) move(ctx context.Context, p MessageActionParams, rows []tria
 			Unflag:          clearFlag,
 			WasFlagged:      m.IsFlagged != 0,
 			Unseen:          r.unseen[m.ID],
+			MoveHistoryID:   historyID,
 		})
 		r.touch(m.MailAccountID, m.FolderID, dest.ID)
 		if err := r.record(ctx, m.ID, dest.ID, version, wsync.OpUpsert); err != nil {
 			return err
 		}
 	}
+	if p.IsUndo && len(undoneMessages) > 0 {
+		if err := revertMoveHistoryTx(ctx, r.q, r.ws, undoneMessages, p.RevertMoveHistoryIDs); err != nil {
+			return err
+		}
+	}
+	for _, acctID := range sortedKeys(historyAccounts) {
+		if err := pruneMoveHistoryForAccountTx(ctx, r.q, r.ws, acctID, r.s.clock.Now().UTC()); err != nil {
+			return err
+		}
+	}
 	for _, key := range order {
 		if err := r.s.enqueueMoveTx(ctx, r.q, r.ws, KindMoveMessages, groups[key]); err != nil {
+			return err
+		}
+	}
+	if len(trashedMsgIDs) > 0 || len(trashedThreadIDs) > 0 {
+		var explicitConvIDs []string
+		for _, tid := range trashedThreadIDs {
+			if slices.Contains(p.ConversationIDs, tid) {
+				explicitConvIDs = append(explicitConvIDs, tid)
+			}
+		}
+		if err := r.s.cancelFollowUpsForTrashedOrDeletedTx(ctx, r.q, r.ws, trashedMsgIDs, explicitConvIDs, trashedThreadIDs, r.nowStr); err != nil {
 			return err
 		}
 	}
@@ -666,6 +754,8 @@ func (r *triageRun) delete(ctx context.Context, rows []triageRow, sc triageScope
 	}
 	groups := map[string]*deleteJobPayload{}
 	var order []string
+	var deletedMsgIDs []string
+	var deletedThreadIDs []string
 	for _, row := range rows {
 		m := row.m
 		if !hiddenRole(row.role) {
@@ -682,6 +772,10 @@ func (r *triageRun) delete(ctx context.Context, rows []triageRow, sc triageScope
 		}
 		if err := r.q.DeleteMailMessageByID(ctx, sqlcgen.DeleteMailMessageByIDParams{WorkspaceID: r.ws, ID: m.ID}); err != nil {
 			return err
+		}
+		deletedMsgIDs = append(deletedMsgIDs, m.ID)
+		if m.ThreadID != "" {
+			deletedThreadIDs = append(deletedThreadIDs, m.ThreadID)
 		}
 		if local, err := r.localAccount(ctx, m.MailAccountID); err != nil {
 			return err
@@ -705,6 +799,11 @@ func (r *triageRun) delete(ctx context.Context, rows []triageRow, sc triageScope
 		g.Items = append(g.Items, deleteJobItem{MessageID: m.ID, UID: m.Uid})
 		r.touch(m.MailAccountID, m.FolderID)
 		if err := r.record(ctx, m.ID, m.FolderID, 0, wsync.OpDelete); err != nil {
+			return err
+		}
+	}
+	if len(deletedMsgIDs) > 0 || len(deletedThreadIDs) > 0 {
+		if err := r.s.cancelFollowUpsForTrashedOrDeletedTx(ctx, r.q, r.ws, deletedMsgIDs, nil, deletedThreadIDs, r.nowStr); err != nil {
 			return err
 		}
 	}
@@ -1122,6 +1221,7 @@ func (s *Service) publishTouchedCounts(ctx context.Context, ws string, touched m
 	if s.sse == nil {
 		return
 	}
+	viewCounts, _ := s.listViewCounts(ctx, ws)
 	for accountID, set := range touched {
 		var counts []sse.MailFolderCounts
 		for _, folderID := range sortedKeys(set) {
@@ -1132,7 +1232,11 @@ func (s *Service) publishTouchedCounts(ctx context.Context, ws string, touched m
 			counts = append(counts, sse.MailFolderCounts{FolderID: f.ID, UnreadCount: f.UnreadCount, TotalCount: f.TotalCount})
 		}
 		if len(counts) > 0 {
-			s.sse.PublishMailCountsUpdated(ws, sse.MailCountsUpdatedEvent{AccountID: accountID, Folders: counts})
+			s.sse.PublishMailCountsUpdated(ws, sse.MailCountsUpdatedEvent{
+				AccountID: accountID,
+				Folders:   counts,
+				Views:     viewCounts,
+			})
 		}
 	}
 }
@@ -1361,6 +1465,13 @@ func (r *triageRun) applyRuleActions(ctx context.Context, specs []ruleMessageAct
 					results[i] = ruleMessageApplyResult{Skipped: true}
 					continue
 				}
+				if m.IsDraft == 0 && !isRuleViewExcludedFolderRole(dest.Role) {
+					movedRow := m
+					movedRow.FolderID = dest.ID
+					if verr := r.classifyMessageViews(ctx, movedRow, dest.Role); verr != nil {
+						return nil, verr
+					}
+				}
 				version := m.Version + 1
 				if needRead || needStar {
 					updated, err := r.applyRuleLocalFlags(ctx, m, wantRead, wantFlagged)
@@ -1413,6 +1524,13 @@ func (r *triageRun) applyRuleActions(ctx context.Context, specs []ruleMessageAct
 			if n == 0 {
 				results[i] = ruleMessageApplyResult{Skipped: true}
 				continue
+			}
+			if m.IsDraft == 0 && !isRuleViewExcludedFolderRole(dest.Role) {
+				movedRow := m
+				movedRow.FolderID = dest.ID
+				if verr := r.classifyMessageViews(ctx, movedRow, dest.Role); verr != nil {
+					return nil, verr
+				}
 			}
 			version := m.Version + 1
 			if needRead || needStar {

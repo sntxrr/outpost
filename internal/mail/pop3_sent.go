@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -46,9 +47,13 @@ func (s *Service) saveLocalSentCopy(ctx context.Context, acct sqlcgen.GetMailAcc
 				return err
 			}
 		}
-		if _, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, sent, localMessage{
+		savedMsg, _, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, sent, localMessage{
 			raw: row.RawMessage, blob: meta, isRead: true, receivedAt: s.clock.Now(),
-		}); err != nil {
+		})
+		if err != nil {
+			return err
+		}
+		if err := s.linkSentFollowUpsTx(ctx, q, acct.WorkspaceID, acct.ID, []string{savedMsg.ID}, db.FormatTime(s.clock.Now().UTC())); err != nil {
 			return err
 		}
 		change, err = wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{

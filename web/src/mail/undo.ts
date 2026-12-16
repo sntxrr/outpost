@@ -5,6 +5,7 @@ import type { components } from '../api/schema';
 import type { ToastTitleParts } from '../components/ui/toast';
 import { mailFoldersKey } from './api';
 import { rowNoun, type ListRow, type UndoPoint } from './mail-list-rows';
+import { clearCachedMoveSuggestions } from './move-suggestions-api';
 import type { MailMessageAction } from './triage-api';
 
 /** A message an action moved, and where it was before. */
@@ -33,9 +34,9 @@ export function stillUndoable(token: number, moved: MovedMessage[]): MovedMessag
 /** The most IDs one request takes (the API's maxItems). */
 const MAX_IDS = 500;
 
-function batches(ids: string[]): string[][] {
-  const out: string[][] = [];
-  for (let start = 0; start < ids.length; start += MAX_IDS) out.push(ids.slice(start, start + MAX_IDS));
+function batches<T>(items: T[]): T[][] {
+  const out: T[][] = [];
+  for (let start = 0; start < items.length; start += MAX_IDS) out.push(items.slice(start, start + MAX_IDS));
   return out;
 }
 
@@ -76,13 +77,22 @@ export async function undoMoves(queryClient: QueryClient, userID: string, moved:
         ));
       }
     }
-    const byFolder = new Map<string, string[]>();
-    for (const m of moved) byFolder.set(m.from_folder_id, [...(byFolder.get(m.from_folder_id) ?? []), m.message_id]);
-    for (const [folderID, folderIDs] of byFolder) {
-      for (const batch of batches(folderIDs)) {
+    const byFolder = new Map<string, MovedMessage[]>();
+    for (const m of moved) byFolder.set(m.from_folder_id, [...(byFolder.get(m.from_folder_id) ?? []), m]);
+    for (const [folderID, folderMoved] of byFolder) {
+      for (const batch of batches(folderMoved)) {
+        const revertIDs = batch
+          .map((m) => m.move_history_id)
+          .filter((historyID): historyID is number => typeof historyID === 'number' && historyID > 0);
         await whenMoveSettles(async () => requireData(
           await apiClient.POST('/api/v1/mail/messages/actions', {
-            body: { action: 'move', message_ids: batch, destination_folder_id: folderID },
+            body: {
+              action: 'move',
+              message_ids: batch.map((m) => m.message_id),
+              destination_folder_id: folderID,
+              is_undo: true,
+              ...(revertIDs.length > 0 ? { revert_move_history_ids: revertIDs } : {}),
+            },
           }),
         ));
       }
@@ -96,10 +106,11 @@ export async function undoMoves(queryClient: QueryClient, userID: string, moved:
       requireData(await apiClient.POST('/api/v1/mail/messages/actions', { body: { action: 'flag', message_ids: batch } }));
     }
   } finally {
-    for (const kind of ['conversations', 'conversation', 'messages', 'message', 'search', 'snooze-counts']) {
+    for (const kind of ['conversations', 'conversation', 'messages', 'message', 'search', 'snooze-counts', 'views']) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, kind] });
     }
     void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
+    clearCachedMoveSuggestions(queryClient, userID);
   }
 }
 

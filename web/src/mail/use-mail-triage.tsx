@@ -3,7 +3,7 @@ import { useMemo, useRef, useState, type DragEvent } from 'react';
 import type { SelectionController } from '../components/selection';
 import { closeToast, showToast } from '../components/ui/toast';
 import type { MailFolder, MailMessageDetail } from './api';
-import { MAIL_ROWS_DRAG_TYPE } from './folder-manage';
+import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import {
   resolveDraggedMailRows,
@@ -20,6 +20,16 @@ import { availableActions } from './triage';
 import { movingActions, useMailAction, type MailMessageAction } from './triage-api';
 import { claimMoves, formatMailMoveToast, restoreUndoPoint, stillUndoable, undoMoves, type MailMoveToast, type MovedMessage } from './undo';
 import type { MailSelection } from './unified-nav';
+import {
+  isFolderRoleEligibleForMailViews,
+  MailViewOverridePartialError,
+  useApplyMailViewOverride,
+  useUndoMailViewOverride,
+  type MailPurchaseSenderFeedbackPreviousState,
+  type MailViewOverrideAction,
+  type MailViewOverridePreviousState,
+  type MailViewResource,
+} from './views-api';
 
 export interface ConfirmDeleteState {
   rows: ListRow[];
@@ -66,18 +76,24 @@ export function useMailTriage({
   shortcutBindings,
 }: UseMailTriageOptions) {
   // Triage: shared selection controller, the actions this folder or view offers, and the action runner.
-  const actionScopeRole = searchActive || selection.kind === 'scheduled'
-    ? undefined
-    : selection.kind === 'folder'
-      ? (selectedFolderRole ?? '')
-      : selection.id === 'all_inboxes'
-        ? 'inbox'
-        : selection.id === 'drafts' || selection.id === 'sent' || selection.id === 'snoozed'
-          ? selection.id
-          : undefined;
+  const actionScopeRole =
+    searchActive ||
+    selection.kind === 'scheduled' ||
+    selection.kind === 'follow_ups' ||
+    selection.kind === 'mail_view'
+      ? undefined
+      : selection.kind === 'folder'
+        ? (selectedFolderRole ?? '')
+        : selection.id === 'all_inboxes'
+          ? 'inbox'
+          : selection.id === 'drafts' || selection.id === 'sent' || selection.id === 'snoozed'
+            ? selection.id
+            : undefined;
   const actions = useMemo(() => availableActions(actionScopeRole), [actionScopeRole]);
 
   const mailAction = useMailAction(userID);
+  const applyViewOverride = useApplyMailViewOverride(userID);
+  const undoViewOverride = useUndoMailViewOverride(userID);
   const queryClient = useQueryClient();
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
   // The list on screen now, so an Undo that comes later restores the selection
@@ -85,6 +101,7 @@ export function useMailTriage({
   const scopeKeyRef = useRef(selectionScopeKey);
   scopeKeyRef.current = selectionScopeKey;
   const [moveRows, setMoveRows] = useState<ListRow[] | null>(null);
+  const [viewsPickerRows, setViewsPickerRows] = useState<ListRow[] | null>(null);
   const [snoozeRows, setSnoozeRows] = useState<ListRow[] | null>(null);
   const [dragRows, setDragRows] = useState<ListRow[] | null>(null);
   const dragRowsRef = useRef<ListRow[] | null>(null);
@@ -272,11 +289,17 @@ export function useMailTriage({
     }
     const ids = rows.map((row) => row.id);
     const before = undoPoint(ids);
+    const destination = action === 'move' ? folders.find((f) => f.id === destinationFolderID) : undefined;
+    const movesToTrashOrSpam = destination?.role === 'trash' || destination?.role === 'spam';
     const staysInMixedList =
       !searchActive &&
-      selection.kind === 'unified' &&
-      (selection.id === 'all_mail' || selection.id === 'flagged') &&
-      action === 'move_to_inbox';
+      ((selection.kind === 'unified' &&
+        (selection.id === 'all_mail' || selection.id === 'flagged') &&
+        action === 'move_to_inbox') ||
+        (selection.kind === 'mail_view' &&
+          (action === 'archive' ||
+            action === 'move_to_inbox' ||
+            (action === 'move' && !movesToTrashOrSpam))));
     if (movingActions.has(action)) {
       if (staysInMixedList) {
         if (selecting) rowSelection.clear();
@@ -288,7 +311,14 @@ export function useMailTriage({
       action,
       rowIDs: ids,
       folderID: !searchActive && selection.kind === 'folder' ? selection.id : undefined,
-      view: !searchActive && selection.kind === 'unified' ? selection.id : undefined,
+      view: !searchActive
+        ? selection.kind === 'unified'
+          ? selection.id
+          : selection.kind === 'mail_view'
+            ? 'all_mail'
+            : undefined
+        : undefined,
+      mailViewID: !searchActive && selection.kind === 'mail_view' ? selection.id : undefined,
       destinationFolderID,
     }).then((result) => {
       if (action === 'delete' || !movingActions.has(action)) return;
@@ -322,7 +352,13 @@ export function useMailTriage({
       rowIDs: ids,
       wakeAt,
       folderID: !searchActive && selection.kind === 'folder' ? selection.id : undefined,
-      view: !searchActive && selection.kind === 'unified' ? selection.id : undefined,
+      view: !searchActive
+        ? selection.kind === 'unified'
+          ? selection.id
+          : selection.kind === 'mail_view'
+            ? 'all_mail'
+            : undefined
+        : undefined,
     }).then((result) => {
       // Waking a conversation wakes all of it, so Undo is offered only when
       // none of it was snoozed already.
@@ -363,6 +399,113 @@ export function useMailTriage({
     if (rows.length > 0) setMoveRows(rows);
   }
 
+  function canEditMailViews(rows: readonly ListRow[]): boolean {
+    if (rows.length === 0) return false;
+    return rows.every((row) => {
+      if (row.id.startsWith('drf_')) return false;
+      const role =
+        row.folderRole ??
+        (row.id === activeMessage?.id ? activeMessageFolderRole : undefined) ??
+        actionScopeRole;
+      return isFolderRoleEligibleForMailViews(role);
+    });
+  }
+
+  function openViewsPicker(rows: ListRow[] = actionTargets()) {
+    if (canEditMailViews(rows)) setViewsPickerRows(rows);
+  }
+
+  async function runUndoMailViewOverride(
+    view: Pick<MailViewResource, 'id' | 'name'>,
+    previous: readonly MailViewOverridePreviousState[],
+    before: UndoPoint,
+    senderFeedback?: readonly MailPurchaseSenderFeedbackPreviousState[],
+  ) {
+    if (previous.length === 0) return;
+    const pending = showToast({ message: 'Undoing…', duration: 0 });
+    try {
+      await undoViewOverride.mutateAsync({ viewID: view.id, items: previous, senderFeedback });
+    } catch (error) {
+      showToast({
+        id: pending,
+        message: 'Couldn’t undo that',
+        detail: error instanceof Error ? error.message : undefined,
+        tone: 'error',
+      });
+      return;
+    }
+    closeToast(pending);
+    restoreUndoPoint(before, scopeKeyRef.current, isStackedViewport(), {
+      clearSelection: rowSelection.clear,
+      enterTouchMode: rowSelection.enterTouchMode,
+      toggleSelection: (id) => rowSelection.select(id, 'toggle'),
+      setSingleSelection: rowSelection.setSingle,
+      openPassively: (id) => handleSelectMessage(id, true),
+    });
+  }
+
+  function runMailViewOverride(
+    view: Pick<MailViewResource, 'id' | 'name'>,
+    action: MailViewOverrideAction,
+    rows: ListRow[] = actionTargets(),
+  ) {
+    if (!canEditMailViews(rows)) return;
+    const ids = rows.map((row) => row.id);
+    const before = undoPoint(ids);
+    const leavesCurrentView =
+      action === 'manual_remove' &&
+      !searchActive &&
+      selection.kind === 'mail_view' &&
+      selection.id === view.id;
+    if (leavesCurrentView) {
+      leaveRows(ids);
+    } else if (selecting) {
+      rowSelection.clear();
+    }
+    const noun = rows.every((r) => r.id.startsWith('thr_')) ? 'conversation' : 'message';
+    const countLabel = rows.length === 1 ? '' : ` ${rows.length} ${noun}s`;
+    applyViewOverride
+      .mutateAsync({ viewID: view.id, action, rowIDs: ids })
+      .then((result) => {
+        const message =
+          action === 'manual_remove'
+            ? `Removed${countLabel} from ${view.name}`
+            : action === 'manual_add'
+              ? `Added${countLabel} to ${view.name}`
+              : `Reset ${view.name} override`;
+        if (result.previous.length > 0) {
+          showToast({
+            message,
+            action: {
+              label: 'Undo',
+              run: () => void runUndoMailViewOverride(view, result.previous, before, result.sender_feedback_previous ?? undefined),
+            },
+          });
+        } else {
+          showToast({ message });
+        }
+      })
+      .catch((error) => {
+        if (error instanceof MailViewOverridePartialError && error.partialPrevious.length > 0) {
+          showToast({
+            tone: 'error',
+            message: `Only part of ${view.name} was updated`,
+            detail: error.message,
+            action: {
+              label: 'Undo',
+              run: () => void runUndoMailViewOverride(view, error.partialPrevious, before, error.partialSenderFeedback),
+            },
+          });
+          return;
+        }
+        showToast({
+          tone: 'error',
+          message: `Couldn’t update ${view.name}`,
+          detail: error instanceof Error ? error.message : undefined,
+        });
+      });
+  }
+
   function startMailDrag(e: DragEvent, row: ListRow) {
     const rows = resolveDraggedMailRows(row, rowSelection.isSelected(row.id), selectedRows);
     e.dataTransfer.effectAllowed = 'copyMove';
@@ -389,13 +532,17 @@ export function useMailTriage({
     return {
       rows,
       fromFolderID: !searchActive && selection.kind === 'folder' ? selection.id : undefined,
+      fromFolderRole: !searchActive && selection.kind === 'folder' ? selectedFolderRole : undefined,
       fromUnifiedView: !searchActive
         ? selection.kind === 'scheduled'
           ? 'scheduled'
-          : selection.kind === 'unified'
-            ? selection.id
-            : undefined
+          : selection.kind === 'follow_ups'
+            ? 'follow_ups'
+            : selection.kind === 'unified'
+              ? selection.id
+              : undefined
         : undefined,
+      fromMailViewID: !searchActive && selection.kind === 'mail_view' ? selection.id : undefined,
       fromSearch: searchActive,
       allowedActions: allowedActionsForDrag(rows),
     };
@@ -411,13 +558,20 @@ export function useMailTriage({
     }
     if (verdict.action === 'move') {
       runAction('move', rows, undefined, verdict.folder.id);
+    } else if (verdict.action === 'view_add') {
+      runMailViewOverride(verdict.view, 'manual_add', rows);
     } else {
       runAction(verdict.action, rows, allowedActionsForDrag(rows));
     }
   }
 
   const actionError = mailAction.error ?? mailSnooze.error ?? mailUnsnooze.error;
-  const anyActionPending = mailAction.isPending || mailSnooze.isPending || mailUnsnooze.isPending;
+  const anyActionPending =
+    mailAction.isPending ||
+    mailSnooze.isPending ||
+    mailUnsnooze.isPending ||
+    applyViewOverride.isPending ||
+    undoViewOverride.isPending;
 
   return {
     actionScopeRole,
@@ -435,6 +589,11 @@ export function useMailTriage({
     moveRows,
     setMoveRows,
     openMovePicker,
+    viewsPickerRows,
+    setViewsPickerRows,
+    canEditMailViews,
+    openViewsPicker,
+    runMailViewOverride,
     snoozeRows,
     setSnoozeRows,
     bulkSnoozeRef,

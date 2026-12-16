@@ -1490,6 +1490,57 @@
         ],
         "type": "object"
       },
+      "ApplyMailViewOverrideInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "Manual override action: manual_add, manual_remove, or clear (restores automatic classification).",
+            "enum": [
+              "manual_add",
+              "manual_remove",
+              "clear"
+            ],
+            "type": "string"
+          },
+          "conversation_ids": {
+            "description": "Conversation identifiers (thr_...) to update.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "message_ids": {
+            "description": "Message identifiers (msg_...) to update.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "skip_learning_senders": {
+            "description": "Normalized sender addresses already learned in an earlier batch of the same bulk action.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
       "ApproveMailOutboxBody": {
         "additionalProperties": false,
         "properties": {
@@ -4565,6 +4616,27 @@
         ],
         "type": "object"
       },
+      "CreateMailFollowUpInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "description": "Sent message identifier (msg_...) to arm a Follow-up Reminder on.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "remind_at": {
+            "description": "Future RFC 3339 timestamp when the Follow-up Reminder becomes due.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "remind_at"
+        ],
+        "type": "object"
+      },
       "CreateMailIdentityBody": {
         "additionalProperties": false,
         "properties": {
@@ -4611,12 +4683,11 @@
         "additionalProperties": false,
         "properties": {
           "actions": {
-            "description": "Between 1 and 6 actions to perform when the rule matches.",
+            "description": "0 to 6 actions to perform when the rule matches (at least 1 required unless show_as_view is true).",
             "items": {
               "$ref": "#/components/schemas/MailRuleAction"
             },
             "maxItems": 6,
-            "minItems": 1,
             "type": [
               "array",
               "null"
@@ -4657,16 +4728,24 @@
             "minLength": 1,
             "type": "string"
           },
+          "show_as_view": {
+            "description": "When true, matching active mail is shown as a Rule-backed Mail View in Views.",
+            "type": "boolean"
+          },
           "stop_processing": {
             "description": "Stop evaluating lower-priority rules when this rule matches.",
             "type": "boolean"
+          },
+          "view_name": {
+            "description": "Optional display name for the Rule-backed Mail View (defaults to rule name when blank; up to 100 characters after trimming).",
+            "maxLength": 256,
+            "type": "string"
           }
         },
         "required": [
           "name",
           "match_mode",
-          "conditions",
-          "actions"
+          "conditions"
         ],
         "type": "object"
       },
@@ -4686,6 +4765,37 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "CreateMailVIPInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "contact_id": {
+            "description": "Active Contact identifier (cnt_...) to add as a VIP. Mutually exclusive with email_address.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "email_address": {
+            "description": "Email address to add as a VIP (normalized lowercase). Mutually exclusive with contact_id.",
+            "maxLength": 320,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CreateManualMailUnsubscribeInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "description": "Mail message identifier (msg_...) whose mailing list was unsubscribed manually in the browser.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id"
         ],
         "type": "object"
       },
@@ -5152,6 +5262,27 @@
         },
         "required": [
           "threshold_bytes"
+        ],
+        "type": "object"
+      },
+      "DeleteNotificationDismissalsInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "item_ids": {
+            "description": "Dismissed Notification Bell item IDs to restore.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "item_ids"
         ],
         "type": "object"
       },
@@ -8889,6 +9020,41 @@
         ],
         "type": "object"
       },
+      "MailActiveFollowUp": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Follow-up Reminder identifier (mfu_...).",
+            "type": "string"
+          },
+          "remind_at": {
+            "description": "RFC 3339 UTC timestamp when the reminder becomes due.",
+            "type": "string"
+          },
+          "sent_message_id": {
+            "description": "Sent message identifier (msg_...), empty until the Sent copy is stored.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Active status: pending (waiting) or due.",
+            "enum": [
+              "pending",
+              "due"
+            ],
+            "type": "string"
+          },
+          "thread_id": {
+            "description": "Conversation identifier (thr_...), empty while a brand-new IMAP Sent copy has not synced yet.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "remind_at",
+          "status"
+        ],
+        "type": "object"
+      },
       "MailAddress": {
         "additionalProperties": false,
         "properties": {
@@ -8998,6 +9164,10 @@
             },
             "type": "array"
           },
+          "follow_up": {
+            "$ref": "#/components/schemas/MailActiveFollowUp",
+            "description": "Active (pending or due) Follow-up Reminder on this conversation, if any."
+          },
           "id": {
             "type": "string"
           },
@@ -9012,6 +9182,16 @@
           },
           "subject": {
             "type": "string"
+          },
+          "views": {
+            "description": "Mail View IDs this conversation currently belongs to (union across its active messages).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9088,6 +9268,10 @@
           "is_read": {
             "type": "boolean"
           },
+          "is_sent": {
+            "description": "True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam.",
+            "type": "boolean"
+          },
           "pinned_at": {
             "description": "When the message was pinned inside Outpost (empty when not pinned).",
             "type": "string"
@@ -9136,10 +9320,21 @@
           "uid": {
             "format": "int64",
             "type": "integer"
+          },
+          "views": {
+            "description": "Mail View IDs this message currently belongs to (union across its active copies).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
           "copy_ids",
+          "is_sent",
           "id",
           "account_id",
           "folder_id",
@@ -9286,6 +9481,10 @@
       "MailDraftAttachment": {
         "additionalProperties": false,
         "properties": {
+          "animated": {
+            "description": "True when an image attachment is animated (for example an animated GIF or WebP).",
+            "type": "boolean"
+          },
           "content_type": {
             "type": "string"
           },
@@ -9295,6 +9494,11 @@
           },
           "filename": {
             "type": "string"
+          },
+          "height": {
+            "description": "Natural display height in pixels for image attachments (adjusted for EXIF orientation).",
+            "format": "int64",
+            "type": "integer"
           },
           "id": {
             "description": "Attachment identifier (att_...).",
@@ -9311,6 +9515,11 @@
           "source_part_id": {
             "description": "A forwarded file: its part_id in the message being forwarded.",
             "type": "string"
+          },
+          "width": {
+            "description": "Natural display width in pixels for image attachments (adjusted for EXIF orientation).",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
@@ -9380,6 +9589,17 @@
             "type": [
               "array",
               "null"
+            ]
+          },
+          "follow_up": {
+            "description": "Optional Follow-up Reminder to arm when this draft is sent. Omit to keep the existing follow-up on update; send null to clear it.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MailFollowUpSpec"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "identity_id": {
@@ -9540,6 +9760,10 @@
           },
           "etag": {
             "type": "string"
+          },
+          "follow_up": {
+            "$ref": "#/components/schemas/MailFollowUpSpec",
+            "description": "Optional Follow-up Reminder armed on this draft."
           },
           "id": {
             "description": "Draft identifier (drf_...).",
@@ -9835,6 +10059,212 @@
         "required": [
           "items"
         ],
+        "type": "object"
+      },
+      "MailFolderSuggestion": {
+        "additionalProperties": false,
+        "properties": {
+          "folder_id": {
+            "description": "Suggested custom folder identifier (mfl_...).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Primary signal that ranked this folder.",
+            "enum": [
+              "same_subject",
+              "mailing_list",
+              "sender",
+              "domain"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "folder_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "MailFolderSuggestionsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "recent": {
+            "description": "Up to 4 recently used destination folder IDs (mfl_...) for this Mail Account, newest first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "suggested": {
+            "description": "Up to 3 ranked custom folders for the selected mail.",
+            "items": {
+              "$ref": "#/components/schemas/MailFolderSuggestion"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "suggested",
+          "recent"
+        ],
+        "type": "object"
+      },
+      "MailFollowUpCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "due_count": {
+            "description": "Follow-up Reminders currently due for action.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting_count": {
+            "description": "Follow-up Reminders scheduled and waiting for a reply.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "due_count",
+          "waiting_count"
+        ],
+        "type": "object"
+      },
+      "MailFollowUpListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "due": {
+            "description": "Due Follow-up Reminders, oldest due first.",
+            "items": {
+              "$ref": "#/components/schemas/MailFollowUpResource"
+            },
+            "type": "array"
+          },
+          "due_count": {
+            "description": "Total Due Follow-up Reminders in scope.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting": {
+            "description": "Pending Follow-up Reminders waiting for a reply, soonest first.",
+            "items": {
+              "$ref": "#/components/schemas/MailFollowUpResource"
+            },
+            "type": "array"
+          },
+          "waiting_count": {
+            "description": "Total Waiting Follow-up Reminders in scope.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "due",
+          "waiting",
+          "due_count",
+          "waiting_count"
+        ],
+        "type": "object"
+      },
+      "MailFollowUpResource": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "description": "Mail Account identifier (mac_...).",
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "description": "Follow-up Reminder identifier (mfu_...).",
+            "type": "string"
+          },
+          "message_id_header": {
+            "description": "Normalized RFC 5322 Message-ID of the sent email.",
+            "type": "string"
+          },
+          "notified_at": {
+            "description": "RFC 3339 UTC timestamp when a notification was sent, if any.",
+            "type": "string"
+          },
+          "outbox_id": {
+            "description": "Outbox identifier (obx_...) when armed from Compose.",
+            "type": "string"
+          },
+          "remind_at": {
+            "description": "RFC 3339 UTC timestamp when the reminder becomes due.",
+            "type": "string"
+          },
+          "sent_at": {
+            "description": "When the tracked email was sent.",
+            "type": "string"
+          },
+          "sent_message_id": {
+            "description": "Sent message identifier (msg_...), empty until the Sent copy is stored.",
+            "type": "string"
+          },
+          "snippet": {
+            "description": "Short plain-text preview of the tracked sent email.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Reminder status: pending, due, done, or cancelled.",
+            "enum": [
+              "pending",
+              "due",
+              "done",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "subject": {
+            "description": "Subject of the tracked sent email.",
+            "type": "string"
+          },
+          "thread_id": {
+            "description": "Conversation identifier (thr_...), empty until the Sent copy syncs for brand-new IMAP sends.",
+            "type": "string"
+          },
+          "to": {
+            "description": "Primary recipients of the tracked sent email.",
+            "items": {
+              "$ref": "#/components/schemas/MailAddress"
+            },
+            "type": "array"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "account_id",
+          "remind_at",
+          "status",
+          "to",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "MailFollowUpSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "description": "Relative follow-up offset (2d, 3d, 1w), computed from actual send time or Scheduled Send deliver_at. Mutually exclusive with remind_at.",
+            "enum": [
+              "2d",
+              "3d",
+              "1w"
+            ],
+            "type": "string"
+          },
+          "remind_at": {
+            "description": "Fixed RFC 3339 follow-up reminder time. Must be after send time (or after deliver_at on Scheduled Send). Mutually exclusive with preset.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "MailHeader": {
@@ -10279,10 +10709,26 @@
             "maxLength": 64,
             "type": "string"
           },
+          "is_undo": {
+            "description": "True when undoing a previous move; skips recording manual move history and removes the undone history entries.",
+            "type": "boolean"
+          },
           "message_ids": {
             "description": "Messages to act on (msg_...).",
             "items": {
               "type": "string"
+            },
+            "maxItems": 500,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "revert_move_history_ids": {
+            "description": "Move history entry IDs returned by the original move to delete when is_undo is true.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
             },
             "maxItems": 500,
             "type": [
@@ -10400,6 +10846,10 @@
           },
           "folder_id": {
             "type": "string"
+          },
+          "follow_up": {
+            "$ref": "#/components/schemas/MailActiveFollowUp",
+            "description": "Active (pending or due) Follow-up Reminder on this sent message or its conversation, if any."
           },
           "from": {
             "$ref": "#/components/schemas/MailAddress"
@@ -10520,6 +10970,20 @@
           "uid": {
             "format": "int64",
             "type": "integer"
+          },
+          "unsubscribe": {
+            "$ref": "#/components/schemas/MailMessageUnsubscribe",
+            "description": "Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state."
+          },
+          "views": {
+            "description": "Mail View IDs this active message currently belongs to.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10528,6 +10992,7 @@
           "bcc",
           "reply_to",
           "references",
+          "unsubscribe",
           "flags",
           "text_body",
           "attachments",
@@ -10783,6 +11248,90 @@
         ],
         "type": "object"
       },
+      "MailMessageUnsubscribe": {
+        "additionalProperties": false,
+        "properties": {
+          "can_fallback_mailto": {
+            "description": "True when a validated mailto: target exists and SMTP is configured on the account for manual fallback.",
+            "type": "boolean"
+          },
+          "display_label": {
+            "description": "Human-readable mailing-list or sender label.",
+            "type": "string"
+          },
+          "external_url": {
+            "description": "Validated https:// URL exposed only for external_https mode or manual fallback after a failed one_click_post.",
+            "type": "string"
+          },
+          "fallback_mailto_target": {
+            "description": "Sanitized mailto: recipient available for manual fallback when CanFallbackMailto is true.",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Generic failure summary when status is failed.",
+            "type": "string"
+          },
+          "list_key": {
+            "description": "Canonical per-Mail Account list identity key.",
+            "type": "string"
+          },
+          "method": {
+            "description": "Method of the stored unsubscribe record, if any.",
+            "enum": [
+              "",
+              "one_click_post",
+              "mailto",
+              "manual_web"
+            ],
+            "type": "string"
+          },
+          "mode": {
+            "description": "Best eligible unsubscribe mode for this message.",
+            "enum": [
+              "none",
+              "one_click_post",
+              "mailto",
+              "external_https"
+            ],
+            "type": "string"
+          },
+          "outbox_id": {
+            "description": "Outbox identifier (obx_...) for a mailto: unsubscribe.",
+            "type": "string"
+          },
+          "previously_unsubscribed": {
+            "description": "True when a completed unsubscribe record exists for (mail_account_id, list_key) and this message arrived after unsubscribed_at.",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Current unsubscribe record status for this account and list_key.",
+            "enum": [
+              "",
+              "pending",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "description": "Safe display target: hostname for HTTPS modes or sanitized recipient address for mailto.",
+            "type": "string"
+          },
+          "unsubscribe_id": {
+            "description": "Stored mail_unsubscribes identifier (mun_...) when a record exists for this account and list_key.",
+            "type": "string"
+          },
+          "unsubscribed_at": {
+            "description": "Timestamp when the unsubscribe completed or was recorded (RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "previously_unsubscribed"
+        ],
+        "type": "object"
+      },
       "MailOAuthApplicationsOutputBody": {
         "additionalProperties": false,
         "properties": {
@@ -10929,6 +11478,10 @@
               "null"
             ]
           },
+          "follow_up": {
+            "$ref": "#/components/schemas/MailFollowUpSpec",
+            "description": "Optional Follow-up Reminder armed for this outgoing message."
+          },
           "from": {
             "$ref": "#/components/schemas/MailAddress",
             "description": "Resolved From address and display name for the outgoing message."
@@ -11057,6 +11610,28 @@
           "etag",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "MailPurchaseSenderFeedbackPreviousState": {
+        "additionalProperties": false,
+        "properties": {
+          "previous_bias_level": {
+            "description": "Bias level (-2..+2, 0 for neutral) stored before this action.",
+            "format": "int64",
+            "maximum": 2,
+            "minimum": -2,
+            "type": "integer"
+          },
+          "sender_address": {
+            "description": "Normalized exact sender email address whose Purchases learning bias changed.",
+            "maxLength": 320,
+            "type": "string"
+          }
+        },
+        "required": [
+          "sender_address",
+          "previous_bias_level"
         ],
         "type": "object"
       },
@@ -11403,11 +11978,19 @@
             "format": "int64",
             "type": "integer"
           },
+          "show_as_view": {
+            "description": "When true, matching active mail is shown as a Rule-backed Mail View in Views.",
+            "type": "boolean"
+          },
           "stop_processing": {
             "description": "Stop evaluating lower-priority rules when this rule matches.",
             "type": "boolean"
           },
           "updated_at": {
+            "type": "string"
+          },
+          "view_name": {
+            "description": "Optional display name for the Rule-backed Mail View (defaults to the rule name when blank).",
             "type": "string"
           }
         },
@@ -11421,12 +12004,90 @@
           "conditions",
           "actions",
           "stop_processing",
+          "show_as_view",
+          "view_name",
           "match_count",
           "last_matched_at",
           "missing_folder",
           "etag",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "MailRuleRunListOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MailRuleRunResource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "MailRuleRunResource": {
+        "additionalProperties": false,
+        "properties": {
+          "applied_count": {
+            "description": "Number of matching Inbox messages the rule was applied to.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "completed_at": {
+            "description": "Timestamp when the run completed or failed.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "Timestamp when the run was queued.",
+            "type": "string"
+          },
+          "dest_folder_id": {
+            "description": "Destination Mail Folder identifier (mfl_...) for move_to_folder rules when the folder still exists.",
+            "type": "string"
+          },
+          "dest_folder_name": {
+            "description": "Display name of the destination Mail Folder when available.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Background Mail Rule run identifier (mrr_...).",
+            "type": "string"
+          },
+          "rule_id": {
+            "description": "Mail Rule identifier (mrl_...), omitted if the rule was deleted.",
+            "type": "string"
+          },
+          "rule_name": {
+            "description": "Name of the Mail Rule when the run started.",
+            "type": "string"
+          },
+          "skipped_count": {
+            "description": "Number of matching Inbox messages skipped.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Terminal status of the background rule run.",
+            "enum": [
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "rule_name",
+          "status",
+          "applied_count",
+          "skipped_count",
+          "completed_at",
+          "created_at"
         ],
         "type": "object"
       },
@@ -11927,6 +12588,342 @@
         },
         "type": "object"
       },
+      "MailUnsubscribeResource": {
+        "additionalProperties": false,
+        "properties": {
+          "account_email": {
+            "description": "Email address of the Mail Account.",
+            "type": "string"
+          },
+          "account_id": {
+            "description": "Mail Account identifier (mac_...).",
+            "type": "string"
+          },
+          "account_name": {
+            "description": "Display name of the Mail Account.",
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "display_label": {
+            "description": "Human-readable mailing-list or sender label.",
+            "type": "string"
+          },
+          "hold_until": {
+            "description": "When a pending Undo hold expires and execution begins (RFC 3339).",
+            "type": "string"
+          },
+          "id": {
+            "description": "Unsubscribe record identifier (mun_...).",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Generic failure summary when status is failed.",
+            "type": "string"
+          },
+          "list_key": {
+            "description": "Canonical per-Mail Account list identity key.",
+            "type": "string"
+          },
+          "method": {
+            "description": "Unsubscribe method used.",
+            "enum": [
+              "one_click_post",
+              "mailto",
+              "manual_web"
+            ],
+            "type": "string"
+          },
+          "outbox_id": {
+            "description": "Outbox identifier (obx_...) for a mailto: unsubscribe.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Current unsubscribe status.",
+            "enum": [
+              "pending",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "description": "Safe display target (hostname or sanitized mailto: recipient) when executing from a message.",
+            "type": "string"
+          },
+          "unsubscribed_at": {
+            "description": "Timestamp when the unsubscribe completed (RFC 3339).",
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "account_id",
+          "list_key",
+          "display_label",
+          "method",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "MailVIPListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Active VIP entries in the authenticated Workspace, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/MailVIPResource"
+            },
+            "type": "array"
+          },
+          "resolved_emails": {
+            "description": "Deduplicated normalized lowercase email addresses currently matching VIP across all active Contacts and raw email entries.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "resolved_emails"
+        ],
+        "type": "object"
+      },
+      "MailVIPResource": {
+        "additionalProperties": false,
+        "properties": {
+          "address_book_name": {
+            "description": "Resolved Address Book name when kind is contact.",
+            "type": "string"
+          },
+          "contact_id": {
+            "description": "Linked Contact identifier (cnt_...) when kind is contact.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "RFC 3339 timestamp when this VIP was added.",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Resolved Contact display name (or email address for raw email VIPs).",
+            "type": "string"
+          },
+          "email_address": {
+            "description": "Normalized lowercase email address when kind is email.",
+            "type": "string"
+          },
+          "emails": {
+            "description": "All normalized lowercase email addresses currently matched by this VIP entry.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "VIP identifier (mvp_...).",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Whether this VIP links an active Outpost Contact or a raw email address.",
+            "enum": [
+              "contact",
+              "email"
+            ],
+            "type": "string"
+          },
+          "organization": {
+            "description": "Resolved Contact organization when kind is contact.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "display_name",
+          "emails",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "MailViewCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "unread_conversations": {
+            "description": "Distinct unread active conversations in this Mail View.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "unread_messages": {
+            "description": "Unread active messages in this Mail View.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "view_id": {
+            "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "view_id",
+          "unread_messages",
+          "unread_conversations"
+        ],
+        "type": "object"
+      },
+      "MailViewListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MailViewResource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "MailViewOverridePreviousState": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "description": "Mail Account identifier (mac_...).",
+            "type": "string"
+          },
+          "message_id": {
+            "description": "Representative message identifier (msg_...).",
+            "type": "string"
+          },
+          "previous_override": {
+            "description": "Override stored before this action (empty when automatic classification applied).",
+            "enum": [
+              "",
+              "manual_add",
+              "manual_remove"
+            ],
+            "type": "string"
+          },
+          "view_override_key": {
+            "description": "Move-resilient key for this message.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "message_id",
+          "view_override_key",
+          "previous_override"
+        ],
+        "type": "object"
+      },
+      "MailViewOverrideResult": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "Applied override action.",
+            "enum": [
+              "manual_add",
+              "manual_remove",
+              "clear",
+              "undo"
+            ],
+            "type": "string"
+          },
+          "message_ids": {
+            "description": "Every active message (msg_...) whose view membership was updated.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "description": "Per-message previous override states for Undo.",
+            "items": {
+              "$ref": "#/components/schemas/MailViewOverridePreviousState"
+            },
+            "type": "array"
+          },
+          "sender_feedback_previous": {
+            "description": "Prior exact-sender Purchases learning bias levels for Undo.",
+            "items": {
+              "$ref": "#/components/schemas/MailPurchaseSenderFeedbackPreviousState"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "view_id": {
+            "description": "Mail View identifier that was updated.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "view_id",
+          "action",
+          "message_ids",
+          "previous"
+        ],
+        "type": "object"
+      },
+      "MailViewResource": {
+        "additionalProperties": false,
+        "properties": {
+          "hidden": {
+            "description": "True when a Built-in Mail View is hidden via the mail_hidden_views preference.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Mail View identifier: built-in slug (vip, invites, notifications, newsletters, purchases) or backing Mail Rule ID (mrl_...).",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Whether this view is a Built-in Mail View or a Rule-backed Mail View.",
+            "enum": [
+              "builtin",
+              "rule"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable display name for the Mail View.",
+            "type": "string"
+          },
+          "supports_overrides": {
+            "description": "True when manual_add and manual_remove overrides are supported on this view.",
+            "type": "boolean"
+          },
+          "unread_conversations": {
+            "description": "Live distinct unread active conversation count in this view.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "unread_messages": {
+            "description": "Live unread active message count in this view.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "hidden",
+          "supports_overrides",
+          "unread_messages",
+          "unread_conversations"
+        ],
+        "type": "object"
+      },
       "MasterKeyBackupOutputBody": {
         "additionalProperties": false,
         "properties": {
@@ -12197,6 +13194,11 @@
           "message_id": {
             "description": "The stored message (msg_...) that moved. It keeps this ID in its new folder.",
             "type": "string"
+          },
+          "move_history_id": {
+            "description": "Recorded mail_move_history entry ID when this move was recorded as a manual move, passed back on Undo.",
+            "format": "int64",
+            "type": "integer"
           },
           "was_flagged": {
             "description": "The message was flagged before the move.",
@@ -12832,6 +13834,77 @@
         },
         "required": [
           "location"
+        ],
+        "type": "object"
+      },
+      "NotificationDismissal": {
+        "additionalProperties": false,
+        "properties": {
+          "dismissed_at": {
+            "description": "Timestamp when the item was dismissed (UTC RFC 3339).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "item_id": {
+            "description": "Stable Notification Bell or reminder item identifier.",
+            "type": "string"
+          },
+          "notification_tag": {
+            "description": "Optional OS/service worker notification tag closed across devices.",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Item revision token at dismissal time; changing revision resurfaces the item.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "revision",
+          "dismissed_at"
+        ],
+        "type": "object"
+      },
+      "NotificationDismissalInput": {
+        "additionalProperties": false,
+        "properties": {
+          "item_id": {
+            "description": "Stable Notification Bell or reminder item identifier.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "notification_tag": {
+            "description": "Optional OS/service worker notification tag closed across devices.",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "revision": {
+            "description": "Item revision token at dismissal time.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "NotificationDismissalsOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Persisted Notification Bell and reminder dismissals for the authenticated User.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationDismissal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -13897,6 +14970,38 @@
         ],
         "type": "object"
       },
+      "PageMailUnsubscribeResource": {
+        "additionalProperties": false,
+        "properties": {
+          "has_more": {
+            "description": "True when additional items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in this page.",
+            "items": {
+              "$ref": "#/components/schemas/MailUnsubscribeResource"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for fetching the next page, or null when no more items exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "PageSecurityActivityResponse": {
         "additionalProperties": false,
         "properties": {
@@ -14260,6 +15365,26 @@
           "mail_desktop_notifications": {
             "type": "boolean"
           },
+          "mail_followup_desktop_notifications": {
+            "type": "boolean"
+          },
+          "mail_hidden_views": {
+            "description": "Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "mail_inline_image_size": {
+            "enum": [
+              "small",
+              "medium",
+              "large",
+              "original"
+            ],
+            "type": "string"
+          },
           "mail_invite_calendar_id": {
             "description": "Calendar ID for email invitations. An empty string clears the saved choice.",
             "maxLength": 64,
@@ -14290,10 +15415,20 @@
           "mail_mark_read_on_trash": {
             "type": "boolean"
           },
+          "mail_purchases_include_shipping": {
+            "description": "Include shipping and delivery updates in the Purchases built-in Mail View.",
+            "type": "boolean"
+          },
+          "mail_send_checks_enabled": {
+            "type": "boolean"
+          },
           "mail_startup_account_id": {
             "description": "Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes.",
             "maxLength": 64,
             "type": "string"
+          },
+          "mail_suggest_follow_up": {
+            "type": "boolean"
           },
           "mail_tab_title_count": {
             "type": "boolean"
@@ -14601,6 +15736,27 @@
             "description": "Allow desktop Email notifications while an Outpost tab is open and browser permission is granted.",
             "type": "boolean"
           },
+          "mail_followup_desktop_notifications": {
+            "description": "Allow desktop notifications when a Mail Follow-up Reminder becomes due.",
+            "type": "boolean"
+          },
+          "mail_hidden_views": {
+            "description": "Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mail_inline_image_size": {
+            "description": "Last-used inline image display size preset in the Email composer.",
+            "enum": [
+              "small",
+              "medium",
+              "large",
+              "original"
+            ],
+            "type": "string"
+          },
           "mail_invite_calendar_id": {
             "description": "Last Calendar chosen when answering an email invitation.",
             "type": "string"
@@ -14635,9 +15791,21 @@
             "description": "Mark unread messages as read when moving them to Trash.",
             "type": "boolean"
           },
+          "mail_purchases_include_shipping": {
+            "description": "Include shipping and delivery updates in the Purchases built-in Mail View (when false, pure shipping updates route to Notifications).",
+            "type": "boolean"
+          },
+          "mail_send_checks_enabled": {
+            "description": "Check drafts in Email Compose for forgotten attachments, named missing recipients, empty subjects, and different-day relative dates.",
+            "type": "boolean"
+          },
           "mail_startup_account_id": {
             "description": "Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes.",
             "type": "string"
+          },
+          "mail_suggest_follow_up": {
+            "description": "Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask.",
+            "type": "boolean"
           },
           "mail_tab_title_count": {
             "description": "Show the Unified Inbox unread count in the browser tab title.",
@@ -14833,9 +16001,15 @@
           "mail_mark_read_on_archive",
           "mail_mark_read_on_move",
           "mail_undo_send_seconds",
+          "mail_inline_image_size",
+          "mail_send_checks_enabled",
+          "mail_suggest_follow_up",
           "mail_badge_mode",
           "mail_tab_title_count",
           "mail_desktop_notifications",
+          "mail_followup_desktop_notifications",
+          "mail_hidden_views",
+          "mail_purchases_include_shipping",
           "tasks_auto_archive",
           "tasks_default_timed_reminder",
           "tasks_default_date_reminder",
@@ -15386,15 +16560,23 @@
           "body": {
             "type": "string"
           },
+          "event_type": {
+            "description": "Specific notification event type when type uses a broader backwards-compatible category (for example, mail_followup).",
+            "type": "string"
+          },
           "id": {
             "type": "string"
+          },
+          "resolved": {
+            "description": "True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared.",
+            "type": "boolean"
           },
           "tag": {
             "description": "Stable notification tag for deduplication.",
             "type": "string"
           },
           "target_id": {
-            "description": "Conversation/message ID, event ID, or task ID opened on click.",
+            "description": "Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click.",
             "type": "string"
           },
           "title": {
@@ -15410,6 +16592,10 @@
           },
           "url": {
             "description": "App-relative URL to open or focus when the notification is clicked.",
+            "type": "string"
+          },
+          "user_id": {
+            "description": "Authenticated User identifier owning this notification.",
             "type": "string"
           }
         },
@@ -15982,6 +17168,20 @@
         ],
         "type": "object"
       },
+      "RescheduleMailFollowUpInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "remind_at": {
+            "description": "New future RFC 3339 timestamp when the Follow-up Reminder becomes due.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "remind_at"
+        ],
+        "type": "object"
+      },
       "RescheduleMailScheduledInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -15989,6 +17189,17 @@
             "description": "New future RFC 3339 time when the message should be sent.",
             "format": "date-time",
             "type": "string"
+          },
+          "follow_up": {
+            "description": "Optional Follow-up Reminder update for this scheduled message. Omit to keep existing; send null to clear.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MailFollowUpSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -16026,6 +17237,25 @@
           "url",
           "expires_at",
           "email_delivery"
+        ],
+        "type": "object"
+      },
+      "ResetPurchasesLearningResult": {
+        "additionalProperties": false,
+        "properties": {
+          "cleared_senders": {
+            "description": "Number of learned sender feedback entries removed for this Workspace.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "queued": {
+            "description": "True when a background reconciliation job was enqueued to re-evaluate automatic Purchases memberships.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cleared_senders",
+          "queued"
         ],
         "type": "object"
       },
@@ -16214,14 +17444,22 @@
         "additionalProperties": false,
         "properties": {
           "applied_count": {
-            "description": "Number of matching messages the rule was applied to (0 when dry_run is true).",
+            "description": "Number of matching messages the rule was applied to (0 when dry_run or background is true).",
             "format": "int64",
             "type": "integer"
           },
+          "background": {
+            "description": "True when more than 2,000 Inbox messages exist and execution was queued as a durable background job.",
+            "type": "boolean"
+          },
           "matched_count": {
-            "description": "Number of scanned Inbox messages that matched the rule.",
+            "description": "Number of scanned Inbox messages that matched the rule (0 when queued in background).",
             "format": "int64",
             "type": "integer"
+          },
+          "run_id": {
+            "description": "Background Mail Rule run identifier (mrr_...) when background is true.",
+            "type": "string"
           },
           "skipped_count": {
             "description": "Number of matching messages skipped because they were mid-move or had an unresolvable destination folder.",
@@ -16229,7 +17467,7 @@
             "type": "integer"
           },
           "truncated": {
-            "description": "True when more than 2,000 Inbox messages exist and only the newest 2,000 were scanned.",
+            "description": "True when more than 2,000 Inbox messages exist.",
             "type": "boolean"
           }
         },
@@ -16237,7 +17475,8 @@
           "matched_count",
           "applied_count",
           "skipped_count",
-          "truncated"
+          "truncated",
+          "background"
         ],
         "type": "object"
       },
@@ -16602,12 +17841,26 @@
               "null"
             ]
           },
+          "follow_ups": {
+            "$ref": "#/components/schemas/MailFollowUpCounts",
+            "description": "Optional Workspace-wide Follow-up Reminder counts when follow-up state changed."
+          },
           "pillar": {
             "description": "Always mail.",
             "enum": [
               "mail"
             ],
             "type": "string"
+          },
+          "views": {
+            "description": "Optional Workspace-wide Mail View unread counts when view memberships or read states changed.",
+            "items": {
+              "$ref": "#/components/schemas/MailViewCounts"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -16996,6 +18249,17 @@
             "description": "Optional future RFC 3339 time to schedule the message to send later. Omit to send now with the User's Undo Send delay.",
             "format": "date-time",
             "type": "string"
+          },
+          "follow_up": {
+            "description": "Optional Follow-up Reminder override for this send. Omit to use the draft's saved follow_up; send null to clear it.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MailFollowUpSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -18055,6 +19319,48 @@
           "endpoint_hash",
           "current",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "SuggestMailFoldersInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "description": "Mail Account identifier (mac_...).",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "message_ids": {
+            "description": "Selected message identifiers (msg_...). Only the first 50 rows across message_ids and thread_ids are scored.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "source_folder_id": {
+            "description": "Optional current folder identifier (mfl_...) to exclude from suggestions and recents.",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "thread_ids": {
+            "description": "Selected conversation identifiers (thr_...). Only the first 50 rows across message_ids and thread_ids are scored.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "account_id"
         ],
         "type": "object"
       },
@@ -20680,6 +21986,71 @@
         },
         "type": "object"
       },
+      "UndoMailViewOverrideInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Prior override states returned by POST /api/v1/mail/views/{id}/overrides to restore.",
+            "items": {
+              "$ref": "#/components/schemas/UndoViewOverrideItem"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "sender_feedback": {
+            "description": "Optional prior exact-sender Purchases learning bias levels to restore.",
+            "items": {
+              "$ref": "#/components/schemas/MailPurchaseSenderFeedbackPreviousState"
+            },
+            "maxItems": 200,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "UndoViewOverrideItem": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "description": "Optional Mail Account identifier (mac_...) fallback if the message moved externally.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "message_id": {
+            "description": "Message identifier (msg_...) to restore.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "previous_override": {
+            "description": "Prior override to restore (empty restores automatic classification).",
+            "enum": [
+              "",
+              "manual_add",
+              "manual_remove"
+            ],
+            "type": "string"
+          },
+          "view_override_key": {
+            "description": "Optional move-resilient key fallback if the message moved externally.",
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "previous_override"
+        ],
+        "type": "object"
+      },
       "UnfollowSyncCollectionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -20715,6 +22086,22 @@
         "required": [
           "password"
         ],
+        "type": "object"
+      },
+      "UnsubscribeMailMessageInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "method": {
+            "description": "Optional method override: omit for the server-evaluated best mode, mailto for manual fallback, or manual_web to record a manual web unsubscribe.",
+            "enum": [
+              "",
+              "one_click_post",
+              "mailto",
+              "manual_web"
+            ],
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "UpdateColumnInputBody": {
@@ -20901,12 +22288,11 @@
         "additionalProperties": false,
         "properties": {
           "actions": {
-            "description": "Replacement action list (1 to 6 items).",
+            "description": "Replacement action list (0 to 6 items; at least 1 required unless show_as_view is true).",
             "items": {
               "$ref": "#/components/schemas/MailRuleAction"
             },
             "maxItems": 6,
-            "minItems": 1,
             "type": "array"
           },
           "conditions": {
@@ -20940,9 +22326,18 @@
             "maxLength": 256,
             "type": "string"
           },
+          "show_as_view": {
+            "description": "Updated show_as_view flag.",
+            "type": "boolean"
+          },
           "stop_processing": {
             "description": "Updated stop_processing flag.",
             "type": "boolean"
+          },
+          "view_name": {
+            "description": "Updated optional display name for the Rule-backed Mail View.",
+            "maxLength": 256,
+            "type": "string"
           }
         },
         "type": "object"
@@ -21091,6 +22486,27 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpsertNotificationDismissalsInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Notification dismissals to upsert idempotently.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationDismissalInput"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
         "type": "object"
       },
       "UserMCPCredential": {
@@ -45834,7 +47250,7 @@
     },
     "/api/v1/mail/drafts/{id}/attachments": {
       "post": {
-        "description": "Stores the request body as a file of the draft, named by name. It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. One file may be up to the upload limit /me/capabilities reports (413 above it), and every file on the draft together, as sent in base64, up to what the account's mail server accepts (422 message_too_large above it). Storing a file does not change the draft's ETag.",
+        "description": "Stores the request body as a file of the draft, named by name. It is sent once a draft save lists it in attachments; with inline=true it is an image for the body, sent when body_html shows its content_url. Inline images must be PNG, JPEG, GIF or WebP, judged from the bytes. One file may be up to the upload limit /me/capabilities reports (413 above it), regular attachments as sent in base64 stay within what the account's mail server accepts, and raw inline images allow up to 2x that limit (422 message_too_large above it). Storing a file does not change the draft's ETag.",
         "operationId": "uploadMailDraftAttachment",
         "parameters": [
           {
@@ -46939,6 +48355,156 @@
         ]
       }
     },
+    "/api/v1/mail/folders/suggestions": {
+      "post": {
+        "description": "Returns up to 3 Suggested custom folders (with reason tags: same_subject, mailing_list, sender, domain) excluding system folder roles and the source folder, plus up to 4 cross-device Recent folders from manual move history.",
+        "operationId": "suggestMailFolders",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuggestMailFoldersInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFolderSuggestionsResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Rank Move picker destination folders and cross-device Recent folders for selected mail",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/folders/{id}": {
       "delete": {
         "description": "Deletes only an empty folder with no folders inside it, so no mail is ever deleted with it. A folder that still holds mail answers 409 folder_not_empty with the message count; one with folders inside answers 409 folder_has_children. Inbox and the folders holding a role answer 409 folder_protected.",
@@ -47384,6 +48950,1058 @@
           }
         ],
         "summary": "Permanently delete every message or draft in a Drafts, Trash or Spam folder",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/follow-ups": {
+      "get": {
+        "operationId": "listMailFollowUps",
+        "parameters": [
+          {
+            "description": "Optional Mail Account identifier (mac_...) to filter Follow-up Reminders to one account.",
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "description": "Optional Mail Account identifier (mac_...) to filter Follow-up Reminders to one account.",
+              "maxLength": 64,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFollowUpListResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List active Follow-up Reminders grouped into Due and Waiting with counts",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "post": {
+        "operationId": "createMailFollowUp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMailFollowUpInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFollowUpResource"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Create or update a Follow-up Reminder retroactively on an already-sent message without moving it out of Sent",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/follow-ups/counts": {
+      "get": {
+        "operationId": "getMailFollowUpCounts",
+        "parameters": [
+          {
+            "description": "Optional Mail Account identifier (mac_...) to filter Follow-up Reminders to one account.",
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "description": "Optional Mail Account identifier (mac_...) to filter Follow-up Reminders to one account.",
+              "maxLength": 64,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFollowUpCounts"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Count active Due and Waiting Follow-up Reminders",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/follow-ups/{id}": {
+      "delete": {
+        "operationId": "cancelMailFollowUp",
+        "parameters": [
+          {
+            "description": "Follow-up Reminder identifier (mfu_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Follow-up Reminder identifier (mfu_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Cancel an active Follow-up Reminder",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "get": {
+        "operationId": "getMailFollowUp",
+        "parameters": [
+          {
+            "description": "Follow-up Reminder identifier (mfu_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Follow-up Reminder identifier (mfu_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFollowUpResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Get one Follow-up Reminder by ID",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "patch": {
+        "operationId": "rescheduleMailFollowUp",
+        "parameters": [
+          {
+            "description": "Follow-up Reminder identifier (mfu_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Follow-up Reminder identifier (mfu_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RescheduleMailFollowUpInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFollowUpResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Reschedule an active Follow-up Reminder to a new future remind_at time",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/follow-ups/{id}/done": {
+      "post": {
+        "operationId": "completeMailFollowUp",
+        "parameters": [
+          {
+            "description": "Follow-up Reminder identifier (mfu_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Follow-up Reminder identifier (mfu_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFollowUpResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Mark an active Follow-up Reminder as done",
         "tags": [
           "Mail"
         ]
@@ -51762,6 +54380,453 @@
         ]
       }
     },
+    "/api/v1/mail/messages/{id}/unsubscribe": {
+      "delete": {
+        "operationId": "undoMailMessageUnsubscribe",
+        "parameters": [
+          {
+            "description": "Mail message identifier (msg_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail message identifier (msg_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Undo a pending unsubscribe for this message's mailing list before its Undo hold expires",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "post": {
+        "operationId": "unsubscribeMailMessage",
+        "parameters": [
+          {
+            "description": "Mail message identifier (msg_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail message identifier (msg_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsubscribeMailMessageInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Unsubscribe from a verified mailing list via RFC 8058 one-click POST, mailto Outbox fallback, or manual web opt-in",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/messages/{id}/unsubscribe/now": {
+      "post": {
+        "operationId": "executeMailMessageUnsubscribeNow",
+        "parameters": [
+          {
+            "description": "Mail message identifier (msg_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail message identifier (msg_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Send a pending unsubscribe immediately without waiting out the Undo hold",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/oauth-applications": {
       "get": {
         "operationId": "listMailOAuthApplications",
@@ -53142,6 +56207,145 @@
         ]
       }
     },
+    "/api/v1/mail/purchases/reset-learning": {
+      "post": {
+        "operationId": "resetMailPurchasesLearning",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetPurchasesLearningResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Clear exact-sender Purchases learning feedback for this Workspace and reconcile automatic Purchases memberships while preserving per-message manual overrides",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/recipient-suggestions": {
       "get": {
         "operationId": "suggestMailRecipients",
@@ -54417,6 +57621,145 @@
         ]
       }
     },
+    "/api/v1/mail/rules/runs": {
+      "get": {
+        "operationId": "listMailRuleRuns",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailRuleRunListOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List recent completed or failed background Mail Rule runs in the Workspace",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/mail/rules/{id}": {
       "delete": {
         "operationId": "deleteMailRule",
@@ -54901,7 +58244,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "Preview or apply a single Mail Rule against current Inbox messages (up to 2,000 per run)",
+        "summary": "Preview or apply a single Mail Rule against current Inbox messages (running in background when over 2,000)",
         "tags": [
           "Mail"
         ]
@@ -56814,6 +60157,1819 @@
         ]
       }
     },
+    "/api/v1/mail/unsubscribes": {
+      "get": {
+        "operationId": "listMailUnsubscribes",
+        "parameters": [
+          {
+            "description": "Optional Mail Account filter (mac_...).",
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "description": "Optional Mail Account filter (mac_...).",
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque pagination cursor from the previous page.",
+            "explode": false,
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "description": "Opaque pagination cursor from the previous page.",
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum unsubscribe records per page (default 50, max 200).",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "description": "Maximum unsubscribe records per page (default 50, max 200).",
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageMailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List per-Mail Account unsubscribed lists in the Workspace",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "post": {
+        "operationId": "createManualMailUnsubscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateManualMailUnsubscribeInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "An existing unsubscribe record for this list was updated.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailUnsubscribeResource"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Record an opt-in manual web unsubscribe for a verified mailing list message",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/unsubscribes/{id}": {
+      "delete": {
+        "operationId": "deleteMailUnsubscribe",
+        "parameters": [
+          {
+            "description": "Mail unsubscribe record identifier (mun_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail unsubscribe record identifier (mun_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Clear an unsubscribed-list record from the Workspace",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/views": {
+      "get": {
+        "operationId": "listMailViews",
+        "parameters": [
+          {
+            "description": "When true, include Built-in Mail Views hidden by mail_hidden_views with hidden=true.",
+            "explode": false,
+            "in": "query",
+            "name": "include_hidden",
+            "schema": {
+              "description": "When true, include Built-in Mail Views hidden by mail_hidden_views with hidden=true.",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailViewListResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List enabled Mail Views with live unread message and conversation counts",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/views/{id}/conversations": {
+      "get": {
+        "operationId": "listMailViewConversations",
+        "parameters": [
+          {
+            "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional Mail Account identifier (mac_...) to filter to one account.",
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "description": "Optional Mail Account identifier (mac_...) to filter to one account.",
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only conversations with an unread matching message.",
+            "explode": false,
+            "in": "query",
+            "name": "unread",
+            "schema": {
+              "description": "Return only conversations with an unread matching message.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Return only conversations with a starred matching message.",
+            "explode": false,
+            "in": "query",
+            "name": "starred",
+            "schema": {
+              "description": "Return only conversations with a starred matching message.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Return only conversations with a matching message that has attachments.",
+            "explode": false,
+            "in": "query",
+            "name": "has_attachment",
+            "schema": {
+              "description": "Return only conversations with a matching message that has attachments.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opaque keyset pagination cursor from the previous page.",
+            "explode": false,
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Opaque keyset pagination cursor from the previous page.",
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum conversations per page (default 50, max 200).",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "description": "Maximum conversations per page (default 50, max 200).",
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageMailConversationSummary"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List keyset-paginated active conversations in a Mail View with optional All Mail filter chips",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/views/{id}/messages": {
+      "get": {
+        "operationId": "listMailViewMessages",
+        "parameters": [
+          {
+            "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail View identifier (e.g. vip, invites, notifications, newsletters, purchases, or backing rule ID).",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional Mail Account identifier (mac_...) to filter to one account.",
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "description": "Optional Mail Account identifier (mac_...) to filter to one account.",
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only unread messages.",
+            "explode": false,
+            "in": "query",
+            "name": "unread",
+            "schema": {
+              "description": "Return only unread messages.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Return only starred/flagged messages.",
+            "explode": false,
+            "in": "query",
+            "name": "starred",
+            "schema": {
+              "description": "Return only starred/flagged messages.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Return only messages with attachments.",
+            "explode": false,
+            "in": "query",
+            "name": "has_attachment",
+            "schema": {
+              "description": "Return only messages with attachments.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opaque keyset pagination cursor from the previous page.",
+            "explode": false,
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Opaque keyset pagination cursor from the previous page.",
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum messages per page (default 50, max 200).",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "description": "Maximum messages per page (default 50, max 200).",
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageMailMessageSummary"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List keyset-paginated active messages in a Mail View with optional All Mail filter chips",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/views/{id}/overrides": {
+      "post": {
+        "operationId": "applyMailViewOverride",
+        "parameters": [
+          {
+            "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyMailViewOverrideInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailViewOverrideResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Apply or clear move-resilient manual overrides (manual_add, manual_remove, clear) on messages or conversations in a Mail View",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/views/{id}/overrides/undo": {
+      "post": {
+        "operationId": "undoMailViewOverride",
+        "parameters": [
+          {
+            "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail View identifier (e.g. invites, notifications, newsletters, purchases, or backing rule ID).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoMailViewOverrideInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailViewOverrideResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Restore prior manual override states returned by applyMailViewOverride",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/vips": {
+      "get": {
+        "operationId": "listMailVIPs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailVIPListResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List active Mail VIP entries with live-resolved Contact metadata and email addresses",
+        "tags": [
+          "Mail"
+        ]
+      },
+      "post": {
+        "operationId": "createMailVIP",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMailVIPInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailVIPResource"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Add a Mail VIP entry linked to an active Contact or a raw email address",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/vips/{id}": {
+      "delete": {
+        "operationId": "deleteMailVIP",
+        "parameters": [
+          {
+            "description": "VIP identifier (mvp_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "VIP identifier (mvp_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Remove a Mail VIP entry from the authenticated Workspace",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
     "/api/v1/me": {
       "get": {
         "description": "Returns profile, Admin flag, TOTP status, and step-up expiration for the authenticated User.",
@@ -58134,6 +63290,178 @@
         "summary": "Update or rename an MCP Access Token",
         "tags": [
           "MCP"
+        ]
+      }
+    },
+    "/api/v1/me/notifications/dismissals": {
+      "delete": {
+        "description": "Deletes the named Notification Bell dismissal item_ids for the authenticated User's Workspace so Restore dismissed only restores active Bell notices without resurrecting old Calendar or Task reminders.",
+        "operationId": "deleteMyNotificationDismissals",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteNotificationDismissalsInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Restore dismissed Notification Bell items",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "get": {
+        "description": "Returns the authenticated User's persisted Notification Bell and reminder dismissals scoped to their Workspace.",
+        "operationId": "listMyNotificationDismissals",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDismissalsOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List dismissed Notification Bell and reminder items",
+        "tags": [
+          "Notifications"
+        ]
+      },
+      "put": {
+        "description": "Idempotently upserts dismissals with revision and optional OS notification_tag, rejects non-dismissible admin:insecure-http, and emits item.changed events across open devices.",
+        "operationId": "upsertMyNotificationDismissals",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertNotificationDismissalsInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDismissalsOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Dismiss one or more Notification Bell or reminder items",
+        "tags": [
+          "Notifications"
         ]
       }
     },
@@ -65225,12 +70553,12 @@
         "operationId": "getPushNotificationDetail",
         "parameters": [
           {
-            "description": "Opaque Outpost resource ID from the push payload (msg_..., evt_..., or tsk_...).",
+            "description": "Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Opaque Outpost resource ID from the push payload (msg_..., evt_..., or tsk_...).",
+              "description": "Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...).",
               "type": "string"
             }
           },
@@ -65243,6 +70571,7 @@
               "description": "Optional event type hint from the push payload.",
               "enum": [
                 "mail",
+                "mail_followup",
                 "calendar_reminder",
                 "task_reminder"
               ],

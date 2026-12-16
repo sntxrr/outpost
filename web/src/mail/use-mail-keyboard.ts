@@ -3,6 +3,7 @@ import type { SelectionController } from '../components/selection';
 import { useFixedKeys, type FixedKeyResult } from '../shortcuts/fixed-keys';
 import { configuredShortcuts, type ShortcutActionId } from '../shortcuts/registry';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
+import type { FollowUpControlHandle } from './follow-up-control';
 import type { ListRow } from './mail-list-rows';
 import type { ShortcutBindings } from './thread-bar';
 import type { MailReadingController } from './use-mail-reading';
@@ -50,6 +51,8 @@ const TRIAGE_SHORTCUT_IDS = new Set<ShortcutActionId>([
   'mail.select',
   'mail.move',
   'mail.snooze',
+  'mail.views',
+  'mail.followUp',
 ]);
 
 export function useMailShortcutBindings(shortcuts: Record<string, string> | undefined): ShortcutBindings {
@@ -68,6 +71,8 @@ interface UseMailKeyboardOptions {
   reading: MailReadingController;
   triage: MailTriageController;
   conversationToggleReadRef: RefObject<(() => void) | null>;
+  followUpControlRef: RefObject<FollowUpControlHandle | null>;
+  onOpenFollowUpForRow: (row: ListRow) => void;
   openRowFromList: (row: ListRow) => void;
 }
 
@@ -80,6 +85,8 @@ export function useMailKeyboard({
   reading,
   triage,
   conversationToggleReadRef,
+  followUpControlRef,
+  onOpenFollowUpForRow,
   openRowFromList,
 }: UseMailKeyboardOptions) {
   const { visibleRows, selectableRows, selectableRowsByID, grouping } = view;
@@ -230,6 +237,7 @@ export function useMailKeyboard({
     ) {
       return;
     }
+    if (view.followUpsOpen && action !== 'mail.followUp') return;
     const rows = triage.actionTargets();
     switch (action) {
       case 'mail.next': moveOpenRow(1); break;
@@ -266,6 +274,7 @@ export function useMailKeyboard({
         break;
       }
       case 'mail.move': triage.openMovePicker(); break;
+      case 'mail.views': triage.openViewsPicker(rows); break;
       case 'mail.snooze':
         if (selecting) bulkSnoozeRef.current?.open();
         else if (readerSnoozeRef.current && (selectedRows.length === 0 || selectedRows[0]?.id === selectedSummary?.id)) {
@@ -274,6 +283,19 @@ export function useMailKeyboard({
           triage.setSnoozeRows(rows);
         }
         break;
+      case 'mail.followUp': {
+        if (selecting) break;
+        const targetsOpenReader =
+          selectedSummary !== null &&
+          (selectedRows.length === 0 || (selectedRows.length === 1 && selectedRows[0]?.id === selectedSummary.id));
+        if (targetsOpenReader) {
+          followUpControlRef.current?.open();
+          break;
+        }
+        if (view.followUpsOpen || rows.length !== 1) break;
+        onOpenFollowUpForRow(rows[0]!);
+        break;
+      }
     }
   }, shortcutsDisabled, emailShortcuts);
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { MailAccount, MailFolder } from './api';
 import {
   evaluateFolderDrop,
+  evaluateMailViewDrop,
   evaluateUnifiedDrop,
   resolveDraggedMailRows,
   type DraggedMailRow,
@@ -194,5 +195,78 @@ describe('evaluateFolderDrop', () => {
       status: 'invalid',
       reason: 'other-account',
     });
+  });
+});
+
+describe('evaluateMailViewDrop', () => {
+  const newslettersView = { id: 'newsletters', name: 'Newsletters', supports_overrides: true };
+  const ruleView = { id: 'mrl_01234567-89ab-cdef-0123-456789abcdef', name: 'Invoices', supports_overrides: true };
+  const vipView = { id: 'vip', name: 'VIP', supports_overrides: false };
+  const vipFlaggedView = { id: 'vip', name: 'VIP', supports_overrides: true };
+
+  it('accepts copy drag-and-drop onto non-VIP built-in and rule-backed views across accounts', () => {
+    const ctx: MailDragContext = {
+      rows: [
+        makeRow({ id: 'msg_1', accountID: 'mac_a', folderRole: 'inbox' }),
+        makeRow({ id: 'msg_2', accountID: 'mac_b', folderRole: 'archive' }),
+      ],
+      fromUnifiedView: 'all_mail',
+      fromSearch: false,
+      allowedActions: availableActions(undefined),
+    };
+    expect(evaluateMailViewDrop(ctx, newslettersView)).toEqual({
+      status: 'valid',
+      action: 'view_add',
+      view: { id: 'newsletters', name: 'Newsletters' },
+    });
+    expect(evaluateMailViewDrop(ctx, ruleView)).toEqual({
+      status: 'valid',
+      action: 'view_add',
+      view: { id: ruleView.id, name: 'Invoices' },
+    });
+  });
+
+  it('keeps VIP and non-override views strictly non-droppable', () => {
+    const ctx: MailDragContext = {
+      rows: [makeRow({ id: 'msg_1', folderRole: 'inbox' })],
+      fromUnifiedView: 'all_inboxes',
+      fromSearch: false,
+      allowedActions: availableActions('inbox'),
+    };
+    expect(evaluateMailViewDrop(ctx, vipView)).toEqual({ status: 'noop' });
+    expect(evaluateMailViewDrop(ctx, vipFlaggedView)).toEqual({ status: 'noop' });
+  });
+
+  it('treats dropping onto the currently open view as a no-op outside search', () => {
+    const ctx: MailDragContext = {
+      rows: [makeRow({ id: 'msg_1', folderRole: 'inbox' })],
+      fromMailViewID: 'newsletters',
+      fromSearch: false,
+      allowedActions: availableActions(undefined),
+    };
+    expect(evaluateMailViewDrop(ctx, newslettersView)).toEqual({ status: 'noop' });
+    expect(evaluateMailViewDrop({ ...ctx, fromSearch: true }, newslettersView)).toEqual({
+      status: 'valid',
+      action: 'view_add',
+      view: { id: 'newsletters', name: 'Newsletters' },
+    });
+  });
+
+  it('refuses rows from Trash, Spam, Drafts, or Sent with a clear invalid verdict', () => {
+    for (const role of ['trash', 'spam', 'drafts', 'sent'] as const) {
+      const ctx: MailDragContext = {
+        rows: [makeRow({ id: 'msg_1', folderRole: role })],
+        fromFolderID: `mfl_a_${role}`,
+        fromFolderRole: role,
+        fromSearch: false,
+        allowedActions: availableActions(role),
+      };
+      expect(evaluateMailViewDrop(ctx, newslettersView)).toEqual({
+        status: 'invalid',
+        reason: 'ineligible-view',
+        message: 'Can’t add to Newsletters',
+        detail: 'Messages in Trash, Spam, Drafts, or Sent can’t be added to Mail Views.',
+      });
+    }
   });
 });

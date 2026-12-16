@@ -1822,8 +1822,8 @@ func TestMailTriageTrashAndMoveHiddenClearsFlagsHTTP(t *testing.T) {
 			"message_ids":           []string{toArchive.ID},
 			"destination_folder_id": a.folders["Archive"].ID,
 		})
-		if want := []mail.MovedMessage{{MessageID: toArchive.ID, FromFolderID: a.folders["INBOX"].ID, WasUnread: true, WasFlagged: true}}; !slices.Equal(resArch.Moved, want) {
-			t.Fatalf("move to Archive moved = %+v, want %+v", resArch.Moved, want)
+		if len(resArch.Moved) != 1 || resArch.Moved[0].MessageID != toArchive.ID || resArch.Moved[0].FromFolderID != a.folders["INBOX"].ID || !resArch.Moved[0].WasUnread || !resArch.Moved[0].WasFlagged || resArch.Moved[0].MoveHistoryID <= 0 {
+			t.Fatalf("move to Archive moved = %+v, want [{MessageID:%s FromFolderID:%s WasUnread:true WasFlagged:true MoveHistoryID:>0}]", resArch.Moved, toArchive.ID, a.folders["INBOX"].ID)
 		}
 		a.stream.waitJob(t, "", mail.KindMoveMessages, "succeeded")
 
@@ -1832,8 +1832,8 @@ func TestMailTriageTrashAndMoveHiddenClearsFlagsHTTP(t *testing.T) {
 			"message_ids":           []string{toProjects.ID},
 			"destination_folder_id": a.folders["Projects"].ID,
 		})
-		if want := []mail.MovedMessage{{MessageID: toProjects.ID, FromFolderID: a.folders["INBOX"].ID, WasUnread: true, WasFlagged: true}}; !slices.Equal(resProj.Moved, want) {
-			t.Fatalf("move to Projects moved = %+v, want %+v", resProj.Moved, want)
+		if len(resProj.Moved) != 1 || resProj.Moved[0].MessageID != toProjects.ID || resProj.Moved[0].FromFolderID != a.folders["INBOX"].ID || !resProj.Moved[0].WasUnread || !resProj.Moved[0].WasFlagged || resProj.Moved[0].MoveHistoryID <= 0 {
+			t.Fatalf("move to Projects moved = %+v, want [{MessageID:%s FromFolderID:%s WasUnread:true WasFlagged:true MoveHistoryID:>0}]", resProj.Moved, toProjects.ID, a.folders["INBOX"].ID)
 		}
 		a.stream.waitJob(t, "", mail.KindMoveMessages, "succeeded")
 

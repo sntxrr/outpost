@@ -13,6 +13,7 @@ import (
 	"github.com/emersion/go-imap/v2"
 	gomail "github.com/emersion/go-message/mail"
 
+	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
@@ -153,7 +154,7 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 			}
 			if wasScheduled && len(marked.RawMessage) > 0 {
 				updatedRaw := replaceMessageDate(marked.RawMessage, sendAt)
-				if err := q.UpdateMailOutboxRawMessage(ctx, sqlcgen.UpdateMailOutboxRawMessageParams{
+				if _, err := q.UpdateMailOutboxRawMessage(ctx, sqlcgen.UpdateMailOutboxRawMessageParams{
 					RawMessage: updatedRaw, WorkspaceID: workspaceID, ID: marked.ID,
 				}); err != nil {
 					return sqlcgen.MailOutbox{}, err
@@ -173,6 +174,36 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 		if err != nil {
 			return err
 		}
+		if len(row.RawMessage) == 0 {
+			assembledRaw, aerr := s.assembleDeferredOutboxRaw(attemptCtx, acct, row, sendAt)
+			if aerr != nil {
+				if errors.Is(aerr, ErrAccountNotFound) {
+					return nil
+				}
+				if finalAttempt || !sendErrorIsTemporary(aerr) {
+					s.failOutbox(ctx, row, aerr.Error())
+					return jobs.Permanent(aerr)
+				}
+				s.retryOutbox(ctx, row, aerr.Error())
+				return aerr
+			}
+			var updatedRows int64
+			if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				var uerr error
+				updatedRows, uerr = q.UpdateMailOutboxRawMessage(ctx, sqlcgen.UpdateMailOutboxRawMessageParams{
+					RawMessage:  assembledRaw,
+					WorkspaceID: workspaceID,
+					ID:          row.ID,
+				})
+				return uerr
+			}); err != nil {
+				return err
+			}
+			if updatedRows == 0 {
+				return nil // row was removed, cancelled, or already accepted meanwhile
+			}
+			row.RawMessage = assembledRaw
+		}
 		if err := s.submitOutbox(attemptCtx, acct, row); err != nil {
 			if errors.Is(err, ErrAccountNotFound) {
 				return nil
@@ -184,15 +215,35 @@ func (s *Service) runSendMessageJob(ctx context.Context, rc jobs.RunContext) err
 			s.retryOutbox(ctx, row, err.Error())
 			return err
 		}
-		nowStr := db.FormatTime(s.clock.Now().UTC())
+		acceptedAt := s.clock.Now().UTC()
+		nowStr := db.FormatTime(acceptedAt)
 		row, err = s.updateOutbox(ctx, func(ctx context.Context, q *sqlcgen.Queries) (sqlcgen.MailOutbox, error) {
 			if err := q.MarkMailOutboxAccepted(ctx, sqlcgen.MarkMailOutboxAcceptedParams{
 				SmtpAcceptedAt: nowStr, UpdatedAt: nowStr, WorkspaceID: workspaceID, ID: row.ID,
 			}); err != nil {
 				return sqlcgen.MailOutbox{}, err
 			}
+			if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+				if unsubID, uerr := q.CompleteMailUnsubscribeByOutboxID(ctx, sqlcgen.CompleteMailUnsubscribeByOutboxIDParams{
+					UnsubscribedAt: nowStr,
+					UpdatedAt:      nowStr,
+					WorkspaceID:    workspaceID,
+					OutboxID:       row.ID,
+				}); uerr == nil {
+					if uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, workspaceID, unsubID, row.MailAccountID, wsync.OpUpsert); cerr != nil {
+						return sqlcgen.MailOutbox{}, cerr
+					} else {
+						db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+					}
+				} else if !errors.Is(uerr, sql.ErrNoRows) {
+					return sqlcgen.MailOutbox{}, uerr
+				}
+			}
 			latest, err := q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: workspaceID, ID: row.ID})
 			if err != nil {
+				return sqlcgen.MailOutbox{}, err
+			}
+			if err := s.createFollowUpOnSMTPAcceptTx(ctx, q, latest, acceptedAt, nowStr); err != nil {
 				return sqlcgen.MailOutbox{}, err
 			}
 			// Now that SMTP has accepted the message, queue removal of its
@@ -428,10 +479,119 @@ func sendErrorIsTemporary(err error) bool {
 	case errors.Is(err, ErrSMTPAuthFailed), errors.Is(err, ErrSMTPNotConfigured),
 		errors.Is(err, ErrMailDestinationBlocked), errors.Is(err, ErrAccountNotFound),
 		errors.Is(err, ErrMailAuthFailed), errors.Is(err, ErrInvalidAccount), errors.Is(err, errNoRecipients),
-		errors.Is(err, ErrSMTPOutcomeUnknown), errors.Is(err, ErrMessageTooLarge):
+		errors.Is(err, ErrSMTPOutcomeUnknown), errors.Is(err, ErrMessageTooLarge), errors.Is(err, ErrInvalidCompose):
 		return false
 	}
 	return true
+}
+
+// assembleDeferredOutboxRaw builds the finalized RFC 5322 message for an Outbox
+// row whose raw_message was deferred at SendDraftAt time because of resized
+// inline images. All image decoding, 2x HiDPI downscaling, and MIME assembly
+// run outside any SQLite write transaction.
+func (s *Service) assembleDeferredOutboxRaw(ctx context.Context, acct sqlcgen.GetMailAccountForSyncRow, row sqlcgen.MailOutbox, sendAt time.Time) ([]byte, error) {
+	if row.DraftJson == "" || row.DraftJson == "{}" {
+		return nil, fmt.Errorf("%w: draft data is missing", ErrInvalidCompose)
+	}
+	var saved outboxDraft
+	if err := json.Unmarshal([]byte(row.DraftJson), &saved); err != nil {
+		return nil, fmt.Errorf("%w: invalid draft data", ErrInvalidCompose)
+	}
+
+	var (
+		from    MailAddress
+		replyTo []MailAddress
+	)
+	if saved.From != nil && strings.TrimSpace(saved.From.Address) != "" {
+		from = *saved.From
+		replyTo = saved.ReplyTo
+	} else {
+		identity, err := sendingIdentityTx(ctx, s.store.Queries(), row.WorkspaceID, acct.ID, saved.IdentityID)
+		if err != nil {
+			return nil, err
+		}
+		user, err := s.store.Queries().GetUserWithWorkspaceByID(ctx, acct.UserID)
+		if err != nil {
+			return nil, err
+		}
+		from, replyTo = senderFor(identity, user.DisplayName)
+	}
+
+	var files, inline []OutgoingPart
+	if row.DraftID != "" {
+		var err error
+		files, inline, err = outgoingPartsTx(ctx, s.store.Queries(), row.WorkspaceID, row.DraftID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	combinedHTML := saved.BodyHTML + saved.QuoteHTML
+	if !saved.PlainText && len(inline) > 0 {
+		allowed := make(map[string]bool, len(inline))
+		for _, p := range inline {
+			if p.Source != "" {
+				allowed[p.Source] = true
+			}
+		}
+		targets := inlineImageWidthTargets(combinedHTML, allowed)
+		for i := range inline {
+			targetW := targets[inline[i].Source]
+			data, outType, outName, derr := downscaleInlineImage(
+				ctx, inline[i].Data, inline[i].ContentType, inline[i].Filename, inline[i].Animated, targetW,
+			)
+			if derr != nil {
+				return nil, derr
+			}
+			inline[i].Data, inline[i].ContentType, inline[i].Filename = data, outType, outName
+		}
+	}
+
+	var (
+		calendarIMIP   []byte
+		calendarMethod string
+	)
+	if row.CalendarEventState == CalendarEventStatePending && strings.TrimSpace(row.CalendarEventIcal) != "" {
+		imip, err := calendar.BuildRequest(row.CalendarEventIcal)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidCompose, err.Error())
+		}
+		calendarIMIP = imip
+		calendarMethod = "REQUEST"
+	}
+
+	plainTextBody := saved.BodyText
+	if saved.PlainText && strings.TrimSpace(saved.QuoteHTML) != "" {
+		_, quote := composeBody(saved.QuoteHTML)
+		plainTextBody = saved.BodyText + "\n\n" + quote
+	}
+
+	built, err := BuildMessage(OutgoingMessage{
+		From:           from,
+		ReplyTo:        replyTo,
+		To:             saved.To,
+		Cc:             saved.Cc,
+		Bcc:            saved.Bcc,
+		Subject:        saved.Subject,
+		HTML:           combinedHTML,
+		PlainText:      saved.PlainText,
+		Text:           plainTextBody,
+		Attachments:    files,
+		Inline:         inline,
+		Date:           sendAt,
+		MessageID:      row.MessageIDHeader,
+		InReplyTo:      saved.InReplyTo,
+		References:     saved.References,
+		Calendar:       calendarIMIP,
+		CalendarMethod: calendarMethod,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(built.Raw)) > s.messageLimit(acct.SmtpMaxMessageBytes) {
+		return nil, ErrMessageTooLarge
+	}
+	return built.Raw, nil
 }
 
 // saveSentCopy appends the message to the Sent folder with \Seen. It returns
@@ -557,10 +717,27 @@ func (s *Service) updateOutbox(ctx context.Context, fn func(context.Context, *sq
 
 func (s *Service) failOutbox(ctx context.Context, row sqlcgen.MailOutbox, detail string) {
 	_, _ = s.updateOutbox(ctx, func(ctx context.Context, q *sqlcgen.Queries) (sqlcgen.MailOutbox, error) {
+		nowStr := db.FormatTime(s.clock.Now().UTC())
 		if err := q.MarkMailOutboxFailed(ctx, sqlcgen.MarkMailOutboxFailedParams{
-			LastError: detail, UpdatedAt: db.FormatTime(s.clock.Now().UTC()), WorkspaceID: row.WorkspaceID, ID: row.ID,
+			LastError: detail, UpdatedAt: nowStr, WorkspaceID: row.WorkspaceID, ID: row.ID,
 		}); err != nil {
 			return sqlcgen.MailOutbox{}, err
+		}
+		if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+			if unsubID, uerr := q.FailMailUnsubscribeByOutboxID(ctx, sqlcgen.FailMailUnsubscribeByOutboxIDParams{
+				LastError:   detail,
+				UpdatedAt:   nowStr,
+				WorkspaceID: row.WorkspaceID,
+				OutboxID:    row.ID,
+			}); uerr == nil {
+				uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, row.WorkspaceID, unsubID, row.MailAccountID, wsync.OpUpsert)
+				if cerr != nil {
+					return sqlcgen.MailOutbox{}, cerr
+				}
+				db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+			} else if !errors.Is(uerr, sql.ErrNoRows) {
+				return sqlcgen.MailOutbox{}, uerr
+			}
 		}
 		return q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{WorkspaceID: row.WorkspaceID, ID: row.ID})
 	})
@@ -601,13 +778,30 @@ func (s *Service) failOutboxOnJobFailureTx(ctx context.Context, q *sqlcgen.Queri
 		return nil
 	}
 	detail := outboxFailureDetail(row, cause)
+	nowStr := db.FormatTime(s.clock.Now().UTC())
 	if err := q.MarkMailOutboxFailed(ctx, sqlcgen.MarkMailOutboxFailedParams{
 		LastError:   detail,
-		UpdatedAt:   db.FormatTime(s.clock.Now().UTC()),
+		UpdatedAt:   nowStr,
 		WorkspaceID: row.WorkspaceID,
 		ID:          row.ID,
 	}); err != nil {
 		return err
+	}
+	if IsUnsubscribeOutboxKey(row.IdempotencyKey) {
+		if unsubID, uerr := q.FailMailUnsubscribeByOutboxID(ctx, sqlcgen.FailMailUnsubscribeByOutboxIDParams{
+			LastError:   detail,
+			UpdatedAt:   nowStr,
+			WorkspaceID: row.WorkspaceID,
+			OutboxID:    row.ID,
+		}); uerr == nil {
+			if uch, cerr := s.appendUnsubscribeChangeTx(ctx, q, row.WorkspaceID, unsubID, row.MailAccountID, wsync.OpUpsert); cerr != nil {
+				return cerr
+			} else {
+				db.AfterCommit(ctx, func() { s.notifyChanges([]wsync.Change{uch}) })
+			}
+		} else if !errors.Is(uerr, sql.ErrNoRows) {
+			return uerr
+		}
 	}
 	updated, err := q.GetMailOutbox(ctx, sqlcgen.GetMailOutboxParams{
 		WorkspaceID: row.WorkspaceID,

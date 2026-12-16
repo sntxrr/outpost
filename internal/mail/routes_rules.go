@@ -16,8 +16,10 @@ type createMailRuleBody struct {
 	Enabled        *bool               `json:"enabled,omitempty" doc:"Whether the rule runs automatically on incoming mail (defaults to true)."`
 	MatchMode      string              `json:"match_mode" enum:"all,any" doc:"Whether all conditions or any single condition must match."`
 	Conditions     []MailRuleCondition `json:"conditions" minItems:"1" maxItems:"20" doc:"Between 1 and 20 matching conditions."`
-	Actions        []MailRuleAction    `json:"actions" minItems:"1" maxItems:"6" doc:"Between 1 and 6 actions to perform when the rule matches."`
+	Actions        []MailRuleAction    `json:"actions,omitempty" maxItems:"6" doc:"0 to 6 actions to perform when the rule matches (at least 1 required unless show_as_view is true)."`
 	StopProcessing bool                `json:"stop_processing,omitempty" doc:"Stop evaluating lower-priority rules when this rule matches."`
+	ShowAsView     bool                `json:"show_as_view,omitempty" doc:"When true, matching active mail is shown as a Rule-backed Mail View in Views."`
+	ViewName       string              `json:"view_name,omitempty" maxLength:"256" doc:"Optional display name for the Rule-backed Mail View (defaults to rule name when blank; up to 100 characters after trimming)."`
 }
 
 type createMailRuleInput struct {
@@ -30,8 +32,10 @@ type updateMailRuleBody struct {
 	Enabled        *bool                `json:"enabled,omitempty" doc:"Updated enabled state."`
 	MatchMode      *string              `json:"match_mode,omitempty" enum:"all,any" doc:"Updated match mode."`
 	Conditions     *[]MailRuleCondition `json:"conditions,omitempty" minItems:"1" maxItems:"20" doc:"Replacement condition list (1 to 20 items)."`
-	Actions        *[]MailRuleAction    `json:"actions,omitempty" minItems:"1" maxItems:"6" doc:"Replacement action list (1 to 6 items)."`
+	Actions        *[]MailRuleAction    `json:"actions,omitempty" maxItems:"6" doc:"Replacement action list (0 to 6 items; at least 1 required unless show_as_view is true)."`
 	StopProcessing *bool                `json:"stop_processing,omitempty" doc:"Updated stop_processing flag."`
+	ShowAsView     *bool                `json:"show_as_view,omitempty" doc:"Updated show_as_view flag."`
+	ViewName       *string              `json:"view_name,omitempty" maxLength:"256" doc:"Updated optional display name for the Rule-backed Mail View."`
 }
 
 type updateMailRuleInput struct {
@@ -83,6 +87,13 @@ type mailRuleListOutput struct {
 	}
 }
 
+type mailRuleRunListOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         struct {
+		Items []MailRuleRunResource `json:"items" nullable:"false"`
+	}
+}
+
 func registerRuleRoutes(deps RouteDeps) {
 	huma.Register(deps.AuthedAPI, mailOperation(
 		"listMailRules", http.MethodGet, mailRulesPath,
@@ -119,6 +130,8 @@ func registerRuleRoutes(deps RouteDeps) {
 			Conditions:     in.Body.Conditions,
 			Actions:        in.Body.Actions,
 			StopProcessing: in.Body.StopProcessing,
+			ShowAsView:     in.Body.ShowAsView,
+			ViewName:       in.Body.ViewName,
 		})
 		if err != nil {
 			return nil, mapRuleError(ctx, deps, err)
@@ -166,6 +179,8 @@ func registerRuleRoutes(deps RouteDeps) {
 			Conditions:     in.Body.Conditions,
 			Actions:        in.Body.Actions,
 			StopProcessing: in.Body.StopProcessing,
+			ShowAsView:     in.Body.ShowAsView,
+			ViewName:       in.Body.ViewName,
 		})
 		if err != nil {
 			return nil, mapRuleError(ctx, deps, err)
@@ -194,8 +209,25 @@ func registerRuleRoutes(deps RouteDeps) {
 	})
 
 	huma.Register(deps.AuthedAPI, mailOperation(
+		"listMailRuleRuns", http.MethodGet, mailRulesPath+"/runs",
+		"List recent completed or failed background Mail Rule runs in the Workspace",
+	), func(ctx context.Context, _ *struct{}) (*mailRuleRunListOutput, error) {
+		svc, principal, err := requireMailService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		items, err := svc.ListRuleRuns(ctx, principal.WorkspaceID)
+		if err != nil {
+			return nil, mapRuleError(ctx, deps, err)
+		}
+		out := &mailRuleRunListOutput{CacheControl: privateNoStore}
+		out.Body.Items = items
+		return out, nil
+	})
+
+	huma.Register(deps.AuthedAPI, mailOperation(
 		"runMailRule", http.MethodPost, mailRulesPath+"/{id}/run",
-		"Preview or apply a single Mail Rule against current Inbox messages (up to 2,000 per run)",
+		"Preview or apply a single Mail Rule against current Inbox messages (running in background when over 2,000)",
 	), func(ctx context.Context, in *runMailRuleInput) (*runMailRuleOutput, error) {
 		svc, principal, err := requireMailService(ctx, deps)
 		if err != nil {

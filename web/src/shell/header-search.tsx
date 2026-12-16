@@ -16,6 +16,7 @@ import { Combobox } from '@base-ui/react/combobox';
 import { keepPreviousData, skipToken, useQueries, useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate, useParams } from '@tanstack/react-router';
 import {
+  AlarmClock,
   ArrowLeft,
   ArrowUpRight,
   Clock,
@@ -45,6 +46,7 @@ import { HighlightedTextView } from '../components/ui/highlighted-text';
 import { TagPillList } from '../components/ui/tag-pill-list';
 import { getBrowserTimeZone, resolveTimeZone } from '../lib/date-time';
 import { useMailAccounts } from '../mail/accounts-query';
+import { mailViewIcon, useMailViews } from '../mail/views-query';
 import { settingsControls, settingsSearchText, settingsSection, settingsSections } from '../settings/sections';
 import { shellNavigationProps } from './chrome';
 import { CREATE_PILLAR_LABELS, matchCreateActions } from './create-actions';
@@ -152,6 +154,7 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
   );
   const canSearch = searchablePillars.length > 0;
   const { data: mailAccountsData } = useMailAccounts(user.id, searchablePillars.includes('mail'));
+  const { data: mailViewsData } = useMailViews(user.id, { enabled: searchablePillars.includes('mail') });
   const mailAccounts = useMemo<readonly SearchMailAccount[]>(
     () => (mailAccountsData ?? []).map((acct) => ({ id: acct.id, name: acct.name, email: acct.email })),
     [mailAccountsData],
@@ -360,6 +363,32 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
       appPrefixes: PILLAR_APP_PREFIXES[targetPath] ?? [title.toLowerCase()],
       run: () => runAction(action),
     }));
+    if (searchablePillars.includes('mail')) {
+      items.push({
+        id: 'mail-follow-ups',
+        label: 'Follow-ups',
+        path: 'Email',
+        icon: AlarmClock,
+        kind: 'navigation',
+        pillar: 'mail',
+        keywords: 'follow-ups followups follow up reminders mail email waiting due',
+        searchOnly: true,
+        run: () => { void navigate({ to: '/mail', search: { view: 'follow_ups' } }); },
+      });
+      for (const mailView of mailViewsData ?? []) {
+        items.push({
+          id: `mail-view-${mailView.id}`,
+          label: mailView.name,
+          path: 'Email · Views',
+          icon: mailViewIcon(mailView),
+          kind: 'navigation',
+          pillar: 'mail',
+          keywords: `mail view views email ${mailView.name.toLowerCase()} ${mailView.id.toLowerCase()}`,
+          searchOnly: true,
+          run: () => { void navigate({ to: '/mail', search: { mail_view: mailView.id } }); },
+        });
+      }
+    }
     items.push({
       id: 'settings',
       label: 'User Settings',
@@ -403,7 +432,7 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
       });
     }
     return items;
-  }, [navigate, runAction, user.is_admin]);
+  }, [mailViewsData, navigate, runAction, searchablePillars, user.is_admin]);
 
   const commandEntries = useMemo<SearchEntry[]>(() => {
     const items: SearchEntry[] = [];

@@ -244,6 +244,7 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 
 	var (
 		change       wsync.Change
+		viewChanges  []wsync.Change
 		orphanedSHAs []string
 		unpinnedAny  bool
 	)
@@ -255,6 +256,7 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		orphanedSHAs = orphanedSHAs[:0]
+		viewChanges = viewChanges[:0]
 		unpinnedAny = false
 
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
@@ -306,11 +308,63 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 		}); err != nil {
 			return err
 		}
+		acctRules, err := q.ListMailAccountRules(ctx, sqlcgen.ListMailAccountRulesParams{
+			WorkspaceID:   workspaceID,
+			MailAccountID: accountID,
+		})
+		if err != nil {
+			return err
+		}
 		if err := q.DeleteMailRulesForAccount(ctx, sqlcgen.DeleteMailRulesForAccountParams{
 			WorkspaceID:   workspaceID,
 			MailAccountID: accountID,
 		}); err != nil {
 			return err
+		}
+		var deletedRuleViews bool
+		for _, r := range acctRules {
+			if r.ShowAsView == 0 {
+				continue
+			}
+			deletedRuleViews = true
+			vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   r.ID,
+				Op:           wsync.OpDelete,
+			})
+			if verr != nil {
+				return verr
+			}
+			viewChanges = append(viewChanges, vch)
+		}
+
+		if fuCounts, ferr := q.CountActiveMailFollowUps(ctx, sqlcgen.CountActiveMailFollowUpsParams{
+			WorkspaceID: workspaceID,
+			AccountID:   accountID,
+		}); ferr != nil {
+			return ferr
+		} else if fuCounts.DueCount > 0 || fuCounts.WaitingCount > 0 {
+			db.AfterCommit(ctx, func() {
+				s.publishFollowUpCounts(ctx, workspaceID, accountID)
+			})
+		}
+		hasViews, verr := q.AccountHasAnyMailViewMemberships(ctx, sqlcgen.AccountHasAnyMailViewMembershipsParams{
+			WorkspaceID:   workspaceID,
+			MailAccountID: accountID,
+		})
+		if verr != nil {
+			return verr
+		}
+		_, vipEmails, _, vipErr := resolveWorkspaceVIPsTx(ctx, q, workspaceID)
+		if vipErr != nil {
+			return vipErr
+		}
+		if hasViews != 0 || len(vipEmails) > 0 || deletedRuleViews {
+			db.AfterCommit(ctx, func() {
+				s.publishViewCounts(ctx, workspaceID, accountID)
+			})
 		}
 
 		n, err := q.DeleteMailAccount(ctx, sqlcgen.DeleteMailAccountParams{
@@ -392,6 +446,9 @@ func (s *Service) DeleteAccount(ctx context.Context, workspaceID, userID, accoun
 
 	if s.syncSvc != nil {
 		s.syncSvc.NotifyChange(change)
+		for _, vch := range viewChanges {
+			s.syncSvc.NotifyChange(vch)
+		}
 	}
 
 	// Remove unshared blob files from disk safely under the blob cache lock.
@@ -436,6 +493,14 @@ func cancelQueuedMailJobsForAccountTx(ctx context.Context, q *sqlcgen.Queries, w
 	}
 	snoozeSet := stringSet(snoozeIDs)
 
+	followUpIDs, err := q.ListMailAccountFollowUpIDs(ctx, sqlcgen.ListMailAccountFollowUpIDsParams{
+		WorkspaceID: workspaceID, MailAccountID: accountID,
+	})
+	if err != nil {
+		return err
+	}
+	followUpSet := stringSet(followUpIDs)
+
 	msgIDs, err := q.ListMailAccountMessageIDs(ctx, sqlcgen.ListMailAccountMessageIDsParams{
 		WorkspaceID: workspaceID, MailAccountID: accountID,
 	})
@@ -444,8 +509,19 @@ func cancelQueuedMailJobsForAccountTx(ctx context.Context, q *sqlcgen.Queries, w
 	}
 	msgSet := stringSet(msgIDs)
 
+	acctRules, err := q.ListMailAccountRules(ctx, sqlcgen.ListMailAccountRulesParams{
+		WorkspaceID: workspaceID, MailAccountID: accountID,
+	})
+	if err != nil {
+		return err
+	}
+	ruleSet := make(map[string]bool, len(acctRules))
+	for _, r := range acctRules {
+		ruleSet[r.ID] = true
+	}
+
 	for _, job := range queued {
-		if !queuedJobBelongsToAccount(job, accountID, draftSet, outboxSet, snoozeSet, msgSet) {
+		if !queuedJobBelongsToAccount(job, accountID, draftSet, outboxSet, snoozeSet, followUpSet, msgSet, ruleSet) {
 			continue
 		}
 		if _, err := q.CancelQueuedJobByID(ctx, sqlcgen.CancelQueuedJobByIDParams{
@@ -454,6 +530,17 @@ func cancelQueuedMailJobsForAccountTx(ctx context.Context, q *sqlcgen.Queries, w
 			WorkspaceID: sql.NullString{String: workspaceID, Valid: true},
 		}); err != nil {
 			return err
+		}
+		if job.Kind == KindRunRule {
+			var p runRuleJobPayload
+			if json.Unmarshal([]byte(job.PayloadJson), &p) == nil && p.RunID != "" {
+				if _, err := q.DeleteIncompleteMailRuleRun(ctx, sqlcgen.DeleteIncompleteMailRuleRunParams{
+					WorkspaceID: workspaceID,
+					ID:          p.RunID,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -470,14 +557,17 @@ func stringSet(items []string) map[string]bool {
 func queuedJobBelongsToAccount(
 	job sqlcgen.ListQueuedMailJobsForWorkspaceRow,
 	accountID string,
-	draftSet, outboxSet, snoozeSet, msgSet map[string]bool,
+	draftSet, outboxSet, snoozeSet, followUpSet, msgSet, ruleSet map[string]bool,
 ) bool {
 	switch job.Kind {
-	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages:
+	case KindSyncAccount, KindSyncInbox, KindCleanupDraft, KindMoveMessages, KindDeleteMessages, KindRunRule, KindUnsubscribePost, KindViewsBackfill:
 		var p struct {
 			AccountID string `json:"account_id"`
 		}
 		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && p.AccountID == accountID
+	case KindRuleViewBackfill:
+		var p ruleViewBackfillPayload
+		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && (p.AccountID == accountID || ruleSet[p.RuleID])
 	case KindSendMessage:
 		var p sendMessagePayload
 		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && outboxSet[p.OutboxID]
@@ -487,6 +577,9 @@ func queuedJobBelongsToAccount(
 	case KindWakeSnooze:
 		var p wakeSnoozePayload
 		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && snoozeSet[p.SnoozeID]
+	case KindWakeFollowUp:
+		var p wakeFollowUpPayload
+		return json.Unmarshal([]byte(job.PayloadJson), &p) == nil && (p.AccountID == accountID || followUpSet[p.FollowUpID])
 	case KindStoreFlags:
 		var p storeFlagsPayload
 		if err := json.Unmarshal([]byte(job.PayloadJson), &p); err == nil {

@@ -210,6 +210,41 @@ func (q *Queries) ListMailAccountDraftIDs(ctx context.Context, arg ListMailAccou
 	return items, nil
 }
 
+const listMailAccountFollowUpIDs = `-- name: ListMailAccountFollowUpIDs :many
+SELECT id
+FROM mail_follow_ups
+WHERE workspace_id = ?1
+  AND mail_account_id = ?2
+`
+
+type ListMailAccountFollowUpIDsParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	MailAccountID string `json:"mail_account_id"`
+}
+
+func (q *Queries) ListMailAccountFollowUpIDs(ctx context.Context, arg ListMailAccountFollowUpIDsParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listMailAccountFollowUpIDs, arg.WorkspaceID, arg.MailAccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMailAccountMessageIDs = `-- name: ListMailAccountMessageIDs :many
 SELECT id
 FROM mail_messages
@@ -320,7 +355,7 @@ SELECT id, kind, CAST(coalesce(dedupe_key, '') AS TEXT) AS dedupe_key, payload_j
 FROM jobs
 WHERE workspace_id = ?1
   AND status = 'queued'
-  AND kind LIKE 'mail.%'
+  AND (kind LIKE 'mail.%' OR kind IN ('maintenance.mail_views_backfill', 'maintenance.mail_rule_view_backfill'))
 `
 
 type ListQueuedMailJobsForWorkspaceRow struct {

@@ -1,7 +1,6 @@
 import { AlertTriangle, ChevronDown, ChevronUp, Filter, GripVertical, Play, Plus } from 'lucide-react';
 import { type CSSProperties, type DragEvent, useMemo, useRef, useState } from 'react';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
-import { Dialog } from '../components/ui/dialog';
 import { EmptyState } from '../components/ui/empty-state';
 import { showToast } from '../components/ui/toast';
 import { formatDateTime, useDateTimePreferences } from '../lib/date-time';
@@ -10,9 +9,6 @@ import { type MailAccount, useMailAccounts } from '../mail/accounts-query';
 import {
   type MailFolder,
   type MailRule,
-  type MailRuleAction,
-  type MailRuleCondition,
-  type MailRuleRunResult,
   useDeleteMailRule,
   useMailFolders,
   useMailRules,
@@ -21,6 +17,12 @@ import {
   useUpdateMailRule,
 } from '../mail/api';
 import { MailRuleDialog } from '../mail/rule-dialog';
+import { MailRuleRunDialog, type MailRuleRunPreview } from '../mail/rule-run-dialog';
+import {
+  effectiveMailRuleViewName,
+  summarizeMailRuleCondition,
+  summarizeMailRuleOutcome,
+} from '../mail/rule-summary';
 import '../components/ui/switch-row.css';
 import './mail-rules.css';
 
@@ -28,63 +30,6 @@ const MAIL_RULE_DRAG_TYPE = 'application/x-outpost-mail-rule';
 
 function isMailRuleDrag(event: Pick<DragEvent, 'dataTransfer'>): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes(MAIL_RULE_DRAG_TYPE);
-}
-
-function summarizeCondition(cond: MailRuleCondition): string {
-  switch (cond.field) {
-    case 'has_attachment':
-      return cond.operator === 'is_true' ? 'Has attachment' : 'Has no attachment';
-    case 'mailing_list':
-      if (cond.operator === 'is_true') return 'Is a mailing list';
-      if (cond.operator === 'is_false') return 'Is not a mailing list';
-      return `Mailing list ${operatorPhrase(cond.operator)} "${cond.value ?? ''}"`;
-    case 'from':
-      return `From ${operatorPhrase(cond.operator)} "${cond.value ?? ''}"`;
-    case 'to_cc':
-      return `To/Cc ${operatorPhrase(cond.operator)} "${cond.value ?? ''}"`;
-    case 'subject':
-      return `Subject ${operatorPhrase(cond.operator)} "${cond.value ?? ''}"`;
-    case 'body':
-      return `Body ${operatorPhrase(cond.operator)} "${cond.value ?? ''}"`;
-  }
-}
-
-function operatorPhrase(op: MailRuleCondition['operator']): string {
-  switch (op) {
-    case 'contains':
-      return 'contains';
-    case 'not_contains':
-      return 'does not contain';
-    case 'equals':
-      return 'equals';
-    case 'starts_with':
-      return 'starts with';
-    case 'ends_with':
-      return 'ends with';
-    case 'is_true':
-      return 'is yes';
-    case 'is_false':
-      return 'is no';
-  }
-}
-
-function summarizeAction(action: MailRuleAction, foldersByID: Map<string, MailFolder>): string {
-  switch (action.type) {
-    case 'move_to_folder': {
-      const folder = action.folder_id ? foldersByID.get(action.folder_id) : undefined;
-      return folder ? `Move to ${folder.display_name || folder.imap_name}` : 'Move to missing folder';
-    }
-    case 'archive':
-      return 'Archive';
-    case 'trash':
-      return 'Move to Trash';
-    case 'mark_read':
-      return 'Mark as read';
-    case 'star':
-      return 'Star';
-    case 'pin':
-      return 'Pin to Inbox';
-  }
 }
 
 function swatchStyle(color: string): CSSProperties {
@@ -100,7 +45,6 @@ export function MailRules({ userID }: { userID: string }) {
   const deleteMutation = useDeleteMailRule(userID);
   const reorderMutation = useReorderMailRules(userID);
   const previewRunMutation = useRunMailRule(userID);
-  const applyRunMutation = useRunMailRule(userID);
   const dateTimePrefs = useDateTimePreferences(userID);
 
   const [creating, setCreating] = useState(false);
@@ -108,7 +52,7 @@ export function MailRules({ userID }: { userID: string }) {
   const [deleting, setDeleting] = useState<MailRule | null>(null);
   const [togglingID, setTogglingID] = useState<string | null>(null);
   const [previewingID, setPreviewingID] = useState<string | null>(null);
-  const [runPreview, setRunPreview] = useState<{ rule: MailRule; result: MailRuleRunResult } | null>(null);
+  const [runPreview, setRunPreview] = useState<MailRuleRunPreview | null>(null);
   const [announcement, setAnnouncement] = useState('');
 
   const [dragRuleID, setDragRuleID] = useState<string | null>(null);
@@ -191,7 +135,6 @@ export function MailRules({ userID }: { userID: string }) {
 
   function handleRunNowPreview(rule: MailRule) {
     if (previewingID !== null) return;
-    applyRunMutation.reset();
     setPreviewingID(rule.id);
     previewRunMutation.mutate(
       { id: rule.id, dryRun: true },
@@ -272,8 +215,9 @@ export function MailRules({ userID }: { userID: string }) {
             const account = rule.mail_account_id ? accountsByID.get(rule.mail_account_id) : undefined;
             const dropPos = dropTarget?.ruleID === rule.id ? dropTarget.placement : undefined;
             const isDragging = dragRuleID === rule.id;
-            const conditionSummary = rule.conditions.map(summarizeCondition).join(' · ');
-            const actionSummary = rule.actions.map((a) => summarizeAction(a, foldersByID)).join(', ');
+            const conditionSummary = rule.conditions.map(summarizeMailRuleCondition).join(' · ');
+            const actionSummary = summarizeMailRuleOutcome(rule, foldersByID);
+            const ruleViewName = rule.show_as_view ? effectiveMailRuleViewName(rule) : '';
             const lastMatchedLabel = rule.last_matched_at
               ? formatDateTime(rule.last_matched_at, dateTimePrefs, { style: 'short' })
               : '';
@@ -400,6 +344,11 @@ export function MailRules({ userID }: { userID: string }) {
                             ? account.name || account.email
                             : 'Removed account'}
                       </span>
+                      {rule.show_as_view && (
+                        <span className="mail-rule-badge" data-testid="mail-rule-view-badge">
+                          View: {ruleViewName}
+                        </span>
+                      )}
                       {rule.stop_processing && (
                         <span className="mail-rule-badge">Stops processing</span>
                       )}
@@ -440,18 +389,20 @@ export function MailRules({ userID }: { userID: string }) {
                       aria-label={`Enable ${rule.name}`}
                       onChange={(event) => handleToggleEnabled(rule, event.currentTarget.checked)}
                     />
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      aria-label={`Run ${rule.name} now`}
-                      disabled={previewingID !== null}
-                      aria-busy={previewingID === rule.id || undefined}
-                      data-testid={`mail-rule-run-${rule.id}`}
-                      onClick={() => handleRunNowPreview(rule)}
-                    >
-                      <Play size={13} aria-hidden="true" />
-                      {previewingID === rule.id ? 'Checking…' : 'Run now'}
-                    </button>
+                    {rule.actions.length > 0 && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        aria-label={`Run ${rule.name} now`}
+                        disabled={previewingID !== null}
+                        aria-busy={previewingID === rule.id || undefined}
+                        data-testid={`mail-rule-run-${rule.id}`}
+                        onClick={() => handleRunNowPreview(rule)}
+                      >
+                        <Play size={13} aria-hidden="true" />
+                        {previewingID === rule.id ? 'Checking…' : 'Run now'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="secondary-button"
@@ -487,6 +438,9 @@ export function MailRules({ userID }: { userID: string }) {
           onSaved={(created) => {
             showToast({ message: `Created rule "${created.name}"` });
           }}
+          onRunPreview={(created, result) => {
+            setRunPreview({ rule: created, result });
+          }}
         />
       )}
 
@@ -499,13 +453,20 @@ export function MailRules({ userID }: { userID: string }) {
           onSaved={(saved) => {
             showToast({ message: `Saved rule "${saved.name}"` });
           }}
+          onRunPreview={(saved, result) => {
+            setRunPreview({ rule: saved, result });
+          }}
         />
       )}
 
       {deleting && (
         <ConfirmDialog
           title={`Delete "${deleting.name}"?`}
-          message="Future incoming messages will no longer match this rule. Messages already filed are not changed."
+          message={
+            deleting.show_as_view
+              ? 'Future incoming messages will no longer match this rule, and its Mail View will be removed. Messages already filed are not changed.'
+              : 'Future incoming messages will no longer match this rule. Messages already filed are not changed.'
+          }
           confirmLabel="Delete rule"
           destructive
           pending={deleteMutation.isPending}
@@ -526,102 +487,15 @@ export function MailRules({ userID }: { userID: string }) {
         />
       )}
 
-      {runPreview && (() => {
-        const { rule, result } = runPreview;
-        const hasMailingListCond = rule.conditions.some((c) => c.field === 'mailing_list');
-        const hasMoveAction = rule.actions.some(
-          (a) => a.type === 'move_to_folder' || a.type === 'archive' || a.type === 'trash',
-        );
-        const actionSummary = rule.actions.map((a) => summarizeAction(a, foldersByID)).join(', ');
-        const previewBody = (
-          <div className="mail-rule-run-preview">
-            <p className="mail-rule-run-summary" data-testid="mail-rule-run-match-count">
-              {result.matched_count === 0
-                ? 'No current Inbox messages match this rule.'
-                : `This rule matches ${result.matched_count} ${result.matched_count === 1 ? 'message' : 'messages'} currently in Inbox.`}
-            </p>
-            {result.matched_count > 0 && (
-              <p className="mail-rule-run-detail">
-                Actions: {actionSummary}.
-              </p>
-            )}
-            {result.truncated && (
-              <p className="mail-rule-run-note" data-testid="mail-rule-run-truncated">
-                {hasMoveAction
-                  ? 'Only the newest 2,000 Inbox messages were scanned. Run this rule again after it finishes to process older messages.'
-                  : 'Only the newest 2,000 Inbox messages were scanned.'}
-              </p>
-            )}
-            {hasMailingListCond && (
-              <p className="mail-rule-run-note" data-testid="mail-rule-run-list-note">
-                Mailing list conditions match newly synced mail and messages whose headers have been hydrated.
-              </p>
-            )}
-            {rule.missing_folder && (
-              <p className="mail-rule-run-warning" data-testid="mail-rule-run-missing-folder">
-                <AlertTriangle size={14} aria-hidden="true" />
-                This rule’s destination folder is missing, so its move action will be skipped.
-              </p>
-            )}
-          </div>
-        );
-
-        if (result.matched_count === 0) {
-          return (
-            <Dialog
-              title={`Run "${rule.name}" now`}
-              testID="mail-rule-run-dialog"
-              close={() => setRunPreview(null)}
-            >
-              <div className="mail-rule-run-empty-body">
-                {previewBody}
-                <div className="confirm-dialog-actions">
-                  <button type="button" className="primary-button" onClick={() => setRunPreview(null)}>
-                    Close
-                  </button>
-                </div>
-              </div>
-            </Dialog>
-          );
-        }
-
-        return (
-          <ConfirmDialog
-            title={`Run "${rule.name}" now?`}
-            testID="mail-rule-run-dialog"
-            message={previewBody}
-            confirmLabel={
-              result.matched_count === 1
-                ? 'Apply to 1 message'
-                : `Apply to ${result.matched_count} messages`
-            }
-            pending={applyRunMutation.isPending}
-            error={applyRunMutation.error?.message}
-            close={() => {
-              applyRunMutation.reset();
-              setRunPreview(null);
-            }}
-            onConfirm={() => {
-              const target = rule;
-              applyRunMutation.mutate(
-                { id: target.id, dryRun: false },
-                {
-                  onSuccess: (applied) => {
-                    setRunPreview(null);
-                    const appliedWord = applied.applied_count === 1 ? 'message' : 'messages';
-                    const summary =
-                      applied.skipped_count > 0
-                        ? `Applied "${target.name}" to ${applied.applied_count} ${appliedWord} (${applied.skipped_count} skipped)`
-                        : `Applied "${target.name}" to ${applied.applied_count} ${appliedWord}`;
-                    setAnnouncement(`${summary}.`);
-                    showToast({ message: summary });
-                  },
-                },
-              );
-            }}
-          />
-        );
-      })()}
+      {runPreview && (
+        <MailRuleRunDialog
+          userID={userID}
+          preview={runPreview}
+          folders={foldersQuery.data}
+          close={() => setRunPreview(null)}
+          onAnnounce={(msg) => setAnnouncement(`${msg}.`)}
+        />
+      )}
     </section>
   );
 }

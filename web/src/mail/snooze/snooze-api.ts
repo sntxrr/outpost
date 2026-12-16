@@ -37,7 +37,7 @@ function batches(rowIDs: string[]): string[][] {
 }
 
 function refreshMail(queryClient: QueryClient, userID: string) {
-  for (const kind of ['conversations', 'conversation', 'messages', 'message', 'search', 'snooze-counts']) {
+  for (const kind of ['conversations', 'conversation', 'messages', 'message', 'search', 'snooze-counts', 'views']) {
     void queryClient.invalidateQueries({ queryKey: ['mail', userID, kind] });
   }
   void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });

@@ -428,3 +428,59 @@ func TestMailRulesNestedFolderAndAccountIsolation(t *testing.T) {
 		t.Fatalf("Bob rule mutated by failed cross-Workspace PATCH: %+v", bobRules)
 	}
 }
+
+func listMailRuleRunsHTTP(t *testing.T, f isolationFixture, cookie *http.Cookie) []mail.MailRuleRunResource {
+	t.Helper()
+	resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailRulesPath+"/runs", nil, cookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	return decodeIsolation[struct {
+		Items []mail.MailRuleRunResource `json:"items"`
+	}](t, raw).Items
+}
+
+// TestMailRuleRunsWorkspaceListIsolation verifies that GET /api/v1/mail/rules/runs
+// requires authentication, isolates completed/failed runs strictly per Workspace
+// (never leaking to another User or Admin), and excludes non-terminal queued/running rows.
+func TestMailRuleRunsWorkspaceListIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailRulesPath+"/runs", nil, nil, nil)
+	assertAccountStatus(t, resp, raw, http.StatusUnauthorized, "unauthenticated")
+
+	now := db.FormatTime(f.ti.Clock.Now().UTC())
+	aliceDoneID := id.MustNew(id.PrefixMailRuleRun)
+	aliceQueuedID := id.MustNew(id.PrefixMailRuleRun)
+	bobFailedID := id.MustNew(id.PrefixMailRuleRun)
+
+	for _, seed := range []struct {
+		id          string
+		wsID        string
+		ruleName    string
+		status      string
+		completedAt any
+	}{
+		{aliceDoneID, f.alice.WorkspaceID, "Alice receipts", "completed", now},
+		{aliceQueuedID, f.alice.WorkspaceID, "Alice in progress", "queued", nil},
+		{bobFailedID, f.bob.WorkspaceID, "Bob newsletters", "failed", now},
+	} {
+		if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+			`INSERT INTO mail_rule_runs (id, workspace_id, rule_id, rule_name, dest_folder_id, status, applied_count, skipped_count, completed_at, created_at)
+			 VALUES (?, ?, NULL, ?, '', ?, 42, 0, ?, ?)`,
+			seed.id, seed.wsID, seed.ruleName, seed.status, seed.completedAt, now); err != nil {
+			t.Fatalf("seed mail_rule_runs %s: %v", seed.ruleName, err)
+		}
+	}
+
+	aliceRuns := listMailRuleRunsHTTP(t, f, f.aliceCookie)
+	if len(aliceRuns) != 1 || aliceRuns[0].ID != aliceDoneID || aliceRuns[0].RuleName != "Alice receipts" {
+		t.Fatalf("Alice rule runs = %+v, want only [%s]", aliceRuns, aliceDoneID)
+	}
+	bobRuns := listMailRuleRunsHTTP(t, f, f.bobCookie)
+	if len(bobRuns) != 1 || bobRuns[0].ID != bobFailedID || bobRuns[0].Status != "failed" {
+		t.Fatalf("Bob rule runs = %+v, want only [%s]", bobRuns, bobFailedID)
+	}
+	if adminRuns := listMailRuleRunsHTTP(t, f, f.adminCookie); len(adminRuns) != 0 {
+		t.Fatalf("Admin rule runs = %+v, want empty", adminRuns)
+	}
+}

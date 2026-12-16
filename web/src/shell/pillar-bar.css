@@ -76,7 +76,7 @@
   }
 
   .pillar-sidebar-body {
-    @apply flex min-h-0 flex-1 flex-col gap-4 p-3;
+    @apply relative flex min-h-0 flex-1 flex-col gap-4 p-3;
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: none;

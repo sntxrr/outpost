@@ -2,7 +2,25 @@ import { InfiniteQueryObserver, QueryClient, QueryObserver, type InfiniteData } 
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startAdminEventStream } from '../admin/events';
-import { mailFoldersKey, type MailFolder } from '../mail/api';
+import { mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
+import {
+  mailFollowUpCountsKey,
+  mailFollowUpsKey,
+  type MailFollowUpCounts,
+} from '../mail/follow-ups-api';
+import { mailRuleRunsKey } from '../mail/rule-runs-query';
+import {
+  mailMessageDetailPrefixKey,
+  mailUnsubscribesKey,
+  subscribeMailUnsubscribeEvents,
+} from '../mail/unsubscribe-api';
+import {
+  mailViewConversationsKey,
+  mailViewMessagesKey,
+  mailViewsKey,
+  type MailViewResource,
+} from '../mail/views-api';
+import { mailVIPsKey } from '../mail/vips-api';
 import { createWorkspaceEventDispatcher, type WorkspaceEventDispatcher } from './dispatcher';
 import { recordDriveQuerySeqValue } from './drive-seq';
 import {
@@ -1069,6 +1087,34 @@ describe('WorkspaceEventDispatcher — cross-Pillar invalidation, jobs, reconnec
     expect(notesListFetch).not.toHaveBeenCalled();
     expect(driveListFetch).not.toHaveBeenCalled();
   });
+
+  it('invalidates notification dismissals immediately on notifications item.changed without invalidating unrelated queries', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const dismissalsFetch = vi.fn(async () => []);
+    const driveListFetch = vi.fn(async () => ({ items: [] }));
+    observeQuery(queryClient, ['notifications', 'dismissals', userID], dismissalsFetch);
+    observeQuery(queryClient, ['drive', userID], driveListFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    dismissalsFetch.mockClear();
+    driveListFetch.mockClear();
+
+    conn.emit('item.changed', {
+      pillar: 'notifications',
+      resource_type: 'notification_dismissal',
+      resource_id: 'storage:workspace',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(dismissalsFetch).toHaveBeenCalledTimes(1);
+    expect(driveListFetch).not.toHaveBeenCalled();
+  });
 });
 
 describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up', () => {
@@ -1336,5 +1382,445 @@ describe('WorkspaceEventDispatcher — sequence-gated Drive initial SSE catch-up
     transport.latest().open();
     await vi.advanceTimersByTimeAsync(120);
     expect(listFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates only mail rule runs and rules on item.changed mail_rule_run without cancelling active message lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let messagesAborted = false;
+    let messagesDeferred = createDeferred<string>();
+    const messagesFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        messagesAborted = true;
+      });
+      return messagesDeferred.promise;
+    });
+    const ruleRunsFetch = vi.fn(async () => ['run-v1']);
+    const rulesFetch = vi.fn(async () => ['rule-v1']);
+
+    observeQuery(queryClient, mailRuleRunsKey(userID), ruleRunsFetch);
+    observeQuery(queryClient, mailRulesKey(userID), rulesFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    ruleRunsFetch.mockClear();
+    rulesFetch.mockClear();
+
+    // Start an in-flight active Mail message list fetch AFTER the stream is open.
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], messagesFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+
+    // Emit item.changed for mail_rule_run.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_rule_run',
+      resource_id: 'mrr_01',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(ruleRunsFetch).toHaveBeenCalledTimes(1);
+    expect(rulesFetch).toHaveBeenCalledTimes(1);
+    expect(messagesAborted).toBe(false);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+
+    messagesDeferred.resolve('messages-v1');
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('invalidates only mail unsubscribes and message details on item.changed mail_unsubscribe without cancelling active message lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let messagesAborted = false;
+    const messagesDeferred = createDeferred<string>();
+    const messagesFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        messagesAborted = true;
+      });
+      return messagesDeferred.promise;
+    });
+    let conversationsAborted = false;
+    const conversationsDeferred = createDeferred<string>();
+    const conversationsFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        conversationsAborted = true;
+      });
+      return conversationsDeferred.promise;
+    });
+    const unsubscribesFetch = vi.fn(async () => ['mun-v1']);
+    const msgOneFetch = vi.fn(async () => ({ id: 'msg_1' }));
+    const msgTwoFetch = vi.fn(async () => ({ id: 'msg_2' }));
+
+    const observedEvents: Array<{ userID: string; resourceID?: string }> = [];
+    cleanups.push(subscribeMailUnsubscribeEvents((ev) => observedEvents.push(ev)));
+
+    observeQuery(queryClient, mailUnsubscribesKey(userID), unsubscribesFetch);
+    observeQuery(queryClient, [...mailMessageDetailPrefixKey(userID), 'msg_1'], msgOneFetch);
+    observeQuery(queryClient, [...mailMessageDetailPrefixKey(userID), 'msg_2'], msgTwoFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    unsubscribesFetch.mockClear();
+    msgOneFetch.mockClear();
+    msgTwoFetch.mockClear();
+
+    // Start in-flight active Mail message and conversation list fetches AFTER the stream is open.
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], messagesFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversations', 'inbox'], conversationsFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    // Emit item.changed for mail_unsubscribe.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_unsubscribe',
+      resource_id: 'mun_01',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(unsubscribesFetch).toHaveBeenCalledTimes(1);
+    expect(msgOneFetch).toHaveBeenCalledTimes(1);
+    expect(msgTwoFetch).toHaveBeenCalledTimes(1);
+    expect(observedEvents).toEqual([{ userID, resourceID: 'mun_01' }]);
+    expect(messagesAborted).toBe(false);
+    expect(conversationsAborted).toBe(false);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    messagesDeferred.resolve('messages-v1');
+    conversationsDeferred.resolve('conversations-v1');
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('patches mail.counts_updated.follow_ups live and handles item.changed mail_follow_up without cancelling active message lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let messagesAborted = false;
+    const messagesDeferred = createDeferred<string>();
+    const messagesFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        messagesAborted = true;
+      });
+      return messagesDeferred.promise;
+    });
+    let conversationsAborted = false;
+    const conversationsDeferred = createDeferred<string>();
+    const conversationsFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        conversationsAborted = true;
+      });
+      return conversationsDeferred.promise;
+    });
+    const followUpsFetch = vi.fn(async () => ({ due: [], waiting: [], due_count: 0, waiting_count: 0 }));
+    const countsFetch = vi.fn(async (): Promise<MailFollowUpCounts> => ({ due_count: 0, waiting_count: 0 }));
+    const conversationFetch = vi.fn(async () => ({ id: 'thr_1' }));
+    const msgFetch = vi.fn(async () => ({ id: 'msg_1' }));
+
+    observeQuery(queryClient, mailFollowUpsKey(userID), followUpsFetch);
+    observeQuery(queryClient, mailFollowUpCountsKey(userID), countsFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversation', 'thr_1', 'without-trash'], conversationFetch);
+    observeQuery(queryClient, [...mailMessageDetailPrefixKey(userID), 'msg_1'], msgFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    followUpsFetch.mockClear();
+    countsFetch.mockClear();
+    conversationFetch.mockClear();
+    msgFetch.mockClear();
+
+    // Start in-flight active Mail message and conversation list fetches AFTER the stream opens.
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], messagesFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversations', 'inbox'], conversationsFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    // 1. mail.counts_updated with follow_ups only patches counts in place without refetching or cancelling lists.
+    conn.emit('mail.counts_updated', {
+      account_id: 'mac_1',
+      folders: [],
+      follow_ups: { due_count: 2, waiting_count: 3 },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(queryClient.getQueryData<MailFollowUpCounts>(mailFollowUpCountsKey(userID))).toEqual({
+      due_count: 2,
+      waiting_count: 3,
+    });
+    expect(countsFetch).not.toHaveBeenCalled();
+    expect(followUpsFetch).not.toHaveBeenCalled();
+    expect(messagesAborted).toBe(false);
+    expect(conversationsAborted).toBe(false);
+
+    // 2. Targeted item.changed (mail_follow_up) invalidates follow-up, conversation, and message detail queries
+    // without aborting or refetching active message lists.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_follow_up',
+      resource_id: 'mfu_01',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(followUpsFetch).toHaveBeenCalledTimes(1);
+    expect(countsFetch).toHaveBeenCalledTimes(1);
+    expect(conversationFetch).toHaveBeenCalledTimes(1);
+    expect(msgFetch).toHaveBeenCalledTimes(1);
+    expect(messagesAborted).toBe(false);
+    expect(conversationsAborted).toBe(false);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    messagesDeferred.resolve('messages-v1');
+    conversationsDeferred.resolve('conversations-v1');
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('patches mail.counts_updated.views in place and handles item.changed mail_view without cancelling active message lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let messagesAborted = false;
+    const messagesDeferred = createDeferred<string>();
+    const messagesFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        messagesAborted = true;
+      });
+      return messagesDeferred.promise;
+    });
+    let conversationsAborted = false;
+    const conversationsDeferred = createDeferred<string>();
+    const conversationsFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        conversationsAborted = true;
+      });
+      return conversationsDeferred.promise;
+    });
+
+    const initialViews: MailViewResource[] = [
+      {
+        id: 'invites',
+        kind: 'builtin',
+        name: 'Invites',
+        hidden: false,
+        supports_overrides: true,
+        unread_messages: 1,
+        unread_conversations: 1,
+      },
+      {
+        id: 'newsletters',
+        kind: 'builtin',
+        name: 'Newsletters',
+        hidden: false,
+        supports_overrides: true,
+        unread_messages: 2,
+        unread_conversations: 2,
+      },
+    ];
+    const viewsFetch = vi.fn(async () => initialViews);
+    const newslettersMsgsFetch = vi.fn(async () => ({ items: [] }));
+    const newslettersConvsFetch = vi.fn(async () => ({ items: [] }));
+    const invitesMsgsFetch = vi.fn(async () => ({ items: [] }));
+    const convDetailFetch = vi.fn(async () => ({ id: 'thr_1' }));
+    const msgDetailFetch = vi.fn(async () => ({ id: 'msg_1' }));
+
+    observeQuery(queryClient, mailViewsKey(userID, false), viewsFetch);
+    observeQuery(queryClient, mailViewMessagesKey(userID, 'newsletters', {}), newslettersMsgsFetch);
+    observeQuery(queryClient, mailViewConversationsKey(userID, 'newsletters', {}), newslettersConvsFetch);
+    observeQuery(queryClient, mailViewMessagesKey(userID, 'invites', {}), invitesMsgsFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversation', 'thr_1', 'without-trash'], convDetailFetch);
+    observeQuery(queryClient, [...mailMessageDetailPrefixKey(userID), 'msg_1'], msgDetailFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    viewsFetch.mockClear();
+    newslettersMsgsFetch.mockClear();
+    newslettersConvsFetch.mockClear();
+    invitesMsgsFetch.mockClear();
+    convDetailFetch.mockClear();
+    msgDetailFetch.mockClear();
+
+    // Start in-flight active Inbox message and conversation fetches AFTER the stream opens.
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], messagesFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversations', 'inbox'], conversationsFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    // 1. mail.counts_updated with views patches counts in place without refetching or cancelling active lists.
+    conn.emit('mail.counts_updated', {
+      account_id: 'mac_1',
+      folders: [],
+      views: [
+        { view_id: 'invites', unread_messages: 3, unread_conversations: 2 },
+        { view_id: 'newsletters', unread_messages: 0, unread_conversations: 0 },
+      ],
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(queryClient.getQueryData<MailViewResource[]>(mailViewsKey(userID, false))).toEqual([
+      expect.objectContaining({ id: 'invites', unread_messages: 3, unread_conversations: 2 }),
+      expect.objectContaining({ id: 'newsletters', unread_messages: 0, unread_conversations: 0 }),
+    ]);
+    expect(viewsFetch).not.toHaveBeenCalled();
+    expect(newslettersMsgsFetch).not.toHaveBeenCalled();
+    expect(messagesAborted).toBe(false);
+    expect(conversationsAborted).toBe(false);
+
+    // 2. Targeted item.changed (mail_view) invalidates views list, targeted view lists, and open detail queries
+    // without aborting or refetching active Inbox lists or unrelated views.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_view',
+      resource_id: 'newsletters',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(viewsFetch).toHaveBeenCalledTimes(1);
+    expect(newslettersMsgsFetch).toHaveBeenCalledTimes(1);
+    expect(newslettersConvsFetch).toHaveBeenCalledTimes(1);
+    expect(invitesMsgsFetch).not.toHaveBeenCalled();
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+    expect(msgDetailFetch).toHaveBeenCalledTimes(1);
+    expect(messagesAborted).toBe(false);
+    expect(conversationsAborted).toBe(false);
+    expect(messagesFetch).toHaveBeenCalledTimes(1);
+    expect(conversationsFetch).toHaveBeenCalledTimes(1);
+
+    messagesDeferred.resolve('messages-v1');
+    conversationsDeferred.resolve('conversations-v1');
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('handles item.changed mail_vip and contacts changes with targeted VIP invalidation without cancelling active Inbox lists', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    let inboxAborted = false;
+    const inboxDeferred = createDeferred<string>();
+    const inboxFetch = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener('abort', () => {
+        inboxAborted = true;
+      });
+      return inboxDeferred.promise;
+    });
+
+    let cachedVIPs: { items: Array<{ id: string; kind: 'contact' | 'email' }>; resolved_emails: string[] } = {
+      items: [],
+      resolved_emails: [],
+    };
+    const vipsFetch = vi.fn(async () => cachedVIPs);
+    const viewsFetch = vi.fn(async () => []);
+    const vipMsgsFetch = vi.fn(async () => ({ items: [] }));
+    const vipConvsFetch = vi.fn(async () => ({ items: [] }));
+    const invitesMsgsFetch = vi.fn(async () => ({ items: [] }));
+    const convDetailFetch = vi.fn(async () => ({ id: 'thr_open' }));
+
+    observeQuery(queryClient, mailVIPsKey(userID), vipsFetch);
+    observeQuery(queryClient, mailViewsKey(userID, false), viewsFetch);
+    observeQuery(queryClient, mailViewMessagesKey(userID, 'vip', {}), vipMsgsFetch);
+    observeQuery(queryClient, mailViewConversationsKey(userID, 'vip', {}), vipConvsFetch);
+    observeQuery(queryClient, mailViewMessagesKey(userID, 'invites', {}), invitesMsgsFetch);
+    observeQuery(queryClient, ['mail', userID, 'conversation', 'thr_open'], convDetailFetch);
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open();
+    await vi.advanceTimersByTimeAsync(200);
+    vipsFetch.mockClear();
+    viewsFetch.mockClear();
+    vipMsgsFetch.mockClear();
+    vipConvsFetch.mockClear();
+    invitesMsgsFetch.mockClear();
+    convDetailFetch.mockClear();
+
+    observeQuery(queryClient, ['mail', userID, 'messages', 'inbox'], inboxFetch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(inboxFetch).toHaveBeenCalledTimes(1);
+
+    // 1. item.changed (mail_vip) refreshes VIPs + VIP view + views list without cancelling Inbox or touching Invites.
+    conn.emit('item.changed', {
+      pillar: 'mail',
+      resource_type: 'mail_vip',
+      resource_id: 'mvp_1',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(1);
+    expect(viewsFetch).toHaveBeenCalledTimes(1);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(1);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(1);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+    expect(invitesMsgsFetch).not.toHaveBeenCalled();
+    expect(inboxAborted).toBe(false);
+    expect(inboxFetch).toHaveBeenCalledTimes(1);
+
+    // 2. Contact changes skip mail VIP refetches when the Workspace has no Contact-linked VIPs.
+    conn.emit('item.changed', {
+      pillar: 'contacts',
+      resource_type: 'contact',
+      resource_id: 'cnt_unrelated',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(1);
+    expect(viewsFetch).toHaveBeenCalledTimes(1);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(1);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(1);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+
+    // 2b. contact_trash changes (e.g. restoring a trashed Contact VIP when active items are empty) still refresh VIPs.
+    conn.emit('item.changed', {
+      pillar: 'contacts',
+      resource_type: 'contact_trash',
+      resource_id: 'cnt_restored',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(2);
+    expect(viewsFetch).toHaveBeenCalledTimes(2);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(2);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(2);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+
+    // 3. When a Contact VIP exists, Contact changes refresh VIP list + VIP views without refetching open mail details.
+    cachedVIPs = {
+      items: [{ id: 'mvp_1', kind: 'contact' }],
+      resolved_emails: ['ada@example.test'],
+    };
+    queryClient.setQueryData(mailVIPsKey(userID), cachedVIPs);
+    conn.emit('item.changed', {
+      pillar: 'contacts',
+      resource_type: 'contact',
+      resource_id: 'cnt_1',
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(vipsFetch).toHaveBeenCalledTimes(3);
+    expect(viewsFetch).toHaveBeenCalledTimes(3);
+    expect(vipMsgsFetch).toHaveBeenCalledTimes(3);
+    expect(vipConvsFetch).toHaveBeenCalledTimes(3);
+    expect(convDetailFetch).toHaveBeenCalledTimes(1);
+    expect(invitesMsgsFetch).not.toHaveBeenCalled();
+    expect(inboxAborted).toBe(false);
+
+    inboxDeferred.resolve('inbox-v1');
+    await vi.advanceTimersByTimeAsync(0);
   });
 });

@@ -1,0 +1,98 @@
+@reference "../styles.css";
+
+@layer components.mail {
+  .mail-unsubscribe-slot {
+    @apply inline-flex shrink-0 items-center text-xs;
+  }
+
+  .mail-unsubscribe-btn {
+    @apply inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-xs font-medium;
+    color: var(--text-secondary);
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .mail-unsubscribe-btn:not([aria-disabled="true"]):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mail-unsubscribe-btn:focus-visible,
+  .mail-unsubscribe-status:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+
+  .mail-unsubscribe-btn[aria-disabled="true"] {
+    @apply cursor-default opacity-60;
+  }
+
+  .mail-unsubscribe-status {
+    @apply inline-flex shrink-0 cursor-default items-center rounded px-1 py-0.5 text-xs;
+    color: var(--text-muted);
+  }
+
+  /* Lean post-unsubscribe banner rendered above the message body when a list
+     keeps emailing after a completed unsubscribe. */
+  .mail-unsubscribed-banner {
+    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-md px-3 py-2 text-xs;
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-subtle));
+    border: 1px solid color-mix(in oklab, var(--status-warn) 32%, var(--border-hairline));
+    color: var(--text-primary);
+  }
+
+  :root[data-surface="flat"] .mail-unsubscribed-banner {
+    border-radius: 0.375rem;
+  }
+
+  .mail-unsubscribed-banner-text {
+    @apply flex min-w-0 flex-1 items-center gap-2;
+    color: var(--text-secondary);
+  }
+
+  .mail-unsubscribed-banner-text > svg {
+    @apply shrink-0;
+    color: var(--status-warn);
+  }
+
+  .mail-unsubscribed-banner-actions {
+    @apply flex shrink-0 items-center gap-1.5;
+  }
+
+  .mail-unsubscribed-banner-action {
+    @apply shrink-0 text-xs font-medium;
+  }
+
+  .mail-unsubscribed-banner-dismiss {
+    @apply size-6 shrink-0;
+    min-inline-size: 1.5rem;
+    min-block-size: 1.5rem;
+    color: var(--text-muted);
+  }
+
+  .mail-unsubscribed-banner-dismiss:hover {
+    color: var(--text-primary);
+  }
+
+  .mail-unsubscribed-banner-error {
+    flex-basis: 100%;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mail-unsubscribe-btn {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .mail-unsubscribed-banner {
+      background: Canvas;
+      border: 1px solid CanvasText;
+      color: CanvasText;
+    }
+
+    .mail-unsubscribed-banner-text,
+    .mail-unsubscribed-banner-text > svg {
+      color: CanvasText;
+    }
+  }
+}

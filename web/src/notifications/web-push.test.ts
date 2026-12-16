@@ -10,8 +10,11 @@ import {
   calendarNotificationTarget,
   closeServiceWorkerNotifications,
   isOpenNotificationTarget,
+  mailFollowUpNotificationTag,
+  parseOSNotificationTag,
   registerOpenNotificationTarget,
   subscribeCurrentBrowser,
+  sweepStaleOSNotifications,
 } from './web-push';
 
 afterEach(() => {
@@ -131,6 +134,86 @@ describe('web-push subscription timezone header', () => {
       expect(postSpy).toHaveBeenLastCalledWith('/api/v1/push/subscriptions', expect.objectContaining({
         headers: { 'X-Outpost-Timezone': getBrowserTimeZone() },
       }));
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    }
+  });
+});
+
+describe('mail_followup OS notification tag and stale sweep', () => {
+  it('builds and parses outpost-mail-followup-<mfu> tags', () => {
+    expect(mailFollowUpNotificationTag('')).toBeNull();
+    expect(mailFollowUpNotificationTag('mfu_1234')).toBe('outpost-mail-followup-mfu_1234');
+    expect(parseOSNotificationTag('outpost-mail-followup-mfu_1234')).toEqual({
+      kind: 'mail_followup',
+      id: 'mfu_1234',
+    });
+  });
+
+  it('sweeps dismissed and resolved mail_followup OS notifications while keeping unresolved ones open', async () => {
+    const closeDismissed = vi.fn();
+    const closeResolved = vi.fn();
+    const closeActive = vi.fn();
+
+    const activeNotifications = [
+      {
+        tag: 'outpost-mail-followup-mfu_dismissed',
+        data: { user_id: 'usr_1', shown_at: 1_000 },
+        close: closeDismissed,
+      },
+      {
+        tag: 'outpost-mail-followup-mfu_resolved',
+        data: { user_id: 'usr_1', shown_at: 1_000 },
+        close: closeResolved,
+      },
+      {
+        tag: 'outpost-mail-followup-mfu_active',
+        data: { user_id: 'usr_1', shown_at: 1_000 },
+        close: closeActive,
+      },
+    ];
+    const origNav = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        serviceWorker: {
+          getRegistration: vi.fn(async () => ({
+            getNotifications: vi.fn(async () => activeNotifications),
+          })),
+        },
+      },
+    });
+
+    const getSpy = vi.spyOn(apiClient, 'GET').mockImplementation((async (_path: string, opts?: { params?: { path?: { id?: string }; query?: { type?: string } } }) => {
+      const id = opts?.params?.path?.id;
+      if (id === 'mfu_resolved') {
+        return { data: { resolved: true }, response: new Response(null, { status: 200 }) };
+      }
+      return { data: { resolved: false }, response: new Response(null, { status: 200 }) };
+    }) as never);
+
+    try {
+      await sweepStaleOSNotifications({
+        userID: 'usr_1',
+        dismissedAtByTag: new Map([['outpost-mail-followup-mfu_dismissed', 2_000]]),
+        kinds: ['mail'],
+      });
+
+      expect(closeDismissed).toHaveBeenCalledTimes(1);
+      expect(closeResolved).toHaveBeenCalledTimes(1);
+      expect(closeActive).not.toHaveBeenCalled();
+      expect(getSpy).toHaveBeenCalledWith(
+        '/api/v1/push/notifications/{id}',
+        expect.objectContaining({
+          params: { path: { id: 'mfu_resolved' }, query: { type: 'mail_followup' } },
+        }),
+      );
+      expect(getSpy).toHaveBeenCalledWith(
+        '/api/v1/push/notifications/{id}',
+        expect.objectContaining({
+          params: { path: { id: 'mfu_active' }, query: { type: 'mail_followup' } },
+        }),
+      );
     } finally {
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
     }

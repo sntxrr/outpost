@@ -66,6 +66,11 @@ type Options struct {
 	// mail). Delivery is post-commit so a notification error never rolls back
 	// saved mail.
 	OnNewMail func(ctx context.Context, arrivals []NewMailArrival)
+	// OnFollowUpDue is called best-effort post-commit when mail.wake_follow_up
+	// transitions a Follow-up Reminder from pending to due, so downstream Web
+	// Push wiring can dispatch zero-content notifications without rolling back
+	// the transition.
+	OnFollowUpDue func(ctx context.Context, ev FollowUpDueEvent)
 	// CheckMCPSourceRevoked resolves live revoked/deleted status for MCP
 	// credentials snapshotted on mail_outbox rows. Optional until MCP tables
 	// are wired.
@@ -85,6 +90,19 @@ type NewMailArrival struct {
 	MessageID   string
 	FromAddress string
 	Subject     string
+}
+
+// FollowUpDueEvent describes a Follow-up Reminder that just transitioned from
+// pending to due. Passed to Options.OnFollowUpDue post-commit for downstream
+// Web Push delivery.
+type FollowUpDueEvent struct {
+	WorkspaceID   string
+	UserID        string
+	AccountID     string
+	FollowUpID    string
+	ThreadID      string
+	SentMessageID string
+	RemindAt      string
 }
 
 // Service is the single runtime entry point for Email sync, sending, caching,
@@ -111,6 +129,7 @@ type Service struct {
 	imageSlots            chan struct{}
 	onSyncActivity        func(items, errs int64)
 	onNewMail             func(ctx context.Context, arrivals []NewMailArrival)
+	onFollowUpDue         func(ctx context.Context, ev FollowUpDueEvent)
 	checkMCPSourceRevoked MCPSourceRevocationChecker
 	authorizeMutation     func(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal, requireAdmin, requireStepUp bool) error
 
@@ -148,6 +167,18 @@ type Service struct {
 	// executeArrivalRulesSavepoint before evaluating rules in the arrival
 	// commit savepoint, to exercise error isolation and atomic visibility.
 	beforeExecArrivalRules func(workspaceID string, messageIDs []string) error
+	// beforeRunRuleChunk is a test hook invoked before each chunk of
+	// mail.run_rule to exercise mid-run account removal and terminal failures
+	// deterministically without wall-clock sleeps (guarded by mu).
+	beforeRunRuleChunk func(ctx context.Context, workspaceID, runID string, chunkIndex int) error
+	// beforeUnsubscribePost is a test hook invoked inside mail.unsubscribe_post
+	// right before executing the outbound HTTPS POST to exercise mid-flight
+	// account removal deterministically without wall-clock sleeps (guarded by mu).
+	beforeUnsubscribePost func(ctx context.Context, workspaceID, unsubscribeID, accountID string) error
+	// beforeWakeFollowUp is a test hook invoked inside mail.wake_follow_up
+	// right before opening its transition WriteTx to exercise mid-flight
+	// account removal deterministically without wall-clock sleeps (guarded by mu).
+	beforeWakeFollowUp func(ctx context.Context, workspaceID, followUpID, accountID string) error
 	// noListHeaders remembers cached raw blob SHAs already checked for List-Id /
 	// List-Unsubscribe and found to have neither, so repeat opens avoid disk I/O.
 	noListHeadersMu sync.Mutex
@@ -159,6 +190,24 @@ type Service struct {
 	htmlBackfillDeferDelay         time.Duration
 	htmlBackfillMaxBatchesPerSlice int
 	onHTMLBackfillSlice            func(htmlTextBackfillProgress)
+
+	// Tuning and test hooks for maintenance.mail_views_backfill (guarded by mu).
+	viewsBackfillBatchSize          int
+	viewsBackfillSliceBudget        time.Duration
+	viewsBackfillDeferDelay         time.Duration
+	viewsBackfillMaxBatchesPerSlice int
+	beforeViewsBackfillBatch        func(ctx context.Context, workspaceID, accountID string, batchIndex int) error
+
+	// Tuning and test hooks for maintenance.mail_rule_view_backfill (guarded by mu).
+	ruleViewBackfillBatchSize          int
+	ruleViewBackfillSliceBudget        time.Duration
+	ruleViewBackfillDeferDelay         time.Duration
+	ruleViewBackfillMaxBatchesPerSlice int
+	beforeRuleViewBackfillBatch        func(ctx context.Context, workspaceID, ruleID string, batchIndex int) error
+
+	// Tuning and test hooks for mail.reconcile_purchases (guarded by mu).
+	reconcilePurchasesBatch       int
+	beforeReconcilePurchasesBatch func(ctx context.Context, workspaceID string, batchIndex int) error
 
 	// Tuning and hooks for maintenance.mail_search_archive_purge and backfill (guarded by mu).
 	searchArchivePurgeBatchSize             int
@@ -238,6 +287,7 @@ func NewService(opts Options) (*Service, error) {
 		imageSlots:            make(chan struct{}, remoteImageSlots),
 		onSyncActivity:        opts.OnSyncActivity,
 		onNewMail:             opts.OnNewMail,
+		onFollowUpDue:         opts.OnFollowUpDue,
 		checkMCPSourceRevoked: opts.CheckMCPSourceRevoked,
 		authorizeMutation:     opts.AuthorizeMutation,
 		bimiResolver: bimi.NewResolver(bimi.Config{
@@ -288,6 +338,23 @@ func (s *Service) emitNewMail(ctx context.Context, arrivals []NewMailArrival) {
 	}
 }
 
+// SetOnFollowUpDue registers or clears the post-commit callback invoked when
+// mail.wake_follow_up transitions a Follow-up Reminder from pending to due.
+func (s *Service) SetOnFollowUpDue(fn func(ctx context.Context, ev FollowUpDueEvent)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onFollowUpDue = fn
+}
+
+func (s *Service) emitFollowUpDue(ctx context.Context, ev FollowUpDueEvent) {
+	s.mu.Lock()
+	fn := s.onFollowUpDue
+	s.mu.Unlock()
+	if fn != nil {
+		fn(ctx, ev)
+	}
+}
+
 func (s *Service) recordSyncActivity(items, errs int64) {
 	if s.onSyncActivity != nil && (items > 0 || errs > 0) {
 		s.onSyncActivity(items, errs)
@@ -322,6 +389,24 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if err := s.registerAutoApplyInviteJobs(mgr); err != nil {
 		return err
 	}
+	if err := s.registerRuleJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerUnsubscribeJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerFollowUpJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerViewsBackfillJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerRuleViewBackfillJobs(mgr); err != nil {
+		return err
+	}
+	if err := s.registerPurchasesReconcileJobs(mgr); err != nil {
+		return err
+	}
 	return s.registerTriageJobs(mgr)
 }
 
@@ -332,6 +417,9 @@ func (s *Service) Start(ctx context.Context) error {
 		return err
 	}
 	if err := s.enqueueHTMLTextBackfill(ctx); err != nil {
+		return err
+	}
+	if err := s.enqueuePendingViewsBackfills(ctx); err != nil {
 		return err
 	}
 	if err := s.enqueuePendingSearchArchivePurges(ctx); err != nil {

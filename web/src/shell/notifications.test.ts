@@ -2,28 +2,28 @@ import { describe, expect, it } from 'vitest';
 import type { components } from '../api/schema';
 import type { MailAccount } from '../mail/api';
 import type { OutboxEntry } from '../mail/outbox/outbox-query';
+import type { MailRuleRun } from '../mail/rule-runs-query';
 import {
   buildAdminStorageNotifications,
   buildAdminSystemNotifications,
   buildCalendarReminderNotifications,
   buildMailApprovalNotifications,
+  buildMailFollowUpNotifications,
+  buildMailRuleRunNotifications,
   buildMailSyncNotifications,
+  buildNotificationDismissalInputs,
   buildSyncConnectionNotifications,
   buildTaskNoticeNotifications,
   buildTaskReminderNotifications,
   buildWorkspaceStorageNotifications,
   clearTaskNotifications,
-  dismissAllNotifications,
-  dismissNotification,
   filterDismissedNotifications,
   groupNotifications,
   highestNotificationTone,
   isNotificationDismissible,
-  pruneDismissedForLoadedSources,
   publishTaskNotifications,
-  readDismissedNotifications,
   readTaskNotificationsSnapshot,
-  restoreDismissedNotifications,
+  staleDismissedIDsForLoadedSources,
   type NotificationItem,
   type TaskNotificationNotice,
 } from './notifications';
@@ -435,20 +435,13 @@ describe('workspace notification builders', () => {
       loadedPrefixes: ['tasks:event-deleted:'],
     });
 
-    // Publishing empty list keeps the source marked loaded so stale dismissals prune.
+    // Publishing empty list clears notices while keeping the source registered.
     publishTaskNotifications(userID, 'event-deleted', []);
     const afterClear = readTaskNotificationsSnapshot(userID);
     expect(afterClear).toEqual({
       notices: [],
       loadedPrefixes: ['tasks:event-deleted:'],
     });
-    expect(
-      pruneDismissedForLoadedSources(
-        { 'tasks:event-deleted:tsk_22': '2', 'admin:insecure-http': 'insecure-http' },
-        afterClear.loadedPrefixes,
-        [],
-      ),
-    ).toEqual({ 'admin:insecure-http': 'insecure-http' });
 
     clearTaskNotifications(userID, 'event-deleted');
     expect(readTaskNotificationsSnapshot(userID)).toEqual({ notices: [], loadedPrefixes: [] });
@@ -522,7 +515,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     },
   ];
 
-  it('orders groups cleanly: Mail approvals, Calendar reminders, Tasks, Sync errors, Storage, Admin', () => {
+  it('orders groups cleanly: Mail, Calendar reminders, Tasks, Sync errors, Storage, Admin', () => {
     const mailApproval: NotificationItem = {
       id: 'mail-approval:obx_1',
       revision: '"obx_1-1":active',
@@ -535,7 +528,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     };
     const groups = groupNotifications([...sampleItems, mailApproval]);
     expect(groups.map((g) => [g.id, g.label])).toEqual([
-      ['mail', 'Mail approvals'],
+      ['mail', 'Mail'],
       ['calendar', 'Calendar reminders'],
       ['tasks', 'Tasks'],
       ['sync', 'Sync errors'],
@@ -544,7 +537,7 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     ]);
   });
 
-  it('filters dismissed items matching the same revision, ignores stale dismissals for non-dismissible items, and resurfaces escalated items', () => {
+  it('filters dismissed items matching the same revision, excludes reminders from restorable Bell notices, ignores non-dismissible items, and resurfaces escalated items', () => {
     const dismissed = {
       'admin:insecure-http': 'insecure-http',
       'storage:workspace': 'warning',
@@ -552,39 +545,29 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
       'task-reminder:tk1': '456',
       'tasks:event-deleted:tsk_9': 'v1',
     };
-    const { active, dismissedCount } = filterDismissedNotifications(sampleItems, dismissed);
+    const { active, dismissedCount, restorableIDs } = filterDismissedNotifications(sampleItems, dismissed);
     expect(dismissedCount).toBe(2);
+    expect(restorableIDs).toEqual(['storage:workspace', 'tasks:event-deleted:tsk_9']);
     expect(active.map((i) => i.id)).toEqual([
       'admin:insecure-http',
       'mail:acc_1',
       'calendar:k1',
-      'task-reminder:tk1',
     ]);
   });
 
-  it('refuses to dismiss non-dismissible notifications individually or via dismissAll', () => {
-    const userID = 'usr_non_dismissible_test';
-    restoreDismissedNotifications(userID);
+  it('excludes non-dismissible items when building server dismissal upsert payloads and preserves notification tags', () => {
     const insecureHTTP = sampleItems[0]!;
     const workspaceStorage = sampleItems[1]!;
+    const calendarItem: NotificationItem = {
+      ...sampleItems[3]!,
+      notificationTag: 'outpost-calendar-e1',
+    };
 
-    dismissNotification(userID, insecureHTTP);
-    expect(readDismissedNotifications(userID)).toEqual({});
-
-    dismissAllNotifications(userID, [insecureHTTP, workspaceStorage]);
-    expect(readDismissedNotifications(userID)).toEqual({
-      'storage:workspace': 'warning',
-    });
-
-    const { active, dismissedCount } = filterDismissedNotifications(
-      [insecureHTTP, workspaceStorage],
-      readDismissedNotifications(userID),
-    );
-    expect(dismissedCount).toBe(1);
-    expect(active.map((item) => item.id)).toEqual(['admin:insecure-http']);
-
-    restoreDismissedNotifications(userID);
-    expect(readDismissedNotifications(userID)).toEqual({});
+    expect(buildNotificationDismissalInputs([insecureHTTP])).toEqual([]);
+    expect(buildNotificationDismissalInputs([insecureHTTP, workspaceStorage, calendarItem])).toEqual([
+      { item_id: 'storage:workspace', revision: 'warning' },
+      { item_id: 'calendar:k1', revision: '123', notification_tag: 'outpost-calendar-e1' },
+    ]);
   });
 
   it('computes the highest attention tone across active alerts', () => {
@@ -594,47 +577,199 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
     expect(highestNotificationTone(sampleItems)).toBe('error');
   });
 
-  it('prunes dismissed entries for cleared sources and legacy dismissals of non-dismissible alerts', () => {
-    const dismissed = {
-      'storage:workspace': 'warning',
-      'mail:acc_old': 'error:offline',
-      'admin:insecure-http': 'insecure-http',
-    };
-    // Only storage loaded (and cleared); mail/admin not loaded yet so their dismissals stay intact.
-    const afterStorageLoaded = pruneDismissedForLoadedSources(dismissed, ['storage:workspace'], []);
-    expect(afterStorageLoaded).toEqual({
-      'mail:acc_old': 'error:offline',
-      'admin:insecure-http': 'insecure-http',
-    });
-
-    // If a dismissible alert is still active with the same revision, nothing is pruned.
+  it('prunes cleared state-based Bell dismissals only when loaded data is newer, and never prunes event items or revision changes', () => {
+    const t0 = Date.parse('2026-12-15T12:00:00Z');
+    const t1 = Date.parse('2026-12-15T12:00:05Z');
+    const t2 = Date.parse('2026-12-15T12:00:10Z');
+    const dismissals = [
+      { item_id: 'storage:workspace', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail:acc_old', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail-follow-up:mfu_1', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail-approval:mob_1', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'mail-rule-run:mrr_1', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'calendar:["evt_1","","2027-03-10T09:45:00Z"]', dismissed_at: '2026-12-15T12:00:05Z' },
+      { item_id: 'task-reminder:["tsk_1","2027-03-10T10:00:00Z"]', dismissed_at: '2026-12-15T12:00:05Z' },
+    ];
+    // Storage cleared and freshly loaded after dismissal -> only storage:workspace is pruned; event items stay untouched.
     expect(
-      pruneDismissedForLoadedSources(
-        { 'storage:workspace': 'warning' },
-        ['storage:workspace'],
-        [sampleItems[1]!],
-      ),
-    ).toBeNull();
-
-    // A stale saved dismissal for a non-dismissible alert is pruned once its source loads.
-    expect(
-      pruneDismissedForLoadedSources(
-        { 'admin:insecure-http': 'insecure-http' },
-        ['admin:insecure-http'],
-        [sampleItems[0]!],
-      ),
-    ).toEqual({});
-
-    // Clearing mail-approval dismissals does not prune unrelated mail: sync dismissals, and vice versa.
-    expect(
-      pruneDismissedForLoadedSources(
-        {
-          'mail-approval:obx_done': '"obx_done-1":active',
-          'mail:acc_1': 'error:timeout',
-        },
-        ['mail-approval:'],
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t2 }],
         [],
       ),
-    ).toEqual({ 'mail:acc_1': 'error:timeout' });
+    ).toEqual(['storage:workspace']);
+    // Stale source cache (fetched BEFORE another device's dismissal) must NOT delete that dismissal.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t0 }],
+        [],
+      ),
+    ).toEqual([]);
+    // Exact timestamp match (same-second fetch after dismissal) is safe to prune.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t1 }],
+        [],
+      ),
+    ).toEqual(['storage:workspace']);
+    // When storage:workspace is still active (even at an escalated revision), do not delete the dismissal row;
+    // revision mismatch resurfaces via filterDismissedNotifications without racing a newer dismissal on another device.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t2 }],
+        [sampleItems[1]!],
+      ),
+    ).toEqual([]);
+    expect(
+      staleDismissedIDsForLoadedSources(
+        dismissals,
+        [{ prefix: 'storage:workspace', updatedAt: t2 }],
+        [{ ...sampleItems[1]!, revision: 'exceeded' }],
+      ),
+    ).toEqual([]);
+  });
+
+  it('builds dismissible Mail group notifications for completed and failed background rule runs', () => {
+    const runs: MailRuleRun[] = [
+      {
+        id: 'mrr_01',
+        rule_id: 'mrl_01',
+        rule_name: 'File receipts',
+        dest_folder_id: 'mfl_00000000-0000-7000-8000-000000000001',
+        dest_folder_name: 'Receipts',
+        status: 'completed',
+        applied_count: 248,
+        skipped_count: 2,
+        completed_at: '2026-12-15T12:00:00Z',
+        created_at: '2026-12-15T11:59:00Z',
+      },
+      {
+        id: 'mrr_02',
+        rule_name: 'Archive newsletters',
+        status: 'completed',
+        applied_count: 1,
+        skipped_count: 0,
+        completed_at: '2026-12-15T12:01:00Z',
+        created_at: '2026-12-15T12:00:00Z',
+      },
+      {
+        id: 'mrr_03',
+        rule_name: 'Zero matches',
+        status: 'completed',
+        applied_count: 0,
+        skipped_count: 0,
+        completed_at: '2026-12-15T12:02:00Z',
+        created_at: '2026-12-15T12:01:00Z',
+      },
+      {
+        id: 'mrr_04',
+        rule_name: 'Broken rule',
+        dest_folder_id: 'mfl_00000000-0000-7000-8000-000000000001',
+        dest_folder_name: 'Receipts',
+        status: 'failed',
+        applied_count: 200,
+        skipped_count: 0,
+        completed_at: '2026-12-15T12:03:00Z',
+        created_at: '2026-12-15T12:02:00Z',
+      },
+    ];
+
+    const items = buildMailRuleRunNotifications(runs);
+    expect(items).toHaveLength(4);
+    expect(items[0]).toMatchObject({
+      id: 'mail-rule-run:mrr_01',
+      revision: 'completed:2026-12-15T12:00:00Z',
+      group: 'mail',
+      tone: 'info',
+      title: 'Rule "File receipts" finished',
+      detail: 'Applied to 248 messages (2 skipped)',
+      actionLabel: 'Open Receipts',
+      destination: { to: '/mail', search: { folder: 'mfl_00000000-0000-7000-8000-000000000001' } },
+      testID: 'notification-mail-rule-run-mrr_01',
+    });
+    expect(isNotificationDismissible(items[0]!)).toBe(true);
+    expect(items[1]).toMatchObject({
+      id: 'mail-rule-run:mrr_02',
+      group: 'mail',
+      tone: 'info',
+      detail: 'Applied to 1 message',
+      actionLabel: 'View rules',
+      destination: { to: '/settings/mail', hash: 'mail-rules' },
+    });
+    expect(items[2]).toMatchObject({
+      id: 'mail-rule-run:mrr_03',
+      detail: 'No Inbox messages matched.',
+      destination: { to: '/settings/mail', hash: 'mail-rules' },
+    });
+    expect(items[3]).toMatchObject({
+      id: 'mail-rule-run:mrr_04',
+      group: 'mail',
+      tone: 'error',
+      title: 'Rule "Broken rule" failed',
+      detail: 'Stopped after applying to 200 messages. Run again from Rules if needed.',
+      actionLabel: 'View rules',
+      destination: { to: '/settings/mail', hash: 'mail-rules' },
+    });
+  });
+
+  it('builds due Follow-up Reminder entries in the Mail group with Follow-ups deep-link and OS notification tag', () => {
+    const dueItems: components['schemas']['MailFollowUpResource'][] = [
+      {
+        id: 'mfu_01',
+        account_id: 'mac_1',
+        thread_id: 'thr_1',
+        sent_message_id: 'msg_1',
+        remind_at: '2026-12-16T14:00:00Z',
+        status: 'due',
+        subject: 'Q4 contract review',
+        to: [{ name: 'Alex Rivera', address: 'alex@partner.example' }],
+        created_at: '2026-12-14T14:00:00Z',
+        updated_at: '2026-12-16T14:00:00Z',
+      },
+      {
+        id: 'mfu_pending',
+        account_id: 'mac_1',
+        thread_id: 'thr_2',
+        sent_message_id: 'msg_2',
+        remind_at: '2026-12-20T14:00:00Z',
+        status: 'pending',
+        subject: 'Still waiting',
+        to: [{ address: 'bob@partner.example' }],
+        created_at: '2026-12-14T14:00:00Z',
+        updated_at: '2026-12-14T14:00:00Z',
+      },
+    ];
+
+    const grouped = buildMailFollowUpNotifications(dueItems, true);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]).toMatchObject({
+      id: 'mail-follow-up:mfu_01',
+      revision: '2026-12-16T14:00:00Z:due',
+      group: 'mail',
+      tone: 'info',
+      title: 'Q4 contract review',
+      detail: 'Follow-up due · No reply from Alex Rivera',
+      actionLabel: 'Open follow-up',
+      destination: { to: '/mail', search: { view: 'follow_ups', message: 'thr_1' } },
+      testID: 'notification-mail-follow-up-mfu_01',
+      notificationTag: 'outpost-mail-followup-mfu_01',
+    });
+
+    const ungrouped = buildMailFollowUpNotifications(dueItems, false);
+    expect(ungrouped[0]?.destination).toEqual({
+      to: '/mail',
+      search: { view: 'follow_ups', message: 'msg_1' },
+    });
+
+    expect(buildNotificationDismissalInputs(grouped)).toEqual([
+      {
+        item_id: 'mail-follow-up:mfu_01',
+        revision: '2026-12-16T14:00:00Z:due',
+        notification_tag: 'outpost-mail-followup-mfu_01',
+      },
+    ]);
   });
 });

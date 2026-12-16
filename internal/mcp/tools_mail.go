@@ -1534,6 +1534,7 @@ func handleTriageMail(ctx context.Context, deps Dependencies, in TriageMailInput
 		FolderID:            strings.TrimSpace(in.FolderID),
 		View:                strings.TrimSpace(in.View),
 		DestinationFolderID: destFolderID,
+		SkipMoveHistory:     true,
 	})
 	if err != nil {
 		return nil, TriageMailOutput{}, mapMailToolError(err)

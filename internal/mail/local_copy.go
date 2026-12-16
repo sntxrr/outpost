@@ -121,7 +121,7 @@ func headersOnlyParts(bs imap.BodyStructure) (attachments []MailAttachmentMeta, 
 		attachments = append(attachments, MailAttachmentMeta{
 			ID:          attID,
 			PartID:      strconv.Itoa(i + 1),
-			Filename:    leaf.Filename(),
+			Filename:    bodyStructurePartFilename(leaf),
 			ContentType: ct,
 			SizeBytes:   size,
 			ContentID:   trimAngleBrackets(leaf.ID),
@@ -450,9 +450,18 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		return nil, err
 	}
 	type prepared struct {
-		body   fetchedBody
-		meta   BlobMeta
-		parsed ParsedMIME
+		body    fetchedBody
+		meta    BlobMeta
+		parsed  ParsedMIME
+		auth    TrustedAuthResult
+		listKey string
+	}
+	var authserv AuthservMatcher
+	if acct, aerr := s.store.Queries().GetMailAccount(ctx, sqlcgen.GetMailAccountParams{
+		WorkspaceID: workspaceID,
+		ID:          accountID,
+	}); aerr == nil {
+		authserv = AuthservMatcherForAccount(acct.Provider, acct.ImapHost)
 	}
 	items := make([]prepared, 0, len(bodies))
 	var releases []func()
@@ -468,13 +477,39 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		}
 		releases = append(releases, release)
 		parsed, _ := ParseMIME(b.raw)
-		items = append(items, prepared{body: b, meta: meta, parsed: parsed})
+		auth := ParseTrustedAuthResults(b.raw, authserv)
+		var fromAddr string
+		if len(parsed.From) > 0 {
+			fromAddr = parsed.From[0].Address
+		}
+		listKey := DeriveListKey(parsed.ListID, parsed.ListUnsubscribe, fromAddr)
+		items = append(items, prepared{body: b, meta: meta, parsed: parsed, auth: auth, listKey: listKey})
 	}
 
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	var change wsync.Change
+	var viewChanges []wsync.Change
 	var changed bool
+	var viewsTouched bool
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		viewChanges = viewChanges[:0]
+		viewsTouched = false
+		folderRole := ""
+		if f, ferr := q.GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
+			WorkspaceID: workspaceID,
+			ID:          folderID,
+		}); ferr == nil {
+			folderRole = f.Role
+		}
+		var enabledViewRules []MailRuleResource
+		if !isRuleViewExcludedFolderRole(folderRole) {
+			var rerr error
+			enabledViewRules, rerr = loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+			if rerr != nil {
+				return rerr
+			}
+		}
+		touchedViewSet := map[string]bool{}
 		for _, it := range items {
 			if err := q.UpsertMailBlob(ctx, sqlcgen.UpsertMailBlobParams{
 				WorkspaceID:     workspaceID,
@@ -491,26 +526,88 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 			if atts == nil {
 				atts = []MailAttachmentMeta{}
 			}
+			var existingFrom, existingSubject, existingListID, existingListUnsub, existingBodyStruct string
+			if existing, gerr := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
+				WorkspaceID: workspaceID,
+				ID:          it.body.messageID,
+			}); gerr == nil {
+				existingFrom = existing.FromAddress
+				existingSubject = existing.Subject
+				existingListID = existing.ListID
+				existingListUnsub = existing.ListUnsubscribe
+				existingBodyStruct = existing.BodyStructureJson
+			}
+			scoreFrom := existingFrom
+			if len(it.parsed.From) > 0 && strings.TrimSpace(it.parsed.From[0].Address) != "" {
+				scoreFrom = it.parsed.From[0].Address
+			}
+			scoreSubject := it.parsed.Subject
+			if scoreSubject == "" {
+				scoreSubject = existingSubject
+			}
+			scoreListID := it.parsed.ListID
+			if scoreListID == "" {
+				scoreListID = existingListID
+			}
+			scoreListUnsub := it.parsed.ListUnsubscribe
+			if scoreListUnsub == "" {
+				scoreListUnsub = existingListUnsub
+			}
+			purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+				FromAddress:       scoreFrom,
+				Subject:           scoreSubject,
+				TextBody:          it.parsed.TextBody,
+				ListID:            scoreListID,
+				ListUnsubscribe:   scoreListUnsub,
+				Attachments:       atts,
+				BodyStructureJSON: existingBodyStruct,
+				Schema:            it.parsed.PurchaseSchema,
+			})
 			n, err := q.SetMailMessageBody(ctx, sqlcgen.SetMailMessageBodyParams{
-				Snippet:         it.parsed.Snippet,
-				TextBody:        it.parsed.TextBody,
-				HasHtml:         boolToInt64(it.parsed.HasHTML),
-				HasAttachments:  boolToInt64(len(atts) > 0),
-				AttachmentsJson: mustMarshalJSON(atts),
-				RawBlobSha256:   it.meta.SHA256,
-				ListID:          it.parsed.ListID,
-				ListUnsubscribe: it.parsed.ListUnsubscribe,
-				UpdatedAt:       nowStr,
-				WorkspaceID:     workspaceID,
-				ID:              it.body.messageID,
-				Uidvalidity:     it.body.uidValidity,
-				Uid:             it.body.uid,
+				Snippet:               it.parsed.Snippet,
+				TextBody:              it.parsed.TextBody,
+				HasHtml:               boolToInt64(it.parsed.HasHTML),
+				HasAttachments:        boolToInt64(len(atts) > 0),
+				AttachmentsJson:       mustMarshalJSON(atts),
+				RawBlobSha256:         it.meta.SHA256,
+				AuthDmarcPass:         boolToInt64(it.auth.DMARCPass),
+				AuthBimiSelector:      it.auth.BIMISelector,
+				AuthSenderVerified:    boolToInt64(it.auth.SenderVerified),
+				ListID:                it.parsed.ListID,
+				ListUnsubscribe:       it.parsed.ListUnsubscribe,
+				ListUnsubscribePost:   it.parsed.ListUnsubscribePost,
+				ListUnsubscribeDkimOk: boolToInt64(it.auth.ListUnsubscribeDKIMOK),
+				ListKey:               it.listKey,
+				AutoSubmittedKind:     normalizeAutoSubmittedKind(it.parsed.AutoSubmittedKind),
+				HasCalendarInvite:     boolToInt64(it.parsed.HasCalendarInvite),
+				PurchaseBaseScore:     int64(purchaseRes.PurchaseBaseScore),
+				ShippingBaseScore:     int64(purchaseRes.ShippingBaseScore),
+				PurchaseKind:          purchaseRes.PurchaseKind,
+				UpdatedAt:             nowStr,
+				WorkspaceID:           workspaceID,
+				ID:                    it.body.messageID,
+				Uidvalidity:           it.body.uidValidity,
+				Uid:                   it.body.uid,
 			})
 			if err != nil {
 				return err
 			}
 			if n == 0 {
 				continue
+			}
+			if !isRuleViewExcludedFolderRole(folderRole) {
+				if updatedRow, gerr := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
+					WorkspaceID: workspaceID,
+					ID:          it.body.messageID,
+				}); gerr == nil && updatedRow.IsDraft == 0 {
+					changedViews, cerr := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, updatedRow, folderRole, enabledViewRules, nowStr)
+					if cerr != nil {
+						return cerr
+					}
+					for _, vid := range changedViews {
+						touchedViewSet[vid] = true
+					}
+				}
 			}
 			if err := s.onMessageBodyStoredTx(ctx, q, workspaceID, it.body.messageID, it.parsed); err != nil {
 				return err
@@ -519,6 +616,20 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		}
 		if !changed {
 			return nil
+		}
+		for _, vid := range sortedKeys(touchedViewSet) {
+			vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if verr != nil {
+				return verr
+			}
+			viewChanges = append(viewChanges, vch)
+			viewsTouched = true
 		}
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,
@@ -537,7 +648,13 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 	held := releases
 	releases = nil
 	if changed && s.syncSvc != nil {
+		for _, vch := range viewChanges {
+			s.syncSvc.NotifyChange(vch)
+		}
 		s.syncSvc.NotifyChange(change)
+	}
+	if viewsTouched {
+		s.publishViewCounts(ctx, workspaceID, accountID)
 	}
 	if changed {
 		s.wakeEmbeddingsDirtyWorker(ctx)

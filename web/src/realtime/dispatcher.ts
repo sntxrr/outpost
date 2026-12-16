@@ -1,7 +1,17 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { EventSourceMessage } from 'eventsource-parser/stream';
 import { mailAccountsKey } from '../mail/accounts-query';
-import { applyMailCounts, mailFoldersKey, type MailFolder } from '../mail/api';
+import { applyMailCounts, mailFoldersKey, mailRulesKey, type MailFolder } from '../mail/api';
+import { applyMailFollowUpCounts, invalidateFollowUpQueries } from '../mail/follow-ups-api';
+import { applyMailViewCounts, invalidateMailViewQueries } from '../mail/views-api';
+import { invalidateMailVIPQueries, invalidateMailVIPQueriesOnContactChange } from '../mail/vips-api';
+import { mailRuleRunsKey } from '../mail/rule-runs-query';
+import {
+  mailMessageDetailPrefixKey,
+  mailUnsubscribesKey,
+  notifyMailUnsubscribeEvent,
+} from '../mail/unsubscribe-api';
+import { notificationDismissalsQueryKey, requestOSSweep } from '../notifications/dismissals';
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
 import { hasFlaggedEventDeletedNotices } from '../tasks/api/cache';
@@ -94,17 +104,54 @@ function parseJSONObject(data: string): Record<string, unknown> | null {
 
 export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
   return {
-    mail(_eventName, _payload, context) {
+    mail(eventName, payload, context) {
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_rule_run') {
+        void context.queryClient.invalidateQueries({ queryKey: mailRuleRunsKey(context.userID) });
+        void context.queryClient.invalidateQueries({ queryKey: mailRulesKey(context.userID) });
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_unsubscribe') {
+        void context.queryClient.invalidateQueries({ queryKey: mailUnsubscribesKey(context.userID) });
+        void context.queryClient.invalidateQueries({ queryKey: mailMessageDetailPrefixKey(context.userID) });
+        notifyMailUnsubscribeEvent(
+          context.userID,
+          typeof payload.resource_id === 'string' ? payload.resource_id : undefined,
+        );
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_follow_up') {
+        invalidateFollowUpQueries(context.queryClient, context.userID);
+        requestOSSweep(context.userID, ['mail']);
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_view') {
+        invalidateMailViewQueries(
+          context.queryClient,
+          context.userID,
+          typeof payload.resource_id === 'string' && payload.resource_id ? payload.resource_id : undefined,
+        );
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'mail_vip') {
+        invalidateMailVIPQueries(context.queryClient, context.userID);
+        return;
+      }
       context.queueMailRefresh();
+      requestOSSweep(context.userID, ['mail']);
     },
     calendar(_eventName, _payload, context) {
       void context.queryClient.invalidateQueries({ queryKey: ['calendar'] });
       context.queueEventDeletedNoticesRefresh();
+      requestOSSweep(context.userID, ['calendar']);
     },
-    contacts(_eventName, _payload, context) {
+    contacts(_eventName, payload, context) {
       void context.queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      invalidateMailVIPQueriesOnContactChange(context.queryClient, context.userID, payload.resource_type);
       context.queueBirthdayRefresh();
       context.queueEventDeletedNoticesRefresh();
+    },
+    notifications(_eventName, _payload, context) {
+      void context.queryClient.invalidateQueries({ queryKey: notificationDismissalsQueryKey(context.userID) });
     },
     drive(eventName, payload, context) {
       context.queueDriveRefresh();
@@ -149,6 +196,7 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
       context.queueTasksRefresh();
       context.queueEventDeletedNoticesIfFlagged();
       void context.queryClient.invalidateQueries({ queryKey: ['tags'] });
+      requestOSSweep(context.userID, ['task']);
     },
   };
 }
@@ -366,6 +414,7 @@ export function createWorkspaceEventDispatcher(
           && queryKey[0] !== 'task-event-deleted-notices'
           && queryKey[0] !== 'storage-usage',
       });
+      requestOSSweep(userID);
     }
 
     function queueEventDeletedNoticesIfFlagged() {
@@ -441,16 +490,25 @@ export function createWorkspaceEventDispatcher(
 
     function handleMailCountsUpdated(data: string) {
       const update = parseJSONObject(data);
-      if (!update || !Array.isArray(update.folders)) return;
-      try {
-        queryClient.setQueryData<MailFolder[]>(mailFoldersKey(userID), (folders) =>
-          applyMailCounts(
-            folders,
-            update as Parameters<typeof applyMailCounts>[1],
-          ),
-        );
-      } catch {
-        // The next folder refetch carries the counts.
+      if (!update) return;
+      const folders = Array.isArray(update.folders) ? update.folders : null;
+      const hasFollowUps = applyMailFollowUpCounts(queryClient, userID, update.follow_ups);
+      const hasViews = applyMailViewCounts(queryClient, userID, update.views);
+      if (!folders && !hasFollowUps && !hasViews) return;
+      if (folders && folders.length > 0) {
+        try {
+          queryClient.setQueryData<MailFolder[]>(mailFoldersKey(userID), (folders) =>
+            applyMailCounts(
+              folders,
+              update as Parameters<typeof applyMailCounts>[1],
+            ),
+          );
+        } catch {
+          // The next folder refetch carries the counts.
+        }
+      }
+      if ((folders && folders.length > 0) || hasFollowUps) {
+        requestOSSweep(userID, ['mail']);
       }
     }
 

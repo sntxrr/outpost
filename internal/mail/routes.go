@@ -375,6 +375,7 @@ func RegisterRoutes(deps RouteDeps) {
 	registerMessageRoutes(deps)
 	registerFolderRoutes(deps)
 	registerFolderManageRoutes(deps)
+	registerMoveSuggestionRoutes(deps)
 	registerHTMLRoutes(deps)
 	registerRemoteImageRoutes(deps)
 	registerComposeRoutes(deps)
@@ -396,6 +397,10 @@ func RegisterRoutes(deps RouteDeps) {
 	registerIdentityRoutes(deps)
 	registerSignatureRoutes(deps)
 	registerRuleRoutes(deps)
+	registerUnsubscribeRoutes(deps)
+	registerFollowUpRoutes(deps)
+	registerViewRoutes(deps)
+	registerVIPRoutes(deps)
 	registerScheduledRoutes(deps)
 }
 

@@ -1,5 +1,5 @@
 import { ChevronDown } from 'lucide-react';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import { Popover } from '../components/ui/popover';
 import { useDateTimePreferences } from '../lib/date-time';
 import { useMailAccounts } from './accounts-query';
@@ -105,12 +105,14 @@ function SenderName({ userID, person }: { userID: string; person: MailAddress })
  * User has more than one account in view, the account that received it.
  */
 export function MessageRecipients({
-  userID, message, account,
+  userID, message, account, trailing,
 }: {
   userID: string;
   message: HeaderMessage;
   /** The receiving account, named when Mail shows more than one. */
   account?: MailAccount | null;
+  /** Optional inline control beside the recipient metadata (e.g. Unsubscribe). */
+  trailing?: ReactNode;
 }) {
   const own = useOwnAddresses(userID);
   const dateTimePrefs = useDateTimePreferences(userID);
@@ -166,6 +168,7 @@ export function MessageRecipients({
           <span>{account.name}</span>
         </span>
       )}
+      {trailing}
     </div>
     </MailPersonScope>
   );

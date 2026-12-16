@@ -484,6 +484,7 @@ test('Notification Bell surfaces pending_approval Outbox items and deep-links to
     await expect(popover).toBeVisible();
     const mailGroup = popover.getByTestId('notifications-group-mail');
     await expect(mailGroup).toBeVisible();
+    await expect(mailGroup.getByRole('heading', { name: 'Mail', exact: true })).toBeVisible();
     const approvalItem = mailGroup.getByTestId('notification-mail-approval-obx_bell_1');
     await expect(approvalItem).toContainText('Q4 Partner Proposal');
     await expect(approvalItem).toContainText('Queued by Claude Desktop (revoked)');

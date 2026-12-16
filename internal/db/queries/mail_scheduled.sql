@@ -26,6 +26,7 @@ WHERE workspace_id = sqlc.arg(workspace_id)
 -- name: RescheduleMailOutbox :one
 UPDATE mail_outbox
 SET deliver_at = sqlc.arg(deliver_at),
+    follow_up_json = sqlc.arg(follow_up_json),
     version = version + 1,
     updated_at = sqlc.arg(updated_at)
 WHERE workspace_id = sqlc.arg(workspace_id)
@@ -36,7 +37,7 @@ WHERE workspace_id = sqlc.arg(workspace_id)
   AND smtp_accepted_at = ''
 RETURNING *;
 
--- name: UpdateMailOutboxRawMessage :exec
+-- name: UpdateMailOutboxRawMessage :execrows
 UPDATE mail_outbox
 SET raw_message = sqlc.arg(raw_message)
 WHERE workspace_id = sqlc.arg(workspace_id)

@@ -165,35 +165,6 @@
     @apply flex shrink-0 flex-wrap items-center gap-2;
   }
 
-  .mail-rule-run-preview {
-    @apply grid gap-2 text-sm;
-  }
-
-  .mail-rule-run-summary,
-  .mail-rule-run-detail,
-  .mail-rule-run-note {
-    @apply m-0;
-  }
-
-  .mail-rule-run-summary {
-    color: var(--text-primary);
-  }
-
-  .mail-rule-run-detail,
-  .mail-rule-run-note {
-    @apply text-xs leading-relaxed;
-    color: var(--text-secondary);
-  }
-
-  .mail-rule-run-warning {
-    @apply m-0 inline-flex items-center gap-1.5 text-xs;
-    color: var(--status-warn);
-  }
-
-  .mail-rule-run-empty-body {
-    @apply grid gap-4 pt-2;
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .mail-rule-item {
       transition: none;

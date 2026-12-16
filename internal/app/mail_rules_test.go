@@ -2,14 +2,19 @@ package app_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
 
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
+	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mail/fakemail"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
@@ -707,5 +712,173 @@ func TestMailRulesAutoExecAndPushSuppressionPOP3HTTP(t *testing.T) {
 		if r.ID == archiveRule.ID && r.MatchCount != 1 {
 			t.Fatalf("POP3 archiveRule match_count = %d, want 1", r.MatchCount)
 		}
+	}
+}
+
+// TestMailRuleRunBackgroundHTTPAndAdminRetryBlocked verifies the full HTTP/SSE
+// lifecycle for >2,000 Inbox background execution:
+//   - dry_run: true returns truncated=true, background=false, matched_count=2000
+//   - dry_run: false returns background=true, run_id (mrr_...), enqueues mail.run_rule
+//   - SSE emits item.changed (pillar: "mail", resource_type: "mail_rule_run") with zero Workspace content
+//   - GET /api/v1/mail/rules/runs returns the completed run with dest_folder_id/name
+//   - mail_accounts.version is never bumped
+//   - raw Admin job retry (POST /api/v1/admin/jobs/{id}/retry) is blocked with 409
+func TestMailRuleRunBackgroundHTTPAndAdminRetryBlocked(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	// POP3 account avoids dialing an external IMAP server during local move write-back.
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Alice Bulk POP3",
+		"email":         "alice-bulk@example.test",
+		"imap_host":     "pop.example.test",
+		"imap_port":     995,
+		"imap_security": "tls",
+		"imap_username": "alice-bulk@example.test",
+		"imap_password": "secret",
+	})
+	folders := listMailFoldersHTTP(t, f, f.aliceCookie, acct.ID)
+	inboxID := folders["INBOX"].ID
+	if inboxID == "" {
+		t.Fatalf("missing auto-created POP3 INBOX folder: %+v", folders)
+	}
+	receiptsID := seedMailFolderForIsolation(t, f, f.alice.WorkspaceID, acct.ID, "Receipts", "")
+
+	const totalMessages = mail.MaxRuleRunScanLimit + 5
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	tx, err := f.ti.DB.Writer().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(t.Context(),
+		`INSERT INTO mail_messages (
+			id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+			subject, from_name, from_address, from_json, received_at, sort_at,
+			is_read, is_flagged, body_fetched, created_at, updated_at
+		) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 'Billing', 'billing@vendor.test', '[{"name":"Billing","address":"billing@vendor.test"}]', ?, ?, 0, 0, 1, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	for i := 1; i <= totalMessages; i++ {
+		msgID := id.MustNew(id.PrefixMessage)
+		thrID := id.MustNew(id.PrefixThread)
+		ts := db.FormatTime(base.Add(time.Duration(i) * time.Second))
+		if _, err := stmt.ExecContext(t.Context(),
+			msgID, f.alice.WorkspaceID, acct.ID, inboxID, int64(i), thrID,
+			fmt.Sprintf("SECRET_MARKER_RECEIPT_%04d", i), ts, ts, ts, ts,
+		); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	rule := createMailRuleHTTP(t, f, f.aliceCookie, map[string]any{
+		"name":            "SECRET_RULE_NAME_RECEIPTS",
+		"mail_account_id": acct.ID,
+		"match_mode":      "all",
+		"conditions":      []map[string]any{{"field": "from", "operator": "contains", "value": "billing@vendor.test"}},
+		"actions":         []map[string]any{{"type": "move_to_folder", "folder_id": receiptsID}},
+	}, http.StatusCreated, "")
+
+	var acctVersionBefore int64
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT version FROM mail_accounts WHERE id = ?`, acct.ID).Scan(&acctVersionBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. dry_run: true returns truncated=true, background=false, matched_count=2000.
+	dry := runMailRuleHTTP(t, f, f.aliceCookie, rule.ID, true)
+	if !dry.Truncated || dry.Background || dry.RunID != "" || dry.MatchedCount != mail.MaxRuleRunScanLimit {
+		t.Fatalf("dry run >2000 = %+v", dry)
+	}
+
+	// 2. Open Alice's SSE stream and trigger dry_run: false -> background execution.
+	stream := openMailSSE(t, f, f.aliceCookie)
+	bg := runMailRuleHTTP(t, f, f.aliceCookie, rule.ID, false)
+	if !bg.Truncated || !bg.Background || !id.IsValid(id.PrefixMailRuleRun, bg.RunID) {
+		t.Fatalf("background run response = %+v", bg)
+	}
+
+	// 3. Wait for SSE item.changed (pillar: "mail", resource_type: "mail_rule_run", resource_id: bg.RunID).
+	for {
+		select {
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for mail_rule_run SSE event: %v", t.Context().Err())
+		case err := <-stream.errCh:
+			t.Fatalf("SSE error: %v", err)
+		case frame, ok := <-stream.events:
+			if !ok {
+				t.Fatal("SSE stream closed before mail_rule_run event")
+			}
+			if frame.Event != sse.EventItemChanged {
+				continue
+			}
+			var ev sse.ItemChangedEvent
+			if err := json.Unmarshal([]byte(frame.Data), &ev); err != nil {
+				continue
+			}
+			if ev.Pillar == "mail" && ev.ResourceType == "mail_rule_run" && ev.ResourceID == bg.RunID {
+				if strings.Contains(frame.Data, "SECRET_RULE_NAME_RECEIPTS") || strings.Contains(frame.Data, "SECRET_MARKER_RECEIPT") {
+					t.Fatalf("SSE mail_rule_run frame leaked Workspace content: %s", frame.Data)
+				}
+				goto gotSSE
+			}
+		}
+	}
+gotSSE:
+
+	// 4. GET /api/v1/mail/rules/runs returns the completed run with full count & destination folder.
+	runs := listMailRuleRunsHTTP(t, f, f.aliceCookie)
+	if len(runs) != 1 || runs[0].ID != bg.RunID || runs[0].Status != "completed" ||
+		runs[0].AppliedCount != totalMessages || runs[0].SkippedCount != 0 ||
+		runs[0].DestFolderID != receiptsID || runs[0].DestFolderName != "Receipts" {
+		t.Fatalf("GET /api/v1/mail/rules/runs = %+v", runs)
+	}
+
+	// 5. mail_accounts.version was never bumped.
+	var acctVersionAfter int64
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT version FROM mail_accounts WHERE id = ?`, acct.ID).Scan(&acctVersionAfter); err != nil {
+		t.Fatal(err)
+	}
+	if acctVersionAfter != acctVersionBefore {
+		t.Fatalf("mail_accounts.version changed from %d to %d", acctVersionBefore, acctVersionAfter)
+	}
+
+	// 6. Seed a failed mail.run_rule job (with a non-existent run_id) and confirm
+	//    POST /api/v1/admin/jobs/{id}/retry refuses raw Admin retry with 409,
+	//    and GET /api/v1/admin/jobs leaks zero Workspace marker strings.
+	failedJobID := id.MustNew(id.PrefixJob)
+	nowStr := db.FormatTime(f.ti.Clock.Now().UTC())
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+		`INSERT INTO jobs (id, workspace_id, pool, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_at, last_error, created_at, updated_at)
+		 VALUES (?, ?, 'io', ?, ?, '{"run_id":"mrr_00000000-0000-7000-8000-000000000001"}', 'failed', 5, 5, ?, 'simulated failure', ?, ?)`,
+		failedJobID, f.alice.WorkspaceID, mail.KindRunRule, mail.KindRunRule+":failed-test", nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("insert failed mail.run_rule job: %v", err)
+	}
+
+	retryResp, retryRaw := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/admin/jobs/"+failedJobID+"/retry", nil, f.adminCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, retryResp, retryRaw, http.StatusConflict, "job_not_retryable")
+
+	// Confirm the job remained failed and Admin Jobs response leaks zero Workspace markers.
+	var statusAfter string
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT status FROM jobs WHERE id = ?`, failedJobID).Scan(&statusAfter); err != nil {
+		t.Fatal(err)
+	}
+	if statusAfter != string(jobs.StatusFailed) {
+		t.Fatalf("failed job status after blocked retry = %q, want failed", statusAfter)
+	}
+	jobsResp, jobsRaw := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/admin/jobs", nil, f.adminCookie, nil)
+	assertAccountStatus(t, jobsResp, jobsRaw, http.StatusOK, "")
+	if strings.Contains(string(jobsRaw), "SECRET_RULE_NAME_RECEIPTS") || strings.Contains(string(jobsRaw), "SECRET_MARKER_RECEIPT") {
+		t.Fatalf("Admin Jobs API leaked Workspace content: %s", string(jobsRaw))
 	}
 }

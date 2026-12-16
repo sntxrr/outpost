@@ -42,16 +42,24 @@ const (
 	// KindPurgeTrashedContacts permanently deletes trashed Contacts older than
 	// 30 days, cleaning contact_trash_fts via AFTER DELETE triggers.
 	KindPurgeTrashedContacts = "maintenance.purge_trashed_contacts"
+	// KindPruneNotificationDismissals prunes notification_dismissals older than 90 days.
+	KindPruneNotificationDismissals = "maintenance.prune_notification_dismissals"
+	// KindPruneMailRuleRuns prunes mail_rule_runs older than 30 days.
+	KindPruneMailRuleRuns = "maintenance.prune_mail_rule_runs"
 
-	DailyPruningInterval         = 24 * time.Hour
-	JobRetentionDays             = 30
-	JobRetentionWindow           = JobRetentionDays * 24 * time.Hour
-	TaskTrashRetentionDays       = 30
-	TaskTrashRetentionWindow     = TaskTrashRetentionDays * 24 * time.Hour
-	CalendarTrashRetentionDays   = 30
-	CalendarTrashRetentionWindow = CalendarTrashRetentionDays * 24 * time.Hour
-	ContactTrashRetentionDays    = 30
-	ContactTrashRetentionWindow  = ContactTrashRetentionDays * 24 * time.Hour
+	DailyPruningInterval               = 24 * time.Hour
+	JobRetentionDays                   = 30
+	JobRetentionWindow                 = JobRetentionDays * 24 * time.Hour
+	TaskTrashRetentionDays             = 30
+	TaskTrashRetentionWindow           = TaskTrashRetentionDays * 24 * time.Hour
+	CalendarTrashRetentionDays         = 30
+	CalendarTrashRetentionWindow       = CalendarTrashRetentionDays * 24 * time.Hour
+	ContactTrashRetentionDays          = 30
+	ContactTrashRetentionWindow        = ContactTrashRetentionDays * 24 * time.Hour
+	NotificationDismissalRetentionDays = 90
+	NotificationDismissalRetention     = NotificationDismissalRetentionDays * 24 * time.Hour
+	MailRuleRunRetentionDays           = 30
+	MailRuleRunRetention               = MailRuleRunRetentionDays * 24 * time.Hour
 )
 
 // SetTaskDAVSyncHook registers a transactional callback used by maintenance
@@ -203,6 +211,34 @@ func RegisterMaintenanceJobs(
 		return err
 	}
 
+	if err := mgr.Register(KindPruneNotificationDismissals, PoolMaintenance, func(ctx context.Context, _ RunContext) error {
+		cutoffStr := clk.Now().UTC().Add(-NotificationDismissalRetention).Format(TimestampFormat)
+		pruned, err := store.WriteQueries().DeleteNotificationDismissalsBefore(ctx, cutoffStr)
+		if err != nil {
+			return fmt.Errorf("prune notification_dismissals: %w", err)
+		}
+		if pruned > 0 {
+			logger.InfoContext(ctx, "pruned expired notification_dismissals", "deleted", pruned, "retention_days", NotificationDismissalRetentionDays)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if err := mgr.Register(KindPruneMailRuleRuns, PoolMaintenance, func(ctx context.Context, _ RunContext) error {
+		cutoffStr := clk.Now().UTC().Add(-MailRuleRunRetention).Format(TimestampFormat)
+		pruned, err := store.WriteQueries().DeleteMailRuleRunsBefore(ctx, sql.NullString{String: cutoffStr, Valid: true})
+		if err != nil {
+			return fmt.Errorf("prune mail_rule_runs: %w", err)
+		}
+		if pruned > 0 {
+			logger.InfoContext(ctx, "pruned expired mail_rule_runs", "deleted", pruned, "retention_days", MailRuleRunRetentionDays)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
 	for _, kind := range []string{
 		KindPruneWorkspaceChanges,
 		KindPruneIdempotencyKeys,
@@ -212,6 +248,8 @@ func RegisterMaintenanceJobs(
 		KindPurgeTrashedTasks,
 		KindPurgeTrashedCalendarEvents,
 		KindPurgeTrashedContacts,
+		KindPruneNotificationDismissals,
+		KindPruneMailRuleRuns,
 	} {
 		if err := mgr.SchedulePeriodic(PeriodicSpec{
 			Kind:        kind,

@@ -50,6 +50,8 @@ export function ComposeDriveActions({
   disabled,
   maxFileBytes,
   messageBytes,
+  regularEncodedBytes = 0,
+  inlineRawBytes = 0,
   limitBytes,
   onAttachDriveItem,
   onInsertShareLink,
@@ -58,6 +60,8 @@ export function ComposeDriveActions({
   disabled?: boolean;
   maxFileBytes: number;
   messageBytes: number;
+  regularEncodedBytes?: number;
+  inlineRawBytes?: number;
   limitBytes: number;
   onAttachDriveItem: (item: Item) => Promise<DriveAttachOutcome>;
   onInsertShareLink: (link: ShareLink) => void;
@@ -94,7 +98,11 @@ export function ComposeDriveActions({
   function itemHint(item: Item): string | undefined {
     if (item.kind !== 'file') return undefined;
     if (maxFileBytes > 0 && item.size_bytes > maxFileBytes) return 'Over limit';
-    if (limitBytes > 0 && messageBytes + encodedSize(item.size_bytes) > limitBytes) return 'Over limit';
+    const fileEncoded = encodedSize(item.size_bytes);
+    if (limitBytes > 0 && messageBytes + fileEncoded > limitBytes) return 'Over limit';
+    if (limitBytes > 0 && inlineRawBytes > 0 && regularEncodedBytes + fileEncoded + inlineRawBytes > limitBytes * 2) {
+      return 'Over limit';
+    }
     return undefined;
   }
 

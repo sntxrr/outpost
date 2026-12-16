@@ -10,7 +10,7 @@ import (
 )
 
 const listMailAllMailConversationHeadsBefore = `-- name: ListMailAllMailConversationHeadsBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -107,6 +107,15 @@ func (q *Queries) ListMailAllMailConversationHeadsBefore(ctx context.Context, ar
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -122,7 +131,7 @@ func (q *Queries) ListMailAllMailConversationHeadsBefore(ctx context.Context, ar
 }
 
 const listMailAllMailMessagesBefore = `-- name: ListMailAllMailMessagesBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -208,6 +217,15 @@ func (q *Queries) ListMailAllMailMessagesBefore(ctx context.Context, arg ListMai
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -223,7 +241,7 @@ func (q *Queries) ListMailAllMailMessagesBefore(ctx context.Context, arg ListMai
 }
 
 const listMailFlaggedConversationHeadsBefore = `-- name: ListMailFlaggedConversationHeadsBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -322,6 +340,15 @@ func (q *Queries) ListMailFlaggedConversationHeadsBefore(ctx context.Context, ar
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -337,7 +364,7 @@ func (q *Queries) ListMailFlaggedConversationHeadsBefore(ctx context.Context, ar
 }
 
 const listMailFlaggedMessagesBefore = `-- name: ListMailFlaggedMessagesBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?1
@@ -424,6 +451,15 @@ func (q *Queries) ListMailFlaggedMessagesBefore(ctx context.Context, arg ListMai
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -439,7 +475,7 @@ func (q *Queries) ListMailFlaggedMessagesBefore(ctx context.Context, arg ListMai
 }
 
 const listMailFolderConversationHeadsBefore = `-- name: ListMailFolderConversationHeadsBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 WHERE m.workspace_id = ?1
   AND m.folder_id = ?2
@@ -534,6 +570,15 @@ func (q *Queries) ListMailFolderConversationHeadsBefore(ctx context.Context, arg
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -549,7 +594,7 @@ func (q *Queries) ListMailFolderConversationHeadsBefore(ctx context.Context, arg
 }
 
 const listMailFolderMessagesBefore = `-- name: ListMailFolderMessagesBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 WHERE m.workspace_id = ?1
   AND m.folder_id = ?2
@@ -633,6 +678,15 @@ func (q *Queries) ListMailFolderMessagesBefore(ctx context.Context, arg ListMail
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -648,7 +702,7 @@ func (q *Queries) ListMailFolderMessagesBefore(ctx context.Context, arg ListMail
 }
 
 const listMailFolderMessagesPinnedBefore = `-- name: ListMailFolderMessagesPinnedBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 WHERE m.workspace_id = ?1
   AND m.folder_id = ?2
@@ -735,6 +789,15 @@ func (q *Queries) ListMailFolderMessagesPinnedBefore(ctx context.Context, arg Li
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}
@@ -783,7 +846,7 @@ candidates AS (
       AND m.thread_id = ''
       AND m.pinned_at <> ''
 )
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, CAST(candidates.conv_pinned_at AS TEXT) AS conv_pinned_at
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind, CAST(candidates.conv_pinned_at AS TEXT) AS conv_pinned_at
 FROM candidates
 JOIN mail_messages AS m
   ON m.workspace_id = ?1
@@ -883,6 +946,15 @@ func (q *Queries) ListMailFolderPinnedConversationHeadsBefore(ctx context.Contex
 			&i.MailMessage.ListUnsubscribe,
 			&i.MailMessage.AuthSenderVerified,
 			&i.MailMessage.ArchivedText,
+			&i.MailMessage.ListUnsubscribePost,
+			&i.MailMessage.ListUnsubscribeDkimOk,
+			&i.MailMessage.ListKey,
+			&i.MailMessage.AutoSubmittedKind,
+			&i.MailMessage.HasCalendarInvite,
+			&i.MailMessage.ViewOverrideKey,
+			&i.MailMessage.PurchaseBaseScore,
+			&i.MailMessage.ShippingBaseScore,
+			&i.MailMessage.PurchaseKind,
 			&i.ConvPinnedAt,
 		); err != nil {
 			return nil, err
@@ -899,7 +971,7 @@ func (q *Queries) ListMailFolderPinnedConversationHeadsBefore(ctx context.Contex
 }
 
 const listMailFolderUnpinnedConversationHeadsBefore = `-- name: ListMailFolderUnpinnedConversationHeadsBefore :many
-SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text
+SELECT m.id, m.workspace_id, m.mail_account_id, m.folder_id, m.uidvalidity, m.uid, m.thread_id, m.message_id_header, m.in_reply_to, m.references_json, m.subject, m.from_name, m.from_address, m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, m.sent_at, m.received_at, m.size_bytes, m.flags_json, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.has_attachments, m.body_structure_json, m.attachments_json, m.snippet, m.text_body, m.has_html, m.raw_blob_sha256, m.body_fetched, m.version, m.created_at, m.updated_at, m.modseq, m.resurfaced_at, m.sort_at, m.pre_move_modseq, m.move_modseq_json, m.auth_dmarc_pass, m.auth_bimi_selector, m.pinned_at, m.draft_bumped_at, m.list_id, m.list_unsubscribe, m.auth_sender_verified, m.archived_text, m.list_unsubscribe_post, m.list_unsubscribe_dkim_ok, m.list_key, m.auto_submitted_kind, m.has_calendar_invite, m.view_override_key, m.purchase_base_score, m.shipping_base_score, m.purchase_kind
 FROM mail_messages m
 WHERE m.workspace_id = ?1
   AND m.folder_id = ?2
@@ -1009,6 +1081,15 @@ func (q *Queries) ListMailFolderUnpinnedConversationHeadsBefore(ctx context.Cont
 			&i.ListUnsubscribe,
 			&i.AuthSenderVerified,
 			&i.ArchivedText,
+			&i.ListUnsubscribePost,
+			&i.ListUnsubscribeDkimOk,
+			&i.ListKey,
+			&i.AutoSubmittedKind,
+			&i.HasCalendarInvite,
+			&i.ViewOverrideKey,
+			&i.PurchaseBaseScore,
+			&i.ShippingBaseScore,
+			&i.PurchaseKind,
 		); err != nil {
 			return nil, err
 		}

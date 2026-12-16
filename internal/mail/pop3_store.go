@@ -122,7 +122,7 @@ type localMessage struct {
 // storeLocalMessageTx files m into a local folder with a pinned blob, since
 // Outpost's copy may be the only one left. Its text goes into search through
 // the mail_fts triggers. It returns the stored mail_messages row.
-func (s *Service) storeLocalMessageTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string, folder sqlcgen.MailFolder, m localMessage) (sqlcgen.MailMessage, error) {
+func (s *Service) storeLocalMessageTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, accountID string, folder sqlcgen.MailFolder, m localMessage) (sqlcgen.MailMessage, []string, error) {
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	if err := q.UpsertMailBlob(ctx, sqlcgen.UpsertMailBlobParams{
 		WorkspaceID:     workspaceID,
@@ -133,19 +133,23 @@ func (s *Service) storeLocalMessageTx(ctx context.Context, q *sqlcgen.Queries, w
 		LastAccessedAt:  nowStr,
 		CreatedAt:       nowStr,
 	}); err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
 	}
 	uid, err := q.NextLocalMailUID(ctx, sqlcgen.NextLocalMailUIDParams{WorkspaceID: workspaceID, FolderID: folder.ID})
 	if err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
 	}
 	parsed, _ := ParseMIME(m.raw)
 	msgID, err := id.New(id.PrefixMessage)
 	if err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
 	}
 	receivedAt := m.receivedAt.UTC()
 	sentAt := parsed.Date.UTC()
+	var overrideSentAt string
+	if !parsed.Date.IsZero() {
+		overrideSentAt = sentAt.Format(time.RFC3339)
+	}
 	if parsed.Date.IsZero() {
 		sentAt = receivedAt
 	}
@@ -169,60 +173,88 @@ func (s *Service) storeLocalMessageTx(ctx context.Context, q *sqlcgen.Queries, w
 	if size <= 0 {
 		size = int64(len(m.raw))
 	}
+	toList := nonNilAddrs(parsed.To)
+	sentAtStr := sentAt.Format(time.RFC3339)
+	viewOverrideKey := ComputeViewOverrideKey(parsed.MessageID, fromAddr, toList, overrideSentAt, parsed.Subject, parsed.InReplyTo)
+	purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+		FromAddress:     fromAddr,
+		Subject:         parsed.Subject,
+		TextBody:        parsed.TextBody,
+		ListID:          parsed.ListID,
+		ListUnsubscribe: parsed.ListUnsubscribe,
+		Attachments:     atts,
+		Schema:          parsed.PurchaseSchema,
+	})
 	row, err := q.UpsertMailMessage(ctx, sqlcgen.UpsertMailMessageParams{
-		ID:                 msgID,
-		WorkspaceID:        workspaceID,
-		MailAccountID:      accountID,
-		FolderID:           folder.ID,
-		Uidvalidity:        localUIDValidity,
-		Uid:                uid,
-		MessageIDHeader:    parsed.MessageID,
-		InReplyTo:          parsed.InReplyTo,
-		ReferencesJson:     mustMarshalJSON(refs),
-		Subject:            parsed.Subject,
-		FromName:           fromName,
-		FromAddress:        fromAddr,
-		FromJson:           mustMarshalJSON(nonNilAddrs(parsed.From)),
-		ToJson:             mustMarshalJSON(nonNilAddrs(parsed.To)),
-		CcJson:             mustMarshalJSON(nonNilAddrs(parsed.Cc)),
-		BccJson:            mustMarshalJSON(nonNilAddrs(parsed.Bcc)),
-		ReplyToJson:        mustMarshalJSON(nonNilAddrs(parsed.ReplyTo)),
-		SentAt:             sentAt.Format(time.RFC3339),
-		ReceivedAt:         db.FormatTime(receivedAt),
-		SizeBytes:          size,
-		FlagsJson:          mustMarshalJSON(flags),
-		IsRead:             boolToInt64(m.isRead),
-		HasAttachments:     boolToInt64(len(atts) > 0),
-		BodyStructureJson:  "",
-		AttachmentsJson:    mustMarshalJSON(atts),
-		Snippet:            parsed.Snippet,
-		TextBody:           parsed.TextBody,
-		HasHtml:            boolToInt64(parsed.HasHTML),
-		RawBlobSha256:      m.blob.SHA256,
-		BodyFetched:        1,
-		AuthDmarcPass:      boolToInt64(m.auth.DMARCPass),
-		AuthBimiSelector:   m.auth.BIMISelector,
-		AuthSenderVerified: boolToInt64(m.auth.SenderVerified),
-		ListID:             parsed.ListID,
-		ListUnsubscribe:    parsed.ListUnsubscribe,
-		CreatedAt:          nowStr,
-		UpdatedAt:          nowStr,
+		ID:                    msgID,
+		WorkspaceID:           workspaceID,
+		MailAccountID:         accountID,
+		FolderID:              folder.ID,
+		Uidvalidity:           localUIDValidity,
+		Uid:                   uid,
+		MessageIDHeader:       parsed.MessageID,
+		InReplyTo:             parsed.InReplyTo,
+		ReferencesJson:        mustMarshalJSON(refs),
+		Subject:               parsed.Subject,
+		FromName:              fromName,
+		FromAddress:           fromAddr,
+		FromJson:              mustMarshalJSON(nonNilAddrs(parsed.From)),
+		ToJson:                mustMarshalJSON(toList),
+		CcJson:                mustMarshalJSON(nonNilAddrs(parsed.Cc)),
+		BccJson:               mustMarshalJSON(nonNilAddrs(parsed.Bcc)),
+		ReplyToJson:           mustMarshalJSON(nonNilAddrs(parsed.ReplyTo)),
+		SentAt:                sentAtStr,
+		ReceivedAt:            db.FormatTime(receivedAt),
+		SizeBytes:             size,
+		FlagsJson:             mustMarshalJSON(flags),
+		IsRead:                boolToInt64(m.isRead),
+		HasAttachments:        boolToInt64(len(atts) > 0),
+		BodyStructureJson:     "",
+		AttachmentsJson:       mustMarshalJSON(atts),
+		Snippet:               parsed.Snippet,
+		TextBody:              parsed.TextBody,
+		HasHtml:               boolToInt64(parsed.HasHTML),
+		RawBlobSha256:         m.blob.SHA256,
+		BodyFetched:           1,
+		AuthDmarcPass:         boolToInt64(m.auth.DMARCPass),
+		AuthBimiSelector:      m.auth.BIMISelector,
+		AuthSenderVerified:    boolToInt64(m.auth.SenderVerified),
+		ListID:                parsed.ListID,
+		ListUnsubscribe:       parsed.ListUnsubscribe,
+		ListUnsubscribePost:   parsed.ListUnsubscribePost,
+		ListUnsubscribeDkimOk: boolToInt64(m.auth.ListUnsubscribeDKIMOK),
+		ListKey:               DeriveListKey(parsed.ListID, parsed.ListUnsubscribe, fromAddr),
+		AutoSubmittedKind:     normalizeAutoSubmittedKind(parsed.AutoSubmittedKind),
+		HasCalendarInvite:     boolToInt64(parsed.HasCalendarInvite),
+		ViewOverrideKey:       viewOverrideKey,
+		PurchaseBaseScore:     int64(purchaseRes.PurchaseBaseScore),
+		ShippingBaseScore:     int64(purchaseRes.ShippingBaseScore),
+		PurchaseKind:          purchaseRes.PurchaseKind,
+		CreatedAt:             nowStr,
+		UpdatedAt:             nowStr,
 	})
 	if err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
+	}
+	var changedViews []string
+	if !isRuleViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
+		changedViews, err = s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, row, folder.Role, nowStr)
+		if err != nil {
+			return sqlcgen.MailMessage{}, nil, err
+		}
 	}
 	if err := s.onMessageBodyStoredTx(ctx, q, workspaceID, row.ID, parsed); err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
 	}
 	if err := s.threadMessagesTx(ctx, q, workspaceID, accountID, []string{row.ID}); err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
 	}
 	if err := q.RefreshMailFolderCounts(ctx, sqlcgen.RefreshMailFolderCountsParams{
 		UpdatedAt: nowStr, WorkspaceID: workspaceID, ID: folder.ID,
 	}); err != nil {
-		return sqlcgen.MailMessage{}, err
+		return sqlcgen.MailMessage{}, nil, err
 	}
-	return row, nil
+	return row, changedViews, nil
 }
 
 func nonNilAddrs(a []MailAddress) []MailAddress {

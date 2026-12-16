@@ -1,5 +1,5 @@
-import { CalendarPlus, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { CalendarPlus, Clock, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { apiClient } from '../../api/client';
 import { preferencesQuery, useCapabilities } from '../../api/queries';
@@ -10,19 +10,22 @@ import { EmojiPickerPopover } from '../../components/emoji';
 import { IconButton } from '../../components/ui/icon-button';
 import type { Item } from '../../drive/listing';
 import type { ShareLink } from '../../drive/shares';
-import { formatSize } from '../../drive/views';
+import { formatSize } from '../../drive/format-size';
+import { useDateTimePreferences } from '../../lib/date-time';
 import { useMailAccounts } from '../accounts-query';
 import { useMailSignatures, type MailSignature } from '../api';
+import { formatFollowUpTime } from '../follow-ups-times';
 import { undoAndReopen } from '../outbox/outbox';
-import { AttachButton, AttachmentChips, encodedSize, messageLimit, SizeWarning, useFileDrop, type PendingUpload } from './attachments';
-import { attachFromDrive, attachmentFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite } from './drafts';
+import { AttachButton, AttachmentChips, messageLimit, SizeWarning, useFileDrop, type PendingUpload } from './attachments';
+import { attachFromDrive, attachmentFromDraft, inlineImageFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite, type MailFollowUpSpec } from './drafts';
 import { ComposeDriveActions } from './drive-attach';
 import { SaveConflict, SaveStatus, useAutosave, useDraft } from './autosave';
 import { ComposeEditor, SignatureMenu } from './editor';
 import { resolveEmojiPickerFinalFocus } from './compose-emoji';
 import { chosenIdentity, defaultFromAccountID, FromPicker, type FromChoice } from './from-picker';
 import { cannotSendReason, useMailIdentities, useOwnName } from '../identities';
-import { pinCursor } from './inline-image';
+import { estimateComposeMessageBytes, pinCursor, resolveDefaultInlineImageWidth, type InlineImageSizePreset } from './inline-image';
+import { persistInlineImageSize } from './inline-image-pref';
 import {
   defaultCalendarInvite,
   hasFilledInviteDetails,
@@ -44,11 +47,28 @@ import {
   swapSignatureHTML,
   swapSignatureText,
 } from './signature';
-import { isValidRecipient, RecipientField } from './recipient-field';
+import { addressOf, isValidRecipient, RecipientField } from './recipient-field';
+import { formatRecipient, type RecipientSuggestion } from './recipient-suggestions';
+import {
+  candidateDismissKey,
+  evaluateSendChecks,
+  extractComposeAnalysis,
+  extractNamedRecipientCandidates,
+  getSessionDismissals,
+  isCandidateAlreadyCovered,
+  normalizeForRecipientMatch,
+  recordSessionDismissal,
+  SEND_CHECKS_DEBOUNCE_MS,
+} from './send-checks';
+import { SendChecksStrip } from './send-checks-strip';
 import { SendToast } from './send-toast';
-import { ScheduleMenu } from '../scheduled/schedule-menu';
+import {
+  evaluateSuggestedFollowUp,
+  SUGGEST_FOLLOW_UP_DEBOUNCE_MS,
+} from './follow-up-suggestion';
+import { ScheduleMenu, type FollowUpCustomPromptOptions } from '../scheduled/schedule-menu';
 import { scheduledKey } from '../scheduled/scheduled';
-import { userTimeZone } from '../time-presets';
+import { formatScheduledTime, userTimeZone } from '../time-presets';
 import {
   announceSent, openCompose, subscribeDiscardedDrafts, takeUndoRequest, useCompose,
   type ComposeSeed, type ComposeSession, type ReplyKind, type ReplyOrigin,
@@ -85,6 +105,7 @@ function initialFields(session: ComposeSession): ComposeFields {
     plainText: seed.plainText ?? null,
     bodyText: seed.bodyText ?? '',
     calendarInvite: initialInvite,
+    followUp: seed.followUp ? { ...seed.followUp } : null,
   };
 }
 
@@ -102,6 +123,23 @@ const replyTitles: Record<ReplyKind, string> = { reply: 'Reply', reply_all: 'Rep
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+}
+
+function formatArmedFollowUpLabel(
+  spec: MailFollowUpSpec,
+  zone: string,
+  dateTimePrefs: ReturnType<typeof useDateTimePreferences>,
+): string {
+  if (spec.preset === '2d') return 'Follow up in 2 days if no reply';
+  if (spec.preset === '3d') return 'Follow up in 3 days if no reply';
+  if (spec.preset === '1w') return 'Follow up in 1 week if no reply';
+  if (spec.remind_at) {
+    const parsed = new Date(spec.remind_at);
+    if (!Number.isNaN(parsed.getTime())) {
+      return `Follow up ${formatFollowUpTime(parsed, zone, dateTimePrefs)} if no reply`;
+    }
+  }
+  return 'Follow up if no reply';
 }
 
 type Status = { text: string; error?: boolean } | null;
@@ -136,6 +174,13 @@ export function ComposeSheet({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const windowRef = useRef<HTMLElement>(null);
   const toInputRef = useRef<HTMLInputElement>(null);
+  const subjectInputRef = useRef<HTMLInputElement>(null);
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
+  const scheduleOpenMenuRef = useRef<(() => void) | null>(null);
+  const followUpCustomRef = useRef<((options?: FollowUpCustomPromptOptions) => void) | null>(null);
+  const checkStripRef = useRef<HTMLDivElement>(null);
+  const insertedShareURLsRef = useRef<Set<string>>(new Set());
   const titleID = useId();
   const bodyLabelID = useId();
   const accounts = useMailAccounts(userID).data;
@@ -175,6 +220,16 @@ export function ComposeSheet({
   const prefsQuery = useQuery(preferencesQuery(userID));
   const prefs = prefsQuery.data;
   const prefsSettled = prefsQuery.isSuccess || prefsQuery.isError;
+  const inlineImagePrefRef = useRef<InlineImageSizePreset>(prefs?.mail_inline_image_size ?? 'large');
+  useEffect(() => {
+    if (prefs?.mail_inline_image_size) {
+      inlineImagePrefRef.current = prefs.mail_inline_image_size;
+    }
+  }, [prefs?.mail_inline_image_size]);
+  const handlePickInlineImagePreset = useCallback((preset: InlineImageSizePreset) => {
+    inlineImagePrefRef.current = preset;
+    void persistInlineImageSize(queryClient, userID, preset);
+  }, [queryClient, userID]);
   const calendarsQueryResult = useQuery(calendarsQuery(userID));
   const calendarsState: CalendarsLoadState = calendarsQueryResult.isSuccess
     ? 'ready'
@@ -191,6 +246,7 @@ export function ComposeSheet({
   );
   const zone = userTimeZone(prefs?.calendar_timezone);
   const timeFormat = prefs?.calendar_time_format;
+  const dateTimePrefs = useDateTimePreferences(userID);
   const maxFileBytes = capabilities?.limits.max_simple_upload_bytes ?? 0;
   // Set while the User is asked to confirm that plain text drops formatting.
   const [plainWarning, setPlainWarning] = useState<{ images: boolean } | null>(null);
@@ -562,9 +618,315 @@ export function ComposeSheet({
     }
   }, [update]);
 
-  const send = useCallback(async (deliverAt?: Date) => {
+  const sendChecksEnabled = prefs?.mail_send_checks_enabled ?? true;
+  const suggestFollowUpEnabled = prefsSettled && (prefs?.mail_suggest_follow_up ?? true);
+  const [dismissedChecks, setDismissedChecks] = useState<Set<string>>(() => getSessionDismissals(session.key));
+  const dismissedChecksRef = useRef(dismissedChecks);
+  dismissedChecksRef.current = dismissedChecks;
+  const suggestFollowUpDismissed = dismissedChecks.has('suggest_follow_up');
+  const [pausedSend, setPausedSend] = useState<null | { kind: 'send' } | { kind: 'schedule'; deliverAt: Date }>(null);
+  const pausedSendRef = useRef(pausedSend);
+  pausedSendRef.current = pausedSend;
+  const [pauseFocusTick, setPauseFocusTick] = useState(0);
+  const [debouncedBody, setDebouncedBody] = useState(() => ({
+    plain,
+    bodyHTML: fields.bodyHTML,
+    bodyText: fields.bodyText,
+  }));
+  const [debouncedFollowUpBody, setDebouncedFollowUpBody] = useState(() => ({
+    plain,
+    bodyHTML: fields.bodyHTML,
+    bodyText: fields.bodyText,
+  }));
+
+  useEffect(() => {
+    if (!sendChecksEnabled) {
+      setPausedSend(null);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedBody({ plain, bodyHTML: fields.bodyHTML, bodyText: fields.bodyText });
+    }, SEND_CHECKS_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sendChecksEnabled, plain, fields.bodyHTML, fields.bodyText]);
+
+  useEffect(() => {
+    if (!suggestFollowUpEnabled || fields.followUp !== null || suggestFollowUpDismissed) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedFollowUpBody({ plain, bodyHTML: fields.bodyHTML, bodyText: fields.bodyText });
+    }, SUGGEST_FOLLOW_UP_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [suggestFollowUpEnabled, fields.followUp, suggestFollowUpDismissed, plain, fields.bodyHTML, fields.bodyText]);
+
+  const suggestedFollowUp = useMemo(
+    () =>
+      evaluateSuggestedFollowUp({
+        enabled: suggestFollowUpEnabled,
+        armed: fields.followUp !== null,
+        dismissed: suggestFollowUpDismissed,
+        plain: debouncedFollowUpBody.plain,
+        bodyHTML: debouncedFollowUpBody.bodyHTML,
+        bodyText: debouncedFollowUpBody.bodyText,
+        zone,
+      }),
+    [
+      debouncedFollowUpBody.bodyHTML,
+      debouncedFollowUpBody.bodyText,
+      debouncedFollowUpBody.plain,
+      fields.followUp,
+      suggestFollowUpDismissed,
+      suggestFollowUpEnabled,
+      zone,
+    ],
+  );
+
+  const draftEditResetInitialized = useRef(false);
+  useEffect(() => {
+    if (!draftEditResetInitialized.current) {
+      draftEditResetInitialized.current = true;
+      return;
+    }
+    setPausedSend(null);
+  }, [
+    fields.accountID,
+    fields.identityID,
+    fields.to,
+    fields.cc,
+    fields.bcc,
+    fields.subject,
+    fields.bodyHTML,
+    fields.bodyText,
+    fields.quoteHTML,
+    fields.attachments,
+    fields.inlineImages,
+    fields.plainText,
+    fields.calendarInvite,
+    fields.followUp,
+    uploads.length,
+  ]);
+
+  useEffect(() => {
+    if (pauseFocusTick === 0) return;
+    checkStripRef.current?.focus();
+  }, [pauseFocusTick]);
+
+  const existingRecipients = useMemo(
+    () => [...fields.to, ...fields.cc, ...fields.bcc],
+    [fields.to, fields.cc, fields.bcc],
+  );
+  const ownIdentitiesList = useMemo(() => identities ?? [], [identities]);
+
+  const debouncedAnalysis = useMemo(
+    () =>
+      sendChecksEnabled
+        ? extractComposeAnalysis({
+            plain: debouncedBody.plain,
+            bodyHTML: debouncedBody.bodyHTML,
+            bodyText: debouncedBody.bodyText,
+            insertedShareURLs: insertedShareURLsRef.current,
+          })
+        : { text: '', hasInlineImage: false, hasDriveShareLink: false },
+    [sendChecksEnabled, debouncedBody.plain, debouncedBody.bodyHTML, debouncedBody.bodyText],
+  );
+
+  const liveRecipientCandidates = useMemo(() => {
+    if (!sendChecksEnabled || !debouncedAnalysis.text) return [];
+    return extractNamedRecipientCandidates(debouncedAnalysis.text)
+      .filter(
+        (name) =>
+          !dismissedChecks.has(candidateDismissKey(name)) &&
+          !isCandidateAlreadyCovered(name, existingRecipients, ownIdentitiesList, ownName, account?.email),
+      )
+      .slice(0, 5);
+  }, [sendChecksEnabled, debouncedAnalysis.text, dismissedChecks, existingRecipients, ownIdentitiesList, ownName, account?.email]);
+
+  const recipientSuggestionQueries = useQueries({
+    queries: liveRecipientCandidates.map((candidateName) => ({
+      queryKey: ['mail', userID, 'recipient-suggestions', candidateName] as const,
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const page = requireData(
+          await apiClient.GET('/api/v1/mail/recipient-suggestions', {
+            params: { query: { q: candidateName, limit: 20 } },
+            signal,
+          }),
+        );
+        return page.items;
+      },
+      staleTime: 30_000,
+      retry: false,
+    })),
+  });
+
+  const liveSuggestionsByCandidate = useMemo(() => {
+    const map = new Map<string, readonly RecipientSuggestion[]>();
+    liveRecipientCandidates.forEach((name, idx) => {
+      const data = recipientSuggestionQueries[idx]?.data;
+      if (data !== undefined) {
+        map.set(normalizeForRecipientMatch(name), data);
+      }
+    });
+    return map;
+  }, [liveRecipientCandidates, recipientSuggestionQueries]);
+
+  const hasPendingUploads = useMemo(() => uploads.some((u) => !u.error), [uploads]);
+  const hasFilledCalendarInvite = useMemo(
+    () => current.calendarInvite !== null && hasFilledInviteDetails(current.calendarInvite, inviteBaselineRef.current),
+    [current.calendarInvite],
+  );
+  // Cheap raw-string gate before touching DOMParser so routine typing never
+  // reparses the body on every keystroke, while inserting an inline image or
+  // Drive Share Link still clears a live forgotten-attachment banner immediately.
+  const currentBodyAttachmentSatisfied = useMemo(() => {
+    if (!sendChecksEnabled) return false;
+    const hasShareURLHint = insertedShareURLsRef.current.size > 0;
+    if (plain) {
+      if (!hasShareURLHint && !/\/s\/[A-Za-z0-9_-]{4,}/u.test(fields.bodyText)) return false;
+    } else {
+      if (!hasShareURLHint && !/<img\b/iu.test(fields.bodyHTML) && !/\/s\/[A-Za-z0-9_-]{4,}/u.test(fields.bodyHTML)) {
+        return false;
+      }
+    }
+    const immediate = extractComposeAnalysis({
+      plain,
+      bodyHTML: fields.bodyHTML,
+      bodyText: fields.bodyText,
+      insertedShareURLs: insertedShareURLsRef.current,
+    });
+    return immediate.hasInlineImage || immediate.hasDriveShareLink;
+  }, [sendChecksEnabled, plain, fields.bodyHTML, fields.bodyText]);
+
+  const readCachedSuggestionsForText = useCallback(
+    (
+      text: string,
+      recipients: readonly string[],
+      dismissed: ReadonlySet<string>,
+      accountEmail?: string,
+    ): Map<string, readonly RecipientSuggestion[]> => {
+      const map = new Map<string, readonly RecipientSuggestion[]>();
+      const candidates = extractNamedRecipientCandidates(text)
+        .filter(
+          (name) =>
+            !dismissed.has(candidateDismissKey(name)) &&
+            !isCandidateAlreadyCovered(name, recipients, ownIdentitiesList, ownName, accountEmail),
+        )
+        .slice(0, 5);
+      for (const candidateName of candidates) {
+        const cached = queryClient.getQueryData<RecipientSuggestion[]>([
+          'mail',
+          userID,
+          'recipient-suggestions',
+          candidateName,
+        ]);
+        if (cached !== undefined) {
+          map.set(normalizeForRecipientMatch(candidateName), cached);
+        }
+      }
+      return map;
+    },
+    [ownIdentitiesList, ownName, queryClient, userID],
+  );
+
+  const visibleSendChecks = useMemo(() => {
+    if (!sendChecksEnabled) return [];
+    if (pausedSend) {
+      const immediate = extractComposeAnalysis({
+        plain,
+        bodyHTML: fields.bodyHTML,
+        bodyText: fields.bodyText,
+        insertedShareURLs: insertedShareURLsRef.current,
+      });
+      const suggestions = readCachedSuggestionsForText(
+        immediate.text,
+        existingRecipients,
+        dismissedChecks,
+        account?.email,
+      );
+      for (const [k, v] of liveSuggestionsByCandidate) {
+        if (!suggestions.has(k)) suggestions.set(k, v);
+      }
+      return evaluateSendChecks({
+        enabled: true,
+        phase: pausedSend.kind,
+        plain,
+        bodyHTML: fields.bodyHTML,
+        bodyText: fields.bodyText,
+        subject: fields.subject,
+        existingRecipients,
+        ownIdentities: ownIdentitiesList,
+        ownName,
+        accountEmail: account?.email,
+        hasRegularAttachments: fields.attachments.length > 0,
+        hasPendingUploads,
+        hasFilledCalendarInvite,
+        insertedShareURLs: insertedShareURLsRef.current,
+        suggestionsByCandidate: suggestions,
+        dismissedKeys: dismissedChecks,
+        deliverAt: pausedSend.kind === 'schedule' ? pausedSend.deliverAt : undefined,
+        zone,
+      });
+    }
+    return evaluateSendChecks({
+      enabled: true,
+      phase: 'live',
+      plain: debouncedBody.plain,
+      bodyHTML: debouncedBody.bodyHTML,
+      bodyText: debouncedBody.bodyText,
+      subject: fields.subject,
+      existingRecipients,
+      ownIdentities: ownIdentitiesList,
+      ownName,
+      accountEmail: account?.email,
+      hasRegularAttachments: fields.attachments.length > 0 || currentBodyAttachmentSatisfied,
+      hasPendingUploads,
+      hasFilledCalendarInvite,
+      insertedShareURLs: insertedShareURLsRef.current,
+      suggestionsByCandidate: liveSuggestionsByCandidate,
+      dismissedKeys: dismissedChecks,
+      zone,
+    });
+  }, [
+    account?.email,
+    currentBodyAttachmentSatisfied,
+    debouncedBody.bodyHTML,
+    debouncedBody.bodyText,
+    debouncedBody.plain,
+    dismissedChecks,
+    existingRecipients,
+    fields.attachments.length,
+    fields.bodyHTML,
+    fields.bodyText,
+    fields.subject,
+    hasFilledCalendarInvite,
+    hasPendingUploads,
+    liveSuggestionsByCandidate,
+    ownIdentitiesList,
+    ownName,
+    pausedSend,
+    plain,
+    readCachedSuggestionsForText,
+    sendChecksEnabled,
+    zone,
+  ]);
+
+  useEffect(() => {
+    if (pausedSend && visibleSendChecks.length === 0) {
+      setPausedSend(null);
+    }
+  }, [pausedSend, visibleSendChecks.length]);
+
+  const send = useCallback(async (
+    deliverAt?: Date,
+    bypassChecks = false,
+    followUpOverride?: MailFollowUpSpec | null,
+  ) => {
     if (sendingNow.current || draft.state.kind === 'conflict') return;
-    const message = latest.current;
+    const rawMessage = latest.current;
+    const effectiveFollowUp = followUpOverride !== undefined ? followUpOverride : rawMessage.followUp;
+    const message: ComposeFields = followUpOverride !== undefined
+      ? { ...rawMessage, followUp: followUpOverride }
+      : rawMessage;
     const recipients = [...message.to, ...message.cc, ...message.bcc];
     const invalid = recipients.find((entry) => !isValidRecipient(entry));
     if (!account) {
@@ -589,6 +951,84 @@ export function ComposeSheet({
     } else if (recipients.length === 0) {
       return setStatus({ text: 'Add at least one recipient.', error: true });
     }
+    if (effectiveFollowUp?.remind_at) {
+      const remindMs = Date.parse(effectiveFollowUp.remind_at);
+      if (deliverAt && (!Number.isFinite(remindMs) || remindMs <= deliverAt.getTime())) {
+        const scheduledLabel = formatScheduledTime(deliverAt, zone, dateTimePrefs);
+        const reason = `Your follow-up reminder is before the scheduled send time (${scheduledLabel}). Pick a later follow-up time or clear it to schedule.`;
+        if (followUpCustomRef.current) {
+          followUpCustomRef.current({
+            minAfter: deliverAt,
+            reason,
+            onConfirm: (nextSpec) => {
+              update({ followUp: nextSpec });
+              void send(deliverAt, bypassChecks, nextSpec);
+            },
+          });
+        } else {
+          setStatus({ text: reason, error: true });
+        }
+        return;
+      }
+      if (!deliverAt && (!Number.isFinite(remindMs) || remindMs <= Date.now())) {
+        const reason = 'Your follow-up reminder time has already passed. Pick a future follow-up time or clear it to send.';
+        if (followUpCustomRef.current) {
+          followUpCustomRef.current({
+            reason,
+            onConfirm: (nextSpec) => {
+              update({ followUp: nextSpec });
+              void send(undefined, bypassChecks, nextSpec);
+            },
+          });
+        } else {
+          setStatus({ text: reason, error: true });
+        }
+        return;
+      }
+    }
+    if (!bypassChecks && sendChecksEnabled) {
+      const phase = deliverAt ? 'schedule' : 'send';
+      const immediate = extractComposeAnalysis({
+        plain: plainRef.current,
+        bodyHTML: message.bodyHTML,
+        bodyText: message.bodyText,
+        insertedShareURLs: insertedShareURLsRef.current,
+      });
+      const checks = evaluateSendChecks({
+        enabled: true,
+        phase,
+        plain: plainRef.current,
+        bodyHTML: message.bodyHTML,
+        bodyText: message.bodyText,
+        subject: message.subject,
+        existingRecipients: recipients,
+        ownIdentities: ownIdentitiesList,
+        ownName,
+        accountEmail: account.email,
+        hasRegularAttachments: message.attachments.length > 0,
+        hasPendingUploads: false,
+        hasFilledCalendarInvite:
+          message.calendarInvite !== null &&
+          hasFilledInviteDetails(message.calendarInvite, inviteBaselineRef.current),
+        insertedShareURLs: insertedShareURLsRef.current,
+        suggestionsByCandidate: readCachedSuggestionsForText(
+          immediate.text,
+          recipients,
+          dismissedChecksRef.current,
+          account.email,
+        ),
+        dismissedKeys: dismissedChecksRef.current,
+        deliverAt,
+        zone,
+      });
+      if (checks.length > 0) {
+        setDebouncedBody({ plain: plainRef.current, bodyHTML: message.bodyHTML, bodyText: message.bodyText });
+        setPausedSend(deliverAt ? { kind: 'schedule', deliverAt } : { kind: 'send' });
+        setPauseFocusTick((tick) => tick + 1);
+        return;
+      }
+    }
+    setPausedSend(null);
     sendingNow.current = true;
     // Docked or inline, the sheet closes at once and the toast takes over; a
     // send the server never takes reopens the message from the toast.
@@ -666,11 +1106,82 @@ export function ComposeSheet({
       sendingNow.current = false;
       if (!docked) setBusy(false);
     }
-  }, [account, accountNote, calendarsState, done, draft, localWritableCalendars, mode, queryClient, session, setSending, userID]);
+  }, [account, accountNote, calendarsState, dateTimePrefs, done, draft, localWritableCalendars, mode, ownIdentitiesList, ownName, queryClient, readCachedSuggestionsForText, sendChecksEnabled, session, setSending, update, userID, zone]);
+
+  const handlePrimarySubmit = useCallback(() => {
+    const paused = pausedSendRef.current;
+    if (paused?.kind === 'schedule') {
+      if (paused.deliverAt.getTime() <= Date.now()) {
+        setPausedSend(null);
+        setStatus({ text: 'That scheduled time has passed. Pick another time.', error: true });
+        return;
+      }
+      void send(paused.deliverAt, true);
+      return;
+    }
+    if (paused?.kind === 'send') {
+      void send(undefined, true);
+      return;
+    }
+    void send();
+  }, [send]);
 
   const schedule = useCallback((deliverAt: Date) => {
     void send(deliverAt);
   }, [send]);
+
+  const restoreFocusAfterCheckRemoval = useCallback(() => {
+    requestAnimationFrame(() => {
+      const strip = checkStripRef.current;
+      if (strip?.isConnected) {
+        const nextControl = strip.querySelector<HTMLElement>('button:not(:disabled)');
+        (nextControl ?? strip).focus();
+        return;
+      }
+      sendButtonRef.current?.focus();
+    });
+  }, []);
+
+  const handleCheckAttachFile = useCallback(() => {
+    attachInputRef.current?.click();
+  }, []);
+
+  const handleCheckAddRecipientToCc = useCallback((match: RecipientSuggestion) => {
+    const formatted = formatRecipient(match);
+    setShowCc(true);
+    setFields((value) => {
+      const addr = match.address.toLowerCase();
+      if (value.cc.some((entry) => addressOf(entry).toLowerCase() === addr)) return value;
+      return { ...value, cc: [...value.cc, formatted] };
+    });
+    setStatus((value) => (value?.error ? null : value));
+    restoreFocusAfterCheckRemoval();
+  }, [restoreFocusAfterCheckRemoval]);
+
+  const handleCheckAddSubject = useCallback(() => {
+    setPausedSend(null);
+    if (!metaShown) setShowMeta(true);
+    requestAnimationFrame(() => subjectInputRef.current?.focus());
+  }, [metaShown]);
+
+  const handleCheckEditMessage = useCallback(() => {
+    setPausedSend(null);
+    if (plainRef.current) {
+      plainBodyRef.current?.getElement()?.focus();
+    } else {
+      editorRef.current?.commands.focus();
+    }
+  }, []);
+
+  const handleCheckPickAnotherTime = useCallback(() => {
+    setPausedSend(null);
+    requestAnimationFrame(() => scheduleOpenMenuRef.current?.());
+  }, []);
+
+  const handleCheckDismiss = useCallback((dismissKey: string) => {
+    setDismissedChecks(recordSessionDismissal(session.key, dismissKey));
+    restoreFocusAfterCheckRemoval();
+  }, [restoreFocusAfterCheckRemoval, session.key]);
 
   const close = useCallback(async () => {
     if (closingNow.current) return;
@@ -739,8 +1250,10 @@ export function ComposeSheet({
   }, [done, draft, isReopenedDraft, session.key, session.seed.reply]);
 
   function handleEscape(root: HTMLElement | null): boolean {
-    // Nested popovers or modal dialogs (Schedule send, Drive picker) own their Escape.
-    if (root?.querySelector(':popover-open, dialog[open]')) return false;
+    // Nested popovers or modal dialogs (Schedule send, Drive picker, Emoji picker) own their Escape.
+    if (root?.querySelector(':popover-open, dialog[open]') || document.querySelector('.emoji-picker-popover')) {
+      return false;
+    }
     if (plainWarning) {
       setPlainWarning(null);
       return true;
@@ -796,7 +1309,7 @@ export function ComposeSheet({
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      void send();
+      handlePrimarySubmit();
       return;
     }
     if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
@@ -824,7 +1337,7 @@ export function ComposeSheet({
     // Pasted or dropped images go where the cursor is now, in order, once
     // all of them are stored.
     const insert = inline && editorRef.current ? pinCursor(editorRef.current) : null;
-    const images: ({ src: string; alt: string } | null)[] = sending.map(() => null);
+    const images: ({ src: string; alt: string; width: number | null } | null)[] = sending.map(() => null);
     let waiting = sending.length;
     const settle = () => {
       waiting -= 1;
@@ -855,10 +1368,15 @@ export function ComposeSheet({
         setUploads((list) => list.filter((item) => item.key !== key));
         const stored = outcome.attachment;
         if (inline) {
+          const inlineMeta = inlineImageFromDraft(stored);
           setFields((value) => ({
-            ...value, inlineImages: [...value.inlineImages, { url: stored.content_url, sizeBytes: stored.size_bytes }],
+            ...value, inlineImages: [...value.inlineImages, inlineMeta],
           }));
-          images[index] = { src: stored.content_url, alt: stored.filename };
+          images[index] = {
+            src: stored.content_url,
+            alt: '',
+            width: resolveDefaultInlineImageWidth(inlineImagePrefRef.current, inlineMeta.width),
+          };
           settle();
         } else {
           setFields((value) => ({ ...value, attachments: [...value.attachments, attachmentFromDraft(stored)] }));
@@ -894,10 +1412,18 @@ export function ComposeSheet({
     if (!next) setEditorKey((key) => key + 1);
   }, []);
 
-  const shownImages = plain ? [] : fields.inlineImages.filter((image) => fields.bodyHTML.includes(image.url));
-  const messageBytes = [...fields.attachments, ...shownImages, ...uploads.filter((item) => !item.error)]
-    .reduce((sum, file) => sum + encodedSize(file.sizeBytes), 0) +
-    (plain ? fields.bodyText.length : fields.bodyHTML.length * 2) + fields.quoteHTML.length * 2;
+  const { messageBytes, hasEstimatedInlineImages, regularEncodedBytes, inlineRawBytes } = useMemo(
+    () => estimateComposeMessageBytes({
+      attachments: fields.attachments,
+      inlineImages: fields.inlineImages,
+      uploads,
+      plain,
+      bodyHTML: fields.bodyHTML,
+      bodyText: fields.bodyText,
+      quoteHTML: fields.quoteHTML,
+    }),
+    [fields.attachments, fields.bodyHTML, fields.bodyText, fields.inlineImages, fields.quoteHTML, plain, uploads],
+  );
   const limitBytes = messageLimit(account?.smtp_max_message_bytes, maxFileBytes);
 
   const attachDriveItem = useCallback(async (item: Item): Promise<DriveAttachOutcome> => {
@@ -917,6 +1443,7 @@ export function ComposeSheet({
 
   const insertShareLink = useCallback((link: ShareLink) => {
     if (!link.url) return;
+    insertedShareURLsRef.current.add(link.url);
     const displayName = link.label || link.item_name || link.url;
     if (plainRef.current) {
       const entry = displayName === link.url ? link.url : `${displayName} <${link.url}>`;
@@ -1100,7 +1627,7 @@ export function ComposeSheet({
       {showBcc && <RecipientField userID={userID} label="Bcc" values={fields.bcc} onChange={(bcc) => update({ bcc })} autoFocus={fields.bcc.length === 0} />}
       <div className="compose-field" hidden={!metaShown}>
         <label className="compose-field-label" htmlFor={`${titleID}-subject`}>Subject</label>
-        <input id={`${titleID}-subject`} className="compose-subject" type="text" value={fields.subject}
+        <input ref={subjectInputRef} id={`${titleID}-subject`} className="compose-subject" type="text" value={fields.subject}
           onChange={(event) => update({ subject: event.target.value })} />
       </div>
       <span id={bodyLabelID} className="sr-only">Message</span>
@@ -1153,15 +1680,17 @@ export function ComposeSheet({
           autoFocus={replyKind !== undefined && fields.to.length > 0}
           onChange={(bodyText) => update(latest.current.plainText === null && latest.current.bodyHTML !== ''
             ? { bodyText, bodyHTML: '' }
-            : { bodyText })} onSubmit={() => void send()} />
+            : { bodyText })} onSubmit={handlePrimarySubmit} />
       ) : (
         <ComposeEditor key={editorKey} initialHTML={fields.bodyHTML} labelledBy={bodyLabelID}
           autoFocus={replyKind !== undefined && fields.to.length > 0}
           onChange={(bodyHTML) => update(latest.current.plainText === null && latest.current.bodyText !== ''
             ? { bodyHTML, bodyText: '' }
-            : { bodyHTML })} onSubmit={() => void send()}
+            : { bodyHTML })} onSubmit={handlePrimarySubmit}
           onEscape={() => handleEscape(mode === 'inline' ? inlineRef.current : dialogRef.current)}
           onImages={addImages} onReady={(editor) => { editorRef.current = editor; }}
+          inlineImages={fields.inlineImages}
+          onPickInlineImagePreset={handlePickInlineImagePreset}
           toolbarTrailing={signatureMenu} />
       )}
       {fields.quoteHTML && (
@@ -1170,32 +1699,119 @@ export function ComposeSheet({
       )}
       <AttachmentChips attachments={fields.attachments} uploads={uploads} onRemove={removeAttachment}
         onDismissUpload={(key) => setUploads((list) => list.filter((upload) => upload.key !== key))} />
-      <SizeWarning messageBytes={messageBytes} limitBytes={limitBytes} />
+      <SizeWarning
+        messageBytes={messageBytes}
+        limitBytes={limitBytes}
+        estimated={hasEstimatedInlineImages}
+        regularEncodedBytes={regularEncodedBytes}
+        inlineRawBytes={inlineRawBytes}
+      />
+      <SendChecksStrip
+        checks={visibleSendChecks}
+        paused={pausedSend !== null}
+        zone={zone}
+        disabled={busy}
+        stripRef={checkStripRef}
+        onAttachFile={handleCheckAttachFile}
+        onAddRecipientToCc={handleCheckAddRecipientToCc}
+        onAddSubject={handleCheckAddSubject}
+        onEditMessage={handleCheckEditMessage}
+        onPickAnotherTime={handleCheckPickAnotherTime}
+        onDismiss={handleCheckDismiss}
+      />
+      {fields.followUp ? (
+        <div className="compose-follow-up-bar" data-testid="compose-follow-up-bar">
+          <span className="compose-follow-up-pill" data-testid="compose-follow-up-pill">
+            <button
+              type="button"
+              className="compose-follow-up-pill-trigger"
+              disabled={busy}
+              onClick={() => scheduleOpenMenuRef.current?.()}
+            >
+              <Clock size={13} aria-hidden="true" />
+              <span>{formatArmedFollowUpLabel(fields.followUp, zone, dateTimePrefs)}</span>
+            </button>
+            <button
+              type="button"
+              className="compose-follow-up-pill-remove"
+              data-testid="compose-follow-up-remove"
+              aria-label="Remove follow-up reminder"
+              title="Remove follow-up reminder"
+              disabled={busy}
+              onClick={() => update({ followUp: null })}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </span>
+        </div>
+      ) : suggestedFollowUp ? (
+        <div
+          className="compose-follow-up-suggestion"
+          role="status"
+          data-testid="compose-follow-up-suggestion"
+          data-suggestion-kind={suggestedFollowUp.kind}
+        >
+          <Clock size={13} aria-hidden="true" className="compose-follow-up-suggestion-icon" />
+          <span className="compose-follow-up-suggestion-text">
+            Follow up {formatFollowUpTime(suggestedFollowUp.remindAt, zone, dateTimePrefs)} if no reply?
+          </span>
+          <div className="compose-follow-up-suggestion-actions">
+            <button
+              type="button"
+              className="secondary-button compose-follow-up-suggestion-set"
+              data-testid="compose-follow-up-suggestion-set"
+              disabled={busy}
+              onClick={() => update({ followUp: { remind_at: suggestedFollowUp.remindAt.toISOString() } })}
+            >
+              Set
+            </button>
+            <button
+              type="button"
+              className="icon-button compose-follow-up-suggestion-dismiss"
+              data-testid="compose-follow-up-suggestion-dismiss"
+              aria-label="Dismiss follow-up suggestion"
+              title="Dismiss"
+              disabled={busy}
+              onClick={() => setDismissedChecks(recordSessionDismissal(session.key, 'suggest_follow_up'))}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
       <footer className="compose-footer">
         <div className="compose-send-split">
           <button
+            ref={sendButtonRef}
             type="button"
             className="primary-button"
-            title={`Send (${/Mac|iPhone|iPad/u.test(navigator.platform) ? '⌘↵' : 'Ctrl+Enter'})`}
+            title={`${pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'} (${/Mac|iPhone|iPad/u.test(navigator.platform) ? '⌘↵' : 'Ctrl+Enter'})`}
             disabled={!account || busy || draft.state.kind === 'conflict'}
-            onClick={() => void send()}
+            data-send-anyway={pausedSend ? pausedSend.kind : undefined}
+            onClick={handlePrimarySubmit}
           >
-            Send
+            {pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'}
           </button>
           <ScheduleMenu
             variant="split"
             zone={zone}
+            followUp={fields.followUp}
             disabled={!account || busy || draft.state.kind === 'conflict'}
+            openMenuRef={scheduleOpenMenuRef}
+            openFollowUpCustomRef={followUpCustomRef}
             onSchedule={schedule}
+            onFollowUpChange={(next) => update({ followUp: next })}
           />
         </div>
         <div className="compose-attach-actions">
-          <AttachButton onFiles={addFiles} disabled={busy} />
+          <AttachButton onFiles={addFiles} disabled={busy} inputRef={attachInputRef} />
           <ComposeDriveActions
             userID={userID}
             disabled={busy}
             maxFileBytes={maxFileBytes}
             messageBytes={messageBytes}
+            regularEncodedBytes={regularEncodedBytes}
+            inlineRawBytes={inlineRawBytes}
             limitBytes={limitBytes}
             onAttachDriveItem={attachDriveItem}
             onInsertShareLink={insertShareLink}

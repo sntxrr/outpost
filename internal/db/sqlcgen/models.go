@@ -821,6 +821,7 @@ type MailDraft struct {
 	IdentityID           string `json:"identity_id"`
 	ThreadID             string `json:"thread_id"`
 	CalendarInviteJson   string `json:"calendar_invite_json"`
+	FollowUpJson         string `json:"follow_up_json"`
 }
 
 type MailDraftAttachment struct {
@@ -837,6 +838,9 @@ type MailDraftAttachment struct {
 	SourceMessageID string `json:"source_message_id"`
 	SourcePartID    string `json:"source_part_id"`
 	CreatedAt       string `json:"created_at"`
+	Width           int64  `json:"width"`
+	Height          int64  `json:"height"`
+	Animated        bool   `json:"animated"`
 }
 
 type MailDraftFtsEntry struct {
@@ -889,6 +893,21 @@ type MailFolderRoleOverride struct {
 	UpdatedAt     string         `json:"updated_at"`
 }
 
+type MailFollowUp struct {
+	ID              string `json:"id"`
+	WorkspaceID     string `json:"workspace_id"`
+	MailAccountID   string `json:"mail_account_id"`
+	ThreadID        string `json:"thread_id"`
+	SentMessageID   string `json:"sent_message_id"`
+	MessageIDHeader string `json:"message_id_header"`
+	OutboxID        string `json:"outbox_id"`
+	RemindAt        string `json:"remind_at"`
+	Status          string `json:"status"`
+	NotifiedAt      string `json:"notified_at"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
 type MailFt struct {
 	WsToken     string `json:"ws_token"`
 	MessageID   string `json:"message_id"`
@@ -935,56 +954,65 @@ type MailIdentity struct {
 }
 
 type MailMessage struct {
-	ID                 string `json:"id"`
-	WorkspaceID        string `json:"workspace_id"`
-	MailAccountID      string `json:"mail_account_id"`
-	FolderID           string `json:"folder_id"`
-	Uidvalidity        int64  `json:"uidvalidity"`
-	Uid                int64  `json:"uid"`
-	ThreadID           string `json:"thread_id"`
-	MessageIDHeader    string `json:"message_id_header"`
-	InReplyTo          string `json:"in_reply_to"`
-	ReferencesJson     string `json:"references_json"`
-	Subject            string `json:"subject"`
-	FromName           string `json:"from_name"`
-	FromAddress        string `json:"from_address"`
-	FromJson           string `json:"from_json"`
-	ToJson             string `json:"to_json"`
-	CcJson             string `json:"cc_json"`
-	BccJson            string `json:"bcc_json"`
-	ReplyToJson        string `json:"reply_to_json"`
-	SentAt             string `json:"sent_at"`
-	ReceivedAt         string `json:"received_at"`
-	SizeBytes          int64  `json:"size_bytes"`
-	FlagsJson          string `json:"flags_json"`
-	IsRead             int64  `json:"is_read"`
-	IsFlagged          int64  `json:"is_flagged"`
-	IsAnswered         int64  `json:"is_answered"`
-	IsDraft            int64  `json:"is_draft"`
-	HasAttachments     int64  `json:"has_attachments"`
-	BodyStructureJson  string `json:"body_structure_json"`
-	AttachmentsJson    string `json:"attachments_json"`
-	Snippet            string `json:"snippet"`
-	TextBody           string `json:"text_body"`
-	HasHtml            int64  `json:"has_html"`
-	RawBlobSha256      string `json:"raw_blob_sha256"`
-	BodyFetched        int64  `json:"body_fetched"`
-	Version            int64  `json:"version"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
-	Modseq             int64  `json:"modseq"`
-	ResurfacedAt       string `json:"resurfaced_at"`
-	SortAt             string `json:"sort_at"`
-	PreMoveModseq      int64  `json:"pre_move_modseq"`
-	MoveModseqJson     string `json:"move_modseq_json"`
-	AuthDmarcPass      int64  `json:"auth_dmarc_pass"`
-	AuthBimiSelector   string `json:"auth_bimi_selector"`
-	PinnedAt           string `json:"pinned_at"`
-	DraftBumpedAt      string `json:"draft_bumped_at"`
-	ListID             string `json:"list_id"`
-	ListUnsubscribe    string `json:"list_unsubscribe"`
-	AuthSenderVerified int64  `json:"auth_sender_verified"`
-	ArchivedText       int64  `json:"archived_text"`
+	ID                    string `json:"id"`
+	WorkspaceID           string `json:"workspace_id"`
+	MailAccountID         string `json:"mail_account_id"`
+	FolderID              string `json:"folder_id"`
+	Uidvalidity           int64  `json:"uidvalidity"`
+	Uid                   int64  `json:"uid"`
+	ThreadID              string `json:"thread_id"`
+	MessageIDHeader       string `json:"message_id_header"`
+	InReplyTo             string `json:"in_reply_to"`
+	ReferencesJson        string `json:"references_json"`
+	Subject               string `json:"subject"`
+	FromName              string `json:"from_name"`
+	FromAddress           string `json:"from_address"`
+	FromJson              string `json:"from_json"`
+	ToJson                string `json:"to_json"`
+	CcJson                string `json:"cc_json"`
+	BccJson               string `json:"bcc_json"`
+	ReplyToJson           string `json:"reply_to_json"`
+	SentAt                string `json:"sent_at"`
+	ReceivedAt            string `json:"received_at"`
+	SizeBytes             int64  `json:"size_bytes"`
+	FlagsJson             string `json:"flags_json"`
+	IsRead                int64  `json:"is_read"`
+	IsFlagged             int64  `json:"is_flagged"`
+	IsAnswered            int64  `json:"is_answered"`
+	IsDraft               int64  `json:"is_draft"`
+	HasAttachments        int64  `json:"has_attachments"`
+	BodyStructureJson     string `json:"body_structure_json"`
+	AttachmentsJson       string `json:"attachments_json"`
+	Snippet               string `json:"snippet"`
+	TextBody              string `json:"text_body"`
+	HasHtml               int64  `json:"has_html"`
+	RawBlobSha256         string `json:"raw_blob_sha256"`
+	BodyFetched           int64  `json:"body_fetched"`
+	Version               int64  `json:"version"`
+	CreatedAt             string `json:"created_at"`
+	UpdatedAt             string `json:"updated_at"`
+	Modseq                int64  `json:"modseq"`
+	ResurfacedAt          string `json:"resurfaced_at"`
+	SortAt                string `json:"sort_at"`
+	PreMoveModseq         int64  `json:"pre_move_modseq"`
+	MoveModseqJson        string `json:"move_modseq_json"`
+	AuthDmarcPass         int64  `json:"auth_dmarc_pass"`
+	AuthBimiSelector      string `json:"auth_bimi_selector"`
+	PinnedAt              string `json:"pinned_at"`
+	DraftBumpedAt         string `json:"draft_bumped_at"`
+	ListID                string `json:"list_id"`
+	ListUnsubscribe       string `json:"list_unsubscribe"`
+	AuthSenderVerified    int64  `json:"auth_sender_verified"`
+	ArchivedText          int64  `json:"archived_text"`
+	ListUnsubscribePost   string `json:"list_unsubscribe_post"`
+	ListUnsubscribeDkimOk int64  `json:"list_unsubscribe_dkim_ok"`
+	ListKey               string `json:"list_key"`
+	AutoSubmittedKind     string `json:"auto_submitted_kind"`
+	HasCalendarInvite     int64  `json:"has_calendar_invite"`
+	ViewOverrideKey       string `json:"view_override_key"`
+	PurchaseBaseScore     int64  `json:"purchase_base_score"`
+	ShippingBaseScore     int64  `json:"shipping_base_score"`
+	PurchaseKind          string `json:"purchase_kind"`
 }
 
 type MailMessageRef struct {
@@ -992,6 +1020,19 @@ type MailMessageRef struct {
 	WorkspaceID   string `json:"workspace_id"`
 	MailAccountID string `json:"mail_account_id"`
 	Ref           string `json:"ref"`
+}
+
+type MailMoveHistory struct {
+	ID                int64  `json:"id"`
+	WorkspaceID       string `json:"workspace_id"`
+	MailAccountID     string `json:"mail_account_id"`
+	FolderID          string `json:"folder_id"`
+	MessageID         string `json:"message_id"`
+	SenderAddress     string `json:"sender_address"`
+	SenderDomain      string `json:"sender_domain"`
+	ListID            string `json:"list_id"`
+	NormalizedSubject string `json:"normalized_subject"`
+	MovedAt           string `json:"moved_at"`
 }
 
 type MailOutbox struct {
@@ -1027,6 +1068,7 @@ type MailOutbox struct {
 	McpSourceKind               string `json:"mcp_source_kind"`
 	McpSourceID                 string `json:"mcp_source_id"`
 	McpSourceLabel              string `json:"mcp_source_label"`
+	FollowUpJson                string `json:"follow_up_json"`
 }
 
 type MailPop3Seen struct {
@@ -1039,6 +1081,13 @@ type MailPop3Seen struct {
 	DownloadedAt    string `json:"downloaded_at"`
 	DeleteRequested bool   `json:"delete_requested"`
 	ServerDeletedAt string `json:"server_deleted_at"`
+}
+
+type MailPurchaseSenderFeedback struct {
+	WorkspaceID   string `json:"workspace_id"`
+	SenderAddress string `json:"sender_address"`
+	BiasLevel     int64  `json:"bias_level"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 type MailRemoteImageSender struct {
@@ -1064,6 +1113,21 @@ type MailRule struct {
 	Version        int64          `json:"version"`
 	CreatedAt      string         `json:"created_at"`
 	UpdatedAt      string         `json:"updated_at"`
+	ShowAsView     int64          `json:"show_as_view"`
+	ViewName       string         `json:"view_name"`
+}
+
+type MailRuleRun struct {
+	ID           string         `json:"id"`
+	WorkspaceID  string         `json:"workspace_id"`
+	RuleID       sql.NullString `json:"rule_id"`
+	RuleName     string         `json:"rule_name"`
+	DestFolderID string         `json:"dest_folder_id"`
+	Status       string         `json:"status"`
+	AppliedCount int64          `json:"applied_count"`
+	SkippedCount int64          `json:"skipped_count"`
+	CompletedAt  sql.NullString `json:"completed_at"`
+	CreatedAt    string         `json:"created_at"`
 }
 
 type MailSearchArchiveState struct {
@@ -1116,6 +1180,59 @@ type MailThreadAlias struct {
 type MailThreadBackfill struct {
 	MailAccountID string `json:"mail_account_id"`
 	WorkspaceID   string `json:"workspace_id"`
+}
+
+type MailUnsubscribe struct {
+	ID             string `json:"id"`
+	WorkspaceID    string `json:"workspace_id"`
+	MailAccountID  string `json:"mail_account_id"`
+	ListKey        string `json:"list_key"`
+	DisplayLabel   string `json:"display_label"`
+	Method         string `json:"method"`
+	Status         string `json:"status"`
+	UnsubscribedAt string `json:"unsubscribed_at"`
+	TargetUrl      string `json:"target_url"`
+	OutboxID       string `json:"outbox_id"`
+	JobID          string `json:"job_id"`
+	LastError      string `json:"last_error"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+type MailViewMembership struct {
+	WorkspaceID string `json:"workspace_id"`
+	ViewID      string `json:"view_id"`
+	MessageID   string `json:"message_id"`
+	Source      string `json:"source"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type MailViewOverride struct {
+	WorkspaceID     string `json:"workspace_id"`
+	MailAccountID   string `json:"mail_account_id"`
+	ViewID          string `json:"view_id"`
+	ViewOverrideKey string `json:"view_override_key"`
+	Action          string `json:"action"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+type MailViewsBackfillState struct {
+	MailAccountID    string `json:"mail_account_id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Status           string `json:"status"`
+	ProcessedCount   int64  `json:"processed_count"`
+	CursorReceivedAt string `json:"cursor_received_at"`
+	CursorMessageID  string `json:"cursor_message_id"`
+	UpdatedAt        string `json:"updated_at"`
+}
+
+type MailVip struct {
+	ID           string         `json:"id"`
+	WorkspaceID  string         `json:"workspace_id"`
+	ContactID    sql.NullString `json:"contact_id"`
+	EmailAddress sql.NullString `json:"email_address"`
+	CreatedAt    string         `json:"created_at"`
 }
 
 type McpAccessToken struct {
@@ -1244,6 +1361,15 @@ type NotesFtsEntry struct {
 	FtsRowid    int64  `json:"fts_rowid"`
 	WorkspaceID string `json:"workspace_id"`
 	ItemID      string `json:"item_id"`
+}
+
+type NotificationDismissal struct {
+	UserID          string `json:"user_id"`
+	WorkspaceID     string `json:"workspace_id"`
+	ItemID          string `json:"item_id"`
+	Revision        string `json:"revision"`
+	NotificationTag string `json:"notification_tag"`
+	DismissedAt     string `json:"dismissed_at"`
 }
 
 type OauthApproval struct {

@@ -1,6 +1,6 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useReportOpenNotificationTarget } from '../notifications/web-push';
+import { closeNotificationsByTags, mailNotificationTag, useReportOpenNotificationTarget } from '../notifications/web-push';
 import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
 import type { components, operations } from '../api/schema';
@@ -8,6 +8,7 @@ import { showToast } from '../components/ui/toast';
 import { mailAccountsKey, type MailAccount } from './accounts-query';
 import { applyAccountOrder } from './account-order';
 import { mailIdentitiesKey } from './identities';
+import { mailViewsPrefixKey } from './views-api';
 
 export type { MailAccount };
 export type MailFolder = components['schemas']['MailFolderResource'];
@@ -210,6 +211,7 @@ export function useUpdateMailMessagesRead(userID: string) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversation'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'messages'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] });
+      void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'views'] });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
     },
   });
@@ -230,6 +232,11 @@ export function useMailMessage(userID: string, messageID: string | null) {
   });
   useReportOpenNotificationTarget(messageID);
   useReportOpenNotificationTarget(query.data?.thread_id);
+  useEffect(() => {
+    if (messageID) {
+      void closeNotificationsByTags([mailNotificationTag(messageID)], userID);
+    }
+  }, [messageID, userID]);
   return query;
 }
 
@@ -325,6 +332,7 @@ export function useUpdateMailMessageRead(userID: string) {
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversations'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversation'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] });
+      void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'views'] });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
     },
   });
@@ -415,6 +423,8 @@ export interface CreateMailRuleFields {
   conditions: MailRuleCondition[];
   actions: MailRuleAction[];
   stop_processing?: boolean;
+  show_as_view?: boolean;
+  view_name?: string;
 }
 
 export interface UpdateMailRuleFields {
@@ -425,6 +435,8 @@ export interface UpdateMailRuleFields {
   conditions?: MailRuleCondition[];
   actions?: MailRuleAction[];
   stop_processing?: boolean;
+  show_as_view?: boolean;
+  view_name?: string;
 }
 
 export function useMailRules(userID: string) {
@@ -449,6 +461,7 @@ export function useCreateMailRule(userID: string) {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
   });
 }
@@ -477,6 +490,7 @@ export function useUpdateMailRule(userID: string) {
         prev ? prev.map((r) => (r.id === updated.id ? updated : r)) : undefined,
       );
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
     onError: () => {
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
@@ -496,6 +510,7 @@ export function useDeleteMailRule(userID: string) {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
   });
 }
@@ -541,6 +556,7 @@ export function useReorderMailRules(userID: string) {
       if (!context || context.seq === seqRef.current) {
         queryClient.setQueryData(mailRulesKey(userID), items);
       }
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
   });
 }
@@ -556,8 +572,8 @@ export function useRunMailRule(userID: string) {
         }),
       );
     },
-    onSuccess: (_result, variables) => {
-      if (variables.dryRun) return;
+    onSuccess: (result, variables) => {
+      if (variables.dryRun || result.background) return;
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'messages'] });

@@ -872,6 +872,13 @@ describe('Tasks Pillar shortcuts (Stories 4, 42, 44)', () => {
     expect(createShortcutMatcher(shortcuts, 'Drive').press('x', 90)).toBeNull();
     expect(createShortcutMatcher(shortcuts, 'Drive').press('b', 100)).toBeNull();
     expect(createShortcutMatcher(shortcuts, 'Email').press('b', 110)).toEqual({ action: 'mail.snooze' });
+    expect(createShortcutMatcher(shortcuts, 'Email').press('h', 120)).toEqual({ action: 'mail.followUp' });
+    expect(createShortcutMatcher(shortcuts, 'Drive').press('h', 130)).toBeNull();
+    expect(createShortcutMatcher(shortcuts, 'Tasks').press('h', 140)).toBeNull();
+    expect(validateBindings({ 'mail.followUp': 'g' })).toEqual({});
+    expect(
+      createShortcutMatcher(configuredShortcuts({ 'mail.followUp': 'g' }), 'Email').press('g', 150),
+    ).toEqual({ action: 'mail.followUp' });
   });
 
   it('supports multi-fallback bindings for mail.trash and tasks.trash while keeping primary-only conflicts, ? card display, and full override clearing', () => {
@@ -1201,5 +1208,26 @@ describe('Drive and Notes Trash shortcuts (drive.trash, notes.trash)', () => {
     expect(coordinator.dispatch('#', 110, 'none', undefined, guard)).toBe(false);
     expect(fired).toEqual([]);
     unregCustomNotes();
+  });
+
+  it('registers mail.views as customizable l in Email scope without conflicts', () => {
+    const def = shortcuts.find((entry) => entry.id === 'mail.views');
+    expect(def).toMatchObject({
+      id: 'mail.views',
+      scope: 'Email',
+      binding: 'l',
+    });
+    expect(validateBindings({})).toEqual({});
+
+    const emailMatcher = createShortcutMatcher(shortcuts, 'Email');
+    expect(emailMatcher.press('l', 0)).toEqual({ action: 'mail.views' });
+
+    const driveMatcher = createShortcutMatcher(shortcuts, 'Drive');
+    expect(driveMatcher.press('l', 0)).toBeNull();
+
+    const customEmailMatcher = createShortcutMatcher(configuredShortcuts({ 'mail.views': 'g v' }), 'Email');
+    expect(customEmailMatcher.press('l', 0)).toBeNull();
+    expect(customEmailMatcher.press('g', 10)).toEqual({ pending: true });
+    expect(customEmailMatcher.press('v', 100)).toEqual({ action: 'mail.views' });
   });
 });

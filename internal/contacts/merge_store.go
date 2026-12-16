@@ -2,6 +2,7 @@ package contacts
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
@@ -106,6 +107,9 @@ func (s *Service) MergeContacts(ctx context.Context, p *authctx.Principal, origi
 		if err := s.transferMergedContactGroupsTx(ctx, q, origin, survivor, duplicates); err != nil {
 			return err
 		}
+		if err := transferMergedMailVIPsTx(ctx, q, workspace, survivor.ID, duplicates); err != nil {
+			return err
+		}
 		for _, duplicate := range duplicates {
 			// Merged duplicates were folded into the survivor, so they retire permanently
 			// instead of going into Contacts Trash.
@@ -153,6 +157,50 @@ func (s *Service) transferMergedContactGroupsTx(ctx context.Context, q *sqlcgen.
 		if _, err := s.patchContactGroupTx(ctx, q, origin, group, nil, []groupMemberRef{memberRefFromContact(survivor)}, remove); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// transferMergedMailVIPsTx preserves any Contact VIP link attached to a merged
+// duplicate by repointing it onto the survivor before the duplicate is retired,
+// or dropping the duplicate's redundant VIP row when the survivor is already a VIP.
+func transferMergedMailVIPsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, survivorID string, duplicates []sqlcgen.Contact) error {
+	survivorHasVIP, err := q.HasMailVIPForContact(ctx, sqlcgen.HasMailVIPForContactParams{
+		WorkspaceID: workspaceID,
+		ContactID:   sql.NullString{String: survivorID, Valid: true},
+	})
+	if err != nil {
+		return err
+	}
+	hasVIP := survivorHasVIP
+	for _, duplicate := range duplicates {
+		dupHasVIP, err := q.HasMailVIPForContact(ctx, sqlcgen.HasMailVIPForContactParams{
+			WorkspaceID: workspaceID,
+			ContactID:   sql.NullString{String: duplicate.ID, Valid: true},
+		})
+		if err != nil {
+			return err
+		}
+		if !dupHasVIP {
+			continue
+		}
+		if hasVIP {
+			if err := q.DeleteMailVIPByContact(ctx, sqlcgen.DeleteMailVIPByContactParams{
+				WorkspaceID: workspaceID,
+				ContactID:   sql.NullString{String: duplicate.ID, Valid: true},
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := q.RepointMailVIPContact(ctx, sqlcgen.RepointMailVIPContactParams{
+			NewContactID: sql.NullString{String: survivorID, Valid: true},
+			WorkspaceID:  workspaceID,
+			OldContactID: sql.NullString{String: duplicate.ID, Valid: true},
+		}); err != nil {
+			return err
+		}
+		hasVIP = true
 	}
 	return nil
 }

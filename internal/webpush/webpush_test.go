@@ -353,6 +353,36 @@ func TestNotifyNewMailValidationAndGuards(t *testing.T) {
 	}
 }
 
+func TestNotifyMailFollowUpValidationAndGuards(t *testing.T) {
+	t.Parallel()
+
+	mfuID := id.MustNew(id.PrefixMailFollowUp)
+	if err := (Payload{Type: EventTypeMailFollowUp, ID: mfuID}).Validate(); err != nil {
+		t.Fatalf("valid mail_followup payload rejected: %v", err)
+	}
+	if err := (Payload{Type: EventTypeMailFollowUp, ID: mfuID, Occurrence: "2026-12-20"}).Validate(); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("mail_followup with occurrence err = %v, want ErrInvalidPayload", err)
+	}
+
+	disabled := &Service{
+		cfgFn: func() *config.Config { return &config.Config{WebPushEnabled: false} },
+		jobs:  &jobs.Manager{},
+	}
+	if n, err := disabled.NotifyMailFollowUp(t.Context(), "wks_1", mfuID, "2026-12-20T09:00:00Z"); err != nil || n != 0 {
+		t.Fatalf("disabled NotifyMailFollowUp = (%d, %v), want (0, nil)", n, err)
+	}
+
+	enabled := &Service{
+		cfgFn: func() *config.Config { return &config.Config{WebPushEnabled: true} },
+		jobs:  &jobs.Manager{},
+	}
+	for _, badID := range []string{"", id.MustNew(id.PrefixMessage), id.MustNew(id.PrefixEvent), "not-an-id"} {
+		if _, err := enabled.NotifyMailFollowUp(t.Context(), "wks_1", badID, "2026-12-20T09:00:00Z"); !errors.Is(err, ErrInvalidPayload) {
+			t.Fatalf("NotifyMailFollowUp(%q) err = %v, want ErrInvalidPayload", badID, err)
+		}
+	}
+}
+
 func TestPollCalendarRemindersGuards(t *testing.T) {
 	t.Parallel()
 

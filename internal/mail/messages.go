@@ -103,8 +103,11 @@ type MailMessageDetail struct {
 	MessageID   string               `json:"message_id,omitempty"`
 	InReplyTo   string               `json:"in_reply_to,omitempty"`
 	References  []string             `json:"references"`
-	ListID      string               `json:"list_id,omitempty" doc:"Normalized RFC 2919 List-Id header when present on the message."`
-	Flags       []string             `json:"flags"`
+	ListID      string                 `json:"list_id,omitempty" doc:"Normalized RFC 2919 List-Id header when present on the message."`
+	Unsubscribe MailMessageUnsubscribe `json:"unsubscribe" doc:"Server-evaluated unsubscribe capability and current per-Mail Account unsubscribe state."`
+	FollowUp    *MailActiveFollowUp    `json:"follow_up,omitempty" doc:"Active (pending or due) Follow-up Reminder on this sent message or its conversation, if any."`
+	Views       []string               `json:"views,omitempty" doc:"Mail View IDs this active message currently belongs to."`
+	Flags       []string               `json:"flags"`
 	TextBody    string               `json:"text_body"`
 	Attachments []MailAttachmentMeta `json:"attachments"`
 	BodyFetched bool                 `json:"body_fetched"`
@@ -369,35 +372,35 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 			Sha256:         row.RawBlobSha256,
 		})
 	}
+	row = s.backfillMessageListAndAuthHeaders(ctx, workspaceID, row)
 	detail := messageDetailFromRow(row)
-	if detail.ListID == "" && row.ListUnsubscribe == "" && row.RawBlobSha256 != "" {
-		// Older messages synced before mail_rules may have empty list_id/list_unsubscribe
-		// columns even when the raw RFC 5322 blob is already cached. Stream only the
-		// RFC 5322 header prefix (never body/attachments) once per blob so "Create rule…"
-		// pre-fills mailing-list rules on older mail without repeating disk I/O.
-		if !s.hasNoListHeaders(row.RawBlobSha256) {
-			if bs, err := s.BlobStore(); err == nil {
-				if rc, err := bs.Open(workspaceID, row.RawBlobSha256); err == nil {
-					headerBytes := readRawHeaderBlock(rc, maxHeaderPrefixBytes)
-					_ = rc.Close()
-					if len(headerBytes) > 0 {
-						lh := ExtractListHeaders(headerBytes)
-						if lh.ListID != "" {
-							detail.ListID = lh.ListID
-						}
-						if lh.ListID != "" || lh.ListUnsubscribe != "" {
-							_ = s.store.WriteQueries().BackfillMailMessageListHeaders(ctx, sqlcgen.BackfillMailMessageListHeadersParams{
-								ListID:          lh.ListID,
-								ListUnsubscribe: lh.ListUnsubscribe,
-								WorkspaceID:     workspaceID,
-								ID:              row.ID,
-							})
-						} else {
-							s.rememberNoListHeaders(row.RawBlobSha256)
-						}
-					}
-				}
-			}
+	unsub, err := s.evaluateMessageUnsubscribe(ctx, workspaceID, row)
+	if err != nil {
+		return MailMessageDetail{}, err
+	}
+	detail.Unsubscribe = unsub
+	if activeFU, ferr := s.activeFollowUpForMessageTx(ctx, s.store.Queries(), workspaceID, row); ferr != nil {
+		return MailMessageDetail{}, ferr
+	} else {
+		detail.FollowUp = activeFU
+	}
+	if viewMap, verr := activeViewsForMessagesTx(ctx, s.store.Queries(), workspaceID, []string{row.ID}); verr != nil {
+		return MailMessageDetail{}, verr
+	} else {
+		folderRole := ""
+		if f, ferr := s.store.Queries().GetMailFolder(ctx, sqlcgen.GetMailFolderParams{WorkspaceID: workspaceID, ID: row.FolderID}); ferr == nil {
+			folderRole = f.Role
+		}
+		if verr := appendLiveVIPViewsTx(ctx, s.store.Queries(), workspaceID, viewMap, []vipMessageCandidate{{
+			messageID:   row.ID,
+			fromAddress: row.FromAddress,
+			folderRole:  folderRole,
+			isDraft:     row.IsDraft != 0,
+		}}); verr != nil {
+			return MailMessageDetail{}, verr
+		}
+		if len(viewMap[row.ID]) > 0 {
+			detail.Views = viewMap[row.ID]
 		}
 	}
 	if row.IsDraft == 0 && row.ThreadID != "" && row.DraftBumpedAt != "" {
@@ -561,6 +564,7 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 		s.syncSvc.NotifyChange(change)
 	}
 	if hasFold && s.sse != nil {
+		viewCounts, _ := s.listViewCounts(ctx, workspaceID)
 		s.sse.PublishMailCountsUpdated(workspaceID, sse.MailCountsUpdatedEvent{
 			AccountID: acctID,
 			Folders: []sse.MailFolderCounts{{
@@ -568,6 +572,7 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 				UnreadCount: folder.UnreadCount,
 				TotalCount:  folder.TotalCount,
 			}},
+			Views: viewCounts,
 		})
 	}
 	return detail, nil

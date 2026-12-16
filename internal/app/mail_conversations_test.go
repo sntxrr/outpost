@@ -151,6 +151,10 @@ func TestMailConversationsHTTP(t *testing.T) {
 	if conv.Messages[2].FolderID == "" || conv.Messages[1].From == nil || conv.Messages[1].From.Address != "alice@example.test" {
 		t.Fatalf("unexpected conversation messages: %+v", conv.Messages)
 	}
+	if conv.Messages[0].IsSent || !conv.Messages[1].IsSent || conv.Messages[2].IsSent {
+		t.Fatalf("conversation IsSent = [%v, %v, %v], want [false, true, false]",
+			conv.Messages[0].IsSent, conv.Messages[1].IsSent, conv.Messages[2].IsSent)
+	}
 	withTrash := getMailConversationHTTP(t, f, f.aliceCookie, trip.ID, "include_trash=true")
 	if len(withTrash.Messages) != 4 {
 		t.Fatalf("include_trash conversation has %d messages, want 4", len(withTrash.Messages))
@@ -206,5 +210,106 @@ func TestMailConversationsHTTP(t *testing.T) {
 	for _, missing := range []string{id.MustNew(id.PrefixThread), "not-a-thread"} {
 		resp, body := doJSONReq(t, f.ti, http.MethodGet, mailConversationsPath+"/"+missing, nil, f.aliceCookie, nil)
 		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+}
+
+// TestMailConversationsIsSentHTTP verifies server-computed is_sent over HTTP
+// for Sending Identity list echoes, dual Inbox+Sent copies, and spoofed-From
+// spam-only exclusion.
+func TestMailConversationsIsSentHTTP(t *testing.T) {
+	t.Parallel()
+
+	fake, err := fakemail.Start(fakemail.Options{Hostnames: []string{"imap.example.test"}})
+	if err != nil {
+		t.Fatalf("fakemail.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = fake.Close() })
+	acctIMAP, err := fake.AddAccount("alice@example.test", "sent-flags-pw")
+	if err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	for name, use := range map[string]imap.MailboxAttr{"Sent": imap.MailboxAttrSent, "Spam": imap.MailboxAttrJunk} {
+		if err := acctIMAP.CreateMailbox(name, use); err != nil {
+			t.Fatalf("CreateMailbox %s: %v", name, err)
+		}
+	}
+	base := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	deliver := func(mailbox string, minutes int, from, subject string, headers map[string]string) {
+		t.Helper()
+		if _, err := acctIMAP.DeliverMessage(mailbox, fakemail.SeedMessage{
+			From: from, To: []string{"alice@example.test"}, Subject: subject, Body: subject + " body",
+			Date: base.Add(time.Duration(minutes) * time.Minute), Headers: headers, Flags: []imap.Flag{imap.FlagSeen},
+		}); err != nil {
+			t.Fatalf("DeliverMessage %q: %v", subject, err)
+		}
+	}
+
+	// Thread 1: incoming message, dual Inbox+Sent self-sent copy (unconfigured alias),
+	// and a mailing-list echo in INBOX from a configured Sending Identity.
+	deliver("INBOX", 0, "Samira <samira@studio.example>", "Design review", map[string]string{"Message-ID": "<rev-1@studio.example>"})
+	dualHdrs := map[string]string{"Message-ID": "<rev-2@example.test>", "In-Reply-To": "<rev-1@studio.example>", "References": "<rev-1@studio.example>"}
+	deliver("INBOX", 10, "External Alias <ext-alias@other.example>", "Re: Design review", dualHdrs)
+	deliver("Sent", 10, "External Alias <ext-alias@other.example>", "Re: Design review", dualHdrs)
+	deliver("INBOX", 20, "Alice Team <alice.team@example.test>", "Re: Design review", map[string]string{
+		"Message-ID": "<rev-3@list.example>", "In-Reply-To": "<rev-2@example.test>", "References": "<rev-1@studio.example> <rev-2@example.test>",
+	})
+
+	// Thread 2: spoofed-From phishing email living exclusively in Spam.
+	deliver("Spam", 30, "Alice <alice@example.test>", "Urgent wire", map[string]string{"Message-ID": "<spoof-1@spam.example>"})
+
+	f := newSingleUserFixture(t, testutil.WithProviderNetwork(fake.ProviderNetwork(true, "imap.example.test")))
+	stream := openMailSSE(t, f, f.aliceCookie)
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name": "Personal", "email": "alice@example.test",
+		"imap_host": "imap.example.test", "imap_port": 993, "imap_security": "tls",
+		"imap_username": "alice@example.test", "imap_password": "sent-flags-pw",
+	})
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, mailIdentitiesPath, map[string]any{
+		"account_id":   acct.ID,
+		"email":        "alice.team@example.test",
+		"display_name": "Alice Team",
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	inboxConvs := listMailConversationsHTTP(t, f, f.aliceCookie, "view=all_inboxes&limit=10")
+	if len(inboxConvs.Items) != 1 {
+		t.Fatalf("inbox conversations = %d, want 1", len(inboxConvs.Items))
+	}
+	conv := getMailConversationHTTP(t, f, f.aliceCookie, inboxConvs.Items[0].ID, "")
+	if len(conv.Messages) != 3 {
+		t.Fatalf("thread messages = %d, want 3", len(conv.Messages))
+	}
+	// Newest first: [Sending Identity echo, dual Inbox+Sent copy, incoming Samira].
+	if !conv.Messages[0].IsSent || !conv.Messages[1].IsSent || conv.Messages[2].IsSent {
+		t.Fatalf("thread IsSent = [%v, %v, %v], want [true, true, false]",
+			conv.Messages[0].IsSent, conv.Messages[1].IsSent, conv.Messages[2].IsSent)
+	}
+	if len(conv.Messages[1].CopyIDs) != 2 {
+		t.Fatalf("dual copy Count = %d, want 2", len(conv.Messages[1].CopyIDs))
+	}
+
+	var spamID string
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, mailFoldersPath, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	var folders struct {
+		Items []mail.MailFolderResource `json:"items"`
+	}
+	if err := json.Unmarshal(body, &folders); err != nil {
+		t.Fatalf("decode folders: %v", err)
+	}
+	for _, folder := range folders.Items {
+		if folder.Role == mail.RoleSpam {
+			spamID = folder.ID
+		}
+	}
+	spamConvs := listMailConversationsHTTP(t, f, f.aliceCookie, "folder_id="+spamID)
+	if len(spamConvs.Items) != 1 {
+		t.Fatalf("spam conversations = %d, want 1", len(spamConvs.Items))
+	}
+	spamConv := getMailConversationHTTP(t, f, f.aliceCookie, spamConvs.Items[0].ID, "include_trash=true")
+	if len(spamConv.Messages) != 1 || spamConv.Messages[0].IsSent {
+		t.Fatalf("spam conversation = %+v, want 1 message with IsSent=false", spamConv.Messages)
 	}
 }

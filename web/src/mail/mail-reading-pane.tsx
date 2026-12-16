@@ -1,5 +1,5 @@
 import { ListPlus, Mail, Plus } from 'lucide-react';
-import { useEffect, type MutableRefObject } from 'react';
+import { useEffect, useMemo, type MutableRefObject } from 'react';
 import { MenuItem } from '../components/ui/menu';
 import { PillarBar, PillarBarLead } from '../shell/pillar-frame';
 import { AddToTasksMenu, type AddToTasksTarget, type useAddToTasksController } from '../tasks/add-to-tasks';
@@ -10,16 +10,26 @@ import { MailAttachments } from './attachments';
 import { MailBackButton } from './back-button';
 import { InlineReply, MessageReplyButtons, ReplyShortcuts, type ReplySource } from './compose/reply';
 import { ConversationReader, ThreadDraftCards } from './conversation-reader';
+import { MailFollowUpControl, type FollowUpControlHandle } from './follow-up-control';
+import { isSentMessageEligibleForFollowUp } from './follow-ups-api';
 import { senderInitial } from './format';
 import { MailHTMLBody } from './html-body';
+import { useMailIdentities } from './identities';
 import { messageRow } from './mail-list-rows';
 import { MessageRecipients, MessageSender } from './message-header';
 import type { CreateRuleFromMessageRequest } from './rule-prefill';
 import { MailThreadBar, printReader, type ShortcutBindings } from './thread-bar';
 import type { MailMessageAction } from './triage-api';
+import { MailUnsubscribeControl, MailUnsubscribedBanner } from './unsubscribe';
 import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
+import { isMailViewOverrideTarget } from './views-api';
+import {
+  isAddressVIP,
+  resolveReadingPaneVIPAddress,
+  useToggleMailVIP,
+} from './vips-api';
 
 interface MailReadingPaneProps {
   userID: string;
@@ -30,6 +40,7 @@ interface MailReadingPaneProps {
   shortcutBindings: ShortcutBindings;
   mailTasks: ReturnType<typeof useAddToTasksController>;
   conversationToggleReadRef: MutableRefObject<(() => void) | null>;
+  followUpControlRef: MutableRefObject<FollowUpControlHandle | null>;
   view: MailViewData;
   reading: MailReadingController;
   triage: MailTriageController;
@@ -47,6 +58,7 @@ export function MailReadingPane({
   shortcutBindings,
   mailTasks,
   conversationToggleReadRef,
+  followUpControlRef,
   view,
   reading,
   triage,
@@ -68,7 +80,27 @@ export function MailReadingPane({
   } = reading;
   const { selectedRow, readerActions, mailActionPending } = triage;
   const addMailToCalendar = useAddMailToCalendar();
+  const toggleVIP = useToggleMailVIP(userID);
+  const identities = useMailIdentities(userID).data;
+  const ownAddresses = useMemo(() => {
+    const own = new Set<string>();
+    for (const account of view.accounts) if (account.email) own.add(account.email.trim().toLowerCase());
+    for (const identity of identities ?? []) if (identity.email) own.add(identity.email.trim().toLowerCase());
+    return own;
+  }, [view.accounts, identities]);
   const activeAccount = activeMessage ? accountsByID.get(activeMessage.account_id) : undefined;
+  const activeFolderRole = activeMessage
+    ? (view.folders.find((f) => f.id === activeMessage.folder_id)?.role ?? '')
+    : undefined;
+  const canFollowUpActiveMessage = Boolean(
+    activeMessage &&
+      isSentMessageEligibleForFollowUp({
+        isDraft: activeMessage.is_draft,
+        folderRole: activeFolderRole,
+        fromAddress: activeMessage.from?.address,
+        ownAddresses,
+      }),
+  );
   const flatDraftThreadID =
     !readingConversation &&
     activeMessage &&
@@ -82,6 +114,10 @@ export function MailReadingPane({
   const phoneBar = (messages: readonly ReplySource[]) =>
     phone && selectedSummary ? { userID, threadID: selectedSummary.id, messages } : undefined;
   const printPendingForSelection = Boolean(pendingPrintRowID && selectedSummary?.id === pendingPrintRowID);
+  const inSentView =
+    (!view.search.active || view.filtersOnList) &&
+    !activeFocusMessageID &&
+    (view.selectedFolderRole === 'sent' || (view.selection.kind === 'unified' && view.selection.id === 'sent'));
 
   useEffect(() => {
     if (!printPendingForSelection || readingConversation || activeMessageQuery.isPending || !activeMessage) return;
@@ -124,11 +160,16 @@ export function MailReadingPane({
           threadID={selectedSummary.id}
           focusMessageID={activeFocusMessageID}
           includeTrash={view.includeTrash || focusMessageInTrash}
+          inSentView={inSentView}
           selectionSeq={selectionSeq}
           markReadDelay={markReadDelay}
           readArmed={readArmed}
           accountsByID={accountsByID}
+          folders={view.folders}
+          zone={view.zone}
           showAccount={showMultipleAccounts}
+          followUpShortcut={shortcutBindings['mail.followUp']}
+          followUpControlRef={followUpControlRef}
           backTo={backTo}
           lead={readerSolePane && !selecting ? <PillarBarLead hideOnPhone /> : undefined}
           barReplaced={readerBarReplaced}
@@ -145,7 +186,9 @@ export function MailReadingPane({
             let conversationAvailable: ReadonlySet<MailMessageAction> = selectedRow ? readerActions : new Set();
             if (selectedRow && triage.actionScopeRole === undefined && reader.messages.length > 0 && conversationAvailable.has('move_to_inbox')) {
               const isStarredView = !view.search.active && view.selection.kind === 'unified' && view.selection.id === 'flagged';
-              const isAllMailView = !view.search.active && view.selection.kind === 'unified' && view.selection.id === 'all_mail';
+              const isAllMailView =
+                !view.search.active &&
+                (view.selection.kind === 'mail_view' || (view.selection.kind === 'unified' && view.selection.id === 'all_mail'));
               const hasMovableNonInbox = reader.messages.some((msg) => {
                 const folder = view.folders.find((f) => f.id === msg.folder_id);
                 if (!folder) return false;
@@ -164,6 +207,13 @@ export function MailReadingPane({
                 conversationAvailable = next;
               }
             }
+            const convVIPAddress = resolveReadingPaneVIPAddress(
+              reader.messages,
+              reader.targetMessage?.from ?? selectedRow?.primarySender,
+              ownAddresses,
+              view.vipEmailSet,
+            );
+            const convIsVIP = isAddressVIP(view.vipEmailSet, convVIPAddress);
             return (
               <MailThreadBar
                 phone={phoneBar(reader.messages)}
@@ -172,7 +222,7 @@ export function MailReadingPane({
                 pinned={reader.pinned ?? selectedRow?.isPinned ?? false}
                 flagged={selectedRow?.isFlagged ?? false}
                 unread={reader.unread}
-                pending={mailActionPending}
+                pending={mailActionPending || toggleVIP.isPending}
                 shortcuts={shortcutBindings}
                 onAction={(action) => selectedRow && triage.runAction(action, [selectedRow], conversationAvailable)}
                 onToggleRead={reader.onToggleRead}
@@ -190,6 +240,31 @@ export function MailReadingPane({
                 }
                 addToTasksPhoneItems={taskTarget ? renderAddToTasksPhoneItems(taskTarget) : undefined}
                 onAddToCalendar={calendarTarget ? () => addMailToCalendar(calendarTarget) : undefined}
+                onMailViews={
+                  selectedRow && triage.canEditMailViews([selectedRow])
+                    ? () => triage.setViewsPickerRows([selectedRow])
+                    : undefined
+                }
+                vipAction={
+                  convVIPAddress
+                    ? {
+                        isVIP: convIsVIP,
+                        onToggle: () => toggleVIP.mutate({ addresses: [convVIPAddress], remove: convIsVIP }),
+                      }
+                    : undefined
+                }
+                removeFromView={
+                  !view.search.active &&
+                  view.activeMailView &&
+                  isMailViewOverrideTarget(view.activeMailView) &&
+                  selectedRow &&
+                  triage.canEditMailViews([selectedRow])
+                    ? {
+                        name: view.activeMailView.name,
+                        onRemove: () => triage.runMailViewOverride(view.activeMailView!, 'manual_remove', [selectedRow]),
+                      }
+                    : undefined
+                }
                 onCreateRule={
                   calendarTarget
                     ? () =>
@@ -223,7 +298,7 @@ export function MailReadingPane({
               pinned={activeMessage?.is_pinned ?? selectedRow?.isPinned ?? false}
               flagged={activeMessage?.is_flagged ?? selectedRow?.isFlagged ?? false}
               unread={activeMessage ? !activeMessage.is_read : false}
-              pending={mailActionPending || updateReadPending}
+              pending={mailActionPending || updateReadPending || toggleVIP.isPending}
               shortcuts={shortcutBindings}
               onAction={(action) => {
                 const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);
@@ -261,6 +336,41 @@ export function MailReadingPane({
               onAddToCalendar={
                 activeMessage && !activeMessage.is_draft ? () => addMailToCalendar(activeMessage) : undefined
               }
+              onMailViews={(() => {
+                const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);
+                return target && triage.canEditMailViews([target])
+                  ? () => triage.setViewsPickerRows([target])
+                  : undefined;
+              })()}
+              vipAction={(() => {
+                if (!activeMessage || activeMessage.is_draft || activeFolderRole === 'drafts' || activeFolderRole === 'sent') {
+                  return undefined;
+                }
+                const addr = resolveReadingPaneVIPAddress([activeMessage], activeMessage.from, ownAddresses, view.vipEmailSet);
+                if (!addr) return undefined;
+                const isVIP = isAddressVIP(view.vipEmailSet, addr);
+                return {
+                  isVIP,
+                  onToggle: () => toggleVIP.mutate({ addresses: [addr], remove: isVIP }),
+                };
+              })()}
+              removeFromView={(() => {
+                const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);
+                if (
+                  view.search.active ||
+                  !view.activeMailView ||
+                  !isMailViewOverrideTarget(view.activeMailView) ||
+                  !target ||
+                  !triage.canEditMailViews([target])
+                ) {
+                  return undefined;
+                }
+                const currentView = view.activeMailView;
+                return {
+                  name: currentView.name,
+                  onRemove: () => triage.runMailViewOverride(currentView, 'manual_remove', [target]),
+                };
+              })()}
               onCreateRule={
                 activeMessage && !activeMessage.is_draft
                   ? () =>
@@ -317,9 +427,22 @@ export function MailReadingPane({
                       userID={userID}
                       message={activeMessage}
                       account={showMultipleAccounts ? activeAccount : null}
+                      trailing={<MailUnsubscribeControl userID={userID} message={activeMessage} />}
                     />
                   </div>
-                  <MessageReplyButtons userID={userID} threadID={selectedSummary.id} message={activeMessage} />
+                  <div className="mail-message-head-actions">
+                    {canFollowUpActiveMessage && (
+                      <MailFollowUpControl
+                        ref={followUpControlRef}
+                        userID={userID}
+                        messageID={activeMessage.id}
+                        followUp={activeMessage.follow_up ?? null}
+                        zone={view.zone}
+                        shortcut={shortcutBindings['mail.followUp']}
+                      />
+                    )}
+                    <MessageReplyButtons userID={userID} threadID={selectedSummary.id} message={activeMessage} />
+                  </div>
                 </div>
                 {!activeMessage.is_draft && (
                   <LinkedTasksList
@@ -331,6 +454,8 @@ export function MailReadingPane({
                   />
                 )}
               </header>
+
+              <MailUnsubscribedBanner userID={userID} message={activeMessage} />
 
               {activeMessage.has_html ? (
                 <MailHTMLBody

@@ -1,9 +1,14 @@
 import type { DragEvent } from 'react';
 import type { MailAccount, MailFolder } from './api';
-import { MAIL_ROWS_DRAG_TYPE } from './folder-manage';
+import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import type { MailMessageAction } from './triage-api';
 import type { UnifiedNavID } from './unified-nav';
+import {
+  isFolderRoleEligibleForMailViews,
+  isMailViewOverrideTarget,
+  type MailViewResource,
+} from './views-api';
 
 /** Folders mail can't be moved into by hand. */
 const NOT_DROP_FOLDER_ROLES = new Set(['snoozed', 'drafts', 'sent']);
@@ -20,8 +25,12 @@ export interface MailDragContext {
   rows: readonly DraggedMailRow[];
   /** Folder open in the list, when not searching. */
   fromFolderID?: string;
+  /** Role of the folder open in the list, when not searching. */
+  fromFolderRole?: string;
   /** Unified view open in the list, when not searching. */
   fromUnifiedView?: UnifiedNavID;
+  /** Mail View open in the list, when not searching. */
+  fromMailViewID?: string;
   fromSearch: boolean;
   allowedActions: ReadonlySet<MailMessageAction>;
 }
@@ -31,10 +40,11 @@ export type MailDropState = 'true' | 'invalid';
 export type MailDropVerdict =
   | { status: 'valid'; action: 'flag' | 'spam' | 'trash' }
   | { status: 'valid'; action: 'move'; folder: MailFolder }
+  | { status: 'valid'; action: 'view_add'; view: Pick<MailViewResource, 'id' | 'name'> }
   | { status: 'noop' }
   | {
       status: 'invalid';
-      reason: 'mixed-accounts' | 'other-account' | 'missing-role';
+      reason: 'mixed-accounts' | 'other-account' | 'missing-role' | 'ineligible-view';
       message: string;
       detail: string;
     };
@@ -64,6 +74,34 @@ export function evaluateUnifiedDrop(ctx: MailDragContext, viewID: UnifiedNavID):
   if (!ctx.fromSearch && ctx.fromUnifiedView === 'flagged') return { status: 'noop' };
   if (!ctx.allowedActions.has('flag')) return { status: 'noop' };
   return { status: 'valid', action: 'flag' };
+}
+
+/**
+ * Evaluates copy drag-and-drop onto a Mail View in the Views sidebar section.
+ * VIP (and any view with `supports_overrides === false`) is strictly non-droppable.
+ */
+export function evaluateMailViewDrop(
+  ctx: MailDragContext,
+  view: Pick<MailViewResource, 'id' | 'name' | 'supports_overrides'>,
+): MailDropVerdict {
+  if (ctx.rows.length === 0 || !isMailViewOverrideTarget(view)) return { status: 'noop' };
+  if (!ctx.fromSearch && ctx.fromMailViewID === view.id) return { status: 'noop' };
+  const scopeRole = ctx.fromSearch
+    ? undefined
+    : ctx.fromFolderRole ??
+      (ctx.fromUnifiedView === 'drafts' || ctx.fromUnifiedView === 'sent' ? ctx.fromUnifiedView : undefined);
+  const ineligible = ctx.rows.some(
+    (row) => row.id.startsWith('drf_') || !isFolderRoleEligibleForMailViews(row.folderRole ?? scopeRole),
+  );
+  if (ineligible) {
+    return {
+      status: 'invalid',
+      reason: 'ineligible-view',
+      message: `Can’t add to ${view.name}`,
+      detail: 'Messages in Trash, Spam, Drafts, or Sent can’t be added to Mail Views.',
+    };
+  }
+  return { status: 'valid', action: 'view_add', view: { id: view.id, name: view.name } };
 }
 
 /**

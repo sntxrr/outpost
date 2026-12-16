@@ -1147,4 +1147,181 @@ test.describe('Settings at desktop size', () => {
     const listBar = (await page.locator('.contacts-list-bar').boundingBox())!;
     expect(Math.abs(listBar.y - sidebarBar.y)).toBeLessThanOrEqual(1);
   });
+
+  test('Mail Senders & lists disclosures render cleanly across Light/Dark modes and all three Surface styles', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await post(context, origin, '/mail/remote-image-senders', { address: 'photos@studio.example' });
+
+    const setAppearance = async (surface: 'inset' | 'hybrid' | 'flat', mode: 'light' | 'dark') => {
+      const res = await context.request.patch(origin + '/api/v1/me/preferences', {
+        headers: { Origin: origin },
+        data: { surface, mode },
+      });
+      expect(res.ok()).toBe(true);
+    };
+
+    const readDisclosureMetrics = () =>
+      page.evaluate(() => {
+        const disclosure = document.getElementById('unsubscribed-lists') as HTMLElement;
+        const group = document.getElementById('senders-and-lists') as HTMLElement;
+        const dStyle = getComputedStyle(disclosure);
+        const gStyle = getComputedStyle(group);
+        return {
+          surface: document.documentElement.dataset.surface,
+          mode: document.documentElement.dataset.mode,
+          disclosureRadius: parseFloat(dStyle.borderTopLeftRadius),
+          disclosureBg: dStyle.backgroundColor,
+          groupBg: gStyle.backgroundColor,
+          overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+
+    await setAppearance('inset', 'light');
+    await page.goto('/settings/mail#unsubscribed-lists');
+    const html = page.locator('html');
+    const unsubDisclosure = page.getByTestId('mail-unsubscribed-lists');
+    const remoteDisclosure = page.getByTestId('mail-remote-senders');
+    await expect(html).toHaveAttribute('data-surface', 'inset');
+    await expect(html).toHaveAttribute('data-mode', 'light');
+    await expect(unsubDisclosure).toHaveAttribute('open', '');
+    await expect(remoteDisclosure).not.toHaveAttribute('open', /.*/);
+    const insetLight = await readDisclosureMetrics();
+    expect(insetLight.surface).toBe('inset');
+    expect(insetLight.mode).toBe('light');
+    expect(insetLight.disclosureRadius).toBeGreaterThanOrEqual(8);
+    expect(insetLight.overflowX).toBeLessThanOrEqual(1);
+
+    await setAppearance('hybrid', 'dark');
+    await page.reload();
+    await expect(html).toHaveAttribute('data-surface', 'hybrid');
+    await expect(html).toHaveAttribute('data-mode', 'dark');
+    await expect(unsubDisclosure).toHaveAttribute('open', '');
+    const hybridDark = await readDisclosureMetrics();
+    expect(hybridDark.surface).toBe('hybrid');
+    expect(hybridDark.mode).toBe('dark');
+    expect(hybridDark.disclosureRadius).toBeGreaterThanOrEqual(8);
+    expect(hybridDark.disclosureBg).not.toBe(insetLight.disclosureBg);
+    expect(hybridDark.overflowX).toBeLessThanOrEqual(1);
+
+    await setAppearance('flat', 'light');
+    await page.reload();
+    await expect(html).toHaveAttribute('data-surface', 'flat');
+    await expect(html).toHaveAttribute('data-mode', 'light');
+    await expect(unsubDisclosure).toHaveAttribute('open', '');
+    const flatLight = await readDisclosureMetrics();
+    expect(flatLight.surface).toBe('flat');
+    expect(flatLight.mode).toBe('light');
+    expect(flatLight.disclosureRadius).toBeLessThan(insetLight.disclosureRadius);
+    expect(flatLight.disclosureBg).not.toBe(insetLight.disclosureBg);
+    expect(flatLight.overflowX).toBeLessThanOrEqual(1);
+  });
+
+  test('User Settings -> Mail renders exact 6-section order + Default email handler, persists Mail views toggles via mail_hidden_views, and renders cleanly across Light/Dark and all 3 Surface styles', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await page.goto('/settings/mail');
+
+    // Exact final 6-section order + Default email handler.
+    const mailSectionHeadings = page.locator('.settings-content > section.settings-group > h2, .settings-content > section.settings-group > .settings-group-header > h2');
+    await expect(mailSectionHeadings).toHaveText([
+      'Accounts',
+      'Reading & sending',
+      'Mail views',
+      'Signatures',
+      'Rules',
+      'Senders & lists',
+      'Default email handler',
+    ]);
+
+    // Ctrl+K Settings search finds Mail views and lands on #mail-views with focus on the first switch (VIP).
+    await page.goto('/settings/profile');
+    await expect(page.getByTestId('profile-settings')).toBeVisible();
+    await page.keyboard.press('Control+k');
+    const dropdown = page.getByTestId('header-search-dropdown');
+    const searchInput = page.getByTestId('header-search-input');
+    await searchInput.fill('mail views');
+    await dropdown.getByRole('option', { name: /Mail views/ }).click();
+    await expect(page).toHaveURL(`${origin}/settings/mail#mail-views`);
+    const mailViewsSection = page.getByTestId('mail-views-settings');
+    await expect(mailViewsSection).toBeVisible();
+    const vipSwitch = mailViewsSection.getByRole('switch', { name: 'VIP' });
+    const invitesSwitch = mailViewsSection.getByRole('switch', { name: 'Invites' });
+    const notificationsSwitch = mailViewsSection.getByRole('switch', { name: 'Notifications' });
+    const newslettersSwitch = mailViewsSection.getByRole('switch', { name: 'Newsletters' });
+    await expect(vipSwitch).toBeFocused();
+    await expect(vipSwitch).toBeChecked();
+    await expect(invitesSwitch).toBeChecked();
+    await expect(notificationsSwitch).toBeChecked();
+    await expect(newslettersSwitch).toBeChecked();
+
+    // Ctrl+K Settings search also finds Manage VIPs (#mail-vips) and opens the shared Manage VIPs dialog.
+    await page.keyboard.press('Control+k');
+    await searchInput.fill('manage vips');
+    await dropdown.getByRole('option', { name: /Manage VIPs/ }).click();
+    await expect(page).toHaveURL(`${origin}/settings/mail#mail-vips`);
+    const manageVIPsBtn = mailViewsSection.getByTestId('settings-manage-vips-button');
+    await expect(manageVIPsBtn).toBeFocused();
+    await manageVIPsBtn.click();
+    const vipDialog = page.getByTestId('mail-vips-dialog');
+    await expect(vipDialog).toBeVisible();
+    await vipDialog.getByTestId('mail-vips-input').fill('mentor@example.org');
+    await vipDialog.getByTestId('mail-vips-add-button').click();
+    await expect(vipDialog.getByTestId('mail-vip-row')).toHaveCount(1);
+    await expect(vipDialog.getByTestId('mail-vip-row')).toContainText('mentor@example.org');
+    await vipDialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(vipDialog).toBeHidden();
+    await expect(mailViewsSection.locator('#mail-vips')).toContainText('1 VIP sender');
+
+    // Toggling Newsletters off persists to mail_hidden_views and survives reload.
+    const patchHide = page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/me/preferences') && res.request().method() === 'PATCH',
+    );
+    await newslettersSwitch.click();
+    expect((await patchHide).status()).toBe(200);
+    await expect(newslettersSwitch).not.toBeChecked();
+
+    await page.reload();
+    await expect(mailViewsSection.getByRole('switch', { name: 'Newsletters' })).not.toBeChecked();
+    await expect(mailViewsSection.getByRole('switch', { name: 'Invites' })).toBeChecked();
+
+    const savedPrefs = await (await page.request.get('/api/v1/me/preferences')).json();
+    expect(savedPrefs.mail_hidden_views).toEqual(['newsletters']);
+
+    // Re-enable Newsletters -> clears mail_hidden_views.
+    const patchShow = page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/me/preferences') && res.request().method() === 'PATCH',
+    );
+    await mailViewsSection.getByRole('switch', { name: 'Newsletters' }).click();
+    expect((await patchShow).status()).toBe(200);
+    await expect(mailViewsSection.getByRole('switch', { name: 'Newsletters' })).toBeChecked();
+
+    // Verify #mail-views renders cleanly across desktop/phone, Light/Dark modes, and all 3 Surface styles.
+    for (const viewport of [
+      { width: 1440, height: 900 },
+      { width: 390, height: 844 },
+    ] as const) {
+      await page.setViewportSize(viewport);
+      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+        for (const mode of ['light', 'dark'] as const) {
+          await page.evaluate(
+            ([s, m]) => {
+              document.documentElement.dataset.surface = s;
+              document.documentElement.dataset.mode = m;
+            },
+            [surface, mode] as const,
+          );
+          await expect(mailViewsSection).toBeVisible();
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(overflow, `mail-views ${viewport.width}px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+  });
 });

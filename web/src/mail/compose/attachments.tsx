@@ -1,6 +1,6 @@
 import { File as FileIcon, FileImage, Paperclip, TriangleAlert, X } from 'lucide-react';
-import { useCallback, useId, useRef, useState, type DragEvent } from 'react';
-import { formatSize } from '../../drive/views';
+import { useCallback, useId, useRef, useState, type DragEvent, type RefObject } from 'react';
+import { formatSize } from '../../drive/format-size';
 import type { ComposeAttachment } from './drafts';
 import './attachments.css';
 
@@ -93,16 +93,35 @@ export function AttachmentChips({ attachments, uploads, onRemove, onDismissUploa
 
 // The note under the chips once the message nears what the account's mail
 // server accepts, and the reason Send fails once it is over.
-export function SizeWarning({ messageBytes, limitBytes }: { messageBytes: number; limitBytes: number }) {
-  if (limitBytes <= 0 || messageBytes < limitBytes * nearLimitShare) return null;
-  const over = messageBytes > limitBytes;
+export function SizeWarning({
+  messageBytes,
+  limitBytes,
+  estimated = false,
+  regularEncodedBytes = 0,
+  inlineRawBytes = 0,
+}: {
+  messageBytes: number;
+  limitBytes: number;
+  estimated?: boolean;
+  regularEncodedBytes?: number;
+  inlineRawBytes?: number;
+}) {
+  if (limitBytes <= 0) return null;
+  const rawInlineLimit = limitBytes * 2;
+  const rawDraftBytes = regularEncodedBytes + inlineRawBytes;
+  const overRawCap = inlineRawBytes > 0 && rawDraftBytes > rawInlineLimit;
+  const over = messageBytes > limitBytes || overRawCap;
+  if (!over && messageBytes < limitBytes * nearLimitShare) return null;
+  const sizeLabel = estimated ? `about ${formatSize(messageBytes)}` : formatSize(messageBytes);
   return (
     <p className="compose-size-warning" data-over={over ? '' : undefined} role="status" data-testid="compose-size-warning">
       <TriangleAlert size={14} aria-hidden="true" />
       <span>
-        {over
-          ? `This message is ${formatSize(messageBytes)}, more than the ${formatSize(limitBytes)} this account's mail server accepts. Remove an attachment to send it.`
-          : `This message is ${formatSize(messageBytes)} of the ${formatSize(limitBytes)} this account's mail server accepts.`}
+        {overRawCap && messageBytes <= limitBytes
+          ? `This draft's files and full-size inline images total ${formatSize(rawDraftBytes)}, above the ${formatSize(rawInlineLimit)} draft cap for this account. Remove an image or attachment to send it.`
+          : over
+            ? `This message is ${sizeLabel}, more than the ${formatSize(limitBytes)} this account's mail server accepts. ${estimated ? 'Resize an inline image or remove an attachment to send it.' : 'Remove an attachment to send it.'}`
+            : `This message is ${sizeLabel} of the ${formatSize(limitBytes)} this account's mail server accepts.`}
       </span>
     </p>
   );
@@ -110,9 +129,18 @@ export function SizeWarning({ messageBytes, limitBytes }: { messageBytes: number
 
 // The paperclip button. It opens the computer's file picker; the files
 // chosen go straight to the draft.
-export function AttachButton({ onFiles, disabled }: { onFiles: (files: File[]) => void; disabled?: boolean }) {
+export function AttachButton({
+  onFiles,
+  disabled,
+  inputRef,
+}: {
+  onFiles: (files: File[]) => void;
+  disabled?: boolean;
+  inputRef?: RefObject<HTMLInputElement | null>;
+}) {
   const inputID = useId();
-  const input = useRef<HTMLInputElement>(null);
+  const localInput = useRef<HTMLInputElement>(null);
+  const input = inputRef ?? localInput;
   return (
     <>
       <input ref={input} id={inputID} type="file" multiple hidden data-testid="compose-attach-input"

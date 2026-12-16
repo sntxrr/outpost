@@ -47,4 +47,46 @@ describe('settings search index', () => {
     expect(control?.section).toBe('calendar');
     expect(settingsSearchText(control!)).toContain(query);
   });
+
+  it.each([
+    ['mail-views', 'mail views'],
+    ['mail-views', 'invites'],
+    ['mail-views', 'notifications'],
+    ['mail-views', 'newsletters'],
+    ['mail-views', 'purchases'],
+    ['mail-purchases-shipping', 'shipping'],
+    ['mail-purchases-shipping', 'delivery'],
+    ['mail-purchases-shipping', 'purchases'],
+    ['mail-purchases-reset', 'reset purchases learning'],
+    ['mail-purchases-reset', 'purchases'],
+    ['mail-vips', 'vip'],
+    ['mail-vips', 'manage vips'],
+    ['mail-vips', 'vip senders'],
+    ['mail-send-checks', 'send checks'],
+    ['mail-send-checks', 'forgotten attachment'],
+    ['mail-send-checks', 'empty subject'],
+    ['mail-suggest-follow-up', 'follow-up'],
+    ['mail-suggest-follow-up', 'suggest follow-up'],
+    ['remote-images', 'images'],
+    ['remote-images', 'senders'],
+    ['unsubscribed-lists', 'unsubscribe'],
+    ['unsubscribed-lists', 'mailing lists'],
+    ['unsubscribed-lists', 'resubscribe'],
+  ])('indexes Mail control #%s for query %j', (hash, query) => {
+    const control = settingsControls.find((entry) => entry.hash === hash);
+    expect(control).toBeDefined();
+    expect(control?.section).toBe('mail');
+    expect(settingsSearchText(control!)).toContain(query);
+  });
+
+  it.each([
+    ['mail-followup-notifications', 'follow-up'],
+    ['mail-followup-notifications', 'reminders'],
+    ['mail-followup-notifications', 'desktop notifications'],
+  ])('indexes Notifications control #%s for query %j', (hash, query) => {
+    const control = settingsControls.find((entry) => entry.hash === hash);
+    expect(control).toBeDefined();
+    expect(control?.section).toBe('notifications');
+    expect(settingsSearchText(control!)).toContain(query);
+  });
 });

@@ -3,11 +3,13 @@ import {
   CalendarPlus,
   Clock,
   Code2,
+  Crown,
   Ellipsis,
   Filter,
   FolderInput,
   Forward,
   Inbox,
+  Layers,
   ListTodo,
   Reply,
   ReplyAll,
@@ -19,6 +21,7 @@ import {
   ShieldCheck,
   Star,
   Trash2,
+  X,
   XCircle,
   type LucideIcon,
 } from 'lucide-react';
@@ -64,6 +67,16 @@ interface MailThreadBarProps {
   addToTasksPhoneItems?: ReactNode;
   /** Cross-Pillar "Add to calendar" action navigating to `/calendar` with subject + sender. */
   onAddToCalendar?: () => void;
+  /** Opens the Mail Views override picker (`l`). */
+  onMailViews?: () => void;
+  /** Where the Mail Views action sits on desktop: `menu-only` in the reader `⋯` overflow (default), or `inline` in the bulk selection bar. */
+  mailViewsPlacement?: 'menu-only' | 'inline';
+  /** One-click Mark as VIP / Remove from VIP action for the targeted sender(s). */
+  vipAction?: { isVIP: boolean; onToggle: () => void };
+  /** Where the VIP toggle sits on desktop: `menu-only` in the reader `⋯` overflow (default), or `inline` in the bulk selection bar. */
+  vipPlacement?: 'menu-only' | 'inline';
+  /** Direct one-click removal when viewing a Mail View that accepts overrides. */
+  removeFromView?: { name: string; onRemove: () => void };
   /** Opens the shared Mail Rule dialog pre-filled from the active message. */
   onCreateRule?: () => void;
   onViewSource?: () => void;
@@ -104,6 +117,9 @@ type DesktopActionID =
   | 'spam'
   | 'delete_secondary'
   | 'print'
+  | 'mail_views'
+  | 'vip'
+  | 'remove_from_view'
   | 'create_rule'
   | 'view_source';
 
@@ -154,6 +170,11 @@ function MailDesktopBar({
   snooze,
   addToTasks,
   onAddToCalendar,
+  onMailViews,
+  mailViewsPlacement = 'menu-only',
+  vipAction,
+  vipPlacement = 'menu-only',
+  removeFromView,
   onCreateRule,
   onViewSource,
   onPrint,
@@ -393,6 +414,54 @@ function MailDesktopBar({
         </MenuItem>
       ),
     },
+    ...(onMailViews && mailViewsPlacement === 'inline'
+      ? [
+          {
+            id: 'mail_views' as const,
+            group: 'mark' as const,
+            renderInline: () => (
+              <IconButton
+                icon={Layers}
+                label="Mail views"
+                shortcut={shortcuts['mail.views']}
+                data-testid="mail-bar-views"
+                aria-disabled={pending || undefined}
+                onClick={() => !pending && onMailViews()}
+              />
+            ),
+            renderMenuItem: () => (
+              <MenuItem key="mail_views" className="menu-item" disabled={pending} onClick={onMailViews}>
+                <Layers size={16} strokeWidth={1.5} aria-hidden="true" />
+                Mail views…
+              </MenuItem>
+            ),
+          },
+        ]
+      : []),
+    ...(vipAction && vipPlacement === 'inline'
+      ? [
+          {
+            id: 'vip' as const,
+            group: 'mark' as const,
+            renderInline: () => (
+              <IconButton
+                icon={Crown}
+                label={vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
+                aria-pressed={vipAction.isVIP}
+                data-testid="mail-bar-vip"
+                aria-disabled={pending || undefined}
+                onClick={() => !pending && vipAction.onToggle()}
+              />
+            ),
+            renderMenuItem: () => (
+              <MenuItem key="vip" className="menu-item" disabled={pending} onClick={vipAction.onToggle}>
+                <Crown size={16} strokeWidth={1.5} aria-hidden="true" />
+                {vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
+              </MenuItem>
+            ),
+          },
+        ]
+      : []),
   );
 
   if (hasSpam) {
@@ -423,6 +492,48 @@ function MailDesktopBar({
         <MenuItem key="print" className="menu-item" onClick={onPrint}>
           <Printer size={16} strokeWidth={1.5} aria-hidden="true" />
           Print
+        </MenuItem>
+      ),
+    });
+  }
+
+  if (onMailViews && mailViewsPlacement !== 'inline') {
+    actions.push({
+      id: 'mail_views',
+      group: 'secondary',
+      tier: 'menu-only',
+      renderMenuItem: () => (
+        <MenuItem key="mail_views" className="menu-item" disabled={pending} onClick={onMailViews}>
+          <Layers size={16} strokeWidth={1.5} aria-hidden="true" />
+          Mail views…
+        </MenuItem>
+      ),
+    });
+  }
+
+  if (vipAction && vipPlacement !== 'inline') {
+    actions.push({
+      id: 'vip',
+      group: 'secondary',
+      tier: 'menu-only',
+      renderMenuItem: () => (
+        <MenuItem key="vip" className="menu-item" disabled={pending} onClick={vipAction.onToggle}>
+          <Crown size={16} strokeWidth={1.5} aria-hidden="true" />
+          {vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
+        </MenuItem>
+      ),
+    });
+  }
+
+  if (removeFromView) {
+    actions.push({
+      id: 'remove_from_view',
+      group: 'secondary',
+      tier: 'menu-only',
+      renderMenuItem: () => (
+        <MenuItem key="remove_from_view" className="menu-item" disabled={pending} onClick={removeFromView.onRemove}>
+          <X size={16} strokeWidth={1.5} aria-hidden="true" />
+          Remove from {removeFromView.name}
         </MenuItem>
       ),
     });
@@ -478,6 +589,11 @@ function MailDesktopBar({
       hasSpam,
       hasSecondaryDelete,
       Boolean(onPrint),
+      Boolean(onMailViews),
+      mailViewsPlacement,
+      Boolean(vipAction),
+      vipPlacement,
+      Boolean(removeFromView),
       Boolean(onCreateRule),
       Boolean(onViewSource),
     ],
@@ -690,6 +806,9 @@ function MailPhoneBar({
   snooze,
   addToTasksPhoneItems,
   onAddToCalendar,
+  onMailViews,
+  vipAction,
+  removeFromView,
   onCreateRule,
   onViewSource,
   onPrint,
@@ -782,6 +901,24 @@ function MailPhoneBar({
           <MenuItem className="menu-item" disabled={pending} onClick={onMove}>
             <FolderInput size={16} strokeWidth={1.5} aria-hidden="true" />
             Move to folder
+          </MenuItem>
+        )}
+        {onMailViews && (
+          <MenuItem className="menu-item" disabled={pending} onClick={onMailViews}>
+            <Layers size={16} strokeWidth={1.5} aria-hidden="true" />
+            Mail views…
+          </MenuItem>
+        )}
+        {vipAction && (
+          <MenuItem className="menu-item" disabled={pending} onClick={vipAction.onToggle}>
+            <Crown size={16} strokeWidth={1.5} aria-hidden="true" />
+            {vipAction.isVIP ? 'Remove from VIP' : 'Mark as VIP'}
+          </MenuItem>
+        )}
+        {removeFromView && (
+          <MenuItem className="menu-item" disabled={pending} onClick={removeFromView.onRemove}>
+            <X size={16} strokeWidth={1.5} aria-hidden="true" />
+            Remove from {removeFromView.name}
           </MenuItem>
         )}
         <MenuItem className="menu-item" disabled={pending} onClick={() => onAction(pinned ? 'unpin' : 'pin')}>

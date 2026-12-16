@@ -31,6 +31,12 @@ FROM mail_snoozes
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND mail_account_id = sqlc.arg(mail_account_id);
 
+-- name: ListMailAccountFollowUpIDs :many
+SELECT id
+FROM mail_follow_ups
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND mail_account_id = sqlc.arg(mail_account_id);
+
 -- name: ListMailAccountMessageIDs :many
 SELECT id
 FROM mail_messages
@@ -78,7 +84,7 @@ SELECT id, kind, CAST(coalesce(dedupe_key, '') AS TEXT) AS dedupe_key, payload_j
 FROM jobs
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND status = 'queued'
-  AND kind LIKE 'mail.%';
+  AND (kind LIKE 'mail.%' OR kind IN ('maintenance.mail_views_backfill', 'maintenance.mail_rule_view_backfill'));
 
 -- name: CancelQueuedJobByID :execrows
 UPDATE jobs

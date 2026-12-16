@@ -448,6 +448,10 @@ func (s *Service) finishAccountSync(ctx context.Context, rc jobs.RunContext, acc
 			if _, err := s.enqueueSyncAccountTx(ctx, q, acct.WorkspaceID, acct.ID); err != nil {
 				return err
 			}
+		} else if !reEnqueue && s.jobs != nil {
+			if err := s.enqueueViewsBackfillIfNeededTx(ctx, q, acct.WorkspaceID, acct.ID, nowStr); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {
@@ -501,6 +505,7 @@ type stagedMessage struct {
 	isDraft         bool
 	receivedAt      string
 	sentAt          string
+	overrideSentAt  string
 	sizeBytes       int64
 	bodyStructJSON  string
 	envelopeFrom    []MailAddress
@@ -863,6 +868,9 @@ func (s *Service) fetchMessageBatch(
 			parsed, _ = ParseMIME(m.header)
 			parsed.TextBody, parsed.Snippet = "", ""
 			parsed.Attachments, parsed.HasHTML = headersOnlyParts(m.bodyStruct)
+			if bodyStructureHasCalendarPart(m.bodyStruct) {
+				parsed.HasCalendarInvite = true
+			}
 			auth = ParseTrustedAuthResults(m.header, authserv)
 		}
 
@@ -882,6 +890,14 @@ func (s *Service) fetchMessageBatch(
 		sentTime := parsed.Date.UTC()
 		if sentTime.IsZero() && m.env != nil && !m.env.Date.IsZero() {
 			sentTime = m.env.Date.UTC()
+		}
+		var overrideSentAt string
+		if !sentTime.IsZero() {
+			overrideSentAt = sentTime.Format(time.RFC3339)
+		} else if !m.internalDate.IsZero() {
+			// Fall back to immutable IMAP INTERNALDATE when Date header is absent,
+			// never to s.clock.Now() which would change across re-fetches.
+			overrideSentAt = m.internalDate.UTC().Format(time.RFC3339)
 		}
 		if sentTime.IsZero() {
 			sentTime = receivedTime
@@ -912,6 +928,7 @@ func (s *Service) fetchMessageBatch(
 			isDraft:        isDraft,
 			receivedAt:     db.FormatTime(receivedTime),
 			sentAt:         sentTime.Format(time.RFC3339),
+			overrideSentAt: overrideSentAt,
 			sizeBytes:      sizeBytes,
 			bodyStructJSON: encodeBodyStructure(m.bodyStruct),
 		}
@@ -971,6 +988,7 @@ func (s *Service) commitMessageBatch(
 	defer releaseStaged(batch)
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	var batchChange wsync.Change
+	var viewChanges []wsync.Change
 	var changed bool
 	var skipped bool
 	var storedCount int64
@@ -986,6 +1004,8 @@ func (s *Service) commitMessageBatch(
 		arrivals = arrivals[:0]
 		ruleEligible = ruleEligible[:0]
 		ruleRes = arrivalRuleResult{}
+		viewChanges = viewChanges[:0]
+		touchedViews := map[string]bool{}
 		acct, err := q.GetMailAccountForSync(ctx, sqlcgen.GetMailAccountForSyncParams{
 			WorkspaceID: workspaceID,
 			ID:          accountID,
@@ -994,6 +1014,10 @@ func (s *Service) commitMessageBatch(
 			skipped = true
 			return nil
 		}
+		if err != nil {
+			return err
+		}
+		enabledViewRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
 		if err != nil {
 			return err
 		}
@@ -1255,51 +1279,80 @@ func (s *Service) commitMessageBatch(
 				}
 			}
 
+			viewOverrideKey := ComputeViewOverrideKey(msgIDHeader, fromAddr, toList, m.overrideSentAt, subject, inReplyTo)
+			purchaseRes := ClassifyPurchase(PurchaseClassificationInput{
+				FromAddress:       fromAddr,
+				Subject:           subject,
+				TextBody:          m.parsed.TextBody,
+				ListID:            m.parsed.ListID,
+				ListUnsubscribe:   m.parsed.ListUnsubscribe,
+				Attachments:       atts,
+				BodyStructureJSON: m.bodyStructJSON,
+				Schema:            m.parsed.PurchaseSchema,
+			})
 			row, err := q.UpsertMailMessage(ctx, sqlcgen.UpsertMailMessageParams{
-				ID:                 stableID,
-				WorkspaceID:        workspaceID,
-				MailAccountID:      accountID,
-				FolderID:           folderID,
-				Uidvalidity:        m.uidValidity,
-				Uid:                m.uid,
-				ThreadID:           threadID,
-				MessageIDHeader:    msgIDHeader,
-				InReplyTo:          inReplyTo,
-				ReferencesJson:     mustMarshalJSON(refs),
-				Subject:            subject,
-				FromName:           fromName,
-				FromAddress:        fromAddr,
-				FromJson:           mustMarshalJSON(fromList),
-				ToJson:             mustMarshalJSON(toList),
-				CcJson:             mustMarshalJSON(ccList),
-				BccJson:            mustMarshalJSON(bccList),
-				ReplyToJson:        mustMarshalJSON(replyToList),
-				SentAt:             m.sentAt,
-				ReceivedAt:         m.receivedAt,
-				SizeBytes:          m.sizeBytes,
-				FlagsJson:          mustMarshalJSON(flags),
-				IsRead:             boolToInt64(m.isRead),
-				IsFlagged:          boolToInt64(m.isFlagged),
-				IsAnswered:         boolToInt64(m.isAnswered),
-				IsDraft:            boolToInt64(m.isDraft),
-				HasAttachments:     boolToInt64(len(atts) > 0),
-				BodyStructureJson:  m.bodyStructJSON,
-				AttachmentsJson:    mustMarshalJSON(atts),
-				Snippet:            m.parsed.Snippet,
-				TextBody:           m.parsed.TextBody,
-				HasHtml:            boolToInt64(m.parsed.HasHTML),
-				RawBlobSha256:      m.blob.SHA256,
-				BodyFetched:        boolToInt64(m.bodyFetched),
-				AuthDmarcPass:      boolToInt64(m.auth.DMARCPass),
-				AuthBimiSelector:   m.auth.BIMISelector,
-				AuthSenderVerified: boolToInt64(m.auth.SenderVerified),
-				ListID:             m.parsed.ListID,
-				ListUnsubscribe:    m.parsed.ListUnsubscribe,
-				CreatedAt:          nowStr,
-				UpdatedAt:          nowStr,
+				ID:                    stableID,
+				WorkspaceID:           workspaceID,
+				MailAccountID:         accountID,
+				FolderID:              folderID,
+				Uidvalidity:           m.uidValidity,
+				Uid:                   m.uid,
+				ThreadID:              threadID,
+				MessageIDHeader:       msgIDHeader,
+				InReplyTo:             inReplyTo,
+				ReferencesJson:        mustMarshalJSON(refs),
+				Subject:               subject,
+				FromName:              fromName,
+				FromAddress:           fromAddr,
+				FromJson:              mustMarshalJSON(fromList),
+				ToJson:                mustMarshalJSON(toList),
+				CcJson:                mustMarshalJSON(ccList),
+				BccJson:               mustMarshalJSON(bccList),
+				ReplyToJson:           mustMarshalJSON(replyToList),
+				SentAt:                m.sentAt,
+				ReceivedAt:            m.receivedAt,
+				SizeBytes:             m.sizeBytes,
+				FlagsJson:             mustMarshalJSON(flags),
+				IsRead:                boolToInt64(m.isRead),
+				IsFlagged:             boolToInt64(m.isFlagged),
+				IsAnswered:            boolToInt64(m.isAnswered),
+				IsDraft:               boolToInt64(m.isDraft),
+				HasAttachments:        boolToInt64(len(atts) > 0),
+				BodyStructureJson:     m.bodyStructJSON,
+				AttachmentsJson:       mustMarshalJSON(atts),
+				Snippet:               m.parsed.Snippet,
+				TextBody:              m.parsed.TextBody,
+				HasHtml:               boolToInt64(m.parsed.HasHTML),
+				RawBlobSha256:         m.blob.SHA256,
+				BodyFetched:           boolToInt64(m.bodyFetched),
+				AuthDmarcPass:         boolToInt64(m.auth.DMARCPass),
+				AuthBimiSelector:      m.auth.BIMISelector,
+				AuthSenderVerified:    boolToInt64(m.auth.SenderVerified),
+				ListID:                m.parsed.ListID,
+				ListUnsubscribe:       m.parsed.ListUnsubscribe,
+				ListUnsubscribePost:   m.parsed.ListUnsubscribePost,
+				ListUnsubscribeDkimOk: boolToInt64(m.auth.ListUnsubscribeDKIMOK),
+				ListKey:               DeriveListKey(m.parsed.ListID, m.parsed.ListUnsubscribe, fromAddr),
+				AutoSubmittedKind:     normalizeAutoSubmittedKind(m.parsed.AutoSubmittedKind),
+				HasCalendarInvite:     boolToInt64(m.parsed.HasCalendarInvite),
+				ViewOverrideKey:       viewOverrideKey,
+				PurchaseBaseScore:     int64(purchaseRes.PurchaseBaseScore),
+				ShippingBaseScore:     int64(purchaseRes.ShippingBaseScore),
+				PurchaseKind:          purchaseRes.PurchaseKind,
+				CreatedAt:             nowStr,
+				UpdatedAt:             nowStr,
 			})
 			if err != nil {
 				return err
+			}
+			if !isRuleViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
+				changedViews, err := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, row, folder.Role, enabledViewRules, nowStr)
+				if err != nil {
+					return err
+				}
+				for _, vid := range changedViews {
+					touchedViews[vid] = true
+				}
 			}
 			if m.modSeq > 0 {
 				if err := q.SetMailMessageModseq(ctx, sqlcgen.SetMailMessageModseqParams{
@@ -1360,7 +1413,15 @@ func (s *Service) commitMessageBatch(
 		if err := s.threadMessagesTx(ctx, q, workspaceID, accountID, stored); err != nil {
 			return err
 		}
+		if folder.Role == RoleSent {
+			if err := s.linkSentFollowUpsTx(ctx, q, workspaceID, accountID, stored, nowStr); err != nil {
+				return err
+			}
+		}
 		if err := s.wakeEarlyTx(ctx, q, workspaceID, folder.Role, stored, nowStr); err != nil {
+			return err
+		}
+		if err := s.cancelFollowUpsOnIncomingMessagesTx(ctx, q, workspaceID, accountID, folder.Role, stored, nowStr); err != nil {
 			return err
 		}
 
@@ -1410,6 +1471,19 @@ func (s *Service) commitMessageBatch(
 			}
 			batchChange = ch
 		}
+		for _, vid := range sortedKeys(touchedViews) {
+			vch, verr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_view",
+				ResourceID:   vid,
+				Op:           wsync.OpUpsert,
+			})
+			if verr != nil {
+				return verr
+			}
+			viewChanges = append(viewChanges, vch)
+		}
 		changed = true
 		storedCount = int64(len(stored))
 		return nil
@@ -1435,8 +1509,13 @@ func (s *Service) commitMessageBatch(
 		if len(ruleRes.touched) > 0 {
 			s.publishTouchedCounts(ctx, workspaceID, ruleRes.touched)
 		}
-		if s.syncSvc != nil && batchChange.Seq != 0 {
-			s.syncSvc.NotifyChange(batchChange)
+		if s.syncSvc != nil {
+			if batchChange.Seq != 0 {
+				s.syncSvc.NotifyChange(batchChange)
+			}
+			for _, vch := range viewChanges {
+				s.syncSvc.NotifyChange(vch)
+			}
 		}
 		if storedCount > 0 && !isDraftsFolder {
 			s.wakeEmbeddingsDirtyWorker(ctx)
@@ -1523,6 +1602,7 @@ type bodyStructureNode struct {
 	Encoding    string              `json:"encoding,omitempty"`
 	Size        uint32              `json:"size,omitempty"`
 	Disposition string              `json:"disposition,omitempty"`
+	Filename    string              `json:"filename,omitempty"`
 	Children    []bodyStructureNode `json:"children,omitempty"`
 }
 
@@ -1538,6 +1618,37 @@ func encodeBodyStructure(bs imap.BodyStructure) string {
 	return string(b)
 }
 
+// bodyStructurePartFilename extracts the attachment filename from an IMAP
+// BODYSTRUCTURE single part, checking Content-Disposition filename parameters
+// case-insensitively (including RFC 2231 filename*) before falling back to
+// Content-Type name parameters.
+func bodyStructurePartFilename(v *imap.BodyStructureSinglePart) string {
+	if v == nil {
+		return ""
+	}
+	if fn := strings.TrimSpace(v.Filename()); fn != "" {
+		return fn
+	}
+	if disp := v.Disposition(); disp != nil && len(disp.Params) > 0 {
+		for k, val := range disp.Params {
+			if strings.EqualFold(k, "filename") && strings.TrimSpace(val) != "" {
+				return strings.TrimSpace(val)
+			}
+		}
+		for k, val := range disp.Params {
+			if strings.EqualFold(k, "filename*") && strings.TrimSpace(val) != "" {
+				return strings.TrimSpace(val)
+			}
+		}
+	}
+	for k, val := range v.Params {
+		if (strings.EqualFold(k, "name") || strings.EqualFold(k, "filename")) && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
 func buildBodyStructureNode(bs imap.BodyStructure) bodyStructureNode {
 	switch v := bs.(type) {
 	case *imap.BodyStructureSinglePart:
@@ -1547,6 +1658,7 @@ func buildBodyStructureNode(bs imap.BodyStructure) bodyStructureNode {
 			Params:   v.Params,
 			Encoding: v.Encoding,
 			Size:     v.Size,
+			Filename: bodyStructurePartFilename(v),
 		}
 		if disp := v.Disposition(); disp != nil {
 			node.Disposition = strings.ToLower(disp.Value)

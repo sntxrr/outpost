@@ -3,9 +3,15 @@
 package app_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +21,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/testutil/mailinterop"
@@ -1711,4 +1718,643 @@ func storedAuthResultsBySubject(t *testing.T, f isolationFixture, accountID stri
 		t.Fatalf("rows stored auth results: %v", err)
 	}
 	return out
+}
+
+// TestInteropMailDraftInlineImagesAndAttachmentsRoundTrip exercises full
+// bidirectional IMAP \Drafts round-tripping against real Dovecot and Mailpit:
+//  1. Outpost draft with a resized high-res JPEG inline image + PDF attachment
+//     syncs to Dovecot \Drafts with Outlook-safe width attributes/CSS and
+//     untouched full-resolution bytes.
+//  2. An external client's draft appended to Dovecot \Drafts with bundled cid:
+//     raster image (custom pixel width in inline style + alt), external tracker
+//     URL, data: SVG, non-raster cid: SVG, unknown cid:, and a PDF attachment
+//     imports cleanly into Outpost via POST /api/v1/mail/messages/{id}/draft.
+//  3. Sending the imported draft downscales the inline image to 2x HiDPI in
+//     mail.send, submits via Mailpit SMTP, appends the finalized copy to
+//     Dovecot Sent, and removes the remote draft from Dovecot Drafts.
+func TestInteropMailDraftInlineImagesAndAttachmentsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	stack := mailinterop.StartStack(t, map[string]string{interopAliceEmail: interopAlicePass}, true)
+	d := stack.Dovecot
+	mp := stack.Mailpit
+
+	f := newIsolationFixture(t, testutil.WithProviderNetwork(stack.ProviderNetwork(true)))
+	stream := openMailSSE(t, f, f.aliceCookie)
+	acct := createInteropIMAPAccount(t, f, true)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	// Set Undo Send delay to 0 so sends submit immediately.
+	{
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me/preferences", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		prefs := decodeIsolation[struct {
+			ETag string `json:"etag"`
+		}](t, raw)
+		h := sameOriginHeaders(f.ti)
+		h["If-Match"] = prefs.ETag
+		resp, raw = doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/me/preferences",
+			map[string]any{"mail_undo_send_seconds": 0}, f.aliceCookie, h)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	}
+
+	headers := func(extra ...string) map[string]string {
+		h := sameOriginHeaders(f.ti)
+		for i := 0; i+1 < len(extra); i += 2 {
+			h[extra[i]] = extra[i+1]
+		}
+		return h
+	}
+
+	// Build a noisy 1200x800 JPEG so 2x downscaling to 640x427 shrinks bytes reliably.
+	img := image.NewNRGBA(image.Rect(0, 0, 1200, 800))
+	var state uint32 = 0x55aa33cc
+	for y := range 800 {
+		for x := range 1200 {
+			state = state*1664525 + 1013904223
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(state >> 24),
+				G: uint8(state >> 16),
+				B: uint8(state >> 8),
+				A: 255,
+			})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	fullJPEG := jpgBuf.Bytes()
+	pdfBytes := []byte("%PDF-1.4\ninterop-spec\n")
+
+	// 1. Outpost draft -> Dovecot \Drafts: keeps untouched full-resolution bytes + Outlook CSS widths.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, map[string]any{
+		"account_id": acct.ID,
+		"to":         []map[string]string{{"address": interopBobEmail}},
+		"subject":    "Outpost synced inline draft",
+		"body_html":  "<p>Drafting</p>",
+	}, f.aliceCookie, headers())
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	dr := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	upload := func(draftID, name, ct string, data []byte, inline bool) mail.MailDraftAttachment {
+		t.Helper()
+		q := url.Values{"name": {name}}
+		if inline {
+			q.Set("inline", "true")
+		}
+		r, b := doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+draftID+"/attachments?"+q.Encode(),
+			rawRequestBody{contentType: ct, bytes: data}, f.aliceCookie, headers())
+		assertAccountStatus(t, r, b, http.StatusCreated, "")
+		return decodeIsolation[mail.MailDraftAttachment](t, b)
+	}
+	attImg := upload(dr.ID, "arch.jpg", "image/jpeg", fullJPEG, true)
+	attPDF := upload(dr.ID, "spec.pdf", "application/pdf", pdfBytes, false)
+	if attImg.Width != 1200 || attImg.Height != 800 || attImg.Animated {
+		t.Fatalf("uploaded inline image metadata = %+v, want 1200x800 static", attImg)
+	}
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPut, mailDraftsPath+"/"+dr.ID, map[string]any{
+		"account_id":  acct.ID,
+		"to":          []map[string]string{{"address": interopBobEmail}},
+		"subject":     "Outpost synced inline draft",
+		"body_html":   `<p>Review:</p><img src="` + attImg.ContentURL + `" alt="Architecture" width="375">`,
+		"attachments": []map[string]string{{"id": attPDF.ID}},
+	}, f.aliceCookie, headers("If-Match", dr.ETag))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	dr = decodeIsolation[mail.MailDraftResource](t, raw)
+
+	f.ti.Clock.Advance(mail.DraftSyncDebounce)
+	stream.waitJob(t, "", mail.KindSyncDraft, "succeeded")
+
+	remoteDrafts := d.Messages(t, interopAliceEmail, "Drafts")
+	if len(remoteDrafts) != 1 {
+		t.Fatalf("Dovecot Drafts count = %d, want 1", len(remoteDrafts))
+	}
+	_, syncedParts := sentMessage(t, remoteDrafts[0].Raw)
+	var syncedHTML string
+	var syncedJPG, syncedPDF []byte
+	for _, p := range syncedParts {
+		switch p.contentType {
+		case "text/html":
+			syncedHTML = string(p.body)
+		case "image/jpeg":
+			syncedJPG = p.body
+		case "application/pdf":
+			syncedPDF = p.body
+		}
+	}
+	if !bytes.Equal(syncedJPG, fullJPEG) {
+		t.Fatalf("Dovecot \\Drafts JPEG len=%d, want exact untouched full-resolution len=%d", len(syncedJPG), len(fullJPEG))
+	}
+	if !bytes.Equal(syncedPDF, pdfBytes) {
+		t.Fatalf("Dovecot \\Drafts PDF = %q, want %q", syncedPDF, pdfBytes)
+	}
+	if !strings.Contains(syncedHTML, `width="375"`) ||
+		!strings.Contains(syncedHTML, `display:block;width:375px;max-width:100%;height:auto;margin:0 0 12px`) ||
+		!strings.Contains(syncedHTML, `alt="Architecture"`) {
+		t.Fatalf("Dovecot \\Drafts HTML missing Outlook-safe width attributes/CSS:\n%s", syncedHTML)
+	}
+
+	// Discard Outpost draft so Drafts is clean before the external-client import check.
+	resp, raw = doJSONReq(t, f.ti, http.MethodDelete, mailDraftsPath+"/"+dr.ID, nil, f.aliceCookie, headers("If-Match", dr.ETag))
+	assertAccountStatus(t, resp, raw, http.StatusNoContent, "")
+	stream.waitJob(t, "", mail.KindCleanupDraft, "succeeded")
+
+	// 2. External client draft in Dovecot \Drafts -> Outpost OpenRemoteDraft -> Send via Mailpit -> Dovecot Sent.
+	extHTML := `<p>From external mail app:</p>` +
+		`<img src="cid:sitephoto@ext.test" alt="Site photo" style="display:block; width: 320px; max-width: 100%">` +
+		`<img src="https://tracker.example.test/beacon.gif" alt="beacon">` +
+		`<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">` +
+		`<img src="cid:vec@ext.test">` +
+		`<img src="cid:unknown@ext.test">`
+
+	extRaw := []byte("From: " + interopAliceEmail + "\r\nTo: " + interopBobEmail + "\r\n" +
+		"Subject: External inline draft\r\n" +
+		"Date: " + localCopyRecent.Format(time.RFC1123Z) + "\r\n" +
+		"Message-ID: <ext-inline-draft@example.test>\r\n" +
+		"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=extmix\r\n\r\n" +
+		"--extmix\r\nContent-Type: multipart/related; boundary=extrel; type=\"text/html\"\r\n\r\n" +
+		"--extrel\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + extHTML + "\r\n" +
+		"--extrel\r\nContent-Type: image/jpeg; name=\"site.jpg\"\r\nContent-Disposition: inline; filename=\"site.jpg\"\r\n" +
+		"Content-ID: <sitephoto@ext.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(fullJPEG) + "\r\n" +
+		"--extrel\r\nContent-Type: image/svg+xml; name=\"vec.svg\"\r\nContent-Disposition: inline; filename=\"vec.svg\"\r\n" +
+		"Content-ID: <vec@ext.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString([]byte("<svg></svg>")) + "\r\n" +
+		"--extrel--\r\n" +
+		"--extmix\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"notes.pdf\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(pdfBytes) + "\r\n--extmix--\r\n")
+
+	d.AppendMessage(t, interopAliceEmail, "Drafts", extRaw, localCopyRecent, imap.FlagDraft, imap.FlagSeen)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+	item := assertDraftsView(t, f, f.aliceCookie, "message", "")
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailMessagesPath+"/"+item.ID+"/draft", nil, f.aliceCookie, headers())
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	imported := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	if len(imported.Attachments) != 2 {
+		t.Fatalf("imported attachments = %+v, want 2 (site.jpg + notes.pdf)", imported.Attachments)
+	}
+	var impImg, impPDF mail.MailDraftAttachment
+	for _, a := range imported.Attachments {
+		if a.Inline {
+			impImg = a
+		} else {
+			impPDF = a
+		}
+	}
+	if impImg.Width != 1200 || impImg.Height != 800 || impImg.ContentType != "image/jpeg" || impPDF.Filename != "notes.pdf" {
+		t.Fatalf("imported attachments mismatch: img=%+v pdf=%+v", impImg, impPDF)
+	}
+	if !strings.Contains(imported.BodyHTML, `src="`+impImg.ContentURL+`" alt="Site photo" width="320"`) {
+		t.Fatalf("imported body_html did not rewrite cid/alt/width:\n%s", imported.BodyHTML)
+	}
+	for _, forbid := range []string{"tracker.example.test", "data:image/svg", "vec@ext.test", "unknown@ext.test"} {
+		if strings.Contains(imported.BodyHTML, forbid) {
+			t.Fatalf("imported body_html leaked %q:\n%s", forbid, imported.BodyHTML)
+		}
+	}
+
+	// Send the imported draft -> downscales 1200x800 JPEG to 2x320 = 640x427, sends via Mailpit, appends to Dovecot Sent.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+imported.ID+"/send", nil, f.aliceCookie, headers())
+	assertAccountStatus(t, resp, raw, http.StatusAccepted, "")
+	stream.waitJob(t, "", mail.KindSendMessage, "succeeded")
+
+	submitted := mp.Messages(t)
+	if len(submitted) != 1 {
+		t.Fatalf("Mailpit captured %d messages, want 1", len(submitted))
+	}
+	sentRaw := []byte(stripMailpitTraceHeaders(mp.RawMessage(t, submitted[0].ID)))
+	_, deliveredParts := sentMessage(t, sentRaw)
+	var deliveredHTML string
+	var deliveredJPG, deliveredPDF []byte
+	for _, p := range deliveredParts {
+		switch p.contentType {
+		case "text/html":
+			deliveredHTML = string(p.body)
+		case "image/jpeg":
+			deliveredJPG = p.body
+		case "application/pdf":
+			deliveredPDF = p.body
+		}
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(deliveredJPG))
+	if err != nil {
+		t.Fatalf("decode delivered JPEG: %v", err)
+	}
+	if cfg.Width != 640 || cfg.Height != 427 {
+		t.Fatalf("delivered JPEG dims = %dx%d, want 640x427 (2x 320px)", cfg.Width, cfg.Height)
+	}
+	if len(deliveredJPG) >= len(fullJPEG) {
+		t.Fatalf("delivered JPEG len=%d not smaller than original len=%d", len(deliveredJPG), len(fullJPEG))
+	}
+	if !bytes.Equal(deliveredPDF, pdfBytes) {
+		t.Fatalf("delivered PDF = %q, want %q", deliveredPDF, pdfBytes)
+	}
+	if !strings.Contains(deliveredHTML, `width="320"`) ||
+		!strings.Contains(deliveredHTML, `display:block;width:320px;max-width:100%;height:auto;margin:0 0 12px`) {
+		t.Fatalf("delivered HTML missing Outlook-safe width:\n%s", deliveredHTML)
+	}
+
+	// Verify Dovecot Sent holds the finalized copy and Dovecot Drafts is empty.
+	sentMsgs := d.Messages(t, interopAliceEmail, "Sent")
+	if len(sentMsgs) != 1 {
+		t.Fatalf("Dovecot Sent count = %d, want 1", len(sentMsgs))
+	}
+	if remaining := d.Messages(t, interopAliceEmail, "Drafts"); len(remaining) != 0 {
+		t.Fatalf("Dovecot Drafts still holds %d message(s) after send", len(remaining))
+	}
+}
+
+// TestInteropMailFollowUpsDovecotAndPOP3 exercises Follow-up Reminders end to
+// end against real Dovecot (IMAP + POP3) and Mailpit (SMTP): sent mail stays
+// untouched in Sent on both protocols, Sent copies resolve thread_id and
+// sent_message_id, RFC 3834 auto-replied out-of-office messages are ignored,
+// and real non-self replies cancel active follow-ups automatically.
+func TestInteropMailFollowUpsDovecotAndPOP3(t *testing.T) {
+	t.Parallel()
+
+	stack := mailinterop.StartStack(t, map[string]string{
+		interopAliceEmail: interopAlicePass,
+		interopBobEmail:   interopBobPass,
+	}, true)
+	d := stack.Dovecot
+	mp := stack.Mailpit
+
+	f := newIsolationFixture(t, testutil.WithProviderNetwork(stack.ProviderNetwork(true)))
+	stream := openMailSSE(t, f, f.aliceCookie)
+
+	// Zero Undo Send delay so SMTP delivery runs immediately.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/me/preferences", map[string]any{
+		"mail_undo_send_seconds": 0,
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	// --- Part 1: Real Dovecot IMAP + Mailpit SMTP ---
+	imapAcct := createInteropIMAPAccount(t, f, true)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, map[string]any{
+		"account_id": imapAcct.ID,
+		"to":         []map[string]any{{"address": "carol@external.test"}},
+		"subject":    "Dovecot IMAP Follow-up",
+		"body_html":  "<p>Please review the contract by Friday.</p>",
+		"follow_up":  map[string]any{"preset": mail.FollowUpPreset2Days},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	imapDraft := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+imapDraft.ID+"/send", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusAccepted, "")
+	imapOutbox := decodeIsolation[mail.MailOutboxResource](t, raw)
+	stream.waitJob(t, "", mail.KindSendMessage, "succeeded")
+	// Mail send enqueues an account sync after IMAP APPEND; trigger one explicitly to be certain Sent is ingested.
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	if got := mp.Messages(t); len(got) != 1 {
+		t.Fatalf("Mailpit captured %d messages after IMAP send, want 1", len(got))
+	}
+	if sentMsgs := d.Messages(t, interopAliceEmail, "Sent"); len(sentMsgs) != 1 {
+		t.Fatalf("Dovecot Sent count = %d, want 1 untouched", len(sentMsgs))
+	}
+
+	imapList := listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+imapAcct.ID)
+	if imapList.WaitingCount != 1 || imapList.DueCount != 0 || len(imapList.Waiting) != 1 {
+		t.Fatalf("IMAP follow-ups after Sent sync = %+v, want 0/1", imapList)
+	}
+	imapFU := imapList.Waiting[0]
+	if imapFU.ThreadID == "" || imapFU.SentMessageID == "" {
+		t.Fatalf("IMAP follow-up missing resolved thread_id/sent_message_id: %+v", imapFU)
+	}
+
+	// RFC 3834 Auto-Submitted: auto-replied reply must NOT cancel the follow-up.
+	replyTS := f.ti.Clock.Now().UTC().Add(5 * time.Minute)
+	f.ti.Clock.Set(replyTS)
+	oooRaw := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopAliceEmail,
+		"Subject: Automatic reply: Dovecot IMAP Follow-up",
+		"Date: " + replyTS.Format(time.RFC1123Z),
+		"Message-ID: <imap-ooo-reply@external.test>",
+		"In-Reply-To: <" + imapOutbox.MessageID + ">",
+		"Auto-Submitted: auto-replied",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"I am out of office until Monday.",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(oooRaw), replyTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	imapList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+imapAcct.ID)
+	if imapList.WaitingCount != 1 {
+		t.Fatalf("RFC 3834 auto-replied message cancelled IMAP follow-up: %+v", imapList)
+	}
+
+	// Real non-self reply cancels the IMAP follow-up while leaving Sent untouched.
+	realReplyTS := replyTS.Add(time.Minute)
+	f.ti.Clock.Set(realReplyTS)
+	realIMAPReply := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopAliceEmail,
+		"Subject: Re: Dovecot IMAP Follow-up",
+		"Date: " + realReplyTS.Format(time.RFC1123Z),
+		"Message-ID: <imap-real-reply@external.test>",
+		"In-Reply-To: <" + imapOutbox.MessageID + ">",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Looks great, signed and attached!",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(realIMAPReply), realReplyTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, imapAcct.ID, "succeeded")
+
+	imapList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+imapAcct.ID)
+	if imapList.WaitingCount != 0 || imapList.DueCount != 0 {
+		t.Fatalf("real IMAP reply did not cancel follow-up: %+v", imapList)
+	}
+	if sentMsgs := d.Messages(t, interopAliceEmail, "Sent"); len(sentMsgs) != 1 {
+		t.Fatalf("Dovecot Sent count after cancel = %d, want 1 untouched", len(sentMsgs))
+	}
+
+	// --- Part 2: Real Dovecot POP3 + Mailpit SMTP ---
+	popAcct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Dovecot POP3 Follow-up",
+		"email":         interopBobEmail,
+		"imap_host":     mailinterop.DefaultPOP3Host,
+		"imap_port":     995,
+		"imap_security": mail.SecurityTLS,
+		"imap_username": interopBobEmail,
+		"imap_password": interopBobPass,
+		"smtp_host":     mailinterop.DefaultSMTPHost,
+		"smtp_port":     587,
+		"smtp_security": mail.SecurityStartTLS,
+		"smtp_username": interopBobEmail,
+		"smtp_password": interopBobPass,
+	})
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, map[string]any{
+		"account_id": popAcct.ID,
+		"to":         []map[string]any{{"address": "carol@external.test"}},
+		"subject":    "Dovecot POP3 Follow-up",
+		"body_html":  "<p>Checking in over POP3 + SMTP.</p>",
+		"follow_up":  map[string]any{"preset": mail.FollowUpPreset3Days},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	popDraft := decodeIsolation[mail.MailDraftResource](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath+"/"+popDraft.ID+"/send", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusAccepted, "")
+	popOutbox := decodeIsolation[mail.MailOutboxResource](t, raw)
+	stream.waitJob(t, "", mail.KindSendMessage, "succeeded")
+
+	popList := listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+popAcct.ID)
+	if popList.WaitingCount != 1 || popList.DueCount != 0 || len(popList.Waiting) != 1 {
+		t.Fatalf("POP3 follow-ups after send = %+v, want 0/1", popList)
+	}
+	popFU := popList.Waiting[0]
+	if popFU.ThreadID == "" || popFU.SentMessageID == "" {
+		t.Fatalf("POP3 local Sent save must populate thread_id/sent_message_id immediately: %+v", popFU)
+	}
+	popFolders := listMailFoldersHTTP(t, f, f.aliceCookie, popAcct.ID)
+	popSentBefore := subjectsInFolder(t, f, f.aliceCookie, popFolders["Sent"].ID)
+	if len(popSentBefore) != 1 || popSentBefore["Dovecot POP3 Follow-up"].ID != popFU.SentMessageID {
+		t.Fatalf("POP3 local Sent = %+v, want untouched sent message %s", popSentBefore, popFU.SentMessageID)
+	}
+
+	// RFC 3834 Auto-Submitted: auto-replied reply delivered to Bob's Dovecot POP3 INBOX is ignored.
+	popReplyTS := f.ti.Clock.Now().UTC().Add(5 * time.Minute)
+	f.ti.Clock.Set(popReplyTS)
+	popOOORaw := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopBobEmail,
+		"Subject: Automatic reply: Dovecot POP3 Follow-up",
+		"Date: " + popReplyTS.Format(time.RFC1123Z),
+		"Message-ID: <pop3-ooo-reply@external.test>",
+		"In-Reply-To: <" + popOutbox.MessageID + ">",
+		"Auto-Submitted: auto-replied",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Auto-reply: away from desk.",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopBobEmail, "INBOX", []byte(popOOORaw), popReplyTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, popAcct.ID, "succeeded")
+
+	popList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+popAcct.ID)
+	if popList.WaitingCount != 1 {
+		t.Fatalf("RFC 3834 auto-replied message cancelled POP3 follow-up: %+v", popList)
+	}
+
+	// Real non-self reply delivered to Bob's Dovecot POP3 INBOX cancels the follow-up.
+	popRealTS := popReplyTS.Add(time.Minute)
+	f.ti.Clock.Set(popRealTS)
+	popRealRaw := strings.Join([]string{
+		"From: Carol <carol@external.test>",
+		"To: " + interopBobEmail,
+		"Subject: Re: Dovecot POP3 Follow-up",
+		"Date: " + popRealTS.Format(time.RFC1123Z),
+		"Message-ID: <pop3-real-reply@external.test>",
+		"In-Reply-To: <" + popOutbox.MessageID + ">",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Got your POP3 message, thanks!",
+		"",
+	}, "\r\n")
+	d.AppendMessage(t, interopBobEmail, "INBOX", []byte(popRealRaw), popRealTS)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, popAcct.ID, "succeeded")
+
+	popList = listMailFollowUpsHTTP(t, f, f.aliceCookie, "?account_id="+popAcct.ID)
+	if popList.WaitingCount != 0 || popList.DueCount != 0 {
+		t.Fatalf("real POP3 reply did not cancel follow-up: %+v", popList)
+	}
+	popSentAfter := subjectsInFolder(t, f, f.aliceCookie, popFolders["Sent"].ID)
+	if len(popSentAfter) != 1 || popSentAfter["Dovecot POP3 Follow-up"].ID != popFU.SentMessageID {
+		t.Fatalf("POP3 local Sent altered after cancel: %+v", popSentAfter)
+	}
+}
+
+// TestInteropMailViewsExternalMovePreservesOverrides verifies against real
+// Dovecot that when an external IMAP client runs UID MOVE (producing new UIDs
+// and expunges in the source folder), Outpost preserves manual_remove and
+// manual_add Mail View overrides across both normal Message-ID and blank
+// Message-ID messages (leaving message_id_header pure), re-classifies auto
+// views on move-inserts, and supports Undo using pre-move override keys.
+func TestInteropMailViewsExternalMovePreservesOverrides(t *testing.T) {
+	t.Parallel()
+
+	stack := mailinterop.StartStack(t, map[string]string{interopAliceEmail: interopAlicePass}, false)
+	d := stack.Dovecot
+	d.CreateMailbox(t, interopAliceEmail, "Projects")
+
+	newsRaw := strings.Join([]string{
+		"From: Digest <editor@digest.example>",
+		"To: " + interopAliceEmail,
+		"Subject: Dovecot External Move Newsletter",
+		"Date: " + localCopyRecent.Format(time.RFC1123Z),
+		"Message-ID: <interop-views-news-1@digest.example>",
+		"List-Unsubscribe: <https://digest.example/unsub/1>",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Weekly digest body.",
+		"",
+	}, "\r\n")
+	blankRaw := strings.Join([]string{
+		"From: Friend <friend@external.example>",
+		"To: " + interopAliceEmail,
+		"Subject: Dovecot Blank MessageID Invite",
+		"Date: " + localCopyRecent.Add(time.Minute).Format(time.RFC1123Z),
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Let us grab dinner at 7pm.",
+		"",
+	}, "\r\n")
+	notifRaw := strings.Join([]string{
+		"From: Alerts <no-reply@alerts.example>",
+		"To: " + interopAliceEmail,
+		"Subject: Dovecot External Move Alert",
+		"Date: " + localCopyRecent.Add(2*time.Minute).Format(time.RFC1123Z),
+		"Message-ID: <interop-views-alert-1@alerts.example>",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Security alert body.",
+		"",
+	}, "\r\n")
+
+	uidNews := d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(newsRaw), localCopyRecent)
+	uidBlank := d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(blankRaw), localCopyRecent.Add(time.Minute))
+	uidNotif := d.AppendMessage(t, interopAliceEmail, "INBOX", []byte(notifRaw), localCopyRecent.Add(2*time.Minute))
+
+	f := newIsolationFixture(t, testutil.WithProviderNetwork(stack.ProviderNetwork(true)))
+	stream := openMailSSE(t, f, f.aliceCookie)
+	acct := createInteropIMAPAccount(t, f, false)
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	folders := listMailFoldersHTTP(t, f, f.aliceCookie, acct.ID)
+	inbox := subjectsInFolder(t, f, f.aliceCookie, folders["INBOX"].ID)
+	newsMsg := inbox["Dovecot External Move Newsletter"]
+	blankMsg := inbox["Dovecot Blank MessageID Invite"]
+	notifMsg := inbox["Dovecot External Move Alert"]
+	if newsMsg.ID == "" || blankMsg.ID == "" || notifMsg.ID == "" {
+		t.Fatalf("missing synced messages in INBOX: %+v", inbox)
+	}
+
+	viewSubjects := func(viewID string) []string {
+		t.Helper()
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+viewID+"/messages?limit=50", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		page := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
+		out := make([]string, 0, len(page.Items))
+		for _, it := range page.Items {
+			out = append(out, it.Subject)
+		}
+		return out
+	}
+
+	// Verify initial automatic classification.
+	if got := viewSubjects(mail.MailViewNewsletters); !slices.Equal(got, []string{"Dovecot External Move Newsletter"}) {
+		t.Fatalf("initial newsletters = %v, want [Dovecot External Move Newsletter]", got)
+	}
+	if got := viewSubjects(mail.MailViewNotifications); !slices.Equal(got, []string{"Dovecot External Move Alert"}) {
+		t.Fatalf("initial notifications = %v, want [Dovecot External Move Alert]", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); len(got) != 0 {
+		t.Fatalf("initial invites = %v, want empty", got)
+	}
+
+	// Apply manual_remove on Newsletter and manual_add on blank-Message-ID message.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+mail.MailViewNewsletters+"/overrides", map[string]any{
+		"action":      mail.MailViewOverrideRemove,
+		"message_ids": []string{newsMsg.ID},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	newsRemoved := decodeIsolation[mail.MailViewOverrideResult](t, raw)
+
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+mail.MailViewInvites+"/overrides", map[string]any{
+		"action":      mail.MailViewOverrideAdd,
+		"message_ids": []string{blankMsg.ID},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	if got := viewSubjects(mail.MailViewNewsletters); len(got) != 0 {
+		t.Fatalf("newsletters after manual_remove = %v, want empty", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); !slices.Equal(got, []string{"Dovecot Blank MessageID Invite"}) {
+		t.Fatalf("invites after manual_add = %v, want [Dovecot Blank MessageID Invite]", got)
+	}
+
+	// External IMAP client moves all three messages out of INBOX into Projects on Dovecot.
+	extClient := d.DialIMAP(t, interopAliceEmail)
+	defer func() { _ = extClient.Close() }()
+	if _, err := extClient.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("external IMAP SELECT INBOX: %v", err)
+	}
+	if _, err := extClient.Move(imap.UIDSetNum(uidNews, uidBlank, uidNotif), "Projects").Wait(); err != nil {
+		t.Fatalf("external IMAP UID MOVE to Projects: %v", err)
+	}
+	if got := dovecotSubjects(t, d, interopAliceEmail, "INBOX"); len(got) != 0 {
+		t.Fatalf("Dovecot INBOX after external move = %v, want empty", got)
+	}
+	if got := dovecotSubjects(t, d, interopAliceEmail, "Projects"); len(got) != 3 {
+		t.Fatalf("Dovecot Projects after external move = %v, want 3 messages", got)
+	}
+
+	// Sync Outpost and verify every override and auto-classification survived the external move.
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	if got := viewSubjects(mail.MailViewNewsletters); len(got) != 0 {
+		t.Fatalf("newsletters after external Dovecot move = %v, want empty (manual_remove preserved)", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); !slices.Equal(got, []string{"Dovecot Blank MessageID Invite"}) {
+		t.Fatalf("invites after external Dovecot move = %v, want [Dovecot Blank MessageID Invite] (manual_add preserved)", got)
+	}
+	if got := viewSubjects(mail.MailViewNotifications); !slices.Equal(got, []string{"Dovecot External Move Alert"}) {
+		t.Fatalf("notifications after external Dovecot move = %v, want [Dovecot External Move Alert]", got)
+	}
+
+	// Verify the moved blank-Message-ID message is a fresh row with synthetic view_override_key
+	// and completely untouched blank message_id_header.
+	var movedBlankID, blankMsgIDHdr, blankOverrideKey string
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT id, message_id_header, view_override_key
+		FROM mail_messages
+		WHERE workspace_id = ? AND subject = 'Dovecot Blank MessageID Invite'
+	`, f.alice.WorkspaceID).Scan(&movedBlankID, &blankMsgIDHdr, &blankOverrideKey); err != nil {
+		t.Fatalf("query moved blank-Message-ID row: %v", err)
+	}
+	if movedBlankID == blankMsg.ID {
+		t.Fatalf("expected external move to create a new message row, still got %s", movedBlankID)
+	}
+	if blankMsgIDHdr != "" {
+		t.Fatalf("message_id_header polluted to %q, must remain blank", blankMsgIDHdr)
+	}
+	if !strings.HasPrefix(blankOverrideKey, "outpost-local-") || !strings.HasSuffix(blankOverrideKey, "@local.invalid") {
+		t.Fatalf("view_override_key = %q, want synthetic outpost-local-*@local.invalid", blankOverrideKey)
+	}
+
+	// Undo the pre-move manual_remove on the Newsletter (stale message_id falls back to account_id + view_override_key).
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+mail.MailViewNewsletters+"/overrides/undo", map[string]any{
+		"items": []map[string]any{{
+			"account_id":        newsRemoved.Previous[0].AccountID,
+			"message_id":        newsRemoved.Previous[0].MessageID,
+			"view_override_key": newsRemoved.Previous[0].ViewOverrideKey,
+			"previous_override": newsRemoved.Previous[0].PreviousOverride,
+		}},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+
+	if got := viewSubjects(mail.MailViewNewsletters); !slices.Equal(got, []string{"Dovecot External Move Newsletter"}) {
+		t.Fatalf("newsletters after post-move undo = %v, want [Dovecot External Move Newsletter]", got)
+	}
 }

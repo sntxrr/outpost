@@ -74,14 +74,20 @@ type MailConversation struct {
 	Messages []MailConversationMessage `json:"messages"`
 	// Drafts lists deduplicated thread-linked drafts, newest first.
 	Drafts []MailThreadDraftResource `json:"drafts" nullable:"false" doc:"Deduplicated drafts linked to this conversation, newest first."`
+	// FollowUp is the active (pending or due) Follow-up Reminder on this conversation, if any.
+	FollowUp *MailActiveFollowUp `json:"follow_up,omitempty" doc:"Active (pending or due) Follow-up Reminder on this conversation, if any."`
+	// Views lists the Mail View IDs this conversation currently belongs to.
+	Views []string `json:"views,omitempty" doc:"Mail View IDs this conversation currently belongs to (union across its active messages)."`
 }
 
 // MailConversationMessage is one message of a conversation. Its fields come
-// from the copy in the Inbox, else the copy in Sent, else any copy; IsRead
-// and IsFlagged cover every copy.
+// from the copy in the Inbox, else the copy in Sent, else any copy; IsRead,
+// IsFlagged, and IsSent cover every copy.
 type MailConversationMessage struct {
 	MailMessageSummary
 	CopyIDs []string `json:"copy_ids" doc:"Every stored copy of this message (msg_...), one per folder it is in."`
+	IsSent  bool     `json:"is_sent" doc:"True when any stored copy sits in Sent, or when From matches a Mail Account email or Sending Identity in the Workspace and the message does not exist exclusively in Spam."`
+	Views   []string `json:"views,omitempty" doc:"Mail View IDs this message currently belongs to (union across its active copies)."`
 }
 
 // ListConversationsParams filters and paginates GET /api/v1/mail/conversations.
@@ -211,8 +217,11 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 	}
 	var (
 		rows           []sqlcgen.ListMailConversationMessagesRow
+		ownAddrs       map[string]bool
 		drafts         []MailThreadDraftResource
 		draftAccountID string
+		activeFollowUp *MailActiveFollowUp
+		viewsByMsg     map[string][]string
 	)
 	err := s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
@@ -253,6 +262,34 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		if len(rows) == 0 && len(drafts) == 0 {
 			return ErrConversationNotFound
 		}
+		if len(rows) > 0 {
+			ownAddrs, err = workspaceOwnAddressesTx(ctx, q, workspaceID)
+			if err != nil {
+				return err
+			}
+			msgIDs := make([]string, 0, len(rows))
+			vipCandidates := make([]vipMessageCandidate, 0, len(rows))
+			for _, r := range rows {
+				msgIDs = append(msgIDs, r.MailMessage.ID)
+				vipCandidates = append(vipCandidates, vipMessageCandidate{
+					messageID:   r.MailMessage.ID,
+					fromAddress: r.MailMessage.FromAddress,
+					folderRole:  r.FolderRole,
+					isDraft:     r.MailMessage.IsDraft != 0,
+				})
+			}
+			viewsByMsg, err = activeViewsForMessagesTx(ctx, q, workspaceID, msgIDs)
+			if err != nil {
+				return err
+			}
+			if err := appendLiveVIPViewsTx(ctx, q, workspaceID, viewsByMsg, vipCandidates); err != nil {
+				return err
+			}
+		}
+		activeFollowUp, err = s.activeFollowUpForThreadTx(ctx, q, workspaceID, threadID)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -260,12 +297,14 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 	}
 
 	type group struct {
-		best     sqlcgen.MailMessage
-		bestRank int
-		copies   []string
-		unread   bool
-		flagged  bool
-		pinnedAt string
+		best        sqlcgen.MailMessage
+		bestRank    int
+		copies      []string
+		unread      bool
+		flagged     bool
+		pinnedAt    string
+		hasSentCopy bool
+		ownNonSpam  bool
 	}
 	var order []string
 	groups := map[string]*group{}
@@ -290,6 +329,12 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		if m.PinnedAt > g.pinnedAt {
 			g.pinnedAt = m.PinnedAt
 		}
+		if r.FolderRole == RoleSent {
+			g.hasSentCopy = true
+		}
+		if r.FolderRole != RoleSpam && isOwnSender(m.FromAddress, ownAddrs) {
+			g.ownNonSpam = true
+		}
 	}
 	if len(order) == 0 && len(drafts) == 0 {
 		return MailConversation{}, ErrConversationNotFound
@@ -312,10 +357,12 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		AccountID: accountID,
 		Messages:  make([]MailConversationMessage, 0, len(order)),
 		Drafts:    drafts,
+		FollowUp:  activeFollowUp,
 	}
 	if conv.Drafts == nil {
 		conv.Drafts = []MailThreadDraftResource{}
 	}
+	var convViews []string
 	for _, key := range order {
 		g := groups[key]
 		sum := messageSummaryFromRow(g.best)
@@ -323,14 +370,45 @@ func (s *Service) GetConversation(ctx context.Context, workspaceID, threadID str
 		sum.IsFlagged = g.flagged
 		sum.PinnedAt = g.pinnedAt
 		sum.IsPinned = g.pinnedAt != ""
-		conv.Messages = append(conv.Messages, MailConversationMessage{MailMessageSummary: sum, CopyIDs: g.copies})
+		var msgViews []string
+		for _, copyID := range g.copies {
+			msgViews = append(msgViews, viewsByMsg[copyID]...)
+		}
+		msgViews = sortMailViewIDs(msgViews)
+		convViews = append(convViews, msgViews...)
+		conv.Messages = append(conv.Messages, MailConversationMessage{
+			MailMessageSummary: sum,
+			CopyIDs:            g.copies,
+			IsSent:             g.hasSentCopy || g.ownNonSpam,
+			Views:              msgViews,
+		})
 	}
+	conv.Views = sortMailViewIDs(convViews)
 	if len(conv.Messages) > 0 {
 		conv.Subject = conv.Messages[len(conv.Messages)-1].Subject
 	} else if len(conv.Drafts) > 0 {
 		conv.Subject = conv.Drafts[0].Subject
 	}
 	return conv, nil
+}
+
+// workspaceOwnAddressesTx returns the lowercased set of email addresses owned
+// by the Workspace across every Mail Account and Sending Identity.
+func workspaceOwnAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) (map[string]bool, error) {
+	own, err := ownAddressesTx(ctx, q, workspaceID, "")
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := q.ListAllMailAccounts(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, acct := range accounts {
+		if addr := strings.ToLower(strings.TrimSpace(acct.Email)); addr != "" {
+			own[addr] = true
+		}
+	}
+	return own, nil
 }
 
 // listConversationDraftsTx returns deduplicated local Outpost drafts and
