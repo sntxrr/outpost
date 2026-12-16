@@ -4,10 +4,13 @@ import { newIdempotencyKey } from '../api/idempotency';
 import type { MailFolder } from './api';
 import { folderIcon, folderLabel } from './folder-tree';
 import {
+  folderIsProtected,
+  MAIL_ROWS_DRAG_TYPE,
   useCreateMailFolder,
   useDeleteMailFolder,
   useEmptyMailFolder,
   useRenameMailFolder,
+  type FolderDialogState,
 } from './folder-manage-api';
 import {
   buildMovePickerOptions,
@@ -18,22 +21,7 @@ import {
 } from './move-suggestions-api';
 import './folder-manage.css';
 
-/** The drag type message rows carry; the rows themselves stay in page state. */
-export const MAIL_ROWS_DRAG_TYPE = 'application/x-outpost-mail-rows';
-
-/**
- * Whether Outpost lets the User rename or delete a folder. Inbox, the
- * folders holding a role, and folders that hold one of those stay put; the
- * server checks the same and answers 409 folder_protected.
- */
-export function folderIsProtected(folder: MailFolder, all: MailFolder[]): boolean {
-  if (folder.imap_name.toUpperCase() === 'INBOX' || folder.role || folder.detected_role) return true;
-  if (!folder.delimiter) return false;
-  const prefix = folder.imap_name + folder.delimiter;
-  return all.some(
-    (f) => f.account_id === folder.account_id && f.imap_name.startsWith(prefix) && (f.role || f.detected_role),
-  );
-}
+export { folderIsProtected, MAIL_ROWS_DRAG_TYPE, type FolderDialogState };
 
 function useModal(onClose: () => void) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -43,12 +31,6 @@ function useModal(onClose: () => void) {
   }, []);
   return { ref, onClose, closedby: 'any' } as const;
 }
-
-export type FolderDialogState =
-  | { kind: 'create'; accountID: string; parent?: MailFolder }
-  | { kind: 'rename'; folder: MailFolder }
-  | { kind: 'delete'; folder: MailFolder }
-  | { kind: 'empty'; folder: MailFolder };
 
 /** New folder, Rename, Delete and Empty Drafts/Trash/Spam, one dialog at a time. */
 export function FolderDialog({

@@ -1,23 +1,35 @@
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
-import type { components } from '../api/schema';
 import { closeNotificationsByTags, mailFollowUpNotificationTag } from '../notifications/web-push';
+import {
+  mailFollowUpCountsKey,
+  mailFollowUpCountsPath,
+  mailFollowUpsKey,
+  mailFollowUpsPath,
+  mailFollowUpsPrefixKey,
+  useMailFollowUpCounts,
+  useMailFollowUps,
+  type MailActiveFollowUp,
+  type MailFollowUp,
+  type MailFollowUpCounts,
+  type MailFollowUpList,
+} from './follow-ups-query';
 import { mailMessageDetailPrefixKey } from './unsubscribe-api';
 
-export type MailFollowUp = components['schemas']['MailFollowUpResource'];
-export type MailFollowUpList = components['schemas']['MailFollowUpListResponse'];
-export type MailFollowUpCounts = components['schemas']['MailFollowUpCounts'];
-export type MailActiveFollowUp = components['schemas']['MailActiveFollowUp'];
-
-export const mailFollowUpsPath = '/api/v1/mail/follow-ups' as const;
-export const mailFollowUpCountsPath = '/api/v1/mail/follow-ups/counts' as const;
-
-export const mailFollowUpsPrefixKey = (userID: string) => ['mail', userID, 'follow-ups'] as const;
-export const mailFollowUpsKey = (userID: string, accountID = '') =>
-  ['mail', userID, 'follow-ups', 'list', accountID] as const;
-export const mailFollowUpCountsKey = (userID: string, accountID = '') =>
-  ['mail', userID, 'follow-ups', 'counts', accountID] as const;
+export {
+  mailFollowUpCountsKey,
+  mailFollowUpCountsPath,
+  mailFollowUpsKey,
+  mailFollowUpsPath,
+  mailFollowUpsPrefixKey,
+  useMailFollowUpCounts,
+  useMailFollowUps,
+  type MailActiveFollowUp,
+  type MailFollowUp,
+  type MailFollowUpCounts,
+  type MailFollowUpList,
+};
 
 const mailConversationPrefixKey = (userID: string) => ['mail', userID, 'conversation'] as const;
 
@@ -66,34 +78,6 @@ export function invalidateFollowUpQueries(queryClient: QueryClient, userID: stri
   void queryClient.invalidateQueries({ queryKey: mailFollowUpsPrefixKey(userID) });
   void queryClient.invalidateQueries({ queryKey: mailConversationPrefixKey(userID) });
   void queryClient.invalidateQueries({ queryKey: mailMessageDetailPrefixKey(userID) });
-}
-
-export function useMailFollowUps(userID: string, enabled = true, accountID = '') {
-  return useQuery({
-    queryKey: mailFollowUpsKey(userID, accountID),
-    enabled,
-    queryFn: async ({ signal }) =>
-      requireData(
-        await apiClient.GET(mailFollowUpsPath, {
-          signal,
-          params: accountID ? { query: { account_id: accountID } } : undefined,
-        }),
-      ),
-  });
-}
-
-export function useMailFollowUpCounts(userID: string, enabled = true, accountID = '') {
-  return useQuery({
-    queryKey: mailFollowUpCountsKey(userID, accountID),
-    enabled,
-    queryFn: async ({ signal }) =>
-      requireData(
-        await apiClient.GET(mailFollowUpCountsPath, {
-          signal,
-          params: accountID ? { query: { account_id: accountID } } : undefined,
-        }),
-      ),
-  });
 }
 
 export async function createMailFollowUp(messageID: string, remindAt: Date): Promise<MailFollowUp> {

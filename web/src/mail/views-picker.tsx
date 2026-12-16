@@ -12,6 +12,8 @@ import {
   type MailViewOverrideAction,
   type MailViewResource,
 } from './views-api';
+import './folder-manage.css';
+import './views-picker.css';
 
 export type MailViewMembershipState = 'all' | 'some' | 'none' | 'loading' | 'unknown';
 

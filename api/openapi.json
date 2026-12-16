@@ -16560,6 +16560,10 @@
           "body": {
             "type": "string"
           },
+          "event_type": {
+            "description": "Specific notification event type when type uses a broader backwards-compatible category (for example, mail_followup).",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -16581,7 +16585,6 @@
           "type": {
             "enum": [
               "mail",
-              "mail_followup",
               "calendar_reminder",
               "task_reminder"
             ],

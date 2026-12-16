@@ -14,7 +14,7 @@ import {
   type KeyboardEvent,
   type Ref,
 } from 'react';
-import { formatSize } from '../../drive/views';
+import { formatSize } from '../../drive/format-size';
 import type { ComposeInlineImage } from './drafts';
 import {
   activePresetForWidth,

@@ -46,7 +46,7 @@ import { HighlightedTextView } from '../components/ui/highlighted-text';
 import { TagPillList } from '../components/ui/tag-pill-list';
 import { getBrowserTimeZone, resolveTimeZone } from '../lib/date-time';
 import { useMailAccounts } from '../mail/accounts-query';
-import { mailViewIcon, useMailViews } from '../mail/views-api';
+import { mailViewIcon, useMailViews } from '../mail/views-query';
 import { settingsControls, settingsSearchText, settingsSection, settingsSections } from '../settings/sections';
 import { shellNavigationProps } from './chrome';
 import { CREATE_PILLAR_LABELS, matchCreateActions } from './create-actions';

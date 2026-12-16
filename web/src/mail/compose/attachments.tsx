@@ -1,6 +1,6 @@
 import { File as FileIcon, FileImage, Paperclip, TriangleAlert, X } from 'lucide-react';
 import { useCallback, useId, useRef, useState, type DragEvent, type RefObject } from 'react';
-import { formatSize } from '../../drive/views';
+import { formatSize } from '../../drive/format-size';
 import type { ComposeAttachment } from './drafts';
 import './attachments.css';
 

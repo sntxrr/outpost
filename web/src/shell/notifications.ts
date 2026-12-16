@@ -24,7 +24,7 @@ import {
   type TaskReminderEntry,
 } from '../tasks/reminder-toasts';
 import { mailAccountsKey, type MailAccount } from '../mail/accounts-query';
-import { useMailFollowUps, type MailFollowUp } from '../mail/follow-ups-api';
+import { useMailFollowUps, type MailFollowUp } from '../mail/follow-ups-query';
 import { useOutbox, type OutboxEntry } from '../mail/outbox/outbox-query';
 import { useMailRuleRuns, type MailRuleRun } from '../mail/rule-runs-query';
 import {

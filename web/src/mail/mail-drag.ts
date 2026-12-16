@@ -1,6 +1,6 @@
 import type { DragEvent } from 'react';
 import type { MailAccount, MailFolder } from './api';
-import { MAIL_ROWS_DRAG_TYPE } from './folder-manage';
+import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import type { MailMessageAction } from './triage-api';
 import type { UnifiedNavID } from './unified-nav';

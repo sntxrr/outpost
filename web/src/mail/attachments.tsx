@@ -10,7 +10,7 @@ import type { components } from '../api/schema';
 import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
 import { useDriveDownload } from '../drive/download';
 import type { LightboxItem, LightboxSource } from '../drive/lightbox';
-import { formatSize } from '../drive/views';
+import { formatSize } from '../drive/format-size';
 import './attachments.css';
 
 const LazyDriveFolderDialog = lazyComponent(() =>

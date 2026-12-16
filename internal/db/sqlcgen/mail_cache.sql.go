@@ -372,7 +372,7 @@ SET snippet = ?1,
     list_unsubscribe_dkim_ok = CASE WHEN mail_messages.list_key = '' THEN ?13 ELSE mail_messages.list_unsubscribe_dkim_ok END,
     list_key = CASE WHEN mail_messages.list_key = '' THEN ?14 ELSE mail_messages.list_key END,
     auto_submitted_kind = CASE WHEN mail_messages.auto_submitted_kind = 'none' OR mail_messages.list_key = '' THEN COALESCE(NULLIF(?15, ''), 'none') ELSE mail_messages.auto_submitted_kind END,
-    has_calendar_invite = MAX(mail_messages.has_calendar_invite, ?16),
+    has_calendar_invite = CASE WHEN mail_messages.has_calendar_invite = 0 THEN ?16 ELSE mail_messages.has_calendar_invite END,
     purchase_base_score = ?17,
     shipping_base_score = ?18,
     purchase_kind = COALESCE(NULLIF(?19, ''), 'none'),
@@ -402,7 +402,7 @@ type SetMailMessageBodyParams struct {
 	ListUnsubscribeDkimOk int64       `json:"list_unsubscribe_dkim_ok"`
 	ListKey               string      `json:"list_key"`
 	AutoSubmittedKind     interface{} `json:"auto_submitted_kind"`
-	HasCalendarInvite     interface{} `json:"has_calendar_invite"`
+	HasCalendarInvite     int64       `json:"has_calendar_invite"`
 	PurchaseBaseScore     int64       `json:"purchase_base_score"`
 	ShippingBaseScore     int64       `json:"shipping_base_score"`
 	PurchaseKind          interface{} `json:"purchase_kind"`

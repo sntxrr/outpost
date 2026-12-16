@@ -12,7 +12,6 @@ import { pillars } from '../shell/pillars';
 import { useAddToTasksController } from '../tasks/add-to-tasks';
 import { mailConversationKey, mailMessageKey, type MailMessageDetail } from './api';
 import { openDraft } from './compose/store';
-import { DraftsView } from './drafts/drafts-view';
 import type { FolderDialogState } from './folder-manage';
 import { FollowUpPickerDialog, type FollowUpControlHandle } from './follow-up-control';
 import {
@@ -20,7 +19,6 @@ import {
   type MailActiveFollowUp,
   type MailFollowUp,
 } from './follow-ups-api';
-import { FollowUpsView } from './follow-ups-view';
 import { MailDialogs } from './mail-dialogs';
 import type { MailListSort } from './mail-list-groups';
 import { MailListPane } from './mail-list-pane';
@@ -32,7 +30,6 @@ import { MailReadingSplit, useStackedViewport } from './reading-split';
 import type { MailRuleInitialDraft } from './rule-dialog';
 import { buildMailRuleDraftFromMessage, type CreateRuleFromMessageRequest } from './rule-prefill';
 import type { MailRuleRunPreview } from './rule-run-dialog';
-import { ScheduledView } from './scheduled/scheduled-view';
 import type { MailPhoneScreen, MailSearchLink } from './search';
 import type { MailRouteView } from './search-query';
 import { MailBulkBar } from './triage';
@@ -57,6 +54,18 @@ const mailPillar = pillars.find(({ path }) => path === '/mail')!;
 
 const LazyOutboxView = lazyComponent(() =>
   import('./outbox/outbox-view').then((m) => ({ default: m.OutboxView })),
+);
+
+const LazyDraftsView = lazyComponent(() =>
+  import('./drafts/drafts-view').then((m) => ({ default: m.DraftsView })),
+);
+
+const LazyScheduledView = lazyComponent(() =>
+  import('./scheduled/scheduled-view').then((m) => ({ default: m.ScheduledView })),
+);
+
+const LazyFollowUpsView = lazyComponent(() =>
+  import('./follow-ups-view').then((m) => ({ default: m.FollowUpsView })),
 );
 
 export function MailPage({
@@ -628,22 +637,26 @@ export function MailPage({
             <LazyOutboxView userID={userID} mailboxes={mailboxesButton} lead={<PillarBarLead hideOnPhone />} />
           </LazyBoundary>
         ) : view.scheduledOpen ? (
-          <ScheduledView userID={userID} accounts={view.accounts} zone={view.zone} mailboxes={mailboxesButton} lead={<PillarBarLead hideOnPhone />} />
+          <LazyBoundary label="Scheduled">
+            <LazyScheduledView userID={userID} accounts={view.accounts} zone={view.zone} mailboxes={mailboxesButton} lead={<PillarBarLead hideOnPhone />} />
+          </LazyBoundary>
         ) : view.draftsOpen ? (
-          <DraftsView
-            userID={userID}
-            accounts={view.accounts}
-            title={view.headingLabel}
-            phone={phone}
-            mailboxes={mailboxesButton}
-            lead={<PillarBarLead hideOnPhone />}
-            accountID={view.selectedFolder?.account_id}
-            folder={view.selectedFolder}
-            syncPending={view.syncPending}
-            shortcuts={view.shortcuts}
-            onSync={view.selectedFolder ? view.handleSyncAll : undefined}
-            onEmptyFolder={(folder) => setFolderDialog({ kind: 'empty', folder })}
-          />
+          <LazyBoundary label="Drafts">
+            <LazyDraftsView
+              userID={userID}
+              accounts={view.accounts}
+              title={view.headingLabel}
+              phone={phone}
+              mailboxes={mailboxesButton}
+              lead={<PillarBarLead hideOnPhone />}
+              accountID={view.selectedFolder?.account_id}
+              folder={view.selectedFolder}
+              syncPending={view.syncPending}
+              shortcuts={view.shortcuts}
+              onSync={view.selectedFolder ? view.handleSyncAll : undefined}
+              onEmptyFolder={(folder) => setFolderDialog({ kind: 'empty', folder })}
+            />
+          </LazyBoundary>
         ) : (
           <>
             {selecting && (!phone || screen === 'list') && (
@@ -697,15 +710,17 @@ export function MailPage({
               reading={isReading}
               list={
                 view.followUpsOpen ? (
-                  <FollowUpsView
-                    userID={userID}
-                    accounts={view.accounts}
-                    zone={view.zone}
-                    selectedTargetID={reading.selectedMessageID}
-                    onOpenItem={openFollowUpItem}
-                    mailboxes={mailboxesButton}
-                    lead={<PillarBarLead hideOnPhone />}
-                  />
+                  <LazyBoundary label="Follow-ups">
+                    <LazyFollowUpsView
+                      userID={userID}
+                      accounts={view.accounts}
+                      zone={view.zone}
+                      selectedTargetID={reading.selectedMessageID}
+                      onOpenItem={openFollowUpItem}
+                      mailboxes={mailboxesButton}
+                      lead={<PillarBarLead hideOnPhone />}
+                    />
+                  </LazyBoundary>
                 ) : (
                   <MailListPane
                     userID={userID}

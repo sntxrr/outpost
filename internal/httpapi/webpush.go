@@ -69,15 +69,16 @@ type getPushNotificationDetailInput struct {
 // PushNotificationDetail is the signed-in notification text and destination
 // fetched by the service worker after receiving a zero-content push ping.
 type PushNotificationDetail struct {
-	Type     string `json:"type" enum:"mail,mail_followup,calendar_reminder,task_reminder"`
-	ID       string `json:"id"`
-	TargetID string `json:"target_id" doc:"Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click."`
-	Title    string `json:"title"`
-	Body     string `json:"body"`
-	URL      string `json:"url" doc:"App-relative URL to open or focus when the notification is clicked."`
-	Tag      string `json:"tag" doc:"Stable notification tag for deduplication."`
-	UserID   string `json:"user_id,omitempty" doc:"Authenticated User identifier owning this notification."`
-	Resolved bool   `json:"resolved,omitempty" doc:"True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared."`
+	Type      string `json:"type" enum:"mail,calendar_reminder,task_reminder"`
+	EventType string `json:"event_type,omitempty" doc:"Specific notification event type when type uses a broader backwards-compatible category (for example, mail_followup)."`
+	ID        string `json:"id"`
+	TargetID  string `json:"target_id" doc:"Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click."`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	URL       string `json:"url" doc:"App-relative URL to open or focus when the notification is clicked."`
+	Tag       string `json:"tag" doc:"Stable notification tag for deduplication."`
+	UserID    string `json:"user_id,omitempty" doc:"Authenticated User identifier owning this notification."`
+	Resolved  bool   `json:"resolved,omitempty" doc:"True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared."`
 }
 
 type getPushNotificationDetailOutput struct {
@@ -351,15 +352,16 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 			}
 		}
 		return PushNotificationDetail{
-			Type:     webpush.EventTypeMailFollowUp,
-			ID:       fu.ID,
-			TargetID: targetID,
-			Title:    title,
-			Body:     body,
-			URL:      deepLink,
-			Tag:      "outpost-mail-followup-" + fu.ID,
-			UserID:   p.UserID,
-			Resolved: fu.Status != mail.FollowUpStatusDue,
+			Type:      webpush.EventTypeMail,
+			EventType: webpush.EventTypeMailFollowUp,
+			ID:        fu.ID,
+			TargetID:  targetID,
+			Title:     title,
+			Body:      body,
+			URL:       deepLink,
+			Tag:       "outpost-mail-followup-" + fu.ID,
+			UserID:    p.UserID,
+			Resolved:  fu.Status != mail.FollowUpStatusDue,
 		}, nil
 
 	case id.IsValid(id.PrefixEvent, resourceID):

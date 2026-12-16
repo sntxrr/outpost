@@ -3,7 +3,7 @@ import { useMemo, useRef, useState, type DragEvent } from 'react';
 import type { SelectionController } from '../components/selection';
 import { closeToast, showToast } from '../components/ui/toast';
 import type { MailFolder, MailMessageDetail } from './api';
-import { MAIL_ROWS_DRAG_TYPE } from './folder-manage';
+import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import {
   resolveDraggedMailRows,

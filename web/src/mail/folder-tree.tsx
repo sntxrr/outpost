@@ -21,7 +21,7 @@ import {
 import { IconButton, Tip } from '../components/ui/icon-button';
 import { Menu, MenuTrigger } from '../components/ui/menu';
 import type { MailFolder } from './api';
-import { folderIsProtected } from './folder-manage';
+import { folderIsProtected } from './folder-manage-api';
 import { isMailRowsDrag, type MailDropState, type MailDropVerdict } from './mail-drag';
 import { useStackedViewport } from './reading-split';
 

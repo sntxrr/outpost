@@ -569,7 +569,13 @@ func TestMailVIPsQueryUsesFromIndex(t *testing.T) {
 		}
 		_ = rows.Close()
 		joined := strings.Join(plans, "\n")
-		if !strings.Contains(joined, "idx_mail_messages_workspace_from_sort") {
+		usedFromSort := strings.Contains(joined, "idx_mail_messages_workspace_from_sort")
+		usedFromNorm := strings.Contains(joined, "idx_mail_messages_workspace_from_norm")
+		if name == "CountUnreadVIPMail" {
+			if !usedFromSort && !usedFromNorm {
+				t.Fatalf("%s did not use a normalized from_address index; plan:\n%s", name, joined)
+			}
+		} else if !usedFromSort {
 			t.Fatalf("%s did not use idx_mail_messages_workspace_from_sort; plan:\n%s", name, joined)
 		}
 	}

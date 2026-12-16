@@ -1,18 +1,35 @@
 import { lazy, Suspense, type ReactNode, type RefObject } from 'react';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
-import { FolderDialog, MoveFolderPicker, type FolderDialogState } from './folder-manage';
+import type { FolderDialogState } from './folder-manage-api';
 import { rowNoun, sharedFolderRole } from './mail-list-rows';
 import { usePrefetchMailMoveRecents } from './move-suggestions-api';
 import type { MailRuleInitialDraft } from './rule-dialog';
 import type { MailRuleRunPreview } from './rule-run-dialog';
 import { SnoozePickerDialog } from './snooze/snooze-menu';
-import { MailSourceDialog } from './source-dialog';
 import type { MailReadingController } from './use-mail-reading';
 import type { MailTriageController } from './use-mail-triage';
 import type { MailViewData } from './use-mail-view-data';
-import { MailViewsPickerDialog } from './views-picker';
-import { ManageVIPsDialog } from './vips-dialog';
+
+const FolderDialog = lazy(() =>
+  import('./folder-manage').then((mod) => ({ default: mod.FolderDialog })),
+);
+
+const MoveFolderPicker = lazy(() =>
+  import('./folder-manage').then((mod) => ({ default: mod.MoveFolderPicker })),
+);
+
+const MailSourceDialog = lazy(() =>
+  import('./source-dialog').then((mod) => ({ default: mod.MailSourceDialog })),
+);
+
+const MailViewsPickerDialog = lazy(() =>
+  import('./views-picker').then((mod) => ({ default: mod.MailViewsPickerDialog })),
+);
+
+const ManageVIPsDialog = lazy(() =>
+  import('./vips-dialog').then((mod) => ({ default: mod.ManageVIPsDialog })),
+);
 
 const MailRuleDialog = lazy(() =>
   import('./rule-dialog').then((mod) => ({ default: mod.MailRuleDialog })),
@@ -72,74 +89,84 @@ export function MailDialogs({
   return (
     <>
       {sourceTarget && (
-        <MailSourceDialog
-          userID={userID}
-          messageID={sourceTarget.messageID}
-          subject={sourceTarget.subject}
-          open={sourceOpen}
-          onClose={closeSource}
-        />
+        <Suspense fallback={null}>
+          <MailSourceDialog
+            userID={userID}
+            messageID={sourceTarget.messageID}
+            subject={sourceTarget.subject}
+            open={sourceOpen}
+            onClose={closeSource}
+          />
+        </Suspense>
       )}
       {taskPickerDialog}
       {folderDialog && (
-        <FolderDialog
-          userID={userID}
-          state={folderDialog}
-          folders={folders}
-          draftsAccountCounts={view.draftsAccountCounts}
-          onEmptied={(emptied) => {
-            if (selection.kind === 'folder' && selection.id === emptied.id) {
-              onClearSelectionAndReader();
-              // When the in-view Empty button unmounts, return focus to the
-              // active folder item (or the list pane on compact screens) so
-              // focus does not drop to <body>.
-              requestAnimationFrame(() => {
-                const active = document.activeElement;
-                if (!active || active === document.body) {
-                  const folderBtn = document.querySelector<HTMLElement>(
-                    `.mail-folder-row[data-folder-id="${CSS.escape(emptied.id)}"] button.mail-nav-item`,
-                  );
-                  if (folderBtn && folderBtn.offsetParent !== null) {
-                    folderBtn.focus();
-                  } else {
-                    listPaneRef.current?.focus();
+        <Suspense fallback={null}>
+          <FolderDialog
+            userID={userID}
+            state={folderDialog}
+            folders={folders}
+            draftsAccountCounts={view.draftsAccountCounts}
+            onEmptied={(emptied) => {
+              if (selection.kind === 'folder' && selection.id === emptied.id) {
+                onClearSelectionAndReader();
+                // When the in-view Empty button unmounts, return focus to the
+                // active folder item (or the list pane on compact screens) so
+                // focus does not drop to <body>.
+                requestAnimationFrame(() => {
+                  const active = document.activeElement;
+                  if (!active || active === document.body) {
+                    const folderBtn = document.querySelector<HTMLElement>(
+                      `.mail-folder-row[data-folder-id="${CSS.escape(emptied.id)}"] button.mail-nav-item`,
+                    );
+                    if (folderBtn && folderBtn.offsetParent !== null) {
+                      folderBtn.focus();
+                    } else {
+                      listPaneRef.current?.focus();
+                    }
                   }
-                }
-              });
-            }
-          }}
-          onClose={onCloseFolderDialog}
-        />
+                });
+              }
+            }}
+            onClose={onCloseFolderDialog}
+          />
+        </Suspense>
       )}
       {moveRows && (
-        <MoveFolderPicker
-          userID={userID}
-          folders={folders}
-          accountIDs={[...new Set(moveRows.map((row) => row.accountID))]}
-          rowIDs={moveRows.map((row) => row.id)}
-          count={moveRows.length}
-          excludeFolderID={!searchActive && selection.kind === 'folder' ? selection.id : undefined}
-          excludeRole={sharedFolderRole(moveRows)}
-          onMove={(folder) => triage.runAction('move', moveRows, undefined, folder.id)}
-          onClose={() => triage.setMoveRows(null)}
-        />
+        <Suspense fallback={null}>
+          <MoveFolderPicker
+            userID={userID}
+            folders={folders}
+            accountIDs={[...new Set(moveRows.map((row) => row.accountID))]}
+            rowIDs={moveRows.map((row) => row.id)}
+            count={moveRows.length}
+            excludeFolderID={!searchActive && selection.kind === 'folder' ? selection.id : undefined}
+            excludeRole={sharedFolderRole(moveRows)}
+            onMove={(folder) => triage.runAction('move', moveRows, undefined, folder.id)}
+            onClose={() => triage.setMoveRows(null)}
+          />
+        </Suspense>
       )}
       {viewsPickerRows && (
-        <MailViewsPickerDialog
-          userID={userID}
-          views={mailViews}
-          rows={viewsPickerRows}
-          activeMailViewID={!searchActive && selection.kind === 'mail_view' ? selection.id : undefined}
-          includeTrash={includeTrash}
-          onApply={(targetView, action) => triage.runMailViewOverride(targetView, action, viewsPickerRows)}
-          onClose={() => triage.setViewsPickerRows(null)}
-        />
+        <Suspense fallback={null}>
+          <MailViewsPickerDialog
+            userID={userID}
+            views={mailViews}
+            rows={viewsPickerRows}
+            activeMailViewID={!searchActive && selection.kind === 'mail_view' ? selection.id : undefined}
+            includeTrash={includeTrash}
+            onApply={(targetView, action) => triage.runMailViewOverride(targetView, action, viewsPickerRows)}
+            onClose={() => triage.setViewsPickerRows(null)}
+          />
+        </Suspense>
       )}
       {manageVIPsOpen && (
-        <ManageVIPsDialog
-          userID={userID}
-          onClose={onCloseManageVIPs}
-        />
+        <Suspense fallback={null}>
+          <ManageVIPsDialog
+            userID={userID}
+            onClose={onCloseManageVIPs}
+          />
+        </Suspense>
       )}
       {snoozeRows && (
         <SnoozePickerDialog

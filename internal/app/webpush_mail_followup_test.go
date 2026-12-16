@@ -165,7 +165,8 @@ func TestWebPushMailFollowUpHTTP(t *testing.T) {
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.ID+"?type=mail_followup", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
-	if detail.Type != webpush.EventTypeMailFollowUp ||
+	if detail.Type != webpush.EventTypeMail ||
+		detail.EventType != webpush.EventTypeMailFollowUp ||
 		detail.ID != aliceFU.ID ||
 		detail.Title != "Follow up: Secret Board Memo" ||
 		detail.URL != "/mail?view=follow_ups&message="+aliceFU.ThreadID ||

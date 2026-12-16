@@ -12008,6 +12008,8 @@ export interface components {
         };
         PushNotificationDetail: {
             body: string;
+            /** @description Specific notification event type when type uses a broader backwards-compatible category (for example, mail_followup). */
+            event_type?: string;
             id: string;
             /** @description True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared. */
             resolved?: boolean;
@@ -12017,7 +12019,7 @@ export interface components {
             target_id: string;
             title: string;
             /** @enum {string} */
-            type: "mail" | "mail_followup" | "calendar_reminder" | "task_reminder";
+            type: "mail" | "calendar_reminder" | "task_reminder";
             /** @description App-relative URL to open or focus when the notification is clicked. */
             url: string;
             /** @description Authenticated User identifier owning this notification. */

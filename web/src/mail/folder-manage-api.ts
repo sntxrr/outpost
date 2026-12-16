@@ -9,6 +9,29 @@ import { clearCachedMoveSuggestions } from './move-suggestions-api';
 
 export type EmptyMailFolderResult = components['schemas']['EmptyMailFolderResult'];
 
+/** The drag type message rows carry; the rows themselves stay in page state. */
+export const MAIL_ROWS_DRAG_TYPE = 'application/x-outpost-mail-rows';
+
+/**
+ * Whether Outpost lets the User rename or delete a folder. Inbox, the
+ * folders holding a role, and folders that hold one of those stay put; the
+ * server checks the same and answers 409 folder_protected.
+ */
+export function folderIsProtected(folder: MailFolder, all: MailFolder[]): boolean {
+  if (folder.imap_name.toUpperCase() === 'INBOX' || folder.role || folder.detected_role) return true;
+  if (!folder.delimiter) return false;
+  const prefix = folder.imap_name + folder.delimiter;
+  return all.some(
+    (f) => f.account_id === folder.account_id && f.imap_name.startsWith(prefix) && (f.role || f.detected_role),
+  );
+}
+
+export type FolderDialogState =
+  | { kind: 'create'; accountID: string; parent?: MailFolder }
+  | { kind: 'rename'; folder: MailFolder }
+  | { kind: 'delete'; folder: MailFolder }
+  | { kind: 'empty'; folder: MailFolder };
+
 export interface CreateFolderRequest {
   accountID: string;
   name: string;

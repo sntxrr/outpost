@@ -62,10 +62,10 @@ func (s *Service) enqueuePendingViewsBackfills(ctx context.Context) error {
 	if s.jobs == nil || s.store == nil {
 		return nil
 	}
-	// An older-schema upgrade test may start before the mail_views migration runs.
-	var table string
+	// An older-schema upgrade test may start before the mail or mail_views migration runs.
+	var tableCount int
 	if s.store.Reader().QueryRowContext(ctx,
-		"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mail_views_backfill_state'").Scan(&table) != nil {
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('mail_accounts', 'mail_views_backfill_state')").Scan(&tableCount) != nil || tableCount < 2 {
 		return nil
 	}
 	accounts, err := s.store.Queries().ListMailAccountsNeedingViewsBackfill(ctx)

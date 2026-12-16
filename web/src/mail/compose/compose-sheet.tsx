@@ -10,7 +10,7 @@ import { EmojiPickerPopover } from '../../components/emoji';
 import { IconButton } from '../../components/ui/icon-button';
 import type { Item } from '../../drive/listing';
 import type { ShareLink } from '../../drive/shares';
-import { formatSize } from '../../drive/views';
+import { formatSize } from '../../drive/format-size';
 import { useDateTimePreferences } from '../../lib/date-time';
 import { useMailAccounts } from '../accounts-query';
 import { useMailSignatures, type MailSignature } from '../api';

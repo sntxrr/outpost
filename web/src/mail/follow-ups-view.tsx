@@ -16,6 +16,7 @@ import {
 } from './follow-ups-api';
 import { formatFollowUpTime } from './follow-ups-times';
 import { formatAddressDisplay } from './format';
+import './follow-ups-view.css';
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong. Try again.';
