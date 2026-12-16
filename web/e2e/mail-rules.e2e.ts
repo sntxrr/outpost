@@ -690,9 +690,11 @@ test('offers "Also apply to existing Inbox messages" on Create and Edit with zer
   const ruleDialog = page.getByTestId('mail-rule-dialog');
   await expect(ruleDialog).toBeVisible();
   const applyCheckbox = ruleDialog.getByTestId('mail-rule-apply-existing');
-  await expect(applyCheckbox).not.toBeChecked();
+  await expect(applyCheckbox).toBeHidden();
 
   await ruleDialog.getByTestId('mail-rule-action-archive').check();
+  await expect(applyCheckbox).toBeVisible();
+  await expect(applyCheckbox).not.toBeChecked();
   await applyCheckbox.check();
   await ruleDialog.getByRole('button', { name: 'Create rule' }).click();
   await expect(ruleDialog).toBeHidden();
@@ -715,10 +717,11 @@ test('offers "Also apply to existing Inbox messages" on Create and Edit with zer
   const section = await openMailRulesSection(page);
   await section.getByTestId('mail-rule-new').click();
   await expect(ruleDialog).toBeVisible();
-  await expect(ruleDialog.getByTestId('mail-rule-apply-existing')).not.toBeChecked();
+  await expect(ruleDialog.getByTestId('mail-rule-apply-existing')).toBeHidden();
   await ruleDialog.getByLabel('Rule name').fill('No matches yet');
   await ruleDialog.getByLabel('Condition 1 value').fill('nobody@never.test');
   await ruleDialog.getByTestId('mail-rule-action-star').check();
+  await expect(ruleDialog.getByTestId('mail-rule-apply-existing')).not.toBeChecked();
   await ruleDialog.getByTestId('mail-rule-apply-existing').check();
   await ruleDialog.getByRole('button', { name: 'Create rule' }).click();
   await expect(ruleDialog).toBeHidden();
@@ -928,4 +931,175 @@ test('runs rules in the background for Inboxes over 2,000 messages and surfaces 
   await starRunItem.getByRole('link').click();
   await expect(page).toHaveURL(`${origin}/settings/mail#mail-rules`);
   await expect(page.getByTestId('mail-rules')).toBeVisible();
+});
+
+test('Rule-backed Mail Views: view-only & combined creation, backfill, position order, Cmd+K, l picker, and disable/uncheck lifecycle', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  await fakeMail.addAccount('views-rule@example.test', 'vr-secret', ['Archive']);
+  await fakeMail.deliverMessage({
+    username: 'views-rule@example.test',
+    from: 'Acme Billing <billing@acme.test>',
+    to: ['views-rule@example.test'],
+    subject: 'Acme Receipt #101',
+    body: 'Paid in full.',
+  });
+  await fakeMail.deliverMessage({
+    username: 'views-rule@example.test',
+    from: 'Ops Team <ops@acme.test>',
+    to: ['views-rule@example.test'],
+    subject: 'Deploy Status Green',
+    body: 'All services healthy.',
+  });
+  await fakeMail.deliverMessage({
+    username: 'views-rule@example.test',
+    from: 'Friend <friend@example.test>',
+    to: ['views-rule@example.test'],
+    subject: 'Coffee Tomorrow',
+    body: 'See you at 10.',
+  });
+
+  const account = await connectLocalBridgeMailAccount(context, origin, fakeMail, {
+    name: 'Primary',
+    email: 'views-rule@example.test',
+    username: 'views-rule@example.test',
+    password: 'vr-secret',
+  });
+  const syncRes = await context.request.post(`${origin}/api/v1/mail/accounts/${account.id}/sync`, {
+    headers: { Origin: origin },
+  });
+  expect(syncRes.status()).toBe(202);
+  await expect
+    .poll(async () => {
+      const res = await context.request.get(`${origin}/api/v1/mail/messages`);
+      const body = (await res.json()) as { items?: { subject: string }[] };
+      return (body.items ?? []).length;
+    })
+    .toBe(3);
+
+  // 1. Create a view-only rule (0 Inbox actions) with a custom View name in Settings.
+  const section = await openMailRulesSection(page);
+  await section.getByTestId('mail-rule-new').click();
+  const dialog = page.getByTestId('mail-rule-dialog');
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel('Rule name').fill('Acme Invoices Rule');
+  await dialog.getByLabel('Condition 1 value').fill('billing@acme.test');
+
+  // With 0 Inbox actions, "Also apply to existing Inbox messages" is hidden.
+  await expect(dialog.getByTestId('mail-rule-apply-existing')).toBeHidden();
+  await dialog.getByTestId('mail-rule-show-as-view').check();
+  await expect(dialog.getByTestId('mail-rule-view-name')).toBeVisible();
+  await expect(dialog.getByTestId('mail-rule-view-name')).toHaveAttribute('placeholder', 'Acme Invoices Rule');
+  await dialog.getByTestId('mail-rule-view-name').fill('Acme Receipts');
+  await expect(dialog.getByTestId('mail-rule-apply-existing')).toBeHidden();
+
+  await dialog.getByRole('button', { name: 'Create rule' }).click();
+  await expect(dialog).toBeHidden();
+
+  const firstItem = section.locator('[data-testid="mail-rule-item"]', { hasText: 'Acme Invoices Rule' });
+  await expect(firstItem.getByTestId('mail-rule-view-badge')).toHaveText('View: Acme Receipts');
+  await expect(firstItem).toContainText('Show as view "Acme Receipts"');
+  // View-only rule hides "Run now" in Settings.
+  await expect(firstItem.getByRole('button', { name: 'Run Acme Invoices Rule now' })).toHaveCount(0);
+
+  // 2. Create a combined rule (Star + Show matching mail as a view, blank view_name defaults to rule name)
+  //    with "Also apply to existing Inbox messages" checked -> dry_run preview strictly previews Star action.
+  await section.getByTestId('mail-rule-new').click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel('Rule name').fill('Deploy Updates');
+  await dialog.getByLabel('Condition 1 value').fill('ops@acme.test');
+  await dialog.getByTestId('mail-rule-action-star').check();
+  await dialog.getByTestId('mail-rule-show-as-view').check();
+  await expect(dialog.getByTestId('mail-rule-apply-existing')).toBeVisible();
+  await dialog.getByTestId('mail-rule-apply-existing').check();
+  await dialog.getByRole('button', { name: 'Create rule' }).click();
+  await expect(dialog).toBeHidden();
+
+  const runDialog = page.getByTestId('mail-rule-run-dialog');
+  await expect(runDialog).toBeVisible();
+  await expect(runDialog.getByTestId('mail-rule-run-match-count')).toContainText(
+    'This rule matches 1 message currently in Inbox.',
+  );
+  await expect(runDialog.getByTestId('mail-rule-run-actions')).toHaveText('Actions: Star.');
+  await runDialog.getByRole('button', { name: 'Apply to 1 message' }).click();
+  await expect(runDialog).toBeHidden();
+
+  // 3. Navigate to Mail and verify both Rule-backed Views appear in position ASC beneath Built-in Views.
+  await page.goto('/mail');
+  const viewsList = page.getByTestId('mail-views-list');
+  await expect(viewsList).toBeVisible();
+  const ruleNavItems = viewsList.locator('button[data-mail-view-kind="rule"]');
+  await expect(ruleNavItems).toHaveCount(2);
+  await expect(ruleNavItems.nth(0)).toContainText('Acme Receipts');
+  await expect(ruleNavItems.nth(1)).toContainText('Deploy Updates');
+
+  // Verify local backfill populated Acme Receipts without removing it from Inbox.
+  const listPane = page.getByTestId('mail-list-pane');
+  await expect(listPane).toContainText('Acme Receipt #101');
+  await ruleNavItems.nth(0).click();
+  await expect(listPane).toContainText('Acme Receipt #101');
+  await expect(listPane).not.toContainText('Coffee Tomorrow');
+
+  // 4. Verify Cmd/Ctrl+K shows the Rule-backed View jump target.
+  await page.keyboard.press('ControlOrMeta+k');
+  const searchInput = page.getByTestId('header-search-input');
+  await expect(searchInput).toBeFocused();
+  await searchInput.fill('Deploy Updates');
+  const jumpOption = page.getByRole('option', { name: /Deploy Updates/ });
+  await expect(jumpOption).toBeVisible();
+  await jumpOption.click();
+  await expect(listPane).toContainText('Deploy Status Green');
+
+  // 5. Verify `l` picker includes Rule-backed Mail Views and supports manual_add override.
+  await page.getByRole('button', { name: /Inbox/ }).first().click();
+  await expect(listPane).toContainText('Coffee Tomorrow');
+  const coffeeRow = listPane.locator('li.mail-row-item', { hasText: 'Coffee Tomorrow' });
+  await coffeeRow.click();
+  await page.keyboard.press('l');
+  const picker = page.getByTestId('mail-views-picker');
+  await expect(picker).toBeVisible();
+  const acmeOption = picker.getByRole('option', { name: /Acme Receipts/ });
+  await expect(acmeOption).toBeVisible();
+  await acmeOption.click();
+  await expect(picker).toBeHidden();
+
+  await ruleNavItems.nth(0).click();
+  await expect(listPane).toContainText('Coffee Tomorrow');
+
+  // 6. Disable Acme Invoices Rule in Settings -> view hidden in Mail; re-enable -> restored with override intact.
+  const rulesSection = await openMailRulesSection(page);
+  const toggleSwitch = rulesSection.getByRole('switch', { name: 'Enable Acme Invoices Rule' });
+  await expect(toggleSwitch).toBeChecked();
+  await toggleSwitch.click();
+  await expect(toggleSwitch).not.toBeChecked();
+
+  await page.goto('/mail');
+  await expect(viewsList.locator('button[data-mail-view-kind="rule"]')).toHaveCount(1);
+  await expect(viewsList).not.toContainText('Acme Receipts');
+
+  await openMailRulesSection(page);
+  const reenableSwitch = page.getByRole('switch', { name: 'Enable Acme Invoices Rule' });
+  await expect(reenableSwitch).not.toBeChecked();
+  await reenableSwitch.click();
+  await expect(reenableSwitch).toBeChecked();
+  await page.goto('/mail');
+  await expect(viewsList.locator('button[data-mail-view-kind="rule"]')).toHaveCount(2);
+  await viewsList.locator('button[data-mail-view-kind="rule"]', { hasText: 'Acme Receipts' }).click();
+  await expect(listPane).toContainText('Coffee Tomorrow');
+
+  // 7. Unchecking show_as_view removes the rule view completely.
+  await openMailRulesSection(page);
+  await page.getByRole('button', { name: 'Edit Deploy Updates' }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByTestId('mail-rule-show-as-view').uncheck();
+  await dialog.getByRole('button', { name: 'Save rule' }).click();
+  await expect(dialog).toBeHidden();
+
+  await page.goto('/mail');
+  await expect(viewsList.locator('button[data-mail-view-kind="rule"]')).toHaveCount(1);
+  await expect(viewsList).not.toContainText('Deploy Updates');
 });

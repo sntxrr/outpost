@@ -280,4 +280,39 @@ func TestMailViewsWorkspaceListIsolation(t *testing.T) {
 	if len(aliceMsgs.Items) != 1 || aliceMsgs.Items[0].ID != aliceMsgID {
 		t.Fatalf("Alice invites messages = %+v, want [%s]", aliceMsgs.Items, aliceMsgID)
 	}
+
+	// Rule-backed Mail View IDs (mrl_...) are strictly Workspace-isolated across
+	// messages, conversations, overrides, and overrides/undo.
+	createRuleResp, createRuleRaw := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/mail/rules", map[string]any{
+		"name":         "Alice Secret Rule View",
+		"match_mode":   mail.RuleMatchAll,
+		"conditions":   []map[string]any{{"field": mail.RuleFieldSubject, "operator": mail.RuleOpContains, "value": "Alice Private"}},
+		"actions":      []map[string]any{},
+		"show_as_view": true,
+		"view_name":    "Alice Private View",
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, createRuleResp, createRuleRaw, http.StatusCreated, "")
+	aliceRule := decodeIsolation[mail.MailRuleResource](t, createRuleRaw)
+
+	for _, cookie := range []*http.Cookie{f.bobCookie, f.adminCookie} {
+		resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+aliceRule.ID+"/messages", nil, cookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+
+		resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+aliceRule.ID+"/conversations", nil, cookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+
+		resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+aliceRule.ID+"/overrides", map[string]any{
+			"action":      mail.MailViewOverrideAdd,
+			"message_ids": []string{bobMsgID},
+		}, cookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+
+		resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailViewsAPIPath+"/"+aliceRule.ID+"/overrides/undo", map[string]any{
+			"items": []map[string]any{{
+				"message_id":        bobMsgID,
+				"previous_override": "",
+			}},
+		}, cookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, raw, http.StatusNotFound, "not_found")
+	}
 }

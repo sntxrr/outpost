@@ -1017,6 +1017,10 @@ func (s *Service) commitMessageBatch(
 		if err != nil {
 			return err
 		}
+		enabledViewRules, err := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
 		if !uidValidityChanged {
 			folder, err := q.GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
 				WorkspaceID: workspaceID,
@@ -1328,8 +1332,8 @@ func (s *Service) commitMessageBatch(
 			if err != nil {
 				return err
 			}
-			if !isViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
-				changedViews, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, row, nowStr)
+			if !isRuleViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
+				changedViews, err := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, row, folder.Role, enabledViewRules, nowStr)
 				if err != nil {
 					return err
 				}

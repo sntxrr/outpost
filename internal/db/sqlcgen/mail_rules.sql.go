@@ -100,6 +100,7 @@ const createMailRule = `-- name: CreateMailRule :one
 INSERT INTO mail_rules (
     id, workspace_id, mail_account_id, name, enabled, position,
     match_mode, conditions_json, actions_json, stop_processing,
+    show_as_view, view_name,
     match_count, last_matched_at, version, created_at, updated_at
 ) VALUES (
     ?1,
@@ -112,13 +113,15 @@ INSERT INTO mail_rules (
     ?8,
     ?9,
     ?10,
+    ?11,
+    ?12,
     0,
     NULL,
     1,
-    ?11,
-    ?12
+    ?13,
+    ?14
 )
-RETURNING id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
+RETURNING id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at, show_as_view, view_name
 `
 
 type CreateMailRuleParams struct {
@@ -132,6 +135,8 @@ type CreateMailRuleParams struct {
 	ConditionsJson string `json:"conditions_json"`
 	ActionsJson    string `json:"actions_json"`
 	StopProcessing bool   `json:"stop_processing"`
+	ShowAsView     int64  `json:"show_as_view"`
+	ViewName       string `json:"view_name"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
 }
@@ -148,6 +153,8 @@ func (q *Queries) CreateMailRule(ctx context.Context, arg CreateMailRuleParams) 
 		arg.ConditionsJson,
 		arg.ActionsJson,
 		arg.StopProcessing,
+		arg.ShowAsView,
+		arg.ViewName,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -168,6 +175,8 @@ func (q *Queries) CreateMailRule(ctx context.Context, arg CreateMailRuleParams) 
 		&i.Version,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ShowAsView,
+		&i.ViewName,
 	)
 	return i, err
 }
@@ -302,7 +311,7 @@ func (q *Queries) FinishMailRuleRun(ctx context.Context, arg FinishMailRuleRunPa
 }
 
 const getMailRule = `-- name: GetMailRule :one
-SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
+SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at, show_as_view, view_name
 FROM mail_rules
 WHERE workspace_id = ?1
   AND id = ?2
@@ -332,6 +341,8 @@ func (q *Queries) GetMailRule(ctx context.Context, arg GetMailRuleParams) (MailR
 		&i.Version,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ShowAsView,
+		&i.ViewName,
 	)
 	return i, err
 }
@@ -428,7 +439,7 @@ func (q *Queries) InsertMailRuleRun(ctx context.Context, arg InsertMailRuleRunPa
 }
 
 const listEnabledMailRules = `-- name: ListEnabledMailRules :many
-SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
+SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at, show_as_view, view_name
 FROM mail_rules
 WHERE workspace_id = ?1
   AND enabled = 1
@@ -460,7 +471,93 @@ func (q *Queries) ListEnabledMailRules(ctx context.Context, workspaceID string) 
 			&i.Version,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ShowAsView,
+			&i.ViewName,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEnabledRuleViews = `-- name: ListEnabledRuleViews :many
+SELECT id, name, view_name, position
+FROM mail_rules
+WHERE workspace_id = ?1
+  AND enabled = 1
+  AND show_as_view = 1
+ORDER BY position ASC, id ASC
+`
+
+type ListEnabledRuleViewsRow struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	ViewName string `json:"view_name"`
+	Position int64  `json:"position"`
+}
+
+func (q *Queries) ListEnabledRuleViews(ctx context.Context, workspaceID string) ([]ListEnabledRuleViewsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listEnabledRuleViews, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEnabledRuleViewsRow{}
+	for rows.Next() {
+		var i ListEnabledRuleViewsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.ViewName,
+			&i.Position,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMailAccountRules = `-- name: ListMailAccountRules :many
+SELECT id, show_as_view
+FROM mail_rules
+WHERE workspace_id = ?1
+  AND mail_account_id = ?2
+`
+
+type ListMailAccountRulesParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	MailAccountID string `json:"mail_account_id"`
+}
+
+type ListMailAccountRulesRow struct {
+	ID         string `json:"id"`
+	ShowAsView int64  `json:"show_as_view"`
+}
+
+func (q *Queries) ListMailAccountRules(ctx context.Context, arg ListMailAccountRulesParams) ([]ListMailAccountRulesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMailAccountRules, arg.WorkspaceID, arg.MailAccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailAccountRulesRow{}
+	for rows.Next() {
+		var i ListMailAccountRulesRow
+		if err := rows.Scan(&i.ID, &i.ShowAsView); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -684,7 +781,7 @@ func (q *Queries) ListMailInboxMessagesForRuleRunPage(ctx context.Context, arg L
 }
 
 const listMailRules = `-- name: ListMailRules :many
-SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
+SELECT id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at, show_as_view, view_name
 FROM mail_rules
 WHERE workspace_id = ?1
 ORDER BY position ASC, id ASC
@@ -715,6 +812,8 @@ func (q *Queries) ListMailRules(ctx context.Context, workspaceID string) ([]Mail
 			&i.Version,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ShowAsView,
+			&i.ViewName,
 		); err != nil {
 			return nil, err
 		}
@@ -874,12 +973,14 @@ SET mail_account_id = ?1,
     conditions_json = ?5,
     actions_json = ?6,
     stop_processing = ?7,
+    show_as_view = ?8,
+    view_name = ?9,
     version = version + 1,
-    updated_at = ?8
-WHERE workspace_id = ?9
-  AND id = ?10
-  AND version = ?11
-RETURNING id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
+    updated_at = ?10
+WHERE workspace_id = ?11
+  AND id = ?12
+  AND version = ?13
+RETURNING id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at, show_as_view, view_name
 `
 
 type UpdateMailRuleParams struct {
@@ -890,6 +991,8 @@ type UpdateMailRuleParams struct {
 	ConditionsJson string `json:"conditions_json"`
 	ActionsJson    string `json:"actions_json"`
 	StopProcessing bool   `json:"stop_processing"`
+	ShowAsView     int64  `json:"show_as_view"`
+	ViewName       string `json:"view_name"`
 	UpdatedAt      string `json:"updated_at"`
 	WorkspaceID    string `json:"workspace_id"`
 	ID             string `json:"id"`
@@ -905,6 +1008,8 @@ func (q *Queries) UpdateMailRule(ctx context.Context, arg UpdateMailRuleParams) 
 		arg.ConditionsJson,
 		arg.ActionsJson,
 		arg.StopProcessing,
+		arg.ShowAsView,
+		arg.ViewName,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,
@@ -927,6 +1032,8 @@ func (q *Queries) UpdateMailRule(ctx context.Context, arg UpdateMailRuleParams) 
 		&i.Version,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ShowAsView,
+		&i.ViewName,
 	)
 	return i, err
 }
@@ -937,7 +1044,7 @@ SET position = ?1,
     updated_at = ?2
 WHERE workspace_id = ?3
   AND id = ?4
-RETURNING id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at
+RETURNING id, workspace_id, mail_account_id, name, enabled, position, match_mode, conditions_json, actions_json, stop_processing, match_count, last_matched_at, version, created_at, updated_at, show_as_view, view_name
 `
 
 type UpdateMailRulePositionParams struct {
@@ -971,6 +1078,8 @@ func (q *Queries) UpdateMailRulePosition(ctx context.Context, arg UpdateMailRule
 		&i.Version,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ShowAsView,
+		&i.ViewName,
 	)
 	return i, err
 }

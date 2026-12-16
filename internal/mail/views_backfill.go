@@ -438,6 +438,11 @@ func (s *Service) runMailViewsBackfillJob(ctx context.Context, rc jobs.RunContex
 				liveByID[lr.MailMessage.ID] = lr
 			}
 
+			enabledViewRules, rerr := loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+			if rerr != nil {
+				return rerr
+			}
+
 			batchViewSet := map[string]bool{}
 			for _, pr := range prepared {
 				live, exists := liveByID[pr.msgID]
@@ -463,10 +468,10 @@ func (s *Service) runMailViewsBackfillJob(ctx context.Context, rc jobs.RunContex
 					msg.ViewOverrideKey = overrideKey
 					msg.HasCalendarInvite = hasInvite
 				}
-				if msg.IsDraft != 0 || isViewExcludedFolderRole(live.FolderRole) {
+				if msg.IsDraft != 0 || isRuleViewExcludedFolderRole(live.FolderRole) {
 					continue
 				}
-				changedViews, cerr := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, msg, nowStr)
+				changedViews, cerr := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, msg, live.FolderRole, enabledViewRules, nowStr)
 				if cerr != nil {
 					return cerr
 				}

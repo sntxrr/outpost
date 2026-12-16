@@ -335,6 +335,43 @@ func (s *Service) runMailRuleJob(ctx context.Context, rc jobs.RunContext) error 
 				return err
 			}
 			rule := ruleFromRow(ruleRow, folders.byID)
+			if len(rule.Actions) == 0 {
+				if nextProg.AppliedCount > 0 || nextProg.SkippedCount > 0 {
+					completedAt := db.FormatTime(s.clock.Now().UTC())
+					if _, ferr := q.FinishMailRuleRun(ctx, sqlcgen.FinishMailRuleRunParams{
+						Status:       "completed",
+						AppliedCount: nextProg.AppliedCount,
+						SkippedCount: nextProg.SkippedCount,
+						CompletedAt:  sql.NullString{String: completedAt, Valid: true},
+						WorkspaceID:  wsID,
+						ID:           payload.RunID,
+					}); ferr != nil {
+						return ferr
+					}
+					ch, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+						WorkspaceID:  wsID,
+						Pillar:       "mail",
+						ResourceType: "mail_rule_run",
+						ResourceID:   payload.RunID,
+						Op:           wsync.OpUpsert,
+					})
+					if cerr != nil {
+						return cerr
+					}
+					if s.syncSvc != nil {
+						db.AfterCommit(ctx, func() { s.syncSvc.NotifyChange(ch) })
+					}
+				} else {
+					if _, derr := q.DeleteIncompleteMailRuleRun(ctx, sqlcgen.DeleteIncompleteMailRuleRunParams{
+						WorkspaceID: wsID,
+						ID:          payload.RunID,
+					}); derr != nil {
+						return derr
+					}
+				}
+				quietExit = true
+				return nil
+			}
 
 			page, err := q.ListMailInboxMessagesForRuleRunPage(ctx, sqlcgen.ListMailInboxMessagesForRuleRunPageParams{
 				WorkspaceID:     wsID,

@@ -225,8 +225,8 @@ func (s *Service) storeLocalMessageTx(ctx context.Context, q *sqlcgen.Queries, w
 		return sqlcgen.MailMessage{}, nil, err
 	}
 	var changedViews []string
-	if !isViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
-		changedViews, err = s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, row, nowStr)
+	if !isRuleViewExcludedFolderRole(folder.Role) && row.IsDraft == 0 {
+		changedViews, err = s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, row, folder.Role, nowStr)
 		if err != nil {
 			return sqlcgen.MailMessage{}, nil, err
 		}

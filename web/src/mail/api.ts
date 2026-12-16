@@ -8,6 +8,7 @@ import { showToast } from '../components/ui/toast';
 import { mailAccountsKey, type MailAccount } from './accounts-query';
 import { applyAccountOrder } from './account-order';
 import { mailIdentitiesKey } from './identities';
+import { mailViewsPrefixKey } from './views-api';
 
 export type { MailAccount };
 export type MailFolder = components['schemas']['MailFolderResource'];
@@ -422,6 +423,8 @@ export interface CreateMailRuleFields {
   conditions: MailRuleCondition[];
   actions: MailRuleAction[];
   stop_processing?: boolean;
+  show_as_view?: boolean;
+  view_name?: string;
 }
 
 export interface UpdateMailRuleFields {
@@ -432,6 +435,8 @@ export interface UpdateMailRuleFields {
   conditions?: MailRuleCondition[];
   actions?: MailRuleAction[];
   stop_processing?: boolean;
+  show_as_view?: boolean;
+  view_name?: string;
 }
 
 export function useMailRules(userID: string) {
@@ -456,6 +461,7 @@ export function useCreateMailRule(userID: string) {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
   });
 }
@@ -484,6 +490,7 @@ export function useUpdateMailRule(userID: string) {
         prev ? prev.map((r) => (r.id === updated.id ? updated : r)) : undefined,
       );
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
     onError: () => {
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
@@ -503,6 +510,7 @@ export function useDeleteMailRule(userID: string) {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: mailRulesKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
   });
 }
@@ -548,6 +556,7 @@ export function useReorderMailRules(userID: string) {
       if (!context || context.seq === seqRef.current) {
         queryClient.setQueryData(mailRulesKey(userID), items);
       }
+      void queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) });
     },
   });
 }

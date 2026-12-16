@@ -501,6 +501,14 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		}); ferr == nil {
 			folderRole = f.Role
 		}
+		var enabledViewRules []MailRuleResource
+		if !isRuleViewExcludedFolderRole(folderRole) {
+			var rerr error
+			enabledViewRules, rerr = loadEnabledRulesForViewsTx(ctx, q, workspaceID)
+			if rerr != nil {
+				return rerr
+			}
+		}
 		touchedViewSet := map[string]bool{}
 		for _, it := range items {
 			if err := q.UpsertMailBlob(ctx, sqlcgen.UpsertMailBlobParams{
@@ -547,12 +555,12 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 			if n == 0 {
 				continue
 			}
-			if !isViewExcludedFolderRole(folderRole) {
+			if !isRuleViewExcludedFolderRole(folderRole) {
 				if updatedRow, gerr := q.GetMailMessage(ctx, sqlcgen.GetMailMessageParams{
 					WorkspaceID: workspaceID,
 					ID:          it.body.messageID,
 				}); gerr == nil && updatedRow.IsDraft == 0 {
-					changedViews, cerr := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, updatedRow, nowStr)
+					changedViews, cerr := s.classifyAndSyncMessageViewsWithRulesTx(ctx, q, workspaceID, updatedRow, folderRole, enabledViewRules, nowStr)
 					if cerr != nil {
 						return cerr
 					}

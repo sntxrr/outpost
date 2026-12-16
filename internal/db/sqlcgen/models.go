@@ -1103,6 +1103,8 @@ type MailRule struct {
 	Version        int64          `json:"version"`
 	CreatedAt      string         `json:"created_at"`
 	UpdatedAt      string         `json:"updated_at"`
+	ShowAsView     int64          `json:"show_as_view"`
+	ViewName       string         `json:"view_name"`
 }
 
 type MailRuleRun struct {

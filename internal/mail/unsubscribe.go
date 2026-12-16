@@ -251,10 +251,10 @@ func (s *Service) backfillMessageListAndAuthHeaders(ctx context.Context, workspa
 					return nil
 				}
 				folder, err := q.GetMailFolder(ctx, sqlcgen.GetMailFolderParams{WorkspaceID: workspaceID, ID: updated.FolderID})
-				if err != nil || isViewExcludedFolderRole(folder.Role) {
+				if err != nil || isRuleViewExcludedFolderRole(folder.Role) {
 					return nil
 				}
-				changedViews, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, updated, nowStr)
+				changedViews, err := s.classifyAndSyncMessageViewsTx(ctx, q, workspaceID, updated, folder.Role, nowStr)
 				if err != nil {
 					return err
 				}

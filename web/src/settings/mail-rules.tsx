@@ -18,7 +18,11 @@ import {
 } from '../mail/api';
 import { MailRuleDialog } from '../mail/rule-dialog';
 import { MailRuleRunDialog, type MailRuleRunPreview } from '../mail/rule-run-dialog';
-import { summarizeMailRuleActions, summarizeMailRuleCondition } from '../mail/rule-summary';
+import {
+  effectiveMailRuleViewName,
+  summarizeMailRuleCondition,
+  summarizeMailRuleOutcome,
+} from '../mail/rule-summary';
 import '../components/ui/switch-row.css';
 import './mail-rules.css';
 
@@ -212,7 +216,8 @@ export function MailRules({ userID }: { userID: string }) {
             const dropPos = dropTarget?.ruleID === rule.id ? dropTarget.placement : undefined;
             const isDragging = dragRuleID === rule.id;
             const conditionSummary = rule.conditions.map(summarizeMailRuleCondition).join(' · ');
-            const actionSummary = summarizeMailRuleActions(rule.actions, foldersByID);
+            const actionSummary = summarizeMailRuleOutcome(rule, foldersByID);
+            const ruleViewName = rule.show_as_view ? effectiveMailRuleViewName(rule) : '';
             const lastMatchedLabel = rule.last_matched_at
               ? formatDateTime(rule.last_matched_at, dateTimePrefs, { style: 'short' })
               : '';
@@ -339,6 +344,11 @@ export function MailRules({ userID }: { userID: string }) {
                             ? account.name || account.email
                             : 'Removed account'}
                       </span>
+                      {rule.show_as_view && (
+                        <span className="mail-rule-badge" data-testid="mail-rule-view-badge">
+                          View: {ruleViewName}
+                        </span>
+                      )}
                       {rule.stop_processing && (
                         <span className="mail-rule-badge">Stops processing</span>
                       )}
@@ -379,18 +389,20 @@ export function MailRules({ userID }: { userID: string }) {
                       aria-label={`Enable ${rule.name}`}
                       onChange={(event) => handleToggleEnabled(rule, event.currentTarget.checked)}
                     />
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      aria-label={`Run ${rule.name} now`}
-                      disabled={previewingID !== null}
-                      aria-busy={previewingID === rule.id || undefined}
-                      data-testid={`mail-rule-run-${rule.id}`}
-                      onClick={() => handleRunNowPreview(rule)}
-                    >
-                      <Play size={13} aria-hidden="true" />
-                      {previewingID === rule.id ? 'Checking…' : 'Run now'}
-                    </button>
+                    {rule.actions.length > 0 && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        aria-label={`Run ${rule.name} now`}
+                        disabled={previewingID !== null}
+                        aria-busy={previewingID === rule.id || undefined}
+                        data-testid={`mail-rule-run-${rule.id}`}
+                        onClick={() => handleRunNowPreview(rule)}
+                      >
+                        <Play size={13} aria-hidden="true" />
+                        {previewingID === rule.id ? 'Checking…' : 'Run now'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="secondary-button"
@@ -450,7 +462,11 @@ export function MailRules({ userID }: { userID: string }) {
       {deleting && (
         <ConfirmDialog
           title={`Delete "${deleting.name}"?`}
-          message="Future incoming messages will no longer match this rule. Messages already filed are not changed."
+          message={
+            deleting.show_as_view
+              ? 'Future incoming messages will no longer match this rule, and its Mail View will be removed. Messages already filed are not changed.'
+              : 'Future incoming messages will no longer match this rule. Messages already filed are not changed.'
+          }
           confirmLabel="Delete rule"
           destructive
           pending={deleteMutation.isPending}
