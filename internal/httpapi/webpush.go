@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
+	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
@@ -59,23 +61,23 @@ type deletePushSubscriptionInput struct {
 }
 
 type getPushNotificationDetailInput struct {
-	ID         string `path:"id" doc:"Opaque Outpost resource ID from the push payload (msg_..., evt_..., or tsk_...)."`
-	Type       string `query:"type" required:"false" enum:"mail,calendar_reminder,task_reminder" doc:"Optional event type hint from the push payload."`
+	ID         string `path:"id" doc:"Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...)."`
+	Type       string `query:"type" required:"false" enum:"mail,mail_followup,calendar_reminder,task_reminder" doc:"Optional event type hint from the push payload."`
 	Occurrence string `query:"occurrence" required:"false" maxLength:"64" doc:"Optional recurrence identifier for recurring Calendar reminders."`
 }
 
 // PushNotificationDetail is the signed-in notification text and destination
 // fetched by the service worker after receiving a zero-content push ping.
 type PushNotificationDetail struct {
-	Type     string `json:"type" enum:"mail,calendar_reminder,task_reminder"`
+	Type     string `json:"type" enum:"mail,mail_followup,calendar_reminder,task_reminder"`
 	ID       string `json:"id"`
-	TargetID string `json:"target_id" doc:"Conversation/message ID, event ID, or task ID opened on click."`
+	TargetID string `json:"target_id" doc:"Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click."`
 	Title    string `json:"title"`
 	Body     string `json:"body"`
 	URL      string `json:"url" doc:"App-relative URL to open or focus when the notification is clicked."`
 	Tag      string `json:"tag" doc:"Stable notification tag for deduplication."`
 	UserID   string `json:"user_id,omitempty" doc:"Authenticated User identifier owning this notification."`
-	Resolved bool   `json:"resolved,omitempty" doc:"True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared."`
+	Resolved bool   `json:"resolved,omitempty" doc:"True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared."`
 }
 
 type getPushNotificationDetailOutput struct {
@@ -278,6 +280,88 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 			Resolved: resolved,
 		}, nil
 
+	case id.IsValid(id.PrefixMailFollowUp, resourceID):
+		if typeHint != "" && typeHint != webpush.EventTypeMailFollowUp {
+			return PushNotificationDetail{}, NewProblem(http.StatusNotFound, "not_found", "notification target not found")
+		}
+		var fu mail.MailFollowUpResource
+		if deps.Mail != nil {
+			if mailSvc := deps.Mail(); mailSvc != nil {
+				var ferr error
+				fu, ferr = mailSvc.GetFollowUp(ctx, p.WorkspaceID, resourceID)
+				if errors.Is(ferr, mail.ErrFollowUpNotFound) {
+					return PushNotificationDetail{}, NewProblem(http.StatusNotFound, "not_found", "notification target not found")
+				}
+				if ferr != nil {
+					return PushNotificationDetail{}, internalWebPushError(ctx, deps, ferr)
+				}
+			}
+		}
+		if fu.ID == "" {
+			row, ferr := store.Queries().GetMailFollowUp(ctx, sqlcgen.GetMailFollowUpParams{
+				WorkspaceID: p.WorkspaceID,
+				ID:          resourceID,
+			})
+			if errors.Is(ferr, sql.ErrNoRows) {
+				return PushNotificationDetail{}, NewProblem(http.StatusNotFound, "not_found", "notification target not found")
+			}
+			if ferr != nil {
+				return PushNotificationDetail{}, internalWebPushError(ctx, deps, ferr)
+			}
+			fu = mail.MailFollowUpResource{
+				ID:            row.ID,
+				ThreadID:      row.ThreadID,
+				SentMessageID: row.SentMessageID,
+				Status:        row.Status,
+			}
+		}
+		grouping := true
+		if deps.Settings != nil {
+			if settingsSvc := deps.Settings(); settingsSvc != nil {
+				if prefs, perr := settingsSvc.Preferences(ctx, p.WorkspaceID); perr == nil {
+					grouping = prefs.MailConversationGrouping
+				}
+			}
+		}
+		targetID := ""
+		if grouping && fu.ThreadID != "" {
+			targetID = fu.ThreadID
+		} else if fu.SentMessageID != "" {
+			targetID = fu.SentMessageID
+		} else if fu.ThreadID != "" {
+			targetID = fu.ThreadID
+		}
+		deepLink := "/mail?view=follow_ups"
+		if targetID != "" {
+			deepLink += "&message=" + url.QueryEscape(targetID)
+		} else {
+			targetID = fu.ID
+		}
+		subject := strings.TrimSpace(fu.Subject)
+		title := "Follow-up reminder"
+		if subject != "" {
+			title = "Follow up: " + subject
+		}
+		body := truncatePushPreview(strings.TrimSpace(fu.Snippet), 160)
+		if body == "" {
+			if rcpt := formatFollowUpRecipients(fu.To); rcpt != "" {
+				body = "No reply from " + rcpt
+			} else {
+				body = "No reply yet"
+			}
+		}
+		return PushNotificationDetail{
+			Type:     webpush.EventTypeMailFollowUp,
+			ID:       fu.ID,
+			TargetID: targetID,
+			Title:    title,
+			Body:     body,
+			URL:      deepLink,
+			Tag:      "outpost-mail-followup-" + fu.ID,
+			UserID:   p.UserID,
+			Resolved: fu.Status != mail.FollowUpStatusDue,
+		}, nil
+
 	case id.IsValid(id.PrefixEvent, resourceID):
 		if typeHint != "" && typeHint != webpush.EventTypeCalendarReminder {
 			return PushNotificationDetail{}, NewProblem(http.StatusNotFound, "not_found", "notification target not found")
@@ -393,6 +477,37 @@ func loadPushNotificationDetail(ctx context.Context, deps Dependencies, store *d
 	default:
 		return PushNotificationDetail{}, NewProblem(http.StatusNotFound, "not_found", "notification target not found")
 	}
+}
+
+func truncatePushPreview(s string, maxRunes int) string {
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+func formatFollowUpRecipients(addrs []mail.MailAddress) string {
+	var labels []string
+	for _, a := range addrs {
+		label := strings.TrimSpace(a.Name)
+		if label == "" {
+			label = strings.TrimSpace(a.Address)
+		}
+		if label != "" {
+			labels = append(labels, label)
+		}
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	if len(labels) == 1 {
+		return labels[0]
+	}
+	return labels[0] + " +" + strconv.Itoa(len(labels)-1) + " more"
 }
 
 func calendarEventDateForURL(startsAt, occurrence, tzName string) string {

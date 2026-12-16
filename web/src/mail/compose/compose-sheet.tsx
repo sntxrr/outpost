@@ -1,4 +1,4 @@
-import { CalendarPlus, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
+import { CalendarPlus, Clock, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { apiClient } from '../../api/client';
@@ -11,11 +11,13 @@ import { IconButton } from '../../components/ui/icon-button';
 import type { Item } from '../../drive/listing';
 import type { ShareLink } from '../../drive/shares';
 import { formatSize } from '../../drive/views';
+import { useDateTimePreferences } from '../../lib/date-time';
 import { useMailAccounts } from '../accounts-query';
 import { useMailSignatures, type MailSignature } from '../api';
+import { formatFollowUpTime } from '../follow-ups-times';
 import { undoAndReopen } from '../outbox/outbox';
 import { AttachButton, AttachmentChips, messageLimit, SizeWarning, useFileDrop, type PendingUpload } from './attachments';
-import { attachFromDrive, attachmentFromDraft, inlineImageFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite } from './drafts';
+import { attachFromDrive, attachmentFromDraft, inlineImageFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite, type MailFollowUpSpec } from './drafts';
 import { ComposeDriveActions } from './drive-attach';
 import { SaveConflict, SaveStatus, useAutosave, useDraft } from './autosave';
 import { ComposeEditor, SignatureMenu } from './editor';
@@ -60,9 +62,13 @@ import {
 } from './send-checks';
 import { SendChecksStrip } from './send-checks-strip';
 import { SendToast } from './send-toast';
-import { ScheduleMenu } from '../scheduled/schedule-menu';
+import {
+  evaluateSuggestedFollowUp,
+  SUGGEST_FOLLOW_UP_DEBOUNCE_MS,
+} from './follow-up-suggestion';
+import { ScheduleMenu, type FollowUpCustomPromptOptions } from '../scheduled/schedule-menu';
 import { scheduledKey } from '../scheduled/scheduled';
-import { userTimeZone } from '../time-presets';
+import { formatScheduledTime, userTimeZone } from '../time-presets';
 import {
   announceSent, openCompose, subscribeDiscardedDrafts, takeUndoRequest, useCompose,
   type ComposeSeed, type ComposeSession, type ReplyKind, type ReplyOrigin,
@@ -99,6 +105,7 @@ function initialFields(session: ComposeSession): ComposeFields {
     plainText: seed.plainText ?? null,
     bodyText: seed.bodyText ?? '',
     calendarInvite: initialInvite,
+    followUp: seed.followUp ? { ...seed.followUp } : null,
   };
 }
 
@@ -116,6 +123,23 @@ const replyTitles: Record<ReplyKind, string> = { reply: 'Reply', reply_all: 'Rep
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+}
+
+function formatArmedFollowUpLabel(
+  spec: MailFollowUpSpec,
+  zone: string,
+  dateTimePrefs: ReturnType<typeof useDateTimePreferences>,
+): string {
+  if (spec.preset === '2d') return 'Follow up in 2 days if no reply';
+  if (spec.preset === '3d') return 'Follow up in 3 days if no reply';
+  if (spec.preset === '1w') return 'Follow up in 1 week if no reply';
+  if (spec.remind_at) {
+    const parsed = new Date(spec.remind_at);
+    if (!Number.isNaN(parsed.getTime())) {
+      return `Follow up ${formatFollowUpTime(parsed, zone, dateTimePrefs)} if no reply`;
+    }
+  }
+  return 'Follow up if no reply';
 }
 
 type Status = { text: string; error?: boolean } | null;
@@ -154,6 +178,7 @@ export function ComposeSheet({
   const attachInputRef = useRef<HTMLInputElement>(null);
   const sendButtonRef = useRef<HTMLButtonElement>(null);
   const scheduleOpenMenuRef = useRef<(() => void) | null>(null);
+  const followUpCustomRef = useRef<((options?: FollowUpCustomPromptOptions) => void) | null>(null);
   const checkStripRef = useRef<HTMLDivElement>(null);
   const insertedShareURLsRef = useRef<Set<string>>(new Set());
   const titleID = useId();
@@ -221,6 +246,7 @@ export function ComposeSheet({
   );
   const zone = userTimeZone(prefs?.calendar_timezone);
   const timeFormat = prefs?.calendar_time_format;
+  const dateTimePrefs = useDateTimePreferences(userID);
   const maxFileBytes = capabilities?.limits.max_simple_upload_bytes ?? 0;
   // Set while the User is asked to confirm that plain text drops formatting.
   const [plainWarning, setPlainWarning] = useState<{ images: boolean } | null>(null);
@@ -593,14 +619,21 @@ export function ComposeSheet({
   }, [update]);
 
   const sendChecksEnabled = prefs?.mail_send_checks_enabled ?? true;
+  const suggestFollowUpEnabled = prefsSettled && (prefs?.mail_suggest_follow_up ?? true);
   const [dismissedChecks, setDismissedChecks] = useState<Set<string>>(() => getSessionDismissals(session.key));
   const dismissedChecksRef = useRef(dismissedChecks);
   dismissedChecksRef.current = dismissedChecks;
+  const suggestFollowUpDismissed = dismissedChecks.has('suggest_follow_up');
   const [pausedSend, setPausedSend] = useState<null | { kind: 'send' } | { kind: 'schedule'; deliverAt: Date }>(null);
   const pausedSendRef = useRef(pausedSend);
   pausedSendRef.current = pausedSend;
   const [pauseFocusTick, setPauseFocusTick] = useState(0);
   const [debouncedBody, setDebouncedBody] = useState(() => ({
+    plain,
+    bodyHTML: fields.bodyHTML,
+    bodyText: fields.bodyText,
+  }));
+  const [debouncedFollowUpBody, setDebouncedFollowUpBody] = useState(() => ({
     plain,
     bodyHTML: fields.bodyHTML,
     bodyText: fields.bodyText,
@@ -616,6 +649,38 @@ export function ComposeSheet({
     }, SEND_CHECKS_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [sendChecksEnabled, plain, fields.bodyHTML, fields.bodyText]);
+
+  useEffect(() => {
+    if (!suggestFollowUpEnabled || fields.followUp !== null || suggestFollowUpDismissed) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedFollowUpBody({ plain, bodyHTML: fields.bodyHTML, bodyText: fields.bodyText });
+    }, SUGGEST_FOLLOW_UP_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [suggestFollowUpEnabled, fields.followUp, suggestFollowUpDismissed, plain, fields.bodyHTML, fields.bodyText]);
+
+  const suggestedFollowUp = useMemo(
+    () =>
+      evaluateSuggestedFollowUp({
+        enabled: suggestFollowUpEnabled,
+        armed: fields.followUp !== null,
+        dismissed: suggestFollowUpDismissed,
+        plain: debouncedFollowUpBody.plain,
+        bodyHTML: debouncedFollowUpBody.bodyHTML,
+        bodyText: debouncedFollowUpBody.bodyText,
+        zone,
+      }),
+    [
+      debouncedFollowUpBody.bodyHTML,
+      debouncedFollowUpBody.bodyText,
+      debouncedFollowUpBody.plain,
+      fields.followUp,
+      suggestFollowUpDismissed,
+      suggestFollowUpEnabled,
+      zone,
+    ],
+  );
 
   const draftEditResetInitialized = useRef(false);
   useEffect(() => {
@@ -638,6 +703,7 @@ export function ComposeSheet({
     fields.inlineImages,
     fields.plainText,
     fields.calendarInvite,
+    fields.followUp,
     uploads.length,
   ]);
 
@@ -850,9 +916,17 @@ export function ComposeSheet({
     }
   }, [pausedSend, visibleSendChecks.length]);
 
-  const send = useCallback(async (deliverAt?: Date, bypassChecks = false) => {
+  const send = useCallback(async (
+    deliverAt?: Date,
+    bypassChecks = false,
+    followUpOverride?: MailFollowUpSpec | null,
+  ) => {
     if (sendingNow.current || draft.state.kind === 'conflict') return;
-    const message = latest.current;
+    const rawMessage = latest.current;
+    const effectiveFollowUp = followUpOverride !== undefined ? followUpOverride : rawMessage.followUp;
+    const message: ComposeFields = followUpOverride !== undefined
+      ? { ...rawMessage, followUp: followUpOverride }
+      : rawMessage;
     const recipients = [...message.to, ...message.cc, ...message.bcc];
     const invalid = recipients.find((entry) => !isValidRecipient(entry));
     if (!account) {
@@ -876,6 +950,41 @@ export function ComposeSheet({
       if (inviteError) return setStatus({ text: inviteError, error: true });
     } else if (recipients.length === 0) {
       return setStatus({ text: 'Add at least one recipient.', error: true });
+    }
+    if (effectiveFollowUp?.remind_at) {
+      const remindMs = Date.parse(effectiveFollowUp.remind_at);
+      if (deliverAt && (!Number.isFinite(remindMs) || remindMs <= deliverAt.getTime())) {
+        const scheduledLabel = formatScheduledTime(deliverAt, zone, dateTimePrefs);
+        const reason = `Your follow-up reminder is before the scheduled send time (${scheduledLabel}). Pick a later follow-up time or clear it to schedule.`;
+        if (followUpCustomRef.current) {
+          followUpCustomRef.current({
+            minAfter: deliverAt,
+            reason,
+            onConfirm: (nextSpec) => {
+              update({ followUp: nextSpec });
+              void send(deliverAt, bypassChecks, nextSpec);
+            },
+          });
+        } else {
+          setStatus({ text: reason, error: true });
+        }
+        return;
+      }
+      if (!deliverAt && (!Number.isFinite(remindMs) || remindMs <= Date.now())) {
+        const reason = 'Your follow-up reminder time has already passed. Pick a future follow-up time or clear it to send.';
+        if (followUpCustomRef.current) {
+          followUpCustomRef.current({
+            reason,
+            onConfirm: (nextSpec) => {
+              update({ followUp: nextSpec });
+              void send(undefined, bypassChecks, nextSpec);
+            },
+          });
+        } else {
+          setStatus({ text: reason, error: true });
+        }
+        return;
+      }
     }
     if (!bypassChecks && sendChecksEnabled) {
       const phase = deliverAt ? 'schedule' : 'send';
@@ -997,7 +1106,7 @@ export function ComposeSheet({
       sendingNow.current = false;
       if (!docked) setBusy(false);
     }
-  }, [account, accountNote, calendarsState, done, draft, localWritableCalendars, mode, ownIdentitiesList, ownName, queryClient, readCachedSuggestionsForText, sendChecksEnabled, session, setSending, userID, zone]);
+  }, [account, accountNote, calendarsState, dateTimePrefs, done, draft, localWritableCalendars, mode, ownIdentitiesList, ownName, queryClient, readCachedSuggestionsForText, sendChecksEnabled, session, setSending, update, userID, zone]);
 
   const handlePrimarySubmit = useCallback(() => {
     const paused = pausedSendRef.current;
@@ -1608,6 +1717,66 @@ export function ComposeSheet({
         onPickAnotherTime={handleCheckPickAnotherTime}
         onDismiss={handleCheckDismiss}
       />
+      {fields.followUp ? (
+        <div className="compose-follow-up-bar" data-testid="compose-follow-up-bar">
+          <span className="compose-follow-up-pill" data-testid="compose-follow-up-pill">
+            <button
+              type="button"
+              className="compose-follow-up-pill-trigger"
+              disabled={busy}
+              onClick={() => scheduleOpenMenuRef.current?.()}
+            >
+              <Clock size={13} aria-hidden="true" />
+              <span>{formatArmedFollowUpLabel(fields.followUp, zone, dateTimePrefs)}</span>
+            </button>
+            <button
+              type="button"
+              className="compose-follow-up-pill-remove"
+              data-testid="compose-follow-up-remove"
+              aria-label="Remove follow-up reminder"
+              title="Remove follow-up reminder"
+              disabled={busy}
+              onClick={() => update({ followUp: null })}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </span>
+        </div>
+      ) : suggestedFollowUp ? (
+        <div
+          className="compose-follow-up-suggestion"
+          role="status"
+          data-testid="compose-follow-up-suggestion"
+          data-suggestion-kind={suggestedFollowUp.kind}
+        >
+          <Clock size={13} aria-hidden="true" className="compose-follow-up-suggestion-icon" />
+          <span className="compose-follow-up-suggestion-text">
+            Follow up {formatFollowUpTime(suggestedFollowUp.remindAt, zone, dateTimePrefs)} if no reply?
+          </span>
+          <div className="compose-follow-up-suggestion-actions">
+            <button
+              type="button"
+              className="secondary-button compose-follow-up-suggestion-set"
+              data-testid="compose-follow-up-suggestion-set"
+              disabled={busy}
+              onClick={() => update({ followUp: { remind_at: suggestedFollowUp.remindAt.toISOString() } })}
+            >
+              Set
+            </button>
+            <button
+              type="button"
+              className="icon-button compose-follow-up-suggestion-dismiss"
+              data-testid="compose-follow-up-suggestion-dismiss"
+              aria-label="Dismiss follow-up suggestion"
+              title="Dismiss"
+              disabled={busy}
+              onClick={() => setDismissedChecks(recordSessionDismissal(session.key, 'suggest_follow_up'))}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
       <footer className="compose-footer">
         <div className="compose-send-split">
           <button
@@ -1624,9 +1793,12 @@ export function ComposeSheet({
           <ScheduleMenu
             variant="split"
             zone={zone}
+            followUp={fields.followUp}
             disabled={!account || busy || draft.state.kind === 'conflict'}
             openMenuRef={scheduleOpenMenuRef}
+            openFollowUpCustomRef={followUpCustomRef}
             onSchedule={schedule}
+            onFollowUpChange={(next) => update({ followUp: next })}
           />
         </div>
         <div className="compose-attach-actions">

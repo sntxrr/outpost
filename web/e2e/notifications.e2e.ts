@@ -509,7 +509,7 @@ test('configures Workspace-wide Badge style and Tasks desktop notifications with
   const badgeRadios = badgesSection.getByRole('radio');
   await expect(badgeRadios).toHaveCount(3);
   expect(await badgesSection.locator('.badge-style-choice > span').allTextContents()).toEqual(['Dot', 'Count', 'Off']);
-  await expect(badgesSection).toContainText('Applies to Mail and Tasks in the navigation rail and the Workbench button.');
+  await expect(badgesSection).toContainText('Applies to Mail and Tasks in the navigation rail, Mail Views and Follow-ups, and the Workbench button.');
 
   // No duplicate per-app badge radio groups in Mail or Tasks sections.
   await expect(tasksSection.getByRole('radio')).toHaveCount(0);

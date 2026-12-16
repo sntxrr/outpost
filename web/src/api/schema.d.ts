@@ -11511,6 +11511,7 @@ export interface components {
             /** @enum {string} */
             mail_density?: "compact" | "comfortable";
             mail_desktop_notifications?: boolean;
+            mail_followup_desktop_notifications?: boolean;
             /** @description Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views. */
             mail_hidden_views?: string[];
             /** @enum {string} */
@@ -11527,6 +11528,7 @@ export interface components {
             mail_send_checks_enabled?: boolean;
             /** @description Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes. */
             mail_startup_account_id?: string;
+            mail_suggest_follow_up?: boolean;
             mail_tab_title_count?: boolean;
             /**
              * Format: int64
@@ -11643,6 +11645,8 @@ export interface components {
             mail_density: "compact" | "comfortable";
             /** @description Allow desktop Email notifications while an Outpost tab is open and browser permission is granted. */
             mail_desktop_notifications: boolean;
+            /** @description Allow desktop notifications when a Mail Follow-up Reminder becomes due. */
+            mail_followup_desktop_notifications: boolean;
             /** @description Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases). */
             mail_hidden_views: string[];
             /**
@@ -11672,6 +11676,8 @@ export interface components {
             mail_send_checks_enabled: boolean;
             /** @description Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes. */
             mail_startup_account_id?: string;
+            /** @description Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask. */
+            mail_suggest_follow_up: boolean;
             /** @description Show the Unified Inbox unread count in the browser tab title. */
             mail_tab_title_count: boolean;
             /**
@@ -11969,15 +11975,15 @@ export interface components {
         PushNotificationDetail: {
             body: string;
             id: string;
-            /** @description True when the underlying mail, event reminder, or task reminder has already been read, moved out of Inbox, completed, archived, or cleared. */
+            /** @description True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared. */
             resolved?: boolean;
             /** @description Stable notification tag for deduplication. */
             tag: string;
-            /** @description Conversation/message ID, event ID, or task ID opened on click. */
+            /** @description Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click. */
             target_id: string;
             title: string;
             /** @enum {string} */
-            type: "mail" | "calendar_reminder" | "task_reminder";
+            type: "mail" | "mail_followup" | "calendar_reminder" | "task_reminder";
             /** @description App-relative URL to open or focus when the notification is clicked. */
             url: string;
             /** @description Authenticated User identifier owning this notification. */
@@ -46072,13 +46078,13 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Optional event type hint from the push payload. */
-                type?: "mail" | "calendar_reminder" | "task_reminder";
+                type?: "mail" | "mail_followup" | "calendar_reminder" | "task_reminder";
                 /** @description Optional recurrence identifier for recurring Calendar reminders. */
                 occurrence?: string;
             };
             header?: never;
             path: {
-                /** @description Opaque Outpost resource ID from the push payload (msg_..., evt_..., or tsk_...). */
+                /** @description Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...). */
                 id: string;
             };
             cookie?: never;

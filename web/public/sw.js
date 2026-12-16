@@ -34,7 +34,12 @@ async function handlePush(event) {
     }
   }
 
-  const type = payload && (payload.type === 'mail' || payload.type === 'calendar_reminder' || payload.type === 'task_reminder')
+  const type = payload && (
+    payload.type === 'mail'
+    || payload.type === 'mail_followup'
+    || payload.type === 'calendar_reminder'
+    || payload.type === 'task_reminder'
+  )
     ? payload.type
     : '';
   const id = payload && typeof payload.id === 'string' ? payload.id.trim() : '';
@@ -44,12 +49,16 @@ async function handlePush(event) {
     ? 'Calendar reminder'
     : type === 'task_reminder'
       ? 'Task reminder'
-      : 'New mail';
+      : type === 'mail_followup'
+        ? 'Follow-up reminder'
+        : 'New mail';
   const genericAppPath = type === 'calendar_reminder'
     ? '/calendar'
     : type === 'task_reminder'
       ? '/tasks'
-      : '/mail';
+      : type === 'mail_followup'
+        ? '/mail?view=follow_ups'
+        : '/mail';
 
   if (!id || !RESOURCE_ID_PATTERN.test(id)) {
     await self.registration.showNotification(genericTitle, {
@@ -145,14 +154,19 @@ async function handlePush(event) {
 
 async function hasFocusedClientOnTarget(detail, occurrence) {
   const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  if (detail.type === 'mail' || detail.type === 'calendar_reminder' || detail.type === 'task_reminder') {
+  if (
+    detail.type === 'mail'
+    || detail.type === 'mail_followup'
+    || detail.type === 'calendar_reminder'
+    || detail.type === 'task_reminder'
+  ) {
     const focused = windows.filter((client) => isFocusedSameOriginClient(client));
     if (focused.length === 0) {
       return false;
     }
     const checks = await Promise.all(focused.map(async (client) => {
       const reply = await askClientIfTargetOpen(client, detail, occurrence);
-      if (detail.type === 'mail') {
+      if (detail.type === 'mail' || detail.type === 'mail_followup') {
         if (reply !== null) return reply;
         return isFocusedOnTarget(client, detail, occurrence);
       }
@@ -221,7 +235,7 @@ function isFocusedOnTarget(client, detail, occurrence) {
   }
   if (clientURL.origin !== self.location.origin) return false;
 
-  if (detail.type === 'mail') {
+  if (detail.type === 'mail' || detail.type === 'mail_followup') {
     if (clientURL.pathname !== '/mail' && !clientURL.pathname.startsWith('/mail/')) {
       return false;
     }

@@ -574,6 +574,57 @@ function SendChecksSetting({ userID }: { userID: string }) {
   );
 }
 
+/** Suggest follow-up reminders toggle for User Settings → Mail → Reading & sending. */
+function SuggestFollowUpSetting({ userID }: { userID: string }) {
+  const queryClient = useQueryClient();
+  const options = preferencesQuery(userID);
+  const { data: prefs } = useQuery(options);
+  const marks = useSavedMarks();
+  const [draft, setDraft] = useState<boolean | null>(null);
+  const change = useMutation({
+    scope: { id: `settings:mail-suggest-follow-up:${userID}` },
+    mutationFn: async (enabled: boolean) => {
+      const current = queryClient.getQueryData(options.queryKey) ?? prefs;
+      if (!current) return;
+      await savePreferences(
+        queryClient,
+        userID,
+        await apiClient.PATCH('/api/v1/me/preferences', {
+          params: { header: { 'If-Match': current.etag } },
+          body: { mail_suggest_follow_up: enabled },
+        }),
+        'Preferences changed in another session. Try again.',
+      );
+    },
+    onSuccess: () => marks.saved('mail_suggest_follow_up'),
+  });
+
+  const checked = draft ?? prefs?.mail_suggest_follow_up ?? true;
+  const toggle = (next: boolean) => {
+    setDraft(next);
+    change.mutate(next, { onSettled: () => setDraft(null) });
+  };
+
+  return (
+    <div className="border-t border-[var(--border-hairline)] py-3" data-testid="mail-suggest-follow-up-setting">
+      <SwitchRow
+        label="Suggest follow-up reminders"
+        description="Suggest a follow-up reminder in Compose when your message includes a concrete deadline or explicit reply ask. Runs locally in your browser."
+        checked={checked}
+        disabled={!prefs}
+        busy={change.isPending}
+        saved={marks.count('mail_suggest_follow_up')}
+        onChange={toggle}
+      />
+      {change.error && (
+        <p role="alert" className="inline-error mt-1">
+          {change.error.message}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function MailSettings({ userID }: { userID: string }) {
   const accountsQuery = useMailAccounts(userID);
   const providersQuery = useMailProviders();
@@ -655,6 +706,7 @@ export function MailSettings({ userID }: { userID: string }) {
         <div id="row-density"><MailDensitySetting userID={userID} /></div>
         <div id="undo-send"><UndoSendSetting userID={userID} /></div>
         <div id="mail-send-checks"><SendChecksSetting userID={userID} /></div>
+        <div id="mail-suggest-follow-up"><SuggestFollowUpSetting userID={userID} /></div>
         <div id="mark-read-on-filing"><MarkReadOnFilingSetting userID={userID} /></div>
       </section>
 

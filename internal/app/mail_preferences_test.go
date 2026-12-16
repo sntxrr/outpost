@@ -42,6 +42,9 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		if !prefs.MailSendChecksEnabled {
 			t.Errorf("MailSendChecksEnabled = false, want true")
 		}
+		if !prefs.MailSuggestFollowUp {
+			t.Errorf("MailSuggestFollowUp = false, want true")
+		}
 		if prefs.BadgeMode != "dot" {
 			t.Errorf("BadgeMode = %q, want dot", prefs.BadgeMode)
 		}
@@ -56,6 +59,9 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		}
 		if prefs.MailDesktopNotifications {
 			t.Errorf("MailDesktopNotifications = true, want false")
+		}
+		if prefs.MailFollowUpDesktopNotifications {
+			t.Errorf("MailFollowUpDesktopNotifications = true, want false")
 		}
 		if prefs.CalendarDefaultID != "" {
 			t.Errorf("CalendarDefaultID = %q, want empty", prefs.CalendarDefaultID)
@@ -103,11 +109,13 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		"mail_conversation_grouping": false,
 		"mail_mark_read_delay":       "immediate",
 		"mail_undo_send_seconds":     0,
-		"mail_inline_image_size":     "small",
-		"mail_send_checks_enabled":   false,
-		"mail_badge_mode":            "count",
-		"mail_tab_title_count":       true,
-		"mail_desktop_notifications": true,
+		"mail_inline_image_size":              "small",
+		"mail_send_checks_enabled":            false,
+		"mail_suggest_follow_up":              false,
+		"mail_badge_mode":                     "count",
+		"mail_tab_title_count":                true,
+		"mail_desktop_notifications":          true,
+		"mail_followup_desktop_notifications": true,
 		"calendar_default_id":        cal.ID,
 		"mail_invite_calendar_id":    cal.ID,
 		"mail_startup_account_id":    acct.ID,
@@ -123,11 +131,13 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		updated.MailUndoSendSeconds != 0 ||
 		updated.MailInlineImageSize != "small" ||
 		updated.MailSendChecksEnabled ||
+		updated.MailSuggestFollowUp ||
 		updated.BadgeMode != "count" ||
 		updated.MailBadgeMode != "count" ||
 		updated.TasksBadgeMode != "count" ||
 		!updated.MailTabTitleCount ||
 		!updated.MailDesktopNotifications ||
+		!updated.MailFollowUpDesktopNotifications ||
 		updated.CalendarDefaultID != cal.ID ||
 		updated.MailInviteCalendarID != cal.ID ||
 		updated.MailStartupAccountID != acct.ID ||

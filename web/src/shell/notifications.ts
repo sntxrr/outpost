@@ -9,7 +9,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useInstanceUsage, warningCounts } from '../admin/storage-queries';
 import { apiClient } from '../api/client';
-import { instanceQuery, useCapabilities } from '../api/queries';
+import { instanceQuery, preferencesQuery, useCapabilities } from '../api/queries';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import {
@@ -24,6 +24,7 @@ import {
   type TaskReminderEntry,
 } from '../tasks/reminder-toasts';
 import { mailAccountsKey, type MailAccount } from '../mail/accounts-query';
+import { useMailFollowUps, type MailFollowUp } from '../mail/follow-ups-api';
 import { useOutbox, type OutboxEntry } from '../mail/outbox/outbox-query';
 import { useMailRuleRuns, type MailRuleRun } from '../mail/rule-runs-query';
 import {
@@ -33,7 +34,7 @@ import {
   upsertNotificationDismissals,
   type NotificationDismissalInput,
 } from '../notifications/dismissals';
-import { calendarNotificationTag, taskNotificationTag } from '../notifications/web-push';
+import { calendarNotificationTag, mailFollowUpNotificationTag, taskNotificationTag } from '../notifications/web-push';
 import { reconnectHash } from '../settings/mail-reconnect-hash';
 import { useStorageUsage } from '../settings/storage-queries';
 import { syncConnectionsKey, syncConnectionStatus } from '../settings/sync-queries';
@@ -46,7 +47,7 @@ export type NotificationGroupId = 'mail' | 'calendar' | 'tasks' | 'sync' | 'stor
 export type NotificationTone = 'info' | 'warn' | 'error';
 
 export type NotificationDestination =
-  | { to: '/mail'; search: { view?: 'outbox'; folder?: string } }
+  | { to: '/mail'; search: { view?: 'outbox' | 'follow_ups'; message?: string; folder?: string } }
   | { to: '/calendar'; search: { date: string; view: 'agenda'; event: string; occurrence?: string } }
   | { to: '/tasks/$taskRef'; params: { taskRef: string } }
   | { to: '/settings/mail'; hash?: string }
@@ -162,6 +163,44 @@ export function buildMailApprovalNotifications(entries?: readonly OutboxEntry[])
       actionLabel: 'Review in Outbox',
       destination: { to: '/mail', search: { view: 'outbox' } },
       testID: `notification-mail-approval-${entry.id}`,
+    });
+  }
+  return items;
+}
+
+export function buildMailFollowUpNotifications(
+  dueItems?: readonly MailFollowUp[],
+  grouping = true,
+): NotificationItem[] {
+  if (!dueItems?.length) return [];
+  const items: NotificationItem[] = [];
+  for (const item of dueItems) {
+    if (item.status !== 'due') continue;
+    const recipients = (item.to ?? [])
+      .map((person) => person.name?.trim() || person.address?.trim() || '')
+      .filter(Boolean);
+    const recipientSummary = recipients.length === 0
+      ? ''
+      : recipients.length === 1
+        ? recipients[0]!
+        : `${recipients[0]} +${recipients.length - 1} more`;
+    const targetID = grouping && item.thread_id
+      ? item.thread_id
+      : item.sent_message_id || item.thread_id || undefined;
+    items.push({
+      id: `mail-follow-up:${item.id}`,
+      revision: `${item.remind_at}:${item.status}`,
+      group: 'mail',
+      tone: 'info',
+      title: item.subject?.trim() || '(no subject)',
+      detail: recipientSummary ? `Follow-up due · No reply from ${recipientSummary}` : 'Follow-up due · No reply yet',
+      actionLabel: 'Open follow-up',
+      destination: {
+        to: '/mail',
+        search: targetID ? { view: 'follow_ups', message: targetID } : { view: 'follow_ups' },
+      },
+      testID: `notification-mail-follow-up-${item.id}`,
+      notificationTag: mailFollowUpNotificationTag(item.id) ?? undefined,
     });
   }
   return items;
@@ -577,12 +616,15 @@ function useOptionalSyncConnections(userID: string, enabled: boolean) {
 export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const queryClient = useQueryClient();
   const { data: capabilities } = useCapabilities(userID);
+  const { data: prefs } = useQuery(preferencesQuery(userID));
   const instance = useQuery({ ...instanceQuery, enabled: isAdmin });
   const workspaceStorage = useStorageUsage(userID);
   const adminStorage = useInstanceUsage(userID, isAdmin);
   const mailAccounts = useOptionalMailAccounts(userID, Boolean(capabilities?.features.mail));
   const mailOutbox = useOutbox(userID, Boolean(capabilities?.features.mail));
+  const mailFollowUps = useMailFollowUps(userID, Boolean(capabilities?.features.mail));
   const mailRuleRuns = useMailRuleRuns(userID, Boolean(capabilities?.features.mail));
+  const mailGrouping = prefs?.mail_conversation_grouping ?? true;
   const syncConnections = useOptionalSyncConnections(
     userID,
     Boolean(capabilities?.features.calendar || capabilities?.features.contacts),
@@ -604,6 +646,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
 
   const allItems = useMemo(() => [
     ...buildMailApprovalNotifications(mailOutbox.data),
+    ...buildMailFollowUpNotifications(mailFollowUps.data?.due, mailGrouping),
     ...buildMailRuleRunNotifications(mailRuleRuns.data),
     ...buildCalendarReminderNotifications(calendarReminders),
     ...buildTaskReminderNotifications(taskReminders),
@@ -615,6 +658,8 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     ...(isAdmin ? buildAdminSystemNotifications(instance.data) : []),
   ], [
     mailOutbox.data,
+    mailFollowUps.data?.due,
+    mailGrouping,
     mailRuleRuns.data,
     calendarReminders,
     taskReminders,
@@ -634,6 +679,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     if (isAdmin && instance.isSuccess) prefixes.push('admin:insecure-http');
     if (mailAccounts.isSuccess) prefixes.push('mail:');
     if (mailOutbox.isSuccess) prefixes.push('mail-approval:');
+    if (mailFollowUps.isSuccess) prefixes.push('mail-follow-up:');
     if (mailRuleRuns.isSuccess) prefixes.push('mail-rule-run:');
     if (syncConnections.isSuccess) prefixes.push('sync:');
     return prefixes;
@@ -645,6 +691,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     instance.isSuccess,
     mailAccounts.isSuccess,
     mailOutbox.isSuccess,
+    mailFollowUps.isSuccess,
     mailRuleRuns.isSuccess,
     syncConnections.isSuccess,
   ]);

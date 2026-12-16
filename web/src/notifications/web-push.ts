@@ -35,6 +35,12 @@ export function mailNotificationTag(messageID: string | null | undefined): strin
   return id ? `outpost-mail-${id}` : null;
 }
 
+/** Builds the service worker notification tag matching `/api/v1/push/notifications/{id}` for a Mail Follow-up Reminder. */
+export function mailFollowUpNotificationTag(followUpID: string | null | undefined): string | null {
+  const id = followUpID?.trim();
+  return id ? `outpost-mail-followup-${id}` : null;
+}
+
 /** Builds the service worker notification tag matching `/api/v1/push/notifications/{id}` for a Task. */
 export function taskNotificationTag(taskID: string | null | undefined): string | null {
   const id = taskID?.trim();
@@ -319,7 +325,7 @@ export async function sweepStaleOSNotifications({
   if (byTag.size === 0) return;
 
   const allowKind = (k: OSSweepKind) => !kinds || kinds.includes(k);
-  const checks = new Map<string, { type: 'mail' | 'calendar_reminder' | 'task_reminder'; id: string; occurrence?: string; tags: string[] }>();
+  const checks = new Map<string, { type: 'mail' | 'mail_followup' | 'calendar_reminder' | 'task_reminder'; id: string; occurrence?: string; tags: string[] }>();
 
   for (const tag of byTag.keys()) {
     const parsed = parseOSNotificationTag(tag);
@@ -329,6 +335,11 @@ export async function sweepStaleOSNotifications({
       const existing = checks.get(key);
       if (existing) existing.tags.push(tag);
       else checks.set(key, { type: 'mail', id: parsed.id, tags: [tag] });
+    } else if (parsed.kind === 'mail_followup' && allowKind('mail')) {
+      const key = `mail_followup:${parsed.id}`;
+      const existing = checks.get(key);
+      if (existing) existing.tags.push(tag);
+      else checks.set(key, { type: 'mail_followup', id: parsed.id, tags: [tag] });
     } else if (parsed.kind === 'task' && allowKind('task')) {
       const key = `task_reminder:${parsed.id}`;
       const existing = checks.get(key);

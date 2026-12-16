@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tansta
 import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
+import { closeNotificationsByTags, mailFollowUpNotificationTag } from '../notifications/web-push';
 import { mailMessageDetailPrefixKey } from './unsubscribe-api';
 
 export type MailFollowUp = components['schemas']['MailFollowUpResource'];
@@ -147,7 +148,10 @@ export function useRescheduleMailFollowUp(userID: string) {
   return useMutation({
     mutationFn: ({ followUpID, remindAt }: { followUpID: string; remindAt: Date }) =>
       rescheduleMailFollowUp(followUpID, remindAt),
-    onSuccess: () => invalidateFollowUpQueries(queryClient, userID),
+    onSuccess: (_data, { followUpID }) => {
+      invalidateFollowUpQueries(queryClient, userID);
+      void closeNotificationsByTags([mailFollowUpNotificationTag(followUpID)], userID);
+    },
   });
 }
 
@@ -155,7 +159,10 @@ export function useCompleteMailFollowUp(userID: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (followUpID: string) => completeMailFollowUp(followUpID),
-    onSuccess: () => invalidateFollowUpQueries(queryClient, userID),
+    onSuccess: (_data, followUpID) => {
+      invalidateFollowUpQueries(queryClient, userID);
+      void closeNotificationsByTags([mailFollowUpNotificationTag(followUpID)], userID);
+    },
   });
 }
 
@@ -163,7 +170,10 @@ export function useCancelMailFollowUp(userID: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (followUpID: string) => cancelMailFollowUp(followUpID),
-    onSuccess: () => invalidateFollowUpQueries(queryClient, userID),
+    onSuccess: (_data, followUpID) => {
+      invalidateFollowUpQueries(queryClient, userID);
+      void closeNotificationsByTags([mailFollowUpNotificationTag(followUpID)], userID);
+    },
   });
 }
 

@@ -57,6 +57,37 @@
     color: var(--text-muted);
   }
 
+  .mail-schedule-sep {
+    margin: 0.25rem 0.375rem;
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mail-schedule-item-active {
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+
+  .mail-schedule-item-danger {
+    color: var(--status-err);
+  }
+
+  .mail-schedule-reason {
+    margin: 0;
+    padding: 0.5rem 0.625rem;
+    border-radius: 0.375rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+
+  :root[data-surface="flat"] .mail-schedule-reason {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+  }
+
   .mail-schedule-item {
     @apply flex w-full items-baseline justify-between gap-4 rounded px-2.5 py-1.5 text-left text-sm;
     color: var(--text-primary);

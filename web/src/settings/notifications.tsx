@@ -214,7 +214,7 @@ function BadgeSettings({ userID }: { userID: string }) {
               </label>
             ))}
           </div>
-          <p id={badgeHelp} className="muted">Applies to Mail and Tasks in the navigation rail and the Workbench button.</p>
+          <p id={badgeHelp} className="muted">Applies to Mail and Tasks in the navigation rail, Mail Views and Follow-ups, and the Workbench button.</p>
         </fieldset>
       )}
       {change.error && <p role="alert">{change.error.message}</p>}
@@ -234,6 +234,7 @@ function MailNotificationSettings({ userID, notifPermission }: { userID: string;
   };
   const titleCount = draft?.mail_tab_title_count ?? prefs?.mail_tab_title_count;
   const desktop = draft?.mail_desktop_notifications ?? prefs?.mail_desktop_notifications;
+  const followUpDesktop = draft?.mail_followup_desktop_notifications ?? prefs?.mail_followup_desktop_notifications;
   return (
     <section id="mail-notifications" className="settings-group notification-settings mail-notification-settings" aria-labelledby="mail-notifications-title">
       <h2 id="mail-notifications-title">Mail</h2>
@@ -245,6 +246,15 @@ function MailNotificationSettings({ userID, notifPermission }: { userID: string;
           enabled={desktop === true} notifPermission={notifPermission} pending={change.isPending}
           saved={marks.count('mail_desktop_notifications')}
           save={(on) => save({ mail_desktop_notifications: on })} />
+        <div id="mail-followup-notifications" data-testid="mail-followup-notifications-setting">
+          <DesktopNotificationSwitch label="Follow-up reminders"
+            description={notifPermission.webPushEnabled
+              ? 'Show a desktop notification when a Mail follow-up reminder becomes due, even when no Outpost tab is open.'
+              : 'Show a desktop notification when a Mail follow-up reminder becomes due while an Outpost tab is open.'}
+            enabled={followUpDesktop === true} notifPermission={notifPermission} pending={change.isPending}
+            saved={marks.count('mail_followup_desktop_notifications')}
+            save={(on) => save({ mail_followup_desktop_notifications: on })} />
+        </div>
         <SwitchRow label="Unread count in the tab title"
           description="The browser tab reads “(3) Mail | Outpost” while you have unread mail."
           checked={titleCount === true} busy={change.isPending} saved={marks.count('mail_tab_title_count')}
