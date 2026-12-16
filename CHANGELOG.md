@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.0.2-rc.4
+
+Fourth release candidate for v1.0.2. Narrows **Mail Views** to Inbox mail
+(plus a Rule-backed View's destination folder), so views and their unread
+counts track the mail you have not dealt with yet, and fixes cross-tab
+preference sync and a Workbench Tasks filter flicker. No database migrations
+since rc.3. See the [v1.0.2-rc.4 release notes](docs/releases/v1.0.2-rc.4.md)
+for full details and upgrade steps.
+
+- **Inbox-only Mail Views (#963, PR #964):** built-in views (VIP, Invites,
+  Notifications, Newsletters, Purchases) show Inbox mail only; Rule-backed
+  Views show Inbox plus the folder their rule moves mail into (`Archive` for an
+  Archive rule); unread counts and badges follow the same scope; archiving
+  removes mail from views and moving it back to Inbox restores it with manual
+  overrides kept; **Move to Inbox** removed from built-in view rows;
+  out-of-scope manual overrides refused with a clear message; and rule action
+  edits update views live on every device.
+- **Preferences cross-tab sync (#927, PR #961):** sequence-gated catch-up and
+  in-flight fetch cancellation so appearance and preference changes reach
+  newly opened tabs, with an `X-Outpost-Latest-Seq` header on preference reads
+  and saves.
+- **Workbench Tasks filter (#939, PR #962):** fixes a checkbox flicker in the
+  Tasks filter popover right after saving.
+
 ## v1.0.2-rc.3
 
 Third release candidate for v1.0.2. Adds the **Mail Client Upgrades** release
