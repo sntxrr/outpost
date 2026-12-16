@@ -53,6 +53,7 @@ import {
   resetWorkbenchFilterStoreForTests,
   resolveSelectedColumnIDs,
   resolveWorkbenchFilterState,
+  subscribeWorkbenchFilterQueue,
   toggleColumnFilter,
   toggleTagFilter,
   type Preferences,
@@ -792,6 +793,98 @@ describe('workbench tasks filter & grouping', () => {
     expect(onError).toHaveBeenCalledWith('Task filters changed in another session. Try again.');
     expect(getWorkbenchFilterQueueSnapshot(userID).pending).toEqual({});
     expect(queryClient.getQueryData<Preferences>(queryKey)?.workbench_task_scope).toBe('columns');
+  });
+
+  it('updates cached preferences before clearing pending overrides so subscribers never see stale filter state', async () => {
+    const userID = 'usr_flicker';
+    const queryClient = new QueryClient();
+    const { queryKey } = preferencesQuery(userID);
+    queryClient.setQueryData(queryKey, makePrefs({ etag: '"prefs-v1"', workbench_task_columns: [] }));
+
+    let patched = false;
+    let blockedPostPatchCancel = false;
+    let markPostPatchCancelStarted!: () => void;
+    const postPatchCancelStarted = new Promise<void>((resolve) => {
+      markPostPatchCancelStarted = resolve;
+    });
+    let releasePostPatchCancel!: () => void;
+
+    const origCancel = queryClient.cancelQueries.bind(queryClient);
+    vi.spyOn(queryClient, 'cancelQueries').mockImplementation((...args) => {
+      if (patched && !blockedPostPatchCancel) {
+        blockedPostPatchCancel = true;
+        markPostPatchCancelStarted();
+        return new Promise<void>((resolve) => {
+          releasePostPatchCancel = () => {
+            void origCancel(...args).then(resolve);
+          };
+        });
+      }
+      return origCancel(...args);
+    });
+
+    const options = createWorkbenchFilterMutationOptions(queryClient, userID, {
+      patchPreferences: async ({ body }) => {
+        patched = true;
+        return {
+          response: new Response(null, { status: 200 }),
+          data: makePrefs({
+            etag: '"prefs-v2"',
+            workbench_task_columns: body.workbench_task_columns ?? [],
+          }),
+        };
+      },
+    });
+
+    const observedColumns: string[][] = [];
+    const unsubscribe = subscribeWorkbenchFilterQueue(userID, () => {
+      const resolved = resolveWorkbenchFilterState(
+        queryClient.getQueryData<Preferences>(queryKey),
+        getWorkbenchFilterQueueSnapshot(userID).pending,
+      );
+      observedColumns.push(resolved.columns);
+    });
+
+    try {
+      queueWorkbenchFilterPatch(
+        queryClient,
+        userID,
+        { workbench_task_columns: ['col_inbox', 'col_todo'] },
+        () => {},
+      );
+      const mutationPromise = options.mutationFn!(undefined as never, {} as never);
+
+      await postPatchCancelStarted;
+
+      // While post-PATCH cancelQueries is still pending, effective filter state must not flicker back to [].
+      expect(
+        resolveWorkbenchFilterState(
+          queryClient.getQueryData<Preferences>(queryKey),
+          getWorkbenchFilterQueueSnapshot(userID).pending,
+        ).columns,
+      ).toEqual(['col_inbox', 'col_todo']);
+
+      // A newer tag selection made while cancelQueries is pending must also survive cache reconciliation.
+      queueWorkbenchFilterPatch(
+        queryClient,
+        userID,
+        { workbench_task_tags: ['work'] },
+        () => {},
+      );
+
+      releasePostPatchCancel();
+      await mutationPromise;
+
+      expect(observedColumns).not.toContainEqual([]);
+      expect(getWorkbenchFilterQueueSnapshot(userID).pending).toEqual({ workbench_task_tags: ['work'] });
+      expect(queryClient.getQueryData<Preferences>(queryKey)).toMatchObject({
+        etag: '"prefs-v2"',
+        workbench_task_columns: ['col_inbox', 'col_todo'],
+        workbench_task_tags: ['work'],
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 });
 

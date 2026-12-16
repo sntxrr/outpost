@@ -434,19 +434,21 @@ export function createWorkbenchFilterMutationOptions(
       const preferences = requireData(result);
       queue.lastConfirmed = preferences;
 
+      await queryClient.cancelQueries({ queryKey });
       for (const key of keys) {
         if (patchValueEqual(queue.unsaved[key], body[key])) {
           delete queue.unsaved[key];
         }
       }
-      publishQueue(queue);
-
-      await queryClient.cancelQueries({ queryKey });
+      // Keep any newer optimistic choices made while this save was in flight
+      // and populate the preferences cache before clearing pending overrides so
+      // subscribers never observe empty pending state against stale cached prefs.
       const nextCached: Preferences =
         Object.keys(queue.unsaved).length > 0
           ? { ...preferences, ...queue.unsaved }
           : preferences;
       queryClient.setQueryData(queryKey, nextCached);
+      publishQueue(queue);
       return preferences;
     },
     onError(error) {
