@@ -77,8 +77,6 @@ export const mailViewConversationsKey = (userID: string, viewID: string, filter:
 const mailConversationPrefixKey = (userID: string) => ['mail', userID, 'conversation'] as const;
 const mailMessageDetailPrefixKey = (userID: string) => ['mail', userID, 'message'] as const;
 
-const EXCLUDED_MAIL_VIEW_ROLES = new Set(['trash', 'spam', 'drafts', 'sent']);
-
 /**
  * True when a Mail View accepts manual per-message/conversation overrides and
  * copy drag-and-drop. VIP is sender-managed (never per-message droppable).
@@ -88,11 +86,46 @@ export function isMailViewOverrideTarget(view: Pick<MailViewResource, 'id' | 'su
 }
 
 /**
- * True when a folder role can participate in incoming/rule Mail View overrides
- * (active non-Trash/Spam/Drafts/Sent mail; undefined allows mixed-folder threads).
+ * True when mail in a folder with this role can be added to or removed from
+ * Mail Views by hand. Mail Views show Inbox mail only; undefined allows
+ * conversations whose messages sit in several folders, and the server checks
+ * each message (a Rule-backed view also accepts its rule's own folder).
  */
 export function isFolderRoleEligibleForMailViews(folderRole: string | undefined): boolean {
-  return !folderRole || !EXCLUDED_MAIL_VIEW_ROLES.has(folderRole);
+  return folderRole === undefined || folderRole === 'inbox';
+}
+
+/** The parts of a Mail Rule action that decide which folders its view shows. */
+export interface MailViewRuleAction {
+  type: string;
+  folder_id?: string;
+}
+
+/**
+ * True when rows moved by a triage action stay in the Mail View on screen.
+ * Mail Views show Inbox mail only, so Move to Inbox keeps rows and every other
+ * move takes them out, except a move into the folder a Rule-backed view's own
+ * rule files mail into (its move_to_folder target, or Archive for an archive
+ * action). ruleActions is undefined when the rule isn't loaded; the rows then
+ * leave and the list refetch brings back any that stayed.
+ */
+export function mailViewKeepsMovedRows(
+  viewID: string,
+  action: string,
+  destination: { id: string; role?: string } | undefined,
+  ruleActions: readonly MailViewRuleAction[] | undefined,
+): boolean {
+  if (action === 'move_to_inbox') return true;
+  if (!viewID.startsWith('mrl_') || !ruleActions) return false;
+  if (action === 'archive') return ruleActions.some((a) => a.type === 'archive');
+  if (action !== 'move' || !destination) return false;
+  if (destination.role === 'inbox') return true;
+  if (destination.role === 'trash' || destination.role === 'spam' || destination.role === 'drafts') return false;
+  return ruleActions.some(
+    (a) =>
+      (a.type === 'move_to_folder' && a.folder_id === destination.id) ||
+      (a.type === 'archive' && destination.role === 'archive'),
+  );
 }
 
 export type MailViewNavBadge =

@@ -31,7 +31,7 @@ type MailViewResource struct {
 	Name                string `json:"name" doc:"Human-readable display name for the Mail View."`
 	Hidden              bool   `json:"hidden" doc:"True when a Built-in Mail View is hidden via the mail_hidden_views preference."`
 	SupportsOverrides   bool   `json:"supports_overrides" doc:"True when manual_add and manual_remove overrides are supported on this view."`
-	UnreadMessages      int64  `json:"unread_messages" doc:"Live unread active message count in this view."`
+	UnreadMessages      int64  `json:"unread_messages" doc:"Live unread message count in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder)."`
 	UnreadConversations int64  `json:"unread_conversations" doc:"Live distinct unread active conversation count in this view."`
 }
 
@@ -144,11 +144,13 @@ func loadEnabledRulesForViewsTx(ctx context.Context, q *sqlcgen.Queries, workspa
 	return out, nil
 }
 
-// classifyAndSyncMessageViewsTx evaluates built-in Mail Views (on active
-// incoming folders) and enabled Rule-backed Mail Views (on active
+// classifyAndSyncMessageViewsTx evaluates built-in Mail Views (on
+// non-Trash/Spam/Drafts/Sent folders) and enabled Rule-backed Mail Views (on
 // non-Trash/Spam/Drafts folders) for one message inside the caller's write
 // transaction, honoring surviving mail_view_overrides rows keyed by
-// (workspace_id, mail_account_id, view_override_key).
+// (workspace_id, mail_account_id, view_override_key). Memberships are kept
+// for mail outside Inbox so it reappears when moved back; the list and count
+// queries show only Inbox mail (plus a rule's own filing folder for its view).
 func (s *Service) classifyAndSyncMessageViewsTx(
 	ctx context.Context,
 	q *sqlcgen.Queries,
@@ -707,15 +709,17 @@ func (s *Service) resolveViewListFilter(
 	return normViewID, normAccountID, beforeSortAt, beforeID, isRuleView, nil
 }
 
-// ListViewMessages returns a keyset-paginated slice of active messages
-// belonging to params.ViewID across all Mail Accounts (or one account),
-// matching All Mail filter chips (unread, starred, has_attachment).
+// ListViewMessages returns a keyset-paginated slice of messages belonging to
+// params.ViewID across all Mail Accounts (or one account), matching All Mail
+// filter chips (unread, starred, has_attachment). Built-in views list Inbox
+// mail only; a Rule-backed view also lists mail in the folder its rule files
+// mail into.
 func (s *Service) ListViewMessages(ctx context.Context, workspaceID string, params ListViewMessagesParams) (pagination.Page[MailMessageSummary], error) {
 	normLimit, err := pagination.NormalizeLimit(params.Limit)
 	if err != nil {
 		return pagination.Page[MailMessageSummary]{}, fmt.Errorf("%w: %v", ErrInvalidMailView, err)
 	}
-	viewID, accountID, beforeSortAt, beforeID, isRuleView, err := s.resolveViewListFilter(ctx, workspaceID, params.ViewID, params.AccountID, params.Cursor)
+	viewID, accountID, beforeSortAt, beforeID, _, err := s.resolveViewListFilter(ctx, workspaceID, params.ViewID, params.AccountID, params.Cursor)
 	if err != nil {
 		return pagination.Page[MailMessageSummary]{}, err
 	}
@@ -751,7 +755,6 @@ func (s *Service) ListViewMessages(ctx context.Context, workspaceID string, para
 				ViewID:            viewID,
 				WorkspaceID:       workspaceID,
 				AccountID:         accountID,
-				ExcludeSent:       boolToInt64(!isRuleView),
 				OnlyUnread:        boolToInt64(params.Unread),
 				OnlyStarred:       boolToInt64(params.Starred),
 				OnlyHasAttachment: boolToInt64(params.HasAttachment),
@@ -800,8 +803,9 @@ func (s *Service) ListViewMessages(ctx context.Context, workspaceID string, para
 }
 
 // ListViewConversations returns a keyset-paginated slice of conversations with
-// at least one active matching message in params.ViewID, matching All Mail
-// filter chips (unread, starred, has_attachment).
+// at least one matching message in params.ViewID's folder scope (see
+// ListViewMessages), matching All Mail filter chips (unread, starred,
+// has_attachment).
 func (s *Service) ListViewConversations(ctx context.Context, workspaceID string, params ListViewConversationsParams) (pagination.Page[MailConversationSummary], error) {
 	normLimit, err := pagination.NormalizeLimit(params.Limit)
 	if err != nil {
@@ -846,7 +850,6 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 				ViewID:            viewID,
 				WorkspaceID:       workspaceID,
 				AccountID:         accountID,
-				ExcludeSent:       boolToInt64(!isRuleView),
 				OnlyUnread:        boolToInt64(params.Unread),
 				OnlyStarred:       boolToInt64(params.Starred),
 				OnlyHasAttachment: boolToInt64(params.HasAttachment),
@@ -882,6 +885,16 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 			if qerr != nil {
 				return qerr
 			}
+		}
+		// Move to Inbox applies only to Rule-backed views, whose rows can live in
+		// the folder the rule files mail into. Built-in views show Inbox mail
+		// only, so their rows never offer it.
+		if len(threadIDs) > 0 && isRuleView {
+			ruleRow, rerr := requireRuleTx(ctx, q, workspaceID, viewID)
+			if rerr != nil {
+				return rerr
+			}
+			viewScope := ruleViewScopeFromActions(decodeRuleActions(ruleRow.ActionsJson))
 			sc := triageScope{view: ViewAllMail}
 			canMoveToInbox = map[string]bool{}
 			for _, chunk := range chunks(threadIDs) {
@@ -893,7 +906,10 @@ func (s *Service) ListViewConversations(ctx context.Context, workspaceID string,
 					return terr
 				}
 				for _, tr := range triageRows {
-					if sc.holds(tr.MailMessage, tr.FolderRole) && moveSourceAllowed(ActionMoveToInbox, tr.FolderRole) {
+					if tr.FolderRole != RoleInbox &&
+						viewScope.shows(tr.MailMessage.FolderID, tr.FolderRole) &&
+						sc.holds(tr.MailMessage, tr.FolderRole) &&
+						moveSourceAllowed(ActionMoveToInbox, tr.FolderRole) {
 						canMoveToInbox[tr.MailMessage.ThreadID] = true
 					}
 				}
@@ -980,10 +996,16 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
 		}
+		var ruleScope ruleViewScope
 		if isRuleView {
 			if err := requireEnabledRuleViewTx(ctx, q, workspaceID, viewID); err != nil {
 				return err
 			}
+			ruleRow, err := requireRuleTx(ctx, q, workspaceID, viewID)
+			if err != nil {
+				return err
+			}
+			ruleScope = ruleViewScopeFromActions(decodeRuleActions(ruleRow.ActionsJson))
 		}
 
 		var targets []sqlcgen.MailMessage
@@ -1013,11 +1035,12 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 				if !ok {
 					return ErrMessageNotFound
 				}
-				if g.MailMessage.IsDraft != 0 || isExcludedRole(g.FolderRole) {
-					if isRuleView {
-						return fmt.Errorf("%w: messages in Trash, Spam, or Drafts cannot be modified in Rule-backed Mail Views", ErrInvalidMailView)
+				if isRuleView {
+					if g.MailMessage.IsDraft != 0 || !ruleScope.shows(g.MailMessage.FolderID, g.FolderRole) {
+						return fmt.Errorf("%w: only messages in Inbox or in the folder this rule files mail into can be modified in its Mail View", ErrInvalidMailView)
 					}
-					return fmt.Errorf("%w: messages in Trash, Spam, Drafts, or Sent cannot be modified in incoming Mail Views", ErrInvalidMailView)
+				} else if g.MailMessage.IsDraft != 0 || !builtInViewShowsFolderRole(g.FolderRole) {
+					return fmt.Errorf("%w: only messages in Inbox can be modified in built-in Mail Views", ErrInvalidMailView)
 				}
 				addTarget(g.MailMessage)
 			}
@@ -1032,7 +1055,6 @@ func (s *Service) ApplyViewOverride(ctx context.Context, workspaceID, userID str
 				ViewID:      viewID,
 				WorkspaceID: workspaceID,
 				ThreadID:    resolvedTID,
-				ExcludeSent: boolToInt64(!isRuleView),
 			})
 			if err != nil {
 				return err

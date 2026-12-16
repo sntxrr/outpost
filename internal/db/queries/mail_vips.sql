@@ -79,7 +79,7 @@ WHERE m.workspace_id = sqlc.arg(workspace_id)
   AND m.is_read = 0
   AND m.is_draft = 0
   AND m.from_address <> ''
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role = 'inbox'
   AND lower(trim(m.from_address)) IN (SELECT value FROM json_each(CAST(sqlc.arg(vip_emails_json) AS TEXT)));
 
 -- name: ListVIPMailMessagesBefore :many
@@ -90,7 +90,7 @@ WHERE m.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(account_id) = '' OR m.mail_account_id = sqlc.arg(account_id))
   AND m.is_draft = 0
   AND m.from_address <> ''
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role = 'inbox'
   AND lower(trim(m.from_address)) IN (SELECT value FROM json_each(CAST(sqlc.arg(vip_emails_json) AS TEXT)))
   AND (CAST(sqlc.arg(only_unread) AS INTEGER) = 0 OR m.is_read = 0)
   AND (CAST(sqlc.arg(only_starred) AS INTEGER) = 0 OR m.is_flagged = 1)
@@ -107,7 +107,7 @@ WHERE m.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(account_id) = '' OR m.mail_account_id = sqlc.arg(account_id))
   AND m.is_draft = 0
   AND m.from_address <> ''
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role = 'inbox'
   AND lower(trim(m.from_address)) IN (SELECT value FROM json_each(CAST(sqlc.arg(vip_emails_json) AS TEXT)))
   AND (CAST(sqlc.arg(only_unread) AS INTEGER) = 0 OR m.is_read = 0)
   AND (CAST(sqlc.arg(only_starred) AS INTEGER) = 0 OR m.is_flagged = 1)
@@ -123,7 +123,7 @@ WHERE m.workspace_id = sqlc.arg(workspace_id)
         AND (sqlc.arg(account_id) = '' OR n.mail_account_id = sqlc.arg(account_id))
         AND n.is_draft = 0
         AND n.from_address <> ''
-        AND nf.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+        AND nf.role = 'inbox'
         AND lower(trim(n.from_address)) IN (SELECT value FROM json_each(CAST(sqlc.arg(vip_emails_json) AS TEXT)))
         AND (CAST(sqlc.arg(only_unread) AS INTEGER) = 0 OR n.is_read = 0)
         AND (CAST(sqlc.arg(only_starred) AS INTEGER) = 0 OR n.is_flagged = 1)

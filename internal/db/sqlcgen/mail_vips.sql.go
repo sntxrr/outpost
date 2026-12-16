@@ -20,7 +20,7 @@ WHERE m.workspace_id = ?1
   AND m.is_read = 0
   AND m.is_draft = 0
   AND m.from_address <> ''
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role = 'inbox'
   AND lower(trim(m.from_address)) IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 `
 
@@ -261,7 +261,7 @@ WHERE m.workspace_id = ?1
   AND (?2 = '' OR m.mail_account_id = ?2)
   AND m.is_draft = 0
   AND m.from_address <> ''
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role = 'inbox'
   AND lower(trim(m.from_address)) IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
   AND (CAST(?4 AS INTEGER) = 0 OR m.is_read = 0)
   AND (CAST(?5 AS INTEGER) = 0 OR m.is_flagged = 1)
@@ -277,7 +277,7 @@ WHERE m.workspace_id = ?1
         AND (?2 = '' OR n.mail_account_id = ?2)
         AND n.is_draft = 0
         AND n.from_address <> ''
-        AND nf.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+        AND nf.role = 'inbox'
         AND lower(trim(n.from_address)) IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
         AND (CAST(?4 AS INTEGER) = 0 OR n.is_read = 0)
         AND (CAST(?5 AS INTEGER) = 0 OR n.is_flagged = 1)
@@ -401,7 +401,7 @@ WHERE m.workspace_id = ?1
   AND (?2 = '' OR m.mail_account_id = ?2)
   AND m.is_draft = 0
   AND m.from_address <> ''
-  AND f.role NOT IN ('trash', 'spam', 'drafts', 'sent')
+  AND f.role = 'inbox'
   AND lower(trim(m.from_address)) IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
   AND (CAST(?4 AS INTEGER) = 0 OR m.is_read = 0)
   AND (CAST(?5 AS INTEGER) = 0 OR m.is_flagged = 1)

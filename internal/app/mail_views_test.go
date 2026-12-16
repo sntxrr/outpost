@@ -157,7 +157,7 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	now := f.ti.Clock.Now().UTC()
 	nowStr := db.FormatTime(now)
 
-	// POP3 accounts come with an Archive folder; use it to prove archived mail stays in active views.
+	// POP3 accounts come with an Archive folder; use it to prove Mail Views show Inbox mail only.
 	archive1ID := folders1["Archive"].ID
 	if archive1ID == "" {
 		t.Fatalf("missing Archive folder on POP3 account: %+v", folders1)
@@ -214,8 +214,8 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	// Newsletters:
 	// 1. Unread, starred, attachment in acct1 INBOX (newest)
 	n1ID, n1Thr := seedMsg(acct1.ID, folders1["INBOX"].ID, "", "News 1 "+secretSubject, secretSnippet, "editor@news.test", "<https://news.test/1>", false, false, true, true, -1*time.Minute, mail.MailViewNewsletters)
-	// 2. Read, unstarred in acct1 Archive (proves Archive included in active views)
-	n2ID, _ := seedMsg(acct1.ID, archive1ID, "", "News 2 Archived", "Archived issue", "editor@news.test", "<https://news.test/2>", false, true, false, false, -2*time.Minute, mail.MailViewNewsletters)
+	// 2. Unread newsletter in acct1 Archive: classified into Newsletters, but neither listed nor counted.
+	n2ID, _ := seedMsg(acct1.ID, archive1ID, "", "News 2 Archived", "Archived issue", "editor@news.test", "<https://news.test/2>", false, false, false, false, -2*time.Minute, mail.MailViewNewsletters)
 	// 3. Unread in acct2 INBOX (proves multi-account aggregation + account_id filter)
 	n3ID, _ := seedMsg(acct2.ID, folders2["INBOX"].ID, "", "News 3 Acct2", "Second account", "editor@news.test", "<https://news.test/3>", false, false, false, false, -3*time.Minute, mail.MailViewNewsletters)
 	// 4. Trashed newsletter (even with membership row, must be excluded from active views & counts)
@@ -261,7 +261,7 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	if byID[mail.MailViewNotifications].UnreadMessages != 2 || byID[mail.MailViewNotifications].UnreadConversations != 1 {
 		t.Fatalf("notifications counts = %+v, want 2/1", byID[mail.MailViewNotifications])
 	}
-	// Newsletters unread: n1 + n3 + overlap = 3 (n2 is read, n4 is in Trash).
+	// Newsletters unread: n1 + n3 + overlap = 3 (n2 is in Archive, n4 is in Trash).
 	if byID[mail.MailViewNewsletters].UnreadMessages != 3 || byID[mail.MailViewNewsletters].UnreadConversations != 3 {
 		t.Fatalf("newsletters counts = %+v, want 3/3", byID[mail.MailViewNewsletters])
 	}
@@ -299,14 +299,14 @@ func TestMailViewsHTTPFiltersOverridesUndoAndSSE(t *testing.T) {
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/newsletters/messages?limit=2", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	page1 := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
-	if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == nil || *page1.NextCursor == "" || page1.Items[0].ID != n1ID || page1.Items[1].ID != n2ID {
-		t.Fatalf("page1 = %+v, want [%s %s] has_more=true", page1, n1ID, n2ID)
+	if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == nil || *page1.NextCursor == "" || page1.Items[0].ID != n1ID || page1.Items[1].ID != n3ID {
+		t.Fatalf("page1 = %+v, want [%s %s] has_more=true", page1, n1ID, n3ID)
 	}
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/newsletters/messages?limit=2&cursor="+*page1.NextCursor, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	page2 := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
-	if len(page2.Items) != 2 || page2.HasMore || page2.Items[0].ID != n3ID || page2.Items[1].ID != overlapID {
-		t.Fatalf("page2 = %+v, want [%s %s] has_more=false", page2, n3ID, overlapID)
+	if len(page2.Items) != 1 || page2.HasMore || page2.Items[0].ID != overlapID {
+		t.Fatalf("page2 = %+v, want [%s] has_more=false (archived %s left out)", page2, overlapID, n2ID)
 	}
 
 	// Filter chips: unread + starred + has_attachment -> only n1ID.
@@ -488,8 +488,9 @@ func TestRuleBackedMailViewsHTTPAndSSE(t *testing.T) {
 		t.Fatalf("created rule = %+v, want show_as_view=true view_name='' actions=[]", rule)
 	}
 
-	// Wait deterministically via SSE for the backfill to emit mail.counts_updated.views with unread_messages=2
-	// (matchMsgID in Inbox + sentMatchID in Sent; Trash excluded).
+	// Wait deterministically via SSE for the backfill to emit mail.counts_updated.views with unread_messages=1:
+	// matchMsgID in Inbox. A view-only rule files mail nowhere, so the view shows Inbox mail only and
+	// leaves out the unread sentMatchID (Sent) and trashMatchID (Trash).
 	waitForRuleViewCount := func(wantUnread int64) {
 		t.Helper()
 		for {
@@ -516,34 +517,30 @@ func TestRuleBackedMailViewsHTTPAndSSE(t *testing.T) {
 			}
 		}
 	}
-	waitForRuleViewCount(2)
+	waitForRuleViewCount(1)
 
 	// 2. Verify GET /api/v1/mail/views lists the rule view after built-in views.
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	views := decodeIsolation[mail.MailViewListResponse](t, raw)
 	last := views.Items[len(views.Items)-1]
-	if last.ID != rule.ID || last.Kind != mail.MailViewKindRule || last.Name != "Quarterly Billing" || last.UnreadMessages != 2 {
-		t.Fatalf("last view = %+v, want rule view %s with unread=2", last, rule.ID)
+	if last.ID != rule.ID || last.Kind != mail.MailViewKindRule || last.Name != "Quarterly Billing" || last.UnreadMessages != 1 {
+		t.Fatalf("last view = %+v, want rule view %s with unread=1", last, rule.ID)
 	}
 
 	// 3. List messages & conversations on /api/v1/mail/views/{mrl_id}/...
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/messages", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	msgPage := decodeIsolation[pagination.Page[mail.MailMessageSummary]](t, raw)
-	if len(msgPage.Items) != 2 {
-		t.Fatalf("rule view messages = %+v, want 2 (Inbox + Sent)", msgPage.Items)
-	}
-	gotIDs := []string{msgPage.Items[0].ID, msgPage.Items[1].ID}
-	if !slices.Contains(gotIDs, matchMsgID) || !slices.Contains(gotIDs, sentMatchID) {
-		t.Fatalf("rule view message IDs = %v, want %s and %s", gotIDs, matchMsgID, sentMatchID)
+	if len(msgPage.Items) != 1 || msgPage.Items[0].ID != matchMsgID {
+		t.Fatalf("rule view messages = %+v, want only %s (Inbox; Sent %s left out)", msgPage.Items, matchMsgID, sentMatchID)
 	}
 
 	resp, raw = doJSONReq(t, f.ti, http.MethodGet, mailViewsAPIPath+"/"+rule.ID+"/conversations", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	convPage := decodeIsolation[pagination.Page[mail.MailConversationSummary]](t, raw)
-	if len(convPage.Items) != 2 {
-		t.Fatalf("rule view conversations = %d, want 2", len(convPage.Items))
+	if len(convPage.Items) != 1 || convPage.Items[0].ID != matchThrID {
+		t.Fatalf("rule view conversations = %+v, want only %s", convPage.Items, matchThrID)
 	}
 
 	// Detail endpoint exposes rule view ID in message & conversation views.

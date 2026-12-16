@@ -823,8 +823,8 @@ export function MailRuleDialog({
                   }}
                 />
                 <p id={`${formID}-view-help`} className="mail-rule-hint">
-                  Appears under Views in Mail and backfills existing mail locally without modifying
-                  Inbox.
+                  Appears under Views in Mail and shows matching mail in your Inbox, plus mail in the
+                  folder this rule moves it to. Existing mail is added without changing your Inbox.
                 </p>
               </div>
             )}

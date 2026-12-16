@@ -85,7 +85,7 @@ func TestRuleBackedViewsValidationBackfillAndOverrides(t *testing.T) {
 	}
 	deliver(box1, "INBOX", "billing@acme.test", "alice1@example.test", "Acme Invoice #1", "<inv1@acme.test>")
 	deliver(box1, "INBOX", "friend@other.test", "alice1@example.test", "Weekend Coffee", "<coffee@other.test>")
-	deliver(box1, "Archive", "billing@acme.test", "alice1@example.test", "Acme Invoice #2 Archived", "<inv2@acme.test>", imap.FlagSeen)
+	deliver(box1, "Archive", "billing@acme.test", "alice1@example.test", "Acme Invoice #2 Archived", "<inv2@acme.test>")
 	deliver(box1, "Sent", "alice1@example.test", "billing@acme.test", "Re: Acme Invoice #1", "<inv-sent@acme.test>", imap.FlagSeen)
 	deliver(box1, "Trash", "billing@acme.test", "alice1@example.test", "Acme Invoice Trashed", "<inv-trash@acme.test>")
 	deliver(box1, "Junk", "billing@acme.test", "alice1@example.test", "Acme Invoice Spam", "<inv-spam@acme.test>")
@@ -196,13 +196,14 @@ func TestRuleBackedViewsValidationBackfillAndOverrides(t *testing.T) {
 	if lastView.ID != rule.ID || lastView.Kind != MailViewKindRule || lastView.Name != "Acme Invoices" || !lastView.SupportsOverrides {
 		t.Fatalf("rule view = %+v, want id=%s kind=rule name='Acme Invoices' supports_overrides=true", lastView, rule.ID)
 	}
-	// Unread active matching messages: inv1 (acct1 Inbox) + inv-a2 (acct2 Inbox) = 2.
-	// inv2 (Archive) and inv-sent (Sent) are read; Trash/Junk/Drafts are excluded.
+	// Unread matching messages: inv1 (acct1 Inbox) + inv-a2 (acct2 Inbox) = 2. A view-only rule
+	// files mail nowhere, so its view shows Inbox mail only: the unread inv2 (Archive) is left out,
+	// as are inv-sent (Sent) and Trash/Junk/Drafts.
 	if lastView.UnreadMessages != 2 {
 		t.Fatalf("rule view unread_messages = %d, want 2", lastView.UnreadMessages)
 	}
 
-	// ListViewMessages includes Inbox, Archive, Sent, and acct2 Inbox (4 total), excluding Trash/Spam/Drafts.
+	// ListViewMessages lists the acct1 and acct2 Inbox invoices only.
 	page, err := h.svc.ListViewMessages(t.Context(), h.wsID, ListViewMessagesParams{ViewID: rule.ID, Limit: 50})
 	if err != nil {
 		t.Fatalf("ListViewMessages: %v", err)
@@ -215,13 +216,13 @@ func TestRuleBackedViewsValidationBackfillAndOverrides(t *testing.T) {
 			inv1ID = it.ID
 		}
 	}
-	for _, want := range []string{"Acme Invoice #1", "Acme Invoice #2 Archived", "Re: Acme Invoice #1", "Acme Invoice Acct2"} {
+	for _, want := range []string{"Acme Invoice #1", "Acme Invoice Acct2"} {
 		if !slices.Contains(subjects, want) {
 			t.Fatalf("rule view subjects = %v, missing %q", subjects, want)
 		}
 	}
-	if len(subjects) != 4 {
-		t.Fatalf("rule view message count = %d (%v), want 4 (excluding Trash/Spam/Drafts)", len(subjects), subjects)
+	if len(subjects) != 2 {
+		t.Fatalf("rule view message count = %d (%v), want 2 (Inbox only)", len(subjects), subjects)
 	}
 
 	// Locate "Weekend Coffee" message ID for manual_add override check.
@@ -276,7 +277,8 @@ func TestRuleBackedViewsValidationBackfillAndOverrides(t *testing.T) {
 	for i, it := range page.Items {
 		subjects[i] = it.Subject
 	}
-	// Expected: inv2 Archived (auto, acct1), inv-sent (auto, acct1), Weekend Coffee (manual_add).
+	// Expected: Weekend Coffee (manual_add). inv2 Archived and inv-sent keep their acct1 auto rows
+	// but sit outside Inbox, so they stay hidden.
 	// Excluded: inv1 (manual_remove preserved!), inv-a2 (acct2 stale auto row removed!).
 	if slices.Contains(subjects, "Acme Invoice #1") {
 		t.Fatalf("manual_remove override was overwritten by backfill: %v", subjects)
@@ -287,8 +289,8 @@ func TestRuleBackedViewsValidationBackfillAndOverrides(t *testing.T) {
 	if !slices.Contains(subjects, "Weekend Coffee") {
 		t.Fatalf("manual_add override was not preserved by backfill: %v", subjects)
 	}
-	if len(subjects) != 3 {
-		t.Fatalf("subjects after edit = %v, want 3 items", subjects)
+	if len(subjects) != 1 {
+		t.Fatalf("subjects after edit = %v, want 1 item", subjects)
 	}
 
 	// Zero mail_accounts.version bumps across the entire lifecycle.
@@ -564,19 +566,43 @@ func TestRuleBackedViewsPositionOrderStopProcessingAndExternalMove(t *testing.T)
 	}
 
 	// External IMAP move: another client moves a copy of "VIP Alert: Outage" into Archive.
-	// Non-mutating rule-view evaluation on the new Archive copy must still respect stop_processing (r0 only, not r1).
+	// Non-mutating rule-view evaluation on the new Archive copy must still respect stop_processing
+	// (an r0 membership only, not r1), even though neither view shows Archive mail.
 	if _, err := box.Deliver("Archive", raw1, fakemail.WithInternalDate(now.Add(3*time.Minute))); err != nil {
 		t.Fatal(err)
 	}
 	h.syncAccount(t, acct.ID)
 
+	var archiveViews []string
+	rows, err := h.store.Reader().QueryContext(t.Context(), `
+		SELECT v.view_id FROM mail_view_memberships v
+		JOIN mail_messages m ON m.id = v.message_id
+		JOIN mail_folders f ON f.id = m.folder_id
+		WHERE v.workspace_id = ? AND f.role = 'archive' AND v.source != 'manual_remove'
+		  AND v.view_id IN (?, ?)`, h.wsID, r0.ID, r1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var vid string
+		if err := rows.Scan(&vid); err != nil {
+			t.Fatal(err)
+		}
+		archiveViews = append(archiveViews, vid)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(archiveViews, []string{r0.ID}) {
+		t.Fatalf("Archive copy memberships = %v, want [%s] (stop_processing honored on external move)", archiveViews, r0.ID)
+	}
 	p0AfterMove, err := h.svc.ListViewMessages(t.Context(), h.wsID, ListViewMessagesParams{ViewID: r0.ID})
-	if err != nil || len(p0AfterMove.Items) != 2 {
-		t.Fatalf("r0 after external Archive copy = %d items (err=%v), want 2", len(p0AfterMove.Items), err)
+	if err != nil || len(p0AfterMove.Items) != 1 {
+		t.Fatalf("r0 after external Archive copy = %d items (err=%v), want 1 (Archive copy hidden)", len(p0AfterMove.Items), err)
 	}
 	p1AfterMove, err := h.svc.ListViewMessages(t.Context(), h.wsID, ListViewMessagesParams{ViewID: r1.ID})
 	if err != nil || len(p1AfterMove.Items) != 1 {
-		t.Fatalf("r1 after external Archive copy = %d items (err=%v), want 1 (stop_processing honored on external move)", len(p1AfterMove.Items), err)
+		t.Fatalf("r1 after external Archive copy = %d items (err=%v), want 1", len(p1AfterMove.Items), err)
 	}
 
 	// Reordering rules flips their order in ListViews.

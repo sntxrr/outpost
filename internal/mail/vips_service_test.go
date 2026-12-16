@@ -246,7 +246,8 @@ func TestMailVIPsLiveContactResolutionTrashRestoreEditAndDelete(t *testing.T) {
 	// Past mail across both accounts + excluded folders.
 	workMsgID, workThr := seedMsg(acct1.ID, inbox1, "", "ADA.WORK@VIP.TEST", "Board deck", false, false, -1*time.Minute)
 	homeMsgID, _ := seedMsg(acct2.ID, inbox2, "", "ada.home@vip.test", "Dinner plans", false, false, -2*time.Minute)
-	archivedMsgID, _ := seedMsg(acct1.ID, archive1, "", "ada.work@vip.test", "Archived note", true, false, -3*time.Minute)
+	// Unread, so the Inbox-only scope shows in the counts as well as the lists.
+	archivedMsgID, _ := seedMsg(acct1.ID, archive1, "", "ada.work@vip.test", "Archived note", false, false, -3*time.Minute)
 	_, _ = seedMsg(acct1.ID, trash1, "", "ada.work@vip.test", "Trashed VIP", false, false, -4*time.Minute)
 	_, _ = seedMsg(acct1.ID, spam1, "", "ada.work@vip.test", "Spam VIP", false, false, -5*time.Minute)
 	_, _ = seedMsg(acct1.ID, sent1, "", "ada.work@vip.test", "Sent VIP", false, false, -6*time.Minute)
@@ -292,7 +293,7 @@ func TestMailVIPsLiveContactResolutionTrashRestoreEditAndDelete(t *testing.T) {
 			t.Fatalf("VIP UnreadMessages = %d, want %d", views.Items[0].UnreadMessages, wantUnreadMsgs)
 		}
 	}
-	assertVIPCounts(2) // workMsgID + homeMsgID (archived is read; trash/spam/sent/draft excluded)
+	assertVIPCounts(2) // workMsgID + homeMsgID (VIP shows Inbox mail only: archive/trash/spam/sent/draft excluded)
 
 	// Verify workspace change log recorded mail / mail_vip upsert.
 	changes, err := h.store.Queries().ListWorkspaceChangesSince(ctx, sqlcgen.ListWorkspaceChangesSinceParams{
@@ -313,7 +314,7 @@ func TestMailVIPsLiveContactResolutionTrashRestoreEditAndDelete(t *testing.T) {
 		t.Fatalf("expected mail/mail_vip upsert change for %s, got %+v", vipContact.ID, changes)
 	}
 
-	// ListViewMessages("vip") returns work, home, archived (NOT trash/spam/sent/draft/newAddr/raw).
+	// ListViewMessages("vip") returns work, home (NOT archived/trash/spam/sent/draft/newAddr/raw).
 	vipMsgs, err := h.svc.ListViewMessages(ctx, h.wsID, ListViewMessagesParams{ViewID: MailViewVIP})
 	if err != nil {
 		t.Fatalf("ListViewMessages(vip): %v", err)
@@ -322,8 +323,16 @@ func TestMailVIPsLiveContactResolutionTrashRestoreEditAndDelete(t *testing.T) {
 	for _, m := range vipMsgs.Items {
 		gotIDs = append(gotIDs, m.ID)
 	}
-	if !slices.Equal(gotIDs, []string{workMsgID, homeMsgID, archivedMsgID}) {
-		t.Fatalf("VIP messages = %v, want [%s %s %s]", gotIDs, workMsgID, homeMsgID, archivedMsgID)
+	if !slices.Equal(gotIDs, []string{workMsgID, homeMsgID}) {
+		t.Fatalf("VIP messages = %v, want [%s %s]", gotIDs, workMsgID, homeMsgID)
+	}
+	// The archived VIP message carries no "vip" view chip either.
+	archivedDetail, err := h.svc.GetMessage(ctx, h.wsID, archivedMsgID)
+	if err != nil {
+		t.Fatalf("GetMessage(archived): %v", err)
+	}
+	if slices.Contains(archivedDetail.Views, MailViewVIP) {
+		t.Fatalf("archived detail.Views = %v, want no vip", archivedDetail.Views)
 	}
 
 	// GetMessage and GetConversation include "vip" in Views dynamically.
@@ -382,8 +391,8 @@ func TestMailVIPsLiveContactResolutionTrashRestoreEditAndDelete(t *testing.T) {
 	for _, m := range vipMsgs.Items {
 		gotIDs = append(gotIDs, m.ID)
 	}
-	if !slices.Equal(gotIDs, []string{workMsgID, archivedMsgID, newAddrMsgID}) {
-		t.Fatalf("VIP messages after Contact edit = %v, want [%s %s %s]", gotIDs, workMsgID, archivedMsgID, newAddrMsgID)
+	if !slices.Equal(gotIDs, []string{workMsgID, newAddrMsgID}) {
+		t.Fatalf("VIP messages after Contact edit = %v, want [%s %s]", gotIDs, workMsgID, newAddrMsgID)
 	}
 
 	// 3. Trashing the Contact stops VIP matching IMMEDIATELY.
@@ -416,8 +425,8 @@ func TestMailVIPsLiveContactResolutionTrashRestoreEditAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListViewMessages(vip) after restore: %v", err)
 	}
-	if len(vipMsgs.Items) != 3 {
-		t.Fatalf("VIP messages after Contact restore = %d, want 3", len(vipMsgs.Items))
+	if len(vipMsgs.Items) != 2 {
+		t.Fatalf("VIP messages after Contact restore = %d, want 2", len(vipMsgs.Items))
 	}
 
 	// 5. Permanently deleting the Contact from Trash removes the mail_vips row via trigger.

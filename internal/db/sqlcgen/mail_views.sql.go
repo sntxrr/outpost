@@ -95,8 +95,24 @@ WHERE v.workspace_id = ?1
   AND v.source IN ('auto', 'manual_add')
   AND m.is_read = 0
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts')
-  AND (f.role <> 'sent' OR substr(v.view_id, 1, 4) = 'mrl_')
+  AND (
+      f.role = 'inbox'
+      OR (
+          substr(v.view_id, 1, 4) = 'mrl_'
+          AND f.role NOT IN ('trash', 'spam', 'drafts')
+          AND EXISTS (
+              SELECT 1
+              FROM mail_rules sr, json_each(sr.actions_json) sa
+              WHERE sr.workspace_id = m.workspace_id
+                AND sr.id = v.view_id
+                AND (
+                    (json_extract(sa.value, '$.type') = 'move_to_folder'
+                     AND json_extract(sa.value, '$.folder_id') = f.id)
+                    OR (json_extract(sa.value, '$.type') = 'archive' AND f.role = 'archive')
+                )
+          )
+      )
+  )
 GROUP BY v.view_id
 `
 
@@ -525,8 +541,24 @@ WHERE v.workspace_id = ?1
   AND v.message_id IN (/*SLICE:message_ids*/?)
   AND v.source IN ('auto', 'manual_add')
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts')
-  AND (f.role <> 'sent' OR substr(v.view_id, 1, 4) = 'mrl_')
+  AND (
+      f.role = 'inbox'
+      OR (
+          substr(v.view_id, 1, 4) = 'mrl_'
+          AND f.role NOT IN ('trash', 'spam', 'drafts')
+          AND EXISTS (
+              SELECT 1
+              FROM mail_rules sr, json_each(sr.actions_json) sa
+              WHERE sr.workspace_id = m.workspace_id
+                AND sr.id = v.view_id
+                AND (
+                    (json_extract(sa.value, '$.type') = 'move_to_folder'
+                     AND json_extract(sa.value, '$.folder_id') = f.id)
+                    OR (json_extract(sa.value, '$.type') = 'archive' AND f.role = 'archive')
+                )
+          )
+      )
+  )
   AND (
       substr(v.view_id, 1, 4) <> 'mrl_'
       OR EXISTS (
@@ -599,8 +631,24 @@ LEFT JOIN mail_view_memberships v
 WHERE m.workspace_id = ?2
   AND m.thread_id = ?3
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts')
-  AND (CAST(?4 AS INTEGER) = 0 OR f.role <> 'sent')
+  AND (
+      f.role = 'inbox'
+      OR (
+          substr(?1, 1, 4) = 'mrl_'
+          AND f.role NOT IN ('trash', 'spam', 'drafts')
+          AND EXISTS (
+              SELECT 1
+              FROM mail_rules sr, json_each(sr.actions_json) sa
+              WHERE sr.workspace_id = m.workspace_id
+                AND sr.id = ?1
+                AND (
+                    (json_extract(sa.value, '$.type') = 'move_to_folder'
+                     AND json_extract(sa.value, '$.folder_id') = f.id)
+                    OR (json_extract(sa.value, '$.type') = 'archive' AND f.role = 'archive')
+                )
+          )
+      )
+  )
 ORDER BY m.sort_at DESC, m.id DESC
 `
 
@@ -608,7 +656,6 @@ type ListActiveThreadMessagesForViewParams struct {
 	ViewID      string `json:"view_id"`
 	WorkspaceID string `json:"workspace_id"`
 	ThreadID    string `json:"thread_id"`
-	ExcludeSent int64  `json:"exclude_sent"`
 }
 
 type ListActiveThreadMessagesForViewRow struct {
@@ -618,12 +665,7 @@ type ListActiveThreadMessagesForViewRow struct {
 }
 
 func (q *Queries) ListActiveThreadMessagesForView(ctx context.Context, arg ListActiveThreadMessagesForViewParams) ([]ListActiveThreadMessagesForViewRow, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveThreadMessagesForView,
-		arg.ViewID,
-		arg.WorkspaceID,
-		arg.ThreadID,
-		arg.ExcludeSent,
-	)
+	rows, err := q.db.QueryContext(ctx, listActiveThreadMessagesForView, arg.ViewID, arg.WorkspaceID, arg.ThreadID)
 	if err != nil {
 		return nil, err
 	}
@@ -1138,12 +1180,28 @@ JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?2
   AND (?3 = '' OR m.mail_account_id = ?3)
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts')
-  AND (CAST(?4 AS INTEGER) = 0 OR f.role <> 'sent')
-  AND (CAST(?5 AS INTEGER) = 0 OR m.is_read = 0)
-  AND (CAST(?6 AS INTEGER) = 0 OR m.is_flagged = 1)
-  AND (CAST(?7 AS INTEGER) = 0 OR m.has_attachments = 1)
-  AND (m.sort_at, m.id) < (?8, ?9)
+  AND (
+      f.role = 'inbox'
+      OR (
+          substr(v.view_id, 1, 4) = 'mrl_'
+          AND f.role NOT IN ('trash', 'spam', 'drafts')
+          AND EXISTS (
+              SELECT 1
+              FROM mail_rules sr, json_each(sr.actions_json) sa
+              WHERE sr.workspace_id = m.workspace_id
+                AND sr.id = v.view_id
+                AND (
+                    (json_extract(sa.value, '$.type') = 'move_to_folder'
+                     AND json_extract(sa.value, '$.folder_id') = f.id)
+                    OR (json_extract(sa.value, '$.type') = 'archive' AND f.role = 'archive')
+                )
+          )
+      )
+  )
+  AND (CAST(?4 AS INTEGER) = 0 OR m.is_read = 0)
+  AND (CAST(?5 AS INTEGER) = 0 OR m.is_flagged = 1)
+  AND (CAST(?6 AS INTEGER) = 0 OR m.has_attachments = 1)
+  AND (m.sort_at, m.id) < (?7, ?8)
   AND NOT EXISTS (
       SELECT 1
       FROM mail_messages n
@@ -1158,22 +1216,37 @@ WHERE m.workspace_id = ?2
         AND n.thread_id = m.thread_id
         AND (?3 = '' OR n.mail_account_id = ?3)
         AND n.is_draft = 0
-        AND nf.role NOT IN ('trash', 'spam', 'drafts')
-        AND (CAST(?4 AS INTEGER) = 0 OR nf.role <> 'sent')
-        AND (CAST(?5 AS INTEGER) = 0 OR n.is_read = 0)
-        AND (CAST(?6 AS INTEGER) = 0 OR n.is_flagged = 1)
-        AND (CAST(?7 AS INTEGER) = 0 OR n.has_attachments = 1)
+        AND (
+            nf.role = 'inbox'
+            OR (
+                substr(nv.view_id, 1, 4) = 'mrl_'
+                AND nf.role NOT IN ('trash', 'spam', 'drafts')
+                AND EXISTS (
+                    SELECT 1
+                    FROM mail_rules sr, json_each(sr.actions_json) sa
+                    WHERE sr.workspace_id = n.workspace_id
+                      AND sr.id = nv.view_id
+                      AND (
+                          (json_extract(sa.value, '$.type') = 'move_to_folder'
+                           AND json_extract(sa.value, '$.folder_id') = nf.id)
+                          OR (json_extract(sa.value, '$.type') = 'archive' AND nf.role = 'archive')
+                      )
+                )
+            )
+        )
+        AND (CAST(?4 AS INTEGER) = 0 OR n.is_read = 0)
+        AND (CAST(?5 AS INTEGER) = 0 OR n.is_flagged = 1)
+        AND (CAST(?6 AS INTEGER) = 0 OR n.has_attachments = 1)
         AND (n.sort_at, n.id) > (m.sort_at, m.id)
   )
 ORDER BY m.sort_at DESC, m.id DESC
-LIMIT ?10
+LIMIT ?9
 `
 
 type ListMailViewConversationHeadsBeforeParams struct {
 	ViewID            string      `json:"view_id"`
 	WorkspaceID       string      `json:"workspace_id"`
 	AccountID         interface{} `json:"account_id"`
-	ExcludeSent       int64       `json:"exclude_sent"`
 	OnlyUnread        int64       `json:"only_unread"`
 	OnlyStarred       int64       `json:"only_starred"`
 	OnlyHasAttachment int64       `json:"only_has_attachment"`
@@ -1187,7 +1260,6 @@ func (q *Queries) ListMailViewConversationHeadsBefore(ctx context.Context, arg L
 		arg.ViewID,
 		arg.WorkspaceID,
 		arg.AccountID,
-		arg.ExcludeSent,
 		arg.OnlyUnread,
 		arg.OnlyStarred,
 		arg.OnlyHasAttachment,
@@ -1329,21 +1401,36 @@ JOIN mail_folders f ON f.id = m.folder_id AND f.workspace_id = m.workspace_id
 WHERE m.workspace_id = ?2
   AND (?3 = '' OR m.mail_account_id = ?3)
   AND m.is_draft = 0
-  AND f.role NOT IN ('trash', 'spam', 'drafts')
-  AND (CAST(?4 AS INTEGER) = 0 OR f.role <> 'sent')
-  AND (CAST(?5 AS INTEGER) = 0 OR m.is_read = 0)
-  AND (CAST(?6 AS INTEGER) = 0 OR m.is_flagged = 1)
-  AND (CAST(?7 AS INTEGER) = 0 OR m.has_attachments = 1)
-  AND (m.sort_at, m.id) < (?8, ?9)
+  AND (
+      f.role = 'inbox'
+      OR (
+          substr(v.view_id, 1, 4) = 'mrl_'
+          AND f.role NOT IN ('trash', 'spam', 'drafts')
+          AND EXISTS (
+              SELECT 1
+              FROM mail_rules sr, json_each(sr.actions_json) sa
+              WHERE sr.workspace_id = m.workspace_id
+                AND sr.id = v.view_id
+                AND (
+                    (json_extract(sa.value, '$.type') = 'move_to_folder'
+                     AND json_extract(sa.value, '$.folder_id') = f.id)
+                    OR (json_extract(sa.value, '$.type') = 'archive' AND f.role = 'archive')
+                )
+          )
+      )
+  )
+  AND (CAST(?4 AS INTEGER) = 0 OR m.is_read = 0)
+  AND (CAST(?5 AS INTEGER) = 0 OR m.is_flagged = 1)
+  AND (CAST(?6 AS INTEGER) = 0 OR m.has_attachments = 1)
+  AND (m.sort_at, m.id) < (?7, ?8)
 ORDER BY m.sort_at DESC, m.id DESC
-LIMIT ?10
+LIMIT ?9
 `
 
 type ListMailViewMessagesBeforeParams struct {
 	ViewID            string      `json:"view_id"`
 	WorkspaceID       string      `json:"workspace_id"`
 	AccountID         interface{} `json:"account_id"`
-	ExcludeSent       int64       `json:"exclude_sent"`
 	OnlyUnread        int64       `json:"only_unread"`
 	OnlyStarred       int64       `json:"only_starred"`
 	OnlyHasAttachment int64       `json:"only_has_attachment"`
@@ -1357,7 +1444,6 @@ func (q *Queries) ListMailViewMessagesBefore(ctx context.Context, arg ListMailVi
 		arg.ViewID,
 		arg.WorkspaceID,
 		arg.AccountID,
-		arg.ExcludeSent,
 		arg.OnlyUnread,
 		arg.OnlyStarred,
 		arg.OnlyHasAttachment,
@@ -1703,6 +1789,12 @@ type UpsertMailViewMembershipParams struct {
 
 // Built-in Mail Views: materialized memberships, move-resilient overrides,
 // live unread counts, filtered message/conversation lists, and local backfill.
+//
+// Folder scope: memberships are kept for mail in any non-Trash/Spam/Drafts
+// folder, but views only show (and count) Inbox mail. A Rule-backed view also
+// shows mail in the folder its rule files mail into (the move_to_folder target,
+// or Archive for an archive action). The read queries below repeat that
+// predicate; ruleViewScope.shows in internal/mail/views_classify.go mirrors it.
 func (q *Queries) UpsertMailViewMembership(ctx context.Context, arg UpsertMailViewMembershipParams) error {
 	_, err := q.db.ExecContext(ctx, upsertMailViewMembership,
 		arg.WorkspaceID,

@@ -620,14 +620,11 @@ func TestMailViewsOverridesSurviveLocalMoveExternalMoveAndUIDValidityReset(t *te
 	_, _, _ = uidNews, uidBlank, uidNotif
 	h.syncAccount(t, acctID)
 
-	if got := viewSubjects(MailViewNewsletters); len(got) != 0 {
-		t.Fatalf("newsletters after external move = %v, want empty", got)
-	}
-	if got := viewSubjects(MailViewInvites); !slices.Equal(got, []string{"Dinner Tonight"}) {
-		t.Fatalf("invites after external move = %v, want [Dinner Tonight]", got)
-	}
-	if got := viewSubjects(MailViewNotifications); !slices.Equal(got, []string{"Login Notice"}) {
-		t.Fatalf("notifications after external move = %v, want [Login Notice]", got)
+	// Mail Views show Inbox mail only, so mail moved out of Inbox leaves every view.
+	for _, viewID := range []string{MailViewNewsletters, MailViewInvites, MailViewNotifications} {
+		if got := viewSubjects(viewID); len(got) != 0 {
+			t.Fatalf("%s after external move to CustomFolder = %v, want empty", viewID, got)
+		}
 	}
 
 	// Confirm the moved blank-ID message got a new row ID yet kept message_id_header blank.
@@ -652,14 +649,30 @@ func TestMailViewsOverridesSurviveLocalMoveExternalMoveAndUIDValidityReset(t *te
 	}
 	h.syncAccount(t, acctID)
 
+	// Moving the re-ingested mail back to INBOX (outside Outpost again) brings it back into the
+	// views, with both overrides intact across the move, the UIDVALIDITY reset and the move back.
+	customStored, err := imapBox.Messages("CustomFolder")
+	if err != nil {
+		t.Fatalf("fakemail Messages(CustomFolder): %v", err)
+	}
+	if len(customStored) != 3 {
+		t.Fatalf("fakemail CustomFolder len = %d, want 3", len(customStored))
+	}
+	for _, sm := range customStored {
+		if _, err := imapBox.Move("CustomFolder", "INBOX", sm.UID); err != nil {
+			t.Fatalf("external move back uid %d: %v", sm.UID, err)
+		}
+	}
+	h.syncAccount(t, acctID)
+
 	if got := viewSubjects(MailViewNewsletters); len(got) != 0 {
-		t.Fatalf("newsletters after UIDVALIDITY reset = %v, want empty", got)
+		t.Fatalf("newsletters after UIDVALIDITY reset and move back = %v, want empty", got)
 	}
 	if got := viewSubjects(MailViewInvites); !slices.Equal(got, []string{"Dinner Tonight"}) {
-		t.Fatalf("invites after UIDVALIDITY reset = %v, want [Dinner Tonight]", got)
+		t.Fatalf("invites after UIDVALIDITY reset and move back = %v, want [Dinner Tonight]", got)
 	}
 	if got := viewSubjects(MailViewNotifications); !slices.Equal(got, []string{"Login Notice"}) {
-		t.Fatalf("notifications after UIDVALIDITY reset = %v, want [Login Notice]", got)
+		t.Fatalf("notifications after UIDVALIDITY reset and move back = %v, want [Login Notice]", got)
 	}
 
 	// 4. Undo using previous states from before the moves (falls back to account_id + view_override_key).
