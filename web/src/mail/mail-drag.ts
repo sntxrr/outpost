@@ -89,7 +89,9 @@ export function evaluateMailViewDrop(
   const scopeRole = ctx.fromSearch
     ? undefined
     : ctx.fromFolderRole ??
-      (ctx.fromUnifiedView === 'drafts' || ctx.fromUnifiedView === 'sent' ? ctx.fromUnifiedView : undefined);
+      (ctx.fromUnifiedView === 'drafts' || ctx.fromUnifiedView === 'sent' || ctx.fromUnifiedView === 'snoozed'
+        ? ctx.fromUnifiedView
+        : undefined);
   const ineligible = ctx.rows.some(
     (row) => row.id.startsWith('drf_') || !isFolderRoleEligibleForMailViews(row.folderRole ?? scopeRole),
   );
@@ -98,7 +100,7 @@ export function evaluateMailViewDrop(
       status: 'invalid',
       reason: 'ineligible-view',
       message: `Can’t add to ${view.name}`,
-      detail: 'Messages in Trash, Spam, Drafts, or Sent can’t be added to Mail Views.',
+      detail: 'Only Inbox mail can be added to Mail Views.',
     };
   }
   return { status: 'valid', action: 'view_add', view: { id: view.id, name: view.name } };

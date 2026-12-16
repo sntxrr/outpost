@@ -43,7 +43,7 @@ type MailConversationSummary struct {
 	SortAt         string `json:"sort_at" doc:"Where the conversation sorts, newest first: latest_at, when it came back from Snooze, or when its linked draft was last edited, whichever is latest."`
 	ResurfacedAt   string `json:"resurfaced_at,omitempty" doc:"When the conversation last came back from Snooze."`
 	SnoozedUntil   string `json:"snoozed_until,omitempty" doc:"When the conversation comes back to the Inbox, while it is snoozed."`
-	CanMoveToInbox bool   `json:"can_move_to_inbox,omitempty" doc:"True in mixed unified views (All Mail, Starred) when the conversation has at least one in-scope message eligible for move_to_inbox."`
+	CanMoveToInbox bool   `json:"can_move_to_inbox,omitempty" doc:"True in mixed unified views (All Mail, Starred) and Rule-backed Mail Views when the conversation has at least one in-scope message outside the Inbox eligible for move_to_inbox."`
 	HasDraft       bool   `json:"has_draft,omitempty" doc:"True when the conversation has at least one saved draft linked to it."`
 	DraftCount     int64  `json:"draft_count,omitempty" doc:"Number of deduplicated saved drafts linked to the conversation."`
 	DraftID        string `json:"draft_id,omitempty" doc:"Newest saved draft linked to the conversation (drf_... or msg_...)."`

@@ -5,6 +5,7 @@ import {
   applyMailViewCounts,
   isFolderRoleEligibleForMailViews,
   isMailViewOverrideTarget,
+  mailViewKeepsMovedRows,
   mailViewNavBadge,
   mailViewUnreadCount,
   mailViewsKey,
@@ -56,14 +57,45 @@ describe('Mail Views helpers', () => {
     expect(isMailViewOverrideTarget({ id: 'invites', supports_overrides: false })).toBe(false);
 
     expect(isFolderRoleEligibleForMailViews(undefined)).toBe(true);
-    expect(isFolderRoleEligibleForMailViews('')).toBe(true);
     expect(isFolderRoleEligibleForMailViews('inbox')).toBe(true);
-    expect(isFolderRoleEligibleForMailViews('archive')).toBe(true);
-    expect(isFolderRoleEligibleForMailViews('snoozed')).toBe(true);
+    expect(isFolderRoleEligibleForMailViews('')).toBe(false);
+    expect(isFolderRoleEligibleForMailViews('archive')).toBe(false);
+    expect(isFolderRoleEligibleForMailViews('snoozed')).toBe(false);
     expect(isFolderRoleEligibleForMailViews('trash')).toBe(false);
     expect(isFolderRoleEligibleForMailViews('spam')).toBe(false);
     expect(isFolderRoleEligibleForMailViews('drafts')).toBe(false);
     expect(isFolderRoleEligibleForMailViews('sent')).toBe(false);
+  });
+
+  it('keeps moved rows in a Mail View only when the destination is still in its folder scope', () => {
+    const rule = 'mrl_01234567-89ab-cdef-0123-456789abcdef';
+    const receipts = { id: 'mfl_receipts', role: '' };
+    const other = { id: 'mfl_other', role: '' };
+    const archive = { id: 'mfl_archive', role: 'archive' };
+    const trash = { id: 'mfl_trash', role: 'trash' };
+    const movesToReceipts = [{ type: 'move_to_folder', folder_id: 'mfl_receipts' }];
+    const archives = [{ type: 'archive' }];
+
+    // Built-in views show Inbox mail only.
+    expect(mailViewKeepsMovedRows('newsletters', 'move_to_inbox', undefined, undefined)).toBe(true);
+    expect(mailViewKeepsMovedRows('newsletters', 'archive', undefined, undefined)).toBe(false);
+    expect(mailViewKeepsMovedRows('newsletters', 'move', receipts, undefined)).toBe(false);
+
+    // A Rule-backed view also shows the folder its rule files mail into.
+    expect(mailViewKeepsMovedRows(rule, 'move', receipts, movesToReceipts)).toBe(true);
+    expect(mailViewKeepsMovedRows(rule, 'move', other, movesToReceipts)).toBe(false);
+    expect(mailViewKeepsMovedRows(rule, 'archive', undefined, movesToReceipts)).toBe(false);
+    expect(mailViewKeepsMovedRows(rule, 'archive', undefined, archives)).toBe(true);
+    expect(mailViewKeepsMovedRows(rule, 'move', archive, archives)).toBe(true);
+    expect(mailViewKeepsMovedRows(rule, 'move', trash, archives)).toBe(false);
+    expect(mailViewKeepsMovedRows(rule, 'trash', undefined, archives)).toBe(false);
+
+    // Without the rule loaded the rows leave; the refetch restores any that stayed.
+    expect(mailViewKeepsMovedRows(rule, 'move', receipts, undefined)).toBe(false);
+    // A move into Inbox keeps rows in every view, with or without the rule loaded.
+    const inbox = { id: 'mfl_inbox', role: 'inbox' };
+    expect(mailViewKeepsMovedRows('newsletters', 'move', inbox, undefined)).toBe(true);
+    expect(mailViewKeepsMovedRows(rule, 'move', inbox, undefined)).toBe(true);
   });
 
   it('parses and patches mail.counts_updated.views in place for both enabled and include_hidden caches', () => {

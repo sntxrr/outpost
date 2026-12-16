@@ -42,7 +42,7 @@ type MailRuleResource struct {
 	Conditions     []MailRuleCondition `json:"conditions" nullable:"false" doc:"Conditions evaluated against each message."`
 	Actions        []MailRuleAction    `json:"actions" nullable:"false" doc:"Actions applied when the rule matches."`
 	StopProcessing bool                `json:"stop_processing" doc:"Stop evaluating lower-priority rules when this rule matches."`
-	ShowAsView     bool                `json:"show_as_view" doc:"When true, matching active mail is shown as a Rule-backed Mail View in Views."`
+	ShowAsView     bool                `json:"show_as_view" doc:"When true, matching mail is shown as a Rule-backed Mail View in Views: mail in the Inbox, plus mail in the folder the rule moves mail into (or Archive when the rule archives)."`
 	ViewName       string              `json:"view_name" doc:"Optional display name for the Rule-backed Mail View (defaults to the rule name when blank)."`
 	MatchCount     int64               `json:"match_count" doc:"Total messages matched by this rule."`
 	LastMatchedAt  *string             `json:"last_matched_at" doc:"Timestamp of the most recent match, or null if never matched."`
@@ -665,6 +665,9 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 			fields.conditionsJSON != current.ConditionsJson ||
 			fields.stopProcessing != current.StopProcessing
 		viewDisplayChanged := effectiveRuleViewName(fields.viewName, fields.name) != effectiveRuleViewName(current.ViewName, current.Name)
+		// The rule's actions decide which folders its view shows besides
+		// Inbox, so changing them changes the view's rows and unread count.
+		viewScopeChanged := fields.actionsJSON != current.ActionsJson
 		enabledChanged := fields.enabled != current.Enabled
 		turnedViewOn := !currentShowAsView && fields.showAsView
 		turnedViewOff := currentShowAsView && !fields.showAsView
@@ -702,7 +705,7 @@ func (s *Service) UpdateRule(ctx context.Context, workspaceID, userID, ruleID, i
 				}
 				wakeBackjob = true
 			}
-			if enabledChanged || turnedViewOn || viewDisplayChanged || matchingFieldsChanged {
+			if enabledChanged || turnedViewOn || viewDisplayChanged || matchingFieldsChanged || viewScopeChanged {
 				op := wsync.OpUpsert
 				if !fields.enabled {
 					op = wsync.OpDelete

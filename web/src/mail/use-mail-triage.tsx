@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useRef, useState, type DragEvent } from 'react';
 import type { SelectionController } from '../components/selection';
 import { closeToast, showToast } from '../components/ui/toast';
-import type { MailFolder, MailMessageDetail } from './api';
+import { useMailRules, type MailFolder, type MailMessageDetail } from './api';
 import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import {
@@ -22,6 +22,7 @@ import { claimMoves, formatMailMoveToast, restoreUndoPoint, stillUndoable, undoM
 import type { MailSelection } from './unified-nav';
 import {
   isFolderRoleEligibleForMailViews,
+  mailViewKeepsMovedRows,
   MailViewOverridePartialError,
   useApplyMailViewOverride,
   useUndoMailViewOverride,
@@ -92,6 +93,9 @@ export function useMailTriage({
   const actions = useMemo(() => availableActions(actionScopeRole), [actionScopeRole]);
 
   const mailAction = useMailAction(userID);
+  // A Rule-backed view keeps rows moved into the folder its rule files mail
+  // into, so its rule's actions decide whether moved rows stay on screen.
+  const mailRules = useMailRules(userID, selection.kind === 'mail_view' && selection.id.startsWith('mrl_'));
   const applyViewOverride = useApplyMailViewOverride(userID);
   const undoViewOverride = useUndoMailViewOverride(userID);
   const queryClient = useQueryClient();
@@ -290,16 +294,20 @@ export function useMailTriage({
     const ids = rows.map((row) => row.id);
     const before = undoPoint(ids);
     const destination = action === 'move' ? folders.find((f) => f.id === destinationFolderID) : undefined;
-    const movesToTrashOrSpam = destination?.role === 'trash' || destination?.role === 'spam';
+    const staysInMailView =
+      selection.kind === 'mail_view' &&
+      mailViewKeepsMovedRows(
+        selection.id,
+        action,
+        destination,
+        mailRules.data?.find((r) => r.id === selection.id)?.actions,
+      );
     const staysInMixedList =
       !searchActive &&
       ((selection.kind === 'unified' &&
         (selection.id === 'all_mail' || selection.id === 'flagged') &&
         action === 'move_to_inbox') ||
-        (selection.kind === 'mail_view' &&
-          (action === 'archive' ||
-            action === 'move_to_inbox' ||
-            (action === 'move' && !movesToTrashOrSpam))));
+        staysInMailView);
     if (movingActions.has(action)) {
       if (staysInMixedList) {
         if (selecting) rowSelection.clear();
@@ -319,6 +327,7 @@ export function useMailTriage({
             : undefined
         : undefined,
       mailViewID: !searchActive && selection.kind === 'mail_view' ? selection.id : undefined,
+      staysInMailView,
       destinationFolderID,
     }).then((result) => {
       if (action === 'delete' || !movingActions.has(action)) return;
@@ -401,8 +410,12 @@ export function useMailTriage({
 
   function canEditMailViews(rows: readonly ListRow[]): boolean {
     if (rows.length === 0) return false;
+    // Rows listed in a Mail View are in its folder scope, which for a
+    // Rule-backed view can include the rule's own folder; the server checks.
+    const inMailView = !searchActive && selection.kind === 'mail_view';
     return rows.every((row) => {
       if (row.id.startsWith('drf_')) return false;
+      if (inMailView) return true;
       const role =
         row.folderRole ??
         (row.id === activeMessage?.id ? activeMessageFolderRole : undefined) ??

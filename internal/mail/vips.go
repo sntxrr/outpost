@@ -387,8 +387,9 @@ func (s *Service) DeleteVIP(ctx context.Context, workspaceID, userID, vipID stri
 	return nil
 }
 
-// appendLiveVIPViewsTx merges "vip" into viewsByMsg for each active non-draft,
-// non-Trash/Spam/Drafts/Sent message whose From address matches a live VIP.
+// appendLiveVIPViewsTx merges "vip" into viewsByMsg for each non-draft Inbox
+// message whose From address matches a live VIP. Like every built-in Mail
+// View, VIP shows Inbox mail only.
 func appendLiveVIPViewsTx(
 	ctx context.Context,
 	q *sqlcgen.Queries,
@@ -408,7 +409,7 @@ func appendLiveVIPViewsTx(
 		vipSet[em] = struct{}{}
 	}
 	for _, c := range candidates {
-		if c.isDraft || isViewExcludedFolderRole(c.folderRole) {
+		if c.isDraft || !builtInViewShowsFolderRole(c.folderRole) {
 			continue
 		}
 		addr := strings.ToLower(strings.TrimSpace(c.fromAddress))

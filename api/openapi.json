@@ -9364,7 +9364,7 @@
             "type": "string"
           },
           "can_move_to_inbox": {
-            "description": "True in mixed unified views (All Mail, Starred) when the conversation has at least one in-scope message eligible for move_to_inbox.",
+            "description": "True in mixed unified views (All Mail, Starred) and Rule-backed Mail Views when the conversation has at least one in-scope message outside the Inbox eligible for move_to_inbox.",
             "type": "boolean"
           },
           "draft_count": {
@@ -11979,7 +11979,7 @@
             "type": "integer"
           },
           "show_as_view": {
-            "description": "When true, matching active mail is shown as a Rule-backed Mail View in Views.",
+            "description": "When true, matching mail is shown as a Rule-backed Mail View in Views: mail in the Inbox, plus mail in the folder the rule moves mail into (or Archive when the rule archives).",
             "type": "boolean"
           },
           "stop_processing": {
@@ -12903,12 +12903,12 @@
             "type": "boolean"
           },
           "unread_conversations": {
-            "description": "Live distinct unread active conversation count in this view.",
+            "description": "Live count of distinct unread conversations in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder).",
             "format": "int64",
             "type": "integer"
           },
           "unread_messages": {
-            "description": "Live unread active message count in this view.",
+            "description": "Live unread message count in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder).",
             "format": "int64",
             "type": "integer"
           }
@@ -60997,7 +60997,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List keyset-paginated active conversations in a Mail View with optional All Mail filter chips",
+        "summary": "List keyset-paginated conversations in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips",
         "tags": [
           "Mail"
         ]
@@ -61214,7 +61214,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List keyset-paginated active messages in a Mail View with optional All Mail filter chips",
+        "summary": "List keyset-paginated messages in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips",
         "tags": [
           "Mail"
         ]

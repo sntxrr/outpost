@@ -86,7 +86,10 @@ type BuiltInViewClassificationInput struct {
 }
 
 // isViewExcludedFolderRole reports whether messages in a folder with role are
-// excluded from active incoming Built-in Mail Views (Trash, Spam, Drafts, Sent).
+// skipped when classifying Built-in Mail View memberships (Trash, Spam, Drafts,
+// Sent). Membership rows for mail in other folders (Archive, custom folders)
+// are kept so the message reappears when it moves back to Inbox; which
+// memberships are shown is decided by builtInViewShowsFolderRole.
 func isViewExcludedFolderRole(role string) bool {
 	switch role {
 	case RoleTrash, RoleSpam, RoleDrafts, RoleSent:
@@ -97,7 +100,8 @@ func isViewExcludedFolderRole(role string) bool {
 }
 
 // isRuleViewExcludedFolderRole reports whether messages in a folder with role
-// are excluded from Rule-backed Mail Views (Trash, Spam, Drafts).
+// are skipped when classifying Rule-backed Mail View memberships (Trash, Spam,
+// Drafts). Which memberships are shown is decided by ruleViewScope.
 func isRuleViewExcludedFolderRole(role string) bool {
 	switch role {
 	case RoleTrash, RoleSpam, RoleDrafts:
@@ -105,6 +109,53 @@ func isRuleViewExcludedFolderRole(role string) bool {
 	default:
 		return false
 	}
+}
+
+// builtInViewShowsFolderRole reports whether Built-in Mail Views (VIP,
+// Invites, Notifications, Newsletters, Purchases) show mail in a folder with
+// role: Inbox only. The SQL list and count queries in mail_views.sql and
+// mail_vips.sql apply the same rule.
+func builtInViewShowsFolderRole(role string) bool {
+	return role == RoleInbox
+}
+
+// ruleViewScope is the set of folders a Rule-backed Mail View shows: Inbox,
+// plus the folder the rule itself files matching mail into, so a rule that
+// both moves mail and shows it as a view is never empty.
+type ruleViewScope struct {
+	moveFolderID string
+	archive      bool
+}
+
+// ruleViewScopeFromActions derives a Rule-backed Mail View's folder scope from
+// the rule's actions: move_to_folder adds its target folder and archive adds
+// the Archive folder. Trash never joins the scope.
+func ruleViewScopeFromActions(actions []MailRuleAction) ruleViewScope {
+	var sc ruleViewScope
+	for _, a := range actions {
+		switch a.Type {
+		case RuleActionMoveToFolder:
+			sc.moveFolderID = a.FolderID
+		case RuleActionArchive:
+			sc.archive = true
+		}
+	}
+	return sc
+}
+
+// shows reports whether the view shows mail stored in folderID with role.
+// The SQL list and count queries in mail_views.sql apply the same rule.
+func (sc ruleViewScope) shows(folderID, role string) bool {
+	if role == RoleInbox {
+		return true
+	}
+	if isRuleViewExcludedFolderRole(role) {
+		return false
+	}
+	if sc.moveFolderID != "" && folderID == sc.moveFolderID {
+		return true
+	}
+	return sc.archive && role == RoleArchive
 }
 
 // evaluateRuleViewsForMessage evaluates enabled Mail Rules in priority order

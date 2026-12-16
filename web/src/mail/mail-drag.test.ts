@@ -208,7 +208,7 @@ describe('evaluateMailViewDrop', () => {
     const ctx: MailDragContext = {
       rows: [
         makeRow({ id: 'msg_1', accountID: 'mac_a', folderRole: 'inbox' }),
-        makeRow({ id: 'msg_2', accountID: 'mac_b', folderRole: 'archive' }),
+        makeRow({ id: 'msg_2', accountID: 'mac_b', folderRole: 'inbox' }),
       ],
       fromUnifiedView: 'all_mail',
       fromSearch: false,
@@ -252,8 +252,8 @@ describe('evaluateMailViewDrop', () => {
     });
   });
 
-  it('refuses rows from Trash, Spam, Drafts, or Sent with a clear invalid verdict', () => {
-    for (const role of ['trash', 'spam', 'drafts', 'sent'] as const) {
+  it('refuses rows from any folder but Inbox with a clear invalid verdict', () => {
+    for (const role of ['trash', 'spam', 'drafts', 'sent', 'archive', 'snoozed', ''] as const) {
       const ctx: MailDragContext = {
         rows: [makeRow({ id: 'msg_1', folderRole: role })],
         fromFolderID: `mfl_a_${role}`,
@@ -265,8 +265,18 @@ describe('evaluateMailViewDrop', () => {
         status: 'invalid',
         reason: 'ineligible-view',
         message: 'Can’t add to Newsletters',
-        detail: 'Messages in Trash, Spam, Drafts, or Sent can’t be added to Mail Views.',
+        detail: 'Only Inbox mail can be added to Mail Views.',
       });
     }
+  });
+
+  it('refuses conversation rows dragged from the unified Snoozed view, which carry no folder role', () => {
+    const ctx: MailDragContext = {
+      rows: [makeRow({ id: 'thr_1', folderRole: undefined })],
+      fromUnifiedView: 'snoozed',
+      fromSearch: false,
+      allowedActions: availableActions('snoozed'),
+    };
+    expect(evaluateMailViewDrop(ctx, newslettersView)).toMatchObject({ status: 'invalid', reason: 'ineligible-view' });
   });
 });

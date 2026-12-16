@@ -2310,17 +2310,13 @@ func TestInteropMailViewsExternalMovePreservesOverrides(t *testing.T) {
 		t.Fatalf("Dovecot Projects after external move = %v, want 3 messages", got)
 	}
 
-	// Sync Outpost and verify every override and auto-classification survived the external move.
+	// Sync Outpost. Mail Views show Inbox mail only, so mail moved into Projects leaves every view.
 	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
 
-	if got := viewSubjects(mail.MailViewNewsletters); len(got) != 0 {
-		t.Fatalf("newsletters after external Dovecot move = %v, want empty (manual_remove preserved)", got)
-	}
-	if got := viewSubjects(mail.MailViewInvites); !slices.Equal(got, []string{"Dovecot Blank MessageID Invite"}) {
-		t.Fatalf("invites after external Dovecot move = %v, want [Dovecot Blank MessageID Invite] (manual_add preserved)", got)
-	}
-	if got := viewSubjects(mail.MailViewNotifications); !slices.Equal(got, []string{"Dovecot External Move Alert"}) {
-		t.Fatalf("notifications after external Dovecot move = %v, want [Dovecot External Move Alert]", got)
+	for _, viewID := range []string{mail.MailViewNewsletters, mail.MailViewInvites, mail.MailViewNotifications} {
+		if got := viewSubjects(viewID); len(got) != 0 {
+			t.Fatalf("%s after external Dovecot move to Projects = %v, want empty", viewID, got)
+		}
 	}
 
 	// Verify the moved blank-Message-ID message is a fresh row with synthetic view_override_key
@@ -2341,6 +2337,26 @@ func TestInteropMailViewsExternalMovePreservesOverrides(t *testing.T) {
 	}
 	if !strings.HasPrefix(blankOverrideKey, "outpost-local-") || !strings.HasSuffix(blankOverrideKey, "@local.invalid") {
 		t.Fatalf("view_override_key = %q, want synthetic outpost-local-*@local.invalid", blankOverrideKey)
+	}
+
+	// The external client moves all three back into INBOX. Every override and auto-classification
+	// survived both moves.
+	if _, err := extClient.Select("Projects", nil).Wait(); err != nil {
+		t.Fatalf("external IMAP SELECT Projects: %v", err)
+	}
+	if _, err := extClient.Move(imap.SeqSetNum(1, 2, 3), "INBOX").Wait(); err != nil {
+		t.Fatalf("external IMAP MOVE back to INBOX: %v", err)
+	}
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+
+	if got := viewSubjects(mail.MailViewNewsletters); len(got) != 0 {
+		t.Fatalf("newsletters after move back to INBOX = %v, want empty (manual_remove preserved)", got)
+	}
+	if got := viewSubjects(mail.MailViewInvites); !slices.Equal(got, []string{"Dovecot Blank MessageID Invite"}) {
+		t.Fatalf("invites after move back to INBOX = %v, want [Dovecot Blank MessageID Invite] (manual_add preserved)", got)
+	}
+	if got := viewSubjects(mail.MailViewNotifications); !slices.Equal(got, []string{"Dovecot External Move Alert"}) {
+		t.Fatalf("notifications after move back to INBOX = %v, want [Dovecot External Move Alert]", got)
 	}
 
 	// Undo the pre-move manual_remove on the Newsletter (stale message_id falls back to account_id + view_override_key).

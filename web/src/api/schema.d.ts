@@ -3941,7 +3941,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List keyset-paginated active conversations in a Mail View with optional All Mail filter chips */
+        /** List keyset-paginated conversations in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips */
         get: operations["listMailViewConversations"];
         put?: never;
         post?: never;
@@ -3958,7 +3958,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List keyset-paginated active messages in a Mail View with optional All Mail filter chips */
+        /** List keyset-paginated messages in a Mail View (Inbox mail, plus a Rule-backed view's destination folder) with optional All Mail filter chips */
         get: operations["listMailViewMessages"];
         put?: never;
         post?: never;
@@ -9585,7 +9585,7 @@ export interface components {
         };
         MailConversationSummary: {
             account_id: string;
-            /** @description True in mixed unified views (All Mail, Starred) when the conversation has at least one in-scope message eligible for move_to_inbox. */
+            /** @description True in mixed unified views (All Mail, Starred) and Rule-backed Mail Views when the conversation has at least one in-scope message outside the Inbox eligible for move_to_inbox. */
             can_move_to_inbox?: boolean;
             /**
              * Format: int64
@@ -10490,7 +10490,7 @@ export interface components {
              * @description Zero-based evaluation priority order.
              */
             position: number;
-            /** @description When true, matching active mail is shown as a Rule-backed Mail View in Views. */
+            /** @description When true, matching mail is shown as a Rule-backed Mail View in Views: mail in the Inbox, plus mail in the folder the rule moves mail into (or Archive when the rule archives). */
             show_as_view: boolean;
             /** @description Stop evaluating lower-priority rules when this rule matches. */
             stop_processing: boolean;
@@ -10819,12 +10819,12 @@ export interface components {
             supports_overrides: boolean;
             /**
              * Format: int64
-             * @description Live distinct unread active conversation count in this view.
+             * @description Live count of distinct unread conversations in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder).
              */
             unread_conversations: number;
             /**
              * Format: int64
-             * @description Live unread active message count in this view.
+             * @description Live unread message count in this view, counting only mail the view shows (Inbox mail, plus a Rule-backed view's destination folder).
              */
             unread_messages: number;
         };

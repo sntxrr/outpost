@@ -439,8 +439,9 @@ export interface UpdateMailRuleFields {
   view_name?: string;
 }
 
-export function useMailRules(userID: string) {
+export function useMailRules(userID: string, enabled = true) {
   return useQuery({
+    enabled,
     queryKey: mailRulesKey(userID),
     queryFn: async ({ signal }) => {
       const data = requireData(await apiClient.GET('/api/v1/mail/rules', { signal }));

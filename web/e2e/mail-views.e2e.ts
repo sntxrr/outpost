@@ -126,8 +126,9 @@ test('Views sidebar sits beneath All Mail before Accounts, persists collapse, li
     mail_tab_title_count: true,
   });
 
-  // Deliver 1 calendar invite, 1 automated notification, 1 newsletter (unread in Archive so Inbox unread = 0),
-  // and 1 read human Inbox email so we can verify view unread badges do NOT inflate the rail badge or tab title.
+  // Deliver 1 calendar invite, 1 automated notification, 1 newsletter (unread in Archive, which Mail Views
+  // leave out), and 1 read human Inbox email. Later an unread newsletter lands in Inbox so we can verify
+  // view unread badges do NOT inflate the rail badge or tab title.
   await fakeMail.deliverMessage({
     mailbox: 'INBOX',
     subject: 'Quarterly Design Review',
@@ -160,7 +161,7 @@ test('Views sidebar sits beneath All Mail before Accounts, persists collapse, li
     from: 'Weekly Digest <digest@news.example>',
     to: [fakeMail.username],
     subject: 'Archived unread newsletter',
-    body: 'This archived newsletter is unread in Newsletters view only.',
+    body: 'Mail Views show Inbox mail only, so this archived newsletter stays out of Newsletters.',
     headers: {
       'Message-ID': '<mv-news-archived-unread@news.example>',
       'List-Id': 'Weekly Digest <digest.news.example>',
@@ -218,38 +219,44 @@ test('Views sidebar sits beneath All Mail before Accounts, persists collapse, li
   await expect(listPane.locator('.mail-message-row', { hasText: 'Archived unread newsletter' })).toHaveCount(0);
   await expect(listPane.locator('[data-mail-view-pill]')).toHaveCount(0);
 
-  // Newsletters has 1 unread (in Archive): shows dot indicator in badge_mode="dot" while
-  // Navigation Rail badge and browser tab title stay 0 / uninflated (Inbox unread is 0).
-  await expect(viewsSection.getByTestId('mail-view-badge-dot-newsletters')).toBeVisible();
+  // The unread newsletter is in Archive, so Newsletters has no unread badge and Inbox unread stays 0.
+  await expect(viewsSection.getByTestId('mail-view-badge-dot-newsletters')).toHaveCount(0);
   await expect(viewsSection.getByTestId('mail-view-badge-dot-invites')).toHaveCount(0);
   await expect(page.getByTestId('mail-rail-dot')).toHaveCount(0);
   await expect(page.getByTestId('mail-rail-count')).toHaveCount(0);
   await expect(page).not.toHaveTitle(/^\(\d+\)/);
 
-  // Switch badge_mode to count -> Newsletters shows "1", rail still has no badge.
+  // Switch badge_mode to count -> still no Newsletters badge.
   await setPreferences(context, origin, { badge_mode: 'count' });
   await page.reload();
-  await expect(viewsSection.getByTestId('mail-view-badge-count-newsletters')).toHaveText('1');
+  await expect(viewsSection.getByTestId('mail-view-badge-count-newsletters')).toHaveCount(0);
   await expect(page.getByTestId('mail-rail-count')).toHaveCount(0);
 
-  // Live SSE update: deliver a new unread newsletter into Archive and sync -> count increments to 2 live without reload.
+  // Live SSE update: deliver an unread newsletter into Inbox and sync -> Newsletters shows 1 live without
+  // reload, and the rail badge and tab title count it once (Inbox unread), not once more for the view.
   await fakeMail.deliverMessage({
-    mailbox: 'Archive',
+    mailbox: 'INBOX',
     from: 'Weekly Digest <digest@news.example>',
     to: [fakeMail.username],
-    subject: 'Second archived unread newsletter',
+    subject: 'Inbox unread newsletter',
     body: 'Arrived live over SSE.',
     headers: {
-      'Message-ID': '<mv-news-archived-unread-2@news.example>',
+      'Message-ID': '<mv-news-inbox-unread@news.example>',
       'List-Id': 'Weekly Digest <digest.news.example>',
       'List-Unsubscribe': '<mailto:unsub@news.example>',
     },
     date: hoursAgo(1),
   });
   await post(context, origin, `/mail/accounts/${account.id}/sync`, {});
-  await expect(viewsSection.getByTestId('mail-view-badge-count-newsletters')).toHaveText('2');
-  await expect(page.getByTestId('mail-rail-count')).toHaveCount(0);
-  await expect(page).not.toHaveTitle(/^\(\d+\)/);
+  await expect(viewsSection.getByTestId('mail-view-badge-count-newsletters')).toHaveText('1');
+  await expect(page.getByTestId('mail-rail-count')).toHaveText('1');
+  await expect(page).toHaveTitle(/^\(1\) /);
+
+  // Newsletters lists the Inbox newsletter and leaves out the archived one.
+  await viewsSection.locator('[data-mail-view="newsletters"]').click();
+  await expect(listPane.getByRole('heading', { name: 'Newsletters' })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Inbox unread newsletter' })).toBeVisible();
+  await expect(listPane.locator('.mail-message-row', { hasText: 'Archived unread newsletter' })).toHaveCount(0);
 
   // Switch badge_mode to off -> indicator disappears.
   await setPreferences(context, origin, { badge_mode: 'off' });
@@ -275,7 +282,7 @@ test('Views sidebar sits beneath All Mail before Accounts, persists collapse, li
   await expect(page.getByTestId('mail-views-settings')).toBeVisible();
 });
 
-test('Mail Views support All Mail filter chips, density, account color bars, and full triage (Archive keeps mail in view; Trash/Spam removes it)', async ({
+test('Mail Views support All Mail filter chips, density, account color bars, and full triage (Archive, Trash and Spam take mail out of the view; Undo brings it back)', async ({
   page,
   context,
   origin,
@@ -390,18 +397,30 @@ test('Mail Views support All Mail filter chips, density, account color bars, and
   await page.getByRole('menuitemradio', { name: /Comfortable/ }).click();
   await expect(listPane.locator('.mail-message-list')).toHaveAttribute('data-density', 'comfortable');
 
-  // Archive removes mail from Inbox while keeping it visible in Newsletters view.
+  // Mail Views show Inbox mail only: Archive takes the message out of Newsletters, and Undo (which moves
+  // it back to Inbox) brings it back.
   await craftRow.click();
   const readerBar = page.getByTestId('mail-reading-pane').getByTestId('mail-thread-bar');
   await readerBar.getByRole('button', { name: 'Archive', exact: true }).click();
-  await expect(page.getByText(/Archived 1/)).toBeVisible();
+  const archivedToast = page.getByTestId('toast').filter({ hasText: /Archived 1/ });
+  await expect(archivedToast).toBeVisible();
+  await expect(craftRow).toHaveCount(0);
+  await archivedToast.getByRole('button', { name: 'Undo', exact: true }).click();
   await expect(craftRow).toBeVisible();
 
-  // Confirm it left All Inboxes, while still present in Newsletters.
+  // Archive it again: it stays out of Newsletters after a fresh load, and out of All Inboxes.
+  await craftRow.click();
+  await readerBar.getByRole('button', { name: 'Archive', exact: true }).click();
+  await expect(craftRow).toHaveCount(0);
+  await page.reload();
+  await viewsSection.locator('[data-mail-view="newsletters"]').click();
+  await expect(listPane.getByRole('heading', { name: 'Newsletters' })).toBeVisible();
+  await expect(workRow).toBeVisible();
+  await expect(craftRow).toHaveCount(0);
   await sidebar.getByRole('navigation', { name: 'Unified views' }).getByRole('button', { name: /^All Inboxes/ }).click();
   await expect(listPane.locator('.mail-message-row', { hasText: 'Craft Weekly Issue 42' })).toHaveCount(0);
   await viewsSection.locator('[data-mail-view="newsletters"]').click();
-  await expect(craftRow).toBeVisible();
+  await expect(workRow).toBeVisible();
 
   // Trash removes the item from Newsletters view.
   await workRow.click();
