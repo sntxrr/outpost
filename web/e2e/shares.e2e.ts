@@ -730,7 +730,7 @@ test.describe('Read-only Share Links', () => {
         'Public share page must not fetch Workspace, Pillar, Settings, Admin, or heavy vendor chunks',
       ).toEqual([]);
       expect(
-        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|thumbnails|views)-[^/]+\.css$/.test(path)),
+        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|shares|thumbnails|views)-[^/]+\.css$/.test(path)),
         'Public share page must not fetch drive.css or other Pillar/Settings/Admin stylesheets',
       ).toEqual([]);
       expect(cspViolations).toEqual([]);
