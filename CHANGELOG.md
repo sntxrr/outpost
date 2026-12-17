@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.0.2-rc.7
+
+Seventh release candidate for v1.0.2. Fixes dropped rapid deletes in **Mail** by
+running undoable mail moves (Trash, Archive, Move, Spam, Not spam, and Move to
+Inbox) optimistically through a serialized background FIFO queue with in-place
+failure rollback, named **Retry** toasts, and **Undo** that works whether a
+move is still queued, in flight, or completed. No database migrations since
+rc.6. See the [v1.0.2-rc.7 release notes](docs/releases/v1.0.2-rc.7.md) for
+full details and upgrade steps.
+
+- **Optimistic Mail delete & background FIFO queue (#973, PR #974):** deleting,
+  archiving, moving, or marking spam removes rows from the list, Mail Views,
+  search results, and reading pane synchronously and advances selection to the
+  next message without waiting for message bodies to load or blocking toolbar
+  buttons; server moves drain strictly in FIFO order while keeping committed
+  rows hidden across premature SSE refreshes; failed moves restore the row in
+  place and show a named error toast (`Couldn’t move '<subject>' to Trash`)
+  with **Retry**; and **Undo** works whether the move is still queued
+  (cancelled locally without hitting the server), in flight, or finished.
+
 ## v1.0.2-rc.6
 
 Sixth release candidate for v1.0.2. Overhauls **Mail** reading-pane space
