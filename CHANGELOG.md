@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.0.2-rc.6
+
+Sixth release candidate for v1.0.2. Overhauls **Mail** reading-pane space
+efficiency so HTML emails auto-size to their full natural height with zero
+nested scrollbars (scrolling the subject, sender header, and notices out of
+view underneath the **Workspace Header** and reading-pane toolbar like Gmail),
+scales wide HTML newsletters to fit pane width with custom in-pane touch
+pinch-to-zoom on phones, and tightens front-matter spacing and the
+remote-images notice. No database migrations since rc.5. See the
+[v1.0.2-rc.6 release notes](docs/releases/v1.0.2-rc.6.md) for full details and
+upgrade steps.
+
+- **Single-scroll auto-sized HTML reader & scale-to-fit (#968, PR #972,
+  ADR-0034):** HTML email frames use `sandbox="allow-same-origin allow-popups
+  allow-popups-to-escape-sandbox"` (keeping `allow-scripts` off and
+  `script-src 'none'`) with continuous client-side `ResizeObserver` + image/font
+  load measurement across single-message, flat-mode, multi-message
+  conversations, Top/Bottom split, and phone; short emails hug content height;
+  wide tables scale down to fit with zero horizontal overflow and custom
+  in-pane phone pinch-to-zoom (keeping the back row and bottom bar at 1×);
+  measurement failures show a bottom `"This message may be cut off. View full
+  message."` link instead of an inner scrollbar; and front-matter padding plus
+  the one-line remote-images notice (`Always load from this sender` with full
+  address tooltip) are tightened.
+
 ## v1.0.2-rc.5
 
 Fifth release candidate for v1.0.2. Fixes the reading-pane **Unsubscribe**
