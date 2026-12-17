@@ -940,3 +940,126 @@ func TestUnsubscribeAccountRemovalCancelsQueuedAndMidFlightJobs(t *testing.T) {
 		t.Fatalf("unexpected job payload: %s", payloadRaw)
 	}
 }
+
+func TestUpdateMessagePreservesUnsubscribeMode(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	clk := clock.NewFake(now)
+	store := dbtest.Open(t, db.OpenOptions{DataDir: dir, Clock: clk})
+	ring, err := crypto.LoadKeyRing("", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crypt, err := crypto.NewService(store, ring, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(crypt.Close)
+
+	mgr, err := jobs.NewManager(jobs.Options{Store: store, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{DataDir: dir}
+	svc, err := NewService(Options{
+		Config: func() *config.Config { return cfg },
+		Store:  store,
+		Crypto: crypt,
+		Clock:  clk,
+		Sync:   wsync.NewService(store, clk),
+		Jobs:   mgr,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	userID := id.MustNew(id.PrefixUser)
+	ws := "wks_" + strings.TrimPrefix(userID, "usr_")
+	nowStr := db.FormatTime(now)
+	if err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if _, err := q.InsertUser(ctx, sqlcgen.InsertUserParams{
+			ID: userID, Email: "alice@example.test", Username: "alice", DisplayName: "Alice",
+			Status: "active", CreatedAt: nowStr, UpdatedAt: nowStr,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertWorkspace(ctx, sqlcgen.InsertWorkspaceParams{ID: ws, UserID: userID, CreatedAt: nowStr}); err != nil {
+			return err
+		}
+		return crypt.EnsureUserDEKTx(ctx, q, userID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	acct, err := svc.CreateAccount(ctx, ws, userID, CreateAccountParams{
+		Name:         "Mail",
+		Email:        "alice@example.test",
+		Provider:     ProviderGeneric,
+		IMAPHost:     "imap.example.test",
+		IMAPPort:     993,
+		IMAPSecurity: SecurityTLS,
+		IMAPUsername: "alice@example.test",
+		IMAPPassword: "secret",
+		SMTPHost:     "smtp.example.test",
+		SMTPPort:     587,
+		SMTPSecurity: SecurityStartTLS,
+		SMTPUsername: "alice@example.test",
+		SMTPPassword: "secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	folderID := id.MustNew(id.PrefixMailFolder)
+	if _, err := store.Writer().ExecContext(ctx,
+		`INSERT INTO mail_folders (id, workspace_id, mail_account_id, imap_name, display_name, delimiter, role, detected_role, selectable, uidvalidity, created_at, updated_at)
+		 VALUES (?, ?, ?, 'INBOX', 'INBOX', '/', 'inbox', 'inbox', 1, 1, ?, ?)`,
+		folderID, ws, acct.ID, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+
+	unverifiedID := id.MustNew(id.PrefixMessage)
+	verifiedID := id.MustNew(id.PrefixMessage)
+	for _, tc := range []struct {
+		id       string
+		uid      int64
+		verified int
+	}{
+		{id: unverifiedID, uid: 1, verified: 0},
+		{id: verifiedID, uid: 2, verified: 1},
+	} {
+		threadID := id.MustNew(id.PrefixThread)
+		if _, err := store.Writer().ExecContext(ctx,
+			`INSERT INTO mail_messages (
+				id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+				subject, from_name, from_address, from_json, received_at, sort_at,
+				body_fetched, is_read, auth_sender_verified, list_id, list_unsubscribe,
+				list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind,
+				created_at, updated_at
+			) VALUES (?, ?, ?, ?, 1, ?, ?, 'Digest', 'Brand', 'news@brand.test', '[{"name":"Brand","address":"news@brand.test"}]', ?, ?, 1, 0, ?, '<d.brand.test>', '<https://brand.test/unsub>', 'List-Unsubscribe=One-Click', 1, 'list_id:d.brand.test', 'none', ?, ?)`,
+			tc.id, ws, acct.ID, folderID, tc.uid, threadID, nowStr, nowStr, tc.verified, nowStr, nowStr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	markRead := true
+	unverifiedDetail, err := svc.UpdateMessage(ctx, ws, userID, unverifiedID, UpdateMessageParams{IsRead: &markRead})
+	if err != nil {
+		t.Fatalf("UpdateMessage(unverified): %v", err)
+	}
+	if unverifiedDetail.Unsubscribe.Mode != UnsubscribeModeNone {
+		t.Fatalf("UpdateMessage(unverified).Unsubscribe.Mode = %q, want %q", unverifiedDetail.Unsubscribe.Mode, UnsubscribeModeNone)
+	}
+
+	verifiedDetail, err := svc.UpdateMessage(ctx, ws, userID, verifiedID, UpdateMessageParams{IsRead: &markRead})
+	if err != nil {
+		t.Fatalf("UpdateMessage(verified): %v", err)
+	}
+	if verifiedDetail.Unsubscribe.Mode != UnsubscribeModeOneClickPost {
+		t.Fatalf("UpdateMessage(verified).Unsubscribe.Mode = %q, want %q", verifiedDetail.Unsubscribe.Mode, UnsubscribeModeOneClickPost)
+	}
+}

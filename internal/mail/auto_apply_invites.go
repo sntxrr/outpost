@@ -141,7 +141,8 @@ func (s *Service) runAutoApplyCalendarInviteJob(ctx context.Context, rc jobs.Run
 	if err != nil {
 		return err
 	}
-	if AuthservMatcherForAccount(acct.Provider, acct.ImapHost).IsEmpty() {
+	learnedAuthserv := s.loadAccountTrustedAuthservID(ctx, workspaceID, acct.ID)
+	if AuthservMatcherForAccountWithLearned(acct.Provider, acct.ImapHost, learnedAuthserv).IsEmpty() && !s.dkimDNSVerificationEnabled() {
 		return nil
 	}
 

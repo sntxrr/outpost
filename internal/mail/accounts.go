@@ -131,6 +131,9 @@ type MailAccountResource struct {
 	// SearchArchive is read-only progress of full-history mail search indexing,
 	// set for IMAP accounts only.
 	SearchArchive *MailAccountSearchArchive `json:"search_archive,omitempty" readOnly:"true" doc:"Read-only full-history mail search archive progress, for IMAP accounts only."`
+	// AuthFilter is the read-only learned inbound mail filter status for this
+	// Mail Account.
+	AuthFilter *MailAccountAuthFilter `json:"auth_filter,omitempty" readOnly:"true" doc:"Read-only learned inbound authentication filter status for this Mail Account."`
 	// POP3 is set for a POP3 account only.
 	POP3 *MailAccountPOP3 `json:"pop3,omitempty" doc:"Server retention, for a POP3 account only."`
 }
@@ -517,12 +520,25 @@ func (s *Service) ListAccounts(ctx context.Context, workspaceID, after string, l
 	for _, st := range archiveStates {
 		archiveByAcct[st.MailAccountID] = st
 	}
+	authFilters, err := s.store.Queries().ListMailAccountAuthFiltersForWorkspace(ctx, workspaceID)
+	if err != nil {
+		return pagination.Page[MailAccountResource]{}, err
+	}
+	authFilterByAcct := make(map[string]sqlcgen.MailAccountAuthFilter, len(authFilters))
+	for _, af := range authFilters {
+		authFilterByAcct[af.MailAccountID] = af
+	}
 
 	items := make([]MailAccountResource, 0, len(page.Items))
 	for _, r := range page.Items {
 		res := accountFromRow(r)
 		if st, ok := archiveByAcct[r.ID]; ok {
 			res.SearchArchive = searchArchiveFromState(r.Protocol, &st)
+		}
+		if af, ok := authFilterByAcct[r.ID]; ok {
+			res.AuthFilter = authFilterResourceFromRow(&af)
+		} else {
+			res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 		}
 		items = append(items, res)
 	}
@@ -605,6 +621,14 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 		for _, st := range archiveStates {
 			archiveByAcct[st.MailAccountID] = st
 		}
+		authFilters, err := q.ListMailAccountAuthFiltersForWorkspace(ctx, workspaceID)
+		if err != nil {
+			return err
+		}
+		authFilterByAcct := make(map[string]sqlcgen.MailAccountAuthFilter, len(authFilters))
+		for _, af := range authFilters {
+			authFilterByAcct[af.MailAccountID] = af
+		}
 
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		resources = make([]MailAccountResource, 0, len(accountIDs))
@@ -614,6 +638,11 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 				res := accountFromRow(cur)
 				if st, ok := archiveByAcct[cur.ID]; ok {
 					res.SearchArchive = searchArchiveFromState(cur.Protocol, &st)
+				}
+				if af, ok := authFilterByAcct[cur.ID]; ok {
+					res.AuthFilter = authFilterResourceFromRow(&af)
+				} else {
+					res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 				}
 				resources = append(resources, res)
 				continue
@@ -630,6 +659,11 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 			res := accountFromRow(updated)
 			if st, ok := archiveByAcct[updated.ID]; ok {
 				res.SearchArchive = searchArchiveFromState(updated.Protocol, &st)
+			}
+			if af, ok := authFilterByAcct[updated.ID]; ok {
+				res.AuthFilter = authFilterResourceFromRow(&af)
+			} else {
+				res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 			}
 			resources = append(resources, res)
 			ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
@@ -684,6 +718,17 @@ func (s *Service) GetAccount(ctx context.Context, workspaceID, accountID string)
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return MailAccountResource{}, err
 		}
+	}
+	af, err := s.store.Queries().GetMailAccountAuthFilter(ctx, sqlcgen.GetMailAccountAuthFilterParams{
+		WorkspaceID:   workspaceID,
+		MailAccountID: accountID,
+	})
+	if err == nil {
+		res.AuthFilter = authFilterResourceFromRow(&af)
+	} else if errors.Is(err, sql.ErrNoRows) {
+		res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
+	} else {
+		return MailAccountResource{}, err
 	}
 	return res, nil
 }
@@ -832,6 +877,16 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 			}
 			resource.SearchArchive = searchArchiveFromState(updated.Protocol, archiveState)
 			cancelArchiveBackfill = shouldCancel
+		}
+		if af, ferr := q.GetMailAccountAuthFilter(ctx, sqlcgen.GetMailAccountAuthFilterParams{
+			WorkspaceID:   workspaceID,
+			MailAccountID: accountID,
+		}); ferr == nil {
+			resource.AuthFilter = authFilterResourceFromRow(&af)
+		} else if errors.Is(ferr, sql.ErrNoRows) {
+			resource.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
+		} else {
+			return ferr
 		}
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,

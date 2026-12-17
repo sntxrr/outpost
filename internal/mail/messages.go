@@ -373,19 +373,30 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 		})
 	}
 	row = s.backfillMessageListAndAuthHeaders(ctx, workspaceID, row)
+	row = s.recheckUnverifiedMessageAuth(ctx, workspaceID, row)
 	detail := messageDetailFromRow(row)
+	if err := s.enrichMessageDetail(ctx, workspaceID, row, &detail); err != nil {
+		return MailMessageDetail{}, err
+	}
+	return detail, nil
+}
+
+// enrichMessageDetail populates derived reading-pane state (unsubscribe,
+// follow-up reminder, view memberships, and active thread draft summary) on a
+// MailMessageDetail returned by GetMessage or UpdateMessage.
+func (s *Service) enrichMessageDetail(ctx context.Context, workspaceID string, row sqlcgen.MailMessage, detail *MailMessageDetail) error {
 	unsub, err := s.evaluateMessageUnsubscribe(ctx, workspaceID, row)
 	if err != nil {
-		return MailMessageDetail{}, err
+		return err
 	}
 	detail.Unsubscribe = unsub
 	if activeFU, ferr := s.activeFollowUpForMessageTx(ctx, s.store.Queries(), workspaceID, row); ferr != nil {
-		return MailMessageDetail{}, ferr
+		return ferr
 	} else {
 		detail.FollowUp = activeFU
 	}
 	if viewMap, verr := activeViewsForMessagesTx(ctx, s.store.Queries(), workspaceID, []string{row.ID}); verr != nil {
-		return MailMessageDetail{}, verr
+		return verr
 	} else {
 		folderRole := ""
 		if f, ferr := s.store.Queries().GetMailFolder(ctx, sqlcgen.GetMailFolderParams{WorkspaceID: workspaceID, ID: row.FolderID}); ferr == nil {
@@ -397,7 +408,7 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 			folderRole:  folderRole,
 			isDraft:     row.IsDraft != 0,
 		}}); verr != nil {
-			return MailMessageDetail{}, verr
+			return verr
 		}
 		if len(viewMap[row.ID]) > 0 {
 			detail.Views = viewMap[row.ID]
@@ -410,7 +421,7 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 			draftByThread, derr = listThreadDraftSummariesTx(ctx, tx, workspaceID, []string{row.ThreadID})
 			return derr
 		}); err != nil {
-			return MailMessageDetail{}, err
+			return err
 		}
 		if ds, ok := draftByThread[row.ThreadID]; ok {
 			detail.HasDraft = true
@@ -419,7 +430,7 @@ func (s *Service) GetMessage(ctx context.Context, workspaceID, messageID string)
 			detail.DraftUpdatedAt = ds.UpdatedAt
 		}
 	}
-	return detail, nil
+	return nil
 }
 
 // UpdateMessage commits local flag updates (currently read/unread) and enqueues
@@ -433,11 +444,12 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 	}
 
 	var (
-		detail  MailMessageDetail
-		change  wsync.Change
-		acctID  string
-		folder  sqlcgen.MailFolder
-		hasFold bool
+		detail     MailMessageDetail
+		updatedRow sqlcgen.MailMessage
+		change     wsync.Change
+		acctID     string
+		folder     sqlcgen.MailFolder
+		hasFold    bool
 	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
@@ -494,6 +506,7 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 			hasFold = true
 		}
 
+		updatedRow = updated
 		detail = messageDetailFromRow(updated)
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,
@@ -574,6 +587,9 @@ func (s *Service) UpdateMessage(ctx context.Context, workspaceID, userID, messag
 			}},
 			Views: viewCounts,
 		})
+	}
+	if err := s.enrichMessageDetail(ctx, workspaceID, updatedRow, &detail); err != nil {
+		return MailMessageDetail{}, err
 	}
 	return detail, nil
 }

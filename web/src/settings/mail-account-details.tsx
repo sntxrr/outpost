@@ -150,6 +150,9 @@ function MailAccountPage({ userID, account, presets, onRemoved }: {
                 </dd>
               </div>
             )}
+            {account.auth_filter?.status === 'learned' && account.auth_filter.learned_hostname && (
+              <MailAuthFilterRow userID={userID} account={account} hostname={account.auth_filter.learned_hostname} />
+            )}
             <div>
               <dt>Last synced</dt>
               <dd>
@@ -167,6 +170,43 @@ function MailAccountPage({ userID, account, presets, onRemoved }: {
 
       <MailRemoveAccount userID={userID} account={account} onRemoved={onRemoved} />
     </article>
+  );
+}
+
+export function MailAuthFilterRow({ userID, account, hostname }: {
+  userID: string;
+  account: MailAccount;
+  hostname: string;
+}) {
+  const client = useQueryClient();
+  const action = useAction();
+  return (
+    <div data-testid="mail-auth-filter-row">
+      <dt>Sender checks</dt>
+      <dd>
+        <code>{hostname}</code> <span className="muted">(learned)</span>{' '}
+        <button
+          type="button"
+          className="secondary-button"
+          data-testid="mail-auth-filter-reset"
+          disabled={action.pending}
+          onClick={() => {
+            void action.run(async () => {
+              await requireData(
+                await apiClient.POST('/api/v1/mail/accounts/{id}/auth-filter/reset', {
+                  params: { path: { id: account.id } },
+                }),
+              );
+              await client.invalidateQueries({ queryKey: mailAccountsKey(userID) });
+              showToast({ message: 'Learned sender filter reset' });
+            });
+          }}
+        >
+          Reset
+        </button>
+        <ActionError error={action.error} />
+      </dd>
+    </div>
   );
 }
 

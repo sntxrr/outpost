@@ -79,6 +79,7 @@ func (s *Service) syncAccountFolders(
 	if err := s.rethreadAccount(ctx, acct.WorkspaceID, acct.ID); err != nil {
 		s.logger.Warn("mail: grouping stored mail into conversations failed", "account_id", acct.ID, "error", err)
 	}
+	s.bootstrapAccountAuthFilterFromCache(ctx, acct.WorkspaceID, acct)
 	run := &accountSyncRun{client: client, conn: conn, acct: acct, start: time.Now()}
 	run.wire, _ = conn.(*imapWire)
 
@@ -613,13 +614,19 @@ func (s *Service) syncFolderChanges(ctx context.Context, run *accountSyncRun, f 
 			// even when their INTERNALDATE predates the local-copy window.
 			cutoff = time.Time{}
 		}
-		authserv := AuthservMatcherForAccount(run.acct.Provider, run.acct.ImapHost)
+		authCtx := batchAuthContext{
+			ctx:        ctx,
+			accountID:  run.acct.ID,
+			provider:   run.acct.Provider,
+			imapHost:   run.acct.ImapHost,
+			folderRole: f.Role,
+		}
 		fetchModSeq := run.mode != syncPlain && sel.HighestModSeq > 0
 		var fallbackModSeq int64
 		if fetchModSeq {
 			fallbackModSeq = int64(sel.HighestModSeq)
 		}
-		staged, err := s.fetchMessageBatch(run.client, bs, ws, uidValidity, batch, cutoff, authserv, fetchModSeq, fallbackModSeq)
+		staged, err := s.fetchMessageBatch(run.client, bs, ws, uidValidity, batch, cutoff, authCtx, fetchModSeq, fallbackModSeq)
 		if err != nil {
 			return res, err
 		}

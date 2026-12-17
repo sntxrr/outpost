@@ -24,6 +24,16 @@ type testSavedMailAccountInput struct {
 	ID string `path:"id" doc:"Mail Account identifier (mac_...)."`
 }
 
+type resetMailAccountAuthFilterInput struct {
+	ID string `path:"id" doc:"Mail Account identifier (mac_...)."`
+}
+
+type resetMailAccountAuthFilterOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	ETag         string `header:"ETag"`
+	Body         MailAccountResource
+}
+
 // MailAccountOrderResponse lists the Workspace's Mail Accounts in their newly
 // saved display order.
 type MailAccountOrderResponse struct {
@@ -100,6 +110,27 @@ func registerAccountExtraRoutes(deps RouteDeps) {
 		}
 		return &mailAccountTestOutput{
 			CacheControl: privateNoStore,
+			Body:         res,
+		}, nil
+	})
+
+	huma.Register(deps.AuthedAPI, mailOperation(
+		"resetMailAccountAuthFilter",
+		http.MethodPost,
+		mailAccountsPath+"/{id}/auth-filter/reset",
+		"Reset a Mail Account's learned inbound authentication filter",
+	), func(ctx context.Context, in *resetMailAccountAuthFilterInput) (*resetMailAccountAuthFilterOutput, error) {
+		svc, principal, err := requireMailService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		res, err := svc.ResetAccountAuthFilter(ctx, principal.WorkspaceID, principal.UserID, in.ID)
+		if err != nil {
+			return nil, mapMailError(ctx, deps.Logger, err)
+		}
+		return &resetMailAccountAuthFilterOutput{
+			CacheControl: privateNoStore,
+			ETag:         res.ETag,
 			Body:         res,
 		}, nil
 	})

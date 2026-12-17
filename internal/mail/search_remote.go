@@ -946,8 +946,14 @@ func (s *Service) hydrateRemoteMatches(
 			return 0, false, err
 		}
 		c.deadline(defaultIMAPBatchTimeout)
-		authserv := AuthservMatcherForAccount(acct.Provider, acct.ImapHost)
-		staged, err := s.fetchMessageBatch(c.client, bs, acct.WorkspaceID, m.uidValidity, missing, noBodyCutoff, authserv, false, 0)
+		authCtx := batchAuthContext{
+			ctx:        ctx,
+			accountID:  acct.ID,
+			provider:   acct.Provider,
+			imapHost:   acct.ImapHost,
+			folderRole: m.folder.Role,
+		}
+		staged, err := s.fetchMessageBatch(c.client, bs, acct.WorkspaceID, m.uidValidity, missing, noBodyCutoff, authCtx, false, 0)
 		if err != nil {
 			return 0, false, err
 		}

@@ -39,6 +39,23 @@ type TrustedAuthResult struct {
 	ListUnsubscribeDKIMOK bool
 }
 
+func mergeTrustedAuthResults(a, b TrustedAuthResult) TrustedAuthResult {
+	out := a
+	if b.DMARCPass {
+		out.DMARCPass = true
+	}
+	if out.BIMISelector == "" && b.BIMISelector != "" {
+		out.BIMISelector = b.BIMISelector
+	}
+	if b.SenderVerified {
+		out.SenderVerified = true
+	}
+	if b.ListUnsubscribeDKIMOK {
+		out.ListUnsubscribeDKIMOK = true
+	}
+	return out
+}
+
 // AuthservMatcher matches RFC 8601 Authentication-Results authserv-id values
 // belonging to one Mail Account's receiving mail provider.
 type AuthservMatcher struct {
@@ -134,6 +151,123 @@ func AuthservMatcherForAccount(provider, incomingHost string) AuthservMatcher {
 	}
 
 	return m
+}
+
+// AuthservMatcherForAccountWithLearned extends AuthservMatcherForAccount with
+// a single per-Mail Account learned authserv-id (when non-empty and valid).
+// Learned hostnames are matched strictly by exact normalized hostname and never
+// widen to parent domains or public suffixes.
+func AuthservMatcherForAccountWithLearned(provider, incomingHost, learnedAuthservID string) AuthservMatcher {
+	m := AuthservMatcherForAccount(provider, incomingHost)
+	host, ok := normalizeLearnableAuthservID(learnedAuthservID)
+	if ok && !slices.Contains(m.exact, host) {
+		m.exact = append(m.exact, host)
+	}
+	return m
+}
+
+// normalizeLearnableAuthservID normalizes a candidate or learned RFC 8601
+// authserv-id hostname, rejecting empty values, raw IPs, single-label names,
+// and bare public suffixes.
+func normalizeLearnableAuthservID(raw string) (string, bool) {
+	host, ok := normalizeHostname(raw)
+	if !ok || !strings.Contains(host, ".") {
+		return "", false
+	}
+	if reg, err := publicsuffix.EffectiveTLDPlusOne(host); err != nil || reg == "" {
+		return "", false
+	}
+	return host, true
+}
+
+// topAuthResultsSummary holds the normalized topmost Authentication-Results
+// header metadata used by Part B filter learning.
+type topAuthResultsSummary struct {
+	topAuthserv     string
+	bare            bool
+	hasTopHeader    bool
+	claimedDKIMPass []string // normalized header.d / @domain from header.i for dkim=pass entries
+}
+
+// extractTopAuthResults inspects raw message headers and returns the topmost
+// Authentication-Results authserv-id (empty when absent, malformed, or bare)
+// together with every normalized domain for which that header claims dkim=pass.
+func extractTopAuthResults(raw []byte, allowBareExchange bool) topAuthResultsSummary {
+	if len(raw) == 0 {
+		return topAuthResultsSummary{}
+	}
+	headers := scanRawHeaders(raw)
+	if len(headers) == 0 {
+		return topAuthResultsSummary{}
+	}
+	var topAuth *rawHeader
+	for i := range headers {
+		if strings.EqualFold(headers[i].name, "Authentication-Results") {
+			topAuth = &headers[i]
+			break
+		}
+	}
+	if topAuth == nil || topAuth.truncated {
+		return topAuthResultsSummary{}
+	}
+	parsed, err := parseAuthResultsHeader(topAuth.value, allowBareExchange)
+	if err != nil {
+		return topAuthResultsSummary{hasTopHeader: true}
+	}
+	summary := topAuthResultsSummary{
+		bare:         parsed.bare,
+		hasTopHeader: true,
+	}
+	if !parsed.bare {
+		if host, ok := normalizeLearnableAuthservID(parsed.authservID); ok {
+			summary.topAuthserv = host
+		}
+	}
+	for _, r := range parsed.results {
+		if r.method != "dkim" || r.result != "pass" {
+			continue
+		}
+		if d, ok := extractDKIMAuthEntryDomain(r.props); ok && !slices.Contains(summary.claimedDKIMPass, d) {
+			summary.claimedDKIMPass = append(summary.claimedDKIMPass, d)
+		}
+	}
+	return summary
+}
+
+func extractDKIMAuthEntryDomain(props []authResProp) (string, bool) {
+	var (
+		dCount int
+		dVal   string
+		iCount int
+		iVal   string
+	)
+	for _, p := range props {
+		if p.ptype != "header" {
+			continue
+		}
+		switch p.property {
+		case "d":
+			dCount++
+			dVal = p.value
+		case "i":
+			iCount++
+			iVal = p.value
+		}
+	}
+	if dCount > 0 {
+		if dCount > 1 {
+			return "", false
+		}
+		return normalizeDomain(dVal)
+	}
+	if iCount != 1 {
+		return "", false
+	}
+	at := strings.LastIndexByte(iVal, '@')
+	if at < 0 || at >= len(iVal)-1 {
+		return "", false
+	}
+	return normalizeDomain(iVal[at+1:])
 }
 
 func hostMatchesAny(host string, domains ...string) bool {

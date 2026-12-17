@@ -6472,6 +6472,10 @@
             "minLength": 1,
             "type": "string"
           },
+          "mail_dkim_dns_verification": {
+            "description": "Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter.",
+            "type": "boolean"
+          },
           "mail_remote_image_proxy": {
             "description": "Load the remote images of HTML mail through the Instance's image proxy. When false, images a User chooses to load come straight from the sender's servers, with no referrer.",
             "type": "boolean"
@@ -8733,6 +8737,48 @@
         ],
         "type": "object"
       },
+      "MailAccountAuthFilter": {
+        "additionalProperties": false,
+        "properties": {
+          "agreed_domain_count": {
+            "description": "Number of distinct organizational signing domains that agreed for the active candidate or learned filter.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "agreement_count": {
+            "description": "Number of cryptographic DKIM agreements recorded for the active candidate or learned filter.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "candidate_hostname": {
+            "description": "Topmost authserv-id currently being verified while status is learning.",
+            "type": "string"
+          },
+          "learned_at": {
+            "description": "Timestamp (UTC RFC 3339) when the filter was learned.",
+            "type": "string"
+          },
+          "learned_hostname": {
+            "description": "Trusted Authentication-Results authserv-id learned for this Mail Account, when status is learned.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Whether Outpost has learned an inbound authentication filter for this Mail Account.",
+            "enum": [
+              "none",
+              "learning",
+              "learned"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "agreement_count",
+          "agreed_domain_count"
+        ],
+        "type": "object"
+      },
       "MailAccountOrderResponse": {
         "additionalProperties": false,
         "properties": {
@@ -8797,6 +8843,11 @@
       "MailAccountResource": {
         "additionalProperties": false,
         "properties": {
+          "auth_filter": {
+            "$ref": "#/components/schemas/MailAccountAuthFilter",
+            "description": "Read-only learned inbound authentication filter status for this Mail Account.",
+            "readOnly": true
+          },
           "auth_kind": {
             "enum": [
               "password",
@@ -44656,6 +44707,162 @@
           }
         ],
         "summary": "Rename a Mail Account or change its color",
+        "tags": [
+          "Mail"
+        ]
+      }
+    },
+    "/api/v1/mail/accounts/{id}/auth-filter/reset": {
+      "post": {
+        "operationId": "resetMailAccountAuthFilter",
+        "parameters": [
+          {
+            "description": "Mail Account identifier (mac_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Mail Account identifier (mac_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailAccountResource"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Reset a Mail Account's learned inbound authentication filter",
         "tags": [
           "Mail"
         ]

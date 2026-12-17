@@ -2479,6 +2479,23 @@ export interface paths {
         patch: operations["updateMailAccount"];
         trace?: never;
     };
+    "/api/v1/mail/accounts/{id}/auth-filter/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reset a Mail Account's learned inbound authentication filter */
+        post: operations["resetMailAccountAuthFilter"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/accounts/{id}/folder-roles": {
         parameters: {
             query?: never;
@@ -8559,6 +8576,8 @@ export interface components {
         };
         GeneralSettingsPatch: {
             instance_name?: string;
+            /** @description Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter. */
+            mail_dkim_dns_verification?: boolean;
             /** @description Load the remote images of HTML mail through the Instance's image proxy. When false, images a User chooses to load come straight from the sender's servers, with no referrer. */
             mail_remote_image_proxy?: boolean;
             /** Format: int64 */
@@ -9363,6 +9382,29 @@ export interface components {
             id: string;
             is_primary: boolean;
         };
+        MailAccountAuthFilter: {
+            /**
+             * Format: int64
+             * @description Number of distinct organizational signing domains that agreed for the active candidate or learned filter.
+             */
+            agreed_domain_count: number;
+            /**
+             * Format: int64
+             * @description Number of cryptographic DKIM agreements recorded for the active candidate or learned filter.
+             */
+            agreement_count: number;
+            /** @description Topmost authserv-id currently being verified while status is learning. */
+            candidate_hostname?: string;
+            /** @description Timestamp (UTC RFC 3339) when the filter was learned. */
+            learned_at?: string;
+            /** @description Trusted Authentication-Results authserv-id learned for this Mail Account, when status is learned. */
+            learned_hostname?: string;
+            /**
+             * @description Whether Outpost has learned an inbound authentication filter for this Mail Account.
+             * @enum {string}
+             */
+            status: "none" | "learning" | "learned";
+        };
         MailAccountOrderResponse: {
             /** @description Connected Mail Accounts in their saved display order. */
             items: components["schemas"]["MailAccountResource"][];
@@ -9389,6 +9431,8 @@ export interface components {
             upcoming_organized_events: number;
         };
         MailAccountResource: {
+            /** @description Read-only learned inbound authentication filter status for this Mail Account. */
+            readonly auth_filter?: components["schemas"]["MailAccountAuthFilter"];
             /** @enum {string} */
             auth_kind: "password" | "oauth";
             /** @description Display color as #rrggbb. */
@@ -28599,6 +28643,121 @@ export interface operations {
                 "application/json": components["schemas"]["UpdateMailAccountInputBody"];
             };
         };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailAccountResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resetMailAccountAuthFilter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail Account identifier (mac_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description OK */
             200: {

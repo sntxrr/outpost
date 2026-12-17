@@ -220,7 +220,8 @@ func (s *Service) backfillMessageListAndAuthHeaders(ctx context.Context, workspa
 		WorkspaceID: workspaceID,
 		ID:          row.MailAccountID,
 	}); aerr == nil {
-		auth = ParseTrustedAuthResults(headerBytes, AuthservMatcherForAccount(acct.Provider, acct.ImapHost))
+		learned := s.loadAccountTrustedAuthservID(ctx, workspaceID, row.MailAccountID)
+		auth = ParseTrustedAuthResults(headerBytes, AuthservMatcherForAccountWithLearned(acct.Provider, acct.ImapHost, learned))
 	}
 	listKey := DeriveListKey(lh.ListID, lh.ListUnsubscribe, row.FromAddress)
 	autoKind := normalizeAutoSubmittedKind(lh.AutoSubmittedKind)
@@ -321,6 +322,98 @@ func (s *Service) backfillMessageListAndAuthHeaders(ctx context.Context, workspa
 			row.ListKey = listKey
 		}
 	}
+	return row
+}
+
+// recheckUnverifiedMessageAuth re-evaluates sender authentication on open for a
+// message currently stored with auth_sender_verified = 0 and a cached raw blob.
+// This covers existing messages after an account learns its inbound mail filter
+// (Part B) as well as direct DKIM verification (Part A), while caching still-
+// unverified results in memory per (account, blob, learned filter, DNS setting)
+// so repeat opens avoid disk I/O and DNS lookups.
+func (s *Service) recheckUnverifiedMessageAuth(ctx context.Context, workspaceID string, row sqlcgen.MailMessage) sqlcgen.MailMessage {
+	if row.IsDraft != 0 || row.AuthSenderVerified != 0 || row.RawBlobSha256 == "" {
+		return row
+	}
+	learned := s.loadAccountTrustedAuthservID(ctx, workspaceID, row.MailAccountID)
+	dkimOn := s.dkimDNSVerificationEnabled()
+	cacheKey := unverifiedAuthCacheKey{
+		accountID:       row.MailAccountID,
+		sha256:          row.RawBlobSha256,
+		learnedAuthserv: learned,
+		dkimEnabled:     dkimOn,
+	}
+	if s.hasUnverifiedAuthChecked(cacheKey) {
+		return row
+	}
+
+	acct, err := s.store.Queries().GetMailAccount(ctx, sqlcgen.GetMailAccountParams{
+		WorkspaceID: workspaceID,
+		ID:          row.MailAccountID,
+	})
+	if err != nil {
+		return row
+	}
+	folderRole := ""
+	if f, ferr := s.store.Queries().GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
+		WorkspaceID: workspaceID,
+		ID:          row.FolderID,
+	}); ferr == nil {
+		folderRole = f.Role
+	}
+
+	bs, err := s.BlobStore()
+	if err != nil {
+		return row
+	}
+	raw, err := bs.Get(workspaceID, row.RawBlobSha256)
+	if err != nil || len(raw) == 0 {
+		return row
+	}
+
+	auth, obs := s.evaluateMessageAuthHybrid(
+		ctx,
+		acct.Provider,
+		acct.ImapHost,
+		learned,
+		folderRole,
+		row.RawBlobSha256,
+		raw,
+		true,
+	)
+	if obs != nil {
+		newTrusted, promoted, _ := s.recordAuthFilterObservations(ctx, workspaceID, row.MailAccountID, []authFilterObservation{*obs})
+		if promoted && newTrusted != "" {
+			reAuth := ParseTrustedAuthResults(raw, AuthservMatcherForAccountWithLearned(acct.Provider, acct.ImapHost, newTrusted))
+			auth = mergeTrustedAuthResults(auth, reAuth)
+		}
+	}
+
+	if auth.SenderVerified || auth.DMARCPass || auth.ListUnsubscribeDKIMOK || auth.BIMISelector != "" {
+		_ = s.store.WriteQueries().UpdateMailMessageAuthResults(ctx, sqlcgen.UpdateMailMessageAuthResultsParams{
+			AuthDmarcPass:         boolToInt64(auth.DMARCPass),
+			AuthBimiSelector:      auth.BIMISelector,
+			AuthSenderVerified:    boolToInt64(auth.SenderVerified),
+			ListUnsubscribeDkimOk: boolToInt64(auth.ListUnsubscribeDKIMOK),
+			WorkspaceID:           workspaceID,
+			ID:                    row.ID,
+		})
+		if row.AuthDmarcPass == 0 {
+			row.AuthDmarcPass = boolToInt64(auth.DMARCPass)
+		}
+		if row.AuthBimiSelector == "" {
+			row.AuthBimiSelector = auth.BIMISelector
+		}
+		if row.AuthSenderVerified == 0 {
+			row.AuthSenderVerified = boolToInt64(auth.SenderVerified)
+		}
+		if row.ListUnsubscribeDkimOk == 0 {
+			row.ListUnsubscribeDkimOk = boolToInt64(auth.ListUnsubscribeDKIMOK)
+		}
+		return row
+	}
+
+	s.rememberUnverifiedAuthChecked(cacheKey)
 	return row
 }
 

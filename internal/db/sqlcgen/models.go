@@ -754,6 +754,19 @@ type MailAccount struct {
 	SearchAllMailGeneration int64          `json:"search_all_mail_generation"`
 }
 
+type MailAccountAuthFilter struct {
+	WorkspaceID           string `json:"workspace_id"`
+	MailAccountID         string `json:"mail_account_id"`
+	TrustedAuthservID     string `json:"trusted_authserv_id"`
+	LearnedAt             string `json:"learned_at"`
+	RecentTopAuthservJson string `json:"recent_top_authserv_json"`
+	CandidateAuthservID   string `json:"candidate_authserv_id"`
+	AgreementCount        int64  `json:"agreement_count"`
+	AgreedDomainsJson     string `json:"agreed_domains_json"`
+	SeenMessagesJson      string `json:"seen_messages_json"`
+	UpdatedAt             string `json:"updated_at"`
+}
+
 type MailAccountSyncState struct {
 	MailAccountID       string         `json:"mail_account_id"`
 	WorkspaceID         string         `json:"workspace_id"`

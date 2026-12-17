@@ -138,6 +138,7 @@ type Service struct {
 	embeddings   *embeddings.Service
 	blobs        *BlobStore
 	bimiResolver *bimi.Resolver
+	dkimVerifier *dkimVerifier
 	testInFlight sync.Map
 	// discoverInFlight allows one server discovery per User at a time.
 	discoverInFlight sync.Map
@@ -183,6 +184,12 @@ type Service struct {
 	// List-Unsubscribe and found to have neither, so repeat opens avoid disk I/O.
 	noListHeadersMu sync.Mutex
 	noListHeaders   map[string]struct{}
+
+	// unverifiedAuth remembers (accountID, sha256, learnedAuthserv, dkimEnabled)
+	// combinations already re-checked on open and still unverified, so repeat
+	// opens avoid disk I/O and DNS lookups until learned filter or DNS settings change.
+	unverifiedAuthMu sync.Mutex
+	unverifiedAuth   map[unverifiedAuthCacheKey]struct{}
 
 	// Tuning and test hooks for maintenance.mail_html_text_backfill (guarded by mu).
 	htmlBackfillBatchSize          int
@@ -246,11 +253,13 @@ func NewService(opts Options) (*Service, error) {
 		logger = slog.Default()
 	}
 	var bimiDNS bimi.TXTResolver
+	var dkimDNS DKIMTXTResolver
 	if opts.ProviderNetwork.LookupIP != nil || opts.ProviderNetwork.Dial != nil {
 		// Hermetic test/dev networks intercept outbound IP/TCP traffic via
-		// ProviderNetwork; avoid leaking real _bimi DNS queries out of the
-		// machine unless a test injects a fixture resolver with SetBIMIResolver.
+		// ProviderNetwork; avoid leaking real _bimi or _domainkey DNS queries
+		// out of the machine unless a test injects a fixture resolver.
 		bimiDNS = hermeticNoTXTDNS{}
+		dkimDNS = hermeticNoTXTDNS{}
 	}
 	providerOAuthSvc := opts.ProviderOAuth
 	if providerOAuthSvc == nil && opts.Store != nil && opts.Crypto != nil {
@@ -297,6 +306,7 @@ func NewService(opts Options) (*Service, error) {
 			},
 			Clock: clk,
 		}),
+		dkimVerifier: newDKIMVerifier(dkimDNS, clk),
 	}
 	if s.providerOAuth != nil {
 		s.providerOAuth.RegisterCompleter(provideroauth.PurposeMail, s.oauthCompleter())
@@ -324,6 +334,59 @@ func (s *Service) SetBIMIResolver(r *bimi.Resolver) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bimiResolver = r
+}
+
+// SetDKIMResolver replaces the Mail service's DKIM DNS TXT resolver and clears
+// its TXT cache. Used by tests to inject fixture DNS public keys without real
+// network traffic.
+func (s *Service) SetDKIMResolver(r DKIMTXTResolver) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dkimVerifier = newDKIMVerifier(r, s.clock)
+}
+
+func (s *Service) dkimVerifierInstance() *dkimVerifier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dkimVerifier
+}
+
+type unverifiedAuthCacheKey struct {
+	accountID       string
+	sha256          string
+	learnedAuthserv string
+	dkimEnabled     bool
+}
+
+const maxUnverifiedAuthCacheEntries = 4096
+
+func (s *Service) hasUnverifiedAuthChecked(key unverifiedAuthCacheKey) bool {
+	s.unverifiedAuthMu.Lock()
+	defer s.unverifiedAuthMu.Unlock()
+	_, ok := s.unverifiedAuth[key]
+	return ok
+}
+
+func (s *Service) rememberUnverifiedAuthChecked(key unverifiedAuthCacheKey) {
+	s.unverifiedAuthMu.Lock()
+	defer s.unverifiedAuthMu.Unlock()
+	if s.unverifiedAuth == nil {
+		s.unverifiedAuth = make(map[unverifiedAuthCacheKey]struct{}, 64)
+	}
+	if len(s.unverifiedAuth) >= maxUnverifiedAuthCacheEntries {
+		clear(s.unverifiedAuth)
+	}
+	s.unverifiedAuth[key] = struct{}{}
+}
+
+func (s *Service) clearUnverifiedAuthCacheForAccount(accountID string) {
+	s.unverifiedAuthMu.Lock()
+	defer s.unverifiedAuthMu.Unlock()
+	for k := range s.unverifiedAuth {
+		if k.accountID == accountID {
+			delete(s.unverifiedAuth, k)
+		}
+	}
 }
 
 func (s *Service) emitNewMail(ctx context.Context, arrivals []NewMailArrival) {

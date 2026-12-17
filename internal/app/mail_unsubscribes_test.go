@@ -303,3 +303,102 @@ func TestMailUnsubscribesHTTPAndAdminRetryBlocked(t *testing.T) {
 		t.Fatalf("mail_accounts.version changed from %d to %d", acctVersionBefore, acctVersionAfter)
 	}
 }
+
+func TestMailAuthFilterResetAndDKIMSettingHTTP(t *testing.T) {
+	t.Parallel()
+
+	f := newIsolationFixture(t)
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"provider":      "pop3",
+		"name":          "Alice Filter Mail",
+		"email":         "alice-filter@example.test",
+		"imap_host":     "pop.example.test",
+		"imap_port":     995,
+		"imap_security": "tls",
+		"imap_username": "alice-filter@example.test",
+		"imap_password": "secret",
+	})
+	folders := listMailFoldersHTTP(t, f, f.aliceCookie, acct.ID)
+	inboxID := folders["INBOX"].ID
+	nowStr := db.FormatTime(f.ti.Clock.Now().UTC())
+
+	// 1. PATCH /api/v1/mail/messages/{id} (mark read) returns unsubscribe.mode="none" (never blank "").
+	mID := id.MustNew(id.PrefixMessage)
+	tID := id.MustNew(id.PrefixThread)
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+		`INSERT INTO mail_messages (
+			id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+			subject, from_name, from_address, from_json, received_at, sort_at,
+			body_fetched, is_read, auth_sender_verified, list_id, list_unsubscribe,
+			list_unsubscribe_post, list_unsubscribe_dkim_ok, list_key, auto_submitted_kind,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, 1, 1, ?, 'Unread Newsletter', 'Sender', 'news@sender.example', '[{"name":"Sender","address":"news@sender.example"}]', ?, ?, 1, 0, 0, '<n.sender.example>', '<https://sender.example/unsub>', 'List-Unsubscribe=One-Click', 1, 'list_id:n.sender.example', 'none', ?, ?)`,
+		mID, f.alice.WorkspaceID, acct.ID, inboxID, tID, nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	patchResp, patchRaw := doJSONReq(t, f.ti, http.MethodPatch, mailMessagesBasePath+"/"+mID, map[string]any{"is_read": true}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, patchResp, patchRaw, http.StatusOK, "")
+	patchedMsg := decodeIsolation[mail.MailMessageDetail](t, patchRaw)
+	if patchedMsg.Unsubscribe.Mode != mail.UnsubscribeModeNone {
+		t.Fatalf("PATCH mark-read unsubscribe.mode = %q, want %q", patchedMsg.Unsubscribe.Mode, mail.UnsubscribeModeNone)
+	}
+
+	// 2. Seed a learned inbound auth filter for Alice's account, confirm GET exposes it,
+	// Bob cannot reset it (404 workspace isolation), and Alice's POST reset clears it.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+		`INSERT INTO mail_account_auth_filters (
+			workspace_id, mail_account_id, trusted_authserv_id, learned_at,
+			recent_top_authserv_json, candidate_authserv_id, agreement_count,
+			agreed_domains_json, seen_messages_json, updated_at
+		) VALUES (?, ?, 'inbound.mailchannels.net', ?, '["inbound.mailchannels.net"]', 'inbound.mailchannels.net', 10, '["a.example","b.example","c.example"]', '["k1"]', ?)`,
+		f.alice.WorkspaceID, acct.ID, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+
+	getResp, getRaw := doJSONReq(t, f.ti, http.MethodGet, mailAccountsPath+"/"+acct.ID, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, getResp, getRaw, http.StatusOK, "")
+	gotAcct := decodeIsolation[mail.MailAccountResource](t, getRaw)
+	if gotAcct.AuthFilter == nil || gotAcct.AuthFilter.Status != mail.AuthFilterStatusLearned || gotAcct.AuthFilter.LearnedHostname != "inbound.mailchannels.net" {
+		t.Fatalf("GET mail account auth_filter = %+v, want learned inbound.mailchannels.net", gotAcct.AuthFilter)
+	}
+
+	bobResetResp, bobResetRaw := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+acct.ID+"/auth-filter/reset", nil, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, bobResetResp, bobResetRaw, http.StatusNotFound, "")
+
+	aliceResetResp, aliceResetRaw := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+acct.ID+"/auth-filter/reset", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, aliceResetResp, aliceResetRaw, http.StatusOK, "")
+	resetAcct := decodeIsolation[mail.MailAccountResource](t, aliceResetRaw)
+	if resetAcct.AuthFilter == nil || resetAcct.AuthFilter.Status != mail.AuthFilterStatusNone || resetAcct.AuthFilter.LearnedHostname != "" {
+		t.Fatalf("POST auth-filter/reset returned %+v, want status=none", resetAcct.AuthFilter)
+	}
+
+	// 3. Admin runtime setting mail_dkim_dns_verification defaults true and toggles via PATCH /api/v1/admin/settings.
+	findSetting := func(raw []byte, key string) (any, bool) {
+		var payload struct {
+			Settings []struct {
+				Key   string `json:"key"`
+				Value any    `json:"value"`
+			} `json:"settings"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("decode admin settings: %v", err)
+		}
+		for _, s := range payload.Settings {
+			if s.Key == key {
+				return s.Value, true
+			}
+		}
+		return nil, false
+	}
+
+	offResp, offRaw := doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/admin/settings", map[string]any{"mail_dkim_dns_verification": false}, f.adminCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, offResp, offRaw, http.StatusOK, "")
+	if val, ok := findSetting(offRaw, "mail.dkim_dns_verification"); !ok || val != false {
+		t.Fatalf("mail.dkim_dns_verification after disable = (%v, %v), want (false, true)", val, ok)
+	}
+	onResp, onRaw := doJSONReq(t, f.ti, http.MethodPatch, "/api/v1/admin/settings", map[string]any{"mail_dkim_dns_verification": true}, f.adminCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, onResp, onRaw, http.StatusOK, "")
+	if val, ok := findSetting(onRaw, "mail.dkim_dns_verification"); !ok || val != true {
+		t.Fatalf("mail.dkim_dns_verification after enable = (%v, %v), want (true, true)", val, ok)
+	}
+}
