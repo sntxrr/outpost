@@ -68,7 +68,32 @@ async function setupNotesEditor(page: Page): Promise<void> {
   await expect(editorRegion.getByRole('cell', { name: 'Higashiyama' })).toBeVisible();
 }
 
+// Mail inbox shots open David Park's meeting invitation so the inline
+// Invitation card (When, location, organizer, Save to, RSVP actions) and the
+// invite.ics attachment are on screen.
 async function setupMailInbox(page: Page): Promise<void> {
+  const inviteRow = page.getByText('Invitation: Studio layout review').first();
+  await expect(inviteRow).toBeVisible();
+  await inviteRow.click();
+  await expect(page.getByRole('heading', { name: 'Invitation: Studio layout review' })).toBeVisible();
+  const card = page.getByTestId('mail-invite-card');
+  await expect(card).toBeVisible();
+  await expect(card).toContainText('Studio layout review');
+  await expect(card).toContainText('When');
+  await expect(card).toContainText('Harbor Architecture, Studio 3');
+  await expect(card).toContainText('David Park');
+  await expect(card.getByText('Save to', { exact: true })).toBeVisible();
+  const answers = card.getByRole('group', { name: 'Your answer' });
+  for (const label of ['Accept', 'Maybe', 'Decline']) {
+    await expect(answers.getByRole('button', { name: label, exact: true })).toBeVisible();
+  }
+  await expect(card.getByRole('button', { name: 'Propose new time' })).toBeVisible();
+  await expect(card.getByTestId('mail-invite-untrusted-warning')).toHaveCount(0);
+  await expect(page.getByText('invite.ics').first()).toBeVisible();
+}
+
+// Workbench and Compose shots sit on top of the Kyoto thread they refer to.
+async function openKyotoThread(page: Page): Promise<void> {
   const personalInbox = page.getByText('Kyoto guesthouse confirmation & walking map').first();
   await expect(personalInbox).toBeVisible();
   await personalInbox.click();
@@ -164,7 +189,7 @@ async function setupDriveFilesDetails(page: Page): Promise<void> {
 }
 
 async function setupWorkbench(page: Page): Promise<void> {
-  await setupMailInbox(page);
+  await openKyotoThread(page);
   const toggle = page.getByTestId('workbench-toggle');
   await expect(toggle).toBeVisible();
   await toggle.click();
@@ -230,7 +255,7 @@ async function setupDriveLightbox(page: Page): Promise<void> {
 }
 
 async function setupMailCompose(page: Page): Promise<void> {
-  await setupMailInbox(page);
+  await openKyotoThread(page);
   await page.getByRole('button', { name: 'Compose', exact: true }).click();
   const sheet = page.getByTestId('compose-sheet');
   await expect(sheet).toBeVisible();

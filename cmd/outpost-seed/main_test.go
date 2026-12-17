@@ -140,7 +140,7 @@ func TestOutpostSeedCLIShowcaseJSON(t *testing.T) {
 	if res.Anchor != "2026-12-08T09:00:00-08:00" {
 		t.Errorf("Anchor = %q, want 2026-12-08T09:00:00-08:00", res.Anchor)
 	}
-	if res.Counts.MailMessages != 7 || res.Counts.CalendarEvents != 13 || res.Counts.Contacts != 9 ||
+	if res.Counts.MailMessages != 8 || res.Counts.CalendarEvents != 13 || res.Counts.Contacts != 9 ||
 		res.Counts.Tasks != 13 || res.Counts.Notes != 10 || res.Counts.DriveFiles != 7 || res.Counts.ShareLinks != 1 {
 		t.Fatalf("unexpected showcase counts: %+v", res.Counts)
 	}

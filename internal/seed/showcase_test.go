@@ -18,6 +18,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/app"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
@@ -112,7 +113,7 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 
 	// Verify counts across every App.
 	c := res.Counts
-	if c.MailAccounts != 1 || c.MailMessages != 7 || c.MailThreads != 6 || c.MailFTSRows != 7 {
+	if c.MailAccounts != 1 || c.MailMessages != 8 || c.MailThreads != 7 || c.MailFTSRows != 8 {
 		t.Errorf("unexpected mail counts: accounts=%d messages=%d threads=%d fts=%d", c.MailAccounts, c.MailMessages, c.MailThreads, c.MailFTSRows)
 	}
 	if c.Calendars != 3 || c.CalendarEvents != 13 || c.CalendarFTS < 13 {
@@ -155,8 +156,8 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 			t.Errorf("missing mail folder %q in %v", wantFolder, folderNames)
 		}
 	}
-	if inboxFolder.UnreadCount != 2 {
-		t.Errorf("Inbox unread count = %d, want 2", inboxFolder.UnreadCount)
+	if inboxFolder.UnreadCount != 3 {
+		t.Errorf("Inbox unread count = %d, want 3", inboxFolder.UnreadCount)
 	}
 
 	convs, err := inst.Mail().ListConversations(t.Context(), res.WorkspaceID, mail.ListConversationsParams{
@@ -167,8 +168,8 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListConversations: %v", err)
 	}
-	if len(convs.Items) != 6 {
-		t.Fatalf("Inbox conversations = %d, want 6", len(convs.Items))
+	if len(convs.Items) != 7 {
+		t.Fatalf("Inbox conversations = %d, want 7", len(convs.Items))
 	}
 	kyotoConv := convs.Items[0]
 	if kyotoConv.Subject != "Kyoto guesthouse confirmation & walking map" {
@@ -310,6 +311,32 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	}
 	if !sawElena || !sawMarcus {
 		t.Errorf("missing expected Inbox threads: elena=%v marcus=%v", sawElena, sawMarcus)
+	}
+
+	// Verify David Park's unread meeting invitation parses as an iMIP REQUEST.
+	var inviteConv *mail.MailConversationSummary
+	for i := range convs.Items {
+		if convs.Items[i].Subject == seed.ShowcaseInviteSubject {
+			inviteConv = &convs.Items[i]
+		}
+	}
+	if inviteConv == nil {
+		t.Fatalf("missing Inbox thread %q", seed.ShowcaseInviteSubject)
+	}
+	if inviteConv.IsRead || !inviteConv.HasAttachments {
+		t.Errorf("invite thread state = read:%v attach:%v, want false/true", inviteConv.IsRead, inviteConv.HasAttachments)
+	}
+	inviteMsg, err := inst.Mail().MessageInvitation(t.Context(), res.WorkspaceID, inviteConv.LatestID)
+	if err != nil {
+		t.Fatalf("MessageInvitation(invite): %v", err)
+	}
+	inv, err := calendar.ParseInvitation(inviteMsg.Calendar)
+	if err != nil {
+		t.Fatalf("ParseInvitation(invite): %v", err)
+	}
+	if inv.Method != calendar.MethodRequest || inv.Event.Summary != "Studio layout review" ||
+		inv.Organizer.Address != "david@harborarch.example" || inv.Event.Location != "Harbor Architecture, Studio 3" {
+		t.Errorf("invite = method:%q summary:%q organizer:%q location:%q", inv.Method, inv.Event.Summary, inv.Organizer.Address, inv.Event.Location)
 	}
 
 	// 2. Tasks: 4 Board columns, subtasks, tags, Waiting On, links.

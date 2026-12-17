@@ -818,7 +818,7 @@ func seedShowcaseMail(
 		}
 	}
 
-	// Deliver the 6 Inbox conversations (7 messages total), ordered oldest-to-newest.
+	// Deliver the 7 Inbox conversations (8 messages total), ordered oldest-to-newest.
 	hannahDate := anchor.AddDate(0, 0, -5)
 	cedarDate := anchor.AddDate(0, 0, -4)
 	priyaDate := anchor.AddDate(0, 0, -3)
@@ -826,6 +826,7 @@ func seedShowcaseMail(
 	mayaKyotoDate := anchor.Add(-4 * time.Hour)
 	elenaDate := anchor.Add(-3 * time.Hour)
 	samKyotoDate := anchor.Add(-1 * time.Hour)
+	davidInviteDate := anchor.Add(-30 * time.Minute)
 
 	userHeader := fmt.Sprintf("%s <%s>", displayName, user.Email)
 	plainMessages := []fakemail.SeedMessage{
@@ -915,6 +916,18 @@ func seedShowcaseMail(
 	if _, err := acct.Deliver("INBOX", samRaw, fakemail.WithInternalDate(samKyotoDate), fakemail.WithFlags(imap.FlagFlagged)); err != nil {
 		cleanup()
 		return showcaseMailRefs{}, nil, fmt.Errorf("deliver Kyoto reply: %w", err)
+	}
+
+	// Deliver David Park's unread meeting invitation (text/calendar METHOD:REQUEST
+	// plus an invite.ics attachment) so Mail shows its inline Invitation card.
+	inviteRaw, err := buildShowcaseInviteEmail(user.Email, displayName, userHeader, anchor, davidInviteDate)
+	if err != nil {
+		cleanup()
+		return showcaseMailRefs{}, nil, fmt.Errorf("build studio layout invite MIME: %w", err)
+	}
+	if _, err := acct.Deliver("INBOX", inviteRaw, fakemail.WithInternalDate(davidInviteDate)); err != nil {
+		cleanup()
+		return showcaseMailRefs{}, nil, fmt.Errorf("deliver studio layout invite: %w", err)
 	}
 
 	imapHost, imapPort, err := splitHostPortInt(srv.PlainAddr())
@@ -1066,6 +1079,72 @@ func buildShowcaseAttachmentEmail(
 	if err := mw.Close(); err != nil {
 		return nil, err
 	}
+	return buf.Bytes(), nil
+}
+
+// ShowcaseInviteSubject is the subject of the Showcase meeting invitation that
+// Mail docs screenshots open to show the inline Invitation card.
+const ShowcaseInviteSubject = "Invitation: Studio layout review"
+
+// buildShowcaseInviteEmail returns David Park's iMIP meeting invitation for the
+// Monday after the anchor week, shaped like Outpost's own outgoing invites:
+// multipart/mixed(multipart/alternative(text/plain, text/calendar), invite.ics).
+func buildShowcaseInviteEmail(userEmail, displayName, userHeader string, anchor, date time.Time) ([]byte, error) {
+	anchorDay := time.Date(anchor.Year(), anchor.Month(), anchor.Day(), 0, 0, 0, 0, anchor.Location())
+	nextMonday := anchorDay.AddDate(0, 0, 8-int(anchorDay.Weekday()))
+	start := nextMonday.Add(10 * time.Hour)
+	end := start.Add(time.Hour)
+	const icalUTC = "20060102T150405Z"
+	ics := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"PRODID:-//Harbor Architecture//Studio Calendar//EN",
+		"METHOD:REQUEST",
+		"BEGIN:VEVENT",
+		"UID:studio-layout-review@harborarch.example",
+		"SEQUENCE:0",
+		"DTSTAMP:" + date.UTC().Format(icalUTC),
+		"DTSTART:" + start.UTC().Format(icalUTC),
+		"DTEND:" + end.UTC().Format(icalUTC),
+		"SUMMARY:Studio layout review",
+		"LOCATION:Harbor Architecture\\, Studio 3",
+		"DESCRIPTION:Walk through the revised studio layout drawings and skylight options.",
+		"ORGANIZER;CN=David Park:mailto:david@harborarch.example",
+		"ATTENDEE;CN=David Park;PARTSTAT=ACCEPTED:mailto:david@harborarch.example",
+		fmt.Sprintf("ATTENDEE;CN=%s;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:%s", displayName, userEmail),
+		"END:VEVENT",
+		"END:VCALENDAR",
+		"",
+	}, "\r\n")
+	body := "Hi Maya,\r\n\r\nThe revised studio layout drawings are ready. Let's walk through them together, " +
+		"including the two skylight options. Accept below if Monday morning works for you.\r\n\r\nDavid\r\n"
+
+	const mixed = "outpost-showcase-invite-mixed"
+	const alt = "outpost-showcase-invite-alt"
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "From: David Park <david@harborarch.example>\r\n")
+	fmt.Fprintf(&buf, "To: %s\r\n", userHeader)
+	fmt.Fprintf(&buf, "Subject: %s\r\n", ShowcaseInviteSubject)
+	fmt.Fprintf(&buf, "Date: %s\r\n", date.UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&buf, "Message-ID: <studio-layout-review-invite@harborarch.example>\r\n")
+	fmt.Fprintf(&buf, "MIME-Version: 1.0\r\n")
+	fmt.Fprintf(&buf, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixed)
+	fmt.Fprintf(&buf, "--%s\r\n", mixed)
+	fmt.Fprintf(&buf, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", alt)
+	fmt.Fprintf(&buf, "--%s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s", alt, body)
+	fmt.Fprintf(&buf, "--%s\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n%s", alt, ics)
+	fmt.Fprintf(&buf, "--%s--\r\n", alt)
+	fmt.Fprintf(&buf, "--%s\r\n", mixed)
+	fmt.Fprintf(&buf, "Content-Type: application/ics; name=\"invite.ics\"\r\n")
+	fmt.Fprintf(&buf, "Content-Disposition: attachment; filename=\"invite.ics\"\r\n")
+	fmt.Fprintf(&buf, "Content-Transfer-Encoding: base64\r\n\r\n")
+	encoded := base64.StdEncoding.EncodeToString([]byte(ics))
+	for len(encoded) > 76 {
+		fmt.Fprintf(&buf, "%s\r\n", encoded[:76])
+		encoded = encoded[76:]
+	}
+	fmt.Fprintf(&buf, "%s\r\n", encoded)
+	fmt.Fprintf(&buf, "--%s--\r\n", mixed)
 	return buf.Bytes(), nil
 }
 
