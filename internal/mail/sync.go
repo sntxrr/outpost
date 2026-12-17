@@ -498,6 +498,7 @@ type stagedMessage struct {
 	release         func() // lets eviction see the blob once committed
 	parsed          ParsedMIME
 	auth            TrustedAuthResult
+	authObs         *authFilterObservation
 	flags           []string
 	isRead          bool
 	isFlagged       bool
@@ -600,8 +601,14 @@ func (s *Service) syncAccountMailbox(
 
 		_ = conn.SetDeadline(time.Now().Add(defaultIMAPBatchTimeout))
 		cutoff := localCopyCutoff(acct.LocalCopyWindow, s.clock.Now().UTC())
-		authserv := AuthservMatcherForAccount(acct.Provider, acct.ImapHost)
-		staged, err := s.fetchMessageBatch(client, bs, acct.WorkspaceID, uidValidity, batchUIDs, cutoff, authserv, false, 0)
+		authCtx := batchAuthContext{
+			ctx:         ctx,
+			accountID:   acct.ID,
+			provider:    acct.Provider,
+			imapHost:    acct.ImapHost,
+			folderRole:  folder.Role,
+		}
+		staged, err := s.fetchMessageBatch(client, bs, acct.WorkspaceID, uidValidity, batchUIDs, cutoff, authCtx, false, 0)
 		if err != nil {
 			return res, err
 		}
@@ -717,6 +724,15 @@ func (s *Service) syncAccountMailbox(
 
 // fetchMessageBatch downloads a batch of new messages in two passes. The
 // first fetches flags, envelope, structure and headers for every message.
+type batchAuthContext struct {
+	ctx        context.Context
+	accountID  string
+	provider   string
+	imapHost   string
+	folderRole string
+}
+
+// fetchMessageBatch downloads headers for uids and bodies inside cutoff.
 // The second fetches the full body (BODY.PEEK[], so \Seen is unchanged) only
 // for messages received on or after cutoff, the account's local-copy window;
 // a zero cutoff means every message. Older messages are stored with their
@@ -729,7 +745,7 @@ func (s *Service) fetchMessageBatch(
 	uidValidity int64,
 	uids []imap.UID,
 	cutoff time.Time,
-	authserv AuthservMatcher,
+	authCtx batchAuthContext,
 	fetchModSeq bool,
 	fallbackModSeq int64,
 ) ([]stagedMessage, error) {
@@ -813,8 +829,15 @@ func (s *Service) fetchMessageBatch(
 		meta    BlobMeta
 		parsed  ParsedMIME
 		auth    TrustedAuthResult
+		authObs *authFilterObservation
 		release func()
 	}
+	evalCtx := authCtx.ctx
+	if evalCtx == nil {
+		evalCtx = context.Background()
+	}
+	workingFilterState, _ := s.loadAccountAuthFilterState(evalCtx, workspaceID, authCtx.accountID)
+	nowStr := db.FormatTime(s.clock.Now().UTC())
 	bodies := map[imap.UID]fetchedBlob{}
 	releaseAll := func() {
 		for _, b := range bodies {
@@ -837,8 +860,24 @@ func (s *Service) fetchMessageBatch(
 				prev.release()
 			}
 			parsed, _ := ParseMIME(raw)
-			auth := ParseTrustedAuthResults(raw, authserv)
-			bodies[uid] = fetchedBlob{meta: meta, parsed: parsed, auth: auth, release: release}
+			auth, obs := s.evaluateMessageAuthHybrid(
+				evalCtx,
+				authCtx.provider,
+				authCtx.imapHost,
+				workingFilterState.trustedAuthservID,
+				authCtx.folderRole,
+				meta.SHA256,
+				raw,
+				true,
+			)
+			if obs != nil {
+				_, promoted, _ := workingFilterState.applyObservation(*obs, nowStr)
+				if promoted && workingFilterState.trustedAuthservID != "" {
+					reAuth := ParseTrustedAuthResults(raw, AuthservMatcherForAccountWithLearned(authCtx.provider, authCtx.imapHost, workingFilterState.trustedAuthservID))
+					auth = mergeTrustedAuthResults(auth, reAuth)
+				}
+			}
+			bodies[uid] = fetchedBlob{meta: meta, parsed: parsed, auth: auth, authObs: obs, release: release}
 			return nil
 		})
 		if err != nil {
@@ -853,17 +892,19 @@ func (s *Service) fetchMessageBatch(
 		}
 	}
 
+	headerMatcher := AuthservMatcherForAccountWithLearned(authCtx.provider, authCtx.imapHost, workingFilterState.trustedAuthservID)
 	staged := make([]stagedMessage, 0, len(metas))
 	for _, m := range metas {
 		var (
 			blobMeta    BlobMeta
 			parsed      ParsedMIME
 			auth        TrustedAuthResult
+			authObs     *authFilterObservation
 			bodyFetched bool
 			release     func()
 		)
 		if b, ok := bodies[m.uid]; ok {
-			blobMeta, parsed, auth, bodyFetched, release = b.meta, b.parsed, b.auth, true, b.release
+			blobMeta, parsed, auth, authObs, bodyFetched, release = b.meta, b.parsed, b.auth, b.authObs, true, b.release
 		} else {
 			parsed, _ = ParseMIME(m.header)
 			parsed.TextBody, parsed.Snippet = "", ""
@@ -871,7 +912,7 @@ func (s *Service) fetchMessageBatch(
 			if bodyStructureHasCalendarPart(m.bodyStruct) {
 				parsed.HasCalendarInvite = true
 			}
-			auth = ParseTrustedAuthResults(m.header, authserv)
+			auth = ParseTrustedAuthResults(m.header, headerMatcher)
 		}
 
 		flagStrs, isRead, isFlagged, isAnswered, isDraft := flagFields(m.flags)
@@ -921,6 +962,7 @@ func (s *Service) fetchMessageBatch(
 			release:        release,
 			parsed:         parsed,
 			auth:           auth,
+			authObs:        authObs,
 			flags:          flagStrs,
 			isRead:         isRead,
 			isFlagged:      isFlagged,
@@ -1054,7 +1096,39 @@ func (s *Service) commitMessageBatch(
 		// account has no enabled rules.
 		rulesBatchEligible := incrementalSync && evaluateRules && !uidValidityChanged && folder.Role == RoleInbox
 		notifyBatchEligible := incrementalSync && !uidValidityChanged && folder.Role == RoleInbox && acct.IncludeInAllInboxes
-		autoApplyFolderEligible := incrementalSync && !uidValidityChanged && isAutoApplyEligibleFolderRole(folder.Role) && !AuthservMatcherForAccount(acct.Provider, acct.ImapHost).IsEmpty()
+		var authObservations []authFilterObservation
+		for _, m := range batch {
+			if m.authObs != nil {
+				authObservations = append(authObservations, *m.authObs)
+			}
+		}
+		trustedAuthserv, filterPromoted, filterDemoted, err := s.recordAuthFilterObservationsTx(ctx, q, workspaceID, accountID, authObservations)
+		if err != nil {
+			return err
+		}
+		if trustedAuthserv == "" && len(authObservations) == 0 {
+			if frow, ferr := q.GetMailAccountAuthFilter(ctx, sqlcgen.GetMailAccountAuthFilterParams{
+				WorkspaceID:   workspaceID,
+				MailAccountID: accountID,
+			}); ferr == nil {
+				trustedAuthserv = frow.TrustedAuthservID
+			}
+		}
+		if filterPromoted || filterDemoted {
+			if ach, aerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "mail",
+				ResourceType: "mail_account",
+				ResourceID:   acct.ID,
+				Op:           wsync.OpUpsert,
+				ETag:         mailAccountETag(acct.ID, acct.Version),
+			}); aerr != nil {
+				return aerr
+			} else {
+				viewChanges = append(viewChanges, ach)
+			}
+		}
+		autoApplyFolderEligible := incrementalSync && !uidValidityChanged && isAutoApplyEligibleFolderRole(folder.Role) && (!AuthservMatcherForAccountWithLearned(acct.Provider, acct.ImapHost, trustedAuthserv).IsEmpty() || s.dkimDNSVerificationEnabled())
 		autoApplyPrefChecked := false
 		autoApplyPrefEnabled := false
 		var ownAddrs map[string]bool

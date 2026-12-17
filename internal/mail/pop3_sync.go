@@ -87,6 +87,7 @@ func (s *Service) runSyncAccountPOP3(ctx context.Context, acct sqlcgen.GetMailAc
 	}
 	defer releaseSlot()
 	s.takeSyncDirty(acct.ID)
+	s.bootstrapAccountAuthFilterFromCache(ctx, acct.WorkspaceID, acct)
 	if s.sse != nil {
 		s.sse.PublishSyncStatus(acct.WorkspaceID, sse.SyncStatusEvent{
 			Pillar: "mail", ConnectionID: acct.ID, State: "syncing",
@@ -471,8 +472,8 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 	if err := syncBlobToDisk(bs, acct.WorkspaceID, meta.SHA256); err != nil {
 		return pop3CommitResult{}, err
 	}
-	authserv := AuthservMatcherForAccount(acct.Provider, acct.ImapHost)
-	auth := ParseTrustedAuthResults(raw, authserv)
+	learnedAuthserv := s.loadAccountTrustedAuthservID(ctx, acct.WorkspaceID, acct.ID)
+	auth, authObs := s.evaluateMessageAuthHybrid(ctx, acct.Provider, acct.ImapHost, learnedAuthserv, inbox.Role, meta.SHA256, raw, true)
 	now := s.clock.Now().UTC()
 	nowStr := db.FormatTime(now)
 	var row sqlcgen.MailPop3Seen
@@ -497,6 +498,33 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 		if gerr != nil {
 			return gerr
 		}
+		trustedAfter := learnedAuthserv
+		msgAuth := auth
+		if authObs != nil {
+			newTrusted, promoted, demoted, ferr := s.recordAuthFilterObservationsTx(ctx, q, acct.WorkspaceID, acct.ID, []authFilterObservation{*authObs})
+			if ferr != nil {
+				return ferr
+			}
+			trustedAfter = newTrusted
+			if promoted && newTrusted != "" {
+				reAuth := ParseTrustedAuthResults(raw, AuthservMatcherForAccountWithLearned(fresh.Provider, fresh.ImapHost, newTrusted))
+				msgAuth = mergeTrustedAuthResults(msgAuth, reAuth)
+			}
+			if promoted || demoted {
+				ach, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+					WorkspaceID:  acct.WorkspaceID,
+					Pillar:       "mail",
+					ResourceType: "mail_account",
+					ResourceID:   fresh.ID,
+					Op:           wsync.OpUpsert,
+					ETag:         mailAccountETag(fresh.ID, fresh.Version),
+				})
+				if cerr != nil {
+					return cerr
+				}
+				viewChanges = append(viewChanges, ach)
+			}
+		}
 		// rulesEligible is explicitly decoupled from IncludeInAllInboxes and
 		// notifyArrivals: automatic Mail Rules run on every genuine
 		// incremental POP3 Inbox download (excluding initial backfill, drafts,
@@ -505,7 +533,7 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 		// rules apply to this account.
 		rulesEligible := incremental && evaluateRules && inbox.Role == RoleInbox
 		notifyEligible := incremental && inbox.Role == RoleInbox && fresh.IncludeInAllInboxes
-		autoApplyEligible := incremental && isAutoApplyEligibleFolderRole(inbox.Role) && auth.SenderVerified && !AuthservMatcherForAccount(fresh.Provider, fresh.ImapHost).IsEmpty()
+		autoApplyEligible := incremental && isAutoApplyEligibleFolderRole(inbox.Role) && msgAuth.SenderVerified && (!AuthservMatcherForAccountWithLearned(fresh.Provider, fresh.ImapHost, trustedAfter).IsEmpty() || s.dkimDNSVerificationEnabled())
 		if autoApplyEligible {
 			enabled, perr := s.calendarAutoApplyEnabledTx(ctx, q, acct.WorkspaceID)
 			if perr != nil {
@@ -525,7 +553,7 @@ func (s *Service) commitPOP3Message(ctx context.Context, bs *BlobStore, acct sql
 			preBlobRefs = refs
 		}
 		msg, changedViews, err := s.storeLocalMessageTx(ctx, q, acct.WorkspaceID, acct.ID, inbox, localMessage{
-			raw: raw, blob: meta, auth: auth, receivedAt: now, sizeBytes: l.Size,
+			raw: raw, blob: meta, auth: msgAuth, receivedAt: now, sizeBytes: l.Size,
 		})
 		if err != nil {
 			return err

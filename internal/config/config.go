@@ -29,9 +29,10 @@ const (
 	StorageDefaultThresholdKey = "storage.default_threshold_bytes"
 	MaxStorageThresholdBytes   = 1<<53 - 1 // Exact in the browser JSON client.
 
-	SharesMaxLifetimeHoursKey = "shares.max_lifetime_hours"
-	MailRemoteImageProxyKey   = "mail.remote_image_proxy"
-	WebPushEnabledKey         = "web_push.enabled"
+	SharesMaxLifetimeHoursKey  = "shares.max_lifetime_hours"
+	MailRemoteImageProxyKey    = "mail.remote_image_proxy"
+	MailDKIMDNSVerificationKey = "mail.dkim_dns_verification"
+	WebPushEnabledKey          = "web_push.enabled"
 	// WebPushVAPIDKeySetting is the instance_settings key holding the Instance's
 	// encrypted Web Push VAPID private key envelope.
 	WebPushVAPIDKeySetting    = "internal.web_push.vapid_key"
@@ -401,6 +402,15 @@ func Schema() []FieldSpec {
 			Description:     "Load the remote images of HTML mail through the Instance's image proxy, so senders never see a reader's IP address or browser. When off, images a User chooses to load come straight from the sender's servers, with no referrer.",
 		},
 		{
+			Key:             MailDKIMDNSVerificationKey,
+			EnvVar:          "OUTPOST_MAIL_DKIM_DNS_VERIFICATION",
+			Type:            TypeBool,
+			Default:         true,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
+			Description:     "Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter. Turn off on Instances that should not send outbound DNS lookups for message senders.",
+		},
+		{
 			Key:             WebPushEnabledKey,
 			EnvVar:          "OUTPOST_WEB_PUSH_ENABLED",
 			Type:            TypeBool,
@@ -548,6 +558,7 @@ type Config struct {
 	InstanceName               string
 	SharesEnabled              bool
 	MailRemoteImageProxy       bool
+	MailDKIMDNSVerification    bool
 	WebPushEnabled             bool
 	StorageThresholdBytes      int64
 	workspaceThresholds        map[string]WorkspaceThreshold
@@ -999,6 +1010,8 @@ func assignField(cfg *Config, key string, val any) {
 		cfg.SharesEnabled = val.(bool)
 	case MailRemoteImageProxyKey:
 		cfg.MailRemoteImageProxy = val.(bool)
+	case MailDKIMDNSVerificationKey:
+		cfg.MailDKIMDNSVerification = val.(bool)
 	case WebPushEnabledKey:
 		cfg.WebPushEnabled = val.(bool)
 	case StorageDefaultThresholdKey:

@@ -198,9 +198,12 @@ describe('unsubscribe helpers', () => {
 });
 
 describe('MailUnsubscribeControl and MailUnsubscribedBanner rendering', () => {
-  it('hides the header control when mode is none and no unsubscribe record exists', () => {
-    const msg = makeMessage({}, { mode: 'none', status: '' });
-    expect(renderWithQuery(<MailUnsubscribeControl userID="usr_1" message={msg} />)).toBe('');
+  it('hides the header control when mode is none, empty, or unknown and no unsubscribe record exists', () => {
+    const noneMsg = makeMessage({}, { mode: 'none', status: '' });
+    expect(renderWithQuery(<MailUnsubscribeControl userID="usr_1" message={noneMsg} />)).toBe('');
+
+    const emptyModeMsg = makeMessage({}, { mode: '' as MailMessageUnsubscribe['mode'], status: '' });
+    expect(renderWithQuery(<MailUnsubscribeControl userID="usr_1" message={emptyModeMsg} />)).toBe('');
   });
 
   it('renders quiet Unsubscribe button when eligible or failed, and muted status when pending or completed', () => {

@@ -22,9 +22,9 @@ test.describe('Admin settings at desktop size', () => {
     const address = page.getByTestId('public-url-row');
     await expect(address).toContainText('Managed by config');
     await expect(address.getByRole('button')).toHaveCount(0);
-    // The whole page fits in about one screen.
+    // The whole page stays compact (no sprawling form).
     const box = await general.boundingBox();
-    expect(box!.y + box!.height).toBeLessThanOrEqual(960);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(1060);
 
     await general.getByRole('button', { name: 'Edit name' }).click();
     const nameDialog = page.getByTestId('instance-name-dialog');
@@ -60,6 +60,16 @@ test.describe('Admin settings at desktop size', () => {
     await general.getByTestId('mail_remote_image_proxy').selectOption('direct');
     await expect(page.getByText('Picture loading updated')).toBeVisible();
     await expect.poll(() => setting(context, origin, 'mail.remote_image_proxy')).toBe(false);
+
+    // DKIM sender checks switch saves immediately too.
+    const dkimSwitch = general.getByTestId('mail-dkim-dns-switch');
+    await expect(dkimSwitch).toBeChecked();
+    await dkimSwitch.click();
+    await expect(page.getByText('DKIM sender checks are off')).toBeVisible();
+    await expect.poll(() => setting(context, origin, 'mail.dkim_dns_verification')).toBe(false);
+    await dkimSwitch.click();
+    await expect(page.getByText('DKIM sender checks are on')).toBeVisible();
+    await expect.poll(() => setting(context, origin, 'mail.dkim_dns_verification')).toBe(true);
   });
 
   test('Sign-in & security holds sign-up and session lifetime above single sign-on', async ({ page, context, origin }) => {

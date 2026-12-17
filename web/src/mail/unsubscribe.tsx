@@ -477,7 +477,11 @@ export function MailUnsubscribeControl({
 
   const isCompleted = unsub.status === 'completed';
   const isPending = unsub.status === 'pending';
-  if (!isCompleted && !isPending && unsub.mode === 'none') return null;
+  const hasActionableMode =
+    unsub.mode === 'one_click_post' ||
+    unsub.mode === 'mailto' ||
+    unsub.mode === 'external_https';
+  if (!isCompleted && !isPending && !hasActionableMode) return null;
 
   const isStatusOnly = isCompleted || isPending;
   const completedTitle =

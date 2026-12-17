@@ -228,6 +228,8 @@ var startupTables = []startupTable{
 		definition: "(mail_account_id TEXT PRIMARY KEY REFERENCES mail_accounts(id) ON DELETE CASCADE, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed')), processed_count INTEGER NOT NULL DEFAULT 0 CHECK (processed_count >= 0), cursor_received_at TEXT NOT NULL DEFAULT '', cursor_message_id TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')"},
 	{table: "mail_vips", from: "mail_vips", resourceType: "mail_vip",
 		definition: "(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, contact_id TEXT, email_address TEXT, created_at TEXT NOT NULL, CHECK ((contact_id IS NOT NULL AND contact_id <> '' AND email_address IS NULL) OR (email_address IS NOT NULL AND email_address <> '' AND contact_id IS NULL)))"},
+	{table: "mail_account_auth_filters", from: "mail_auth_filter_learning",
+		definition: "(workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, mail_account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE, trusted_authserv_id TEXT NOT NULL DEFAULT '', learned_at TEXT NOT NULL DEFAULT '', recent_top_authserv_json TEXT NOT NULL DEFAULT '[]', candidate_authserv_id TEXT NOT NULL DEFAULT '', agreement_count INTEGER NOT NULL DEFAULT 0 CHECK (agreement_count >= 0), agreed_domains_json TEXT NOT NULL DEFAULT '[]', seen_messages_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL, PRIMARY KEY (workspace_id, mail_account_id))"},
 }
 
 type startupTable struct {

@@ -62,6 +62,7 @@ export function General({ userID }: { userID: string }) {
   const sharesEnabled = settings.get('shares.enabled');
   const shareLifetime = settings.get('shares.max_lifetime_hours');
   const imageProxy = settings.get('mail.remote_image_proxy');
+  const dkimDNS = settings.get('mail.dkim_dns_verification');
   const webPush = settings.get('web_push.enabled');
   const publicURL = settings.get('server.public_url');
   const docs = settings.get('api.docs_enabled');
@@ -90,17 +91,25 @@ export function General({ userID }: { userID: string }) {
           action={editable(shareLifetime) && <EditButton label="Share link expiry" onClick={() => setDialog('lifetime')} />} />}
       </SettingRows>
 
-      {imageProxy && (
+      {(imageProxy || dkimDNS) && (
         <SettingRows title="Mail" testID="admin-general-mail">
-          <SettingRow label="Pictures in messages" {...badges(imageProxy)}
-            value={editable(imageProxy)
-              ? <InstantSelect label="Pictures in messages" testID="mail_remote_image_proxy" value={imageProxy.value ? 'proxy' : 'direct'}
-                  options={[['proxy', 'Load through Outpost'], ['direct', 'Load from the sender']]}
-                  save={(next) => save({ mail_remote_image_proxy: next === 'proxy' })} saved="Picture loading updated" />
-              : imageProxy.value ? 'Load through Outpost' : 'Load from the sender'}
-            hint={imageProxy.value
-              ? 'Senders never see the reader’s IP address or browser.'
-              : 'Pictures come straight from the sender’s servers, which can see the reader’s IP address.'} />
+          {imageProxy && (
+            <SettingRow label="Pictures in messages" {...badges(imageProxy)}
+              value={editable(imageProxy)
+                ? <InstantSelect label="Pictures in messages" testID="mail_remote_image_proxy" value={imageProxy.value ? 'proxy' : 'direct'}
+                    options={[['proxy', 'Load through Outpost'], ['direct', 'Load from the sender']]}
+                    save={(next) => save({ mail_remote_image_proxy: next === 'proxy' })} saved="Picture loading updated" />
+                : imageProxy.value ? 'Load through Outpost' : 'Load from the sender'}
+              hint={imageProxy.value
+                ? 'Senders never see the reader’s IP address or browser.'
+                : 'Pictures come straight from the sender’s servers, which can see the reader’s IP address.'} />
+          )}
+          {dkimDNS && (
+            <SettingRow label="DKIM sender checks" testID="mail-dkim-dns-row" {...badges(dkimDNS)}
+              value={dkimDNS.value ? 'On' : 'Off. Only recognized provider headers and learned filters verify senders.'}
+              hint="Checks DKIM keys via DNS when a provider does not write a recognized header."
+              action={editable(dkimDNS) && <DKIMDNSSwitch on={Boolean(dkimDNS.value)} save={save} />} />
+          )}
         </SettingRows>
       )}
 
@@ -247,6 +256,27 @@ function SharesSwitch({ on, save }: { on: boolean; save: (patch: Patch) => Promi
           }}
           close={() => setConfirming(false)} />
       )}
+    </>
+  );
+}
+
+function DKIMDNSSwitch({ on, save }: { on: boolean; save: (patch: Patch) => Promise<unknown> }) {
+  const action = useAction();
+  const errorID = useId();
+  return (
+    <>
+      <label className="admin-switch">
+        <input type="checkbox" role="switch" data-testid="mail-dkim-dns-switch" checked={on} disabled={action.pending} aria-describedby={errorID}
+          onChange={(event) => {
+            const next = event.currentTarget.checked;
+            void action.run(async () => {
+              await save({ mail_dkim_dns_verification: next });
+              showToast({ message: next ? 'DKIM sender checks are on' : 'DKIM sender checks are off' });
+            });
+          }} />
+        <span className="sr-only">DKIM sender checks</span>
+      </label>
+      <span id={errorID}><ActionError error={action.error} /></span>
     </>
   );
 }

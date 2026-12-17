@@ -454,15 +454,31 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		meta    BlobMeta
 		parsed  ParsedMIME
 		auth    TrustedAuthResult
+		authObs *authFilterObservation
 		listKey string
 	}
-	var authserv AuthservMatcher
+	var (
+		acctProvider string
+		acctIMAPHost string
+		hasAcct      bool
+		folderRole   string
+	)
 	if acct, aerr := s.store.Queries().GetMailAccount(ctx, sqlcgen.GetMailAccountParams{
 		WorkspaceID: workspaceID,
 		ID:          accountID,
 	}); aerr == nil {
-		authserv = AuthservMatcherForAccount(acct.Provider, acct.ImapHost)
+		acctProvider = acct.Provider
+		acctIMAPHost = acct.ImapHost
+		hasAcct = true
 	}
+	if f, ferr := s.store.Queries().GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
+		WorkspaceID: workspaceID,
+		ID:          folderID,
+	}); ferr == nil {
+		folderRole = f.Role
+	}
+	workingFilterState, _ := s.loadAccountAuthFilterState(ctx, workspaceID, accountID)
+	nowStr := db.FormatTime(s.clock.Now().UTC())
 	items := make([]prepared, 0, len(bodies))
 	var releases []func()
 	defer func() {
@@ -477,16 +493,34 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 		}
 		releases = append(releases, release)
 		parsed, _ := ParseMIME(b.raw)
-		auth := ParseTrustedAuthResults(b.raw, authserv)
+		var auth TrustedAuthResult
+		var obs *authFilterObservation
+		if hasAcct {
+			auth, obs = s.evaluateMessageAuthHybrid(
+				ctx,
+				acctProvider,
+				acctIMAPHost,
+				workingFilterState.trustedAuthservID,
+				folderRole,
+				meta.SHA256,
+				b.raw,
+				true,
+			)
+			if obs != nil {
+				_, promoted, _ := workingFilterState.applyObservation(*obs, nowStr)
+				if promoted && workingFilterState.trustedAuthservID != "" {
+					reAuth := ParseTrustedAuthResults(b.raw, AuthservMatcherForAccountWithLearned(acctProvider, acctIMAPHost, workingFilterState.trustedAuthservID))
+					auth = mergeTrustedAuthResults(auth, reAuth)
+				}
+			}
+		}
 		var fromAddr string
 		if len(parsed.From) > 0 {
 			fromAddr = parsed.From[0].Address
 		}
 		listKey := DeriveListKey(parsed.ListID, parsed.ListUnsubscribe, fromAddr)
-		items = append(items, prepared{body: b, meta: meta, parsed: parsed, auth: auth, listKey: listKey})
+		items = append(items, prepared{body: b, meta: meta, parsed: parsed, auth: auth, authObs: obs, listKey: listKey})
 	}
-
-	nowStr := db.FormatTime(s.clock.Now().UTC())
 	var change wsync.Change
 	var viewChanges []wsync.Change
 	var changed bool
@@ -494,6 +528,30 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		viewChanges = viewChanges[:0]
 		viewsTouched = false
+		var authObservations []authFilterObservation
+		for _, it := range items {
+			if it.authObs != nil {
+				authObservations = append(authObservations, *it.authObs)
+			}
+		}
+		if _, promoted, demoted, ferr := s.recordAuthFilterObservationsTx(ctx, q, workspaceID, accountID, authObservations); ferr != nil {
+			return ferr
+		} else if promoted || demoted {
+			if arow, aerr := q.GetMailAccount(ctx, sqlcgen.GetMailAccountParams{WorkspaceID: workspaceID, ID: accountID}); aerr == nil {
+				ach, cerr := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+					WorkspaceID:  workspaceID,
+					Pillar:       "mail",
+					ResourceType: "mail_account",
+					ResourceID:   arow.ID,
+					Op:           wsync.OpUpsert,
+					ETag:         mailAccountETag(arow.ID, arow.Version),
+				})
+				if cerr != nil {
+					return cerr
+				}
+				viewChanges = append(viewChanges, ach)
+			}
+		}
 		folderRole := ""
 		if f, ferr := q.GetMailFolder(ctx, sqlcgen.GetMailFolderParams{
 			WorkspaceID: workspaceID,

@@ -114,6 +114,7 @@ Both commands read the database without changing it, and run while Outpost is ru
 | --- | --- | --- | --- | --- | --- | --- |
 | `mail.cache_limit_bytes` | `OUTPOST_MAIL_CACHE_LIMIT_BYTES` | `int` | `1073741824` (1 GiB) | `infra` | Yes | Maximum disk usage in bytes for each Workspace's downloaded IMAP mail. The least recently opened messages are removed first and downloaded again when opened. |
 | `mail.remote_image_proxy` | `OUTPOST_MAIL_REMOTE_IMAGE_PROXY` | `bool` | `true` | `runtime` | No | Load the remote images of HTML mail through the Instance's image proxy, so senders never see a reader's IP address or browser. When off, images a User chooses to load come straight from the sender's servers, with no referrer. |
+| `mail.dkim_dns_verification` | `OUTPOST_MAIL_DKIM_DNS_VERIFICATION` | `bool` | `true` | `runtime` | No | Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter. Turn off on Instances that should not send outbound DNS lookups for message senders. |
 
 ## Share Links
 

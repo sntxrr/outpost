@@ -37,6 +37,10 @@ func init() {
 			target:  mailAccountLiveTestIsolationTarget,
 			allowed: http.StatusOK,
 		},
+		{http.MethodPost, mailAccountsPath + "/{id}/auth-filter/reset"}: {
+			target:  mailAccountIsolationTarget,
+			allowed: http.StatusOK,
+		},
 		{http.MethodPut, mailAccountsPath + "/order"}: {
 			target:  mailAccountReorderIsolationTarget,
 			allowed: http.StatusOK,
