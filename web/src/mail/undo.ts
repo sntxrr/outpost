@@ -209,3 +209,73 @@ export function formatMailMoveToast(
   }
   return { message: movedNotice(action, count, fallbackNoun, destination) };
 }
+
+/**
+ * Formats the optimistic notice shown immediately when a mail move is queued,
+ * before the server answers with `moved`.
+ */
+export function formatOptimisticMailMoveToast(
+  action: MailMessageAction | 'snooze',
+  rows: readonly Pick<ListRow, 'id' | 'messageID' | 'subject'>[],
+  destination?: string,
+): MailMoveToast {
+  const noun = rowNoun(rows);
+  const count = rows.length;
+  const fallbackNoun = noun === 'conversation' ? noun : 'message';
+  if (action === 'trash' && count === 1) {
+    const subject = rows[0]?.subject.replace(/[\r\n]+/g, ' ').trim() ?? '';
+    if (subject) {
+      const prefix = "Moved '";
+      const suffix = "' to Trash";
+      return {
+        message: `${prefix}${subject}${suffix}`,
+        titleParts: { prefix, truncate: subject, suffix },
+      };
+    }
+  }
+  return { message: movedNotice(action, count, fallbackNoun, destination) };
+}
+
+/**
+ * Formats the error notice shown when a queued mail move fails and is restored
+ * in place. Single Trash failures name the row with the same single-line
+ * truncating title structure so Retry stays visible alongside long subjects.
+ */
+export function formatMailMoveFailureToast(
+  action: MailMessageAction | 'snooze',
+  rows: readonly Pick<ListRow, 'id' | 'messageID' | 'subject'>[],
+  destination?: string,
+): MailMoveToast {
+  const noun = rowNoun(rows);
+  const count = rows.length;
+  const fallbackNoun = noun === 'conversation' ? noun : 'message';
+  if (action === 'trash' && count === 1) {
+    const subject = rows[0]?.subject.replace(/[\r\n]+/g, ' ').trim() ?? '';
+    if (subject) {
+      const prefix = "Couldn’t move '";
+      const suffix = "' to Trash";
+      return {
+        message: `${prefix}${subject}${suffix}`,
+        titleParts: { prefix, truncate: subject, suffix },
+      };
+    }
+  }
+  const what = plural(count, fallbackNoun);
+  switch (action) {
+    case 'archive':
+      return { message: `Couldn’t archive ${what}` };
+    case 'trash':
+      return { message: `Couldn’t move ${what} to Trash` };
+    case 'spam':
+      return { message: `Couldn’t move ${what} to Spam` };
+    case 'not_spam':
+    case 'move_to_inbox':
+      return { message: `Couldn’t move ${what} to Inbox` };
+    case 'move':
+      return { message: `Couldn’t move ${what} to ${destination || 'another folder'}` };
+    case 'snooze':
+      return { message: `Couldn’t snooze ${what}` };
+    default:
+      return { message: `Couldn’t move ${what}` };
+  }
+}

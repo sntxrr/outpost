@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { resolveContextMenuEntries } from '../components/ui/context-menu-rules';
 import { buildMailRuleDraftFromMessage } from './rule-prefill';
 import { availableActions, mailMessageContextActions, type MailContextMenuActions } from './triage';
-import { formatMailMoveToast, movedNotice } from './undo';
+import {
+  formatMailMoveFailureToast,
+  formatMailMoveToast,
+  formatOptimisticMailMoveToast,
+  movedNotice,
+} from './undo';
 
 function makeTarget(overrides: Partial<MailContextMenuActions> = {}): MailContextMenuActions {
   return {
@@ -347,6 +352,74 @@ describe('formatMailMoveToast', () => {
         'Projects',
       ),
     ).toEqual({ message: 'Moved 1 message to Projects' });
+  });
+});
+
+describe('formatOptimisticMailMoveToast', () => {
+  it('names a single trashed row immediately with structured truncation parts and falls back for subjectless/bulk', () => {
+    expect(
+      formatOptimisticMailMoveToast('trash', [{ id: 'msg_1', messageID: 'msg_1', subject: '  Alder report  ' }]),
+    ).toEqual({
+      message: "Moved 'Alder report' to Trash",
+      titleParts: { prefix: "Moved '", truncate: 'Alder report', suffix: "' to Trash" },
+    });
+
+    expect(
+      formatOptimisticMailMoveToast('trash', [{ id: 'msg_1', messageID: 'msg_1', subject: '   ' }]),
+    ).toEqual({ message: 'Moved 1 message to Trash' });
+
+    expect(
+      formatOptimisticMailMoveToast('trash', [
+        { id: 'thr_1', messageID: 'msg_1', subject: 'Thread A' },
+        { id: 'thr_2', messageID: 'msg_2', subject: 'Thread B' },
+      ]),
+    ).toEqual({ message: 'Moved 2 conversations to Trash' });
+
+    expect(
+      formatOptimisticMailMoveToast('archive', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Alder report' }]),
+    ).toEqual({ message: 'Archived 1 message' });
+
+    expect(
+      formatOptimisticMailMoveToast('move', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Alder report' }], 'Projects'),
+    ).toEqual({ message: 'Moved 1 message to Projects' });
+  });
+});
+
+describe('formatMailMoveFailureToast', () => {
+  it('names a single Trash failure with structured truncation parts and formats other failure actions cleanly', () => {
+    expect(
+      formatMailMoveFailureToast('trash', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Quarterly budget' }]),
+    ).toEqual({
+      message: "Couldn’t move 'Quarterly budget' to Trash",
+      titleParts: { prefix: "Couldn’t move '", truncate: 'Quarterly budget', suffix: "' to Trash" },
+    });
+
+    expect(
+      formatMailMoveFailureToast('trash', [{ id: 'msg_1', messageID: 'msg_1', subject: '' }]),
+    ).toEqual({ message: 'Couldn’t move 1 message to Trash' });
+
+    expect(
+      formatMailMoveFailureToast('trash', [
+        { id: 'msg_1', messageID: 'msg_1', subject: 'A' },
+        { id: 'msg_2', messageID: 'msg_2', subject: 'B' },
+      ]),
+    ).toEqual({ message: 'Couldn’t move 2 messages to Trash' });
+
+    expect(
+      formatMailMoveFailureToast('archive', [{ id: 'thr_1', messageID: 'msg_1', subject: 'Thread' }]),
+    ).toEqual({ message: 'Couldn’t archive 1 conversation' });
+
+    expect(
+      formatMailMoveFailureToast('spam', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Promo' }]),
+    ).toEqual({ message: 'Couldn’t move 1 message to Spam' });
+
+    expect(
+      formatMailMoveFailureToast('move', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Note' }], 'Projects'),
+    ).toEqual({ message: 'Couldn’t move 1 message to Projects' });
+
+    expect(
+      formatMailMoveFailureToast('move_to_inbox', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Note' }]),
+    ).toEqual({ message: 'Couldn’t move 1 message to Inbox' });
   });
 });
 
