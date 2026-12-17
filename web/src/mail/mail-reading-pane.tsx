@@ -76,7 +76,6 @@ export function MailReadingPane({
     focusMessageInTrash,
     selectionSeq,
     readArmed,
-    updateReadPending,
   } = reading;
   const { selectedRow, readerActions, mailActionPending } = triage;
   const addMailToCalendar = useAddMailToCalendar();
@@ -298,7 +297,7 @@ export function MailReadingPane({
               pinned={activeMessage?.is_pinned ?? selectedRow?.isPinned ?? false}
               flagged={activeMessage?.is_flagged ?? selectedRow?.isFlagged ?? false}
               unread={activeMessage ? !activeMessage.is_read : false}
-              pending={mailActionPending || updateReadPending || toggleVIP.isPending}
+              pending={mailActionPending || toggleVIP.isPending}
               shortcuts={shortcutBindings}
               onAction={(action) => {
                 const target = selectedRow ?? (activeMessage ? messageRow(activeMessage) : null);

@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { preferencesQuery } from '../api/queries';
 import { useMailAccounts } from './accounts-query';
+import { getHiddenRowIDsForScope, isRowHiddenBySet, useHiddenMailMoves } from './action-queue';
 import {
   mailFoldersKey,
   useMailConversations,
@@ -526,8 +527,39 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
   });
   const selectionScopeKey = mailViewFiltersActive ? `${baseScopeKey}:filter:${filter.trim()}` : baseScopeKey;
 
+  const hiddenMoveEntries = useHiddenMailMoves(queryClient, userID);
+  const hiddenRowIDs = useMemo(
+    () =>
+      getHiddenRowIDsForScope(hiddenMoveEntries, {
+        selection,
+        selectedFolderRole,
+        searchActive: search.active,
+        scopeKey: selectionScopeKey,
+      }),
+    [hiddenMoveEntries, selection, selectedFolderRole, search.active, selectionScopeKey],
+  );
+  const visibleAllRows = useMemo(
+    () => (hiddenRowIDs.size === 0 ? allRows : allRows.filter((row) => !isRowHiddenBySet(row, hiddenRowIDs))),
+    [allRows, hiddenRowIDs],
+  );
+  const visibleSearch = useMemo(() => {
+    if (hiddenRowIDs.size === 0 || search.hits.length === 0) return search;
+    const hits = search.hits.filter((hit) => !hiddenRowIDs.has(hit.id));
+    if (hits.length === search.hits.length) return search;
+    const removed = search.hits.length - hits.length;
+    return {
+      ...search,
+      hits,
+      total: search.total !== undefined ? Math.max(0, search.total - removed) : undefined,
+    };
+  }, [search, hiddenRowIDs]);
+  const visibleSearchRows = useMemo(
+    () => (hiddenRowIDs.size === 0 ? searchRows : searchRows.filter((row) => !isRowHiddenBySet(row, hiddenRowIDs))),
+    [searchRows, hiddenRowIDs],
+  );
+
   const grouped = shouldGroupMailList({
-    searchActive: search.active,
+    searchActive: visibleSearch.active,
     outboxOpen,
     selection,
     selectedFolderRole,
@@ -538,8 +570,8 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     sort: effectiveSort,
   });
   const sections = useMemo(
-    () => (grouped ? groupMailListRows(allRows, { pinnedFirst, zone, weekStart }) : []),
-    [grouped, allRows, pinnedFirst, zone, weekStart],
+    () => (grouped ? groupMailListRows(visibleAllRows, { pinnedFirst, zone, weekStart }) : []),
+    [grouped, visibleAllRows, pinnedFirst, zone, weekStart],
   );
   const [collapsedState, setCollapsedState] = useState<{
     scopeKey: string;
@@ -600,14 +632,19 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
   );
 
   const visibleRows = useMemo(
-    () => (search.active ? searchRows : grouped ? visibleRowsFromSections(sections, collapsedSectionKeys) : allRows),
-    [search.active, searchRows, grouped, sections, collapsedSectionKeys, allRows],
+    () =>
+      visibleSearch.active
+        ? visibleSearchRows
+        : grouped
+          ? visibleRowsFromSections(sections, collapsedSectionKeys)
+          : visibleAllRows,
+    [visibleSearch.active, visibleSearchRows, grouped, sections, collapsedSectionKeys, visibleAllRows],
   );
   const collapsedRowIDs = useMemo(
     () => (grouped ? collapsedRowIDsFromSections(sections, collapsedSectionKeys) : EMPTY_KEY_SET),
     [grouped, sections, collapsedSectionKeys],
   );
-  const hasLoadedRows = search.active ? searchRows.length > 0 : allRows.length > 0;
+  const hasLoadedRows = visibleSearch.active ? visibleSearchRows.length > 0 : visibleAllRows.length > 0;
 
   const selectableRows = useMemo(
     () => visibleRows.filter((row) => !row.id.startsWith('drf_')),
@@ -659,7 +696,7 @@ export function useMailViewData({ userID, pickedSelection, filter, outboxOpen, s
     listQuery,
     filterOnly,
     filtersOnList,
-    search,
+    search: visibleSearch,
     grouped,
     sections,
     dateSectionCount,
