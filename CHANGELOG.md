@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.0.2-rc.5
+
+Fifth release candidate for v1.0.2. Fixes the reading-pane **Unsubscribe**
+button flashing and disappearing on mark-as-read, and adds **hybrid DKIM
+sender verification with per-`Mail Account` learned inbound auth filters** so
+mail hosts behind third-party gateways (such as DreamHost/MailChannels) verify
+senders, one-click unsubscribe headers, BIMI logos, and calendar invites
+without manual setup. Adds 1 additive migration (126 → 127). See the
+[v1.0.2-rc.5 release notes](docs/releases/v1.0.2-rc.5.md) for full details and
+upgrade steps.
+
+- **Unsubscribe button flash fix (#965, PR #967):** `PATCH
+  /api/v1/mail/messages/{id}` now returns the same enriched `unsubscribe`
+  (and derived detail) fields as `GET /api/v1/mail/messages/{id}`, and the
+  header **Unsubscribe** control fails closed on empty/unknown modes.
+- **Hybrid DKIM & per-account learned inbound filter (#966, PR #967):** adds
+  direct cryptographic DKIM verification via DNS (`emersion/go-msgauth`,
+  cached TXT lookups, runtime Admin toggle `mail.dkim_dns_verification`
+  default on), per-`Mail Account` learned `Authentication-Results` filter
+  promotion (`>= 10` deduplicated agreements across `>= 3` eTLD+1 domains and
+  `>= 90%` topmost dominance over a 20-message window, with instant reset on
+  cryptographic contradiction or provider switch), open-time re-check of
+  stored unverified messages and zero-IMAP local bootstrap, read-only
+  `auth_filter` status on `MailAccountResource`, and a **Reset** action
+  (`POST /api/v1/mail/accounts/{id}/auth-filter/reset`) in Mail Account
+  Server settings.
+
 ## v1.0.2-rc.4
 
 Fourth release candidate for v1.0.2. Narrows **Mail Views** to Inbox mail
