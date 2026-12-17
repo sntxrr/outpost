@@ -58,7 +58,7 @@ Outpost is built on open standards, fitting naturally into the world you already
   <tbody>
     <tr>
       <td valign="top" width="50%">
-        <img src="docs/images/outpost-mail.png" alt="Outpost Mail showing Comfortable rows, Contacts avatars, Pin, linked tasks, and attachments" />
+        <img src="docs/images/outpost-mail.png" alt="Outpost Mail with Mail Views in the sidebar and an open meeting invitation showing Accept, Maybe, Decline, and Propose new time" />
         <p>An email client, not a mail server — no SMTP hosting or DNS records required. Connect Gmail, Microsoft 365, Fastmail, iCloud, Proton Mail Bridge, or any IMAP/POP3/SMTP account, with Mail Views (VIP, Invites, Notifications, Newsletters, Purchases, and Rule-backed Views), Follow-up Reminders, One-Click Unsubscribe, Mail Rules, multiple Signatures, inline image sizing, Compose Send checks, smart Move suggestions, thread-connected drafts, mail-first meeting invites, full-history mail search, Outbox approvals for AI assistants, pinning, snoozing, scheduled send, Contacts avatars, and linked tasks.</p>
       </td>
       <td valign="top" width="50%">
