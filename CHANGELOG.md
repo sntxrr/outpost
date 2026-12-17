@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.0.2
+
+Stable release graduating `v1.0.2-rc.1` through `v1.0.2-rc.7`. Ships a major
+**Mail** upgrade (Inbox-only **Mail Views**, **Follow-up Reminders**, RFC 8058
+**One-Click Unsubscribe** with hybrid DKIM verification & learned inbound auth
+filters, single-scroll auto-sized HTML reading with scale-to-fit, and
+optimistic delete/triage backed by a serialized FIFO queue), hybrid **Semantic
+Search** across Notes, Drive, and Mail with live **Admin → Settings → AI**
+management, **Universal Workspace Tags** with Drive tagging, a built-in **MCP
+server** at `/mcp` with 53 Workspace tools and four safety walls, and Contacts
+A–Z browsing plus iOS CardDAV/CalDAV fixes. Applies 21 additive migrations
+(`106 → 127`) when upgrading from `v1.0.1` (none from `v1.0.2-rc.5`–`rc.7`).
+See the [v1.0.2 release notes](docs/releases/v1.0.2.md) for full details and
+upgrade steps.
+
+- **Mail Client Upgrades, HTML Reader & Optimistic Triage (#942, #963, #965, #966, #968, #973):**
+  Inbox-only **Mail Views** (VIP, Invites, Notifications, Newsletters,
+  Purchases, and Rule-backed Views), **Follow-up Reminders**, DKIM-correlated
+  RFC 8058 **One-Click Unsubscribe** with hybrid DNS DKIM verification and
+  per-account learned inbound auth filters, single-scroll auto-sized HTML
+  reading with wide-table scale-to-fit and phone pinch-to-zoom (ADR-0034),
+  optimistic delete/archive/move/spam with a background FIFO queue, in-place
+  failure rollback + named **Retry** toasts, and queued **Undo**, plus Compose
+  inline image sizing, Send checks, hybrid Move suggestions, background Mail
+  Rule runs, and synced Notification Bell dismissals.
+- **Built-in MCP Server (#872, #925):** stateless Streamable HTTP `/mcp` server
+  with 53 Workspace tools, two-level Admin/User opt-in, OAuth 2.1 + PKCE +
+  CIMD/DCR, live `notifications/tools/list_changed` pushes, **Settings →
+  Connected apps**, and four server-enforced safety walls.
+- **Semantic Search & Admin AI Settings (#804, #857, #893–#895):** hybrid FTS5
+  + `sqlite-vec` vector search across Notes, Drive, and Mail with bundled
+  `llama-server` or external OpenAI-compatible embeddings, optional
+  `search_all_mail` IMAP history backfill, and live **Admin → Settings → AI**
+  configuration with a curated 4-model SHA-256-verified GGUF downloader.
+- **Universal Workspace Tags, Contacts, DAV & Polish (#679, #771, #805, #828, #848, #922, #927, #939):**
+  Drive item/bulk tagging, nested TagBrowser and `#tag` search pills, Contacts
+  A–Z scrubber and iOS CardDAV/CalDAV `sync-collection` + group fixes, shared
+  DatePicker/TimeCombobox controls, security headers, and cross-tab preference
+  sync.
+
 ## v1.0.2-rc.7
 
 Seventh release candidate for v1.0.2. Fixes dropped rapid deletes in **Mail** by
