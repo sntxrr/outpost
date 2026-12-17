@@ -8,11 +8,6 @@
     container: mail-reader / size;
   }
 
-  .mail-split-reader .mail-html-frame {
-    block-size: clamp(10rem, 55cqb, 32rem);
-    max-block-size: max(8rem, calc(100cqb - 10rem));
-  }
-
   /* Full-width List: one pane at a time, list first, then the message. */
   .mail-split[data-layout="list"][data-reading="true"] .mail-split-list,
   .mail-split[data-layout="list"][data-reading="false"] .mail-split-reader {

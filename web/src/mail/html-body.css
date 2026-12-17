@@ -2,18 +2,25 @@
 
 @layer components.mail {
   .mail-html-body {
-    @apply grid min-w-0 gap-3;
+    @apply grid min-w-0 gap-2;
   }
 
+  /* Compact one-line remote-images notice; wraps cleanly on narrow panes and
+     phones without dropping actions. */
   .mail-remote-notice {
-    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-md px-3 py-2 text-xs;
+    @apply flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-md px-2.5 py-1.5 text-xs;
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
     color: var(--text-secondary);
   }
 
   .mail-remote-notice > p {
-    @apply flex min-w-0 items-center gap-2;
+    @apply flex min-w-0 items-center gap-1.5;
+    margin: 0;
+  }
+
+  .mail-remote-notice > p > svg {
+    @apply shrink-0;
   }
 
   .mail-remote-notice > .inline-error {
@@ -21,27 +28,81 @@
   }
 
   .mail-remote-actions {
-    @apply flex flex-wrap items-center gap-2;
+    @apply flex flex-wrap items-center gap-x-2.5 gap-y-1;
+  }
+
+  .mail-remote-load-btn {
+    @apply px-2 py-0.5 text-xs font-medium;
+    min-block-size: 1.625rem;
+    line-height: 1.25;
   }
 
   .mail-remote-actions .text-button {
     overflow-wrap: anywhere;
     text-align: start;
+    font-size: inherit;
+    line-height: 1.25;
   }
 
-  /* The frame can't report its content height (it runs no script and has no
-     origin of its own). Single-message views stretch it to fill remaining pane
-     height; multi-message conversations cap each frame cleanly inside the pane
-     so .mail-reader-body owns one scroll. */
-  .mail-html-frame {
-    display: block;
-    inline-size: 100%;
-    block-size: clamp(10rem, 55dvh, 32rem);
-    max-block-size: calc(100dvh - 12rem);
+  @media (pointer: coarse) {
+    .mail-remote-load-btn {
+      min-block-size: 2rem;
+      padding-inline: 0.625rem;
+    }
+  }
+
+  /* Unscaled bordered card around the auto-sized, optionally scaled HTML frame
+     so borders stay crisp at 1px and wide emails never cause horizontal
+     overflow or nested vertical scrollbars (ADR-0034). */
+  .mail-html-frame-shell {
+    @apply min-w-0 overflow-hidden;
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-md, 0.5rem);
     background: #fff;
+  }
+
+  .mail-html-stage {
+    position: relative;
+    inline-size: 100%;
+    min-block-size: 4rem;
+    overflow: hidden;
+    background: #fff;
+    touch-action: pan-y;
+  }
+
+  .mail-html-frame {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    display: block;
+    inline-size: 100%;
+    block-size: 4rem;
+    border: 0;
+    background: #fff;
     color-scheme: light;
+    transform-origin: 0 0;
+  }
+
+  .mail-html-zoom-reset {
+    @apply px-2 py-1 text-xs font-medium;
+    position: absolute;
+    inset-block-start: 0.5rem;
+    inset-inline-end: 0.5rem;
+    z-index: 2;
+    box-shadow: var(--shadow-sheet);
+  }
+
+  /* Shown only when client-side frame measurement fails or detects clipping. */
+  .mail-html-cutoff-notice {
+    @apply flex flex-wrap items-center gap-x-1.5 gap-y-1 px-2.5 py-1.5 text-xs;
+    border-block-start: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .mail-html-cutoff-notice .text-button {
+    font-size: inherit;
+    line-height: 1.25;
   }
 
   .mail-html-status {

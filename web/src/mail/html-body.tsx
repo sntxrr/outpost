@@ -1,9 +1,19 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ImageOff } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
+import {
+  clampPanX,
+  computePinchTransform,
+  computeStageHeight,
+  measureHTMLFrame,
+  MIN_HTML_FRAME_HEIGHT,
+  prepareFullMessageHTML,
+  ZOOM_RESET_THRESHOLD,
+  type HTMLFrameLayout,
+} from './html-body-layout';
 import { mailSenderPhotosPrefix } from './sender-avatar';
 import './html-body.css';
 
@@ -35,9 +45,8 @@ function blobToDataURL(blob: Blob): Promise<string> {
   });
 }
 
-// The frame has no origin of its own, so it can't send the session cookie
-// to fetch /inline URLs. Fetch each inline image here, with the session, and
-// swap its URL in the document for a data: URL the frame's CSP allows.
+// Keep inline cid: images embedded as data: URLs so DefaultCSP keeps
+// `img-src data:` with zero network access while remote images are blocked.
 async function inlineImages(doc: MailMessageHTML, signal: AbortSignal): Promise<string> {
   let html = doc.html;
   const images = doc.inline_images ?? [];
@@ -100,8 +109,9 @@ interface RemoteImagesNoticeProps {
 }
 
 /**
- * Says remote images are blocked and offers to load them, once or always for
- * this sender.
+ * Compact one-line bar noting that remote images are blocked, with inline
+ * actions to load them once or always for this sender. Wraps cleanly on narrow
+ * panes and phones without dropping actions.
  */
 function RemoteImagesNotice({ userID, doc, loading, onLoad }: RemoteImagesNoticeProps) {
   const client = useQueryClient();
@@ -132,23 +142,34 @@ function RemoteImagesNotice({ userID, doc, loading, onLoad }: RemoteImagesNotice
   return (
     <div className="mail-remote-notice" data-testid="mail-remote-notice">
       <p role="status" data-testid="mail-remote-blocked">
-        <ImageOff size={15} aria-hidden="true" />
+        <ImageOff size={14} aria-hidden="true" />
         <span>
           {loading
             ? 'Loading remote images…'
-            : 'Remote images in this message are blocked to protect your privacy.'}
+            : 'Remote images blocked to protect your privacy.'}
         </span>
       </p>
       {canLoad && (
         <div className="mail-remote-actions">
-          <button type="button" className="secondary-button" disabled={busy} onClick={onLoad}
-            data-testid="mail-load-images">
+          <button
+            type="button"
+            className="secondary-button mail-remote-load-btn"
+            disabled={busy}
+            onClick={onLoad}
+            data-testid="mail-load-images"
+          >
             Load images
           </button>
           {doc.sender_address && (
-            <button type="button" className="text-button" disabled={busy} onClick={() => void allowSender()}
-              data-testid="mail-always-load-images">
-              Always load images from {doc.sender_address}
+            <button
+              type="button"
+              className="text-button"
+              disabled={busy}
+              onClick={() => void allowSender()}
+              title={`Always load images from ${doc.sender_address}`}
+              data-testid="mail-always-load-images"
+            >
+              Always load from this sender
             </button>
           )}
         </div>
@@ -227,6 +248,16 @@ export function attachHTMLFrameFocusReclaim(
   };
 }
 
+function touchCoords(touch: Touch): { x: number; y: number } {
+  // Real touch devices always populate screenX/screenY (which are invariant to
+  // CSS transforms on the iframe). Fall back to clientX/clientY for synthetic
+  // tests that omit screen coordinates.
+  if (touch.screenX !== 0 || touch.screenY !== 0) {
+    return { x: touch.screenX, y: touch.screenY };
+  }
+  return { x: touch.clientX, y: touch.clientY };
+}
+
 interface MailHTMLBodyProps {
   userID: string;
   messageID: string;
@@ -236,20 +267,432 @@ interface MailHTMLBodyProps {
 }
 
 /**
- * Shows a message's sanitized HTML in a frame that can't run script, reach
- * the app's origin or submit forms. Remote images stay blocked until the
- * reader loads them, through the Instance's image proxy unless the Admin has
- * switched it off. Links open in a new tab with no referrer.
+ * Shows a message's sanitized HTML in a sandboxed `srcdoc` frame (`allow-same-origin`
+ * with `allow-scripts` strictly OFF and `script-src 'none'`, per ADR-0034).
+ * Continuously auto-sizes client-side to full content height with zero nested
+ * scrollbars, scales wide tables down to fit pane width, supports custom
+ * in-pane pinch-to-zoom on touch devices, and shows a bottom fallback bar only
+ * if measurement fails or detects clipping.
  */
 export function MailHTMLBody({ userID, messageID, subject, textBody }: MailHTMLBodyProps) {
   // Loading images is a choice for one message at a time: opening another
   // message starts with its images blocked again.
   const [loadRemoteFor, setLoadRemoteFor] = useState<string | null>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const layoutRef = useRef<HTMLFrameLayout | null>(null);
+  const zoomRef = useRef<{ userZoom: number; panX: number }>({ userZoom: 1, panX: 0 });
+  const attachedDocRef = useRef<Document | null>(null);
+  const frameCleanupRef = useRef<(() => void) | null>(null);
+  const measureRafRef = useRef<number | null>(null);
+  const measuringRef = useRef(false);
+
+  const [measurementFailed, setMeasurementFailed] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
+
   const loadRemote = loadRemoteFor === messageID;
   const query = useMailMessageHTML(userID, messageID, true, loadRemote);
+  const doc = query.data;
+  const frameKey = doc ? `${messageID}\n${doc.content_security_policy}` : '';
+  const docHTML = doc?.html ?? '';
 
   useEffect(() => attachHTMLFrameFocusReclaim(() => frameRef.current), []);
+
+  const applyFrameTransform = useCallback(() => {
+    const stage = stageRef.current;
+    const frame = frameRef.current;
+    const layout = layoutRef.current;
+    if (!stage || !frame || !layout) return;
+
+    const stageWidth = Math.max(1, stage.clientWidth);
+    const { userZoom } = zoomRef.current;
+    const effectiveScale = layout.baseScale * userZoom;
+    const panX = userZoom > 1
+      ? clampPanX(zoomRef.current.panX, stageWidth, layout.unscaledWidth, effectiveScale)
+      : 0;
+    zoomRef.current.panX = panX;
+
+    const stageHeight = computeStageHeight(layout.unscaledHeight, effectiveScale);
+    stage.style.height = `${stageHeight}px`;
+    stage.dataset.scale = effectiveScale.toFixed(4);
+    stage.dataset.zoom = userZoom.toFixed(4);
+    stage.dataset.measured = 'true';
+
+    frame.style.width = `${layout.unscaledWidth}px`;
+    frame.style.height = `${layout.unscaledHeight}px`;
+    if (userZoom > 1 || layout.baseScale < 0.999) {
+      frame.style.transform = panX !== 0
+        ? `translate3d(${panX}px, 0, 0) scale(${effectiveScale})`
+        : `scale(${effectiveScale})`;
+    } else {
+      frame.style.transform = 'none';
+    }
+  }, []);
+
+  const resetZoom = useCallback(() => {
+    zoomRef.current = { userZoom: 1, panX: 0 };
+    setIsZoomed(false);
+    applyFrameTransform();
+  }, [applyFrameTransform]);
+
+  const measureNow = useCallback(() => {
+    const stage = stageRef.current;
+    const frame = frameRef.current;
+    if (!stage || !frame || measuringRef.current) return;
+
+    const containerWidth = stage.clientWidth;
+    if (containerWidth <= 0) return;
+
+    measuringRef.current = true;
+    try {
+      const result = measureHTMLFrame(frame, containerWidth);
+      if (result.status === 'skipped') return;
+
+      if (result.status === 'failed') {
+        if (result.layout) {
+          layoutRef.current = result.layout;
+          applyFrameTransform();
+        } else {
+          stage.style.height = `${Math.max(MIN_HTML_FRAME_HEIGHT, stage.clientHeight || MIN_HTML_FRAME_HEIGHT)}px`;
+        }
+        stage.dataset.cutoff = 'true';
+        setMeasurementFailed(true);
+        return;
+      }
+
+      layoutRef.current = result.layout;
+      delete stage.dataset.cutoff;
+      setMeasurementFailed(false);
+      applyFrameTransform();
+    } finally {
+      measuringRef.current = false;
+    }
+  }, [applyFrameTransform]);
+
+  const scheduleMeasure = useCallback(() => {
+    if (measureRafRef.current !== null) return;
+    measureRafRef.current = window.requestAnimationFrame(() => {
+      measureRafRef.current = null;
+      measureNow();
+    });
+  }, [measureNow]);
+
+  const attachFrameListeners = useCallback(() => {
+    const frame = frameRef.current;
+    const stage = stageRef.current;
+    if (!frame || !stage) return;
+
+    let frameDoc: Document | null = null;
+    try {
+      frameDoc = frame.contentDocument;
+    } catch {
+      setMeasurementFailed(true);
+      return;
+    }
+    if (!frameDoc || !frameDoc.documentElement || !frameDoc.body) {
+      setMeasurementFailed(true);
+      return;
+    }
+    if (attachedDocRef.current === frameDoc) {
+      return;
+    }
+
+    frameCleanupRef.current?.();
+    frameCleanupRef.current = null;
+    attachedDocRef.current = frameDoc;
+
+    const cleanups: Array<() => void> = [];
+
+    // Re-measure whenever the email document or body changes size (images
+    // decoding, details expanding, font swaps, dynamic layout reflows).
+    if (typeof ResizeObserver !== 'undefined') {
+      const docObserver = new ResizeObserver(() => {
+        if (!measuringRef.current) scheduleMeasure();
+      });
+      docObserver.observe(frameDoc.documentElement);
+      docObserver.observe(frameDoc.body);
+      cleanups.push(() => docObserver.disconnect());
+    }
+
+    // Capture-phase load/error listeners catch every <img> load/error inside
+    // the frame, including slow and lazy-loaded images.
+    const onResourceEvent = () => scheduleMeasure();
+    frameDoc.addEventListener('load', onResourceEvent, true);
+    frameDoc.addEventListener('error', onResourceEvent, true);
+    cleanups.push(() => {
+      frameDoc.removeEventListener('load', onResourceEvent, true);
+      frameDoc.removeEventListener('error', onResourceEvent, true);
+    });
+
+    // Re-measure when web/system fonts settle inside the frame.
+    const fonts = frameDoc.fonts;
+    if (fonts) {
+      let active = true;
+      void fonts.ready.then(() => {
+        if (active) scheduleMeasure();
+      });
+      const onFontDone = () => scheduleMeasure();
+      fonts.addEventListener?.('loadingdone', onFontDone);
+      cleanups.push(() => {
+        active = false;
+        fonts.removeEventListener?.('loadingdone', onFontDone);
+      });
+    }
+
+    // Custom in-pane pinch-to-zoom and zoomed horizontal pan for touch devices
+    // so only the email zooms while the phone back row and bottom bar stay 1x.
+    let pinch: {
+      startDist: number;
+      startZoom: number;
+      startPanX: number;
+      startMidScreenX: number;
+      startMidScreenY: number;
+      startMidStageX: number;
+      startMidStageY: number;
+      startScrollTop: number;
+      scrollEl: HTMLElement | null;
+    } | null = null;
+
+    let pan: {
+      startScreenX: number;
+      startPanX: number;
+    } | null = null;
+
+    const toStageCoords = (touch: Touch, fromFrame: boolean) => {
+      if (fromFrame) {
+        const layout = layoutRef.current;
+        const scale = (layout?.baseScale ?? 1) * zoomRef.current.userZoom;
+        return {
+          x: zoomRef.current.panX + touch.clientX * scale,
+          y: touch.clientY * scale,
+        };
+      }
+      const rect = stage.getBoundingClientRect();
+      return {
+        x: touch.clientX - rect.left,
+        y: touch.clientY - rect.top,
+      };
+    };
+
+    const startPinchFrom = (touches: TouchList, fromFrame: boolean) => {
+      const layout = layoutRef.current;
+      const t0 = touches.item(0);
+      const t1 = touches.item(1);
+      if (!layout || !t0 || !t1) return;
+      const p0 = touchCoords(t0);
+      const p1 = touchCoords(t1);
+      const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      if (!Number.isFinite(dist) || dist < 1) return;
+
+      const s0 = toStageCoords(t0, fromFrame);
+      const s1 = toStageCoords(t1, fromFrame);
+      const scrollEl = stage.closest<HTMLElement>('.mail-reader-body');
+      pinch = {
+        startDist: dist,
+        startZoom: zoomRef.current.userZoom,
+        startPanX: zoomRef.current.panX,
+        startMidScreenX: (p0.x + p1.x) / 2,
+        startMidScreenY: (p0.y + p1.y) / 2,
+        startMidStageX: (s0.x + s1.x) / 2,
+        startMidStageY: (s0.y + s1.y) / 2,
+        startScrollTop: scrollEl?.scrollTop ?? 0,
+        scrollEl,
+      };
+      pan = null;
+    };
+
+    const attachTouchTarget = (target: Document | HTMLElement, fromFrame: boolean) => {
+      const onTouchStart = (event: TouchEvent) => {
+        if (event.touches.length === 2) {
+          startPinchFrom(event.touches, fromFrame);
+        } else if (event.touches.length === 1 && zoomRef.current.userZoom > 1) {
+          const t0 = event.touches.item(0);
+          if (!t0) return;
+          const p = touchCoords(t0);
+          pan = { startScreenX: p.x, startPanX: zoomRef.current.panX };
+          pinch = null;
+        }
+      };
+
+      const onTouchMove = (event: TouchEvent) => {
+        const layout = layoutRef.current;
+        if (!layout) return;
+
+        if (event.touches.length === 2) {
+          if (!pinch) startPinchFrom(event.touches, fromFrame);
+          const t0 = event.touches.item(0);
+          const t1 = event.touches.item(1);
+          if (!pinch || !t0 || !t1) return;
+          event.preventDefault();
+
+          const p0 = touchCoords(t0);
+          const p1 = touchCoords(t1);
+          const currentDist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+          const currentMidScreenX = (p0.x + p1.x) / 2;
+          const currentMidScreenY = (p0.y + p1.y) / 2;
+          const currentMidStageX = pinch.startMidStageX + (currentMidScreenX - pinch.startMidScreenX);
+
+          const next = computePinchTransform({
+            startZoom: pinch.startZoom,
+            startDist: pinch.startDist,
+            currentDist,
+            baseScale: layout.baseScale,
+            stageWidth: Math.max(1, stage.clientWidth),
+            unscaledWidth: layout.unscaledWidth,
+            startPanX: pinch.startPanX,
+            startMidX: pinch.startMidStageX,
+            currentMidX: currentMidStageX,
+          });
+
+          const startScale = layout.baseScale * pinch.startZoom;
+          const midContentY = startScale > 0 ? pinch.startMidStageY / startScale : 0;
+          const nextMidStageY = midContentY * next.effectiveScale;
+
+          zoomRef.current = { userZoom: next.userZoom, panX: next.panX };
+          applyFrameTransform();
+
+          if (pinch.scrollEl) {
+            const targetScrollTop =
+              pinch.startScrollTop +
+              (nextMidStageY - pinch.startMidStageY) -
+              (currentMidScreenY - pinch.startMidScreenY);
+            pinch.scrollEl.scrollTop = Math.max(0, targetScrollTop);
+          }
+          setIsZoomed(next.userZoom > ZOOM_RESET_THRESHOLD);
+          return;
+        }
+
+        if (event.touches.length === 1 && pan && zoomRef.current.userZoom > 1) {
+          const t0 = event.touches.item(0);
+          if (!t0) return;
+          const p = touchCoords(t0);
+          const dx = p.x - pan.startScreenX;
+          const effectiveScale = layout.baseScale * zoomRef.current.userZoom;
+          zoomRef.current.panX = clampPanX(
+            pan.startPanX + dx,
+            Math.max(1, stage.clientWidth),
+            layout.unscaledWidth,
+            effectiveScale,
+          );
+          applyFrameTransform();
+        }
+      };
+
+      const onTouchEnd = (event: TouchEvent) => {
+        if (event.touches.length < 2) {
+          pinch = null;
+        }
+        if (event.touches.length === 1 && zoomRef.current.userZoom > 1) {
+          const t0 = event.touches.item(0);
+          if (t0) {
+            const p = touchCoords(t0);
+            pan = { startScreenX: p.x, startPanX: zoomRef.current.panX };
+          }
+        } else if (event.touches.length === 0) {
+          pan = null;
+          setIsZoomed(zoomRef.current.userZoom > ZOOM_RESET_THRESHOLD);
+        }
+      };
+
+      target.addEventListener('touchstart', onTouchStart as EventListener, { passive: true });
+      target.addEventListener('touchmove', onTouchMove as EventListener, { passive: false });
+      target.addEventListener('touchend', onTouchEnd as EventListener, { passive: true });
+      target.addEventListener('touchcancel', onTouchEnd as EventListener, { passive: true });
+      cleanups.push(() => {
+        target.removeEventListener('touchstart', onTouchStart as EventListener);
+        target.removeEventListener('touchmove', onTouchMove as EventListener);
+        target.removeEventListener('touchend', onTouchEnd as EventListener);
+        target.removeEventListener('touchcancel', onTouchEnd as EventListener);
+      });
+    };
+
+    attachTouchTarget(frameDoc, true);
+    attachTouchTarget(stage, false);
+
+    frameCleanupRef.current = () => {
+      attachedDocRef.current = null;
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [applyFrameTransform, scheduleMeasure]);
+
+  const handleFrameLoad = useCallback(() => {
+    attachFrameListeners();
+    measureNow();
+    scheduleMeasure();
+  }, [attachFrameListeners, measureNow, scheduleMeasure]);
+
+  // Observe reading-pane width changes and clean up on frame replacement/unmount.
+  useEffect(() => {
+    layoutRef.current = null;
+    zoomRef.current = { userZoom: 1, panX: 0 };
+    attachedDocRef.current = null;
+    setMeasurementFailed(false);
+    setIsZoomed(false);
+
+    const stage = stageRef.current;
+    if (!stage || !frameKey) return;
+
+    let stageObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      let lastStageWidth = Math.floor(stage.clientWidth);
+      stageObserver = new ResizeObserver(() => {
+        const nextWidth = Math.floor(stage.clientWidth);
+        if (nextWidth > 0 && nextWidth !== lastStageWidth) {
+          lastStageWidth = nextWidth;
+          scheduleMeasure();
+        }
+      });
+      stageObserver.observe(stage);
+    }
+
+    // Attach early once srcDoc parses (before slow remote images finish so
+    // the email sizes immediately and expands again as each image arrives).
+    let earlyProbeRaf: number | null = null;
+    let earlyProbeTimer: number | null = null;
+    let earlyProbeCount = 0;
+    const probeEarlyDoc = () => {
+      const frame = frameRef.current;
+      if (!frame) return;
+      try {
+        const docNow = frame.contentDocument;
+        if (docNow?.body && docNow.body.childNodes.length > 0) {
+          attachFrameListeners();
+          measureNow();
+          return;
+        }
+      } catch {
+        setMeasurementFailed(true);
+        return;
+      }
+      if (++earlyProbeCount < 25) {
+        earlyProbeTimer = window.setTimeout(() => {
+          earlyProbeRaf = window.requestAnimationFrame(probeEarlyDoc);
+        }, 32);
+      }
+    };
+    earlyProbeRaf = window.requestAnimationFrame(probeEarlyDoc);
+
+    return () => {
+      if (earlyProbeRaf !== null) window.cancelAnimationFrame(earlyProbeRaf);
+      if (earlyProbeTimer !== null) window.clearTimeout(earlyProbeTimer);
+      stageObserver?.disconnect();
+      frameCleanupRef.current?.();
+      frameCleanupRef.current = null;
+      if (measureRafRef.current !== null) {
+        window.cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = null;
+      }
+    };
+  }, [attachFrameListeners, docHTML, frameKey, measureNow, scheduleMeasure]);
+
+  const openFullMessageTab = useCallback(() => {
+    if (!doc) return;
+    const standaloneHTML = prepareFullMessageHTML(doc.html, window.location.origin, subject);
+    const blob = new Blob([standaloneHTML], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }, [doc, subject]);
 
   if (query.isPending) {
     return (
@@ -270,12 +713,11 @@ export function MailHTMLBody({ userID, messageID, subject, textBody }: MailHTMLB
     );
   }
 
-  const doc = query.data;
   // A cached document that loads remote images was built under the image
   // settings of its day. Until it is fetched again, the Admin may have
   // switched the proxy back on since, so showing it could send the reader
   // straight to the sender.
-  if (doc.remote_images_loaded && !query.isFetchedAfterMount) {
+  if (!doc || (doc.remote_images_loaded && !query.isFetchedAfterMount)) {
     return (
       <div className="mail-html-status" role="status" data-testid="mail-message-body">
         <p className="muted">Loading message…</p>
@@ -295,21 +737,55 @@ export function MailHTMLBody({ userID, messageID, subject, textBody }: MailHTMLB
           onLoad={() => setLoadRemoteFor(messageID)}
         />
       )}
-      {/* The browser fixes a frame's embedded policy when it starts loading,
-          so a new policy (images loaded, or the Admin's proxy switch) needs a
-          new frame rather than a changed attribute. */}
-      <iframe
-        ref={frameRef}
-        key={messageID + '\n' + doc.content_security_policy}
-        className="mail-html-frame"
-        title={subject ? `Message: ${subject}` : 'Message content'}
-        data-testid="mail-html-frame"
-        sandbox="allow-popups allow-popups-to-escape-sandbox"
-        referrerPolicy="no-referrer"
-        allow=""
-        srcDoc={doc.html}
-        {...frameCSP}
-      />
+      <div className="mail-html-frame-shell" data-testid="mail-html-frame-shell">
+        <div
+          ref={stageRef}
+          className="mail-html-stage"
+          data-testid="mail-html-stage"
+        >
+          {/* The browser fixes a frame's embedded policy when it starts loading,
+              so a new policy (images loaded, or the Admin's proxy switch) needs a
+              new frame rather than a changed attribute. allow-scripts is strictly
+              omitted and script-src is 'none' (ADR-0034). */}
+          <iframe
+            ref={frameRef}
+            key={frameKey}
+            className="mail-html-frame"
+            title={subject ? `Message: ${subject}` : 'Message content'}
+            data-testid="mail-html-frame"
+            sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+            referrerPolicy="no-referrer"
+            scrolling="no"
+            allow=""
+            srcDoc={doc.html}
+            onLoad={handleFrameLoad}
+            {...frameCSP}
+          />
+          {isZoomed && (
+            <button
+              type="button"
+              className="secondary-button mail-html-zoom-reset"
+              data-testid="mail-html-zoom-reset"
+              onClick={resetZoom}
+            >
+              Reset zoom
+            </button>
+          )}
+        </div>
+        {measurementFailed && (
+          <div className="mail-html-cutoff-notice" role="status" data-testid="mail-html-cutoff-notice">
+            <span>This message may be cut off.</span>{' '}
+            <button
+              type="button"
+              className="text-button"
+              data-testid="mail-html-view-full"
+              onClick={openFullMessageTab}
+            >
+              View full message.
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
