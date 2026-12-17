@@ -4,7 +4,7 @@ status: accepted
 
 # Mobile apps use React Native with Expo
 
-Outpost needs apps for Android and iPhone. The web app is a React and TypeScript SPA, and the `/api/v1` contract was built so native apps could sit on it unchanged ([ADR-0003](0003-core-tech-stack-and-packaging.md), [ADR-0013](0013-api-contract-delta-sync-streaming-and-versioning.md)). The web UI is laid out for desktop: it handles touch input but has almost no narrow-screen layouts, so every screen needs a phone design whichever toolkit we pick.
+Outpost needs apps for Android and iPhone. The web app is a React and TypeScript SPA, and the `/api/v1` contract was built so native apps could sit on it unchanged ([ADR-0003](0003-core-tech-stack-and-packaging.md), [ADR-0013](0013-api-contract-delta-sync-streaming-and-versioning.md)). The web UI already has phone layouts in every app (Mail has the most, with a phone reading view and a bottom action bar), but it runs in a browser, where scrolling, gestures, the keyboard, background sync and notifications all behave like a website.
 
 ## Decision
 
@@ -18,7 +18,7 @@ Outpost needs apps for Android and iPhone. The web app is a React and TypeScript
 
 ## Considered Options
 
-- **Wrapping the web app in a native shell (Capacitor).** It reuses every existing screen and is the quickest way to get something onto a phone. But scrolling, gestures, transitions and keyboard handling stay web-like, and the screens need a phone redesign anyway, so the reuse saves less than it seems.
+- **Wrapping the web app in a native shell (Capacitor).** It reuses every existing screen, phone layouts included, and is the quickest way to get something onto a phone. But scrolling, gestures, transitions and keyboard handling stay web-like, and background work is limited to what a web view allows. Outpost is meant to be used all day on a phone, so it needs native behaviour.
 - **Flutter.** Mature and fast, but it uses Dart, so none of the TypeScript client, types or data layer carries over.
 - **Separate native apps (Swift for iPhone, Kotlin for Android).** The best platform feel, but two codebases to build and keep matching, which is too much for a small team.
 - **Kotlin Multiplatform or Compose Multiplatform.** Shares code between the two platforms, but again shares nothing with the existing TypeScript.
@@ -26,7 +26,7 @@ Outpost needs apps for Android and iPhone. The web app is a React and TypeScript
 
 ## Consequences
 
-- Every screen gets a phone layout written for React Native. Web UI components are not shared, except for the two embedded through DOM components.
+- Every screen is rebuilt in React Native, using the web app's phone layouts as the design starting point. Web UI components are not shared, except for the two embedded through DOM components.
 - The mobile app is one more client of `/api/v1`. The additive-only contract rule and `min_client_api_version` in `/api/v1/meta` protect older installed apps from server upgrades.
 - Mobile push notifications go through Google's and Apple's push services (FCM and APNs), which [ADR-0026](0026-web-push-notifications.md) does not cover. They need their own decision, which should keep ADR-0026's rule that no content goes through a push service.
 - The order in which the apps arrive on mobile, how the app signs in, and how mobile tests run in CI are decided in the first mobile spec.
