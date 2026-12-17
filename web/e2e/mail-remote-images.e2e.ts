@@ -78,7 +78,7 @@ test('loads remote images through the image proxy on request and for allowed sen
   let { readingPane, photo } = await openMessage(page);
   await expect(page.frameLocator('[data-testid=mail-html-frame]').getByRole('heading', { name: 'Ridge photos' }))
     .toHaveCSS('color', 'rgb(11, 95, 255)');
-  await expect(readingPane.getByTestId('mail-remote-blocked')).toContainText('Remote images in this message are blocked');
+  await expect(readingPane.getByTestId('mail-remote-blocked')).toContainText('Remote images blocked to protect your privacy.');
   await expect(photo).not.toHaveAttribute('src', /.+/);
 
   // Load images for this message only.
@@ -95,8 +95,10 @@ test('loads remote images through the image proxy on request and for allowed sen
   ({ readingPane, photo } = await openMessage(page));
   await expect(readingPane.getByTestId('mail-remote-blocked')).toBeVisible();
 
-  // Always load images from this sender.
-  await readingPane.getByRole('button', { name: 'Always load images from samira@studio.example' }).click();
+  // Always load images from this sender (short link with full address tooltip).
+  const alwaysBtn = readingPane.getByRole('button', { name: 'Always load from this sender' });
+  await expect(alwaysBtn).toHaveAttribute('title', 'Always load images from samira@studio.example');
+  await alwaysBtn.click();
   await expect(readingPane.getByTestId('mail-remote-notice')).toHaveCount(0);
   await expect.poll(() => naturalWidth(photo)).toBe(3);
 
@@ -310,7 +312,9 @@ test('shows verified BIMI logos in Comfortable rows only when the sender is allo
   await listPane.getByRole('button', { name: /Verified brand receipt/ }).click();
   const readingPane = page.getByTestId('mail-reading-pane');
   await expect(readingPane.getByTestId('mail-remote-blocked')).toBeVisible();
-  await readingPane.getByRole('button', { name: 'Always load images from brand@studio.example' }).click();
+  const allowBrandBtn = readingPane.getByRole('button', { name: 'Always load from this sender' });
+  await expect(allowBrandBtn).toHaveAttribute('title', 'Always load images from brand@studio.example');
+  await allowBrandBtn.click();
 
   // Comfortable row updates automatically to show the BIMI SVG logo rendered under the sandboxing CSP.
   await expect(verifiedAvatar).toHaveAttribute('data-avatar-source', 'bimi');

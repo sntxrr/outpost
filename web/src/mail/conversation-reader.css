@@ -2,7 +2,7 @@
 
 @layer components.mail {
   .mail-conversation-header {
-    @apply grid gap-2;
+    @apply grid gap-1.5;
   }
 
   .mail-conversation-bar {
@@ -20,13 +20,17 @@
     list-style: none;
   }
 
+  .mail-conversation > li {
+    min-inline-size: 0;
+  }
+
   /* A reply sits right below the message it answers. */
   .mail-conversation > li > .compose-sheet[data-view="inline"] {
     margin-block-start: 0.5rem;
   }
 
   .mail-conversation-message {
-    @apply rounded-lg;
+    @apply min-w-0 rounded-lg;
     border: 1px solid var(--border-hairline);
     background: var(--bg-surface, var(--bg-canvas));
   }
@@ -74,7 +78,7 @@
   }
 
   .mail-conversation-message > summary {
-    @apply flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-3.5 py-2.5;
+    @apply flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2;
     list-style: none;
   }
 
@@ -94,13 +98,13 @@
   /* An open message's header is the sender line and "to me" under it, with
      one divider below both. */
   .mail-conversation-message[open] > summary {
-    @apply rounded-b-none pb-1;
+    @apply rounded-b-none pb-0.5;
   }
 
   .mail-conversation-message[open] .mail-message-card-head {
-    @apply pb-3;
-    margin-inline: -1rem;
-    padding-inline: 3.625rem 1rem;
+    @apply pb-2;
+    margin-inline: -0.75rem;
+    padding-inline: 3.375rem 0.75rem;
     border-block-end: 1px solid var(--border-hairline);
   }
 
@@ -162,36 +166,7 @@
   }
 
   .mail-conversation-content {
-    @apply grid min-w-0 gap-4 p-4 pt-0;
-  }
-
-  /* Single-message HTML conversation: stretch the single open card to fill the
-     reading pane so its HTML frame is the sole vertical scroll container with
-     zero nested .mail-reader-body overflow. */
-  .mail-reader-body:has(> .mail-conversation > li:only-child > .mail-conversation-message[open] .mail-html-frame):not(:has(.compose-sheet[data-view="inline"])) {
-    & > .mail-conversation,
-    & > .mail-conversation > li,
-    & > .mail-conversation > li > .mail-conversation-message[open],
-    & > .mail-conversation > li > .mail-conversation-message[open]::details-content,
-    & > .mail-conversation > li > .mail-conversation-message[open] .mail-conversation-content,
-    & > .mail-conversation > li > .mail-conversation-message[open] .mail-html-body {
-      display: flex;
-      flex-direction: column;
-      flex: 1 1 0;
-    }
-
-    & > .mail-conversation > li > .mail-conversation-message[open] > summary,
-    & > .mail-conversation > li > .mail-conversation-message[open] .mail-conversation-content > :not(.mail-html-body),
-    & > .mail-conversation > li > .mail-conversation-message[open] .mail-html-body > .mail-remote-notice {
-      flex: none;
-    }
-
-    & > .mail-conversation > li > .mail-conversation-message[open] .mail-html-frame {
-      flex: 1 1 0;
-      min-block-size: min(6rem, 35cqb);
-      block-size: auto;
-      max-block-size: none;
-    }
+    @apply grid min-w-0 gap-2.5 px-3 pb-3 pt-0;
   }
 
   .mail-conversation-message[data-focused-message="true"] {
@@ -200,7 +175,7 @@
   }
 
   .mail-message-head-actions {
-    @apply inline-flex items-center gap-1;
+    @apply inline-flex min-w-0 max-w-full flex-wrap items-center gap-1;
   }
 
   @media (forced-colors: active) {
