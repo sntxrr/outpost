@@ -33,6 +33,12 @@
     max-block-size: 100%;
   }
 
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] [data-pillar="tasks"]:has(.tasks-board) .pillar-sidebar {
+      max-block-size: calc(100% - 1.5rem);
+    }
+  }
+
   .tasks-surface:has(.tasks-board) {
     display: flex;
     flex-direction: column;

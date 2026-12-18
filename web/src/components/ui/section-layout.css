@@ -42,6 +42,21 @@
      rounded sheet inset from the chrome. Flat Architectural runs the sheet
      edge to edge. Phones have one look and skip this. */
   @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] .section-layout {
+      grid-template-columns: calc(15rem + 0.75rem) minmax(0, 1fr);
+    }
+    :root[data-surface="inset"] .section-layout-nav {
+      margin-block: 0.75rem;
+      margin-inline: 0.75rem 0;
+      border-radius: 0.625rem;
+      border-inline-end: 0;
+      background: var(--bg-canvas);
+      box-shadow: var(--shadow-sheet);
+    }
+    :root[data-surface="inset"] .section-layout:not([data-fit-viewport="true"]) > .section-layout-nav > .section-layout-nav-list {
+      inset-block-start: calc(var(--workspace-sticky-top) + 1.5rem);
+      max-block-size: calc(100dvh - var(--workspace-sticky-top) - 3rem);
+    }
     :root:is([data-surface="hybrid"], [data-surface="flat"]) .section-layout-content {
       background: var(--bg-canvas);
     }
@@ -52,6 +67,7 @@
     }
   }
   @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+    :root[data-surface="inset"] .section-layout-nav,
     :root[data-surface="hybrid"] .section-layout-content {
       border: 1px solid CanvasText;
     }

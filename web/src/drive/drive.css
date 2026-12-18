@@ -20,6 +20,13 @@
     }
   }
 
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] [data-pillar="drive"] .pillar-sidebar {
+      inset-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size) + 0.75rem);
+      max-block-size: calc(100dvh - var(--workspace-sticky-top) - var(--pillar-bar-size) - var(--upload-tray-offset) - 1.5rem);
+    }
+  }
+
   /* Embedded Markdown editor (#835): bound the frame to the remaining viewport
      height so CodeMirror's .cm-scroller owns vertical scrolling alone without
      outer document overflow on desktop or phone. */
@@ -40,6 +47,11 @@
   [data-pillar="drive"]:has(.notes-editor-surface) .pillar-sidebar {
     min-block-size: 0;
     max-block-size: 100%;
+  }
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] [data-pillar="drive"]:has(.notes-editor-surface) .pillar-sidebar {
+      max-block-size: calc(100% - 1.5rem);
+    }
   }
   [data-pillar="drive"] .notes-editor-surface {
     --notes-editor-min-block-size: 0;

@@ -251,6 +251,31 @@
     border-inline-end: 1px solid var(--border-hairline);
   }
 
+  /* Inset & Cards frames the App Drawer as an inset rounded card matching the
+     working panes and docked Workbench; Inset & Flat and Flat Architectural
+     keep it docked flush to the edge. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] .pillar-panes:not([data-sidebar="closed"]) {
+      grid-template-columns: calc(14.5rem + 0.75rem) minmax(0, 1fr);
+    }
+
+    :root[data-surface="inset"] .pillar-sidebar {
+      margin-block: 0.75rem;
+      margin-inline: 0.75rem 0;
+      border-radius: 0.625rem;
+      border-inline-end: 0;
+      background: var(--bg-canvas);
+      box-shadow: var(--shadow-sheet);
+      overflow: clip;
+    }
+  }
+
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+    :root[data-surface="inset"] .pillar-sidebar {
+      border: 1px solid CanvasText;
+    }
+  }
+
   .section-link {
     @apply flex min-h-9 items-center gap-2 rounded-md px-2.5 font-medium;
     color: var(--accent-text);
@@ -442,6 +467,22 @@
     @apply flex flex-wrap items-start gap-2 px-4 py-2.5;
     border-block-end: 1px solid var(--border-hairline);
     background: var(--bg-elevated);
+  }
+  /* In the inset styles on tablet and desktop, a top-of-workspace notice sits
+     as a rounded card on the chrome so its top edge and right gutter line up
+     cleanly with the inset panes below it and docked Workbench beside it. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
+      margin: 0.75rem 0.75rem 0;
+      border: 1px solid var(--border-hairline);
+      border-radius: 0.625rem;
+      box-shadow: var(--shadow-sheet);
+    }
+  }
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
+      border: 1px solid CanvasText;
+    }
   }
   .shell-notice > svg { color: var(--status-warn); flex: none; }
   .shell-notice > div { flex: 1 1 14rem; min-inline-size: 0; }

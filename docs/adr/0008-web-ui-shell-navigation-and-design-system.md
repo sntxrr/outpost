@@ -53,6 +53,7 @@ Signed-in screens fall into two shapes: **App screens** (Mail, Calendar, Contact
 
 | | Inset & Cards *(default)* | Inset & Flat | Flat Architectural |
 |---|---|---|---|
+| **App Drawer & section nav** (`.pillar-sidebar`, `.section-layout-nav`) | Rounded inset card (`--bg-canvas`, `0.625rem` radius, `0.75rem` outer margin, `--shadow-sheet`) matching the working panes and docked Workbench | Docked flush to the edge (`--bg-sidebar`, 1px right hairline) | Docked flush to the edge (`--bg-sidebar`, 1px right hairline) |
 | **App screen work area** | Rounded sheet (`0.625rem` radius, `0.75rem` margin, `--shadow-sheet`) inset from the chrome | Same rounded inset sheet | Edge to edge (no margin, radius, or sheet shadow) |
 | **Containers inside an App screen** (Mail/Contacts/Notes panes, Tasks Board columns, Calendar grid box, Drive table, Trash, toolbar groups, search toolbar, Details side panel) | Cards: fill, border, radius | Flat, split by 1px hairlines | Flat, split by 1px hairlines |
 | **Section layout content** (User Settings, Admin) | Sits on chrome (`--bg-chrome`), each group or panel a card | Rounded inset sheet (`--bg-canvas`, `0.625rem` radius, `0.75rem` margin, `--shadow-sheet`, plus `CanvasText` border in `forced-colors: active`), groups split by hairlines | Edge to edge (`--bg-canvas`), groups split by hairlines |
