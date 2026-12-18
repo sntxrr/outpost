@@ -453,6 +453,92 @@
       0 0 0 1px var(--border-strong);
   }
 
+  /* ------------------------------------------------------------ Tablet & desktop Surface styles */
+  /* Inset & Cards (default) keeps column cards and soft Task Card elevation.
+     Inset & Flat drops column cards for hairline-split columns on the inset
+     sheet and drops Task Card shadows while keeping their border.
+     Flat Architectural runs hairline-split columns edge to edge on the flush
+     work area and gives Task Cards the tight 0.25rem corner.
+     Phones (width < 768px, or coarse touch screens under 500px tall) stay
+     unchanged until #1002. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-board {
+      align-items: stretch;
+      gap: 0;
+      padding: 0;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column {
+      border-radius: 0;
+      background: transparent;
+      border: 0;
+      border-inline-end: 1px solid var(--border-hairline);
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column[data-col-drop-edge="left"]::before {
+      inset-inline-start: -1px;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column:first-child[data-col-drop-edge="left"]::before {
+      inset-inline-start: 0;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column[data-col-drop-edge="right"]::before {
+      inset-inline-end: -1px;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column-cards {
+      flex: 1 1 auto;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-add-column {
+      align-self: flex-start;
+      margin: 0.35rem 0.5rem;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-new-column {
+      border-radius: 0;
+      background: transparent;
+      border: 0;
+      border-inline-end: 1px solid var(--border-hairline);
+    }
+
+    /* Task Cards are objects: they keep a border in every style, drop their
+       card shadow in the two flat styles, and take the tight corner in Flat
+       Architectural. Blocked cards keep their waiting fill and sunken inner
+       shadow; dragged cards still dim via [data-dragging]. */
+    .task-card {
+      border: 1px solid var(--border-hairline);
+      transition: box-shadow 120ms, border-color 120ms;
+    }
+
+    .task-card:hover:not([data-blocked], [data-armed]) {
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sheet);
+    }
+
+    .task-card[data-blocked] {
+      box-shadow: inset 0 1px 2px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
+    }
+
+    .task-card[data-blocked]:hover {
+      border-color: var(--border-strong);
+      box-shadow: inset 0 1px 2px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .task-card:not([data-blocked], [data-armed]) {
+      box-shadow: none;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .task-card[data-armed] {
+      box-shadow: 0 0 0 2px var(--accent);
+    }
+
+    :root[data-surface="flat"] .task-card {
+      border-radius: 0.25rem;
+    }
+  }
+
   /* ------------------------------------------------------------ Board motion & forced-colors overrides */
   @media (prefers-reduced-motion: no-preference) {
     .task-slot {

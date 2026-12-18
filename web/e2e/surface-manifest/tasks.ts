@@ -2,7 +2,7 @@ import type { SurfaceRow } from './index';
 
 const tasks = {
   frame: { selector: '[data-testid="tasks-surface"]' },
-  container: { selector: '.tasks-column', pending: 1008 },
+  container: { selector: '.tasks-column' },
 };
 
 export const tasksRows: SurfaceRow[] = [
