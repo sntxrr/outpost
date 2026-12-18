@@ -1,5 +1,49 @@
 # Changelog
 
+## [Unreleased]
+
+- **Outpost is becoming HTTPS-only (notice release; opt-in enforcement, #1016):**
+  This release defaults to `OUTPOST_HTTPS_ENFORCEMENT=warn` (reworded Admin
+  *"Insecure HTTP"* banner, Notification Bell alert, and startup warning
+  announcing that plain-HTTP sign-in and authenticated requests will be refused
+  in the next release) and adds `OUTPOST_HTTPS_ENFORCEMENT=enforce` so Admins
+  can opt in early. The next release (#1018) will flip the default to `enforce`
+  and remove the Warn-mode notice UI.
+  - **How Admins migrate before the next release:** set `OUTPOST_PUBLIC_URL` to
+    an `https://` address behind a TLS-terminating reverse proxy (such as Caddy,
+    Traefik, or Nginx) and list the proxy's IP or CIDR in
+    `OUTPOST_TRUSTED_PROXIES` (forwarding `X-Forwarded-Proto: https`) — or
+    configure direct TLS via `OUTPOST_TLS_CERT_FILE` and `OUTPOST_TLS_KEY_FILE`.
+    Run `outpost doctor` (and `outpost doctor --live` against a running
+    Instance) to verify HTTPS and proxy trust, then test early with
+    `OUTPOST_HTTPS_ENFORCEMENT=enforce`.
+- **Permanent same-machine loopback exception (#1016):** Plain `http://` stays
+  permanently allowed when `OUTPOST_PUBLIC_URL` uses a loopback host
+  (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) and both the connecting
+  peer and resolved client IP are loopback addresses, so single-machine setups
+  and bare-metal harnesses keep working under `enforce`.
+- **Quickstart `compose.yaml` with local HTTPS (#1026):** The repository-root
+  `compose.yaml` now fronts Outpost with Caddy (`deploy/Caddyfile.local`,
+  `tls internal`) serving `https://localhost`, keeping Outpost off host ports on
+  a private Docker bridge network with `OUTPOST_TRUSTED_PROXIES` preconfigured.
+- **Generalized `outpost doctor` and Admin HTTPS proxy diagnostics (#1022, #1024):**
+  `outpost doctor` now checks `OUTPOST_PUBLIC_URL`, direct TLS certificates,
+  `OUTPOST_TRUSTED_PROXIES`, and `OUTPOST_HTTPS_ENFORCEMENT` (`public_url_proxy`)
+  on every Instance regardless of whether MCP is enabled, adds an opt-in
+  `outpost doctor --live` reachability and proxy-trust probe
+  (`https_reachability`), and surfaces an Admin HTTPS/proxy warning card in
+  Admin General Settings and Admin System decoupled from MCP.
+- **Pre-form HTTPS refusal screens, Share Link refusal shell & HSTS loopback fix (#1019, #1022, #1023, #1025):**
+  Under `OUTPOST_HTTPS_ENFORCEMENT=enforce`, sign-in, authenticated API, OAuth,
+  DAV, and all Share Links (both passwordless and password-protected) refuse
+  plain HTTP off-loopback; web auth pages (`/login`, `/setup`, `/register`,
+  `/invite`, `/forgot-password`, `/reset/password`, `/reset/totp`) and
+  `/s/<token>` read `GET /api/v1/meta` (`sign_in_refused_reason`, `https_url`)
+  and render a refusal screen before any password input; `/s/<token>` serves a `403` refusal shell before looking up
+  the share so no unfurl metadata leaks; and `Strict-Transport-Security` (HSTS)
+  is now omitted on `127.0.0.1` and `[::1]` alongside `localhost` and
+  `*.localhost`.
+
 ## v1.0.2
 
 Stable release graduating `v1.0.2-rc.1` through `v1.0.2-rc.7`. Ships a major

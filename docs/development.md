@@ -25,23 +25,23 @@ On macOS, `make dev-install` registers a login service that runs the live Instan
 
 Signing in with Google requires `OUTPOST_DEV_HOST=localhost` or a host name, because Google does not redirect to a bare IP address; register the redirect URI with the `https://` address. Other `OUTPOST_*` environment variables reach the backend unchanged.
 
-To run the two halves separately, start `npm --prefix web run dev` alongside an Outpost API. Started this way, Vite serves plain HTTP and proxies API and DAV requests to `http://127.0.0.1:8080`, or to `OUTPOST_DEV_BACKEND`. Set the API's `OUTPOST_PUBLIC_URL` to the Vite origin so cookie-authenticated writes pass the origin check. Run `npm --prefix web test` for the frontend unit tests.
+To run the two halves separately, start `npm --prefix web run dev` alongside an Outpost API. Started this way, Vite serves plain HTTP on loopback and proxies API and DAV requests to `http://127.0.0.1:8080`, or to `OUTPOST_DEV_BACKEND`. Set the API's `OUTPOST_PUBLIC_URL` to the loopback Vite origin (for example `http://localhost:5173`) so cookie-authenticated writes pass the origin check and qualify for the permanent same-machine loopback exception. Run `npm --prefix web test` for the frontend unit tests.
 
 ## Docker
 
 For a production Instance, use the release image and the reference stack in `deploy/`, as described in [Install](https://github.com/tumbleweedlabs/outpost/wiki/Install#docker-compose).
 
-The `compose.yaml` at the root of the repository is for development and builds the image from your checkout:
+The `compose.yaml` at the root of the repository is for quickstart and local development. It builds Outpost from your checkout and puts Caddy (`deploy/Caddyfile.local`, using Caddy's internal CA) in front of it over local HTTPS:
 
 ```sh
 docker compose up --build -d
 ```
 
-Open `http://localhost:8080` to create the first Admin account. Compose publishes port 8080 on loopback; set `OUTPOST_HOST_PORT` to change the host port. Data lives in the `outpost-data` volume mounted at `/var/lib/outpost`, which `docker compose down` keeps and `--volumes` deletes. If you bind-mount a host directory instead, give UID/GID `10001:10001` ownership of it before starting Outpost.
+Open `https://localhost` to create the first Admin account (accept Caddy's internal CA warning once, or trust the root certificate from the `caddy-data` volume). Outpost stays off host ports on the private `outpost` bridge network with `OUTPOST_TRUSTED_PROXIES` set for Docker bridge subnets; Caddy binds `127.0.0.1:80` and `127.0.0.1:443` by default. Set `OUTPOST_HTTP_PORT`, `OUTPOST_HTTPS_PORT`, `OUTPOST_DOMAIN`, and `OUTPOST_PUBLIC_URL` to use different ports or a custom local hostname (for example `OUTPOST_HTTP_PORT=127.0.0.1:8080 OUTPOST_HTTPS_PORT=127.0.0.1:8443 OUTPOST_PUBLIC_URL=https://localhost:8443`). Data lives in the `outpost-data` volume mounted at `/var/lib/outpost` (with Caddy certificates in `caddy-data` and `caddy-config`), which `docker compose down` keeps and `--volumes` deletes. If you bind-mount a host directory instead, give UID/GID `10001:10001` ownership of it before starting Outpost.
 
 The container image bundles FFmpeg, libvips with the libheif/libde265 HEIC decoder, and Poppler (`pdftoppm` and `pdftotext`). Outpost runs media helpers as isolated subprocesses. Inside the image, `/usr/share/doc/outpost/` contains Outpost's license, notices, Go dependency attributions, and exact Debian source links for bundled packages; Debian package licenses live under `/usr/share/doc/<package>/copyright`.
 
-`bash scripts/test-docker.sh` (requires Docker Compose, `curl`, and `jq`) builds the image and runs it in a disposable Compose project using the dev `compose.yaml`, or the reference stack when passed `--compose reference`. It runs `outpost doctor`, verifies HEIC, TIFF, PDF, and video previews, checks setup and sign-in across container restarts and replacements, tests Calendar/Contacts search and CalDAV/CardDAV reads with an App Password, and checks Mail startup with no accounts connected. Set `OUTPOST_IMAGE` to test a prebuilt image tag instead of building locally. The release workflow runs this check on each architecture before publishing ([release checklist](release-checklist.md#cut-a-release)).
+`bash scripts/test-docker.sh` (requires Docker Compose, `curl`, and `jq`) builds the image and runs it in a disposable Compose project behind Caddy over local HTTPS using the root `compose.yaml`, or the production reference stack when passed `--compose reference`. It runs `outpost doctor`, verifies HEIC, TIFF, PDF, and video previews, checks setup and sign-in across container restarts and replacements, tests Calendar/Contacts search and CalDAV/CardDAV reads with an App Password, and checks Mail startup with no accounts connected. Set `OUTPOST_IMAGE` to test a prebuilt image tag instead of building locally. The release workflow runs this check on each architecture before publishing ([release checklist](release-checklist.md#cut-a-release)).
 
 ## Verification and testing
 
@@ -69,6 +69,11 @@ Common targets:
 - `make test-smoke` — build the embedded binary and run Chromium end-to-end tests against fresh temporary Instances (fails if Chromium requests any external HTTP origin; traces and logs saved to `web/test-results/` on failure)
 - `make lint-workflows` — lint `.github/workflows/` with `actionlint`
 - Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`, `make test-pre-pr`, `make test-report-flakes`
+
+### Local HTTPS in Go and Playwright tests
+
+- **Go `TestInstance` (`internal/testutil`):** `testutil.NewTestInstance` starts its `httptest.Server` over local TLS (`https://127.0.0.1:<port>`) by default and sets `OUTPOST_PUBLIC_URL` to that `https://` address, so `__Host-outpost_session` cookies, `Secure` attributes, and HTTPS behavior are exercised by default. Pass `testutil.WithPlainHTTP()` only when a test specifically needs a plain-HTTP listener (for example, to test plain-HTTP refusal, Warn-mode notices, or `X-Forwarded-Proto` reverse-proxy handling against an `https://` `OUTPOST_PUBLIC_URL`).
+- **Playwright E2E (`web/e2e/`):** `web/e2e/global-setup.ts` generates one shared self-signed loopback TLS certificate (`localhost`, `127.0.0.1`, `::1`) for the test run, exports it to Node workers via `NODE_EXTRA_CA_CERTS` (plus `OUTPOST_E2E_TLS_CERT`, `OUTPOST_E2E_TLS_KEY`, and `OUTPOST_E2E_TLS_SPKI_HASH`), and passes `--ignore-certificate-errors-spki-list` to Chromium. The `origin` fixture in `web/e2e/instance.ts` fronts each test Instance with a local HTTPS reverse proxy by default (`httpsProxy: true`, setting `OUTPOST_PUBLIC_URL` to the proxy's `https://127.0.0.1:<port>` origin and `OUTPOST_TRUSTED_PROXIES=127.0.0.1/32`). Set `test.use({ httpsProxy: false })` only for plain-HTTP-specific scenarios, and use `newTestContext(browser, options)` (which sets `ignoreHTTPSErrors: true`) when opening extra browser contexts.
 
 ### Required checks
 
