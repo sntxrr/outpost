@@ -5,7 +5,8 @@
 #
 # Usage: scripts/test-docker.sh [--compose dev|reference]
 #
-#   dev        compose.yaml at the repository root, built from source (default).
+#   dev        compose.yaml at the repository root, built from source behind
+#              Caddy over local HTTPS (default).
 #   reference  deploy/docker-compose.yml: Outpost behind Caddy over HTTPS with
 #              the reference trusted-proxy setting, as an operator runs it.
 #
@@ -42,11 +43,14 @@ project="outpost-smoke-$mode-$(date +%s)-$$"
 built_image=""
 case $mode in
 dev)
-    export OUTPOST_HOST_PORT=0
-    export OUTPOST_PUBLIC_URL=http://localhost:8080
-    export OUTPOST_TRUSTED_PROXIES=
+    # Keep compose.yaml's shipped defaults for OUTPOST_DOMAIN, OUTPOST_PUBLIC_URL,
+    # and OUTPOST_TRUSTED_PROXIES, publishing Caddy on ephemeral loopback ports.
+    export OUTPOST_HTTP_PORT=127.0.0.1:0
+    export OUTPOST_HTTPS_PORT=127.0.0.1:0
+    unset OUTPOST_DOMAIN OUTPOST_PUBLIC_URL OUTPOST_TRUSTED_PROXIES OUTPOST_HTTPS_ENFORCEMENT CADDY_IMAGE
+    public_url=https://localhost
     compose=(docker compose --env-file /dev/null -f compose.yaml)
-    front=(outpost 8080)
+    front=(caddy 443)
     ;;
 reference)
     # Caddy serves "localhost" with its own internal certificate authority,
@@ -56,7 +60,8 @@ reference)
     export OUTPOST_PUBLIC_URL=https://localhost
     export OUTPOST_HTTP_PORT=127.0.0.1:0
     export OUTPOST_HTTPS_PORT=127.0.0.1:0
-    unset OUTPOST_TRUSTED_PROXIES CADDY_IMAGE
+    unset OUTPOST_TRUSTED_PROXIES OUTPOST_HTTPS_ENFORCEMENT CADDY_IMAGE
+    public_url=$OUTPOST_PUBLIC_URL
     compose=(docker compose --env-file /dev/null -f deploy/docker-compose.yml)
     front=(caddy 443)
     if [[ -z ${OUTPOST_IMAGE:-} ]]; then
@@ -95,7 +100,7 @@ if [[ -n ${OUTPOST_IMAGE:-} ]]; then
 fi
 # The host and port the public URL names; requests are routed to the
 # published port with curl --connect-to.
-public_authority=${OUTPOST_PUBLIC_URL#*://}
+public_authority=${public_url#*://}
 [[ $public_authority == *:* ]] || public_authority+=":443"
 
 if [[ -n $built_image ]]; then
@@ -116,7 +121,7 @@ tls_args=()
 request() {
     curl --fail --silent --show-error --max-time 10 --noproxy '*' \
         --connect-to "$public_authority:127.0.0.1:$port" ${tls_args[@]+"${tls_args[@]}"} \
-        -H "Origin: $OUTPOST_PUBLIC_URL" "$@"
+        -H "Origin: $public_url" "$@"
 }
 
 # Each startup stage gets its own window, generous for a busy shared runner.
@@ -124,7 +129,7 @@ wait_for_outpost() {
     local published deadline
     published=$("${compose[@]}" port "${front[@]}")
     port=${published##*:}
-    if [[ $mode == reference && ${#tls_args[@]} -eq 0 ]]; then
+    if [[ ${#tls_args[@]} -eq 0 ]]; then
         deadline=$((SECONDS + 90))
         # Trust Caddy's local authority, which it writes once it has started.
         until "${compose[@]}" exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$scratch/caddy-root.crt" 2>/dev/null &&
@@ -138,50 +143,57 @@ wait_for_outpost() {
         tls_args=(--cacert "$scratch/caddy-root.crt")
     fi
     deadline=$((SECONDS + 90))
-    until request "$OUTPOST_PUBLIC_URL/readyz" >/dev/null 2>&1; do
+    until request "$public_url/readyz" >/dev/null 2>&1; do
         if ((SECONDS >= deadline)); then
             echo "Outpost did not become ready" >&2
             return 1
         fi
         sleep 1
     done
+    request "$public_url/healthz" >/dev/null
 }
 
 "${compose[@]}" up ${build[@]+"${build[@]}"} -d
 wait_for_outpost
 
+outpost_cid=$("${compose[@]}" ps -q outpost)
+outpost_ports=$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$outpost_cid")
+if [[ $outpost_ports != "{}" && $outpost_ports != "null" ]]; then
+    echo "Expected outpost to publish no host ports behind Caddy, got '$outpost_ports'" >&2
+    exit 1
+fi
+
 echo "Checking the embedded SPA and fresh Instance"
-request "$OUTPOST_PUBLIC_URL/setup" -o "$scratch/setup.html"
+request "$public_url/setup" -o "$scratch/setup.html"
 asset_count=0
 while IFS= read -r asset; do
     [[ -n $asset ]] || continue
-    request "$OUTPOST_PUBLIC_URL$asset" -o "$scratch/app.js"
+    request "$public_url$asset" -o "$scratch/app.js"
     test -s "$scratch/app.js"
     asset_count=$((asset_count + 1))
 done < <(grep -o 'src="/assets/[^"]*\.js"' "$scratch/setup.html" | sed 's/^src="//; s/"$//')
 test "$asset_count" -gt 0
-request "$OUTPOST_PUBLIC_URL/third-party-licenses.md" -o "$scratch/third-party-licenses.md"
+request "$public_url/third-party-licenses.md" -o "$scratch/third-party-licenses.md"
 test -s "$scratch/third-party-licenses.md"
 grep -q "OFL-1.1" "$scratch/third-party-licenses.md"
-request "$OUTPOST_PUBLIC_URL/api/v1/meta" | jq -e '.initialized == false'
+request "$public_url/api/v1/meta" |
+    jq -e '.initialized == false and .insecure_http_warning == false and ((.sign_in_refused_reason // "") == "")'
 if [[ -n ${OUTPOST_EXPECT_VERSION:-} ]]; then
-    request "$OUTPOST_PUBLIC_URL/api/v1/meta" | jq -e --arg version "$OUTPOST_EXPECT_VERSION" '.server_version == $version'
+    request "$public_url/api/v1/meta" | jq -e --arg version "$OUTPOST_EXPECT_VERSION" '.server_version == $version'
 fi
 user_id=$(request -H 'Content-Type: application/json' \
     -d '{"email":"docker-smoke@example.test","password":"test-only docker smoke password"}' \
-    "$OUTPOST_PUBLIC_URL/api/v1/auth/setup" |
+    "$public_url/api/v1/auth/setup" |
     jq -er '.user | select(.is_admin) | .id | select(startswith("usr_"))')
 
-if [[ $mode == reference ]]; then
-    echo "Checking Caddy redirects plain HTTP to HTTPS"
-    published=$("${compose[@]}" port caddy 80)
-    redirect=$(curl --silent --show-error --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code} %{redirect_url}' \
-        --connect-to "localhost:80:127.0.0.1:${published##*:}" http://localhost/setup)
-    [[ $redirect == "308 https://localhost/setup" ]] || {
-        echo "Expected a 308 redirect to https://localhost/setup, got '$redirect'" >&2
-        exit 1
-    }
-fi
+echo "Checking Caddy redirects plain HTTP to HTTPS"
+published=$("${compose[@]}" port caddy 80)
+redirect=$(curl --silent --show-error --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code} %{redirect_url}' \
+    --connect-to "localhost:80:127.0.0.1:${published##*:}" http://localhost/setup)
+[[ $redirect == "308 https://localhost/setup" ]] || {
+    echo "Expected a 308 redirect to https://localhost/setup, got '$redirect'" >&2
+    exit 1
+}
 
 echo "Checking outpost doctor passes in the container"
 doctor_status=0
@@ -241,11 +253,18 @@ master_key_checksum=$("${compose[@]}" exec -T outpost sha256sum /var/lib/outpost
 
 verify_persistence() {
     wait_for_outpost
-    request "$OUTPOST_PUBLIC_URL/api/v1/meta" | jq -e '.initialized == true'
-    request -H 'Content-Type: application/json' -c "$scratch/cookies" \
+    request "$public_url/api/v1/meta" |
+        jq -e '.initialized == true and .insecure_http_warning == false and ((.sign_in_refused_reason // "") == "")'
+    request -H 'Content-Type: application/json' -D "$scratch/login.headers" -c "$scratch/cookies" \
         -d '{"identifier":"docker-smoke@example.test","password":"test-only docker smoke password"}' \
-        "$OUTPOST_PUBLIC_URL/api/v1/auth/login" >/dev/null
-    request -b "$scratch/cookies" "$OUTPOST_PUBLIC_URL/api/v1/me" |
+        "$public_url/api/v1/auth/login" >/dev/null
+    tr -d '\r' <"$scratch/login.headers" |
+        grep -qiE '^set-cookie:[[:space:]]*__Host-outpost_session=[^;]+(;[^;]*)*;[[:space:]]*secure([[:space:]]*;|[[:space:]]*$)' || {
+        echo "Expected Secure __Host-outpost_session cookie over HTTPS" >&2
+        cat "$scratch/login.headers" >&2
+        return 1
+    }
+    request -b "$scratch/cookies" "$public_url/api/v1/me" |
         jq -e --arg id "$user_id" '.id == $id and .is_admin == true'
     test "$master_key_checksum" = "$("${compose[@]}" exec -T outpost sha256sum /var/lib/outpost/master.key)"
 }
@@ -255,7 +274,7 @@ echo "Checking persistence after restart"
 verify_persistence
 
 echo "Checking embedded PDF text search in the packaged image"
-drive_items="$OUTPOST_PUBLIC_URL/api/v1/drive/items"
+drive_items="$public_url/api/v1/drive/items"
 # A new Workspace starts with only Notes, so the smoke makes its own folder.
 files_id=$(request -b "$scratch/cookies" -H 'Content-Type: application/json' -d '{"name":"Files"}' \
     "$drive_items/folders" | jq -er 'select(.kind == "folder") | .id')
@@ -263,7 +282,7 @@ pdf_id=$(request -b "$scratch/cookies" -H 'Content-Type: application/octet-strea
     --data-binary @testdata/search/embedded-text.pdf \
     "$drive_items/upload?parent_id=$files_id&name=itinerary.pdf" | jq -er '.id')
 deadline=$((SECONDS + 30))
-until request -b "$scratch/cookies" "$OUTPOST_PUBLIC_URL/api/v1/drive/search?q=marigoldcompass" |
+until request -b "$scratch/cookies" "$public_url/api/v1/drive/search?q=marigoldcompass" |
     jq -e --arg id "$pdf_id" '.items[] | select(.id == $id) | .body_snippet.text | contains("marigoldcompass")' >/dev/null; do
     if ((SECONDS >= deadline)); then
         echo "Packaged Drive search did not extract the uploaded PDF" >&2
@@ -273,7 +292,7 @@ until request -b "$scratch/cookies" "$OUTPOST_PUBLIC_URL/api/v1/drive/search?q=m
 done
 
 echo "Checking real HEIC, TIFF, PDF, and video previews through Drive"
-request -b "$scratch/cookies" "$OUTPOST_PUBLIC_URL/api/v1/me/capabilities" |
+request -b "$scratch/cookies" "$public_url/api/v1/me/capabilities" |
     jq -e '.drive.preview_tools | .heic_tiff and .pdf_cover and .video_poster and .video_metadata'
 upload_preview_fixture() {
     local file=$1
@@ -340,7 +359,7 @@ for layout in tail front; do
 done
 
 echo "Checking Calendar, Contacts, and native DAV in the packaged image"
-api="$OUTPOST_PUBLIC_URL/api/v1"
+api="$public_url/api/v1"
 post_json() {
     request -b "$scratch/cookies" -H 'Content-Type: application/json' -d "$2" "$api$1"
 }
@@ -360,17 +379,17 @@ dav_password=$(post_json /me/app-passwords '{"label":"Docker smoke"}' | jq -er '
 dav() {
     request -u "$dav_user:$dav_password" "$@"
 }
-test "$(request -o /dev/null -w '%{http_code} %{redirect_url}' "$OUTPOST_PUBLIC_URL/.well-known/caldav")" = \
-    "307 $OUTPOST_PUBLIC_URL/dav/"
-dav -X OPTIONS -D "$scratch/dav.headers" -o /dev/null "$OUTPOST_PUBLIC_URL/dav/"
+test "$(request -o /dev/null -w '%{http_code} %{redirect_url}' "$public_url/.well-known/caldav")" = \
+    "307 $public_url/dav/"
+dav -X OPTIONS -D "$scratch/dav.headers" -o /dev/null "$public_url/dav/"
 grep -qi '^dav: .*calendar-access, addressbook' "$scratch/dav.headers"
 propfind='<d:propfind xmlns:d="DAV:"><d:prop><d:displayname/></d:prop></d:propfind>'
 dav -X PROPFIND -H 'Depth: 1' -H 'Content-Type: application/xml' -d "$propfind" \
-    "$OUTPOST_PUBLIC_URL/dav/$dav_user/calendars/" | grep -q "/dav/$dav_user/calendars/$calendar_slug/"
-dav "$OUTPOST_PUBLIC_URL/dav/$dav_user/calendars/$calendar_slug/$event_id.ics" | grep -q 'SUMMARY:Docker smoke tidepoolsignal'
+    "$public_url/dav/$dav_user/calendars/" | grep -q "/dav/$dav_user/calendars/$calendar_slug/"
+dav "$public_url/dav/$dav_user/calendars/$calendar_slug/$event_id.ics" | grep -q 'SUMMARY:Docker smoke tidepoolsignal'
 dav -X PROPFIND -H 'Depth: 1' -H 'Content-Type: application/xml' -d "$propfind" \
-    "$OUTPOST_PUBLIC_URL/dav/$dav_user/contacts/" | grep -q "/dav/$dav_user/contacts/$book_slug/"
-dav "$OUTPOST_PUBLIC_URL/dav/$dav_user/contacts/$book_slug/$contact_id.vcf" | grep -q 'FN:Wren Tidepoolsignal'
+    "$public_url/dav/$dav_user/contacts/" | grep -q "/dav/$dav_user/contacts/$book_slug/"
+dav "$public_url/dav/$dav_user/contacts/$book_slug/$contact_id.vcf" | grep -q 'FN:Wren Tidepoolsignal'
 
 echo "Checking Mail in the packaged image"
 request -b "$scratch/cookies" "$api/me/capabilities" | jq -e '.features.mail == true'
@@ -381,7 +400,16 @@ for path in mail/accounts mail/conversations mail/folders mail/outbox; do
 done
 request -b "$scratch/cookies" "$api/search?q=tidepoolsignal" | jq -e '.mail == []'
 
-echo "Checking persistence after container replacement"
-"${compose[@]}" up -d --force-recreate outpost
+echo "Checking persistence and OUTPOST_HTTPS_ENFORCEMENT=enforce after container replacement"
+cat >"$scratch/enforce.yaml" <<'YAML'
+services:
+  outpost:
+    environment:
+      OUTPOST_HTTPS_ENFORCEMENT: "enforce"
+YAML
+"${compose[@]}" -f "$scratch/enforce.yaml" up -d --force-recreate outpost
 verify_persistence
-dav "$OUTPOST_PUBLIC_URL/dav/$dav_user/calendars/$calendar_slug/$event_id.ics" | grep -q 'SUMMARY:Docker smoke tidepoolsignal'
+dav "$public_url/dav/$dav_user/calendars/$calendar_slug/$event_id.ics" | grep -q 'SUMMARY:Docker smoke tidepoolsignal'
+"${compose[@]}" -f "$scratch/enforce.yaml" exec -T outpost outpost doctor --json >"$scratch/doctor-enforce.json"
+jq -e '.counts.fail == 0 and all(.checks[]; .status != "fail")
+    and any(.checks[]; .id == "public_url_proxy" and .status == "pass" and (.message | contains("https_enforcement=enforce")))' "$scratch/doctor-enforce.json" >/dev/null
