@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -33,6 +34,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/system"
 	_ "github.com/tumbleweedlabs/outpost/internal/tasks"
@@ -147,6 +149,16 @@ type Options struct {
 
 	// S3HTTPClient optionally overrides the HTTP client used by default S3 backend probes.
 	S3HTTPClient *http.Client
+
+	// LiveCheck enables the live network reachability probe against
+	// OUTPOST_PUBLIC_URL (/api/v1/meta). Off by default so offline and
+	// containerized doctor runs make no unexpected network calls.
+	LiveCheck bool
+
+	// PublicURLHTTPClient optionally overrides the HTTP client used by the
+	// live OUTPOST_PUBLIC_URL reachability probe (used in tests with local
+	// httptest servers). Supplying a non-nil client also enables the probe.
+	PublicURLHTTPClient *http.Client
 
 	// EmbeddingsNetwork supplies optional test DNS, dial, and root-CA hooks for
 	// external embeddings probes and remote-host detection while preserving
@@ -299,8 +311,20 @@ func Run(ctx context.Context, opts Options) Report {
 	// or external Option B outbound policy + remote privacy warning + live probe).
 	checks = append(checks, checkEmbeddings(ctx, cfg, store, cryptoSvc, schemaCurrent, goos, lookPathFn, statFn, accessFn, opts.EmbeddingsNetwork))
 
-	// 11. Public URL and proxy/TLS consistency.
-	checks = append(checks, checkPublicURLAndProxy(cfg, loadKeyPairFn, clk.Now()))
+	// 11. Public URL, HTTPS enforcement, and reverse-proxy/TLS consistency
+	// (always runs regardless of whether MCP is enabled).
+	publicURLCheck, publicURLState := checkPublicURLAndProxy(cfg, loadKeyPairFn, clk.Now())
+	checks = append(checks, publicURLCheck)
+
+	// 11b. MCP transport HTTPS check (only when MCP is enabled).
+	if mcpCheck, ok := checkMCPTransport(cfg, publicURLState); ok {
+		checks = append(checks, mcpCheck)
+	}
+
+	// 11c. Optional live HTTPS reachability and proxy-trust probe.
+	if opts.LiveCheck || opts.PublicURLHTTPClient != nil {
+		checks = append(checks, checkLiveHTTPSReachability(ctx, cfg, opts.PublicURLHTTPClient))
+	}
 
 	// 12. Age of newest backup against the schedule.
 	checks = append(checks, checkBackupFreshness(ctx, cfg, store, schemaCurrent, clk, latestBackupFn))
@@ -1329,106 +1353,482 @@ func checkMediaTools(goos string, lookPath system.LookPathFunc) Check {
 	}
 }
 
-func checkPublicURLAndProxy(cfg *config.Config, loadKeyPairFn func(certFile, keyFile string) (tls.Certificate, error), now time.Time) Check {
+type publicURLCheckState struct {
+	hasDirectTLS      bool
+	hasTrustedProxies bool
+	transportInvalid  bool
+}
+
+func effectiveHTTPSEnforcement(cfg *config.Config) string {
+	if cfg != nil && strings.TrimSpace(cfg.HTTPSEnforcement) != "" {
+		return cfg.HTTPSEnforcement
+	}
+	return config.HTTPSEnforcementWarn
+}
+
+func resolveTrustedProxyPrefixes(cfg *config.Config) ([]netip.Prefix, error) {
+	if cfg == nil || len(cfg.TrustedProxies) == 0 {
+		return nil, nil
+	}
+	parsed := make([]netip.Prefix, 0, len(cfg.TrustedProxies))
+	for _, raw := range cfg.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return nil, errors.New("empty entry in OUTPOST_TRUSTED_PROXIES")
+		}
+		if strings.Contains(entry, "/") {
+			pfx, err := netip.ParsePrefix(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CIDR %q: %w", entry, err)
+			}
+			parsed = append(parsed, pfx.Masked())
+		} else {
+			addr, err := netip.ParseAddr(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid IP %q: %w", entry, err)
+			}
+			addr = addr.Unmap()
+			parsed = append(parsed, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return parsed, nil
+}
+
+func checkPublicURLAndProxy(cfg *config.Config, loadKeyPairFn func(certFile, keyFile string) (tls.Certificate, error), now time.Time) (Check, publicURLCheckState) {
 	const id = "public_url_proxy"
 
 	hasDirectTLS := strings.TrimSpace(cfg.TLSCertFile) != "" || strings.TrimSpace(cfg.TLSKeyFile) != ""
-	hasTrustedProxies := len(cfg.TrustedProxies) > 0
+	policy := effectiveHTTPSEnforcement(cfg)
+
+	u := cfg.ParsedPublicURL()
+	if u == nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Hostname() == "" {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%q) is not a valid http:// or https:// URL with a host", cfg.PublicURL),
+			Fix:     "Set OUTPOST_PUBLIC_URL to a valid https:// URL (or a loopback http:// URL such as http://localhost:8080 for same-machine use).",
+		}, publicURLCheckState{hasDirectTLS: hasDirectTLS, transportInvalid: true}
+	}
+
+	trustedPrefixes, proxyErr := resolveTrustedProxyPrefixes(cfg)
+	if proxyErr != nil {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("OUTPOST_TRUSTED_PROXIES is misconfigured: %s", oneLine(proxyErr.Error())),
+			Fix:     "Set OUTPOST_TRUSTED_PROXIES to a comma-separated list of valid reverse proxy IPs or CIDRs (for example 127.0.0.1 or 172.16.0.0/12).",
+		}, publicURLCheckState{hasDirectTLS: hasDirectTLS, transportInvalid: true}
+	}
+	hasTrustedProxies := len(trustedPrefixes) > 0
+	state := publicURLCheckState{
+		hasDirectTLS:      hasDirectTLS,
+		hasTrustedProxies: hasTrustedProxies,
+	}
 
 	// Reject wildcard trusted_proxies (0.0.0.0/0 or ::/0), which defeat fail-closed proxy trust.
-	for _, pfx := range cfg.TrustedProxyPrefixes() {
+	for _, pfx := range trustedPrefixes {
 		if pfx.Bits() == 0 {
+			state.transportInvalid = true
 			return Check{
 				ID:      id,
 				Status:  StatusFail,
 				Message: fmt.Sprintf("OUTPOST_TRUSTED_PROXIES includes wildcard CIDR %s, which trusts forwarded headers from any client", pfx.String()),
 				Fix:     "Narrow OUTPOST_TRUSTED_PROXIES to your reverse proxy's specific IP(s) or private subnet CIDR(s).",
-			}
+			}, state
 		}
 	}
 
 	if hasDirectTLS {
 		if !cfg.IsHTTPS() {
+			state.transportInvalid = true
 			return Check{
 				ID:      id,
 				Status:  StatusFail,
 				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses http:// while direct TLS (tls.cert_file/tls.key_file) is configured", cfg.PublicURL),
 				Fix:     "Change OUTPOST_PUBLIC_URL to https:// to match direct TLS, or clear tls.cert_file and tls.key_file.",
-			}
+			}, state
+		}
+		if strings.TrimSpace(cfg.TLSCertFile) == "" || strings.TrimSpace(cfg.TLSKeyFile) == "" {
+			state.transportInvalid = true
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: "Direct TLS is only partially configured (both tls.cert_file and tls.key_file must be set together)",
+				Fix:     "Set both OUTPOST_TLS_CERT_FILE and OUTPOST_TLS_KEY_FILE, or clear both when terminating TLS at a reverse proxy.",
+			}, state
 		}
 		pair, err := loadKeyPairFn(cfg.TLSCertFile, cfg.TLSKeyFile)
 		if err != nil {
+			state.transportInvalid = true
 			return Check{
 				ID:      id,
 				Status:  StatusFail,
 				Message: fmt.Sprintf("Direct TLS certificate/key pair failed to load: %v", err),
 				Fix:     fmt.Sprintf("Verify tls.cert_file (%s) and tls.key_file (%s) exist, are readable, and contain a matching PEM certificate and private key.", cfg.TLSCertFile, cfg.TLSKeyFile),
-			}
+			}, state
 		}
 		if problem := certificateProblem(pair, cfg.PublicURL, now); problem != "" {
+			state.transportInvalid = true
 			return Check{
 				ID:      id,
 				Status:  StatusFail,
 				Message: fmt.Sprintf("Direct TLS certificate %s %s", cfg.TLSCertFile, problem),
 				Fix:     fmt.Sprintf("Install a current certificate whose names include the OUTPOST_PUBLIC_URL host at tls.cert_file (%s), or change OUTPOST_PUBLIC_URL to match it.", cfg.TLSCertFile),
-			}
+			}, state
 		}
 		return Check{
 			ID:      id,
 			Status:  StatusPass,
-			Message: fmt.Sprintf("Public URL %s is consistent with direct TLS serving", cfg.PublicURL),
-		}
+			Message: fmt.Sprintf("Public URL %s is valid HTTPS with direct TLS serving (https_enforcement=%s)", cfg.PublicURL, policy),
+		}, state
 	}
 
 	if cfg.IsHTTPS() && !hasTrustedProxies {
-		if cfg.MCP.Enabled {
+		if cfg.HTTPSEnforced() {
 			return Check{
 				ID:      id,
 				Status:  StatusFail,
-				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https:// while MCP is enabled, but neither direct TLS nor OUTPOST_TRUSTED_PROXIES is configured, so /mcp and MCP OAuth token requests will be rejected", cfg.PublicURL),
+				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https:// without direct TLS or OUTPOST_TRUSTED_PROXIES (https_enforcement=%s); requests from a reverse proxy appear as untrusted plain HTTP and Outpost will refuse sign-in, authenticated requests, and Share Links", cfg.PublicURL, policy),
 				Fix:     "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (for example 127.0.0.1 or the Docker bridge subnet) and forward X-Forwarded-Proto: https, or configure tls.cert_file and tls.key_file for direct HTTPS.",
-			}
+			}, state
 		}
-		// Pages still load through a TLS-terminating proxy, but every request
-		// appears to come from the proxy, so rate limits and the audit log
-		// see one address.
 		return Check{
 			ID:      id,
 			Status:  StatusWarning,
-			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https://, but neither direct TLS nor OUTPOST_TRUSTED_PROXIES is configured, so client addresses are the proxy's", cfg.PublicURL),
-			Fix:     "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (for example 127.0.0.1 or the Docker bridge subnet), or configure tls.cert_file and tls.key_file for direct HTTPS.",
-		}
+			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https:// without direct TLS or OUTPOST_TRUSTED_PROXIES (https_enforcement=%s); Outpost ignores X-Forwarded-Proto from untrusted proxies so client addresses appear as the proxy's, Secure cookies and HSTS are skipped, and the next release will refuse sign-in", cfg.PublicURL, policy),
+			Fix:     "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (for example 127.0.0.1 or the Docker bridge subnet) and forward X-Forwarded-Proto: https, or configure tls.cert_file and tls.key_file for direct HTTPS.",
+		}, state
 	}
 
 	if cfg.IsNonLoopbackHTTP() {
-		if cfg.MCP.Enabled {
+		if cfg.InLimitedHTTPState() {
 			return Check{
 				ID:      id,
 				Status:  StatusFail,
-				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses insecure http:// on a non-loopback host while MCP is enabled; /mcp and MCP OAuth token exchanges require verified HTTPS off-loopback", cfg.PublicURL),
-				Fix:     "Serve Outpost over HTTPS behind a reverse proxy (with OUTPOST_TRUSTED_PROXIES) or direct TLS, and set OUTPOST_PUBLIC_URL to https://.",
-			}
+				Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses plain http:// on a non-loopback host with OUTPOST_HTTPS_ENFORCEMENT=enforce; Outpost is in a limited start state refusing sign-in, authenticated requests, and Share Links until OUTPOST_PUBLIC_URL is changed to https://", cfg.PublicURL),
+				Fix:     "Change OUTPOST_PUBLIC_URL to https:// behind a TLS reverse proxy with OUTPOST_TRUSTED_PROXIES (or configure direct TLS with tls.cert_file and tls.key_file), and restart Outpost.",
+			}, state
 		}
 		return Check{
 			ID:      id,
 			Status:  StatusWarning,
-			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses insecure http:// on a non-loopback host; session cookies omit Secure and HSTS is disabled", cfg.PublicURL),
-			Fix:     "Serve Outpost over HTTPS behind a reverse proxy (with OUTPOST_TRUSTED_PROXIES) or direct TLS, and set OUTPOST_PUBLIC_URL to https://.",
-		}
+			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses plain http:// on a non-loopback host (https_enforcement=%s); session cookies omit Secure, HSTS is disabled, and the next release will refuse plain-HTTP sign-in", cfg.PublicURL, policy),
+			Fix:     "Change OUTPOST_PUBLIC_URL to https:// behind a TLS reverse proxy with OUTPOST_TRUSTED_PROXIES (or configure direct TLS with tls.cert_file and tls.key_file), or opt in early with OUTPOST_HTTPS_ENFORCEMENT=enforce.",
+		}, state
 	}
 
 	if cfg.IsHTTPS() {
 		return Check{
 			ID:      id,
 			Status:  StatusPass,
-			Message: fmt.Sprintf("Public URL %s is consistent with reverse-proxy serving (%d trusted proxy rule(s))", cfg.PublicURL, len(cfg.TrustedProxies)),
-		}
+			Message: fmt.Sprintf("Public URL %s is valid HTTPS for reverse-proxy serving (%d trusted proxy rule(s); https_enforcement=%s)", cfg.PublicURL, len(trustedPrefixes), policy),
+		}, state
+	}
+
+	if cfg.IsLoopbackHTTP() {
+		return Check{
+			ID:      id,
+			Status:  StatusPass,
+			Message: fmt.Sprintf("Public URL %s uses http:// on a loopback host (permanent same-machine loopback exception; https_enforcement=%s)", cfg.PublicURL, policy),
+		}, state
+	}
+
+	state.transportInvalid = true
+	return Check{
+		ID:      id,
+		Status:  StatusFail,
+		Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) could not be classified as HTTPS or loopback HTTP", cfg.PublicURL),
+		Fix:     "Set OUTPOST_PUBLIC_URL to https:// (or a loopback http:// URL such as http://localhost:8080 for same-machine use).",
+	}, state
+}
+
+// checkMCPTransport verifies MCP's mandatory off-loopback verified HTTPS
+// requirement when MCP is enabled. MCP rejects untrusted-proxy and
+// non-loopback plain-HTTP traffic even while OUTPOST_HTTPS_ENFORCEMENT=warn.
+func checkMCPTransport(cfg *config.Config, state publicURLCheckState) (Check, bool) {
+	const id = "mcp_transport"
+	if cfg == nil || !cfg.MCP.Enabled {
+		return Check{}, false
+	}
+
+	if state.transportInvalid {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: "MCP is enabled, but HTTPS/proxy transport configuration failed validation (see public_url_proxy); /mcp and MCP OAuth token requests may be rejected",
+			Fix:     "Resolve the public_url_proxy failure first and re-run 'outpost doctor'.",
+		}, true
+	}
+
+	if cfg.IsHTTPS() && !state.hasDirectTLS && !state.hasTrustedProxies {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("MCP is enabled with https:// OUTPOST_PUBLIC_URL (%s), but neither direct TLS nor OUTPOST_TRUSTED_PROXIES is configured, so /mcp and MCP OAuth token requests will be rejected", cfg.PublicURL),
+			Fix:     "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (for example 127.0.0.1 or the Docker bridge subnet) and forward X-Forwarded-Proto: https, or configure tls.cert_file and tls.key_file for direct HTTPS.",
+		}, true
+	}
+
+	if cfg.IsNonLoopbackHTTP() {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("MCP is enabled while OUTPOST_PUBLIC_URL (%s) uses plain http:// on a non-loopback host; /mcp and MCP OAuth token exchanges require verified HTTPS off-loopback", cfg.PublicURL),
+			Fix:     "Serve Outpost over HTTPS behind a TLS reverse proxy (with OUTPOST_TRUSTED_PROXIES) or direct TLS, and set OUTPOST_PUBLIC_URL to https://.",
+		}, true
+	}
+
+	if cfg.IsLoopbackHTTP() {
+		return Check{
+			ID:      id,
+			Status:  StatusPass,
+			Message: fmt.Sprintf("MCP transport is ready for same-machine loopback HTTP at %s", cfg.PublicURL),
+		}, true
 	}
 
 	return Check{
 		ID:      id,
 		Status:  StatusPass,
-		Message: fmt.Sprintf("Public URL %s is consistent with local HTTP serving", cfg.PublicURL),
+		Message: fmt.Sprintf("MCP transport HTTPS requirements are satisfied for %s", cfg.PublicURL),
+	}, true
+}
+
+const (
+	liveReachabilityTimeout  = 5 * time.Second
+	liveMetaMaxResponseBytes = 64 << 10
+)
+
+type liveMetaPayload struct {
+	ServerVersion       string `json:"server_version"`
+	APIVersion          string `json:"api_version"`
+	InsecureHTTPWarning bool   `json:"insecure_http_warning"`
+	SignInRefusedReason string `json:"sign_in_refused_reason"`
+	HTTPSURL            string `json:"https_url"`
+}
+
+func buildLiveHTTPClient(base *http.Client) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	}
+	if client.Timeout == 0 {
+		client.Timeout = liveReachabilityTimeout
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &client
+}
+
+func isTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	var certVerifyErr *tls.CertificateVerificationError
+	var recordHeaderErr tls.RecordHeaderError
+	var alertErr tls.AlertError
+	return errors.As(err, &unknownAuth) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &certVerifyErr) ||
+		errors.As(err, &recordHeaderErr) ||
+		errors.As(err, &alertErr)
+}
+
+func formatLiveOutpostVersion(meta liveMetaPayload) string {
+	if v := oneLine(meta.ServerVersion); v != "" {
+		return "Outpost " + v
+	}
+	if v := oneLine(meta.APIVersion); v != "" {
+		return "Outpost API " + v
+	}
+	return "Outpost"
+}
+
+// checkLiveHTTPSReachability probes OUTPOST_PUBLIC_URL/api/v1/meta over the
+// network to verify live HTTPS reachability, TLS certificate trust, refusal
+// status, and reverse-proxy trust (via sign_in_refused_reason and HSTS).
+func checkLiveHTTPSReachability(ctx context.Context, cfg *config.Config, baseClient *http.Client) Check {
+	const id = "https_reachability"
+
+	u := cfg.ParsedPublicURL()
+	if u == nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Hostname() == "" {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Cannot run live reachability probe because OUTPOST_PUBLIC_URL (%q) is invalid", cfg.PublicURL),
+			Fix:     "Set OUTPOST_PUBLIC_URL to a valid https:// URL and re-run 'outpost doctor --live'.",
+		}
+	}
+
+	probeURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/") + "/api/v1/meta"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Cannot construct live reachability probe for %s: %s", probeURL, oneLine(err.Error())),
+			Fix:     "Check OUTPOST_PUBLIC_URL and re-run 'outpost doctor --live'.",
+		}
+	}
+	req.Header.Set("Accept", "application/json")
+
+	client := buildLiveHTTPClient(baseClient)
+	resp, err := client.Do(req)
+	if err != nil {
+		if isTLSError(err) {
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("Live HTTPS probe to %s failed TLS verification: %s", probeURL, oneLine(err.Error())),
+				Fix:     fmt.Sprintf("Verify the TLS certificate served at %s is valid, unexpired, matches the host, and is trusted by clients (check your reverse proxy or tls.cert_file/tls.key_file).", cfg.PublicURL),
+			}
+		}
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live probe to %s could not reach Outpost: %s", probeURL, oneLine(err.Error())),
+			Fix:     fmt.Sprintf("Verify Outpost (and any reverse proxy) is running and reachable at %s from this host, or omit --live for offline checks.", cfg.PublicURL),
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, liveMetaMaxResponseBytes))
+	if readErr != nil {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live probe to %s failed while reading response: %s", probeURL, oneLine(readErr.Error())),
+			Fix:     fmt.Sprintf("Verify Outpost and any reverse proxy in front of %s are healthy and re-run 'outpost doctor --live'.", cfg.PublicURL),
+		}
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := oneLine(resp.Header.Get("Location"))
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live probe to %s received unexpected redirect (HTTP %d to %q)", probeURL, resp.StatusCode, loc),
+			Fix:     "Verify your reverse proxy forwards /api/v1/meta directly to Outpost without redirecting and that OUTPOST_PUBLIC_URL matches the canonical public URL.",
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live probe to %s returned HTTP %d instead of 200 OK", probeURL, resp.StatusCode),
+			Fix:     "Verify OUTPOST_PUBLIC_URL points to the running Outpost Instance and that any reverse proxy routes /api/v1/meta to Outpost.",
+		}
+	}
+
+	if cfg.IsHTTPS() && resp.TLS == nil {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live HTTPS probe to %s completed without TLS", probeURL),
+			Fix:     "Ensure OUTPOST_PUBLIC_URL is served over real TLS via direct TLS or a TLS-terminating reverse proxy.",
+		}
+	}
+
+	var meta liveMetaPayload
+	if err := json.Unmarshal(body, &meta); err != nil || (strings.TrimSpace(meta.ServerVersion) == "" && strings.TrimSpace(meta.APIVersion) == "") {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live probe to %s did not return valid Outpost /api/v1/meta JSON", probeURL),
+			Fix:     "Verify OUTPOST_PUBLIC_URL points to Outpost rather than another web service.",
+		}
+	}
+
+	if reason := oneLine(meta.SignInRefusedReason); reason != "" {
+		switch reason {
+		case "untrusted_proxy":
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("Live probe to %s reports sign-in refused (untrusted_proxy): Outpost is behind a reverse proxy whose IP is not matched by OUTPOST_TRUSTED_PROXIES", probeURL),
+				Fix:     "Add your reverse proxy's actual IP or subnet CIDR to OUTPOST_TRUSTED_PROXIES, ensure it forwards X-Forwarded-Proto: https, and restart Outpost.",
+			}
+		case "public_url_not_https":
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("Live probe to %s reports sign-in refused (public_url_not_https): Outpost is in a limited start state until OUTPOST_PUBLIC_URL uses https://", probeURL),
+				Fix:     "Serve Outpost over HTTPS behind a TLS reverse proxy (with OUTPOST_TRUSTED_PROXIES) or direct TLS, change OUTPOST_PUBLIC_URL to https://, and restart Outpost.",
+			}
+		case "https_required":
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("Live probe to %s reports sign-in refused (https_required): request did not reach Outpost over verified HTTPS", probeURL),
+				Fix:     "Connect over https:// (and if behind a reverse proxy, add its IP or CIDR to OUTPOST_TRUSTED_PROXIES and forward X-Forwarded-Proto: https).",
+			}
+		default:
+			return Check{
+				ID:      id,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("Live probe to %s reports sign-in refused (%s)", probeURL, reason),
+				Fix:     "Check OUTPOST_PUBLIC_URL, OUTPOST_TRUSTED_PROXIES, and TLS configuration, then re-run 'outpost doctor --live'.",
+			}
+		}
+	}
+
+	ver := formatLiveOutpostVersion(meta)
+	hasDirectTLS := strings.TrimSpace(cfg.TLSCertFile) != "" || strings.TrimSpace(cfg.TLSKeyFile) != ""
+
+	if cfg.IsHTTPS() {
+		// On non-loopback https:// behind a reverse proxy (no direct TLS),
+		// Outpost's HSTSMiddleware emits Strict-Transport-Security only when
+		// httpx.IsSecureRequest is true (trusted proxy + X-Forwarded-Proto: https).
+		// Missing HSTS therefore flags a wrong/untrusted OUTPOST_TRUSTED_PROXIES
+		// allowlist or missing X-Forwarded-Proto even in warn mode.
+		if !hasDirectTLS && !httpx.IsLoopbackHost(u.Hostname()) && strings.TrimSpace(resp.Header.Get("Strict-Transport-Security")) == "" {
+			if cfg.HTTPSEnforced() {
+				return Check{
+					ID:      id,
+					Status:  StatusFail,
+					Message: fmt.Sprintf("Live HTTPS probe to %s reached %s, but Strict-Transport-Security is missing; Outpost does not see this reverse-proxy request as verified HTTPS", probeURL, ver),
+					Fix:     "Verify OUTPOST_TRUSTED_PROXIES includes your reverse proxy's actual IP or subnet CIDR and that the proxy forwards X-Forwarded-Proto: https.",
+				}
+			}
+			return Check{
+				ID:      id,
+				Status:  StatusWarning,
+				Message: fmt.Sprintf("Live HTTPS probe to %s reached %s, but Strict-Transport-Security is missing; Outpost may not trust the reverse proxy or may not be receiving X-Forwarded-Proto: https", probeURL, ver),
+				Fix:     "Verify OUTPOST_TRUSTED_PROXIES includes your reverse proxy's actual IP or subnet CIDR and that the proxy forwards X-Forwarded-Proto: https (otherwise the next release or OUTPOST_HTTPS_ENFORCEMENT=enforce will refuse sign-in as untrusted_proxy).",
+			}
+		}
+		return Check{
+			ID:      id,
+			Status:  StatusPass,
+			Message: fmt.Sprintf("Live HTTPS probe to %s succeeded (%s, TLS verified)", probeURL, ver),
+		}
+	}
+
+	if cfg.IsLoopbackHTTP() {
+		return Check{
+			ID:      id,
+			Status:  StatusPass,
+			Message: fmt.Sprintf("Live probe to %s succeeded over same-machine loopback HTTP (%s)", probeURL, ver),
+		}
+	}
+
+	if cfg.InLimitedHTTPState() {
+		return Check{
+			ID:      id,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("Live probe to %s reached %s over plain HTTP on a non-loopback host with OUTPOST_HTTPS_ENFORCEMENT=enforce; Instance is in a limited start state refusing sign-in, authenticated requests, and Share Links", probeURL, ver),
+			Fix:     "Serve Outpost over HTTPS behind a TLS reverse proxy (with OUTPOST_TRUSTED_PROXIES) or direct TLS, change OUTPOST_PUBLIC_URL to https://, and restart Outpost.",
+		}
+	}
+	return Check{
+		ID:      id,
+		Status:  StatusWarning,
+		Message: fmt.Sprintf("Live probe to %s reached %s over plain HTTP on a non-loopback host (https_enforcement=%s); the next release will refuse plain-HTTP sign-in", probeURL, ver, effectiveHTTPSEnforcement(cfg)),
+		Fix:     "Change OUTPOST_PUBLIC_URL to https:// behind a TLS reverse proxy with OUTPOST_TRUSTED_PROXIES (or direct TLS), or opt in early with OUTPOST_HTTPS_ENFORCEMENT=enforce.",
 	}
 }
 

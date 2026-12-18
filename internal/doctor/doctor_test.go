@@ -2,6 +2,7 @@ package doctor_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"io/fs"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1333,6 +1335,15 @@ func TestMediaToolsWarningNeverFails(t *testing.T) {
 	}
 }
 
+func hasCheck(report doctor.Report, id string) bool {
+	for _, c := range report.Checks {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func TestPublicURLAndProxyConsistency(t *testing.T) {
 	t.Parallel()
 	fix := newHealthyFixture(t)
@@ -1344,17 +1355,36 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		env        map[string]string
-		loadTLS    func(string, string) (tls.Certificate, error)
-		wantStatus doctor.Status
+		name           string
+		env            map[string]string
+		loadTLS        func(string, string) (tls.Certificate, error)
+		wantStatus     doctor.Status
+		wantMsgSubstr  []string
+		wantFixSubstr  []string
+		wantMCPStatus  doctor.Status // empty means mcp_transport must be omitted
+		wantReportOK   bool
 	}{
 		{
-			name: "https without direct TLS or trusted_proxies warns",
+			name: "https without direct TLS or trusted_proxies warns in warn mode (MCP disabled)",
 			env: map[string]string{
-				"OUTPOST_PUBLIC_URL": "https://cloud.example.test",
+				"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+				"OUTPOST_HTTPS_ENFORCEMENT": "warn",
 			},
-			wantStatus: doctor.StatusWarning,
+			wantStatus:    doctor.StatusWarning,
+			wantMsgSubstr: []string{"OUTPOST_TRUSTED_PROXIES", "https_enforcement=warn", "next release will refuse"},
+			wantFixSubstr: []string{"OUTPOST_TRUSTED_PROXIES", "X-Forwarded-Proto: https"},
+			wantReportOK:  true,
+		},
+		{
+			name: "https without direct TLS or trusted_proxies fails in enforce mode (MCP disabled)",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			wantStatus:    doctor.StatusFail,
+			wantMsgSubstr: []string{"OUTPOST_TRUSTED_PROXIES", "https_enforcement=enforce", "untrusted plain HTTP", "refuse sign-in"},
+			wantFixSubstr: []string{"OUTPOST_TRUSTED_PROXIES", "X-Forwarded-Proto: https"},
+			wantReportOK:  false,
 		},
 		{
 			name: "http with direct TLS configured fails",
@@ -1363,8 +1393,9 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_TLS_CERT_FILE": "/etc/outpost/cert.pem",
 				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
 			},
-			loadTLS:    loadCert(goodCert),
-			wantStatus: doctor.StatusFail,
+			loadTLS:      loadCert(goodCert),
+			wantStatus:   doctor.StatusFail,
+			wantReportOK: false,
 		},
 		{
 			name: "https with direct TLS whose cert fails to load fails",
@@ -1373,40 +1404,115 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_TLS_CERT_FILE": "/etc/outpost/cert.pem",
 				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
 			},
-			loadTLS:    func(string, string) (tls.Certificate, error) { return tls.Certificate{}, errors.New("bad pem") },
-			wantStatus: doctor.StatusFail,
+			loadTLS:      func(string, string) (tls.Certificate, error) { return tls.Certificate{}, errors.New("bad pem") },
+			wantStatus:   doctor.StatusFail,
+			wantReportOK: false,
 		},
 		{
-			name: "wildcard trusted_proxies fails",
+			name: "wildcard IPv4 trusted_proxies fails",
 			env: map[string]string{
 				"OUTPOST_PUBLIC_URL":      "https://cloud.example.test",
 				"OUTPOST_TRUSTED_PROXIES": "0.0.0.0/0",
 			},
-			wantStatus: doctor.StatusFail,
+			wantStatus:    doctor.StatusFail,
+			wantMsgSubstr: []string{"wildcard CIDR"},
+			wantReportOK:  false,
 		},
 		{
-			name: "non-loopback http warns",
+			name: "wildcard IPv6 trusted_proxies fails",
 			env: map[string]string{
-				"OUTPOST_PUBLIC_URL": "http://192.168.1.50:8080",
+				"OUTPOST_PUBLIC_URL":      "https://cloud.example.test",
+				"OUTPOST_TRUSTED_PROXIES": "::/0",
 			},
-			wantStatus: doctor.StatusWarning,
+			wantStatus:    doctor.StatusFail,
+			wantMsgSubstr: []string{"wildcard CIDR"},
+			wantReportOK:  false,
 		},
 		{
-			name: "loopback http passes",
+			name: "non-loopback http warns in warn mode (MCP disabled)",
 			env: map[string]string{
-				"OUTPOST_PUBLIC_URL": "http://localhost:8080",
+				"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "warn",
 			},
-			wantStatus: doctor.StatusPass,
+			wantStatus:    doctor.StatusWarning,
+			wantMsgSubstr: []string{"https_enforcement=warn", "next release will refuse plain-HTTP sign-in"},
+			wantFixSubstr: []string{"OUTPOST_PUBLIC_URL", "OUTPOST_TRUSTED_PROXIES", "https://"},
+			wantReportOK:  true,
 		},
 		{
-			name: "https with valid direct TLS passes",
+			name: "non-loopback http fails in enforce mode limited start state (MCP disabled)",
 			env: map[string]string{
-				"OUTPOST_PUBLIC_URL":    "https://cloud.example.test",
-				"OUTPOST_TLS_CERT_FILE": "/etc/outpost/cert.pem",
-				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
+				"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
 			},
-			loadTLS:    loadCert(goodCert),
-			wantStatus: doctor.StatusPass,
+			wantStatus:    doctor.StatusFail,
+			wantMsgSubstr: []string{"limited start state", "refusing sign-in, authenticated requests, and Share Links", "https://"},
+			wantFixSubstr: []string{"OUTPOST_PUBLIC_URL", "OUTPOST_TRUSTED_PROXIES"},
+			wantReportOK:  false,
+		},
+		{
+			name: "loopback http localhost passes in enforce mode",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://localhost:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			wantStatus:    doctor.StatusPass,
+			wantMsgSubstr: []string{"same-machine loopback exception", "https_enforcement=enforce"},
+			wantReportOK:  true,
+		},
+		{
+			name: "loopback http subdomain.localhost passes in enforce mode",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://app.localhost:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			wantStatus:    doctor.StatusPass,
+			wantMsgSubstr: []string{"same-machine loopback exception"},
+			wantReportOK:  true,
+		},
+		{
+			name: "loopback http 127.0.0.1 passes in enforce mode",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://127.0.0.1:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			wantStatus:    doctor.StatusPass,
+			wantMsgSubstr: []string{"same-machine loopback exception"},
+			wantReportOK:  true,
+		},
+		{
+			name: "loopback http [::1] passes in enforce mode",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://[::1]:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			wantStatus:    doctor.StatusPass,
+			wantMsgSubstr: []string{"same-machine loopback exception"},
+			wantReportOK:  true,
+		},
+		{
+			name: "https with trusted_proxies passes in enforce mode (MCP disabled)",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+				"OUTPOST_TRUSTED_PROXIES":   "127.0.0.1",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			wantStatus:    doctor.StatusPass,
+			wantMsgSubstr: []string{"valid HTTPS", "reverse-proxy", "https_enforcement=enforce"},
+			wantReportOK:  true,
+		},
+		{
+			name: "https with valid direct TLS passes in enforce mode",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+				"OUTPOST_TLS_CERT_FILE":     "/etc/outpost/cert.pem",
+				"OUTPOST_TLS_KEY_FILE":      "/etc/outpost/key.pem",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			},
+			loadTLS:       loadCert(goodCert),
+			wantStatus:    doctor.StatusPass,
+			wantMsgSubstr: []string{"valid HTTPS", "direct TLS", "https_enforcement=enforce"},
+			wantReportOK:  true,
 		},
 		{
 			name: "direct TLS certificate for another hostname fails",
@@ -1415,8 +1521,9 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_TLS_CERT_FILE": "/etc/outpost/cert.pem",
 				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
 			},
-			loadTLS:    loadCert(otherHostCert),
-			wantStatus: doctor.StatusFail,
+			loadTLS:      loadCert(otherHostCert),
+			wantStatus:   doctor.StatusFail,
+			wantReportOK: false,
 		},
 		{
 			name: "expired direct TLS certificate fails",
@@ -1425,24 +1532,53 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_TLS_CERT_FILE": "/etc/outpost/cert.pem",
 				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
 			},
-			loadTLS:    loadCert(expiredCert),
-			wantStatus: doctor.StatusFail,
+			loadTLS:      loadCert(expiredCert),
+			wantStatus:   doctor.StatusFail,
+			wantReportOK: false,
 		},
 		{
-			name: "https without direct TLS or trusted_proxies fails when MCP is enabled",
+			name: "https without direct TLS or trusted_proxies warns on public_url_proxy and fails mcp_transport in warn mode when MCP is enabled",
 			env: map[string]string{
-				"OUTPOST_PUBLIC_URL":  "https://cloud.example.test",
-				"OUTPOST_MCP_ENABLED": "true",
+				"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+				"OUTPOST_HTTPS_ENFORCEMENT": "warn",
+				"OUTPOST_MCP_ENABLED":       "true",
 			},
-			wantStatus: doctor.StatusFail,
+			wantStatus:    doctor.StatusWarning,
+			wantMCPStatus: doctor.StatusFail,
+			wantReportOK:  false,
 		},
 		{
-			name: "non-loopback http fails when MCP is enabled",
+			name: "https without direct TLS or trusted_proxies fails both checks in enforce mode when MCP is enabled",
 			env: map[string]string{
-				"OUTPOST_PUBLIC_URL":  "http://192.168.1.50:8080",
-				"OUTPOST_MCP_ENABLED": "true",
+				"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+				"OUTPOST_MCP_ENABLED":       "true",
 			},
-			wantStatus: doctor.StatusFail,
+			wantStatus:    doctor.StatusFail,
+			wantMCPStatus: doctor.StatusFail,
+			wantReportOK:  false,
+		},
+		{
+			name: "non-loopback http warns on public_url_proxy and fails mcp_transport in warn mode when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "warn",
+				"OUTPOST_MCP_ENABLED":       "true",
+			},
+			wantStatus:    doctor.StatusWarning,
+			wantMCPStatus: doctor.StatusFail,
+			wantReportOK:  false,
+		},
+		{
+			name: "non-loopback http fails both checks in enforce mode when MCP is enabled",
+			env: map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+				"OUTPOST_MCP_ENABLED":       "true",
+			},
+			wantStatus:    doctor.StatusFail,
+			wantMCPStatus: doctor.StatusFail,
+			wantReportOK:  false,
 		},
 		{
 			name: "https with trusted_proxies passes when MCP is enabled",
@@ -1451,7 +1587,9 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
 				"OUTPOST_MCP_ENABLED":     "true",
 			},
-			wantStatus: doctor.StatusPass,
+			wantStatus:    doctor.StatusPass,
+			wantMCPStatus: doctor.StatusPass,
+			wantReportOK:  true,
 		},
 		{
 			name: "https with valid direct TLS passes when MCP is enabled",
@@ -1461,8 +1599,10 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_TLS_KEY_FILE":  "/etc/outpost/key.pem",
 				"OUTPOST_MCP_ENABLED":   "true",
 			},
-			loadTLS:    loadCert(goodCert),
-			wantStatus: doctor.StatusPass,
+			loadTLS:       loadCert(goodCert),
+			wantStatus:    doctor.StatusPass,
+			wantMCPStatus: doctor.StatusPass,
+			wantReportOK:  true,
 		},
 		{
 			name: "loopback http passes when MCP is enabled",
@@ -1470,7 +1610,9 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 				"OUTPOST_PUBLIC_URL":  "http://localhost:8080",
 				"OUTPOST_MCP_ENABLED": "true",
 			},
-			wantStatus: doctor.StatusPass,
+			wantStatus:    doctor.StatusPass,
+			wantMCPStatus: doctor.StatusPass,
+			wantReportOK:  true,
 		},
 	}
 
@@ -1507,8 +1649,78 @@ func TestPublicURLAndProxyConsistency(t *testing.T) {
 			if tc.wantStatus != doctor.StatusPass && c.Fix == "" {
 				t.Errorf("expected actionable fix for %s", tc.name)
 			}
+			for _, sub := range tc.wantMsgSubstr {
+				if !strings.Contains(c.Message, sub) {
+					t.Errorf("public_url_proxy.Message = %q, want substring %q", c.Message, sub)
+				}
+			}
+			for _, sub := range tc.wantFixSubstr {
+				if !strings.Contains(c.Fix, sub) {
+					t.Errorf("public_url_proxy.Fix = %q, want substring %q", c.Fix, sub)
+				}
+			}
+			if tc.wantMCPStatus == "" {
+				if hasCheck(report, "mcp_transport") {
+					t.Errorf("unexpected mcp_transport check when MCP is disabled: %+v", findCheck(t, report, "mcp_transport"))
+				}
+			} else {
+				mc := findCheck(t, report, "mcp_transport")
+				if mc.Status != tc.wantMCPStatus {
+					t.Fatalf("mcp_transport = %+v, want %s", mc, tc.wantMCPStatus)
+				}
+				if tc.wantMCPStatus != doctor.StatusPass && mc.Fix == "" {
+					t.Errorf("expected actionable fix on mcp_transport for %s", tc.name)
+				}
+			}
+			if hasCheck(report, "https_reachability") {
+				t.Errorf("unexpected live https_reachability check during offline run")
+			}
+			if report.OK != tc.wantReportOK {
+				t.Errorf("report.OK = %v, want %v (checks=%+v)", report.OK, tc.wantReportOK, report.Checks)
+			}
 		})
 	}
+}
+
+func TestPublicURLAndProxyInvalidTrustedProxies(t *testing.T) {
+	t.Parallel()
+
+	t.Run("invalid CIDR via ConfigInput fails config check", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		opts := fix.baseOpts
+		opts.Config = nil
+		opts.ConfigInput = config.Input{
+			Env: map[string]string{
+				"OUTPOST_DATA_DIR":        fix.dataDir,
+				"OUTPOST_MASTER_KEY_FILE": fix.keyFile,
+				"OUTPOST_PUBLIC_URL":      "https://cloud.example.test",
+				"OUTPOST_TRUSTED_PROXIES": "not-a-cidr",
+			},
+		}
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "config")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Message, "trusted_proxies") {
+			t.Fatalf("config check = %+v, want fail naming trusted_proxies", c)
+		}
+		if report.OK {
+			t.Fatalf("expected report.OK=false for invalid trusted_proxies")
+		}
+	})
+
+	t.Run("invalid CIDR on pre-resolved Config fails public_url_proxy", func(t *testing.T) {
+		t.Parallel()
+		fix := newHealthyFixture(t)
+		cfgCopy := *fix.baseOpts.Config
+		cfgCopy.TrustedProxies = []string{"not-an-ip"}
+		opts := fix.baseOpts
+		opts.Config = &cfgCopy
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "public_url_proxy")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Message, "OUTPOST_TRUSTED_PROXIES") || c.Fix == "" {
+			t.Fatalf("public_url_proxy = %+v, want fail naming OUTPOST_TRUSTED_PROXIES", c)
+		}
+	})
 }
 
 func TestPublicURLAndProxyMCPFromSQLite(t *testing.T) {
@@ -1539,13 +1751,340 @@ func TestPublicURLAndProxyMCPFromSQLite(t *testing.T) {
 	}
 
 	report := doctor.Run(ctx, opts)
-	c := findCheck(t, report, "public_url_proxy")
-	if c.Status != doctor.StatusFail {
-		t.Fatalf("public_url_proxy with DB mcp.enabled=true = %+v, want fail", c)
+	// General public_url_proxy diagnostic runs independently of MCP (warns in warn mode).
+	pub := findCheck(t, report, "public_url_proxy")
+	if pub.Status != doctor.StatusWarning {
+		t.Fatalf("public_url_proxy = %+v, want warning in warn mode", pub)
 	}
-	if !strings.Contains(c.Message, "/mcp") {
-		t.Errorf("expected /mcp diagnostic in message, got %q", c.Message)
+	// MCP-specific check still fails when DB mcp.enabled=true and proxy trust is missing.
+	mc := findCheck(t, report, "mcp_transport")
+	if mc.Status != doctor.StatusFail {
+		t.Fatalf("mcp_transport with DB mcp.enabled=true = %+v, want fail", mc)
 	}
+	if !strings.Contains(mc.Message, "/mcp") {
+		t.Errorf("expected /mcp diagnostic in mcp_transport message, got %q", mc.Message)
+	}
+	if report.OK {
+		t.Fatalf("expected overall report.OK=false when mcp_transport fails")
+	}
+}
+
+func TestLiveHTTPSReachability(t *testing.T) {
+	t.Parallel()
+
+	// newDomainTLSServer starts a local httptest TLS server presenting a cert
+	// valid for host and returns an http.Client that dials host to the local
+	// listener and trusts that cert — never touching external networks.
+	newDomainTLSServer := func(t *testing.T, host string, h http.Handler) (*httptest.Server, *http.Client) {
+		t.Helper()
+		cert := selfSignedCert(t, host, time.Now().Add(24*time.Hour))
+		srv := httptest.NewUnstartedServer(h)
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		pool := x509.NewCertPool()
+		pool.AddCert(cert.Leaf)
+		dialer := &net.Dialer{}
+		addr := srv.Listener.Addr().String()
+		client := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{RootCAs: pool},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, addr)
+				},
+			},
+		}
+		return srv, client
+	}
+
+	// newDomainHTTPServer starts a local plain-HTTP server and returns a client
+	// routing any dialed host to the local listener without external traffic.
+	newDomainHTTPServer := func(t *testing.T, h http.Handler) (*httptest.Server, *http.Client) {
+		t.Helper()
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		dialer := &net.Dialer{}
+		addr := srv.Listener.Addr().String()
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, addr)
+				},
+			},
+		}
+		return srv, client
+	}
+
+	t.Run("valid loopback HTTPS server passes", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/meta" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":      srv.URL,
+			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = srv.Client()
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusPass || !strings.Contains(c.Message, "TLS verified") {
+			t.Fatalf("https_reachability = %+v, want pass with TLS verified", c)
+		}
+		if !report.OK {
+			t.Fatalf("expected healthy report.OK=true, got %+v", report)
+		}
+	})
+
+	t.Run("non-loopback HTTPS behind trusted proxy with HSTS passes", func(t *testing.T) {
+		t.Parallel()
+		_, client := newDomainTLSServer(t, "cloud.example.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+		}))
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+			"OUTPOST_TRUSTED_PROXIES":   "127.0.0.1",
+			"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = client
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusPass {
+			t.Fatalf("https_reachability = %+v, want pass", c)
+		}
+		if !report.OK {
+			t.Fatalf("expected healthy report.OK=true, got %+v", report)
+		}
+	})
+
+	t.Run("wrong OUTPOST_TRUSTED_PROXIES omits HSTS and warns in warn mode", func(t *testing.T) {
+		t.Parallel()
+		// Simulates a reverse proxy whose IP is not matched by OUTPOST_TRUSTED_PROXIES:
+		// TLS succeeds at the proxy, but Outpost omits Strict-Transport-Security.
+		_, client := newDomainTLSServer(t, "cloud.example.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+		}))
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+			"OUTPOST_TRUSTED_PROXIES":   "10.99.99.99",
+			"OUTPOST_HTTPS_ENFORCEMENT": "warn",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = client
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusWarning || !strings.Contains(c.Message, "Strict-Transport-Security") || !strings.Contains(c.Fix, "OUTPOST_TRUSTED_PROXIES") {
+			t.Fatalf("https_reachability = %+v, want warning naming HSTS and OUTPOST_TRUSTED_PROXIES", c)
+		}
+	})
+
+	t.Run("untrusted proxy sign_in_refused_reason fails in enforce mode", func(t *testing.T) {
+		t.Parallel()
+		_, client := newDomainTLSServer(t, "cloud.example.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1","sign_in_refused_reason":"untrusted_proxy"}`))
+		}))
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+			"OUTPOST_TRUSTED_PROXIES":   "10.99.99.99",
+			"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = client
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Message, "untrusted_proxy") || !strings.Contains(c.Fix, "OUTPOST_TRUSTED_PROXIES") {
+			t.Fatalf("https_reachability = %+v, want fail naming untrusted_proxy and OUTPOST_TRUSTED_PROXIES", c)
+		}
+		if report.OK {
+			t.Fatalf("expected report.OK=false on untrusted_proxy refusal")
+		}
+	})
+
+	t.Run("missing HSTS in enforce mode fails even without sign_in_refused_reason", func(t *testing.T) {
+		t.Parallel()
+		_, client := newDomainTLSServer(t, "cloud.example.test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+		}))
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":        "https://cloud.example.test",
+			"OUTPOST_TRUSTED_PROXIES":   "10.99.99.99",
+			"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = client
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Message, "Strict-Transport-Security") {
+			t.Fatalf("https_reachability = %+v, want fail naming Strict-Transport-Security", c)
+		}
+	})
+
+	t.Run("untrusted TLS certificate fails with TLS verification message", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":      srv.URL,
+			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+		})
+		opts.LiveCheck = true
+		// Empty RootCAs guarantees TLS verification fails against the self-signed test cert.
+		opts.PublicURLHTTPClient = &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()},
+			},
+		}
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Message, "TLS verification") {
+			t.Fatalf("https_reachability = %+v, want fail reporting TLS verification error", c)
+		}
+	})
+
+	t.Run("unexpected redirect fails", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://other.example.test/login", http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":      srv.URL,
+			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = srv.Client()
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Message, "redirect") {
+			t.Fatalf("https_reachability = %+v, want fail reporting unexpected redirect", c)
+		}
+	})
+
+	t.Run("loopback plain HTTP live server passes", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":      srv.URL,
+			"OUTPOST_TRUSTED_PROXIES": "",
+		})
+		opts.LiveCheck = true
+		opts.PublicURLHTTPClient = srv.Client()
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusPass || !strings.Contains(c.Message, "loopback HTTP") {
+			t.Fatalf("https_reachability = %+v, want pass for loopback HTTP", c)
+		}
+	})
+
+	t.Run("non-loopback plain HTTP live server warns in warn mode and fails in enforce mode", func(t *testing.T) {
+		t.Parallel()
+		var refused atomic.Bool
+		_, client := newDomainHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if refused.Load() {
+				_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1","sign_in_refused_reason":"public_url_not_https"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1","insecure_http_warning":true}`))
+		}))
+
+		fix := newHealthyFixture(t)
+		warnOpts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":        "http://192.0.2.10:8080",
+			"OUTPOST_TRUSTED_PROXIES":   "",
+			"OUTPOST_HTTPS_ENFORCEMENT": "warn",
+		})
+		warnOpts.LiveCheck = true
+		warnOpts.PublicURLHTTPClient = client
+
+		warnReport := doctor.Run(t.Context(), warnOpts)
+		wc := findCheck(t, warnReport, "https_reachability")
+		if wc.Status != doctor.StatusWarning || !strings.Contains(wc.Message, "next release will refuse") {
+			t.Fatalf("warn https_reachability = %+v, want warning mentioning next release refusal", wc)
+		}
+
+		refused.Store(true)
+		enforceOpts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":        "http://192.0.2.10:8080",
+			"OUTPOST_TRUSTED_PROXIES":   "",
+			"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+		})
+		enforceOpts.LiveCheck = true
+		enforceOpts.PublicURLHTTPClient = client
+
+		enforceReport := doctor.Run(t.Context(), enforceOpts)
+		ec := findCheck(t, enforceReport, "https_reachability")
+		if ec.Status != doctor.StatusFail || !strings.Contains(ec.Message, "public_url_not_https") || !strings.Contains(ec.Message, "limited start state") {
+			t.Fatalf("enforce https_reachability = %+v, want fail reporting public_url_not_https limited start state", ec)
+		}
+	})
+
+	t.Run("unreachable server fails with actionable fix", func(t *testing.T) {
+		t.Parallel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		fix := newHealthyFixture(t)
+		opts := fix.withEnv(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":      "https://" + closedAddr,
+			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+		})
+		opts.LiveCheck = true
+
+		report := doctor.Run(t.Context(), opts)
+		c := findCheck(t, report, "https_reachability")
+		if c.Status != doctor.StatusFail || !strings.Contains(c.Fix, "--live") {
+			t.Fatalf("https_reachability = %+v, want fail with fix mentioning --live", c)
+		}
+	})
 }
 
 func TestBackupFreshnessCheck(t *testing.T) {
