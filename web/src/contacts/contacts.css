@@ -299,13 +299,13 @@
   place-items: center;
   inline-size: 2.5rem;
   block-size: 2.5rem;
-  border: 1px solid var(--border-hairline);
-  border-radius: .625rem;
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--overlay-radius, .625rem);
   background: var(--bg-elevated);
   color: var(--text-primary);
   font-size: 1.125rem;
   font-weight: 650;
-  box-shadow: var(--shadow-overlay);
+  box-shadow: var(--overlay-shadow);
   pointer-events: none;
 }
 @media (width < 768px) {
@@ -332,11 +332,11 @@
   margin: auto;
   inline-size: min(44rem, calc(100% - 2rem));
   padding: 1rem;
-  border: 1px solid var(--border-hairline);
-  border-radius: .75rem;
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--overlay-radius, .75rem);
   background: var(--bg-elevated);
   color: var(--text-primary);
-  box-shadow: var(--shadow-overlay);
+  box-shadow: var(--overlay-shadow);
   overscroll-behavior: contain;
 }
 .contact-vcard-dialog::backdrop, .contact-bulk-dialog::backdrop, .contact-merge-dialog::backdrop {

@@ -1531,10 +1531,10 @@
     inset-inline-end: 0;
     z-index: 4;
     padding: 0.1rem 0.35rem;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.3125rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.3125rem);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
+    box-shadow: var(--overlay-shadow);
     font-size: 0.72rem;
     line-height: 1.25;
     color: var(--text-secondary);
@@ -1552,16 +1552,24 @@
     block-size: 0.5rem;
   }
 
-  :root[data-surface="hybrid"] .notes-editor-host .cm-note-wikilink-edit {
-    background: var(--bg-subtle);
-    box-shadow: none;
-  }
+  /* The floating edit button's tight look comes from the overlay properties (styles.css).
+     These keep a phone as it was until the phone look (#1002) replaces them. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    .notes-editor-host .cm-note-wikilink-edit {
+      box-shadow: var(--shadow-sheet);
+    }
 
-  :root[data-surface="flat"] .notes-editor-host .cm-note-wikilink-edit {
-    border-radius: 0;
-    background: var(--bg-canvas);
-    border-color: var(--border-strong);
-    box-shadow: none;
+    :root[data-surface="hybrid"] .notes-editor-host .cm-note-wikilink-edit {
+      background: var(--bg-subtle);
+      box-shadow: none;
+    }
+
+    :root[data-surface="flat"] .notes-editor-host .cm-note-wikilink-edit {
+      border-radius: 0;
+      background: var(--bg-canvas);
+      border-color: var(--border-strong);
+      box-shadow: none;
+    }
   }
 
   .notes-editor-host .cm-note-wikilink:is(:hover, :focus-within) .cm-note-wikilink-edit {
@@ -1785,11 +1793,11 @@
     margin: auto;
     padding: 0;
     inline-size: min(28rem, calc(100% - 2rem));
-    border-radius: 0.75rem;
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
   }
 
   dialog.notes-confirm-dialog:modal {
@@ -1835,11 +1843,20 @@
 
 /* Match the editor's floating controls to the shell theme in both color schemes. */
 .notes-editor-host .cm-editor .cm-tooltip {
-  border: 1px solid var(--border-strong);
-  border-radius: 0.5rem;
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--overlay-radius, 0.5rem);
   background: var(--bg-elevated);
   color: var(--text-primary);
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--overlay-shadow);
+}
+
+/* The tooltip's look comes from the overlay properties (styles.css).
+   This keeps a phone as it was until the phone look (#1002) replaces it. */
+@media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+  .notes-editor-host .cm-editor .cm-tooltip {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
 }
 
 .notes-editor-host .cm-editor .cm-tooltip-autocomplete ul {
