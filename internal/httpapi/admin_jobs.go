@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -159,6 +160,10 @@ type adminJobOutput struct {
 // carries older state than one already sent.
 var adminJobPublishMu sync.Mutex
 
+// adminJobPublishReadTimeout bounds the reads made while holding
+// adminJobPublishMu.
+const adminJobPublishReadTimeout = 5 * time.Second
+
 // PublishAdminJobUpdated publishes a redacted Instance-wide job update onto the
 // dedicated Admin SSE stream when at least one Admin client is connected.
 //
@@ -179,12 +184,19 @@ func PublishAdminJobUpdated(hub *adminstream.Hub, mgr *jobs.Manager, job jobs.Jo
 	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
-		current, err := mgr.GetJob(context.Background(), job.ID)
+		// Workers and requests wait here for their turn, so a stuck read
+		// must not hold them.
+		ctx, cancel := context.WithTimeout(context.Background(), adminJobPublishReadTimeout)
+		defer cancel()
+		current, err := mgr.GetJob(ctx, job.ID)
 		if err != nil {
+			if !errors.Is(err, jobs.ErrJobNotFound) {
+				slog.Default().Warn("admin job update not published: reading the job failed", "job_id", job.ID, "error", err)
+			}
 			return
 		}
 		job = current
-		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
+		if counts, err := mgr.QueueCounts(ctx); err == nil {
 			queues = adminQueueCountsFromJobs(counts)
 		}
 	}
@@ -205,7 +217,9 @@ func PublishAdminJobsCleared(hub *adminstream.Hub, mgr *jobs.Manager, sample job
 	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
-		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), adminJobPublishReadTimeout)
+		defer cancel()
+		if counts, err := mgr.QueueCounts(ctx); err == nil {
 			queues = adminQueueCountsFromJobs(counts)
 		}
 	}
