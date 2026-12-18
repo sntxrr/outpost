@@ -1296,7 +1296,7 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
   await expect(pinBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(drawer).not.toHaveAttribute('data-docked', 'true');
 
-  // Pin Workbench: docks on right edge, pushes #workspace-main left by 360px, keeps header full width, removes shadow.
+  // Pin Workbench: docks beside the work sheet, pushes #workspace-main left by 360px, keeps header full width.
   await pinBtn.click();
   await expect(pinBtn).toHaveAttribute('aria-pressed', 'true');
   await expect(drawer).toHaveAttribute('data-docked', 'true');
@@ -1311,9 +1311,16 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
   expect(Math.round(headerDocked.width)).toBe(Math.round(headerBefore.width));
   const dockedStyle = await drawer.evaluate((el) => {
     const cs = getComputedStyle(el);
-    return { boxShadow: cs.boxShadow, zIndex: cs.zIndex };
+    return {
+      borderLeftWidth: cs.borderLeftWidth,
+      borderTopLeftRadius: cs.borderTopLeftRadius,
+      boxShadow: cs.boxShadow,
+      zIndex: cs.zIndex,
+    };
   });
-  expect(dockedStyle.boxShadow).toBe('none');
+  expect(dockedStyle.borderLeftWidth).toBe('0px');
+  expect(dockedStyle.borderTopLeftRadius).toBe('10px');
+  expect(dockedStyle.boxShadow).not.toBe('none');
   expect(dockedStyle.zIndex).toBe('5');
 
   // Dragging left-edge resize handle updates both offsets and #workspace-main width live in lockstep.
@@ -1326,7 +1333,8 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
   await page.mouse.move(startX - 80, startY, { steps: 5 });
   await page.mouse.up();
 
-  await expect.poll(async () => Math.round((await drawer.boundingBox())!.width)).toBe(440);
+  await expect.poll(async () => Math.round(1440 - (await drawer.boundingBox())!.x)).toBe(440);
+  await expect.poll(async () => Math.round((await drawer.boundingBox())!.width)).toBe(440 - 12);
   await expect
     .poll(async () => Math.round((await page.locator('#workspace-main').boundingBox())!.width))
     .toBe(Math.round(mainBefore.width - 440));
@@ -1343,7 +1351,8 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
   await expect(drawer).toBeVisible();
   await expect(drawer).toHaveAttribute('data-docked', 'true');
   await expect(pinBtn).toHaveAttribute('aria-pressed', 'true');
-  await expect.poll(async () => Math.round((await drawer.boundingBox())!.width)).toBe(440);
+  await expect.poll(async () => Math.round(1440 - (await drawer.boundingBox())!.x)).toBe(440);
+  await expect.poll(async () => Math.round((await drawer.boundingBox())!.width)).toBe(440 - 12);
   await expect
     .poll(async () => Math.round((await page.locator('#workspace-main').boundingBox())!.width))
     .toBe(Math.round(mainBefore.width - 440));
@@ -1409,9 +1418,59 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
     .poll(async () => Math.round((await page.locator('#workspace-main').boundingBox())!.width))
     .toBe(Math.round(mainBefore.width));
 
-  // Verify docked drawer styling across all three Surface styles in both Light and Dark modes.
+  // Verify docked and floating drawer styling across all three Surface styles in both Light and Dark modes.
   await pinBtn.click();
   await expect(drawer).toHaveAttribute('data-docked', 'true');
+
+  const resolveTokens = () =>
+    page.evaluate(() => {
+      const probe = (css: string, read: (cs: CSSStyleDeclaration) => string) => {
+        const el = document.createElement('span');
+        el.style.cssText = css;
+        document.body.append(el);
+        const value = read(getComputedStyle(el));
+        el.remove();
+        return value;
+      };
+      return {
+        hairline: probe('border: 1px solid var(--border-hairline)', (cs) => cs.borderTopColor),
+        strong: probe('border: 1px solid var(--border-strong)', (cs) => cs.borderTopColor),
+        shadowSheet: probe('box-shadow: var(--shadow-sheet)', (cs) => cs.boxShadow),
+        shadowOverlay: probe('box-shadow: var(--shadow-overlay)', (cs) => cs.boxShadow),
+        bgCanvas: probe('background: var(--bg-canvas)', (cs) => cs.backgroundColor),
+        bgChrome: probe('background: var(--bg-chrome)', (cs) => cs.backgroundColor),
+        bgElevated: probe('background: var(--bg-elevated)', (cs) => cs.backgroundColor),
+        bgSidebar: probe('background: var(--bg-sidebar)', (cs) => cs.backgroundColor),
+      };
+    });
+
+  const readDrawerSurface = () =>
+    drawer.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const headerCs = getComputedStyle(el.querySelector('.workbench-header')!);
+      const rect = el.getBoundingClientRect();
+      return {
+        top: cs.top,
+        right: cs.right,
+        bottom: cs.bottom,
+        radius: [
+          cs.borderTopLeftRadius,
+          cs.borderTopRightRadius,
+          cs.borderBottomRightRadius,
+          cs.borderBottomLeftRadius,
+        ],
+        borderLeftWidth: cs.borderLeftWidth,
+        borderLeftStyle: cs.borderLeftStyle,
+        borderLeftColor: cs.borderLeftColor,
+        boxShadow: cs.boxShadow,
+        backgroundColor: cs.backgroundColor,
+        headerBackgroundColor: headerCs.backgroundColor,
+        zIndex: cs.zIndex,
+        x: Math.round(rect.x),
+        width: Math.round(rect.width),
+      };
+    });
+
   for (const mode of ['light', 'dark'] as const) {
     for (const surface of ['inset', 'hybrid', 'flat'] as const) {
       await setPreferences(context, origin, { mode, surface });
@@ -1420,24 +1479,88 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
       await expect(page.locator('html')).toHaveAttribute('data-surface', surface);
       await expect(drawer).toBeVisible();
       await expect(drawer).toHaveAttribute('data-docked', 'true');
-      const surfaceStyle = await drawer.evaluate((el) => {
-        const cs = getComputedStyle(el);
-        return {
-          boxShadow: cs.boxShadow,
-          borderLeftWidth: cs.borderLeftWidth,
-          borderLeftStyle: cs.borderLeftStyle,
-          zIndex: cs.zIndex,
-        };
-      });
-      expect(surfaceStyle).toEqual({
-        boxShadow: 'none',
-        borderLeftWidth: '1px',
-        borderLeftStyle: 'solid',
-        zIndex: '5',
-      });
+
+      const tokens = await resolveTokens();
+      expect(tokens.shadowOverlay, `${mode}/${surface} overlay vs sheet shadow`).not.toBe(tokens.shadowSheet);
+      expect(tokens.strong, `${mode}/${surface} strong vs hairline border`).not.toBe(tokens.hairline);
+
+      const docked = await readDrawerSurface();
+      if (surface === 'flat') {
+        expect(docked, `docked ${mode}/${surface}`).toEqual({
+          top: '56px',
+          right: '0px',
+          bottom: '0px',
+          radius: ['0px', '0px', '0px', '0px'],
+          borderLeftWidth: '1px',
+          borderLeftStyle: 'solid',
+          borderLeftColor: tokens.hairline,
+          boxShadow: 'none',
+          backgroundColor: tokens.bgCanvas,
+          headerBackgroundColor: tokens.bgChrome,
+          zIndex: '5',
+          x: 1000,
+          width: 440,
+        });
+      } else {
+        expect(docked, `docked ${mode}/${surface}`).toMatchObject({
+          top: '68px',
+          right: '12px',
+          bottom: '12px',
+          radius: ['10px', '10px', '10px', '10px'],
+          borderLeftWidth: '0px',
+          borderLeftStyle: 'none',
+          boxShadow: tokens.shadowSheet,
+          backgroundColor: tokens.bgCanvas,
+          headerBackgroundColor: tokens.bgSidebar,
+          zIndex: '5',
+          x: 1000,
+          width: 428,
+        });
+      }
       await expect
         .poll(async () => Math.round((await page.locator('#workspace-main').boundingBox())!.width))
         .toBe(Math.round(mainBefore.width - 440));
+
+      // Unpin to verify floating Workbench follows the shared overlay treatment (soft in inset/hybrid, tight in flat).
+      await pinBtn.click();
+      await expect(drawer).not.toHaveAttribute('data-docked', 'true');
+      const floating = await readDrawerSurface();
+      if (surface === 'flat') {
+        expect(floating, `floating ${mode}/${surface}`).toEqual({
+          top: '56px',
+          right: '0px',
+          bottom: '0px',
+          radius: ['4px', '0px', '0px', '4px'],
+          borderLeftWidth: '1px',
+          borderLeftStyle: 'solid',
+          borderLeftColor: tokens.strong,
+          boxShadow: tokens.shadowSheet,
+          backgroundColor: tokens.bgElevated,
+          headerBackgroundColor: tokens.bgChrome,
+          zIndex: '20',
+          x: 1000,
+          width: 440,
+        });
+      } else {
+        expect(floating, `floating ${mode}/${surface}`).toEqual({
+          top: '56px',
+          right: '0px',
+          bottom: '0px',
+          radius: ['12px', '0px', '0px', '12px'],
+          borderLeftWidth: '1px',
+          borderLeftStyle: 'solid',
+          borderLeftColor: tokens.hairline,
+          boxShadow: tokens.shadowOverlay,
+          backgroundColor: tokens.bgElevated,
+          headerBackgroundColor: tokens.bgChrome,
+          zIndex: '20',
+          x: 1000,
+          width: 440,
+        });
+      }
+
+      await pinBtn.click();
+      await expect(drawer).toHaveAttribute('data-docked', 'true');
     }
   }
 });
