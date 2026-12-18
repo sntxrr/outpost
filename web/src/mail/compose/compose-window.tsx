@@ -57,7 +57,7 @@ export function ComposeWindow({ userID, draftID }: { userID: string; draftID: st
     return <Standalone title={gone ? 'This draft is gone' : 'Could not open this draft'}>{gone ? 'It was sent or discarded.' : error.message}</Standalone>;
   }
   const waitingForIdentities = isNewSession && (accountsQuery.isPending || (accountsQuery.isSuccess && identitiesQuery.isPending));
-  if (!session || waitingForIdentities) return <Standalone title="Opening draft…" />;
+  if (!session || waitingForIdentities) return <Standalone title="Opening draft…" loading />;
 
   return (
     <ComposeSheet userID={userID} session={session} mode="window" isNewSession={isNewSession}
