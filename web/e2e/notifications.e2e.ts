@@ -56,6 +56,8 @@ test('keeps the Master Key banner inline, makes Insecure HTTP non-dismissible in
     await expect(adminGroup).toBeVisible();
     const httpItem = adminGroup.getByTestId('notification-insecure-http');
     await expect(httpItem).toContainText('Insecure HTTP');
+    await expect(httpItem).toContainText('next release');
+    await expect(httpItem).toContainText('OUTPOST_PUBLIC_URL');
     await expect(popover.getByRole('button', { name: 'Dismiss Insecure HTTP' })).toHaveCount(0);
     await expect(popover.getByRole('button', { name: 'Dismiss all' })).toHaveCount(0);
 

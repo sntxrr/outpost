@@ -204,9 +204,14 @@ describe('workspace notification builders', () => {
       id: 'admin:insecure-http',
       group: 'admin',
       tone: 'warn',
+      title: 'Insecure HTTP',
       destination: { to: '/admin/system' },
       dismissible: false,
     });
+    expect(items[0]!.detail).toContain('next release');
+    expect(items[0]!.detail).toContain('OUTPOST_PUBLIC_URL');
+    expect(items[0]!.detail).toContain('OUTPOST_TRUSTED_PROXIES');
+    expect(items[0]!.detail).toContain('OUTPOST_HTTPS_ENFORCEMENT=enforce');
     expect(isNotificationDismissible(items[0]!)).toBe(false);
   });
 

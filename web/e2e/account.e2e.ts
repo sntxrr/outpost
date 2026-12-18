@@ -171,7 +171,7 @@ test('/login requests no Workspace or Pillar chunks', async ({ page, context, or
     'Unauthenticated /login must not fetch Workspace, Pillar, Settings, Admin, or heavy vendor chunks',
   ).toEqual([]);
   expect(
-    assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips)-[^/]+\.css$/.test(path)),
+    assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|https-refusal|icon-button|key-chips)-[^/]+\.css$/.test(path)),
     'Unauthenticated /login must not fetch Pillar, Settings, or Admin stylesheets',
   ).toEqual([]);
 

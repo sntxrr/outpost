@@ -322,3 +322,204 @@ test.describe('HTTPS session cookie', () => {
     expect(cookiesAfterLogout.some((c) => c.name === 'outpost_session')).toBe(false);
   });
 });
+
+test.describe('HTTPS enforcement pre-form refusal pages', () => {
+  const httpsRequiredTest = test.extend({});
+  httpsRequiredTest.describe('https_required', () => {
+    httpsRequiredTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'https://outpost.example.test',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    httpsRequiredTest('renders https_required refusal with safe https_url CTA before any password input across all account routes and Surface styles', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as {
+        sign_in_refused_reason?: string;
+        https_url?: string;
+        insecure_http_warning: boolean;
+      };
+      expect(meta.sign_in_refused_reason).toBe('https_required');
+      expect(meta.https_url).toBe('https://outpost.example.test');
+      expect(meta.insecure_http_warning).toBe(false);
+
+      const routes: Array<{ path: string; expectedHref: string }> = [
+        { path: '/setup', expectedHref: 'https://outpost.example.test/setup?next=%2F' },
+        { path: '/login?next=%2Fmail', expectedHref: 'https://outpost.example.test/login?next=%2Fmail' },
+        { path: '/register', expectedHref: 'https://outpost.example.test/register?next=%2F' },
+        { path: '/invite#token=invTok123', expectedHref: 'https://outpost.example.test/invite#token=invTok123' },
+        { path: '/forgot-password', expectedHref: 'https://outpost.example.test/forgot-password?next=%2F' },
+        { path: '/reset/password#token=rstTok456', expectedHref: 'https://outpost.example.test/reset/password#token=rstTok456' },
+        { path: '/reset/totp#token=totpTok789', expectedHref: 'https://outpost.example.test/reset/totp#token=totpTok789' },
+      ];
+
+      await page.setViewportSize({ width: 1280, height: 800 });
+      for (const { path, expectedHref } of routes) {
+        await page.goto(path);
+        const refusal = page.getByTestId('https-refusal');
+        await expect(refusal, `refusal visible on ${path}`).toBeVisible();
+        await expect(refusal).toHaveAttribute('data-reason', 'https_required');
+        await expect(page.locator('input[type="password"]')).toHaveCount(0);
+        await expect(page.locator('form')).toHaveCount(0);
+        const cta = refusal.getByTestId('https-refusal-cta');
+        await expect(cta).toHaveAttribute('href', expectedHref);
+        await expect(cta).toHaveAttribute('referrerpolicy', 'no-referrer');
+        const urlBox = refusal.getByTestId('https-refusal-url');
+        await expect(urlBox).toContainText('https://outpost.example.test');
+        await expect(urlBox).not.toContainText('invTok123');
+        await expect(urlBox).not.toContainText('rstTok456');
+        await expect(urlBox).not.toContainText('totpTok789');
+      }
+
+      // Verify all three tablet/desktop Surface styles in Light and Dark modes plus phone look stay overflow-free.
+      await page.goto('/login');
+      const refusal = page.getByTestId('https-refusal');
+      await expect(refusal).toBeVisible();
+      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+        for (const mode of ['light', 'dark'] as const) {
+          await page.evaluate(
+            ([s, m]) => {
+              document.documentElement.dataset.surface = s;
+              document.documentElement.dataset.mode = m;
+            },
+            [surface, mode] as const,
+          );
+          await expect(refusal.getByTestId('https-refusal-cta')).toBeVisible();
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(overflow, `${surface}/${mode} overflow`).toBeLessThanOrEqual(0);
+        }
+      }
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(refusal.getByTestId('https-refusal-cta')).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    });
+  });
+
+  const untrustedProxyTest = test.extend({});
+  untrustedProxyTest.describe('untrusted_proxy', () => {
+    untrustedProxyTest.use({
+      httpsProxy: true,
+      ignoreHTTPSErrors: true,
+      extraEnv: {
+        OUTPOST_TRUSTED_PROXIES: '',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    untrustedProxyTest('renders untrusted_proxy refusal naming OUTPOST_TRUSTED_PROXIES with no https:// loop or password input', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as {
+        sign_in_refused_reason?: string;
+        https_url?: string;
+        insecure_http_warning: boolean;
+      };
+      expect(meta.sign_in_refused_reason).toBe('untrusted_proxy');
+      expect(meta.https_url).toBeUndefined();
+      expect(meta.insecure_http_warning).toBe(false);
+
+      for (const path of ['/setup', '/login', '/register', '/invite', '/forgot-password', '/reset/password', '/reset/totp']) {
+        await page.goto(path);
+        const refusal = page.getByTestId('https-refusal');
+        await expect(refusal, `untrusted_proxy refusal visible on ${path}`).toBeVisible();
+        await expect(refusal).toHaveAttribute('data-reason', 'untrusted_proxy');
+        await expect(refusal).toContainText('OUTPOST_TRUSTED_PROXIES');
+        await expect(page.locator('input[type="password"]')).toHaveCount(0);
+        await expect(page.locator('a[href^="https://"]')).toHaveCount(0);
+        await expect(refusal.getByTestId('https-refusal-cta')).toHaveCount(0);
+      }
+    });
+  });
+
+  const publicURLNotHTTPSTest = test.extend({});
+  publicURLNotHTTPSTest.describe('public_url_not_https', () => {
+    publicURLNotHTTPSTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'http://outpost.example.test',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    publicURLNotHTTPSTest('renders public_url_not_https refusal naming OUTPOST_PUBLIC_URL and suppresses insecure_http_warning', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as {
+        sign_in_refused_reason?: string;
+        https_url?: string;
+        insecure_http_warning: boolean;
+      };
+      expect(meta.sign_in_refused_reason).toBe('public_url_not_https');
+      expect(meta.https_url).toBeUndefined();
+      expect(meta.insecure_http_warning).toBe(false);
+
+      for (const path of ['/setup', '/login', '/register', '/forgot-password', '/reset/password']) {
+        await page.goto(path);
+        const refusal = page.getByTestId('https-refusal');
+        await expect(refusal, `public_url_not_https refusal visible on ${path}`).toBeVisible();
+        await expect(refusal).toHaveAttribute('data-reason', 'public_url_not_https');
+        await expect(refusal).toContainText('OUTPOST_PUBLIC_URL');
+        await expect(page.locator('input[type="password"]')).toHaveCount(0);
+        await expect(page.locator('a[href^="https://"]')).toHaveCount(0);
+      }
+    });
+  });
+
+  const warnModeTest = test.extend({});
+  warnModeTest.describe('Warn mode vs Enforce suppression', () => {
+    warnModeTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'http://outpost.example.test',
+      },
+    });
+
+    warnModeTest('allows sign-in in Warn mode and displays the reworded next-release banner and notification', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as { sign_in_refused_reason?: string; insecure_http_warning: boolean };
+      expect(meta.sign_in_refused_reason).toBeUndefined();
+      expect(meta.insecure_http_warning).toBe(true);
+
+      await post(context, origin, '/auth/setup', admin);
+      await page.goto('/admin/general');
+
+      const banner = page.getByTestId('insecure-http-notice');
+      await expect(banner).toBeVisible();
+      await expect(banner).toContainText('next release');
+      await expect(banner).toContainText('OUTPOST_PUBLIC_URL');
+      await expect(banner).toContainText('OUTPOST_TRUSTED_PROXIES');
+      await expect(banner).toContainText('OUTPOST_HTTPS_ENFORCEMENT=enforce');
+
+      await page.getByTestId('notification-bell').click();
+      const notif = page.getByTestId('notification-insecure-http');
+      await expect(notif).toBeVisible();
+      await expect(notif).toContainText('next release');
+      await expect(notif).toContainText('OUTPOST_PUBLIC_URL');
+    });
+  });
+
+  const enforceHTTPSAdminTest = test.extend({});
+  enforceHTTPSAdminTest.describe('Enforce mode on HTTPS suppresses Warn UI', () => {
+    enforceHTTPSAdminTest.use({
+      httpsProxy: true,
+      ignoreHTTPSErrors: true,
+      extraEnv: {
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    enforceHTTPSAdminTest('suppresses the Warn banner and notification when Enforce mode is active', async ({ page, context, origin }) => {
+      await post(context, origin, '/auth/setup', admin);
+      await page.goto('/admin/general');
+      await expect(page.getByTestId('admin-general')).toBeVisible();
+      await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
+      await expect(page.getByTestId('admin-https-proxy-warning')).toHaveCount(0);
+      await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
+    });
+  });
+});
