@@ -59,47 +59,40 @@ describe('judging a Surface manifest row', () => {
   // What Mail measures today: the frame changes at Flat, the container at Inset & Flat.
   const frame: LandmarkReadings = { inset: 'sheet', hybrid: 'sheet', flat: 'edge' };
   const container: LandmarkReadings = { inset: 'card', hybrid: 'hairline', flat: 'hairline' };
-  const row = (pending: { frame?: number; container?: number } = {}): SurfaceRow => ({
+  const row: SurfaceRow = {
     route: '/tasks',
-    frame: { selector: '.frame', pending: pending.frame },
-    container: { selector: '.column', pending: pending.container },
-  });
+    frame: { selector: '.frame' },
+    container: { selector: '.column' },
+  };
 
   it('passes a row whose container and frame each tell their two styles apart', () => {
-    expect(surfaceRowProblems(row(), { frame, container })).toEqual([]);
+    expect(surfaceRowProblems(row, { frame, container })).toEqual([]);
   });
 
   it('fails a container that looks the same in Inset & Cards and Inset & Flat', () => {
-    expect(surfaceRowProblems(row(), { frame, container: same })).toEqual([
+    expect(surfaceRowProblems(row, { frame, container: same })).toEqual([
       '/tasks: the container .column looks the same in Inset & Cards and Inset & Flat',
     ]);
   });
 
   it('fails a frame that looks the same in Inset & Flat and Flat Architectural', () => {
-    expect(surfaceRowProblems(row(), { frame: same, container })).toEqual([
+    expect(surfaceRowProblems(row, { frame: same, container })).toEqual([
       '/tasks: the frame .frame looks the same in Inset & Flat and Flat Architectural',
     ]);
   });
 
-  it('skips only the pending landmark', () => {
-    expect(surfaceRowProblems(row({ container: 1008 }), { frame, container: same })).toEqual([]);
-    expect(surfaceRowProblems(row({ container: 1008 }), { frame: same, container: same })).toEqual([
+  it('reports every pair that fails when neither landmark changes across styles', () => {
+    expect(surfaceRowProblems(row, { frame: same, container: same })).toEqual([
+      '/tasks: the container .column looks the same in Inset & Cards and Inset & Flat',
       '/tasks: the frame .frame looks the same in Inset & Flat and Flat Architectural',
       '/tasks: nothing differs between Inset & Cards and Flat Architectural',
-    ]);
-    expect(surfaceRowProblems(row({ frame: 1006, container: 1012 }), { frame: same, container: same })).toEqual([]);
-  });
-
-  it('asks for a pending marker to be removed once its landmark passes', () => {
-    expect(surfaceRowProblems(row({ container: 1008 }), { frame, container })).toEqual([
-      '/tasks: the container .column now differs between Inset & Cards and Inset & Flat, so remove its pending marker for #1008',
     ]);
   });
 
   it('fails a row whose Inset & Cards and Flat Architectural readings match', () => {
     const back: LandmarkReadings = { inset: 'card', hybrid: 'hairline', flat: 'card' };
     const frameBack: LandmarkReadings = { inset: 'edge', hybrid: 'sheet', flat: 'edge' };
-    expect(surfaceRowProblems(row(), { frame: frameBack, container: back })).toEqual([
+    expect(surfaceRowProblems(row, { frame: frameBack, container: back })).toEqual([
       '/tasks: nothing differs between Inset & Cards and Flat Architectural',
     ]);
   });
