@@ -32,7 +32,30 @@
   .section-layout-link-text small { @apply truncate text-xs font-normal; color: var(--text-muted); }
   .section-layout-chevron { display: none; color: var(--text-muted); }
   .section-layout-content { @apply grid min-w-0 content-start gap-4 p-4; }
+  @media (width >= 768px) {
+    .section-layout-content { @apply p-6; }
+  }
   .section-layout-back { display: none; }
+
+  /* The Surface style, on tablet and desktop. Inset & Cards leaves the content
+     on the chrome, where each group is a card. Inset & Flat puts it in a
+     rounded sheet inset from the chrome. Flat Architectural runs the sheet
+     edge to edge. Phones have one look and skip this. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .section-layout-content {
+      background: var(--bg-canvas);
+    }
+    :root[data-surface="hybrid"] .section-layout-content {
+      margin: 0.75rem;
+      border-radius: 0.625rem;
+      box-shadow: var(--shadow-sheet);
+    }
+  }
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+    :root[data-surface="hybrid"] .section-layout-content {
+      border: 1px solid CanvasText;
+    }
+  }
 
   /* Viewport-bound sections (such as Admin Logs) lock the workspace frame to
      100dvh so an inner scroll viewport owns vertical scrolling alone. */
