@@ -16,6 +16,7 @@
       border-color: var(--border-strong);
       box-shadow: var(--shadow-sheet);
     }
+    .emoji-shortcode-menu { border-color: var(--border-strong); }
     :root[data-surface="flat"] .emoji-shortcode-menu { box-shadow: var(--shadow-sheet); }
   }
 
@@ -280,7 +281,7 @@
     max-block-size: 15.5rem;
     overflow-y: auto;
     padding: 0.25rem;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--overlay-border);
     border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
     color: var(--text-primary);

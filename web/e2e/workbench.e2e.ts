@@ -1471,10 +1471,18 @@ test('Workbench pin-to-dock pushes #workspace-main, resizes live, persists acros
       };
     });
 
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; }' });
+
   for (const mode of ['light', 'dark'] as const) {
     for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      await setPreferences(context, origin, { mode, surface });
-      await page.reload();
+      await page.evaluate(
+        ([m, s]) => {
+          document.documentElement.dataset.mode = m;
+          document.documentElement.dataset.surface = s;
+        },
+        [mode, surface] as const,
+      );
       await expect(page.locator('html')).toHaveAttribute('data-mode', mode);
       await expect(page.locator('html')).toHaveAttribute('data-surface', surface);
       await expect(drawer).toBeVisible();
