@@ -330,7 +330,7 @@ func TestPlainHTTPSessionCookieFallback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ti := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+			ti := testutil.NewTestInstance(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
 				"OUTPOST_PUBLIC_URL": tc.publicURL,
 			}))
 			const password = "correct horse battery staple"

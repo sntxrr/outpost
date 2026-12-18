@@ -1076,7 +1076,7 @@ func TestMCPServerToolListChangedNotifications(t *testing.T) {
 		transport := &sdkmcp.StreamableClientTransport{
 			Endpoint: m.ti.URL + "/mcp",
 			HTTPClient: &http.Client{
-				Transport: bearerRoundTripper{token: bearer, host: publicHost},
+				Transport: bearerRoundTripper{base: m.ti.Client.Transport, token: bearer, host: publicHost},
 			},
 		}
 		cs, err := c.Connect(t.Context(), transport, &sdkmcp.ClientSessionOptions{

@@ -71,7 +71,7 @@ func TestOIDCModeAndExplicitBinding(t *testing.T) {
 	if resp.Header.Get("Location") != "/notes" {
 		t.Fatalf("OIDC resume location %q", resp.Header.Get("Location"))
 	}
-	oidcSession := findCookie(resp, auth.SessionCookieName)
+	oidcSession := findCookie(resp, sessionCookieName(ti))
 	if oidcSession == nil {
 		t.Fatal("OIDC callback did not issue a session")
 	}
@@ -279,7 +279,7 @@ func TestOIDCPoliciesAndOIDCOnlyStepUp(t *testing.T) {
 	ownerClaims["groups"] = []string{"members"}
 	resp, body = idp.finish(t, ti, idp.start(t, ti, oidcStart, nil), nil, ownerClaims)
 	assertAccountStatus(t, resp, body, http.StatusFound, "")
-	ownerSSO := findCookie(resp, auth.SessionCookieName)
+	ownerSSO := findCookie(resp, sessionCookieName(ti))
 	if !oidcProfile(t, ti, ownerSSO).IsAdmin {
 		t.Fatal("default group policy changed the existing Admin role")
 	}
@@ -297,7 +297,7 @@ func TestOIDCPoliciesAndOIDCOnlyStepUp(t *testing.T) {
 	operator := map[string]any{"sub": "operator", "email": "admin@other.example.test", "email_verified": true, "groups": []string{"members", "operators"}}
 	resp, body = idp.finish(t, ti, idp.start(t, ti, oidcStart, nil), nil, operator)
 	assertAccountStatus(t, resp, body, http.StatusFound, "")
-	memberSession := findCookie(resp, auth.SessionCookieName)
+	memberSession := findCookie(resp, sessionCookieName(ti))
 	member := oidcProfile(t, ti, memberSession)
 	if member.IsAdmin || member.Email != operator["email"] || member.ID == owner.ID {
 		t.Fatalf("unexpected JIT profile: %#v", member)
@@ -338,7 +338,7 @@ func TestOIDCPoliciesAndOIDCOnlyStepUp(t *testing.T) {
 	if resp.Header.Get("Location") != authorize {
 		t.Fatal("OIDC callback lost the OAuth authorize continuation")
 	}
-	oidcSession := findCookie(resp, auth.SessionCookieName)
+	oidcSession := findCookie(resp, sessionCookieName(ti))
 	if !oidcProfile(t, ti, oidcSession).IsAdmin {
 		t.Fatal("opt-in group sync did not grant Admin")
 	}
@@ -411,7 +411,7 @@ func TestOIDCPoliciesAndOIDCOnlyStepUp(t *testing.T) {
 	operator["groups"] = []string{"members"}
 	resp, body = idp.finish(t, ti, idp.start(t, ti, oidcStart, nil), nil, operator)
 	assertAccountStatus(t, resp, body, http.StatusFound, "")
-	if oidcProfile(t, ti, findCookie(resp, auth.SessionCookieName)).IsAdmin {
+	if oidcProfile(t, ti, findCookie(resp, sessionCookieName(ti))).IsAdmin {
 		t.Fatal("group sync did not demote the User when group membership changed")
 	}
 }
@@ -539,7 +539,7 @@ func TestOIDCButtonWaitsForAdminTestSignIn(t *testing.T) {
 	}
 	resp, body = idp.finish(t, ti, idp.start(t, ti, oidcStart, nil), nil, claims)
 	assertAccountStatus(t, resp, body, http.StatusFound, "")
-	if oidcProfile(t, ti, findCookie(resp, auth.SessionCookieName)).ID != owner.ID {
+	if oidcProfile(t, ti, findCookie(resp, sessionCookieName(ti))).ID != owner.ID {
 		t.Fatal("the test sign-in did not link the Admin's provider account")
 	}
 
