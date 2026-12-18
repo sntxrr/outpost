@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -153,14 +154,32 @@ type adminJobOutput struct {
 	Body         AdminJob
 }
 
+// adminJobPublishMu orders Admin job events. Each publish reads the stored job
+// and the queue counts and sends them while holding it, so an event never
+// carries older state than one already sent.
+var adminJobPublishMu sync.Mutex
+
 // PublishAdminJobUpdated publishes a redacted Instance-wide job update onto the
 // dedicated Admin SSE stream when at least one Admin client is connected.
+//
+// job is the state its caller saw when the job changed. Callers run on
+// different goroutines after their own commits, so a later change can be
+// published first: the enqueuing request wakes the workers before it gets
+// here, and a job that fails fast is announced as failed before the request
+// announces it as queued. Sending that stale queued state last would take the
+// job out of an Admin's Failed list. The event therefore carries the job as it
+// is stored now; job is used only when the row is gone.
 func PublishAdminJobUpdated(hub *adminstream.Hub, mgr *jobs.Manager, job jobs.Job) {
 	if hub == nil || hub.ActiveConnections() == 0 {
 		return
 	}
+	adminJobPublishMu.Lock()
+	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
+		if current, err := mgr.GetJob(context.Background(), job.ID); err == nil {
+			job = current
+		}
 		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
 			queues = adminQueueCountsFromJobs(counts)
 		}
@@ -178,6 +197,8 @@ func PublishAdminJobsCleared(hub *adminstream.Hub, mgr *jobs.Manager, sample job
 	if hub == nil || hub.ActiveConnections() == 0 || clearedCount <= 0 {
 		return
 	}
+	adminJobPublishMu.Lock()
+	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
 		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
