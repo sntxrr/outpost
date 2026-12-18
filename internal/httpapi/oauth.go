@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 )
 
 func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies) {
@@ -23,6 +24,9 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 
 	root.Get(auth.OAuthAuthorizePath, func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
+		if !enforceOAuthHTTPS(w, r, deps.Config) {
+			return
+		}
 		svc := routeAuthService(deps)
 		if svc == nil {
 			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
@@ -161,6 +165,9 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			WriteProblem(w, r, NewProblem(http.StatusNotFound, "not_found", "dynamic client registration is not available"))
 			return
 		}
+		if !enforceOAuthHTTPS(w, r, deps.Config) {
+			return
+		}
 		if !checkWellKnownOrigin(r, deps.Config) {
 			writeOAuthError(w, http.StatusForbidden, "access_denied")
 			return
@@ -228,6 +235,9 @@ func (e oauthRequestError) Error() string { return string(e) }
 func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS bool, handle func(context.Context, *auth.Service, url.Values) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
+		if !enforceOAuthHTTPS(w, r, deps.Config) {
+			return
+		}
 		svc := routeAuthService(deps)
 		if svc == nil {
 			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
@@ -342,6 +352,18 @@ func writeOAuthError(w http.ResponseWriter, status int, code string) {
 
 func writeOAuthErrorDescription(w http.ResponseWriter, status int, code, description string) {
 	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
+}
+
+func enforceOAuthHTTPS(w http.ResponseWriter, r *http.Request, cfgFn func() *config.Config) bool {
+	var cfg *config.Config
+	if cfgFn != nil {
+		cfg = cfgFn()
+	}
+	if !EvaluateHTTPSPolicy(r, cfg).Allowed {
+		writeOAuthErrorDescription(w, http.StatusForbidden, "invalid_request", "HTTPS is required")
+		return false
+	}
+	return true
 }
 
 func oauthRedirect(w http.ResponseWriter, r *http.Request, issuer, redirect, state, key, value string) {
