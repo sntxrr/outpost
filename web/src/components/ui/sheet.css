@@ -9,7 +9,7 @@
     inline-size: min(32rem, 100vw);
     max-block-size: none;
     block-size: 100dvh;
-    border-radius: 0.75rem 0 0 0.75rem;
+    border-radius: var(--overlay-radius, 0.75rem) 0 0 var(--overlay-radius, 0.75rem);
     border-inline-end: 0;
     transition: translate 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s;
   }
@@ -36,7 +36,7 @@
       block-size: auto;
       max-block-size: calc(100dvh - 2.5rem);
       border-radius: 0.75rem 0.75rem 0 0;
-      border-inline-end: 1px solid var(--border-hairline);
+      border-inline-end: 1px solid var(--overlay-border);
       border-block-end: 0;
     }
     .dialog.sheet[data-size="full"] { block-size: 100dvh; max-block-size: none; border-radius: 0; }

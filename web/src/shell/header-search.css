@@ -122,13 +122,14 @@
   }
 
   .header-search-popup {
-    @apply flex flex-col overflow-hidden rounded-lg;
+    @apply flex flex-col overflow-hidden;
+    border-radius: var(--overlay-radius, 0.5rem);
     inline-size: max(var(--anchor-width, 28rem), min(32rem, calc(100vw - 1rem)));
     max-inline-size: calc(100vw - 1rem);
     max-block-size: min(30rem, calc(var(--available-height, 30rem) - 0.75rem));
     background: var(--bg-elevated);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     color: var(--text-primary);
   }
 

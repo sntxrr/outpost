@@ -15,11 +15,11 @@
     flex-direction: column;
     inline-size: min(38rem, calc(100vw - 1.5rem));
     max-block-size: min(34rem, calc(100dvh - var(--workspace-header-size, 3.5rem) - 1.25rem));
-    border-radius: 0.75rem;
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     transition: opacity 0.14s ease, transform 0.14s ease;
   }
 

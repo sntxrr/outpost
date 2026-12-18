@@ -15,14 +15,15 @@
   }
   .popover-positioner { z-index: 25; }
   .popover {
-    @apply grid gap-2 rounded-lg p-3;
+    @apply grid gap-2 p-3;
+    border-radius: var(--overlay-radius, 0.5rem);
     inline-size: max-content;
     max-inline-size: min(22rem, calc(100vw - 1rem));
     max-block-size: var(--available-height);
     overflow-y: auto;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     transform-origin: var(--transform-origin);
     transition: opacity 0.15s, scale 0.15s;
   }
