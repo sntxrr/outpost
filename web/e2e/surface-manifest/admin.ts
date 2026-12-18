@@ -1,7 +1,6 @@
 import type { SurfaceRow } from './index';
 
-// The Admin frame looks the same in every Surface style until #1006.
-const frame = { selector: '[data-testid="admin-layout"] > .section-layout-content', pending: 1006 };
+const frame = { selector: '[data-testid="admin-layout"] > .section-layout-content' };
 const row = (route: string, selector: string, pending?: number, record?: Pick<SurfaceRow, 'seed' | 'ready'>): SurfaceRow => ({
   route, ...record, frame, container: { selector, pending },
 });
