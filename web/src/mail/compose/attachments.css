@@ -102,11 +102,11 @@
     flex-direction: column;
     gap: 0.25rem;
     max-inline-size: min(34rem, calc(100vw - 1rem));
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.5rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     overflow: visible;
   }
 
@@ -115,26 +115,20 @@
     pointer-events: none;
   }
 
-  /* Surface style adaptations (Inset & Cards, Inset & Flat, Flat Architectural). */
-  :root[data-surface="inset"] .compose-inline-image-bar {
-    border-radius: 0.5rem;
-    background: var(--bg-elevated);
-    border-color: var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
-  }
+  /* The bar's tight look comes from the overlay properties (styles.css).
+     These keep a phone as it was until the phone look (#1002) replaces them. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="hybrid"] .compose-inline-image-bar {
+      border-radius: 0.375rem;
+      box-shadow: var(--shadow-sheet);
+    }
 
-  :root[data-surface="hybrid"] .compose-inline-image-bar {
-    border-radius: 0.375rem;
-    background: var(--bg-elevated);
-    border-color: var(--border-hairline);
-    box-shadow: var(--shadow-sheet);
-  }
-
-  :root[data-surface="flat"] .compose-inline-image-bar {
-    border-radius: 0.25rem;
-    background: var(--bg-chrome);
-    border-color: var(--border-strong);
-    box-shadow: 0 4px 16px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.45));
+    :root[data-surface="flat"] .compose-inline-image-bar {
+      border-radius: 0.25rem;
+      background: var(--bg-chrome);
+      border-color: var(--border-strong);
+      box-shadow: 0 4px 16px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.45));
+    }
   }
 
   .compose-inline-image-bar-row {
