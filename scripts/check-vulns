@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Scans Go dependencies for reachable vulnerabilities in Outpost's production
-# binary and audits the web client's production dependencies. Runs both checks
-# before exiting non-zero if either fails. Run with `make check-vulns`.
+# binary and audits the web and mobile clients' production dependencies. Runs
+# all three checks before exiting non-zero if any fails. Run with `make check-vulns`.
 set -euo pipefail
 
 readonly govulncheck_version="v1.10.0"
@@ -11,8 +11,8 @@ usage() {
 Usage: scripts/check-vulns
 
 Scans Go dependencies with govulncheck (symbol reachability for ./cmd/outpost)
-and audits web client production dependencies with npm audit --omit=dev.
-Fails if either check reports a finding or errors out.
+and audits web and mobile production dependencies with npm audit --omit=dev.
+Fails if any check reports a finding or errors out.
 EOF
 }
 
@@ -41,6 +41,10 @@ cd -- "$root"
     echo "check-vulns: missing web/package-lock.json in $root" >&2
     exit 1
 }
+[[ -f mobile/package-lock.json ]] || {
+    echo "check-vulns: missing mobile/package-lock.json in $root" >&2
+    exit 1
+}
 
 go_status=0
 printf '==> Scanning Go dependencies (govulncheck %s, reachable symbols in ./cmd/outpost)\n' "$govulncheck_version"
@@ -53,8 +57,13 @@ web_status=0
 printf '==> Auditing web production dependencies (npm audit --omit=dev --package-lock-only)\n'
 npm --prefix web audit --omit=dev --package-lock-only || web_status=$?
 
-if ((go_status != 0 || web_status != 0)); then
-    printf 'check-vulns: failed (go exit %d, web exit %d)\n' "$go_status" "$web_status" >&2
+mobile_status=0
+printf '==> Auditing mobile production dependencies (npm audit --omit=dev --package-lock-only)\n'
+npm --prefix mobile audit --omit=dev --package-lock-only || mobile_status=$?
+
+if ((go_status != 0 || web_status != 0 || mobile_status != 0)); then
+    printf 'check-vulns: failed (go exit %d, web exit %d, mobile exit %d)\n' \
+        "$go_status" "$web_status" "$mobile_status" >&2
     exit 1
 fi
 
