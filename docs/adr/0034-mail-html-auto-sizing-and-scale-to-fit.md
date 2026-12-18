@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-# Sandboxed `allow-same-origin` HTML mail frames with single-scroll auto-sizing and scale-to-fit
+# Script-free sandboxed HTML mail with single-scroll auto-sizing and scale-to-fit
 
 HTML emails in Outpost render inside `<iframe srcdoc>` to isolate untrusted email markup and CSS from the Workspace shell ([ADR-0005](0005-multi-account-email-sync-caching-and-composer.md), [ADR-0015](0015-email-web-ui-mvp-feature-boundaries.md)). Previously, the frame used `sandbox="allow-popups allow-popups-to-escape-sandbox"` with neither `allow-same-origin` nor `allow-scripts`. Because the parent page could not read the frame's content dimensions and the frame could not run script to report them, single-message HTML views stretched the frame to fill remaining pane height below a permanently pinned header/notice block, and multi-message conversations capped each expanded frame to a fixed viewport fraction with nested vertical scrollbars. Reading an email wasted vertical space and fought native scrolling (the same constraint documented in [mox#113](https://github.com/mjl-/mox/issues/113)).
 
@@ -13,15 +13,31 @@ HTML emails in Outpost render inside `<iframe srcdoc>` to isolate untrusted emai
 - **Scale-to-fit wide emails with in-pane touch pinch-to-zoom.** When an HTML email's natural content width exceeds the available reading pane width, the frame scales down proportionally (`transform: scale(...)`, adjusting the wrapper's vertical height to the scaled height) so wide tables and newsletters fit with zero horizontal overflow anywhere in the pane or document. On touch devices, a custom in-pane pinch-to-zoom interaction zooms only the email body while keeping the `< Back` row and bottom action bar pinned at 1×.
 - **Explicit non-scrolling failure fallback.** If client-side measurement fails or detects likely clipping (e.g. inaccessible `contentDocument`, zero/non-finite measured height for non-empty HTML, or persistent internal overflow after stabilization), the reader still does not introduce a nested scrollbar; instead it shows a thin footer bar along the bottom edge of that email (`"This message may be cut off. View full message."`) that opens the sanitized HTML message in its own browser tab.
 
+### In the mobile apps
+
+The mobile apps ([ADR-0035](0035-mobile-apps-use-react-native-with-expo.md)) show HTML mail in `MailHtmlWebView`, a small native module around the platform web view (`WKWebView` on iOS, `android.webkit.WebView` on Android). There is no iframe and no parent page, so the same goals are met with native settings:
+
+- **JavaScript is off in the engine.** iOS sets `allowsContentJavaScript = false` and Android sets `javaScriptEnabled = false`. Mail is still sanitised on the server and still carries the `script-src 'none'` CSP, now as a `<meta>` tag.
+- **The web view has no cookies, storage or file access.** It loads the HTML as a string with no base URL into a non-persistent store. It never holds the User's sign-in.
+- **A native request filter stands in for `<iframe csp>`,** which WebKit does not support. A content rule list on iOS and `shouldInterceptRequest` on Android block every network request while remote images are blocked.
+- **Images are fetched by native code, not by the web view.** Inline `cid:` images are downloaded with the User's sign-in, checked against the raster image allowlist, and placed in the HTML as `data:` URLs. When the User loads remote images, the filter allows only the Instance's signed image proxy address (`/api/v1/mail/remote-image`), whose signature is the only credential. If an Admin has turned the proxy off, the filter allows images over the network and still blocks everything else.
+- **Only mail without remote images is kept for offline reading.** Signed proxy addresses expire after 24 hours, so mail with remote images loaded is fetched fresh each time.
+- **One scroll, scale to fit, pinch to zoom.** The native screen sizes the web view to the full height of the mail so the whole reading view scrolls as one. Wide mail is scaled down to fit. Pinch zooms only the mail body, and the header and action bar stay at normal size. On iOS the measuring runs in WebKit's isolated script world, which is allowed while page JavaScript is off. On Android it uses the web view's own content height and overview mode.
+- **Links never navigate inside the web view.** Taps are intercepted and checked against the sanitiser's scheme list. Web links open in the system browser, `mailto:` opens Outpost's composer, and `tel:` opens the dialler.
+- **The mail canvas stays light in Dark mode,** as on the web.
+- **The cut-off fallback opens a full-screen sheet** holding one scrolling, zoomable `MailHtmlWebView` under the same rules, since there is no browser tab to open.
+
 ## Considered Options
 
 - **Opaque `srcdoc` iframe (`no allow-same-origin`) + `allow-scripts` with a hash-pinned `postMessage` resize script**: Keeps an opaque null origin, but requires enabling `allow-scripts` in the iframe sandbox and widening CSP from `script-src 'none'` to `script-src 'sha256-...'`, injecting executable script into every sanitized email document. Keeping script execution disabled at both the sandbox and CSP layers is simpler and stronger.
 - **Inline Shadow DOM (no iframe)**: Gives native single-document layout and `Ctrl+F`, but removes the browser-enforced iframe sandbox and per-message CSP boundary (any sanitizer bypass executes in Outpost's authenticated origin) and requires rewriting `mailhtml` CSS scoping for `html`/`body` rules, `@media` queries, and dark-mode isolation.
 - **Horizontal scrolling inside wide email frames**: Preserves 1:1 typography on desktop split panes, but creates cramped sideways-scrolling boxes on narrow panes and phones instead of matching modern mail clients' shrink-to-fit reading flow.
+- **An Expo DOM component for mail in the mobile apps**: Reuses the web reader as it is, but an Expo DOM component needs JavaScript enabled, loads its bundle from `file://` with file access, and exposes a message bridge to every frame. That removes the layer this decision depends on.
 - **Native browser viewport pinch-to-zoom on phone**: Zero gesture code, but zooms the back row and bottom action bar alongside the email instead of matching native mobile mail apps where chrome stays anchored at 1×.
 
 ## Consequences
 
-- `allow-same-origin` means the frame shares Outpost's origin rather than an opaque null origin; security relies on `allow-scripts` remaining strictly absent, `script-src 'none'`, `form-action 'none'`, `base-uri 'none'`, `connect-src 'none'`, `object-src 'none'`, and server-side allowlist sanitization. Any future change that ever considers adding `allow-scripts` to this iframe would invalidate this model and is forbidden.
+- `allow-same-origin` means the frame shares Outpost's origin rather than an opaque null origin; security relies on `allow-scripts` remaining strictly absent, `script-src 'none'`, `form-action 'none'`, `base-uri 'none'`, `connect-src 'none'`, `object-src 'none'`, and server-side allowlist sanitization. Any future change that ever considers adding `allow-scripts` to this iframe would invalidate this model and is forbidden. The same holds for turning JavaScript on in the mobile `MailHtmlWebView`.
 - Height measurement runs entirely client-side with zero extra server requests and must guard against CSS feedback loops (such as `100vh`/`height: 100%` inside emails).
 - Real-world HTML email corpus browser tests (long newsletters, slow/lazy images, wide tables, short two-line emails) verify on desktop and phone viewports that the last line is reachable via single-pane scroll with zero cutoff and zero nested scrollbars.
+- The mobile reader has two platform implementations to keep matching, so everything except the web view itself (fetching, image inlining, CSP, the cut-off sheet, offline caching) stays in shared TypeScript. Android's sizing without JavaScript is the least proven part and is checked against real newsletters before the rest of the mobile reader is built.

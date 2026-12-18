@@ -105,4 +105,4 @@ Tasks live in their own App ([ADR-0028](0028-tasks-storage-api-and-realtime.md),
 - The server needs a lookup from an item to the tasks that link to it, keyed by Message-ID for emails and UID for events.
 - A following task's due dates come from the Calendar's own occurrence expansion, so Calendar and Tasks share that code, and event sync has to tell Tasks when an event moves or disappears.
 - The Calendar sidebar cleanup and the Birthdays change are built as part of the Tasks work, not as a separate fix.
-- Task reminders use the shipped Web Push setup ([ADR-0026](0026-web-push-notifications.md)) and deliver both in open tabs and when no tab is focused.
+- Task reminders use the shipped Web Push setup ([ADR-0026](0026-push-notifications.md)) and deliver both in open tabs and when no tab is focused.

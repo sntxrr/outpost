@@ -33,11 +33,11 @@ One of the six core areas of a Workspace: Email, Drive, Notes, Calendar, Contact
 _Avoid_: Pillar, tool, module
 
 **Navigation Rail**:
-The vertical bar on the left edge of the Workspace used to switch between Apps; can be collapsed to icons or pinned open with labels.
+The vertical bar on the left edge of the Workspace used to switch between Apps; can be collapsed to icons or pinned open with labels. Shown on desktop and on tablets; on phones the same Apps are switched from a bar along the bottom edge.
 _Avoid_: Left bar, app bar, nav bar
 
 **Workspace Header**:
-The persistent top bar across all Apps holding the unified search bar, Universal Create (`+ New`) menu, Workbench toggle (desktop), notification bell, and User menu (including the Light / Dark / System switcher).
+The persistent top bar across all Apps holding the **Unified Search** bar, Universal Create (`+ New`) menu, Workbench toggle (desktop and tablets), notification bell, and User menu (including the Light / Dark / System switcher).
 _Avoid_: Top bar, header bar
 
 **App Drawer**:
@@ -45,12 +45,16 @@ The collapsible sidebar on the left side of the active App (toggled with `Ctrl+[
 _Avoid_: Left sidebar, folder pane, pillar sidebar
 
 **Workbench**:
-The non-modal, resizable right-edge drawer toggled with `Ctrl+]` holding cross-App day-to-day tools: a mini calendar month view, a grouped Tasks list with account-synced filters, and the Scratchpad. Floats over the active App by default without shifting layout, with an optional Pin-to-Dock mode on wide monitors (`≥1440px`) that docks Workbench beside the active App and pushes it aside (distinct from docked Mail Compose). Desktop only.
+The non-modal, resizable right-edge drawer toggled with `Ctrl+]` holding cross-App day-to-day tools: a mini calendar month view, a grouped Tasks list with account-synced filters, and the Scratchpad. Floats over the active App by default without shifting layout, with an optional Pin-to-Dock mode on wide monitors (`≥1440px`) that docks Workbench beside the active App and pushes it aside (distinct from docked Mail Compose). Available on desktop and on tablets; never on phones.
 _Avoid_: Companion panel, productivity pane, right rail, sidecar, task drawer
 
 **Scratchpad**:
 The quick-capture Markdown pad available both inside Workbench and as a top-level entry in the Notes App Drawer. Stored privately on disk (`<data_dir>/scratchpads/<workspace_id>.md`) and mirrored in SQLite for backup/restore so it stays hidden from Drive and can never be accidentally deleted; edits stay live-synced across both views and across tabs, share the Notes Markdown formatting bar (collapsing secondary insert controls like `@` Item Links, tables, and horizontal rules into a compact Insert menu inside Workbench), and offer a one-click "Save as Note" action that promotes the Scratchpad into a new Note before clearing it.
 _Avoid_: Scratch notes, sticky note, quick note
+
+**Unified Search**:
+The one search that looks across every **App** in a **Workspace** at once and groups what it finds by App, opened from the **Workspace Header** (`Cmd/Ctrl+K` on desktop). Distinct from searching inside a single App, which shows only that App's results with its own filters. In the mobile apps it also works without a connection, over what is on the device.
+_Avoid_: Global search, command palette, universal search, spotlight
 
 **User Settings**:
 The single Workspace-wide screen for managing a User's preferences across all Apps, separate from Admin settings.
@@ -84,6 +88,10 @@ _Avoid_: Filter, Sieve rule, inbox script, auto-sorter
 A Mail-only filtered lens over active mail in Email's `Views` section — either a built-in view (**VIP**, **Invites**, **Notifications**, **Newsletters**, **Purchases**) or a view backed by a **Mail Rule**. Outpost-only (never synced as IMAP folders and separate from Workspace **Tag**s), leaving `Inbox` untouched unless a **Mail Rule** moves or archives matching mail.
 _Avoid_: Tag, label, smart folder, category, split inbox
 
+**Mail VIP**:
+A mark a **User** puts on a person so that mail from them shows in the built-in **VIP** **Mail View**. It belongs to the person, not to a message, and is set from their Contact or from a message they sent.
+_Avoid_: Favorite sender, starred contact, priority sender, important contact
+
 **Follow-up Reminder**:
 An opt-in reminder on a sent email that alerts the **User** if no reply arrives by a chosen time, while leaving the message in `Sent`. Separate from **Snooze**, which hides received conversations out of `Inbox`.
 _Avoid_: Sent snooze, boomerang, waiting-on snooze
@@ -103,6 +111,22 @@ _Avoid_: Integration, connector, OAuth link
 **Step-up Re-authentication**:
 A fresh credential verification required within the last 15 minutes on an active session before performing high-impact security or Admin mutations (such as changing a password, modifying TOTP MFA, creating an App Password or MCP Access Token, enabling MCP for a Workspace, approving an MCP Connection, or modifying Admin/OIDC settings).
 _Avoid_: Sudo mode, elevated session, fresh login
+
+**Mobile Pairing**:
+Signing the Outpost mobile app in by scanning a short-lived, single-use QR code that a **User** who is already signed in on the web shows from **User Settings**, after **Step-up Re-authentication**. The other way to sign the mobile app in is the ordinary sign-in page, with the same result.
+_Avoid_: Device linking, QR login, magic link, device code
+
+**App Lock**:
+An optional setting in the mobile app that asks for Face ID, a fingerprint or the device passcode before showing anything in Outpost after it has been out of view. Off by default. It hides the screens only: the device stays signed in and notifications still arrive.
+_Avoid_: Biometric login, PIN lock, screen lock, privacy lock
+
+**Available Offline**:
+A mark a **User** puts on a Drive file or folder in the mobile app so a copy is kept on that device and kept current, for opening without a connection. A marked folder covers everything inside it. Distinct from the automatic cache of things recently opened, which the device may clear at any time.
+_Avoid_: Pinned file, downloaded, synced folder, saved for offline, offline pin
+
+**Push Relay**:
+The service run by the Outpost project that passes notifications from an **Instance** to Apple's and Google's push services, so the mobile apps from the app stores can be woken. It is told only that something happened and an opaque ID, never what the notification says. An **Admin** chooses whether their Instance uses it.
+_Avoid_: Push server, push gateway, notification server, push proxy
 
 **Storage Backend**:
 The underlying plain-file storage location (local filesystem or S3-compatible bucket) backing Drive and Notes for an Instance or Workspace.
