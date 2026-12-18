@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -153,15 +155,48 @@ type adminJobOutput struct {
 	Body         AdminJob
 }
 
+// adminJobPublishMu orders Admin job events. Each publish reads the stored job
+// and the queue counts and sends them while holding it, so an event never
+// carries older state than one already sent.
+var adminJobPublishMu sync.Mutex
+
+// adminJobPublishReadTimeout bounds the reads made while holding
+// adminJobPublishMu.
+const adminJobPublishReadTimeout = 5 * time.Second
+
 // PublishAdminJobUpdated publishes a redacted Instance-wide job update onto the
 // dedicated Admin SSE stream when at least one Admin client is connected.
+//
+// job is the state its caller saw when the job changed. Callers run on
+// different goroutines after their own commits, so a later change can be
+// published first: the enqueuing request wakes the workers before it gets
+// here, and a job that fails fast is announced as failed before the request
+// announces it as queued. Sending that stale queued state last would take the
+// job out of an Admin's Failed list. The event therefore carries the job as it
+// is stored now. When the row is gone or cannot be read nothing is sent: a
+// deleted job has no place in a list, and a guess could be the stale state.
+// job is sent as given only when there is no manager to read from.
 func PublishAdminJobUpdated(hub *adminstream.Hub, mgr *jobs.Manager, job jobs.Job) {
 	if hub == nil || hub.ActiveConnections() == 0 {
 		return
 	}
+	adminJobPublishMu.Lock()
+	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
-		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
+		// Workers and requests wait here for their turn, so a stuck read
+		// must not hold them.
+		ctx, cancel := context.WithTimeout(context.Background(), adminJobPublishReadTimeout)
+		defer cancel()
+		current, err := mgr.GetJob(ctx, job.ID)
+		if err != nil {
+			if !errors.Is(err, jobs.ErrJobNotFound) {
+				slog.Default().Warn("admin job update not published: reading the job failed", "job_id", job.ID, "error", err)
+			}
+			return
+		}
+		job = current
+		if counts, err := mgr.QueueCounts(ctx); err == nil {
 			queues = adminQueueCountsFromJobs(counts)
 		}
 	}
@@ -178,9 +213,13 @@ func PublishAdminJobsCleared(hub *adminstream.Hub, mgr *jobs.Manager, sample job
 	if hub == nil || hub.ActiveConnections() == 0 || clearedCount <= 0 {
 		return
 	}
+	adminJobPublishMu.Lock()
+	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
-		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), adminJobPublishReadTimeout)
+		defer cancel()
+		if counts, err := mgr.QueueCounts(ctx); err == nil {
 			queues = adminQueueCountsFromJobs(counts)
 		}
 	}

@@ -57,9 +57,15 @@ function taskReminderPoll(page: Page) {
 }
 
 async function advanceToReminder(page: Page, milliseconds: number) {
+  // Only a poll that asked the server about the time after the jump counts.
+  // A poll that started before the jump (a focus or live-update refetch) can
+  // answer after it, and its window ends before the reminder is due.
+  const target = await page.evaluate(() => Date.now()) + milliseconds;
   let polled = false;
   const onResponse = (response: { url: () => string; ok: () => boolean }) => {
-    if (response.url().includes('/api/v1/tasks/reminders?') && response.ok()) {
+    const url = new URL(response.url());
+    if (!url.pathname.endsWith('/api/v1/tasks/reminders') || !response.ok()) return;
+    if (Date.parse(url.searchParams.get('through') ?? '') >= target) {
       polled = true;
     }
   };
