@@ -48,7 +48,8 @@ type oidcStartOutput struct {
 }
 
 func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminStepUpAPI huma.API, deps Dependencies) {
-	root.Get(auth.OIDCStartPath, func(w http.ResponseWriter, r *http.Request) {
+	httpsRoot := root.With(RequireHTTPSMiddleware(deps.Config))
+	httpsRoot.Get(auth.OIDCStartPath, func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
 		svc := routeAuthService(deps)
 		if svc == nil {
@@ -69,7 +70,7 @@ func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminSt
 		http.Redirect(w, r, start.URL, http.StatusFound)
 	})
 
-	root.Get(auth.OIDCCallbackPath, func(w http.ResponseWriter, r *http.Request) {
+	httpsRoot.Get(auth.OIDCCallbackPath, func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
 		svc := routeAuthService(deps)
 		if svc == nil {

@@ -92,38 +92,6 @@ type Router struct {
 	MCP     *mcp.Handler
 }
 
-// OAuthMeta advertises OAuth 2.0 Authorization Code + PKCE endpoints for clients.
-type OAuthMeta struct {
-	AuthorizationEndpoint string `json:"authorization_endpoint" doc:"OAuth 2.0 PKCE authorization endpoint."`
-	TokenEndpoint         string `json:"token_endpoint" doc:"OAuth 2.0 token exchange and refresh endpoint."`
-	RevocationEndpoint    string `json:"revocation_endpoint" doc:"OAuth 2.0 token revocation endpoint."`
-}
-
-// MetaResponseBody is the payload of unauthenticated GET /api/v1/meta.
-type MetaResponseBody struct {
-	InstanceName          string    `json:"instance_name" doc:"Human-readable display name of the Instance."`
-	ServerVersion         string    `json:"server_version" doc:"Running Outpost server version."`
-	APIVersion            string    `json:"api_version" doc:"Current major HTTP API version."`
-	MinClientAPIVersion   string    `json:"min_client_api_version" doc:"Minimum client API version supported by this Instance."`
-	Initialized           bool      `json:"initialized" doc:"True once initial Admin setup has been completed."`
-	LoginModes            []string  `json:"login_modes" doc:"Enabled login modes (built_in, oidc)."`
-	ForgotPasswordEnabled bool      `json:"forgot_password_enabled" doc:"True when signed-out Users can request a password reset email from /login."`
-	RegistrationMode      string    `json:"registration_mode" enum:"invite_only,open" doc:"Instance registration policy (invite_only or open)."`
-	OIDC                  OIDCMeta  `json:"oidc" doc:"External OIDC availability and public display metadata."`
-	OAuth                 OAuthMeta `json:"oauth" doc:"OAuth 2.0 PKCE discovery endpoints."`
-	InsecureHTTPWarning   bool      `json:"insecure_http_warning" doc:"True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host."`
-}
-
-type OIDCMeta struct {
-	Available     bool   `json:"available" doc:"True when the Instance has enabled and configured OIDC sign-in."`
-	DisplayName   string `json:"display_name,omitempty" doc:"Provider label displayed by the sign-in UI."`
-	StartEndpoint string `json:"start_endpoint,omitempty" doc:"Browser navigation endpoint to begin OIDC sign-in."`
-}
-
-type metaOutput struct {
-	Body MetaResponseBody
-}
-
 // JobResponseBody is the Workspace-scoped payload of GET /api/v1/jobs/{id}.
 type JobResponseBody struct {
 	ID          string          `json:"id" doc:"Type-prefixed UUIDv7 job identifier (job_...)."`
@@ -209,6 +177,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		}
 		return nil
 	}))
+	root.Use(httpsRequestContextMiddleware(deps.Config))
 	root.Use(HSTSMiddleware(deps.Config))
 	root.Use(recoverMiddleware(deps.Logger))
 	root.Use(dav.Middleware(deps.DAV))
@@ -275,60 +244,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 
 	api := humachi.New(root, humaCfg)
 
-	huma.Register(api, huma.Operation{
-		OperationID: "getMeta",
-		Method:      http.MethodGet,
-		Path:        "/api/v1/meta",
-		Summary:     "Discover Instance metadata and capabilities",
-		Description: "Returns unauthenticated Instance version, display name, login modes, OAuth 2.0 PKCE endpoints, and insecure HTTP warning state.",
-		Tags:        []string{"Discovery"},
-	}, func(ctx context.Context, _ *struct{}) (*metaOutput, error) {
-		cur := deps.Config()
-		baseURL := canonicalPublicURL(cur)
-		initialized := false
-		if deps.IsInitialized != nil {
-			initialized = deps.IsInitialized(ctx)
-		}
-		instanceName := "Outpost"
-		insecureWarn := false
-		loginModes := []string{"built_in"}
-		registrationMode := "invite_only"
-		if cur != nil {
-			instanceName = cur.InstanceName
-			insecureWarn = cur.IsNonLoopbackHTTP()
-			loginModes = cur.EnabledLoginModes()
-			if !initialized && cur.OIDCEnabled() {
-				// External sign-in starts only after first-run setup.
-				loginModes = loginModes[:len(loginModes)-1]
-			}
-			registrationMode = cur.AuthRegistrationMode
-		}
-		oidcMeta := OIDCMeta{}
-		if initialized && cur != nil && cur.OIDCEnabled() {
-			oidcMeta = OIDCMeta{Available: true, DisplayName: cur.OIDC.DisplayName, StartEndpoint: baseURL + auth.OIDCStartPath}
-		}
-		forgotPasswordEnabled := initialized && cur != nil && cur.BuiltInLoginEnabled() &&
-			deps.Mailer != nil && deps.Mailer() != nil && deps.Mailer().Configured()
-		return &metaOutput{
-			Body: MetaResponseBody{
-				InstanceName:          instanceName,
-				ServerVersion:         version.ServerVersion,
-				APIVersion:            version.APIVersion,
-				MinClientAPIVersion:   version.MinClientAPIVersion,
-				Initialized:           initialized,
-				LoginModes:            loginModes,
-				ForgotPasswordEnabled: forgotPasswordEnabled,
-				OIDC:                  oidcMeta,
-				RegistrationMode:      registrationMode,
-				OAuth: OAuthMeta{
-					AuthorizationEndpoint: baseURL + auth.OAuthAuthorizePath,
-					TokenEndpoint:         baseURL + auth.OAuthTokenPath,
-					RevocationEndpoint:    baseURL + auth.OAuthRevokePath,
-				},
-				InsecureHTTPWarning: insecureWarn,
-			},
-		}, nil
-	})
+	registerMetaRoute(api, deps)
 
 	authedAPI := huma.NewGroup(api)
 	authedAPI.UseMiddleware(humaAuthMiddleware(api, deps.Authenticator, deps.Config))

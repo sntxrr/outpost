@@ -4581,7 +4581,7 @@ export interface paths {
         };
         /**
          * Discover Instance metadata and capabilities
-         * @description Returns unauthenticated Instance version, display name, login modes, OAuth 2.0 PKCE endpoints, and insecure HTTP warning state.
+         * @description Returns unauthenticated Instance version, display name, login modes, OAuth 2.0 PKCE endpoints, insecure HTTP warning state, and request-scoped HTTPS refusal signals.
          */
         get: operations["getMeta"];
         put?: never;
@@ -6809,6 +6809,8 @@ export interface components {
         };
         AdminSettingsOutputBody: {
             etag: string;
+            /** @description General Instance HTTPS and reverse-proxy trust diagnostic, independent of MCP settings. */
+            https_proxy_diagnostic?: components["schemas"]["HTTPSProxyDiagnostic"];
             settings: components["schemas"]["GeneralSetting"][] | null;
         };
         AdminStorageUsage: {
@@ -8630,6 +8632,37 @@ export interface components {
              */
             member_count?: number;
             name: string;
+        };
+        HTTPSProxyDiagnostic: {
+            /** @description True when direct TLS certificate and key files are configured. */
+            direct_tls: boolean;
+            /**
+             * @description Effective OUTPOST_HTTPS_ENFORCEMENT policy (warn or enforce).
+             * @enum {string}
+             */
+            enforcement: "warn" | "enforce";
+            /** @description Actionable configuration fix naming OUTPOST_TRUSTED_PROXIES or OUTPOST_PUBLIC_URL. */
+            fix?: string;
+            /** @description Plain-English explanation of the detected HTTPS or reverse-proxy issue. */
+            message?: string;
+            /** @description Canonical configured OUTPOST_PUBLIC_URL. */
+            public_url: string;
+            /** @description True when the current request arrived over verified HTTPS (direct TLS or trusted proxy). */
+            request_secure: boolean;
+            /**
+             * @description Overall HTTPS and reverse-proxy status (ok, untrusted_proxy, or insecure_http).
+             * @enum {string}
+             */
+            status: "ok" | "untrusted_proxy" | "insecure_http";
+            /**
+             * Format: int64
+             * @description Number of configured OUTPOST_TRUSTED_PROXIES IP/CIDR entries.
+             */
+            trusted_proxies_count: number;
+            /** @description True when an untrusted reverse proxy is detected via request headers or missing OUTPOST_TRUSTED_PROXIES on an https:// public URL without direct TLS. */
+            untrusted_proxy_detected: boolean;
+            /** @description True when Outpost detects an untrusted reverse proxy or non-loopback plain HTTP configuration. */
+            warning: boolean;
         };
         Heading: {
             /** Format: int64 */
@@ -10912,9 +10945,11 @@ export interface components {
             api_version: string;
             /** @description True when signed-out Users can request a password reset email from /login. */
             forgot_password_enabled: boolean;
+            /** @description Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP. */
+            https_url?: string;
             /** @description True once initial Admin setup has been completed. */
             initialized: boolean;
-            /** @description True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host. */
+            /** @description True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host in Warn mode; always false when HTTPS enforcement is active. */
             insecure_http_warning: boolean;
             /** @description Human-readable display name of the Instance. */
             instance_name: string;
@@ -10933,6 +10968,11 @@ export interface components {
             registration_mode: "invite_only" | "open";
             /** @description Running Outpost server version. */
             server_version: string;
+            /**
+             * @description Request-scoped reason sign-in and authenticated requests are refused under HTTPS enforcement; omitted when allowed.
+             * @enum {string}
+             */
+            sign_in_refused_reason?: "https_required" | "untrusted_proxy" | "public_url_not_https";
         };
         Metadata: {
             aliases: string[] | null;
@@ -42968,6 +43008,7 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {

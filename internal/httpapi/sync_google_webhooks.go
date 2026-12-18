@@ -23,6 +23,9 @@ const (
 // no content Outpost uses: the body is never read, and a verified
 // notification only makes the account due for its normal incremental sync.
 // The Workspace always comes from the stored channel, never the request.
+//
+// Explicitly exempt from Enforce-mode HTTPS refusal: Google webhook deliveries
+// are authenticated via stored channel tokens rather than User credentials.
 func registerGoogleWebhooks(root chi.Router, deps Dependencies) {
 	limiter := auth.NewLoginRateLimiter(deps.Clock, auth.RateLimitConfig{
 		MaxUserAttempts: googleWebhookFailures, MaxIPAttempts: googleWebhookFailures, Window: googleWebhookWindow,

@@ -1166,6 +1166,10 @@
           "etag": {
             "type": "string"
           },
+          "https_proxy_diagnostic": {
+            "$ref": "#/components/schemas/HTTPSProxyDiagnostic",
+            "description": "General Instance HTTPS and reverse-proxy trust diagnostic, independent of MCP settings."
+          },
           "settings": {
             "items": {
               "$ref": "#/components/schemas/GeneralSetting"
@@ -6631,6 +6635,73 @@
           "address_book_id",
           "name",
           "etag"
+        ],
+        "type": "object"
+      },
+      "HTTPSProxyDiagnostic": {
+        "additionalProperties": false,
+        "properties": {
+          "direct_tls": {
+            "description": "True when direct TLS certificate and key files are configured.",
+            "type": "boolean"
+          },
+          "enforcement": {
+            "description": "Effective OUTPOST_HTTPS_ENFORCEMENT policy (warn or enforce).",
+            "enum": [
+              "warn",
+              "enforce"
+            ],
+            "type": "string"
+          },
+          "fix": {
+            "description": "Actionable configuration fix naming OUTPOST_TRUSTED_PROXIES or OUTPOST_PUBLIC_URL.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Plain-English explanation of the detected HTTPS or reverse-proxy issue.",
+            "type": "string"
+          },
+          "public_url": {
+            "description": "Canonical configured OUTPOST_PUBLIC_URL.",
+            "type": "string"
+          },
+          "request_secure": {
+            "description": "True when the current request arrived over verified HTTPS (direct TLS or trusted proxy).",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Overall HTTPS and reverse-proxy status (ok, untrusted_proxy, or insecure_http).",
+            "enum": [
+              "ok",
+              "untrusted_proxy",
+              "insecure_http"
+            ],
+            "type": "string"
+          },
+          "trusted_proxies_count": {
+            "description": "Number of configured OUTPOST_TRUSTED_PROXIES IP/CIDR entries.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "untrusted_proxy_detected": {
+            "description": "True when an untrusted reverse proxy is detected via request headers or missing OUTPOST_TRUSTED_PROXIES on an https:// public URL without direct TLS.",
+            "type": "boolean"
+          },
+          "warning": {
+            "description": "True when Outpost detects an untrusted reverse proxy or non-loopback plain HTTP configuration.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "warning",
+          "enforcement",
+          "public_url",
+          "direct_tls",
+          "trusted_proxies_count",
+          "untrusted_proxy_detected",
+          "request_secure"
         ],
         "type": "object"
       },
@@ -13103,12 +13174,16 @@
             "description": "True when signed-out Users can request a password reset email from /login.",
             "type": "boolean"
           },
+          "https_url": {
+            "description": "Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP.",
+            "type": "string"
+          },
           "initialized": {
             "description": "True once initial Admin setup has been completed.",
             "type": "boolean"
           },
           "insecure_http_warning": {
-            "description": "True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host.",
+            "description": "True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host in Warn mode; always false when HTTPS enforcement is active.",
             "type": "boolean"
           },
           "instance_name": {
@@ -13147,6 +13222,15 @@
           },
           "server_version": {
             "description": "Running Outpost server version.",
+            "type": "string"
+          },
+          "sign_in_refused_reason": {
+            "description": "Request-scoped reason sign-in and authenticated requests are refused under HTTPS enforcement; omitted when allowed.",
+            "enum": [
+              "https_required",
+              "untrusted_proxy",
+              "public_url_not_https"
+            ],
             "type": "string"
           }
         },
@@ -64879,7 +64963,7 @@
     },
     "/api/v1/meta": {
       "get": {
-        "description": "Returns unauthenticated Instance version, display name, login modes, OAuth 2.0 PKCE endpoints, and insecure HTTP warning state.",
+        "description": "Returns unauthenticated Instance version, display name, login modes, OAuth 2.0 PKCE endpoints, insecure HTTP warning state, and request-scoped HTTPS refusal signals.",
         "operationId": "getMeta",
         "responses": {
           "200": {
@@ -64890,7 +64974,14 @@
                 }
               }
             },
-            "description": "OK"
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "content": {
