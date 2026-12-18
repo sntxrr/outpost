@@ -3,6 +3,7 @@
 package app_test
 
 import (
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,8 +26,6 @@ type vdirsyncer struct {
 func newVdirsyncer(t *testing.T, f isolationFixture, storage, ext string) vdirsyncer {
 	t.Helper()
 	setup := readDAVSetup(t, f.ti, f.aliceCookie)
-	// The setup URL names the configured public address; the test instance
-	// listens elsewhere, so keep only its path.
 	server, err := url.Parse(setup.ServerURL)
 	if err != nil {
 		t.Fatal(err)
@@ -34,6 +33,15 @@ func newVdirsyncer(t *testing.T, f isolationFixture, storage, ext string) vdirsy
 	password, _ := f.createAppPassword(t, f.aliceCookie, "vdirsyncer", "")
 	dir := t.TempDir()
 	v := vdirsyncer{config: filepath.Join(dir, "config"), files: filepath.Join(dir, "files")}
+	verifyLine := ""
+	if cert := f.ti.Server.Certificate(); cert != nil {
+		certPath := filepath.Join(dir, "server.pem")
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+		if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		verifyLine = fmt.Sprintf("verify = %q\n", certPath)
+	}
 	config := fmt.Sprintf(`[general]
 status_path = %q
 
@@ -49,12 +57,12 @@ type = %q
 url = %q
 username = %q
 password = %q
-
+%s
 [storage files]
 type = "filesystem"
 path = %q
 fileext = %q
-`, filepath.Join(dir, "status")+"/", storage, f.ti.URL+server.Path, setup.Username, password.Password, v.files+"/", ext)
+`, filepath.Join(dir, "status")+"/", storage, f.ti.URL+server.Path, setup.Username, password.Password, verifyLine, v.files+"/", ext)
 	if err := os.WriteFile(v.config, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -25,7 +25,7 @@ func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
 	cli := newTestCLI(t)
 	dataDir := cli.DataDir
 	dbtest.SeedMigratedDB(t, dataDir)
-	env := map[string]string{"OUTPOST_DATA_DIR": dataDir, "OUTPOST_PUBLIC_URL": "http://127.0.0.1:8080"}
+	env := map[string]string{"OUTPOST_DATA_DIR": dataDir, "OUTPOST_PUBLIC_URL": "https://127.0.0.1:8080"}
 	fastArgon := app.TestArgon2Params()
 	newInstance := func() *app.Instance {
 		t.Helper()
@@ -51,13 +51,14 @@ func TestResetUnreadableRecoversLoginAfterMasterKeyLoss(t *testing.T) {
 	}
 	create := func(inst *app.Instance, token, path, payload, key string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+		req := httptest.NewRequest(http.MethodPost, env["OUTPOST_PUBLIC_URL"]+path, strings.NewReader(payload))
 		req.Header.Set("Origin", env["OUTPOST_PUBLIC_URL"])
 		req.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			req.Header.Set("Idempotency-Key", key)
 		}
-		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+		cookieName := auth.SessionCookieNameForHTTPS(inst.Config().IsHTTPS())
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: token})
 		res := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(res, req)
 		return res

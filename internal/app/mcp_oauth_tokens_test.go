@@ -903,7 +903,7 @@ func TestMCPOAuthHTTPSEnforcementAndSharedIPRateLimiter(t *testing.T) {
 	// - Direct TLS (r.TLS != nil) succeeds with 200
 	t.Run("direct_tls_and_untrusted_proxy_rejection", func(t *testing.T) {
 		t.Parallel()
-		f := newSingleUserFixture(t, testutil.WithEnv(map[string]string{
+		f := newSingleUserFixture(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
 			"OUTPOST_PUBLIC_URL": "https://outpost.example.com/",
 		}))
 		const pub = "https://outpost.example.com"
@@ -995,7 +995,7 @@ func TestMCPOAuthHTTPSEnforcementAndSharedIPRateLimiter(t *testing.T) {
 	// Subtest 2: Trusted proxy X-Forwarded-Proto: https allowed vs http rejected, plus shared 30/5m IP limiter.
 	t.Run("trusted_proxy_https_and_shared_ip_rate_limiter", func(t *testing.T) {
 		t.Parallel()
-		f := newSingleUserFixture(t, testutil.WithEnv(map[string]string{
+		f := newSingleUserFixture(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
 			"OUTPOST_PUBLIC_URL":      "https://outpost.example.com",
 			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1/32,::1/128",
 		}))
@@ -1091,7 +1091,7 @@ func TestMCPOAuthHTTPSEnforcementAndSharedIPRateLimiter(t *testing.T) {
 	// Subtest 3: Non-loopback http:// PublicURL rejects plain HTTP MCP token exchanges.
 	t.Run("non_loopback_http_public_url_rejected", func(t *testing.T) {
 		t.Parallel()
-		f := newSingleUserFixture(t, testutil.WithEnv(map[string]string{
+		f := newSingleUserFixture(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
 			"OUTPOST_PUBLIC_URL": "http://outpost.example.com",
 		}))
 		const pub = "http://outpost.example.com"

@@ -197,7 +197,7 @@ func TestPureGoBinaryBuildOpenAPIDumpAndServeShutdown(t *testing.T) {
 	)
 	bootCmd.Env = append(os.Environ(),
 		"OUTPOST_DATA_DIR="+bootDir,
-		"OUTPOST_PUBLIC_URL=http://127.0.0.1:8080",
+		"OUTPOST_PUBLIC_URL=https://127.0.0.1:8080",
 	)
 	bootOut, err := bootCmd.CombinedOutput()
 	if err != nil {
@@ -218,7 +218,7 @@ func TestPureGoBinaryBuildOpenAPIDumpAndServeShutdown(t *testing.T) {
 	)
 	bootCmd2.Env = append(os.Environ(),
 		"OUTPOST_DATA_DIR="+bootDir,
-		"OUTPOST_PUBLIC_URL=http://127.0.0.1:8080",
+		"OUTPOST_PUBLIC_URL=https://127.0.0.1:8080",
 	)
 	if out2, err := bootCmd2.CombinedOutput(); err == nil {
 		t.Fatalf("expected second outpost bootstrap to fail, succeeded with: %s", string(out2))

@@ -572,7 +572,7 @@ func (f isolationFixture) loginAlice(t *testing.T) (*http.Cookie, string) {
 	result := decodeIsolation[struct {
 		Session httpapi.SessionResponse `json:"session"`
 	}](t, body)
-	cookie := findCookie(resp, auth.SessionCookieName)
+	cookie := findCookie(resp, apiclient.SessionCookieName(f.ti))
 	if cookie == nil || result.Session.ID == "" {
 		t.Fatal("login did not issue a test session")
 	}

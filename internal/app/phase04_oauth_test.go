@@ -431,7 +431,7 @@ func TestOAuthAuthorizationResumesAfterPasswordAndTOTP(t *testing.T) {
 	if err := json.Unmarshal(body, &login); err != nil || login.RedirectTo != next {
 		t.Fatal("TOTP login did not return the original OAuth authorization request")
 	}
-	session = findCookie(resp, auth.SessionCookieName)
+	session = findCookie(resp, sessionCookieName(ti))
 	if session == nil {
 		t.Fatal("TOTP login did not issue a session")
 	}

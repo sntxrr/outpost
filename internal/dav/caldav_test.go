@@ -251,10 +251,13 @@ func TestCalDAVObjectRoundTripHTTP(t *testing.T) {
 	if doc := apiclient.Decode[httpapi.CalendarEventDocument](t, jsonBody); !doc.Recurring || doc.ETag != seriesETag || doc.ICalendar != series || doc.Start != "2027-03-14T08:30:00Z" {
 		t.Fatalf("DAV replacement did not update the series and projection: %s", jsonBody)
 	}
+	publicURL := f.TI.Instance.Config().PublicURL
 	if err := f.TI.Instance.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f.TI = testutil.NewTestInstance(t, testutil.WithDataDir(dir))
+	f.TI = testutil.NewTestInstance(t, testutil.WithDataDir(dir), testutil.WithEnv(map[string]string{
+		"OUTPOST_PUBLIC_URL": publicURL,
+	}))
 	if after := readDAVSetup(t, f.TI, f.AliceCookie); after != setup {
 		t.Fatalf("DAV setup changed across restart: %+v", after)
 	}

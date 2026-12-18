@@ -1102,7 +1102,7 @@ func TestAdminSystemOverviewLastScheduledBackup(t *testing.T) {
 		"password":     isolationPassword,
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	adminCookie := requireAuditSessionCookie(t, resp)
+	adminCookie := requireAuditSessionCookie(t, ti, resp)
 
 	// 1. Before any scheduled backup has run, last_scheduled_backup is omitted.
 	resp, body = doJSONReq(t, ti, http.MethodGet, adminSystemOverviewPath, nil, adminCookie, nil)
@@ -1201,7 +1201,7 @@ func TestAdminSystemOverviewLastScheduledBackup(t *testing.T) {
 		"password":     isolationPassword,
 	}, nil, sameOriginHeaders(disabled))
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	disabledCookie := requireAuditSessionCookie(t, resp)
+	disabledCookie := requireAuditSessionCookie(t, disabled, resp)
 
 	now := disabled.Clock.Now().UTC()
 	if err := disabled.DB.WriteTx(t.Context(), func(txCtx context.Context, q *sqlcgen.Queries) error {
