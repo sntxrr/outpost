@@ -148,15 +148,15 @@ A named set of contacts scoped to a single Address Book, stored natively as a se
 _Avoid_: Label, tag, distribution list
 
 **Board**:
-A User's single Workspace-wide Kanban workspace in the Tasks App, organized into Columns and viewable as either Kanban columns or a flat list.
+A User's single Workspace-wide Kanban workspace in the Tasks App, organized into Stages and viewable as either Kanban columns or a flat list.
 _Avoid_: Project board, kanban list, task bucket
 
-**Column**:
-A named workflow stage on a Board, including a built-in Inbox column for uncategorized captures, customizable active stages, and a Done column synced with Task completion.
-_Avoid_: Lane, swimlane, status bucket
+**Stage** (`column` in the API and database):
+A named step in a User's Tasks workflow: the built-in Inbox for uncategorized captures, the customizable active Stages, and Done, which is synced with Task completion. A Stage shows as a column on the Board and as a group in the list.
+_Avoid_: Column, lane, swimlane, status bucket
 
 **Task**:
-A unit of personal work in a User's Workspace carrying a permanent sequential `T-` ID (such as `T-01`), workflow Column, optional due and start dates, recurrence, priority, Tags, Waiting On blockers, and non-destructive links to Workspace items.
+A unit of personal work in a User's Workspace carrying a permanent sequential `T-` ID (such as `T-01`), workflow Stage, optional due and start dates, recurrence, priority, Tags, Waiting On blockers, and non-destructive links to Workspace items.
 _Avoid_: Ticket, issue, to-do item
 
 **Card**:
@@ -172,11 +172,11 @@ A `#tag` label shared across a Workspace's Notes, Tasks, and Drive and auto-comp
 _Avoid_: Category, badge, keyword
 
 **Upcoming**:
-Where a Task waits, off the Board, until its Start date. It keeps its Column and appears at the top of it on that date. A finished recurring Task is also listed here until it comes back.
+Where a Task waits, off the Board, until its Start date. It keeps its Stage and appears at the top of it on that date. A finished recurring Task is also listed here until it comes back.
 _Avoid_: Scheduled, later, someday
 
 **Archive**:
-The permanent section of the Board for finished Tasks, filled by hand or automatically once a Task has been done for a while (two weeks unless the User changes it). Archived Tasks can be unarchived and are left out of search unless `in:archive` is used. It is not a Column and can't be deleted.
+The permanent section of the Board for finished Tasks, filled by hand or automatically once a Task has been done for a while (two weeks unless the User changes it). Archived Tasks can be unarchived and are left out of search unless `in:archive` is used. It is not a Stage and can't be deleted.
 _Avoid_: History, completed list, closed
 
 **Waiting On**:
