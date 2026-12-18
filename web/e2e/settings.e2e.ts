@@ -1286,6 +1286,58 @@ test.describe('Settings at desktop size', () => {
     await walkSurfaceRows(page, surfaceWalks.admin, ids);
   });
 
+  test('a dialog, a menu, a popover and a toast are tight in Flat Architectural and soft in the two inset styles', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await turnMotionOff(page);
+
+    // What each look is made of, resolved by the page so the colours follow the theme.
+    const resolveLook = (radius: string, border: string, shadow: string) => page.evaluate(([r, b, s]) => {
+      const probe = document.createElement('span');
+      probe.style.cssText = `border-radius: ${r}; border: 1px solid var(${b}); box-shadow: var(${s})`;
+      document.body.append(probe);
+      const style = getComputedStyle(probe);
+      const look = { radius: style.borderTopLeftRadius, border: style.borderTopColor, shadow: style.boxShadow };
+      probe.remove();
+      return look;
+    }, [radius, border, shadow]);
+
+    const readOverlay = async (selector: string) => {
+      await expect(page.locator(selector)).toBeVisible();
+      const readings = {} as Record<SurfaceStyle, { radius: string; border: string; shadow: string }>;
+      for (const style of surfaceStyles) {
+        await setSurfaceInPage(page, style);
+        readings[style] = await page.locator(selector).evaluate((element) => {
+          const computed = getComputedStyle(element);
+          return { radius: computed.borderTopLeftRadius, border: computed.borderTopColor, shadow: computed.boxShadow };
+        });
+      }
+      return readings;
+    };
+
+    // Each overlay keeps its own soft corner; the tight look is the same for all four.
+    const expectLooks = async (selector: string, softRadius: string) => {
+      const soft = await resolveLook(softRadius, '--border-hairline', '--shadow-overlay');
+      const tight = await resolveLook('0.25rem', '--border-strong', '--shadow-sheet');
+      expect(tight, 'the tight and soft looks differ').not.toEqual(soft);
+      expect(await readOverlay(selector), selector).toEqual({ inset: soft, hybrid: soft, flat: tight });
+    };
+
+    await page.goto('/ui-kit/confirm');
+    await page.getByRole('button', { name: 'Delete account' }).click();
+    await expectLooks('.dialog.confirm-dialog', '0.75rem');
+
+    await page.goto('/ui-kit/popover');
+    await openUserMenu(page);
+    await expectLooks('.menu-popup:has(> .menu-account)', '0.5rem');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Snooze' }).click();
+    await expectLooks('[data-testid="kit-popover"]', '0.5rem');
+
+    await page.goto('/ui-kit/toasts');
+    await page.getByRole('button', { name: 'Show a notice' }).click();
+    await expectLooks('[data-testid="toast"]', '0.625rem');
+  });
+
   test('Mail Senders & lists disclosures render cleanly across Light/Dark modes and all three Surface styles', async ({
     page,
     context,
