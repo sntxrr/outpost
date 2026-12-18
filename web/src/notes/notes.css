@@ -19,12 +19,6 @@
     }
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] [data-pillar="notes"] .pillar-panes:not([data-sidebar="closed"]) {
-      grid-template-columns: calc(14rem + 0.75rem) minmax(0, 1fr);
-    }
-  }
-
   /* The list and editor share the SplitPane grid (components/ui/split-pane.css). */
   .notes-workspace {
     min-block-size: 0;

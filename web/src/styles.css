@@ -255,10 +255,6 @@
      working panes and docked Workbench; Inset & Flat and Flat Architectural
      keep it docked flush to the edge. */
   @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .pillar-panes:not([data-sidebar="closed"]) {
-      grid-template-columns: calc(14.5rem + 0.75rem) minmax(0, 1fr);
-    }
-
     :root[data-surface="inset"] .pillar-sidebar {
       margin-block: 0.75rem;
       margin-inline: 0.75rem 0;

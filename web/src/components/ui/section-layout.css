@@ -42,9 +42,6 @@
      rounded sheet inset from the chrome. Flat Architectural runs the sheet
      edge to edge. Phones have one look and skip this. */
   @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .section-layout {
-      grid-template-columns: calc(15rem + 0.75rem) minmax(0, 1fr);
-    }
     :root[data-surface="inset"] .section-layout-nav {
       margin-block: 0.75rem;
       margin-inline: 0.75rem 0;
