@@ -124,6 +124,10 @@ _Avoid_: Biometric login, PIN lock, screen lock, privacy lock
 A mark a **User** puts on a Drive file or folder in the mobile app so a copy is kept on that device and kept current, for opening without a connection. A marked folder covers everything inside it. Distinct from the automatic cache of things recently opened, which the device may clear at any time.
 _Avoid_: Pinned file, downloaded, synced folder, saved for offline, offline pin
 
+**Pending Changes**:
+Things a **User** did in the mobile app that the **Instance** has not accepted yet, such as an email written without a connection or a note edited on a plane. They stay on that device until the Instance accepts them or the User cancels them, and the app shows them as "Waiting to send". Distinct from the **Provider Outbox**, which is on the Instance, and from Mail's scheduled sends.
+_Avoid_: Outbox, offline queue, offline edits, unsent items
+
 **Push Relay**:
 The service run by the Outpost project that passes notifications from an **Instance** to Apple's and Google's push services, so the mobile apps from the app stores can be woken. It is told only that something happened and an opaque ID, never what the notification says. An **Admin** chooses whether their Instance uses it.
 _Avoid_: Push server, push gateway, notification server, push proxy
