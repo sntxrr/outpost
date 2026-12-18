@@ -324,6 +324,7 @@ while IFS= read -r file; do
         web/e2e/s3-fixture.ts)
             add_e2e_patterns 'admin-users.e2e.ts' 'storage.e2e.ts'
             ;;
+        web/e2e/surface-manifest/*) add_e2e_patterns 'settings.e2e.ts' ;;
         web/vite.config.ts | web/index.html | web/tsconfig.json | web/public/*)
             has_web_cross_pillar=1
             add_shared_fallback_e2e

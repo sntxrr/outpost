@@ -10,11 +10,11 @@
     padding: 0.25rem;
     min-inline-size: 15rem;
     max-inline-size: calc(100vw - 2rem);
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.5rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
   }
 
   .mail-snooze-current {
@@ -55,18 +55,22 @@
     margin: auto;
     padding: 1rem;
     inline-size: min(24rem, calc(100vw - 2rem));
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.75rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     overscroll-behavior: contain;
   }
 
-  :root[data-surface="flat"] .mail-snooze-dialog {
-    border-radius: 0.25rem;
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
+  /* The dialog's tight look comes from the overlay properties (styles.css).
+     This keeps a phone as it was until the phone look (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .mail-snooze-dialog {
+      border-radius: 0.25rem;
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sheet);
+    }
   }
 
   .mail-snooze-dialog::backdrop {

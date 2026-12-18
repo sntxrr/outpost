@@ -259,3 +259,49 @@ test('forgot password link follows SMTP state and completes emailed password res
   await expect(page.getByTestId('workspace-shell')).toBeVisible();
   expect(await profile(page)).toMatchObject({ email: regularUser.email, is_admin: false });
 });
+
+test('a loading screen is one centred row with no panel, and the page after it keeps its panel', async ({ page }) => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/v1/public/shares/held-token', async (route) => {
+    await held;
+    await route.continue();
+  });
+
+  await page.goto('/s/held-token');
+  const loading = page.getByTestId('standalone-loading');
+  await expect(loading).toBeVisible();
+  await expect(loading).toHaveRole('status');
+  await expect(loading).toHaveText('Opening Share Link…');
+  await expect(page.locator('.standalone-panel')).toHaveCount(0);
+
+  const layout = await loading.evaluate((row) => {
+    const style = getComputedStyle(row);
+    const mark = row.querySelector('svg')!.getBoundingClientRect();
+    const text = row.querySelector('h1')!.getBoundingClientRect();
+    const box = row.getBoundingClientRect();
+    return {
+      background: style.backgroundColor,
+      shadow: style.boxShadow,
+      border: style.borderTopWidth,
+      markBeforeText: mark.right <= text.left,
+      sameLine: Math.abs((mark.top + mark.bottom) / 2 - (text.top + text.bottom) / 2) < 2,
+      centredX: Math.abs((box.left + box.right) / 2 - innerWidth / 2) < 2,
+      centredY: Math.abs((box.top + box.bottom) / 2 - innerHeight / 2) < 2,
+    };
+  });
+  expect(layout).toEqual({
+    background: 'rgba(0, 0, 0, 0)',
+    shadow: 'none',
+    border: '0px',
+    markBeforeText: true,
+    sameLine: true,
+    centredX: true,
+    centredY: true,
+  });
+
+  release();
+  await expect(page.getByRole('heading', { level: 1, name: 'This link is no longer available', exact: true })).toBeVisible();
+  await expect(loading).toHaveCount(0);
+  await expect(page.locator('.standalone-panel')).toBeVisible();
+});

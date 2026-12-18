@@ -1235,7 +1235,9 @@ export function ComposeSheet({
     if (uploading.current > 0) return setStatus({ text: 'Wait for the files to finish attaching.', error: true });
     // Open the window inside the click so the browser allows it, then point it
     // at the draft once that is stored.
-    const popup = window.open('', `outpost-compose-${session.key}`, 'popup,width=760,height=720');
+    // Open at >= 768px so the popped-out window stays on the tablet/desktop
+    // overlay scale rather than falling into the phone breakpoint.
+    const popup = window.open('', `outpost-compose-${session.key}`, 'popup,width=800,height=720');
     try {
       const saved = await draft.save(latest.current, true);
       if (!saved) throw new Error('Choose an account that can send mail first.');

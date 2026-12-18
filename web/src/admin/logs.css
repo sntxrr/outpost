@@ -11,12 +11,6 @@
     @apply flex min-h-0 min-w-0 flex-1 flex-col gap-4;
   }
 
-  :root[data-surface="inset"] .admin-logs-panel {
-    @apply rounded-xl p-5;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
-
   .admin-logs-header {
     @apply flex shrink-0 flex-wrap items-center justify-between gap-2;
   }
@@ -79,7 +73,7 @@
   }
 
   .admin-logs-viewport {
-    @apply overflow-auto rounded-lg p-3 font-mono text-xs leading-relaxed;
+    @apply overflow-auto p-3 font-mono text-xs leading-relaxed;
     flex: 1 1 0;
     min-block-size: 0;
     background: var(--bg-code);
@@ -143,10 +137,6 @@
   }
 
   @media (width < 768px) {
-    :root[data-surface="inset"] .admin-logs-panel {
-      @apply p-4;
-    }
-
     .admin-logs-panel {
       @apply gap-3;
     }

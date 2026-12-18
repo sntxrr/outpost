@@ -1,12 +1,140 @@
 import { readdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, setPreferences, test } from './instance';
+import type { BrowserContext, Page } from '@playwright/test';
+import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, regularUser, setPreferences, test, type FakeMailServer } from './instance';
+import {
+  surfaceRowProblems, surfaceStyles, surfaceWalks,
+  type LandmarkReadings, type SurfaceRow, type SurfaceSeed, type SurfaceStyle,
+} from './surface-manifest';
 
 test.use({ preSeedAdmin: true });
 
 const sections = (page: Page) => page.getByRole('navigation', { name: 'User Settings sections' });
+
+/*
+ * Surface walk helpers. The Surface scenarios below use them, and a scenario
+ * for another kind of landmark can too: turn motion off once, open a screen,
+ * then read any selector in all three Surface styles.
+ */
+
+/** Stops transitions and animations for every page load, so a style read right after a switch is the final one. */
+async function turnMotionOff(page: Page) {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('*, *::before, *::after { transition: none !important; animation: none !important; }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  });
+}
+
+/** Switches the Surface style in the open page, without saving it. */
+async function setSurfaceInPage(page: Page, style: SurfaceStyle) {
+  await page.evaluate((next) => { document.documentElement.dataset.surface = next; }, style);
+}
+
+/**
+ * Reads how the first element matching each selector is drawn in each Surface
+ * style: its margins, corners, shadow, borders and background. It switches the
+ * style and reads in one step, then puts the page's own style back.
+ */
+async function readInEverySurfaceStyle<Key extends string>(page: Page, selectors: Record<Key, string>): Promise<Record<Key, LandmarkReadings>> {
+  for (const selector of Object.values<string>(selectors)) {
+    await expect(page.locator(selector).first(), `${selector} on ${new URL(page.url()).pathname}`).toBeVisible();
+  }
+  return page.evaluate(([wanted, styles]) => {
+    const root = document.documentElement;
+    const saved = root.dataset.surface;
+    const read = (selector: string) => {
+      const style = getComputedStyle(document.querySelector(selector)!);
+      const sides = ['top', 'right', 'bottom', 'left'].map((side) => {
+        const width = style.getPropertyValue(`border-${side}-width`);
+        const line = style.getPropertyValue(`border-${side}-style`);
+        // A border that is not drawn has no colour worth comparing.
+        const drawn = parseFloat(width) > 0 && line !== 'none' && line !== 'hidden';
+        return drawn ? [width, line, style.getPropertyValue(`border-${side}-color`)].join(' ') : 'none';
+      });
+      return JSON.stringify({
+        margin: style.margin, radius: style.borderRadius, shadow: style.boxShadow, border: sides,
+        background: style.backgroundColor, image: style.backgroundImage,
+      });
+    };
+    const readings: Record<string, Record<string, string>> = {};
+    for (const key of Object.keys(wanted)) readings[key] = {};
+    for (const next of styles) {
+      root.dataset.surface = next;
+      for (const [key, selector] of Object.entries(wanted)) readings[key]![next] = read(selector);
+    }
+    if (saved === undefined) delete root.dataset.surface;
+    else root.dataset.surface = saved;
+    return readings;
+  }, [selectors as Record<string, string>, [...surfaceStyles]] as [Record<string, string>, string[]]) as Promise<Record<Key, LandmarkReadings>>;
+}
+
+/** Creates the records the rows ask for and returns each one's ID. */
+async function seedSurfaceRecords(rows: SurfaceRow[], { context, origin, fakeMail, dataDir }: {
+  context: BrowserContext; origin: string; fakeMail: FakeMailServer; dataDir: string;
+}) {
+  const create: Record<SurfaceSeed, () => Promise<string>> = {
+    mailAccount: async () => (await connectLocalBridgeMailAccount(context, origin, fakeMail)).id,
+    adminUser: async () => (await post<{ id: string }>(context, origin, '/admin/users', regularUser)).id,
+    task: async () => (await post<{ ref: string }>(context, origin, '/tasks', { title: 'Surface walk Task' })).ref,
+    note: async () => (await post<{ id: string }>(context, origin, '/notes', { name: 'Surface walk.md', content: 'Surface walk' })).id,
+    driveFolder: async () => (await post<{ id: string }>(context, origin, '/drive/items/folders', { name: 'Surface walk' })).id,
+    trashedDriveFolder: async () => {
+      const folder = await post<{ id: string }>(context, origin, '/drive/items/folders', { name: 'Surface walk trash' });
+      // Trashing answers with no body, which `post` cannot read.
+      const trashed = await context.request.post(origin + '/api/v1/drive/trash', { headers: { Origin: origin }, data: { item_ids: [folder.id] } });
+      await expect(trashed).toBeOK();
+      return folder.id;
+    },
+    // A calendar subscription, written straight to the database: the API only makes one by fetching a real feed.
+    syncConnection: async () => {
+      const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Surface walk feed' });
+      const id = 'syn_01ab7736-a7a2-7000-8000-000000000003';
+      const database = new DatabaseSync(join(dataDir, 'outpost.db'));
+      try {
+        database.exec('PRAGMA busy_timeout = 5000');
+        database.exec('BEGIN IMMEDIATE');
+        database.prepare(`INSERT INTO sync_connections (id, workspace_id, kind, state)
+          SELECT ?, workspace_id, 'ical_feed', 'ready' FROM calendars WHERE id = ?`).run(id, calendar.id);
+        database.prepare(`INSERT INTO calendar_subscriptions (connection_id, origin, source_cipher)
+          VALUES (?, 'https://calendar.example.test', '')`).run(id);
+        database.prepare('UPDATE calendars SET sync_connection_id = ?, read_only = TRUE, dav_exposed = FALSE WHERE id = ?').run(id, calendar.id);
+        database.exec('COMMIT');
+      } finally {
+        database.close();
+      }
+      return id;
+    },
+  };
+  const ids: Partial<Record<SurfaceSeed, string>> = {};
+  for (const row of rows) {
+    if (row.seed && !ids[row.seed]) ids[row.seed] = await create[row.seed]();
+  }
+  return ids;
+}
+
+/**
+ * Opens every row at desktop width and checks that its landmarks tell the
+ * three Surface styles apart.
+ */
+async function walkSurfaceRows(page: Page, rows: SurfaceRow[], ids: Partial<Record<SurfaceSeed, string>>) {
+  await turnMotionOff(page);
+  const problems: string[] = [];
+  for (const row of rows) {
+    const path = row.route.replace(/\$\w+/, () => {
+      const id = row.seed && ids[row.seed];
+      if (!id) throw new Error(`${row.route} takes an ID but no record was seeded for it`);
+      return id;
+    });
+    await page.goto(path + (row.search ? '?' + row.search : ''));
+    if (row.ready) await expect(page.locator(row.ready).first(), `${row.ready} on ${row.route}`).toBeVisible();
+    const readings = await readInEverySurfaceStyle(page, { frame: row.frame.selector, container: row.container.selector });
+    problems.push(...surfaceRowProblems(row, readings));
+  }
+  expect(problems).toEqual([]);
+}
 
 test.describe('Settings at desktop size', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
@@ -1069,83 +1197,145 @@ test.describe('Settings at desktop size', () => {
     expect(await page.evaluate(() => (window as unknown as { __spaSession?: boolean }).__spaSession)).toBe(true);
   });
 
-  test('Surface styles visibly differentiate Inset & Cards, Inset & Flat, and Flat Architectural on multi-pane Pillars', async ({ page, context, origin }) => {
+  test('a saved Surface style reaches the page: Contacts is inset in Inset & Cards and Inset & Flat, and edge to edge in Flat Architectural', async ({ page, context, origin }) => {
     await post(context, origin, '/auth/setup', admin);
-
-    const setSurface = async (surface: 'inset' | 'hybrid' | 'flat') => {
-      const res = await context.request.patch(origin + '/api/v1/me/preferences', {
-        headers: { Origin: origin },
-        data: { surface },
-      });
-      expect(res.ok()).toBe(true);
-    };
 
     const readContactsSurfaceMetrics = async () =>
       page.evaluate(() => {
         const ws = document.querySelector<HTMLElement>('.contacts-surface')!;
-        const primary = document.querySelector<HTMLElement>('.contacts-panes > .split-pane-primary')!;
-        const secondary = document.querySelector<HTMLElement>('.contacts-panes > .split-pane-secondary')!;
         const wsStyle = getComputedStyle(ws);
-        const primaryStyle = getComputedStyle(primary);
-        const primaryBox = primary.getBoundingClientRect();
-        const secondaryBox = secondary.getBoundingClientRect();
         return {
-          surface: document.documentElement.dataset.surface,
           wsMarginTop: parseFloat(wsStyle.marginTop),
           wsRadius: parseFloat(wsStyle.borderTopLeftRadius),
           wsShadow: wsStyle.boxShadow,
-          primaryRadius: parseFloat(primaryStyle.borderTopLeftRadius),
-          primaryShadow: primaryStyle.boxShadow,
-          paneGap: Math.round(secondaryBox.left - primaryBox.right),
           overflowY: document.documentElement.scrollHeight - window.innerHeight,
         };
       });
+    // This is the one Surface check that saves the style through the API and
+    // reloads. The walks below switch the style in the page.
+    const saveAndRead = async (surface: SurfaceStyle) => {
+      await setPreferences(context, origin, { surface });
+      await (page.url() === 'about:blank' ? page.goto('/contacts') : page.reload());
+      await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+      await expect(page.locator('html')).toHaveAttribute('data-surface', surface);
+      return readContactsSurfaceMetrics();
+    };
 
-    // 1. Inset & Cards (default): inset margin + separate rounded elevated pane cards with chrome gutter.
-    await setSurface('inset');
-    await page.goto('/contacts');
-    await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
-    await expect(page.locator('html')).toHaveAttribute('data-surface', 'inset');
-    const inset = await readContactsSurfaceMetrics();
-    expect(inset.surface).toBe('inset');
+    const inset = await saveAndRead('inset');
     expect(inset.wsMarginTop).toBeGreaterThanOrEqual(10);
-    expect(inset.primaryRadius).toBeGreaterThanOrEqual(8);
-    expect(inset.primaryShadow).not.toBe('none');
-    expect(inset.paneGap).toBeGreaterThan(2);
     expect(inset.overflowY).toBeLessThanOrEqual(1);
 
-    // 2. Inset & Flat: one inset rounded sheet with 1px internal hairline divider (no card shadows on inner panels).
-    await setSurface('hybrid');
-    await page.reload();
-    await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
-    await expect(page.locator('html')).toHaveAttribute('data-surface', 'hybrid');
-    const hybrid = await readContactsSurfaceMetrics();
-    expect(hybrid.surface).toBe('hybrid');
+    const hybrid = await saveAndRead('hybrid');
     expect(hybrid.wsMarginTop).toBeGreaterThanOrEqual(10);
     expect(hybrid.wsRadius).toBeGreaterThanOrEqual(8);
     expect(hybrid.wsShadow).not.toBe('none');
-    expect(hybrid.primaryRadius).toBe(0);
-    expect(hybrid.primaryShadow).toBe('none');
-    expect(hybrid.paneGap).toBeLessThanOrEqual(2);
     expect(hybrid.overflowY).toBeLessThanOrEqual(1);
 
-    // 3. Flat Architectural: flush edge-to-edge (0 margin, 0 radius, no shadow, aligned flush with sidebar bar).
-    await setSurface('flat');
-    await page.reload();
-    await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
-    await expect(page.locator('html')).toHaveAttribute('data-surface', 'flat');
-    const flat = await readContactsSurfaceMetrics();
-    expect(flat.surface).toBe('flat');
+    const flat = await saveAndRead('flat');
     expect(flat.wsMarginTop).toBe(0);
     expect(flat.wsRadius).toBe(0);
     expect(flat.wsShadow).toBe('none');
-    expect(flat.primaryRadius).toBe(0);
-    expect(flat.primaryShadow).toBe('none');
-    expect(flat.paneGap).toBeLessThanOrEqual(2);
     expect(flat.overflowY).toBeLessThanOrEqual(1);
     const sidebarBar = (await page.locator('.pillar-sidebar-bar').boundingBox())!;
     const listBar = (await page.locator('.contacts-list-bar').boundingBox())!;
     expect(Math.abs(listBar.y - sidebarBar.y)).toBeLessThanOrEqual(1);
+  });
+
+  test('every App looks different in each Surface style', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.apps, { context, origin, fakeMail, dataDir });
+    await walkSurfaceRows(page, surfaceWalks.apps, ids);
+
+    // Contacts panes: separate raised cards in Inset & Cards, one sheet split by a hairline in the other two.
+    await page.goto('/contacts');
+    await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+    const readPanes = async (style: SurfaceStyle) => {
+      await setSurfaceInPage(page, style);
+      return page.evaluate(() => {
+        const primary = document.querySelector<HTMLElement>('.contacts-panes > .split-pane-primary')!;
+        const secondary = document.querySelector<HTMLElement>('.contacts-panes > .split-pane-secondary')!;
+        const primaryStyle = getComputedStyle(primary);
+        return {
+          primaryRadius: parseFloat(primaryStyle.borderTopLeftRadius),
+          primaryShadow: primaryStyle.boxShadow,
+          paneGap: Math.round(secondary.getBoundingClientRect().left - primary.getBoundingClientRect().right),
+        };
+      });
+    };
+    const cards = await readPanes('inset');
+    expect(cards.primaryRadius).toBeGreaterThanOrEqual(8);
+    expect(cards.primaryShadow).not.toBe('none');
+    expect(cards.paneGap).toBeGreaterThan(2);
+    for (const style of ['hybrid', 'flat'] as const) {
+      const panes = await readPanes(style);
+      expect(panes.primaryRadius, style).toBe(0);
+      expect(panes.primaryShadow, style).toBe('none');
+      expect(panes.paneGap, style).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test('every User Settings section and subpage looks different in each Surface style', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.settings, { context, origin, fakeMail, dataDir });
+    await walkSurfaceRows(page, surfaceWalks.settings, ids);
+  });
+
+  test('every Admin page looks different in each Surface style', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.admin, { context, origin, fakeMail, dataDir });
+    await walkSurfaceRows(page, surfaceWalks.admin, ids);
+  });
+
+  test('a dialog, a menu, a popover and a toast are tight in Flat Architectural and soft in the two inset styles', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await turnMotionOff(page);
+
+    // What each look is made of, resolved by the page so the colours follow the theme.
+    const resolveLook = (radius: string, border: string, shadow: string) => page.evaluate(([r, b, s]) => {
+      const probe = document.createElement('span');
+      probe.style.cssText = `border-radius: ${r}; border: 1px solid var(${b}); box-shadow: var(${s})`;
+      document.body.append(probe);
+      const style = getComputedStyle(probe);
+      const look = { radius: style.borderTopLeftRadius, border: style.borderTopColor, shadow: style.boxShadow };
+      probe.remove();
+      return look;
+    }, [radius, border, shadow]);
+
+    const readOverlay = async (selector: string) => {
+      await expect(page.locator(selector)).toBeVisible();
+      const readings = {} as Record<SurfaceStyle, { radius: string; border: string; shadow: string }>;
+      for (const style of surfaceStyles) {
+        await setSurfaceInPage(page, style);
+        readings[style] = await page.locator(selector).evaluate((element) => {
+          const computed = getComputedStyle(element);
+          return { radius: computed.borderTopLeftRadius, border: computed.borderTopColor, shadow: computed.boxShadow };
+        });
+      }
+      return readings;
+    };
+
+    // Each overlay keeps its own soft corner; the tight look is the same for all four.
+    const expectLooks = async (selector: string, softRadius: string) => {
+      const soft = await resolveLook(softRadius, '--border-hairline', '--shadow-overlay');
+      const tight = await resolveLook('0.25rem', '--border-strong', '--shadow-sheet');
+      expect(tight, 'the tight and soft looks differ').not.toEqual(soft);
+      expect(await readOverlay(selector), selector).toEqual({ inset: soft, hybrid: soft, flat: tight });
+    };
+
+    await page.goto('/ui-kit/confirm');
+    await page.getByRole('button', { name: 'Delete account' }).click();
+    await expectLooks('.dialog.confirm-dialog', '0.75rem');
+
+    await page.goto('/ui-kit/popover');
+    await openUserMenu(page);
+    await expectLooks('.menu-popup:has(> .menu-account)', '0.5rem');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Snooze' }).click();
+    await expectLooks('[data-testid="kit-popover"]', '0.5rem');
+
+    await page.goto('/ui-kit/toasts');
+    await page.getByRole('button', { name: 'Show a notice' }).click();
+    await expectLooks('[data-testid="toast"]', '0.625rem');
   });
 
   test('Mail Senders & lists disclosures render cleanly across Light/Dark modes and all three Surface styles', async ({

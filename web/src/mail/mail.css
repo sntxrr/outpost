@@ -110,6 +110,48 @@
     display: none;
   }
 
+  /* Folder actions: a button on each row that opens the shared folder menu. */
+  .mail-folder-more {
+    @apply grid size-7 shrink-0 place-items-center rounded-md p-0;
+    min-block-size: 1.75rem;
+    min-inline-size: 1.75rem;
+    color: var(--text-muted);
+    opacity: 0;
+  }
+
+  .mail-folder-row:hover .mail-folder-more,
+  .mail-folder-row:focus-within .mail-folder-more,
+  .mail-folder-row[data-menu-target] .mail-folder-more,
+  .mail-folder-more[aria-expanded="true"] {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .mail-folder-more {
+      opacity: 1;
+    }
+  }
+
+  .mail-folder-more:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mail-folder-new {
+    @apply flex min-h-8 w-full items-center gap-2 rounded-md pe-2 text-start text-sm;
+    padding-inline-start: 1.75rem;
+    color: var(--text-muted);
+  }
+
+  .mail-folder-new svg {
+    @apply shrink-0;
+  }
+
+  .mail-folder-new:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
   @media (pointer: coarse) {
     .mail-folder-row .mail-nav-item {
       min-block-size: var(--control-size);
@@ -119,6 +161,16 @@
     .mail-folder-spacer {
       min-block-size: var(--control-size);
       min-inline-size: 2.25rem;
+    }
+
+    .mail-folder-more {
+      min-block-size: var(--control-size);
+      min-inline-size: var(--control-size);
+    }
+
+    .mail-folder-new {
+      min-block-size: var(--control-size);
+      padding-inline-start: 2.375rem;
     }
   }
 
@@ -825,11 +877,11 @@
     padding: 0;
     inline-size: min(48rem, calc(100vw - 2rem));
     max-block-size: min(44rem, calc(100dvh - 2rem));
-    border-radius: var(--radius-lg, 0.75rem);
-    border: 1px solid var(--border-subtle, var(--border-hairline));
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-surface, var(--bg-canvas));
     color: var(--text-primary);
-    box-shadow: var(--shadow-lg, 0 20px 50px rgb(0 0 0 / 0.35));
+    box-shadow: var(--overlay-shadow);
     overflow: hidden;
   }
 
@@ -1205,17 +1257,21 @@
     padding: 0.25rem;
     min-inline-size: 15.5rem;
     max-inline-size: calc(100vw - 2rem);
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.5rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
   }
 
-  :root[data-surface="flat"] .mail-follow-up-menu {
-    border-radius: 0.25rem;
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
+  /* The menu's tight look comes from the overlay properties (styles.css).
+     This keeps a phone as it was until the phone look (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .mail-follow-up-menu {
+      border-radius: 0.25rem;
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sheet);
+    }
   }
 
   @supports (position-area: block-end) {
@@ -1281,18 +1337,22 @@
     margin: auto;
     padding: 1rem;
     inline-size: min(24rem, calc(100vw - 2rem));
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.75rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     overscroll-behavior: contain;
   }
 
-  :root[data-surface="flat"] .mail-follow-up-dialog {
-    border-radius: 0.25rem;
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
+  /* The dialog's tight look comes from the overlay properties (styles.css).
+     This keeps a phone as it was until the phone look (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .mail-follow-up-dialog {
+      border-radius: 0.25rem;
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sheet);
+    }
   }
 
   .mail-follow-up-dialog::backdrop {

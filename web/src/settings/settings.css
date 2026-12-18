@@ -50,9 +50,6 @@
   .settings-surface { @apply p-4 sm:p-7; }
   /* User Settings: the open section sits in a ~720px column beside the list. */
   .settings-content { inline-size: 100%; max-inline-size: 45rem; }
-  @media (width >= 768px) {
-    [data-testid="settings-layout"] > .section-layout-content { @apply p-6; }
-  }
   .settings-content [data-landed] {
     border-radius: 0.5rem;
     animation: settings-landed 1.6s ease-out;
@@ -71,17 +68,22 @@
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
   }
-  :root:is([data-surface="hybrid"], [data-surface="flat"]) [data-testid="settings-layout"] > .section-layout-content {
-    background: var(--bg-canvas);
+  /* The sheet behind the groups comes from SectionLayout on tablet and desktop
+     (section-layout.css). Phones keep what User Settings drew before that
+     moved, until #1002 gives them the one phone look. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) [data-testid="settings-layout"] > .section-layout-content {
+      background: var(--bg-canvas);
+    }
   }
-  @media (width >= 768px) {
+  @media (width >= 768px) and (pointer: coarse) and (height < 500px) {
     :root[data-surface="hybrid"] [data-testid="settings-layout"] > .section-layout-content {
       margin: 0.75rem;
       border-radius: 0.625rem;
       box-shadow: var(--shadow-sheet);
     }
   }
-  @media (width >= 768px) and (forced-colors: active) {
+  @media (width >= 768px) and (pointer: coarse) and (height < 500px) and (forced-colors: active) {
     :root[data-surface="hybrid"] [data-testid="settings-layout"] > .section-layout-content {
       border: 1px solid CanvasText;
     }

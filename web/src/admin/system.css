@@ -12,12 +12,6 @@
     container: admin-system-panel / inline-size;
   }
 
-  :root[data-surface="inset"] .admin-system-panel {
-    @apply rounded-xl p-5;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
-
   .admin-system-header {
     @apply flex flex-wrap items-center justify-between gap-2;
   }
@@ -123,9 +117,7 @@
   }
 
   .admin-system-card {
-    @apply grid min-w-0 content-start gap-2.5 rounded-lg p-3.5;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-hairline);
+    @apply grid min-w-0 content-start gap-2.5 p-3.5;
   }
 
   .admin-system-metrics {
@@ -190,9 +182,7 @@
   }
 
   .admin-system-chart-card {
-    @apply grid min-w-0 gap-2 rounded-lg p-3.5;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-hairline);
+    @apply grid min-w-0 gap-2 p-3.5;
   }
 
   .admin-system-chart-header {
@@ -254,14 +244,22 @@
   }
 
   .admin-system-users-link {
-    @apply flex items-center justify-between gap-3 rounded-lg px-4 py-3 no-underline;
+    @apply flex items-center justify-between gap-3 px-4 py-3 no-underline;
     color: var(--text-primary);
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-hairline);
   }
 
   .admin-system-users-link:hover {
-    background: var(--bg-subtle);
+    background: var(--bg-hover);
+  }
+
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="hybrid"] .admin-system-chart-svg {
+      background: var(--bg-canvas);
+    }
+
+    :root[data-surface="flat"] .admin-system-chart-svg {
+      border-radius: 0.1875rem;
+    }
   }
 
   .admin-system-users-link:focus-visible {

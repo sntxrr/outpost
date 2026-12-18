@@ -56,6 +56,36 @@
 }
 
 @layer base {
+  /*
+   * The overlay look: how anything that floats above the work area is drawn
+   * (dialogs, sheets, menus, popovers, toasts). It is soft in Inset & Cards and
+   * Inset & Flat, and tight in Flat Architectural on tablet and desktop. A phone
+   * (under 768px wide, or a touch screen under 500px tall) always gets soft.
+   *
+   * An overlay reads all three where its own box is styled, and writes no
+   * Surface rule of its own:
+   *
+   *   border-radius: var(--overlay-radius, 0.5rem);
+   *   border: 1px solid var(--overlay-border);
+   *   box-shadow: var(--overlay-shadow);
+   *
+   * --overlay-radius is only set for the tight look. The fallback is the
+   * overlay's own soft corner, which differs from one overlay to the next.
+   */
+  :root {
+    --overlay-border: var(--border-hairline);
+    --overlay-shadow: var(--shadow-overlay);
+  }
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="flat"] {
+      --overlay-radius: 0.25rem;
+      --overlay-border: var(--border-strong);
+      --overlay-shadow: var(--shadow-sheet);
+    }
+  }
+}
+
+@layer base {
   :root {
     /* The Workspace Header's height and shared control height (36px desktop; 44px touch). */
     --workspace-header-size: 3.5rem;
@@ -221,6 +251,27 @@
     border-inline-end: 1px solid var(--border-hairline);
   }
 
+  /* Inset & Cards frames the App Drawer as an inset rounded card matching the
+     working panes and docked Workbench; Inset & Flat and Flat Architectural
+     keep it docked flush to the edge. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] .pillar-sidebar {
+      margin-block: 0.75rem;
+      margin-inline: 0.75rem 0;
+      border-radius: 0.625rem;
+      border-inline-end: 0;
+      background: var(--bg-canvas);
+      box-shadow: var(--shadow-sheet);
+      overflow: clip;
+    }
+  }
+
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+    :root[data-surface="inset"] .pillar-sidebar {
+      border: 1px solid CanvasText;
+    }
+  }
+
   .section-link {
     @apply flex min-h-9 items-center gap-2 rounded-md px-2.5 font-medium;
     color: var(--accent-text);
@@ -284,6 +335,10 @@
   }
   .standalone-panel[data-wide] { @apply max-w-4xl; }
   .standalone h1 { @apply text-xl font-semibold tracking-tight; }
+  /* A loading screen is one line on the page, the logo beside the text, with
+     no panel behind it. It is the same in every Surface style and at every size. */
+  .standalone-loading { @apply flex items-center gap-2.5; }
+  .standalone-loading h1 { @apply text-base font-medium tracking-normal; }
   .standalone p { color: var(--text-secondary); }
   .standalone a { color: var(--accent-text); text-decoration: underline; }
 
@@ -292,12 +347,13 @@
     background: var(--overlay-scrim);
   }
   .dialog {
-    @apply fixed start-1/2 z-30 flex w-[min(35rem,calc(100%-2rem))] -translate-x-1/2 flex-col rounded-xl;
+    @apply fixed start-1/2 z-30 flex w-[min(35rem,calc(100%-2rem))] -translate-x-1/2 flex-col;
     inset-block-start: min(12dvh, 5rem);
     max-block-size: 80dvh;
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-overlay);
-    border: 1px solid var(--border-hairline);
+    box-shadow: var(--overlay-shadow);
+    border: 1px solid var(--overlay-border);
   }
   .dialog-heading {
     @apply flex min-h-12 shrink-0 items-center justify-between gap-3 px-3.5 font-semibold;
@@ -307,10 +363,11 @@
 
   .menu-positioner { z-index: 30; } /* above a Popover, so a menu opens over the panel it came from */
   .menu-popup {
-    @apply grid w-56 gap-1 rounded-lg p-1.5;
+    @apply grid w-56 gap-1 p-1.5;
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-overlay);
-    border: 1px solid var(--border-hairline);
+    box-shadow: var(--overlay-shadow);
+    border: 1px solid var(--overlay-border);
   }
   .menu-account {
     @apply grid min-w-0 gap-0.5 px-2 py-1.5;
@@ -406,6 +463,22 @@
     @apply flex flex-wrap items-start gap-2 px-4 py-2.5;
     border-block-end: 1px solid var(--border-hairline);
     background: var(--bg-elevated);
+  }
+  /* In the inset styles on tablet and desktop, a top-of-workspace notice sits
+     as a rounded card on the chrome so its top edge and right gutter line up
+     cleanly with the inset panes below it and docked Workbench beside it. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
+      margin: 0.75rem 0.75rem 0;
+      border: 1px solid var(--border-hairline);
+      border-radius: 0.625rem;
+      box-shadow: var(--shadow-sheet);
+    }
+  }
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
+      border: 1px solid CanvasText;
+    }
   }
   .shell-notice > svg { color: var(--status-warn); flex: none; }
   .shell-notice > div { flex: 1 1 14rem; min-inline-size: 0; }
