@@ -17,6 +17,14 @@
     color: var(--text-primary);
   }
 
+  /* Flat Architectural, tablet and desktop: the chip keeps its border and
+     takes the tight corner. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="flat"] .compose-attachment {
+      border-radius: 0.25rem;
+    }
+  }
+
   .compose-attachment > svg { flex-shrink: 0; color: var(--text-muted); }
 
   .compose-attachment[data-pending] { color: var(--text-secondary); }
