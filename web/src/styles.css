@@ -284,6 +284,10 @@
   }
   .standalone-panel[data-wide] { @apply max-w-4xl; }
   .standalone h1 { @apply text-xl font-semibold tracking-tight; }
+  /* A loading screen is one line on the page, the logo beside the text, with
+     no panel behind it. It is the same in every Surface style and at every size. */
+  .standalone-loading { @apply flex items-center gap-2.5; }
+  .standalone-loading h1 { @apply text-base font-medium tracking-normal; }
   .standalone p { color: var(--text-secondary); }
   .standalone a { color: var(--accent-text); text-decoration: underline; }
 

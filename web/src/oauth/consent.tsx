@@ -274,11 +274,7 @@ function OAuthConsentLoader({ user, approval }: { user: UserProfile; approval?: 
 
   if (consentQuery.isPending) {
     return (
-      <Standalone title="Reviewing authorization request…">
-        <p role="status" className="muted" data-testid="oauth-consent-loading">
-          Loading request details…
-        </p>
-      </Standalone>
+      <Standalone title="Reviewing authorization request…" loading />
     );
   }
 
