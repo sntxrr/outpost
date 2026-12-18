@@ -14,8 +14,9 @@ import (
 type adminSettingsOutput struct {
 	ETag string `header:"ETag"`
 	Body struct {
-		Settings []settings.GeneralSetting `json:"settings"`
-		ETag     string                    `json:"etag"`
+		Settings             []settings.GeneralSetting `json:"settings"`
+		ETag                 string                    `json:"etag"`
+		HTTPSProxyDiagnostic *HTTPSProxyDiagnostic     `json:"https_proxy_diagnostic,omitempty" doc:"General Instance HTTPS and reverse-proxy trust diagnostic, independent of MCP settings."`
 	}
 }
 
@@ -32,11 +33,12 @@ type masterKeyBackupOutput struct {
 	}
 }
 
-func adminSettingsResponse(rows []settings.GeneralSetting) *adminSettingsOutput {
+func adminSettingsResponse(rows []settings.GeneralSetting, diag HTTPSProxyDiagnostic) *adminSettingsOutput {
 	tag := resourceETag(rows)
 	out := &adminSettingsOutput{ETag: tag}
 	out.Body.Settings = rows
 	out.Body.ETag = tag
+	out.Body.HTTPSProxyDiagnostic = &diag
 	return out
 }
 
@@ -52,8 +54,9 @@ func masterKeyBackupResponse(notice crypto.MasterKeyBackupNotice, downloadAvaila
 
 func registerAdminSettings(adminAPI, stepUpAPI huma.API, deps Dependencies) {
 	const path = "/api/v1/admin/settings"
-	huma.Register(adminAPI, accountOperation("getAdminSettings", http.MethodGet, path, "Get General Settings and config locks", adminTag), func(_ context.Context, _ *struct{}) (*adminSettingsOutput, error) {
-		return adminSettingsResponse(settings.GeneralSettings(deps.Config())), nil
+	huma.Register(adminAPI, accountOperation("getAdminSettings", http.MethodGet, path, "Get General Settings and config locks", adminTag), func(ctx context.Context, _ *struct{}) (*adminSettingsOutput, error) {
+		cfg := deps.Config()
+		return adminSettingsResponse(settings.GeneralSettings(cfg), BuildHTTPSProxyDiagnosticContext(ctx, cfg)), nil
 	})
 
 	patch := accountOperation("patchAdminSettings", http.MethodPatch, path, "Update General Settings", adminTag)
@@ -67,7 +70,7 @@ func registerAdminSettings(adminAPI, stepUpAPI huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapSettingsError(ctx, deps.Logger, err)
 		}
-		return adminSettingsResponse(rows), nil
+		return adminSettingsResponse(rows, BuildHTTPSProxyDiagnosticContext(ctx, deps.Config())), nil
 	})
 
 	const noticePath = "/api/v1/admin/master-key/backup-notice"

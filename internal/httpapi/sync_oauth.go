@@ -254,7 +254,7 @@ func registerSyncOAuthFlow(root chi.Router, api huma.API, deps Dependencies) {
 		return out, nil
 	})
 
-	root.Get(syncOAuthCallbackPath, func(w http.ResponseWriter, r *http.Request) {
+	root.With(RequireHTTPSMiddleware(deps.Config)).Get(syncOAuthCallbackPath, func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
 		fail := func(reason string) {
 			http.Redirect(w, r, syncSettingsPage+"?"+url.Values{"oauth_error": {reason}}.Encode(), http.StatusFound)

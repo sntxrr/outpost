@@ -223,6 +223,8 @@ type recoveryCodesOutput struct {
 }
 
 func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, deps Dependencies) {
+	httpsAPI := newHTTPSEnforcedGroup(api, deps.Config)
+
 	resolveAuth := func(ctx context.Context) (*auth.Service, error) {
 		if deps.Auth != nil {
 			if svc := deps.Auth(); svc != nil {
@@ -234,7 +236,7 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		return nil, p
 	}
 
-	huma.Register(api, huma.Operation{
+	huma.Register(httpsAPI, huma.Operation{
 		OperationID:   "setupInstance",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/auth/setup",
@@ -282,7 +284,7 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		return out, nil
 	})
 
-	huma.Register(api, huma.Operation{
+	huma.Register(httpsAPI, huma.Operation{
 		OperationID: "login",
 		Method:      http.MethodPost,
 		Path:        "/api/v1/auth/login",
@@ -314,7 +316,7 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		return buildLoginOutput(ctx, deps, svc, res), nil
 	})
 
-	huma.Register(api, huma.Operation{
+	huma.Register(httpsAPI, huma.Operation{
 		OperationID: "completeMFALogin",
 		Method:      http.MethodPost,
 		Path:        "/api/v1/auth/login/totp",

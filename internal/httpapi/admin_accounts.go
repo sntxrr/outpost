@@ -429,11 +429,13 @@ func inviteCreatedResponse(invite auth.CreatedInvite) *inviteCreatedOutput {
 }
 
 func registerPublicAccountRoutes(api huma.API, deps Dependencies) {
+	httpsAPI := newHTTPSEnforcedGroup(api, deps.Config)
+
 	register := accountOperation("registerUser", http.MethodPost, "/api/v1/auth/register", "Register or redeem an invite", "Authentication")
 	register.Security = nil
 	register.DefaultStatus = http.StatusCreated
 	register.Errors = []int{http.StatusForbidden, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusServiceUnavailable}
-	huma.Register(api, register, func(ctx context.Context, input *registerUserInput) (*adminUserOutput, error) {
+	huma.Register(httpsAPI, register, func(ctx context.Context, input *registerUserInput) (*adminUserOutput, error) {
 		svc, err := availableAuth(deps)
 		if err != nil {
 			return nil, err
@@ -452,7 +454,7 @@ func registerPublicAccountRoutes(api huma.API, deps Dependencies) {
 	requestReset.Security = nil
 	requestReset.DefaultStatus = http.StatusAccepted
 	requestReset.Errors = []int{http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusTooManyRequests}
-	huma.Register(api, requestReset, func(ctx context.Context, input *requestPasswordResetInput) (*requestPasswordResetOutput, error) {
+	huma.Register(httpsAPI, requestReset, func(ctx context.Context, input *requestPasswordResetInput) (*requestPasswordResetOutput, error) {
 		svc, err := availableAuth(deps)
 		if err != nil {
 			return nil, err
@@ -469,7 +471,7 @@ func registerPublicAccountRoutes(api huma.API, deps Dependencies) {
 	reset.Security = nil
 	reset.DefaultStatus = http.StatusNoContent
 	reset.Errors = []int{http.StatusUnprocessableEntity, http.StatusTooManyRequests}
-	huma.Register(api, reset, func(ctx context.Context, input *redeemResetLinkInput) (*struct{}, error) {
+	huma.Register(httpsAPI, reset, func(ctx context.Context, input *redeemResetLinkInput) (*struct{}, error) {
 		svc, err := availableAuth(deps)
 		if err != nil {
 			return nil, err
