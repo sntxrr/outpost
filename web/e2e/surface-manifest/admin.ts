@@ -1,21 +1,21 @@
 import type { SurfaceRow } from './index';
 
 const frame = { selector: '[data-testid="admin-layout"] > .section-layout-content' };
-const row = (route: string, selector: string, pending?: number, record?: Pick<SurfaceRow, 'seed' | 'ready'>): SurfaceRow => ({
-  route, ...record, frame, container: { selector, pending },
+const row = (route: string, selector: string, record?: Pick<SurfaceRow, 'seed' | 'ready'>): SurfaceRow => ({
+  route, ...record, frame, container: { selector },
 });
 
 export const adminRows: SurfaceRow[] = [
   // The list route shows Users & invites beside the list.
-  row('/admin', '.admin-users-table-wrap', 1012),
-  row('/admin/users', '.admin-users-table-wrap', 1012),
+  row('/admin', '.admin-users-table-wrap'),
+  row('/admin/users', '.admin-users-table-wrap'),
   // The User opens in a sheet over the list.
-  row('/admin/users/$userId', '.admin-users-table-wrap', 1012, { seed: 'adminUser', ready: '[data-testid="admin-user-sheet"]' }),
-  row('/admin/general', '.admin-setting-rows', 1012),
-  row('/admin/sign-in', '.admin-setting-rows', 1012),
-  row('/admin/connected-accounts', '.admin-setup-intro', 1012),
-  row('/admin/storage', '.admin-setting-rows', 1012),
-  row('/admin/email', '.admin-setup-intro', 1012),
+  row('/admin/users/$userId', '.admin-users-table-wrap', { seed: 'adminUser', ready: '[data-testid="admin-user-sheet"]' }),
+  row('/admin/general', '.admin-setting-rows'),
+  row('/admin/sign-in', '.admin-setting-rows'),
+  row('/admin/connected-accounts', '.admin-connected-provider'),
+  row('/admin/storage', '.admin-setting-rows'),
+  row('/admin/email', '.admin-setup-intro'),
   row('/admin/ai', '.admin-ai-card'),
   row('/admin/system', '.admin-system-panel'),
   row('/admin/jobs', '.admin-jobs-panel'),

@@ -11,12 +11,6 @@
     @apply grid min-w-0 content-start gap-4;
   }
 
-  :root[data-surface="inset"] .admin-backups-panel {
-    @apply rounded-xl p-5;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
-
   .admin-backups-header {
     @apply flex flex-wrap items-center justify-between gap-3;
   }
@@ -96,9 +90,6 @@
   .admin-backups-table-wrap {
     overflow: auto;
     max-inline-size: 100%;
-    border-radius: 0.5rem;
-    border: 1px solid var(--border-hairline);
-    background: var(--bg-canvas);
     container-type: inline-size;
   }
 

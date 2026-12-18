@@ -1,13 +1,9 @@
 @reference "../styles.css";
 
 @layer components.admin-connected {
-  .admin-connected { @apply grid min-w-0 gap-8; }
+  .admin-connected { @apply grid min-w-0; }
   .admin-connected-providers { @apply grid min-w-0 gap-4; }
-  .admin-connected-provider {
-    @apply grid min-w-0 gap-3 rounded-xl p-4;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
+  .admin-connected-provider { @apply grid min-w-0 gap-3; }
   .admin-connected-provider > h3 { @apply font-semibold; }
   /* The card is the box: what sits inside it doesn't draw another. */
   .admin-connected-provider :is(.admin-setup-intro, .admin-status-card) {
