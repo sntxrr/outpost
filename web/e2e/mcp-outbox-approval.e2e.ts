@@ -1,4 +1,5 @@
 import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
@@ -93,8 +94,9 @@ function postMCPJSONRPC(
   body: string,
 ): Promise<{ status: number; body: string }> {
   const target = new URL('/mcp', origin);
+  const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest;
   return new Promise((resolve, reject) => {
-    const req = httpRequest(
+    const req = requestFn(
       {
         hostname: target.hostname,
         port: target.port,
