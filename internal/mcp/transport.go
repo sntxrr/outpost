@@ -483,6 +483,9 @@ func mcpTransportHTTPSAllowed(r *http.Request, cfg *config.Config) bool {
 	if r == nil {
 		return false
 	}
+	if cfg != nil && cfg.InLimitedHTTPState() {
+		return false
+	}
 	var trusted []netip.Prefix
 	if cfg != nil {
 		trusted = cfg.TrustedProxyPrefixes()

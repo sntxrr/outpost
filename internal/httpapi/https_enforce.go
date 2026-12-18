@@ -36,6 +36,7 @@ type HTTPSDecision struct {
 	SecureRequest       bool
 	SameMachineLoopback bool
 	UntrustedProxyHint  bool
+	FromTrustedProxy    bool
 }
 
 // HTTPSProxyDiagnostic reports Instance-level HTTPS and reverse-proxy trust
@@ -148,10 +149,17 @@ func EvaluateHTTPSPolicy(r *http.Request, cfg *config.Config) HTTPSDecision {
 		trusted = cfg.TrustedProxyPrefixes()
 		publicURL = cfg.ParsedPublicURL()
 	}
+	var info httpx.ClientInfo
+	if r != nil {
+		info = httpx.ClientInfoFromContext(r.Context())
+		if info.PeerIP == "" && !info.FromTrustedProxy && !info.DirectTLS {
+			info = httpx.ResolveClientInfo(r, trusted)
+		}
+	}
 	secure := httpx.IsSecureRequest(r, trusted)
 	sameMachine := !secure && httpx.IsSameMachineLoopback(r, publicURL, trusted)
 	untrustedProxy := !secure && hasUntrustedProxyHeaders(r, trusted)
-	return decideHTTPSPolicy(cfg, secure, sameMachine, untrustedProxy)
+	return decideHTTPSPolicy(cfg, secure, sameMachine, untrustedProxy, info.FromTrustedProxy)
 }
 
 // EvaluateHTTPSPolicyContext is the context-based equivalent of
@@ -162,18 +170,20 @@ func EvaluateHTTPSPolicyContext(ctx context.Context, cfg *config.Config) HTTPSDe
 	if cfg != nil {
 		publicURL = cfg.ParsedPublicURL()
 	}
+	info := httpx.ClientInfoFromContext(ctx)
 	secure := httpx.IsSecureContext(ctx)
 	sameMachine := !secure && httpx.IsSameMachineLoopbackContext(ctx, publicURL)
 	untrustedProxy := !secure && httpsRequestInfoFromContext(ctx).UntrustedProxyHint
-	return decideHTTPSPolicy(cfg, secure, sameMachine, untrustedProxy)
+	return decideHTTPSPolicy(cfg, secure, sameMachine, untrustedProxy, info.FromTrustedProxy)
 }
 
-func decideHTTPSPolicy(cfg *config.Config, secure, sameMachine, untrustedProxy bool) HTTPSDecision {
+func decideHTTPSPolicy(cfg *config.Config, secure, sameMachine, untrustedProxy, fromTrustedProxy bool) HTTPSDecision {
 	d := HTTPSDecision{
 		Allowed:             true,
 		SecureRequest:       secure,
 		SameMachineLoopback: sameMachine,
 		UntrustedProxyHint:  untrustedProxy,
+		FromTrustedProxy:    fromTrustedProxy,
 	}
 	if cfg == nil || !cfg.HTTPSEnforced() {
 		return d
@@ -336,16 +346,22 @@ func buildHTTPSProxyDiagnosticFromDecision(decision HTTPSDecision, cfg *config.C
 	}
 
 	missingTrustedProxyForHTTPS := isHTTPS && !hasDirectTLS && trustedCount == 0
-	if decision.UntrustedProxyHint || missingTrustedProxyForHTTPS {
+	trustedProxyMissingHTTPSProto := isHTTPS && !hasDirectTLS && trustedCount > 0 && decision.FromTrustedProxy && !decision.SecureRequest
+	if decision.UntrustedProxyHint || missingTrustedProxyForHTTPS || trustedProxyMissingHTTPSProto {
 		diag.Status = "untrusted_proxy"
 		diag.Warning = true
-		diag.UntrustedProxyDetected = true
 		if decision.UntrustedProxyHint {
+			diag.UntrustedProxyDetected = true
 			diag.Message = "This request arrived through a reverse proxy that is not listed in OUTPOST_TRUSTED_PROXIES, so Outpost sees plain HTTP."
-		} else {
+			diag.Fix = "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (and forward X-Forwarded-Proto: https), or configure tls.cert_file and tls.key_file for direct HTTPS."
+		} else if missingTrustedProxyForHTTPS {
+			diag.UntrustedProxyDetected = true
 			diag.Message = "OUTPOST_PUBLIC_URL uses https:// without direct TLS or OUTPOST_TRUSTED_PROXIES configured, so requests behind a reverse proxy appear as plain HTTP."
+			diag.Fix = "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (and forward X-Forwarded-Proto: https), or configure tls.cert_file and tls.key_file for direct HTTPS."
+		} else {
+			diag.Message = "This request arrived from a trusted reverse proxy without X-Forwarded-Proto: https, so Outpost sees plain HTTP and will refuse requests when OUTPOST_HTTPS_ENFORCEMENT=enforce."
+			diag.Fix = "Configure your reverse proxy to forward X-Forwarded-Proto: https on HTTPS requests so Outpost verifies HTTPS."
 		}
-		diag.Fix = "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (and forward X-Forwarded-Proto: https), or configure tls.cert_file and tls.key_file for direct HTTPS."
 		return diag
 	}
 

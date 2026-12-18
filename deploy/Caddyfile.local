@@ -17,7 +17,11 @@
 	default_sni {$OUTPOST_DOMAIN:localhost}
 }
 
-{$OUTPOST_DOMAIN:localhost} {
+http://{$OUTPOST_DOMAIN:localhost} {
+	redir {$OUTPOST_PUBLIC_URL:https://localhost}{uri} 308
+}
+
+https://{$OUTPOST_DOMAIN:localhost} {
 	tls internal
 	reverse_proxy outpost:8080
 }

@@ -28,6 +28,7 @@ services:
     environment:
       OUTPOST_DATA_DIR: "/var/lib/outpost"
       OUTPOST_PUBLIC_URL: "${OUTPOST_PUBLIC_URL:-https://${OUTPOST_DOMAIN:-localhost}}"
+      OUTPOST_HTTPS_ENFORCEMENT: "${OUTPOST_HTTPS_ENFORCEMENT:-warn}"
       # Outpost only listens on the private bridge network shared with Caddy.
       # Docker allocates Compose bridge subnets from private ranges; narrow this
       # to Caddy's exact subnet or IP if other containers join this network.
@@ -48,6 +49,7 @@ services:
       - "${OUTPOST_HTTPS_PORT:-127.0.0.1:443}:443/udp"
     environment:
       OUTPOST_DOMAIN: "${OUTPOST_DOMAIN:-localhost}"
+      OUTPOST_PUBLIC_URL: "${OUTPOST_PUBLIC_URL:-https://${OUTPOST_DOMAIN:-localhost}}"
     volumes:
       - ./deploy/Caddyfile.local:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
