@@ -2,25 +2,27 @@
 
 @layer components.calendar-invitations {
   .counter-proposal-form {
-    @apply grid min-w-0 gap-2.5 rounded-md p-3;
+    @apply grid min-w-0 gap-2.5 p-3;
     container-type: inline-size;
-    border: 1px solid var(--border-hairline);
-    background: var(--bg-canvas);
-  }
-
-  :root[data-surface="inset"] .counter-proposal-form {
-    border-radius: 0.5rem;
-    background: var(--bg-canvas);
-  }
-
-  :root[data-surface="hybrid"] .counter-proposal-form {
-    border-radius: 0.375rem;
+    border-radius: var(--overlay-radius, 0.5rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-canvas);
   }
 
   :root[data-surface="flat"] .counter-proposal-form {
-    border-radius: 0.25rem;
     background: var(--bg-chrome);
+  }
+
+  /* Tight corners come from the overlay properties (styles.css).
+     These keep a phone as it was until the phone look (#1002) replaces them. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="hybrid"] .counter-proposal-form {
+      border-radius: 0.375rem;
+    }
+
+    :root[data-surface="flat"] .counter-proposal-form {
+      border-radius: 0.25rem;
+    }
   }
 
   .counter-proposal-heading {
@@ -81,7 +83,8 @@
   }
 
   .counter-proposal-field > :is(input, textarea) {
-    @apply w-full min-w-0 rounded-md px-2 py-1.5 text-sm;
+    @apply w-full min-w-0 px-2 py-1.5 text-sm;
+    border-radius: var(--overlay-radius, 0.375rem);
     min-block-size: var(--control-size);
     background: var(--bg-elevated);
     border: 1px solid var(--border-hairline);
@@ -92,8 +95,10 @@
     resize: vertical;
   }
 
-  :root[data-surface="flat"] .counter-proposal-field > :is(input, textarea) {
-    border-radius: 0.25rem;
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .counter-proposal-field > :is(input, textarea) {
+      border-radius: 0.25rem;
+    }
   }
 
   .counter-proposal-field > :is(input, textarea):focus {
