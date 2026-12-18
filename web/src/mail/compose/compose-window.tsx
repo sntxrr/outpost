@@ -1,7 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { Standalone } from '../../account/standalone';
+import { preferencesQuery } from '../../api/queries';
 import { APIError } from '../../api/result';
+import { applyAppearance } from '../../appearance/use-appearance';
 import { useMailAccounts } from '../accounts-query';
 import { useMailIdentities } from '../identities';
 import { ComposeSheet } from './compose-sheet';
@@ -40,6 +42,13 @@ export function ComposeWindow({ userID, draftID }: { userID: string; draftID: st
     retry: false,
   });
 
+  // Keep the pop-out window in sync with the user's saved Surface, theme and
+  // mode even when opened directly without visiting the Workspace first.
+  const { data: prefs } = useQuery(preferencesQuery(userID));
+  useEffect(() => {
+    if (prefs) applyAppearance({ theme: prefs.theme, mode: prefs.mode, surface: prefs.surface });
+  }, [prefs]);
+
   useEffect(() => {
     document.title = 'New message · Outpost';
   }, []);
@@ -57,7 +66,7 @@ export function ComposeWindow({ userID, draftID }: { userID: string; draftID: st
     return <Standalone title={gone ? 'This draft is gone' : 'Could not open this draft'}>{gone ? 'It was sent or discarded.' : error.message}</Standalone>;
   }
   const waitingForIdentities = isNewSession && (accountsQuery.isPending || (accountsQuery.isSuccess && identitiesQuery.isPending));
-  if (!session || waitingForIdentities) return <Standalone title="Opening draft…" />;
+  if (!session || waitingForIdentities) return <Standalone title="Opening draft…" loading />;
 
   return (
     <ComposeSheet userID={userID} session={session} mode="window" isNewSession={isNewSession}

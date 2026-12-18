@@ -135,11 +135,11 @@
     max-inline-size: calc(100vw - 2rem);
     max-block-size: 85dvh;
     overflow: hidden;
-    border-radius: 0.75rem;
-    border: 1px solid var(--border-hairline);
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
   }
 
   .task-dialog:modal {
@@ -471,11 +471,11 @@
     padding: 1.25rem;
     inline-size: min(26rem, calc(100vw - 2rem));
     max-inline-size: calc(100vw - 2rem);
-    border-radius: 0.75rem;
-    border: 1px solid var(--border-hairline);
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
   }
 
   .task-follow-detach-dialog[open] {
@@ -542,11 +542,11 @@
     padding: 0;
     inline-size: min(19.5rem, calc(100vw - 2rem));
     max-inline-size: calc(100vw - 2rem);
-    border-radius: 0.75rem;
-    border: 1px solid var(--border-hairline);
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     overflow: hidden;
   }
 

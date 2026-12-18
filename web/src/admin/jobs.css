@@ -11,12 +11,6 @@
     @apply grid min-w-0 content-start gap-4;
   }
 
-  :root[data-surface="inset"] .admin-jobs-panel {
-    @apply rounded-xl p-5;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
-
   .admin-jobs-header {
     @apply flex flex-wrap items-center justify-between gap-3;
   }
@@ -111,9 +105,7 @@
   }
 
   .admin-jobs-queue-card {
-    @apply grid min-w-0 gap-2.5 rounded-lg p-3.5;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-hairline);
+    @apply grid min-w-0 gap-2.5 p-3.5;
   }
 
   .admin-jobs-queue-name {
@@ -221,9 +213,6 @@
   .admin-jobs-table-wrap {
     overflow: auto;
     max-inline-size: 100%;
-    border-radius: 0.5rem;
-    border: 1px solid var(--border-hairline);
-    background: var(--bg-canvas);
     container-type: inline-size;
   }
 

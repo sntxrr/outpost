@@ -51,9 +51,14 @@
     background: var(--bg-hover);
   }
 
-  :root[data-surface="flat"] .mail-views-picker {
-    border-radius: 0.25rem;
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
+  /* The picker's tight look comes from the overlay properties (styles.css) via
+     .mail-folder-dialog. This keeps a phone as it was until the phone look
+     (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .mail-views-picker {
+      border-radius: 0.25rem;
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sheet);
+    }
   }
 }

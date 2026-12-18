@@ -81,10 +81,10 @@
     inset-inline-end: 0;
     z-index: 4;
     padding: 0.1rem 0.35rem;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.3125rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.3125rem);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
+    box-shadow: var(--overlay-shadow);
     font-size: 0.72rem;
     line-height: 1.25;
     color: var(--text-secondary);
@@ -102,16 +102,24 @@
     block-size: 0.5rem;
   }
 
-  :root[data-surface="hybrid"] .outpost-cm-styled .cm-styled-item-link-edit {
-    background: var(--bg-subtle);
-    box-shadow: none;
-  }
+  /* The floating edit button's tight look comes from the overlay properties (styles.css).
+     These keep a phone as it was until the phone look (#1002) replaces them. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    .outpost-cm-styled .cm-styled-item-link-edit {
+      box-shadow: var(--shadow-sheet);
+    }
 
-  :root[data-surface="flat"] .outpost-cm-styled .cm-styled-item-link-edit {
-    border-radius: 0;
-    background: var(--bg-canvas);
-    border-color: var(--border-strong);
-    box-shadow: none;
+    :root[data-surface="hybrid"] .outpost-cm-styled .cm-styled-item-link-edit {
+      background: var(--bg-subtle);
+      box-shadow: none;
+    }
+
+    :root[data-surface="flat"] .outpost-cm-styled .cm-styled-item-link-edit {
+      border-radius: 0;
+      background: var(--bg-canvas);
+      border-color: var(--border-strong);
+      box-shadow: none;
+    }
   }
 
   .outpost-cm-styled .cm-styled-item-link:is(:hover, :focus-within) .cm-styled-item-link-edit {
@@ -187,16 +195,11 @@
   z-index: 60;
   margin: 0;
   min-inline-size: 16rem;
-  border-radius: 0.5rem;
-  border: 1px solid var(--border-strong);
+  border-radius: var(--overlay-radius, 0.5rem);
+  border: 1px solid var(--overlay-border);
   background: var(--bg-elevated);
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--overlay-shadow);
   color: var(--text-primary);
-}
-
-:root[data-surface="hybrid"] .cm-tooltip-autocomplete.cm-table-cell-item-picker {
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-sheet);
 }
 
 .cm-tooltip-autocomplete.cm-table-cell-item-picker > ul {
@@ -220,10 +223,23 @@
   max-inline-size: min(26rem, calc(100vw - 1.5rem));
 }
 
-:root[data-surface="flat"] :is(.notes-editor-host .cm-editor .cm-tooltip-autocomplete, .cm-tooltip-autocomplete.cm-table-cell-item-picker):has(> ul > li.cm-item-link-option) {
-  border-radius: 0.25rem;
-  border-color: var(--border-strong);
-  box-shadow: none;
+/* The autocomplete menus' tight look comes from the overlay properties (styles.css).
+   These keep a phone as it was until the phone look (#1002) replaces them. */
+@media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+  .cm-tooltip-autocomplete.cm-table-cell-item-picker {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
+
+  :root[data-surface="hybrid"] .cm-tooltip-autocomplete.cm-table-cell-item-picker {
+    background: var(--bg-surface);
+  }
+
+  :root[data-surface="flat"] :is(.notes-editor-host .cm-editor .cm-tooltip-autocomplete, .cm-tooltip-autocomplete.cm-table-cell-item-picker):has(> ul > li.cm-item-link-option) {
+    border-radius: 0.25rem;
+    border-color: var(--border-strong);
+    box-shadow: none;
+  }
 }
 
 :is(.notes-editor-host .cm-editor .cm-tooltip-autocomplete, .cm-tooltip-autocomplete.cm-table-cell-item-picker):has(> ul > li.cm-item-link-option) > ul {

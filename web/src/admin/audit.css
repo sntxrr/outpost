@@ -11,12 +11,6 @@
     @apply grid min-w-0 content-start gap-4;
   }
 
-  :root[data-surface="inset"] .admin-audit-panel {
-    @apply rounded-xl p-5;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
-
   .admin-audit-header {
     @apply flex flex-wrap items-center justify-between gap-3;
   }
@@ -50,9 +44,6 @@
 
   .admin-audit-list {
     @apply m-0 grid list-none p-0;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.5rem;
-    background: var(--bg-canvas);
   }
 
   .admin-audit-list[aria-busy="true"] {

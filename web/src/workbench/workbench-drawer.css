@@ -2,6 +2,7 @@
 
 @layer components.workbench {
   .workbench-drawer {
+    --workbench-bg: var(--bg-elevated);
     position: fixed;
     inset-block: var(--workspace-header-size) 0;
     inset-inline-end: 0;
@@ -11,10 +12,12 @@
     inline-size: var(--workbench-width, 360px);
     max-inline-size: min(560px, 50vw);
     min-inline-size: 300px;
-    background: var(--bg-elevated);
+    border-start-start-radius: var(--overlay-radius, 0.75rem);
+    border-end-start-radius: var(--overlay-radius, 0.75rem);
+    background: var(--workbench-bg);
     color: var(--text-primary);
-    border-inline-start: 1px solid var(--border-hairline);
-    box-shadow: -8px 0 28px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
+    border-inline-start: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     overflow: hidden;
   }
 
@@ -23,8 +26,28 @@
   }
 
   .workbench-drawer[data-docked="true"] {
+    --workbench-bg: var(--bg-canvas);
     z-index: 5;
+    border-radius: 0;
+    border-inline-start: 1px solid var(--border-hairline);
     box-shadow: none;
+  }
+
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] {
+      inset-block: calc(var(--workspace-header-size) + 0.75rem) 0.75rem;
+      inset-inline-end: 0.75rem;
+      inline-size: calc(var(--workbench-width, 360px) - 0.75rem);
+      min-inline-size: calc(300px - 0.75rem);
+      max-inline-size: calc(min(560px, 50vw) - 0.75rem);
+      border-radius: 0.625rem;
+      border-inline-start: 0;
+      box-shadow: var(--shadow-sheet);
+    }
+
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] .workbench-header {
+      background: var(--bg-sidebar);
+    }
   }
 
   .workbench-drawer[data-dragging="true"] {
@@ -149,12 +172,12 @@
   }
 
   .workbench-tab:not([aria-selected="true"]):hover {
-    background: color-mix(in oklab, var(--bg-elevated) 35%, var(--bg-sidebar));
+    background: color-mix(in oklab, var(--workbench-bg) 35%, var(--bg-sidebar));
     color: var(--text-primary);
   }
 
   .workbench-tab[aria-selected="true"] {
-    background: var(--bg-elevated);
+    background: var(--workbench-bg);
     color: var(--text-primary);
     font-weight: 600;
     border-block-end-color: transparent;
@@ -304,6 +327,13 @@
     .workbench-tab[aria-selected="true"] {
       border-block-start: 2px solid Highlight;
       border-block-end-color: Canvas;
+      box-shadow: none;
+    }
+  }
+
+  @media (forced-colors: active) and (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] {
+      border: 1px solid CanvasText;
       box-shadow: none;
     }
   }

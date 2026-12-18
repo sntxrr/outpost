@@ -112,8 +112,24 @@ test('creates, renames and deletes folders from the sidebar', async ({ page, con
   const side = sidebar(page);
   await expect(side.folder('Projects')).toBeVisible();
 
+  // New folder sits on one horizontal line before any lazy folder dialog CSS loads.
+  const newFolderBtn = side.nav.getByRole('button', { name: 'New folder', exact: true });
+  const newFolderLayout = await newFolderBtn.evaluate((btn) => {
+    const icon = btn.querySelector('svg')!.getBoundingClientRect();
+    const label = btn.querySelector('span')!.getBoundingClientRect();
+    return {
+      display: getComputedStyle(btn).display,
+      iconRight: icon.right,
+      labelLeft: label.left,
+      centerDelta: Math.abs((icon.top + icon.height / 2) - (label.top + label.height / 2)),
+    };
+  });
+  expect(newFolderLayout.display).toBe('flex');
+  expect(newFolderLayout.labelLeft).toBeGreaterThan(newFolderLayout.iconRight);
+  expect(newFolderLayout.centerDelta).toBeLessThanOrEqual(2);
+
   // New folder at the top level.
-  await side.nav.getByRole('button', { name: 'New folder', exact: true }).click();
+  await newFolderBtn.click();
   const dialog = page.getByTestId('mail-folder-dialog');
   await expect(dialog.getByRole('heading', { name: 'New folder' })).toBeVisible();
   const name = dialog.getByRole('textbox', { name: 'Folder name' });

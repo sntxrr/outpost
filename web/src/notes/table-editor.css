@@ -28,9 +28,10 @@
     inline-size: fit-content;
     max-inline-size: 100%;
     padding: 0.2rem 0.25rem;
-    border-radius: 0.4375rem;
-    border: 1px solid var(--border-hairline);
-    background: var(--bg-subtle);
+    border-radius: var(--overlay-radius, 0.5rem);
+    border: 1px solid var(--overlay-border);
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
     opacity: 0;
     pointer-events: none;
   }
@@ -45,25 +46,35 @@
     pointer-events: auto;
   }
 
-  :root[data-surface="inset"] .outpost-cm-styled .cm-table-controls {
-    border-radius: 0.5rem;
-    background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
-    border-color: var(--border-hairline);
-  }
+  /* The floating table toolbar's tight look comes from the overlay properties (styles.css).
+     These keep a phone as it was until the phone look (#1002) replaces them. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    .outpost-cm-styled .cm-table-controls {
+      border-radius: 0.4375rem;
+      background: var(--bg-subtle);
+      box-shadow: none;
+    }
 
-  :root[data-surface="hybrid"] .outpost-cm-styled .cm-table-controls {
-    border-radius: 0.4375rem;
-    background: var(--bg-subtle);
-    box-shadow: none;
-    border-color: var(--border-hairline);
-  }
+    :root[data-surface="inset"] .outpost-cm-styled .cm-table-controls {
+      border-radius: 0.5rem;
+      background: var(--bg-elevated);
+      box-shadow: var(--shadow-sheet);
+      border-color: var(--border-hairline);
+    }
 
-  :root[data-surface="flat"] .outpost-cm-styled .cm-table-controls {
-    border-radius: 0;
-    background: var(--bg-canvas);
-    box-shadow: none;
-    border-color: var(--border-strong);
+    :root[data-surface="hybrid"] .outpost-cm-styled .cm-table-controls {
+      border-radius: 0.4375rem;
+      background: var(--bg-subtle);
+      box-shadow: none;
+      border-color: var(--border-hairline);
+    }
+
+    :root[data-surface="flat"] .outpost-cm-styled .cm-table-controls {
+      border-radius: 0;
+      background: var(--bg-canvas);
+      box-shadow: none;
+      border-color: var(--border-strong);
+    }
   }
 
   .outpost-cm-styled .cm-table-controls-group {

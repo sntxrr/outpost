@@ -73,11 +73,11 @@
     pointer-events: auto;
     inline-size: 100%;
     min-inline-size: 0;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.625rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.625rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     transition: opacity 0.2s, translate 0.2s;
   }
 

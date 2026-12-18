@@ -326,10 +326,10 @@
     list-style: none;
     margin: 0;
     padding: 0.25rem;
-    border-radius: 0.5rem;
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     max-block-size: 15rem;
     overflow-y: auto;
   }

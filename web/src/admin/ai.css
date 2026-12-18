@@ -12,28 +12,6 @@
     container-type: inline-size;
   }
 
-  :root[data-surface="inset"] .admin-ai-card {
-    @apply rounded-xl p-5;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="hybrid"] .admin-ai-card {
-    @apply rounded-xl p-5;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="flat"] .admin-ai-card {
-    @apply p-0;
-    background: transparent;
-  }
-
-  :root[data-surface="flat"] .admin-ai-card + .admin-ai-card {
-    padding-block-start: 1.5rem;
-    border-block-start: 1px solid var(--border-hairline);
-  }
-
   .admin-ai-card-header {
     @apply flex flex-wrap items-start justify-between gap-3;
   }
@@ -56,11 +34,6 @@
     @apply grid min-w-0 gap-3.5 rounded-lg p-4;
     background: var(--bg-canvas);
     border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="hybrid"] .admin-ai-status,
-  :root[data-surface="flat"] .admin-ai-status {
-    background: var(--bg-subtle);
   }
 
   .admin-ai-status-top {
@@ -138,11 +111,6 @@
     @apply grid min-w-0 gap-1.5 rounded-md p-3;
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="hybrid"] .admin-ai-progress-block,
-  :root[data-surface="flat"] .admin-ai-progress-block {
-    background: var(--bg-canvas);
   }
 
   .admin-ai-progress-header {
@@ -331,11 +299,6 @@
     border: 1px solid var(--border-hairline);
   }
 
-  :root[data-surface="hybrid"] .admin-ai-catalog-item,
-  :root[data-surface="flat"] .admin-ai-catalog-item {
-    background: var(--bg-subtle);
-  }
-
   .admin-ai-catalog-row {
     @apply flex flex-wrap items-start justify-between gap-3;
   }
@@ -378,11 +341,6 @@
     @apply flex flex-wrap items-center justify-between gap-2.5 rounded-lg px-3.5 py-2.5;
     background: var(--bg-canvas);
     border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="hybrid"] .admin-ai-installed-item,
-  :root[data-surface="flat"] .admin-ai-installed-item {
-    background: var(--bg-subtle);
   }
 
   .admin-ai-installed-item:has(input:checked) {
@@ -450,11 +408,11 @@
     padding: 0;
     inline-size: min(32rem, calc(100% - 2rem));
     max-block-size: 85dvh;
-    border-radius: 0.75rem;
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     overflow: clip;
   }
 
@@ -525,15 +483,6 @@
     @apply grid min-w-0 gap-5;
   }
 
-  .admin-mcp-setup-intro {
-    background: var(--bg-canvas);
-  }
-
-  :root[data-surface="hybrid"] .admin-mcp-setup-intro,
-  :root[data-surface="flat"] .admin-mcp-setup-intro {
-    background: var(--bg-subtle);
-  }
-
   .admin-mcp-setup-intro code,
   .admin-mcp-body code {
     @apply rounded px-1 py-0.5 font-mono text-xs;
@@ -545,15 +494,6 @@
     @apply grid min-w-0 justify-items-start gap-2.5;
   }
 
-  .admin-mcp-body .admin-status-card {
-    background: var(--bg-canvas);
-  }
-
-  :root[data-surface="hybrid"] .admin-mcp-body .admin-status-card,
-  :root[data-surface="flat"] .admin-mcp-body .admin-status-card {
-    background: var(--bg-subtle);
-  }
-
   .admin-mcp-notice-actions {
     @apply mt-1 flex flex-wrap items-center gap-2.5;
   }
@@ -563,11 +503,6 @@
     background: var(--bg-canvas);
     border: 1px solid var(--border-hairline);
     color: var(--text-secondary);
-  }
-
-  :root[data-surface="hybrid"] .admin-mcp-lock-banner,
-  :root[data-surface="flat"] .admin-mcp-lock-banner {
-    background: var(--bg-subtle);
   }
 
   .admin-mcp-lock-item,
@@ -607,11 +542,6 @@
     @apply grid min-w-0 gap-4 rounded-lg p-3.5;
     background: var(--bg-canvas);
     border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="hybrid"] .admin-mcp-advanced,
-  :root[data-surface="flat"] .admin-mcp-advanced {
-    background: var(--bg-subtle);
   }
 
   .admin-mcp-advanced > summary {
@@ -661,11 +591,6 @@
     @apply flex min-w-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5;
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
-  }
-
-  :root[data-surface="hybrid"] .admin-mcp-allowlist-item,
-  :root[data-surface="flat"] .admin-mcp-allowlist-item {
-    background: var(--bg-canvas);
   }
 
   .admin-mcp-allowlist-item code {
@@ -725,9 +650,43 @@
     }
   }
 
+  /* Inner AI surface contrast on tablet and desktop. Outer .admin-ai-card and
+     shared .admin-setup-intro / .admin-status-card treatments come from admin.css. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] :is(.admin-mcp-setup-intro, .admin-mcp-body .admin-status-card) {
+      background: var(--bg-canvas);
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+      .admin-ai-status,
+      .admin-ai-catalog-item,
+      .admin-ai-installed-item,
+      .admin-mcp-lock-banner,
+      .admin-mcp-advanced
+    ) {
+      background: var(--bg-subtle);
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+      .admin-ai-progress-block,
+      .admin-mcp-allowlist-item
+    ) {
+      background: var(--bg-canvas);
+    }
+
+    :root[data-surface="flat"] :is(
+      .admin-ai-status,
+      .admin-ai-catalog-item,
+      .admin-ai-installed-item,
+      .admin-mcp-lock-banner,
+      .admin-mcp-advanced
+    ) {
+      border-radius: 0.25rem;
+    }
+  }
+
   @media (forced-colors: active) {
     dialog.admin-ai-dialog,
-    .admin-ai-card,
     .admin-ai-status,
     .admin-ai-catalog-item,
     .admin-ai-installed-item,

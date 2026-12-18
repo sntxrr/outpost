@@ -64,6 +64,10 @@ _Avoid_: Global search, command palette, universal search, spotlight
 The single Workspace-wide screen for managing a User's preferences across all Apps, separate from Admin settings.
 _Avoid_: Preferences menu, account settings
 
+**Surface style**:
+The per-**User** visual framing choice for tablet and desktop screens (`Inset & Cards`, `Inset & Flat`, or `Flat Architectural`), set in **User Settings** → Profile & Appearance. Governs how App work areas, containers, section layouts, and overlays are framed across every signed-in screen in both light and dark modes; ignored on phones, which share one phone look.
+_Avoid_: Layout theme, card mode, chrome style, density
+
 **Share Link**:
 A URL granting access to a specific Drive item or Note to someone outside the owner's Workspace.
 _Avoid_: Public link, guest share
