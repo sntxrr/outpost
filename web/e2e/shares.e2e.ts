@@ -730,12 +730,90 @@ test.describe('Read-only Share Links', () => {
         'Public share page must not fetch Workspace, Pillar, Settings, Admin, or heavy vendor chunks',
       ).toEqual([]);
       expect(
-        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|shares|thumbnails|views)-[^/]+\.css$/.test(path)),
+        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|https-refusal|icon-button|key-chips|list-end|preview-text|shares|thumbnails|views)-[^/]+\.css$/.test(path)),
         'Public share page must not fetch drive.css or other Pillar/Settings/Admin stylesheets',
       ).toEqual([]);
       expect(cspViolations).toEqual([]);
     } finally {
       await anon.close();
     }
+  });
+});
+
+test.describe('Share Link HTTPS refusal', () => {
+  const shareHTTPSRequiredTest = test.extend({});
+  shareHTTPSRequiredTest.describe('https_required', () => {
+    shareHTTPSRequiredTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'https://outpost.example.test',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    shareHTTPSRequiredTest('refuses /s/{token} over plain HTTP before password input with zero share metadata API calls', async ({ page }) => {
+      const shareToken = 'AbCdEfGhIjKlMnOpQrStUv';
+      const shareAPIRequests: string[] = [];
+      page.on('request', (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith('/api/v1/public/shares/')) {
+          shareAPIRequests.push(pathname);
+        }
+      });
+
+      const response = await page.goto(`/s/${shareToken}`);
+      expect(response?.status()).toBe(403);
+      const html = await response?.text() ?? '';
+      expect(html).not.toContain('og:title');
+      expect(html).toContain('no-referrer');
+
+      const refusal = page.getByTestId('https-refusal');
+      await expect(refusal).toBeVisible();
+      await expect(refusal).toHaveAttribute('data-reason', 'https_required');
+      await expect(page.getByRole('heading', { name: 'This Share Link requires HTTPS' })).toBeVisible();
+      await expect(page.locator('input[type="password"]')).toHaveCount(0);
+      await expect(page.locator('form')).toHaveCount(0);
+
+      const cta = refusal.getByTestId('https-refusal-cta');
+      await expect(cta).toHaveAttribute('href', `https://outpost.example.test/s/${shareToken}`);
+      await expect(cta).toHaveAttribute('referrerpolicy', 'no-referrer');
+      await expect(refusal.getByTestId('https-refusal-url')).toContainText('https://outpost.example.test');
+      await expect(refusal.getByTestId('https-refusal-url')).not.toContainText(shareToken);
+      expect(shareAPIRequests).toEqual([]);
+    });
+  });
+
+  const shareUntrustedProxyTest = test.extend({});
+  shareUntrustedProxyTest.describe('untrusted_proxy', () => {
+    shareUntrustedProxyTest.use({
+      httpsProxy: true,
+      ignoreHTTPSErrors: true,
+      extraEnv: {
+        OUTPOST_TRUSTED_PROXIES: '',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    shareUntrustedProxyTest('refuses /s/{token} through an untrusted proxy naming OUTPOST_TRUSTED_PROXIES with no https:// loop or share metadata fetch', async ({ page }) => {
+      const shareToken = 'ZyXwVuTsRqPoNmLkJiHgFe';
+      const shareAPIRequests: string[] = [];
+      page.on('request', (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith('/api/v1/public/shares/')) {
+          shareAPIRequests.push(pathname);
+        }
+      });
+
+      const response = await page.goto(`/s/${shareToken}`);
+      expect(response?.status()).toBe(403);
+
+      const refusal = page.getByTestId('https-refusal');
+      await expect(refusal).toBeVisible();
+      await expect(refusal).toHaveAttribute('data-reason', 'untrusted_proxy');
+      await expect(refusal).toContainText('OUTPOST_TRUSTED_PROXIES');
+      await expect(page.locator('input[type="password"]')).toHaveCount(0);
+      await expect(page.locator('a[href^="https://"]')).toHaveCount(0);
+      expect(shareAPIRequests).toEqual([]);
+    });
   });
 });

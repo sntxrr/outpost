@@ -15,12 +15,23 @@ import { useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { instanceQuery } from '../api/queries';
 import { checkResponse, requireData } from '../api/result';
+import type { components } from '../api/schema';
 import { ActionError, useAction } from '../account/controls';
 import { useStepUp } from '../account/step-up';
 import { Dialog } from '../components/ui/dialog';
 import { IconButton } from '../components/ui/icon-button';
 import { hideNotice, useHiddenNotice } from './hidden-notices';
 import './notices.css';
+
+export type HTTPSProxyDiagnostic = components['schemas']['HTTPSProxyDiagnostic'];
+
+const diagnosticTokens = /(OUTPOST_TRUSTED_PROXIES|OUTPOST_PUBLIC_URL|OUTPOST_HTTPS_ENFORCEMENT=enforce|X-Forwarded-Proto: https|tls\.cert_file|tls\.key_file|(?:https|http):\/\/(?=\s|$))/;
+
+function renderDiagnosticText(text: string) {
+  return text.split(diagnosticTokens).map((part, index) => (
+    index % 2 === 1 ? <code key={index}>{part}</code> : part
+  ));
+}
 
 export function InsecureHTTPNotice() {
   const { data: instance } = useQuery(instanceQuery);
@@ -31,9 +42,55 @@ export function InsecureHTTPNotice() {
       <div>
         <strong>Insecure HTTP</strong>
         <p>
-          Outpost is using unencrypted HTTP on a non-loopback address. Configure an HTTPS public URL to protect
-          credentials and sessions in transit.
+          The next release of Outpost will refuse plain-HTTP sign-in and authenticated requests. Set{' '}
+          <code>OUTPOST_PUBLIC_URL</code> to an <code>https://</code> address behind a TLS reverse proxy with{' '}
+          <code>OUTPOST_TRUSTED_PROXIES</code>, or configure direct TLS. You can test enforcement early with{' '}
+          <code>OUTPOST_HTTPS_ENFORCEMENT=enforce</code>.
         </p>
+      </div>
+    </aside>
+  );
+}
+
+export function HTTPSProxyDiagnosticNotice({ diagnostic }: { diagnostic?: HTTPSProxyDiagnostic | null }) {
+  if (!diagnostic?.warning) return null;
+  const isUntrustedProxy = diagnostic.status === 'untrusted_proxy';
+  const title = isUntrustedProxy ? 'Reverse proxy is not trusted' : 'Plain HTTP public address';
+  const message = diagnostic.message || (
+    isUntrustedProxy
+      ? 'Outpost is seeing plain HTTP because this request arrived through a reverse proxy that is not listed in OUTPOST_TRUSTED_PROXIES.'
+      : 'OUTPOST_PUBLIC_URL uses plain http:// on a non-loopback host.'
+  );
+  const fix = diagnostic.fix || (
+    isUntrustedProxy
+      ? 'Set OUTPOST_TRUSTED_PROXIES to your reverse proxy’s IP or CIDR (and forward X-Forwarded-Proto: https), or configure tls.cert_file and tls.key_file for direct HTTPS.'
+      : 'Set OUTPOST_PUBLIC_URL to an https:// address, and configure either direct TLS (tls.cert_file and tls.key_file) or OUTPOST_TRUSTED_PROXIES for your TLS-terminating reverse proxy.'
+  );
+  return (
+    <aside
+      className="admin-https-diagnostic"
+      role="note"
+      aria-label={title}
+      data-testid="admin-https-proxy-warning"
+      data-status={diagnostic.status}
+    >
+      <TriangleAlert size={18} aria-hidden="true" />
+      <div className="admin-https-diagnostic-body">
+        <div className="admin-https-diagnostic-heading">
+          <strong>{title}</strong>
+          <span className="admin-https-diagnostic-badge">HTTPS check</span>
+        </div>
+        <p>{renderDiagnosticText(message)}</p>
+        <p className="admin-https-diagnostic-fix">
+          <span>Fix: </span>
+          {renderDiagnosticText(fix)}
+        </p>
+        {diagnostic.public_url && (
+          <p className="admin-https-diagnostic-meta">
+            Public URL: <code>{diagnostic.public_url}</code> · Enforcement:{' '}
+            {diagnostic.enforcement === 'enforce' ? 'Enforce' : 'Warn'}
+          </p>
+        )}
       </div>
     </aside>
   );

@@ -350,7 +350,10 @@ test('shows persistent non-dismissible Insecure HTTP banner across /admin/* for 
     const banner = page.getByTestId('insecure-http-notice');
     await expect(banner).toBeVisible();
     await expect(banner).toContainText('Insecure HTTP');
-    await expect(banner).toContainText('Configure an HTTPS public URL');
+    await expect(banner).toContainText('next release');
+    await expect(banner).toContainText('OUTPOST_PUBLIC_URL');
+    await expect(banner).toContainText('OUTPOST_TRUSTED_PROXIES');
+    await expect(banner).toContainText('OUTPOST_HTTPS_ENFORCEMENT=enforce');
     await expect(banner.getByRole('button')).toHaveCount(0);
 
     // Sits cleanly between the Admin header and section layout without horizontal overflow.

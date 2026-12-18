@@ -1,0 +1,164 @@
+@reference "../styles.css";
+
+@layer components.account-refusal {
+  .standalone:has(.https-refusal) {
+    grid-template-columns: minmax(0, 1fr);
+    min-inline-size: 0;
+  }
+
+  .standalone-panel:has(.https-refusal) {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: stretch;
+    min-inline-size: 0;
+    inline-size: 100%;
+    max-inline-size: min(29rem, 100%);
+    gap: 1rem;
+  }
+
+  .https-refusal {
+    @apply grid w-full min-w-0 gap-4;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .https-refusal-badge {
+    @apply inline-flex w-fit items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium;
+    background: color-mix(in oklab, var(--status-warn) 12%, var(--bg-canvas));
+    border: 1px solid color-mix(in oklab, var(--status-warn) 38%, var(--border-hairline));
+    color: var(--text-primary);
+  }
+
+  .https-refusal-badge > svg {
+    @apply shrink-0;
+    color: var(--status-warn);
+  }
+
+  .https-refusal-badge[data-tone="info"] {
+    background: var(--accent-soft);
+    border-color: color-mix(in oklab, var(--accent) 32%, var(--border-hairline));
+    color: var(--accent-text);
+  }
+
+  .https-refusal-badge[data-tone="info"] > svg {
+    color: var(--accent-text);
+  }
+
+  .https-refusal-summary {
+    @apply m-0 text-sm leading-relaxed;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .https-refusal-callout {
+    @apply grid min-w-0 gap-1.5 rounded-lg p-3.5 text-sm leading-relaxed;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .https-refusal-callout-label {
+    @apply text-xs font-semibold uppercase tracking-wide;
+    color: var(--text-primary);
+  }
+
+  .https-refusal-callout p {
+    @apply m-0 text-sm leading-relaxed;
+    color: var(--text-secondary);
+  }
+
+  .https-refusal-callout code,
+  .https-refusal-code {
+    @apply rounded px-1.5 py-0.5 text-xs;
+    font-family: var(--font-mono);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+
+  .https-refusal-code {
+    @apply block w-fit max-w-full px-2 py-1;
+  }
+
+  .standalone a.https-refusal-cta {
+    @apply inline-flex w-full items-center justify-center gap-2;
+    color: var(--accent-fg);
+    text-decoration: none;
+    min-block-size: max(2.5rem, var(--control-size));
+  }
+
+  /* Tablet and desktop: keep Inset & Cards, Inset & Flat, and Flat Architectural visually distinct. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] .standalone-panel:has(.https-refusal) {
+      border-radius: 0.75rem;
+      box-shadow: var(--shadow-sheet);
+    }
+
+    :root[data-surface="hybrid"] .standalone-panel:has(.https-refusal) {
+      border: 1px solid var(--border-hairline);
+      border-radius: 0.625rem;
+      box-shadow: none;
+    }
+
+    :root[data-surface="hybrid"] .https-refusal-callout {
+      background: color-mix(in oklab, var(--bg-subtle) 65%, var(--bg-canvas));
+      border-radius: 0.5rem;
+    }
+
+    :root[data-surface="flat"] .standalone-panel:has(.https-refusal) {
+      border: 1px solid var(--border-strong);
+      border-radius: 0.25rem;
+      box-shadow: none;
+    }
+
+    :root[data-surface="flat"] .https-refusal-callout {
+      background: transparent;
+      border-radius: 0.25rem;
+      border-inline-start: 2px solid var(--status-warn);
+    }
+
+    :root[data-surface="flat"] .https-refusal[data-reason="https_required"] .https-refusal-callout {
+      border-inline-start-color: var(--accent);
+    }
+  }
+
+  /* Single phone look (<768px or coarse touch <500px tall): edge to edge, hairline dividers, tight padding. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    .standalone:has(.https-refusal) {
+      place-items: start stretch;
+      padding: 0;
+      background: var(--bg-canvas);
+    }
+
+    .standalone-panel:has(.https-refusal) {
+      max-inline-size: none;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+      padding: 1.5rem 1rem;
+    }
+
+    .https-refusal-callout {
+      border-inline: 0;
+      border-radius: 0;
+      padding-inline: 0;
+      padding-block: 0.875rem;
+      background: transparent;
+      border-block: 1px solid var(--border-hairline);
+    }
+  }
+
+  @media (forced-colors: active) {
+    .standalone-panel:has(.https-refusal),
+    .https-refusal-badge,
+    .https-refusal-callout,
+    .https-refusal-callout code,
+    .https-refusal-code {
+      border: 1px solid CanvasText;
+    }
+
+    .standalone a.https-refusal-cta {
+      border: 1px solid LinkText;
+    }
+  }
+}

@@ -852,13 +852,19 @@ const adminAI = createRoute({
 
 const validateAuthSearch = (search: Record<string, unknown>) => ({ next: validateNext(search.next) });
 
+async function loadFreshInstanceMeta({ context }: { context: { queryClient: QueryClient } }) {
+  return context.queryClient.fetchQuery({ ...instanceQuery, staleTime: 0 });
+}
+
 const login = createRoute({
   getParentRoute: () => root,
   path: '/login',
   validateSearch: validateAuthSearch,
   beforeLoad: async ({ context, search }) => {
-    const instance = await context.queryClient.fetchQuery({ ...instanceQuery, staleTime: 0 });
-    if (!instance.initialized) throw redirect({ to: '/setup', search, replace: true });
+    const instance = await loadFreshInstanceMeta({ context });
+    if (!instance.sign_in_refused_reason && !instance.initialized) {
+      throw redirect({ to: '/setup', search, replace: true });
+    }
   },
   pendingComponent: OpeningPending,
   component: withPreload(function LoginRoute() {
@@ -871,8 +877,10 @@ const forgotPassword = createRoute({
   path: '/forgot-password',
   validateSearch: validateAuthSearch,
   beforeLoad: async ({ context, search }) => {
-    const instance = await context.queryClient.fetchQuery({ ...instanceQuery, staleTime: 0 });
-    if (!instance.initialized) throw redirect({ to: '/setup', search, replace: true });
+    const instance = await loadFreshInstanceMeta({ context });
+    if (!instance.sign_in_refused_reason && !instance.initialized) {
+      throw redirect({ to: '/setup', search, replace: true });
+    }
   },
   pendingComponent: OpeningPending,
   component: withPreload(function ForgotPasswordRoute() {
@@ -885,8 +893,8 @@ const setup = createRoute({
   path: '/setup',
   validateSearch: validateAuthSearch,
   beforeLoad: async ({ context, search }) => {
-    const instance = await context.queryClient.fetchQuery({ ...instanceQuery, staleTime: 0 });
-    if (instance.initialized) {
+    const instance = await loadFreshInstanceMeta({ context });
+    if (!instance.sign_in_refused_reason && instance.initialized) {
       throw redirect({ to: '/login', search, replace: true });
     }
   },
@@ -913,6 +921,7 @@ const registration = createRoute({
   getParentRoute: () => root,
   path: '/register',
   validateSearch: validateAuthSearch,
+  beforeLoad: loadFreshInstanceMeta,
   pendingComponent: OpeningPending,
   component: withPreload(function RegistrationRoute() {
     return <LazyRegister next={registration.useSearch().next} />;
@@ -922,6 +931,7 @@ const registration = createRoute({
 const invite = createRoute({
   getParentRoute: () => root,
   path: '/invite',
+  beforeLoad: loadFreshInstanceMeta,
   pendingComponent: OpeningPending,
   component: withPreload(function InviteRoute() {
     const token = accountLinkToken(useLocation({ select: (location) => location.hash }));
@@ -932,6 +942,7 @@ const invite = createRoute({
 const resetRoutes = (['password', 'totp'] as const).map((kind) => createRoute({
   getParentRoute: () => root,
   path: kind === 'password' ? '/reset/password' : '/reset/totp',
+  beforeLoad: loadFreshInstanceMeta,
   pendingComponent: OpeningPending,
   component: withPreload(function ResetRoute() {
     const token = accountLinkToken(useLocation({ select: (location) => location.hash }));
@@ -964,6 +975,7 @@ const publicShareIndex = createRoute({
 const publicShare = createRoute({
   getParentRoute: () => root,
   path: '/s/$token',
+  beforeLoad: loadFreshInstanceMeta,
   pendingComponent: OpeningPending,
   component: withPreload(function PublicShareRoute() {
     const { token } = publicShare.useParams();
