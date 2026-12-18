@@ -6,11 +6,11 @@
     margin: auto;
     padding: 1.25rem;
     inline-size: min(26rem, calc(100vw - 2rem));
-    border-radius: var(--radius-lg, 0.75rem);
-    border: 1px solid var(--border-subtle, var(--border-hairline));
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-surface, var(--bg-canvas));
     color: var(--text-primary);
-    box-shadow: var(--shadow-lg, 0 20px 50px rgb(0 0 0 / 0.35));
+    box-shadow: var(--overlay-shadow);
   }
 
   .mail-folder-dialog[open] {
@@ -126,50 +126,5 @@
       color: CanvasText;
       border: 1px solid CanvasText;
     }
-  }
-
-  /* Folder actions: a button on each row that opens the shared folder menu. */
-  .mail-folder-more {
-    @apply grid size-7 shrink-0 place-items-center rounded-md p-0;
-    min-block-size: 1.75rem;
-    min-inline-size: 1.75rem;
-    color: var(--text-muted);
-    opacity: 0;
-  }
-
-  .mail-folder-row:hover .mail-folder-more,
-  .mail-folder-row:focus-within .mail-folder-more,
-  .mail-folder-row[data-menu-target] .mail-folder-more,
-  .mail-folder-more[aria-expanded="true"] {
-    opacity: 1;
-  }
-
-  @media (hover: none) {
-    .mail-folder-more {
-      opacity: 1;
-    }
-  }
-
-  @media (pointer: coarse) {
-    .mail-folder-more {
-      min-block-size: var(--control-size);
-      min-inline-size: var(--control-size);
-    }
-  }
-
-  .mail-folder-more:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .mail-folder-new {
-    @apply flex min-h-8 w-full items-center gap-2 rounded-md pe-2 text-start text-sm;
-    padding-inline-start: 1.75rem;
-    color: var(--text-muted);
-  }
-
-  .mail-folder-new:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
   }
 }

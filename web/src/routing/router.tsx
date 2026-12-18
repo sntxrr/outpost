@@ -135,11 +135,11 @@ const LazyOAuthConsent = lazyPage(() => import('../oauth/consent'), 'OAuthConsen
 const LazyUIKit = lazyPage(() => import('../components/ui/kit'), 'UIKit');
 
 function OpeningPending() {
-  return <Standalone title="Opening Outpost…" />;
+  return <Standalone title="Opening Outpost…" loading />;
 }
 
 function OpeningDraftPending() {
-  return <Standalone title="Opening draft…" />;
+  return <Standalone title="Opening draft…" loading />;
 }
 
 function WorkspacePending() {
@@ -179,7 +179,7 @@ function RouteError({ error, reset }: ErrorComponentProps) {
   }, [chunkError, error]);
 
   if (chunkError && reloadInFlight) {
-    return <Standalone title="Opening Outpost…" />;
+    return <Standalone title="Opening Outpost…" loading />;
   }
 
   return (

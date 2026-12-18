@@ -22,17 +22,21 @@
     gap: 0.625rem;
     max-inline-size: calc(100vw - 1.5rem);
     padding: 0.75rem;
-    border-radius: 0.875rem;
+    border-radius: var(--overlay-radius, 0.875rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     user-select: none;
   }
 
-  :root[data-surface="flat"] .pillar-switcher {
-    border-radius: 0.5rem;
-    border-color: var(--border-strong);
+  /* The switcher's tight look comes from the overlay properties (styles.css).
+     This keeps a phone as it was until the phone look (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .pillar-switcher {
+      border-radius: 0.5rem;
+      border-color: var(--border-strong);
+    }
   }
 
   .pillar-switcher-list {

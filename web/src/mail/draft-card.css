@@ -32,6 +32,14 @@
     box-shadow: none;
   }
 
+  /* Flat Architectural, tablet and desktop: the tight corner, dashed border
+     kept. Phones keep the rule above. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="flat"] .mail-draft-card {
+      border-radius: 0.25rem;
+    }
+  }
+
   .mail-draft-card-header {
     @apply flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1;
   }

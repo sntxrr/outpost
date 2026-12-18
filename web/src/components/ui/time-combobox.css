@@ -78,10 +78,6 @@
     border-color: var(--border-strong);
   }
 
-  :where(:root[data-surface="inset"]) .time-combobox-popup {
-    border-radius: 0.5rem;
-  }
-
   :where(:root[data-surface="hybrid"]) .time-combobox-field {
     border-radius: 0.375rem;
     background: var(--bg-canvas);
@@ -90,10 +86,6 @@
 
   :where(:root[data-surface="hybrid"]) .time-combobox-field:hover:not([data-disabled="true"]):not([data-readonly="true"]):not([data-invalid="true"]) {
     border-color: var(--border-strong);
-  }
-
-  :where(:root[data-surface="hybrid"]) .time-combobox-popup {
-    border-radius: 0.5rem;
   }
 
   :where(:root[data-surface="flat"]) .time-combobox-field,
@@ -106,12 +98,6 @@
   :where(:root[data-surface="flat"]) .time-combobox-field {
     background: var(--bg-canvas);
     border-color: var(--border-strong);
-  }
-
-  :where(:root[data-surface="flat"]) .time-combobox-popup {
-    border-radius: 0.25rem;
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
   }
 
   /* Validation error border wins over size and surface resting borders. */
@@ -220,11 +206,11 @@
     max-inline-size: min(20rem, calc(100vw - 1rem));
     max-block-size: min(16rem, var(--available-height, 16rem));
     padding: 0.25rem;
-    border-radius: 0.5rem;
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     transform-origin: var(--transform-origin);
     transition: opacity 0.12s, scale 0.12s;
   }

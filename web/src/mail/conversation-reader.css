@@ -77,6 +77,27 @@
     border-start-end-radius: 0.3125rem;
   }
 
+  /* Flat Architectural, tablet and desktop: a message is an object, so it
+     keeps its border and takes the tight corner. The header's corner is the
+     message's less its 1px border. Phones keep the rules above. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="flat"] .mail-conversation-message,
+    :root[data-surface="flat"] .mail-conversation-message[data-sent="true"] {
+      border-radius: 0.25rem;
+    }
+
+    :root[data-surface="flat"] .mail-conversation-message:not([open]) > summary,
+    :root[data-surface="flat"] .mail-conversation-message[data-sent="true"]:not([open]) > summary {
+      border-radius: 0.1875rem;
+    }
+
+    :root[data-surface="flat"] .mail-conversation-message[open] > summary,
+    :root[data-surface="flat"] .mail-conversation-message[data-sent="true"][open] > summary {
+      border-start-start-radius: 0.1875rem;
+      border-start-end-radius: 0.1875rem;
+    }
+  }
+
   .mail-conversation-message > summary {
     @apply flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2;
     list-style: none;

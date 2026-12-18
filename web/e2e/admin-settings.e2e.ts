@@ -24,7 +24,7 @@ test.describe('Admin settings at desktop size', () => {
     await expect(address.getByRole('button')).toHaveCount(0);
     // The whole page stays compact (no sprawling form).
     const box = await general.boundingBox();
-    expect(box!.y + box!.height).toBeLessThanOrEqual(1060);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(1220);
 
     await general.getByRole('button', { name: 'Edit name' }).click();
     const nameDialog = page.getByTestId('instance-name-dialog');

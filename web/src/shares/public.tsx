@@ -58,7 +58,7 @@ export function PublicSharePage({ token }: { token: string }) {
   });
 
   if (query.isPending) {
-    return <Standalone title="Opening Share Link…"><p role="status">Loading…</p></Standalone>;
+    return <Standalone title="Opening Share Link…" loading />;
   }
 
   if (query.isError) {

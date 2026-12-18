@@ -47,12 +47,14 @@
     color: var(--text-secondary);
     overflow-wrap: anywhere;
   }
-  :root[data-surface="hybrid"] .insecure-http-notice {
-    background: color-mix(in oklab, var(--status-warn) 9%, var(--bg-canvas));
-  }
-  :root[data-surface="flat"] .insecure-http-notice {
-    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
-    border-inline-start-width: 2px;
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="hybrid"] .insecure-http-notice {
+      background: color-mix(in oklab, var(--status-warn) 9%, var(--bg-canvas));
+    }
+    :root[data-surface="flat"] .insecure-http-notice {
+      background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+      border-inline-start-width: 2px;
+    }
   }
 
   @media (forced-colors: active) {

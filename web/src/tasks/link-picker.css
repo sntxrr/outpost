@@ -143,10 +143,10 @@
   .task-link-picker {
     margin-block-start: 0.4rem;
     padding: 0.5rem;
-    border-radius: 0.55rem;
-    border: 1px solid var(--border-strong);
+    border-radius: var(--overlay-radius, 0.55rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
+    box-shadow: var(--overlay-shadow);
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
@@ -323,11 +323,11 @@
     inline-size: min(32rem, calc(100vw - 2rem));
     max-inline-size: calc(100vw - 2rem);
     max-block-size: min(36rem, calc(100dvh - 3rem));
-    border-radius: 0.75rem;
-    border: 1px solid var(--border-hairline);
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     overflow: hidden;
   }
 

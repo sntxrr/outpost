@@ -692,6 +692,16 @@ test_e2e_harness_and_package_json_select_all() {
     assert_contains "$e2e_line" "e2e/admin-users.e2e.ts"
     assert_contains "$e2e_line" "e2e/storage.e2e.ts"
     assert_not_contains "$e2e_line" "(all specs)"
+
+    # A Surface manifest file selects the Surface scenarios in settings.e2e.ts.
+    git reset -q --hard main
+    mkdir -p web/e2e/surface-manifest
+    printf '// changed\n' >>web/e2e/surface-manifest/tasks.ts
+    git add web/e2e/surface-manifest/tasks.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    assert_contains "$e2e_line" "e2e/settings.e2e.ts"
+    assert_not_contains "$e2e_line" "(all specs)"
 }
 
 test_missing_v1_tag_fails_oasdiff_and_continues() {
