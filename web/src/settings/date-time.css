@@ -18,14 +18,15 @@
     color: var(--text-secondary);
   }
   .date-time-zone .calendar-zone-suggestions {
-    @apply grid max-h-56 gap-0.5 overflow-y-auto rounded-md p-1;
+    @apply grid max-h-56 gap-0.5 overflow-y-auto p-1;
     position: absolute;
     inset-block-start: calc(100% + 0.25rem);
     inset-inline: 0;
     z-index: 3;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.375rem);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
   }
   .date-time-zone .calendar-zone-suggestions:empty { display: none; }
   .date-time-zone .calendar-attendee-suggestion {

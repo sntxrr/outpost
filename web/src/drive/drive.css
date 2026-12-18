@@ -425,13 +425,20 @@
     list-style: none;
     margin: 0;
     padding: 0.25rem;
-    border-radius: 0.5rem;
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     max-block-size: 14rem;
     overflow-y: auto;
     overscroll-behavior: contain;
+  }
+  /* Tag suggestions read the overlay properties (styles.css) on tablet and desktop.
+     This keeps a phone's stronger border as it was until the phone look (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    .drive-tag-suggest-list {
+      border-color: var(--border-strong);
+    }
   }
   .drive-tag-suggest-list-inline {
     position: static;
@@ -748,6 +755,85 @@
   .drive-name-error { @apply m-0 text-xs; color: var(--status-err); }
   .drive-name-note { @apply m-0 text-xs; color: var(--text-muted); }
   .drive-draft { background: var(--bg-subtle); }
+
+  /* Surface styles on tablet and desktop (#1010):
+     - Inset & Cards: table, toolbar groups, Trash table and Details inspector are cards inside the inset sheet.
+     - Inset & Flat: flat hairline-split containers inside the same inset sheet.
+     - Flat Architectural: edge-to-edge work area (.work-surface in styles.css) with flat hairline-split
+       containers and tight 0.25rem corners on Grid tiles (which keep their border in every style). */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] .drive-table-scroll {
+      border-radius: 0.625rem;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+    }
+    :root[data-surface="inset"] .drive-table tbody tr:last-child :is(th, td) {
+      border-block-end: 0;
+    }
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-table-scroll {
+      border-block-start: 1px solid var(--border-hairline);
+      border-radius: 0;
+      background: transparent;
+    }
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-table thead th {
+      background: transparent;
+      color: var(--text-secondary);
+    }
+
+    :root[data-surface="inset"] [data-pillar="drive"] .pillar-bar-top :is(.drive-toolbar-end:not(:empty), .drive-selection) {
+      border-radius: 0.5rem;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      padding: 0.125rem;
+    }
+    :root[data-surface="flat"] [data-pillar="drive"] .pillar-bar-top:not([data-selecting="true"]) {
+      background: var(--bg-canvas);
+    }
+
+    :root[data-surface="inset"] .drive-search-toolbar {
+      border-radius: 0.625rem;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      padding: 0.5rem 0.75rem;
+    }
+    :root[data-surface="inset"] .drive-search-toolbar :is(.drive-chip:not([aria-pressed="true"]):not(:hover), .drive-sort select) {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+    }
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-search-toolbar {
+      border-block-start: 1px solid var(--border-hairline);
+      padding-block-start: 0.75rem;
+    }
+
+    :root[data-surface="inset"] .drive-details {
+      border-radius: 0.625rem;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+    }
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-details {
+      border: 0;
+      border-block-start: 1px solid var(--border-hairline);
+      border-radius: 0;
+      background: transparent;
+      padding-block: 0.75rem 0;
+      padding-inline: 0;
+    }
+    @container (min-width: 48rem) {
+      :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-details {
+        border-block-start: 0;
+        border-inline-start: 1px solid var(--border-hairline);
+        padding-block: 0;
+        padding-inline: 1rem 0;
+      }
+    }
+
+    :root[data-surface="flat"] .drive-card {
+      border-radius: 0.25rem;
+    }
+    :root[data-surface="flat"] .drive-card .drive-thumbnail {
+      border-radius: 0.1875rem;
+    }
+  }
 }
 
 /* Phone (#436): Drive opens on the files. One header row (back or the Drive

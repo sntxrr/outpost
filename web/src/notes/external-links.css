@@ -34,10 +34,10 @@
     inset-inline-end: 0;
     z-index: 4;
     padding: 0.1rem 0.35rem;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.3125rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.3125rem);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
+    box-shadow: var(--overlay-shadow);
     font-size: 0.72rem;
     line-height: 1.25;
     color: var(--text-secondary);
@@ -55,16 +55,24 @@
     block-size: 0.5rem;
   }
 
-  :root[data-surface="hybrid"] .outpost-cm-styled .cm-styled-external-link-edit {
-    background: var(--bg-subtle);
-    box-shadow: none;
-  }
+  /* The floating edit button's tight look comes from the overlay properties (styles.css).
+     These keep a phone as it was until the phone look (#1002) replaces them. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    .outpost-cm-styled .cm-styled-external-link-edit {
+      box-shadow: var(--shadow-sheet);
+    }
 
-  :root[data-surface="flat"] .outpost-cm-styled .cm-styled-external-link-edit {
-    border-radius: 0;
-    background: var(--bg-canvas);
-    border-color: var(--border-strong);
-    box-shadow: none;
+    :root[data-surface="hybrid"] .outpost-cm-styled .cm-styled-external-link-edit {
+      background: var(--bg-subtle);
+      box-shadow: none;
+    }
+
+    :root[data-surface="flat"] .outpost-cm-styled .cm-styled-external-link-edit {
+      border-radius: 0;
+      background: var(--bg-canvas);
+      border-color: var(--border-strong);
+      box-shadow: none;
+    }
   }
 
   .outpost-cm-styled .cm-styled-external-link:is(:hover, :focus-within) .cm-styled-external-link-edit {
