@@ -1,0 +1,194 @@
+import * as Haptics from 'expo-haptics';
+import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+
+import { useResponsiveLayout } from '../layout';
+import { useTheme } from '../theme';
+import type { AppId, ShellRouteId } from './apps';
+import { BottomTabBar } from './BottomTabBar';
+import { NavLabelOverlay, type LongPressNavItem } from './NavLabelOverlay';
+import { NavigationRail } from './NavigationRail';
+import { ShellHeader } from './ShellHeader';
+import { SidewaysIconStrip } from './SidewaysIconStrip';
+import { WorkbenchDrawer } from './WorkbenchDrawer';
+
+export interface ShellContextValue {
+  readonly activeRoute: ShellRouteId;
+  readonly workbenchOpen: boolean;
+  readonly canShowWorkbench: boolean;
+  readonly setWorkbenchOpen: (open: boolean) => void;
+  readonly toggleWorkbench: () => void;
+  readonly navigateTo: (route: ShellRouteId) => void;
+}
+
+const ShellContext = createContext<ShellContextValue | null>(null);
+
+export interface AppShellProps {
+  readonly activeRoute: ShellRouteId;
+  readonly onNavigate: (route: ShellRouteId) => void;
+  readonly children: React.ReactNode;
+}
+
+/**
+ * Unified six-App shell host implementing all three ADR-0035 presentations:
+ * - Upright phone (`bottom-tabs`): top header + content + 6-App bottom tab bar.
+ * - Sideways phone (`sideways-strip`): left icon-only strip (safe-area cleared) + header + content.
+ * - Tablet (`rail`, from 600pt): left Navigation Rail + header + content + Workbench drawer (>= 768pt).
+ */
+export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
+  const layout = useResponsiveLayout();
+  const { theme } = useTheme();
+
+  const [workbenchRequested, setWorkbenchRequested] = useState(false);
+  const [longPressedItem, setLongPressedItem] = useState<LongPressNavItem | null>(null);
+
+  const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
+
+  const toggleWorkbench = useCallback(() => {
+    setWorkbenchRequested((prev) => !prev);
+  }, []);
+
+  const handleNavigate = useCallback(
+    (route: ShellRouteId) => {
+      setLongPressedItem(null);
+      onNavigate(route);
+    },
+    [onNavigate],
+  );
+
+  const handleSelectApp = useCallback(
+    (appId: AppId) => {
+      handleNavigate(appId);
+    },
+    [handleNavigate],
+  );
+
+  const handleSelectSettings = useCallback(() => {
+    handleNavigate('settings');
+  }, [handleNavigate]);
+
+  const handleLongPressItem = useCallback((item: LongPressNavItem) => {
+    setLongPressedItem(item);
+    void Haptics.selectionAsync().catch(() => undefined);
+  }, []);
+
+  const dismissLongPress = useCallback(() => {
+    setLongPressedItem(null);
+  }, []);
+
+  const contextValue = useMemo<ShellContextValue>(
+    () => ({
+      activeRoute,
+      workbenchOpen,
+      canShowWorkbench: layout.canShowWorkbench,
+      setWorkbenchOpen: setWorkbenchRequested,
+      toggleWorkbench,
+      navigateTo: handleNavigate,
+    }),
+    [activeRoute, workbenchOpen, layout.canShowWorkbench, toggleWorkbench, handleNavigate],
+  );
+
+  const contentColumn = (
+    <View style={styles.mainColumn}>
+      <ShellHeader
+        activeRoute={activeRoute}
+        layout={layout}
+        workbenchOpen={workbenchOpen}
+        onSelectSettings={handleSelectSettings}
+        onToggleWorkbench={toggleWorkbench}
+      />
+      <View style={styles.workspaceRow}>
+        <View style={styles.contentSlot}>{children}</View>
+        {workbenchOpen ? (
+          <WorkbenchDrawer onClose={() => setWorkbenchRequested(false)} />
+        ) : null}
+      </View>
+    </View>
+  );
+
+  return (
+    <ShellContext.Provider value={contextValue}>
+      <View
+        testID="outpost-app-shell"
+        style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
+      >
+        {layout.navigationMode === 'rail' ? (
+          <View style={styles.horizontalShell}>
+            <NavigationRail
+              activeRoute={activeRoute}
+              canShowWorkbench={layout.canShowWorkbench}
+              workbenchOpen={workbenchOpen}
+              onSelectApp={handleSelectApp}
+              onSelectSettings={handleSelectSettings}
+              onToggleWorkbench={toggleWorkbench}
+              onLongPressItem={handleLongPressItem}
+            />
+            {contentColumn}
+          </View>
+        ) : layout.navigationMode === 'sideways-strip' ? (
+          <View style={styles.horizontalShell}>
+            <SidewaysIconStrip
+              activeRoute={activeRoute}
+              isCompactLandscape={layout.isCompactLandscape}
+              onSelectApp={handleSelectApp}
+              onLongPressItem={handleLongPressItem}
+            />
+            {contentColumn}
+          </View>
+        ) : (
+          <View style={styles.verticalShell}>
+            {contentColumn}
+            <BottomTabBar
+              activeRoute={activeRoute}
+              isNarrowPhone={layout.isNarrowPhone}
+              onSelectApp={handleSelectApp}
+              onLongPressItem={handleLongPressItem}
+            />
+          </View>
+        )}
+
+        <NavLabelOverlay item={longPressedItem} onDismiss={dismissLongPress} />
+      </View>
+    </ShellContext.Provider>
+  );
+}
+
+export function useShell(): ShellContextValue {
+  const ctx = useContext(ShellContext);
+  if (!ctx) {
+    throw new Error('useShell must be used within an AppShell');
+  }
+  return ctx;
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    position: 'relative',
+  },
+  verticalShell: {
+    flex: 1,
+    flexDirection: 'column',
+  },
+  horizontalShell: {
+    flex: 1,
+    flexDirection: 'row',
+  },
+  mainColumn: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+    flexDirection: 'column',
+  },
+  workspaceRow: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+    flexDirection: 'row',
+  },
+  contentSlot: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+  },
+});

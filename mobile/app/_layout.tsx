@@ -21,7 +21,10 @@ function RootNavigator() {
           headerShown: false,
           contentStyle: { backgroundColor: theme.colors.bgChrome },
         }}
-      />
+      >
+        <Stack.Screen name="index" />
+        <Stack.Screen name="(tabs)" />
+      </Stack>
     </>
   );
 }
