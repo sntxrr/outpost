@@ -277,7 +277,7 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		if res.Session != nil {
 			s := toSessionResponse(*res.Session)
 			out.Body.Session = &s
-			out.SetCookie = []string{buildSessionCookie(deps.Config(), deps.Clock, res.SessionToken, res.SessionExpires).String()}
+			out.SetCookie = []string{buildSessionCookie(auth.UseSecureCookiesContext(ctx, deps.Config()), deps.Clock, res.SessionToken, res.SessionExpires).String()}
 		}
 		return out, nil
 	})
@@ -389,7 +389,7 @@ func registerAuthRoutes(api huma.API, authedAPI huma.API, stepUpAPI huma.API, de
 		}
 		return &logoutOutput{
 			Status:    status,
-			SetCookie: buildClearSessionCookieHeaders(deps.Config()),
+			SetCookie: buildClearSessionCookieHeaders(auth.UseSecureCookiesContext(ctx, deps.Config())),
 			Location:  location, CacheControl: "no-store", ReferrerPolicy: "no-referrer",
 		}, nil
 	})
@@ -752,12 +752,12 @@ func buildLoginOutput(ctx context.Context, deps Dependencies, svc *auth.Service,
 	if res.Session != nil {
 		s := toSessionResponse(*res.Session)
 		out.Body.Session = &s
-		out.SetCookie = []string{buildSessionCookie(deps.Config(), deps.Clock, res.SessionToken, res.SessionExpires).String()}
+		out.SetCookie = []string{buildSessionCookie(auth.UseSecureCookiesContext(ctx, deps.Config()), deps.Clock, res.SessionToken, res.SessionExpires).String()}
 	}
 	return out
 }
 
-func buildSessionCookie(cfg *config.Config, clk clock.Clock, rawToken string, expiresAt time.Time) *http.Cookie {
+func buildSessionCookie(secure bool, clk clock.Clock, rawToken string, expiresAt time.Time) *http.Cookie {
 	if clk == nil {
 		clk = clock.RealClock{}
 	}
@@ -765,14 +765,13 @@ func buildSessionCookie(cfg *config.Config, clk clock.Clock, rawToken string, ex
 	if maxAge < 1 {
 		maxAge = 1
 	}
-	isHTTPS := cfg != nil && cfg.IsHTTPS()
 	return &http.Cookie{
-		Name:     auth.SessionCookieNameForHTTPS(isHTTPS),
+		Name:     auth.SessionCookieNameForHTTPS(secure),
 		Value:    rawToken,
 		Path:     "/",
 		Domain:   "",
 		HttpOnly: true,
-		Secure:   isHTTPS,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		Expires:  expiresAt.UTC(),
 		MaxAge:   maxAge,
@@ -793,8 +792,8 @@ func buildClearCookie(name string, secure bool) *http.Cookie {
 	}
 }
 
-func buildClearSessionCookies(cfg *config.Config) []*http.Cookie {
-	if cfg != nil && cfg.IsHTTPS() {
+func buildClearSessionCookies(secure bool) []*http.Cookie {
+	if secure {
 		return []*http.Cookie{
 			buildClearCookie(auth.HostSessionCookieName, true),
 			buildClearCookie(auth.SessionCookieName, true),
@@ -805,8 +804,8 @@ func buildClearSessionCookies(cfg *config.Config) []*http.Cookie {
 	}
 }
 
-func buildClearSessionCookieHeaders(cfg *config.Config) []string {
-	cookies := buildClearSessionCookies(cfg)
+func buildClearSessionCookieHeaders(secure bool) []string {
+	cookies := buildClearSessionCookies(secure)
 	headers := make([]string, len(cookies))
 	for i, c := range cookies {
 		headers[i] = c.String()

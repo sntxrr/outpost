@@ -224,10 +224,20 @@ func New(opts Options) (*Instance, error) {
 	inst.auth.Store(&authHolder{auth: auth})
 
 	if initialCfg.IsNonLoopbackHTTP() {
-		logger.Warn("OUTPOST_PUBLIC_URL uses insecure http:// on a non-loopback host; session cookies will omit Secure and HSTS is disabled",
-			"public_url", initialCfg.PublicURL,
-			"insecure_http_warning", true,
-		)
+		if initialCfg.HTTPSEnforced() {
+			logger.Warn("OUTPOST_PUBLIC_URL uses plain http:// on a non-loopback host while OUTPOST_HTTPS_ENFORCEMENT=enforce; Outpost is running in a limited state refusing sign-in, authenticated requests, and Share Links until OUTPOST_PUBLIC_URL is changed to https://",
+				"public_url", initialCfg.PublicURL,
+				"https_enforcement", initialCfg.HTTPSEnforcement,
+				"insecure_http_warning", true,
+				"limited_http_state", true,
+			)
+		} else {
+			logger.Warn("OUTPOST_PUBLIC_URL uses plain http:// on a non-loopback host; the next release will refuse plain-HTTP sign-in. Change OUTPOST_PUBLIC_URL to https:// behind a TLS reverse proxy with OUTPOST_TRUSTED_PROXIES (or direct TLS), or opt in early with OUTPOST_HTTPS_ENFORCEMENT=enforce",
+				"public_url", initialCfg.PublicURL,
+				"https_enforcement", initialCfg.HTTPSEnforcement,
+				"insecure_http_warning", true,
+			)
+		}
 	}
 
 	router, err := httpapi.NewRouter(httpapi.Dependencies{

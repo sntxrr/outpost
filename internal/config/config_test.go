@@ -1,8 +1,10 @@
 package config_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tumbleweedlabs/outpost/internal/config"
@@ -107,15 +109,16 @@ func TestPublicURLSchemeHelpers(t *testing.T) {
 	cases := []struct {
 		url             string
 		wantHTTPS       bool
+		wantLoopHTTP    bool
 		wantNonLoopHTTP bool
 	}{
-		{url: "https://outpost.example.com", wantHTTPS: true, wantNonLoopHTTP: false},
-		{url: "http://localhost:8080", wantHTTPS: false, wantNonLoopHTTP: false},
-		{url: "http://127.0.0.1:8080", wantHTTPS: false, wantNonLoopHTTP: false},
-		{url: "http://[::1]:8080", wantHTTPS: false, wantNonLoopHTTP: false},
-		{url: "http://app.localhost:8080", wantHTTPS: false, wantNonLoopHTTP: false},
-		{url: "http://192.168.1.50:8080", wantHTTPS: false, wantNonLoopHTTP: true},
-		{url: "http://outpost.lan:8080", wantHTTPS: false, wantNonLoopHTTP: true},
+		{url: "https://outpost.example.com", wantHTTPS: true, wantLoopHTTP: false, wantNonLoopHTTP: false},
+		{url: "http://localhost:8080", wantHTTPS: false, wantLoopHTTP: true, wantNonLoopHTTP: false},
+		{url: "http://127.0.0.1:8080", wantHTTPS: false, wantLoopHTTP: true, wantNonLoopHTTP: false},
+		{url: "http://[::1]:8080", wantHTTPS: false, wantLoopHTTP: true, wantNonLoopHTTP: false},
+		{url: "http://app.localhost:8080", wantHTTPS: false, wantLoopHTTP: true, wantNonLoopHTTP: false},
+		{url: "http://192.168.1.50:8080", wantHTTPS: false, wantLoopHTTP: false, wantNonLoopHTTP: true},
+		{url: "http://outpost.lan:8080", wantHTTPS: false, wantLoopHTTP: false, wantNonLoopHTTP: true},
 	}
 
 	for _, tc := range cases {
@@ -128,9 +131,99 @@ func TestPublicURLSchemeHelpers(t *testing.T) {
 		if cfg.IsHTTPS() != tc.wantHTTPS {
 			t.Fatalf("%q: IsHTTPS() = %v, want %v", tc.url, cfg.IsHTTPS(), tc.wantHTTPS)
 		}
+		if cfg.IsLoopbackHTTP() != tc.wantLoopHTTP {
+			t.Fatalf("%q: IsLoopbackHTTP() = %v, want %v", tc.url, cfg.IsLoopbackHTTP(), tc.wantLoopHTTP)
+		}
 		if cfg.IsNonLoopbackHTTP() != tc.wantNonLoopHTTP {
 			t.Fatalf("%q: IsNonLoopbackHTTP() = %v, want %v", tc.url, cfg.IsNonLoopbackHTTP(), tc.wantNonLoopHTTP)
 		}
+	}
+}
+
+func TestPublicURLInvalidRefusesToStart(t *testing.T) {
+	t.Parallel()
+
+	badURLs := []string{
+		"ftp://example.com",
+		"https://",
+		"http://",
+		"http://:8080",
+		"example.com",
+		"http://[::1",
+		"https://example.com:notaport",
+	}
+	for _, raw := range badURLs {
+		_, err := config.Resolve(config.Input{
+			Env: map[string]string{"OUTPOST_PUBLIC_URL": raw},
+		})
+		if err == nil {
+			t.Fatalf("Resolve(OUTPOST_PUBLIC_URL=%q) succeeded, want error", raw)
+		}
+		if !strings.Contains(err.Error(), "OUTPOST_PUBLIC_URL") {
+			t.Fatalf("Resolve(OUTPOST_PUBLIC_URL=%q) error %q does not name OUTPOST_PUBLIC_URL", raw, err.Error())
+		}
+	}
+}
+
+func TestHTTPSEnforcementConfig(t *testing.T) {
+	t.Parallel()
+
+	// Default is warn, infra-only and locked.
+	defCfg, err := config.Resolve(config.Input{})
+	if err != nil {
+		t.Fatalf("Resolve(default): %v", err)
+	}
+	if defCfg.HTTPSEnforcement != config.HTTPSEnforcementWarn || defCfg.HTTPSEnforced() || defCfg.InLimitedHTTPState() {
+		t.Fatalf("default enforcement = %q (enforced=%v limited=%v), want warn/false/false",
+			defCfg.HTTPSEnforcement, defCfg.HTTPSEnforced(), defCfg.InLimitedHTTPState())
+	}
+	setting, ok := defCfg.Setting(config.HTTPSEnforcementKey)
+	if !ok || setting.Scope != config.ScopeInfra || !setting.Locked || !setting.RestartRequired {
+		t.Fatalf("security.https_enforcement metadata = %+v, want infra/locked/restart", setting)
+	}
+
+	// DB override is ignored and runtime patch is rejected with ErrSettingLocked.
+	dbCfg, err := config.Resolve(config.Input{
+		DBSettings: map[string]string{config.HTTPSEnforcementKey: "enforce"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(db): %v", err)
+	}
+	if dbCfg.HTTPSEnforced() {
+		t.Fatal("infra security.https_enforcement must ignore DB overrides")
+	}
+	if _, err := dbCfg.WithOperationalSettings(map[string]string{config.HTTPSEnforcementKey: "enforce"}); !errors.Is(err, config.ErrSettingLocked) {
+		t.Fatalf("WithOperationalSettings(https_enforcement) = %v, want ErrSettingLocked", err)
+	}
+
+	// TOML [security] https_enforcement = "enforce" is accepted, and env overrides TOML.
+	tomlCfg, err := config.Resolve(config.Input{
+		TOMLBytes: []byte("[security]\nhttps_enforcement = \" ENFORCE \"\n"),
+		Env:       map[string]string{"OUTPOST_PUBLIC_URL": "http://outpost.lan:8080"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(toml enforce): %v", err)
+	}
+	if tomlCfg.HTTPSEnforcement != config.HTTPSEnforcementEnforce || !tomlCfg.HTTPSEnforced() || !tomlCfg.InLimitedHTTPState() {
+		t.Fatalf("toml enforce = %q (enforced=%v limited=%v), want enforce/true/true",
+			tomlCfg.HTTPSEnforcement, tomlCfg.HTTPSEnforced(), tomlCfg.InLimitedHTTPState())
+	}
+	envCfg, err := config.Resolve(config.Input{
+		TOMLBytes: []byte("[security]\nhttps_enforcement = \"enforce\"\n"),
+		Env:       map[string]string{"OUTPOST_HTTPS_ENFORCEMENT": "WARN"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(env warn over toml): %v", err)
+	}
+	if envCfg.HTTPSEnforced() {
+		t.Fatal("env OUTPOST_HTTPS_ENFORCEMENT=WARN should override TOML enforce")
+	}
+
+	// Unknown value fails with a clear error naming OUTPOST_HTTPS_ENFORCEMENT.
+	if _, err := config.Resolve(config.Input{
+		Env: map[string]string{"OUTPOST_HTTPS_ENFORCEMENT": "strict"},
+	}); err == nil || !strings.Contains(err.Error(), "OUTPOST_HTTPS_ENFORCEMENT") {
+		t.Fatalf("Resolve(invalid OUTPOST_HTTPS_ENFORCEMENT) err = %v, want error naming OUTPOST_HTTPS_ENFORCEMENT", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -61,5 +62,51 @@ func TestVerifyCookieCSRF(t *testing.T) {
 				t.Fatalf("unexpected CSRF block: %+v", prob)
 			}
 		})
+	}
+}
+
+func TestVerifyCookieCSRFUsesSharedSecureRequestHelper(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.Resolve(config.Input{
+		Env: map[string]string{
+			"OUTPOST_PUBLIC_URL":      "https://outpost.example.com",
+			"OUTPOST_TRUSTED_PROXIES": "10.0.0.0/8",
+		},
+	})
+	if err != nil {
+		t.Fatalf("config.Resolve: %v", err)
+	}
+	cfgFn := func() *config.Config { return cfg }
+
+	// Trusted proxy asserting X-Forwarded-Proto: https + X-Forwarded-Host allows that https origin.
+	reqTrusted := httptest.NewRequest(http.MethodPost, "http://internal:8080/api/v1/auth/logout", nil)
+	reqTrusted.RemoteAddr = "10.0.0.5:43210"
+	reqTrusted.Host = "internal:8080"
+	reqTrusted.Header.Set("X-Forwarded-Proto", "https")
+	reqTrusted.Header.Set("X-Forwarded-Host", "alt.example.com")
+	reqTrusted.Header.Set("Origin", "https://alt.example.com")
+	if prob := verifyCookieCSRF(reqTrusted, cfgFn); prob != nil {
+		t.Fatalf("trusted proxy HTTPS origin blocked unexpectedly: %+v", prob)
+	}
+
+	// Untrusted proxy spoofing X-Forwarded-Proto: https + X-Forwarded-Host is rejected.
+	reqUntrusted := httptest.NewRequest(http.MethodPost, "http://internal:8080/api/v1/auth/logout", nil)
+	reqUntrusted.RemoteAddr = "198.51.100.9:43210"
+	reqUntrusted.Host = "internal:8080"
+	reqUntrusted.Header.Set("X-Forwarded-Proto", "https")
+	reqUntrusted.Header.Set("X-Forwarded-Host", "alt.example.com")
+	reqUntrusted.Header.Set("Origin", "https://alt.example.com")
+	if prob := verifyCookieCSRF(reqUntrusted, cfgFn); prob == nil || prob.Code != "csrf_failed" {
+		t.Fatalf("untrusted proxy spoofed origin = %+v, want csrf_failed", prob)
+	}
+
+	// Direct TLS request allows its https:// Host origin.
+	reqTLS := httptest.NewRequest(http.MethodPost, "https://direct.example.com/api/v1/auth/logout", nil)
+	reqTLS.TLS = &tls.ConnectionState{}
+	reqTLS.Host = "direct.example.com"
+	reqTLS.Header.Set("Origin", "https://direct.example.com")
+	if prob := verifyCookieCSRF(reqTLS, cfgFn); prob != nil {
+		t.Fatalf("direct TLS origin blocked unexpectedly: %+v", prob)
 	}
 }

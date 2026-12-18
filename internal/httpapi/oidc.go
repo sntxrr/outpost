@@ -65,7 +65,7 @@ func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminSt
 			WriteProblem(w, r, mapAuthError(r.Context(), deps.Logger, err))
 			return
 		}
-		http.SetCookie(w, oidcStateCookie(deps, start.State, start.BrowserToken, int(start.ExpiresAt.Sub(deps.Clock.Now()).Seconds())))
+		http.SetCookie(w, oidcStateCookie(auth.UseSecureCookies(r, deps.Config()), start.State, start.BrowserToken, int(start.ExpiresAt.Sub(deps.Clock.Now()).Seconds())))
 		http.Redirect(w, r, start.URL, http.StatusFound)
 	})
 
@@ -87,7 +87,8 @@ func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminSt
 			WriteProblem(w, r, mapAuthError(r.Context(), deps.Logger, auth.ErrOIDCFlow))
 			return
 		}
-		http.SetCookie(w, oidcStateCookie(deps, state, "", -1))
+		secureCookies := auth.UseSecureCookies(r, deps.Config())
+		http.SetCookie(w, oidcStateCookie(secureCookies, state, "", -1))
 		p, _ := svc.AuthenticateSession(r.Context(), r)
 		ci := ClientInfoFromContext(r.Context())
 		code := query.Get("code")
@@ -108,7 +109,7 @@ func registerOIDCRoutes(root chi.Router, authedAPI, stepUpAPI, adminAPI, adminSt
 			return
 		}
 		if result.Session != nil {
-			http.SetCookie(w, buildSessionCookie(deps.Config(), deps.Clock, result.Session.SessionToken, result.Session.SessionExpires))
+			http.SetCookie(w, buildSessionCookie(secureCookies, deps.Clock, result.Session.SessionToken, result.Session.SessionExpires))
 		} else if p != nil {
 			reissueLegacySessionCookieWithClock(w, r, p, deps.Config(), deps.Clock)
 		}
@@ -201,16 +202,16 @@ func oidcStartHandler(deps Dependencies, purpose auth.OIDCPurpose, defaultNext s
 		if err != nil {
 			return nil, mapAuthError(ctx, deps.Logger, err)
 		}
-		cookie := oidcStateCookie(deps, start.State, start.BrowserToken, int(start.ExpiresAt.Sub(deps.Clock.Now()).Seconds()))
+		cookie := oidcStateCookie(auth.UseSecureCookiesContext(ctx, deps.Config()), start.State, start.BrowserToken, int(start.ExpiresAt.Sub(deps.Clock.Now()).Seconds()))
 		out := &oidcStartOutput{SetCookie: []string{cookie.String()}, CacheControl: "no-store"}
 		out.Body.AuthorizationURL = start.URL
 		return out, nil
 	}
 }
 
-func oidcStateCookie(deps Dependencies, state, value string, maxAge int) *http.Cookie {
+func oidcStateCookie(secure bool, state, value string, maxAge int) *http.Cookie {
 	return &http.Cookie{
 		Name: auth.OIDCStateCookiePrefix + state, Value: value, Path: auth.OIDCCallbackPath,
-		MaxAge: maxAge, HttpOnly: true, Secure: deps.Config().IsHTTPS(), SameSite: http.SameSiteLaxMode,
+		MaxAge: maxAge, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
 	}
 }

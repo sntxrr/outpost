@@ -127,14 +127,14 @@ func reissueLegacySessionCookieWithClock(w http.ResponseWriter, r *http.Request,
 	if r.URL != nil && r.URL.Path == "/api/v1/auth/logout" {
 		return
 	}
-	if cfg == nil || !cfg.IsHTTPS() {
+	if !auth.UseSecureCookies(r, cfg) {
 		return
 	}
 	token, isLegacy, ok := auth.ResolveSessionCookieToken(r, true)
 	if !ok || !isLegacy {
 		return
 	}
-	http.SetCookie(w, buildSessionCookie(cfg, clk, token, *cookieExp))
+	http.SetCookie(w, buildSessionCookie(true, clk, token, *cookieExp))
 	http.SetCookie(w, buildClearCookie(auth.SessionCookieName, true))
 }
 

@@ -7,6 +7,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 )
 
@@ -79,7 +80,7 @@ func registerAdminSettings(adminAPI, stepUpAPI huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapAuthError(ctx, deps.Logger, err)
 		}
-		downloadAvailable := notice.ShowWarning && ClientInfoFromContext(ctx).Scheme == "https" && svc.GeneratedMasterKeyDownloadAvailable()
+		downloadAvailable := notice.ShowWarning && httpx.IsSecureContext(ctx) && svc.GeneratedMasterKeyDownloadAvailable()
 		return masterKeyBackupResponse(notice, downloadAvailable), nil
 	})
 
@@ -136,7 +137,7 @@ type masterKeyDownloadOutput struct {
 }
 
 func requireMasterKeyHTTPS(ctx context.Context) error {
-	if ClientInfoFromContext(ctx).Scheme != "https" {
+	if !httpx.IsSecureContext(ctx) {
 		return NewProblem(http.StatusForbidden, "https_required", "Master Key download requires HTTPS")
 	}
 	return nil

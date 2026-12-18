@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/clock"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 )
 
 func TestNormalizeOAuthScopesForPurpose(t *testing.T) {
@@ -122,6 +123,7 @@ func TestMatchRegisteredRedirectURI(t *testing.T) {
 		{name: "mcp loopback rejects path mismatch", registered: "http://127.0.0.1/cb", requested: "http://127.0.0.1:55123/other", isMCP: true, want: false},
 		{name: "mcp loopback rejects extra query", registered: "http://127.0.0.1/cb", requested: "http://127.0.0.1:55123/cb?x=1", isMCP: true, want: false},
 		{name: "mcp rejects port zero", registered: "http://127.0.0.1/cb", requested: "http://127.0.0.1:0/cb", isMCP: true, want: false},
+		{name: "rfc 8252 rejects *.localhost subdomain ephemeral port", registered: "http://app.localhost/cb", requested: "http://app.localhost:55123/cb", isMCP: true, want: false},
 	}
 
 	for _, tc := range cases {
@@ -133,6 +135,31 @@ func TestMatchRegisteredRedirectURI(t *testing.T) {
 					tc.registered, tc.requested, tc.clientLoopback, tc.isMCP, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsLoopbackRedirectHostSeparateFromHTTPXLoopback(t *testing.T) {
+	t.Parallel()
+
+	// RFC 8252 allows exact localhost, IPv4 loopback, and IPv6 loopback.
+	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "::1"} {
+		if !isLoopbackRedirectHost(host) {
+			t.Fatalf("isLoopbackRedirectHost(%q) = false, want true", host)
+		}
+		if !httpx.IsLoopbackHost(host) {
+			t.Fatalf("httpx.IsLoopbackHost(%q) = false, want true", host)
+		}
+	}
+
+	// *.localhost is a loopback host for HTTP/HSTS/public-URL policy,
+	// but MUST be rejected by RFC 8252 loopback redirect matching.
+	for _, host := range []string{"app.localhost", "sub.domain.localhost"} {
+		if isLoopbackRedirectHost(host) {
+			t.Fatalf("isLoopbackRedirectHost(%q) = true, want false (RFC 8252 rejects *.localhost)", host)
+		}
+		if !httpx.IsLoopbackHost(host) {
+			t.Fatalf("httpx.IsLoopbackHost(%q) = false, want true", host)
+		}
 	}
 }
 

@@ -54,7 +54,7 @@ Both commands read the database without changing it, and run while Outpost is ru
 | Key | Environment variable | Type | Default | Scope | Restart | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `server.listen_addr` | `OUTPOST_LISTEN_ADDR` | `string` | `:8080` | `infra` | Yes | TCP address the HTTP(S) server binds to (e.g. :8080 or 127.0.0.1:8080). |
-| `server.public_url` | `OUTPOST_PUBLIC_URL` | `string` | `http://localhost:8080` | `infra` | Yes | Canonical public URL of the Instance used for links, OIDC callbacks, and cookie Secure/HSTS behavior. |
+| `server.public_url` | `OUTPOST_PUBLIC_URL` | `string` | `http://localhost:8080` | `infra` | Yes | Canonical public URL of the Instance used for links, OIDC callbacks, and cookie Secure/HSTS behavior. Must be https:// for any networked deployment; plain http:// is only supported for same-machine loopback access (localhost, *.localhost, 127.0.0.1, ::1). |
 | `server.trusted_proxies` | `OUTPOST_TRUSTED_PROXIES` | `string_list` | `[]` | `infra` | Yes | Comma-separated IPs or CIDRs allowed to supply X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host. |
 | `server.dev_mode` | `OUTPOST_DEV_MODE` | `bool` | `false` | `infra` | Yes | Enable local development ergonomics including /api/v1/openapi.json and /api/v1/docs. |
 
@@ -77,6 +77,7 @@ Both commands read the database without changing it, and run while Outpost is ru
 | --- | --- | --- | --- | --- | --- | --- |
 | `security.master_key` | `OUTPOST_MASTER_KEY` | `string` | `""` | `infra` | Yes | Instance Master Key material (or key ring) used to wrap data encryption keys. *(Secret)* |
 | `security.master_key_file` | `OUTPOST_MASTER_KEY_FILE` | `string` | `""` | `infra` | Yes | Path to a file containing the Instance Master Key. |
+| `security.https_enforcement` | `OUTPOST_HTTPS_ENFORCEMENT` | `string` | `warn` | `infra` | Yes | Plain-HTTP enforcement policy: warn (default; logs a startup warning before the next release requires HTTPS) or enforce (refuses sign-in, authenticated requests, and Share Links over plain HTTP except same-machine loopback). |
 
 ## Storage
 
