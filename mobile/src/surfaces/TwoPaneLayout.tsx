@@ -80,12 +80,18 @@ export function TwoPaneLayout({
                 flex: 0,
                 backgroundColor: colors.bgCanvas,
                 borderRadius: surfaceMetrics.workSurfaceRadius,
-                overflow: 'hidden',
               },
               sheetShadow,
             ]}
           >
-            {listPane}
+            <View
+              style={[
+                styles.paneBase,
+                { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
+              ]}
+            >
+              {listPane}
+            </View>
           </View>
           <View
             testID={`${testID}-detail-pane`}
@@ -95,12 +101,18 @@ export function TwoPaneLayout({
                 flex: 1,
                 backgroundColor: colors.bgCanvas,
                 borderRadius: surfaceMetrics.workSurfaceRadius,
-                overflow: 'hidden',
               },
               sheetShadow,
             ]}
           >
-            {activeDetail}
+            <View
+              style={[
+                styles.paneBase,
+                { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
+              ]}
+            >
+              {activeDetail}
+            </View>
           </View>
         </View>
       );

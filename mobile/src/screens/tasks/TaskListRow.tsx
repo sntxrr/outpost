@@ -7,7 +7,7 @@ import { SurfaceRow } from '@/surfaces';
 import type { SyntheticTask } from '@/synthetic';
 import { useTheme } from '@/theme';
 
-import { getSubtaskProgress, getTaskPriorityMeta } from './types';
+import { getSubtaskProgress, getTaskPriorityMeta, resolvePriorityToneColor } from './types';
 
 export interface TaskListRowProps {
   readonly task: SyntheticTask;
@@ -36,12 +36,7 @@ export function TaskListRow({
   const subtaskProgress = getSubtaskProgress(task);
   const pillRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
-  const priorityColor =
-    priorityMeta?.tone === 'err'
-      ? colors.statusErr
-      : priorityMeta?.tone === 'warn'
-        ? colors.statusWarn
-        : colors.textMuted;
+  const priorityColor = resolvePriorityToneColor(priorityMeta?.tone, colors);
 
   const isDueToday = Boolean(task.due_label?.startsWith('Today'));
 

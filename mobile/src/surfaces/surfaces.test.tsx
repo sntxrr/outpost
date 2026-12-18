@@ -45,9 +45,11 @@ describe('Surface primitives', () => {
     const flat = await renderSurface('flat');
 
     // Inset & Cards: outer margin, rounded sheet, shadow + carded rounded rows
+    // Outer shadow View must not set overflow: 'hidden' or iOS clips drop shadows.
     expect(inset.wsStyle.margin).toBe(12);
     expect(inset.wsStyle.borderRadius).toBe(10);
     expect(inset.wsStyle.borderWidth).toBe(1);
+    expect(inset.wsStyle.overflow).not.toBe('hidden');
     expect(inset.rowStyle.borderRadius).toBe(10);
     expect(inset.rowStyle.marginHorizontal).toBe(12);
 

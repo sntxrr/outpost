@@ -52,22 +52,36 @@ export function WorkbenchDrawer({ onClose }: WorkbenchDrawerProps) {
           ? [
               {
                 backgroundColor: colors.bgCanvas,
-                marginTop: surfaceMetrics.workSurfaceMargin,
-                marginRight: surfaceMetrics.workSurfaceMargin,
-                marginBottom: surfaceMetrics.workSurfaceMargin,
+                top: surfaceMetrics.workSurfaceMargin,
+                right: surfaceMetrics.workSurfaceMargin,
+                bottom: surfaceMetrics.workSurfaceMargin,
                 borderRadius: surfaceMetrics.workSurfaceRadius,
-                overflow: 'hidden',
               },
-              shadowTokenToStyle(shadows.shadowSheet),
+              shadowTokenToStyle(shadows.shadowOverlay),
             ]
-          : {
-              backgroundColor: colors.bgSidebar,
-              borderLeftWidth: 1,
-              borderLeftColor: colors.borderHairline,
-            },
+          : [
+              {
+                backgroundColor: colors.bgSidebar,
+                top: 0,
+                right: 0,
+                bottom: 0,
+                borderLeftWidth: 1,
+                borderLeftColor: colors.borderStrong,
+              },
+              shadowTokenToStyle(shadows.shadowOverlay),
+            ],
       ]}
     >
       <View
+        style={[
+          styles.drawerInner,
+          isInsetDrawer && {
+            borderRadius: surfaceMetrics.workSurfaceRadius,
+            overflow: 'hidden',
+          },
+        ]}
+      >
+        <View
         style={[
           styles.header,
           {
@@ -226,13 +240,20 @@ export function WorkbenchDrawer({ onClose }: WorkbenchDrawerProps) {
           </View>
         </View>
       </ScrollView>
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   drawer: {
-    width: 280,
+    position: 'absolute',
+    width: 288,
+    minHeight: 0,
+    zIndex: 25,
+  },
+  drawerInner: {
+    flex: 1,
     minHeight: 0,
   },
   header: {

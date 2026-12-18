@@ -140,6 +140,12 @@ describe('applyMarkdownFormat', () => {
     expect(reversed.text).toBe('hello _world_');
     expect(reversed.selection).toEqual({ start: 7, end: 12 });
   });
+
+  it('does not corrupt text when applying a line prefix at offset 0 on a leading newline', () => {
+    const res = applyMarkdownFormat('\nhello', { start: 0, end: 0 }, 'heading');
+    expect(res.text).toBe('## \nhello');
+    expect(res.selection).toEqual({ start: 3, end: 3 });
+  });
 });
 
 describe('deriveNotePreview', () => {

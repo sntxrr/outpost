@@ -21,6 +21,7 @@ import {
   getOtherColumns,
   getSubtaskProgress,
   getTaskPriorityMeta,
+  resolvePriorityToneColor,
 } from './types';
 
 export interface TasksBoardViewProps {
@@ -177,12 +178,7 @@ export function TasksBoardView({
                     const isExpanded = expandedTaskId === task.id;
                     const priorityMeta = getTaskPriorityMeta(task.priority);
                     const subtaskProgress = getSubtaskProgress(task);
-                    const priorityColor =
-                      priorityMeta?.tone === 'err'
-                        ? colors.statusErr
-                        : priorityMeta?.tone === 'warn'
-                          ? colors.statusWarn
-                          : colors.textMuted;
+                    const priorityColor = resolvePriorityToneColor(priorityMeta?.tone, colors);
 
                     return (
                       <View

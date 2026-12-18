@@ -206,7 +206,7 @@ function applyLinePrefix(
   const { start, end } = clampSelection(text, selection);
 
   // Expand selection bounds to cover every touched line cleanly.
-  const blockStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+  const blockStart = start === 0 ? 0 : text.lastIndexOf('\n', start - 1) + 1;
   const endSearchFrom = end > start && text[end - 1] === '\n' ? end - 1 : end;
   const nextNewline = text.indexOf('\n', endSearchFrom);
   const blockEnd = nextNewline === -1 ? text.length : nextNewline;

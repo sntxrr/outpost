@@ -44,7 +44,7 @@ describe('TasksScreen prototype', () => {
   it('renders synthetic tasks on phone, toggles task completion and subtasks, and navigates detail pane', async () => {
     await renderTasks({ width: 375, height: 667 });
 
-    const firstTask = syntheticTasks[0]!; // OUT-101, in_progress, 2/3 subtasks
+    const firstTask = syntheticTasks[0]!; // T-101, in_progress, 2/3 subtasks
     expect(screen.getByTestId(`task-list-row-${firstTask.id}`)).toBeTruthy();
     expect(screen.getByTestId(`task-subtask-progress-${firstTask.id}`)).toBeTruthy();
 
@@ -116,7 +116,7 @@ describe('TasksScreen prototype', () => {
     ).toBe(4);
     expect(screen.getByTestId('tasks-board-column-count-done').props.children).toBe(4);
 
-    // Move OUT-103 from To Do -> Done via one-tap Move action.
+    // Move T-103 from To Do -> Done via one-tap Move action.
     const todoTask = syntheticTasks.find((t) => t.column_id === 'todo')!;
     await fireEvent.press(
       screen.getByTestId(`tasks-board-move-${todoTask.id}-to-done`),

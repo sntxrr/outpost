@@ -82,9 +82,10 @@ export function BottomTabBar({
             />
             <Text
               numberOfLines={1}
-              ellipsizeMode="clip"
+              ellipsizeMode="tail"
               adjustsFontSizeToFit
               minimumFontScale={0.82}
+              maxFontSizeMultiplier={1.15}
               style={[
                 styles.label,
                 {

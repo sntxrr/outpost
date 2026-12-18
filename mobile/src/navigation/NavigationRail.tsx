@@ -150,9 +150,13 @@ export function NavigationRail({
             />
             <Text
               numberOfLines={1}
+              ellipsizeMode="tail"
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
               style={[
                 styles.label,
                 {
+                  fontSize: 9.5,
                   color: workbenchOpen ? colors.accentText : colors.textSecondary,
                   fontFamily: workbenchOpen
                     ? fontFamilies.sans.semibold
@@ -160,7 +164,7 @@ export function NavigationRail({
                 },
               ]}
             >
-              Bench
+              Workbench
             </Text>
           </Pressable>
         ) : null}

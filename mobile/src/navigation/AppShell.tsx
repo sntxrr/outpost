@@ -1,6 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
@@ -37,6 +38,7 @@ export interface AppShellProps {
  */
 export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
   const layout = useResponsiveLayout();
+  const insets = useSafeAreaInsets();
   const { theme } = useTheme();
 
   const [workbenchRequested, setWorkbenchRequested] = useState(false);
@@ -88,6 +90,8 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
     [activeRoute, workbenchOpen, layout.canShowWorkbench, toggleWorkbench, handleNavigate],
   );
 
+  const isSidewaysPhone = layout.navigationMode === 'sideways-strip';
+
   const contentColumn = (
     <View style={styles.mainColumn}>
       <ShellHeader
@@ -98,7 +102,18 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
         onToggleWorkbench={toggleWorkbench}
       />
       <View style={styles.workspaceRow}>
-        <View style={styles.contentSlot}>{children}</View>
+        <View
+          testID="shell-content-slot"
+          style={[
+            styles.contentSlot,
+            isSidewaysPhone && {
+              paddingRight: insets.right,
+              paddingBottom: insets.bottom,
+            },
+          ]}
+        >
+          {children}
+        </View>
         {workbenchOpen ? (
           <WorkbenchDrawer onClose={() => setWorkbenchRequested(false)} />
         ) : null}
@@ -147,7 +162,11 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
           </View>
         )}
 
-        <NavLabelOverlay item={longPressedItem} onDismiss={dismissLongPress} />
+        <NavLabelOverlay
+          item={longPressedItem}
+          navigationMode={layout.navigationMode}
+          onDismiss={dismissLongPress}
+        />
       </View>
     </ShellContext.Provider>
   );
@@ -185,6 +204,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
     minHeight: 0,
     flexDirection: 'row',
+    position: 'relative',
   },
   contentSlot: {
     flex: 1,

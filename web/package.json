@@ -2,6 +2,9 @@
   "name": "outpost-web",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=26 <27"
+  },
   "scripts": {
     "generate:api": "openapi-typescript ../api/openapi.json -o src/api/schema.d.ts",
     "check:api": "openapi-typescript ../api/openapi.json -o src/api/schema.d.ts --check",

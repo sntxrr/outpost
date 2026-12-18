@@ -183,7 +183,12 @@ export function SwipeableEmailRow({
   return (
     <View testID={`email-swipe-container-${thread.id}`} style={[styles.swipeContainer, outerContainerStyle]}>
       {/* Background swipe action trays revealed on horizontal gesture */}
-      <View style={styles.actionsBackdrop} pointerEvents="box-none">
+      <View
+        style={styles.actionsBackdrop}
+        pointerEvents={isSwipeOpen ? 'box-none' : 'none'}
+        accessibilityElementsHidden={!isSwipeOpen}
+        importantForAccessibility={isSwipeOpen ? 'yes' : 'no-hide-descendants'}
+      >
         <Pressable
           testID={`email-swipe-read-${thread.id}`}
           onPress={triggerReadAction}

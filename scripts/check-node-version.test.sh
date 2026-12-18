@@ -35,13 +35,14 @@ assert_contains() {
 
 make_fixture_repo() {
     local dir=$1
-    mkdir -p "$dir/scripts" "$dir/mobile" "$dir/.github/workflows"
+    mkdir -p "$dir/scripts" "$dir/web" "$dir/mobile" "$dir/.github/workflows"
     cp -- "$script" "$dir/scripts/check-node-version"
     chmod +x "$dir/scripts/check-node-version"
     printf '26\n' >"$dir/.node-version"
     cat >"$dir/Dockerfile" <<'EOF'
 FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS web-build
 EOF
+    printf '{"name":"outpost-web","engines":{"node":">=26 <27"}}\n' >"$dir/web/package.json"
     printf '{"name":"outpost-mobile","engines":{"node":">=26 <27"}}\n' >"$dir/mobile/package.json"
     cat >"$dir/.github/workflows/ci.yml" <<'EOF'
 jobs:
@@ -113,6 +114,17 @@ test_fails_when_package_engines_drifts() {
     assert_contains "$out" "mobile/package.json engines.node"
 }
 
+test_fails_when_web_package_engines_missing() {
+    local t="$scratch/$current"
+    make_fixture_repo "$t/repo"
+    printf '{"name":"outpost-web"}\n' >"$t/repo/web/package.json"
+
+    local out status=0
+    out=$("$t/repo/scripts/check-node-version" 2>&1) || status=$?
+    ((status != 0)) || fail "expected failure when web/package.json omits engines.node"
+    assert_contains "$out" "web/package.json is missing engines.node"
+}
+
 test_fails_when_workflow_hardcodes_node_version() {
     local t="$scratch/$current"
     make_fixture_repo "$t/repo"
@@ -164,6 +176,7 @@ run test_passes_when_all_sources_match
 run test_accepts_full_semver_in_node_version
 run test_fails_when_dockerfile_major_drifts
 run test_fails_when_package_engines_drifts
+run test_fails_when_web_package_engines_missing
 run test_fails_when_workflow_hardcodes_node_version
 run test_fails_when_named_workflow_step_hardcodes_node_version
 run test_rejects_unknown_args

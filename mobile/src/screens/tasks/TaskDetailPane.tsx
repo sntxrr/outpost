@@ -11,7 +11,7 @@ import type {
 } from '@/synthetic';
 import { useTheme } from '@/theme';
 
-import { getSubtaskProgress, getTaskPriorityMeta } from './types';
+import { getSubtaskProgress, getTaskPriorityMeta, resolvePriorityToneColor } from './types';
 
 export interface TaskDetailPaneProps {
   readonly task: SyntheticTask;
@@ -41,12 +41,7 @@ export function TaskDetailPane({
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
   const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
-  const priorityColor =
-    priorityMeta?.tone === 'err'
-      ? colors.statusErr
-      : priorityMeta?.tone === 'warn'
-        ? colors.statusWarn
-        : colors.textMuted;
+  const priorityColor = resolvePriorityToneColor(priorityMeta?.tone, colors);
 
   return (
     <ScrollView

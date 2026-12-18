@@ -29,11 +29,13 @@ export function SidewaysIconStrip({
   const { theme } = useTheme();
   const { colors, chromeMetrics, radii } = theme;
 
-  const stripPaddingLeft = insets.left + 4;
+  const stripPaddingLeft = insets.left + 3;
   const totalWidth = chromeMetrics.sidewaysStripWidth + insets.left;
-  const verticalPad = isCompactLandscape ? 6 : 10;
-  const itemGap = isCompactLandscape ? 4 : 6;
-  const itemMaxHeight = isCompactLandscape ? 48 : 52;
+  const verticalPad = isCompactLandscape ? 4 : 8;
+  const verticalInsets = insets.top + insets.bottom;
+  const itemGap = isCompactLandscape ? (verticalInsets > 36 ? 0 : 2) : 5;
+  const itemMinHeight = 44;
+  const itemMaxHeight = isCompactLandscape ? 46 : 52;
 
   return (
     <View
@@ -44,7 +46,7 @@ export function SidewaysIconStrip({
         {
           width: totalWidth,
           paddingLeft: stripPaddingLeft,
-          paddingRight: 4,
+          paddingRight: 3,
           paddingTop: Math.max(insets.top, verticalPad),
           paddingBottom: Math.max(insets.bottom, verticalPad),
           gap: itemGap,
@@ -71,6 +73,7 @@ export function SidewaysIconStrip({
             style={({ pressed }) => [
               styles.iconButton,
               {
+                minHeight: itemMinHeight,
                 maxHeight: itemMaxHeight,
                 borderRadius: radii.md,
                 backgroundColor: selected
@@ -108,7 +111,6 @@ const styles = StyleSheet.create({
   },
   iconButton: {
     flex: 1,
-    minHeight: 44,
     minWidth: 44,
     alignItems: 'center',
     justifyContent: 'center',

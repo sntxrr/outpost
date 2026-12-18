@@ -32,7 +32,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0001-7000-8000-000000000001',
     task_number: 101,
-    ref: 'OUT-101',
+    ref: 'T-101',
     title: 'Approve Q1 field guide press proof at Pinecrest Print',
     description:
       'Compare 120gsm uncoated and cotton cover proofs in daylight, confirm spine fold registration, and sign press sheet before 3:30 PM.',
@@ -59,7 +59,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0002-7000-8000-000000000002',
     task_number: 102,
-    ref: 'OUT-102',
+    ref: 'T-102',
     title: 'Review all three tablet Surface styles across 14 palettes',
     description:
       'Walk through Inset & Cards, Inset & Flat, and Flat Architectural in both Light and Dark modes on iPad to verify visual distinction.',
@@ -86,7 +86,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0003-7000-8000-000000000003',
     task_number: 103,
-    ref: 'OUT-103',
+    ref: 'T-103',
     title: 'Confirm Atelier Nord plinth heights and caption placards',
     description:
       'Cross-check Claire’s rev3 floorplan against our 94cm display plinths and export final placard typesetting.',
@@ -112,7 +112,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0004-7000-8000-000000000004',
     task_number: 104,
-    ref: 'OUT-104',
+    ref: 'T-104',
     title: 'Verify Notes formatting bar above keyboard on iOS and Android',
     description:
       'Test upright and sideways orientations on both emulators so the formatting toolbar stays pinned above the software keyboard without jumping.',
@@ -135,7 +135,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0005-7000-8000-000000000005',
     task_number: 105,
-    ref: 'OUT-105',
+    ref: 'T-105',
     title: 'Audit ferry terminal SVG contrast in dark mode',
     description:
       'Review Priya’s updated Pier 4 step-free boarding icons against both light and dark signage backgrounds.',
@@ -158,7 +158,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0006-7000-8000-000000000006',
     task_number: 106,
-    ref: 'OUT-106',
+    ref: 'T-106',
     title: 'Prepare labeled portfolio tubes for Tuesday courier pickup',
     description:
       'Pack three rolled archival prints for Oslo, Zurich, and Portland before Hannah’s 4 PM studio shipping cutoff.',
@@ -181,7 +181,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0007-7000-8000-000000000007',
     task_number: 107,
-    ref: 'OUT-107',
+    ref: 'T-107',
     title: 'Test six-App bottom bar tap targets at 320pt width',
     description:
       'Confirm all six App labels stay legible without truncation overlap and each tap target remains at least 44pt tall.',
@@ -207,7 +207,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0008-7000-8000-000000000008',
     task_number: 108,
-    ref: 'OUT-108',
+    ref: 'T-108',
     title: 'Pack and ship Fjorden calibration dock loaner',
     description:
       'Wait until OLED dark-mode review wraps, then box the dock with Noah’s prepaid label before Jan 15.',
@@ -230,7 +230,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0009-7000-8000-000000000009',
     task_number: 109,
-    ref: 'OUT-109',
+    ref: 'T-109',
     title: 'Draft Q1 design engineering hiring brief',
     description:
       'Outline role expectations for a generalist design engineer comfortable across React Native, CSS architecture, and accessibility.',
@@ -253,7 +253,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0010-7000-8000-000000000010',
     task_number: 110,
-    ref: 'OUT-110',
+    ref: 'T-110',
     title: 'Pick up Japanese linen bookcloth samples',
     description:
       'Collect charcoal and raw oat swatch books from the bindery on 4th Ave for spring monograph prototypes.',
@@ -276,7 +276,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0011-7000-8000-000000000011',
     task_number: 111,
-    ref: 'OUT-111',
+    ref: 'T-111',
     title: 'Generate design-tokens table from palettes.css',
     description:
       'Verify all 14 palettes in Light and Dark modes match the web stylesheet with zero drift.',
@@ -299,7 +299,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0012-7000-8000-000000000012',
     task_number: 112,
-    ref: 'OUT-112',
+    ref: 'T-112',
     title: 'Run weekly encrypted Instance backup restore drill',
     description: 'Confirm full SQLite integrity and blob checksums against staging restore volume.',
     column_id: 'done',
@@ -321,7 +321,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0013-7000-8000-000000000013',
     task_number: 113,
-    ref: 'OUT-113',
+    ref: 'T-113',
     title: 'Lock mobile typography scale with Foundry Type notes',
     description: 'Confirm Inter and JetBrains Mono weights and line-heights across dense lists.',
     column_id: 'done',
@@ -343,7 +343,7 @@ export const syntheticTasks: readonly SyntheticTask[] = [
   {
     id: 'tsk_0192a600-0014-7000-8000-000000000014',
     task_number: 114,
-    ref: 'OUT-114',
+    ref: 'T-114',
     title: 'Organize ferry wayfinding reference photos in Drive',
     description: 'Tag and group Friday signage walk photos into Reference/Wayfinding.',
     column_id: 'done',

@@ -2,6 +2,7 @@ import type { LucideIcon } from 'lucide-react-native';
 import React from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
+import type { NavigationMode } from '../layout';
 import { shadowTokenToStyle } from '../surfaces';
 import { useTheme } from '../theme';
 
@@ -12,15 +13,21 @@ export interface LongPressNavItem {
 
 export interface NavLabelOverlayProps {
   readonly item: LongPressNavItem | null;
+  readonly navigationMode?: NavigationMode;
   readonly onDismiss: () => void;
 }
 
 /**
  * Long-press label reveal for App navigation controls (ADR-0035, spec #1017 US 19):
  * - On iOS: centered Large Content Viewer HUD card with enlarged icon + label.
- * - On Android and other platforms: anchored tooltip pill with crisp border and label.
+ * - On Android and other platforms: tooltip pill anchored near the active navigator
+ *   (above the bottom bar or beside the left sideways strip / Navigation Rail).
  */
-export function NavLabelOverlay({ item, onDismiss }: NavLabelOverlayProps) {
+export function NavLabelOverlay({
+  item,
+  navigationMode = 'bottom-tabs',
+  onDismiss,
+}: NavLabelOverlayProps) {
   const { theme } = useTheme();
   const { colors, shadows, typography, radii } = theme;
 
@@ -30,6 +37,12 @@ export function NavLabelOverlay({ item, onDismiss }: NavLabelOverlayProps) {
 
   const Icon = item.icon;
   const isIOS = Platform.OS === 'ios';
+  const androidAnchorStyle =
+    navigationMode === 'bottom-tabs'
+      ? styles.androidBottomBackdrop
+      : navigationMode === 'rail'
+        ? styles.androidRailBackdrop
+        : styles.androidStripBackdrop;
 
   return (
     <Pressable
@@ -37,7 +50,7 @@ export function NavLabelOverlay({ item, onDismiss }: NavLabelOverlayProps) {
       onPress={onDismiss}
       accessibilityRole="button"
       accessibilityLabel={`Dismiss ${item.label} label`}
-      style={[styles.backdrop, !isIOS && styles.androidBackdrop]}
+      style={[styles.backdrop, !isIOS && androidAnchorStyle]}
     >
       <View
         testID="nav-long-press-label"
@@ -84,9 +97,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 24,
   },
-  androidBackdrop: {
+  androidBottomBackdrop: {
     justifyContent: 'flex-end',
     paddingBottom: 76,
+  },
+  androidStripBackdrop: {
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    paddingLeft: 68,
+  },
+  androidRailBackdrop: {
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    paddingLeft: 84,
   },
   iosHudCard: {
     minWidth: 156,

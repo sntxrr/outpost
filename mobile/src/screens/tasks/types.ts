@@ -15,6 +15,20 @@ export interface PriorityMeta {
   readonly tone: 'err' | 'warn' | 'muted';
 }
 
+export function resolvePriorityToneColor(
+  tone: PriorityMeta['tone'] | undefined,
+  colors: { readonly statusErr: string; readonly statusWarn: string; readonly textMuted: string },
+): string {
+  switch (tone) {
+    case 'err':
+      return colors.statusErr;
+    case 'warn':
+      return colors.statusWarn;
+    default:
+      return colors.textMuted;
+  }
+}
+
 export function getTaskPriorityMeta(
   priority: SyntheticTaskPriority,
 ): PriorityMeta | null {

@@ -166,7 +166,9 @@ describe('Unified six-App AppShell navigator', () => {
       expect(screen.queryByTestId('workbench-drawer')).toBeNull();
 
       await fireEvent.press(toggle);
-      expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+      const drawer = screen.getByTestId('workbench-drawer');
+      expect(drawer).toBeTruthy();
+      expect(StyleSheet.flatten(drawer.props.style).position).toBe('absolute');
       expect(screen.getByTestId('workbench-scratchpad-input')).toBeTruthy();
       expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityState).toEqual({
         expanded: true,
@@ -181,12 +183,18 @@ describe('Unified six-App AppShell navigator', () => {
     const originalOS = Platform.OS;
 
     try {
-      // iOS Large Content Viewer HUD on sideways strip
+      // iOS Large Content Viewer HUD on sideways strip (also clears right & bottom safe areas)
       Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
       const iosRender = await renderShell(
-        { width: 568, height: 320, insets: { top: 0, right: 0, bottom: 0, left: 44 } },
+        { width: 568, height: 320, insets: { top: 0, right: 34, bottom: 21, left: 44 } },
         { activeRoute: 'email' },
       );
+
+      const contentSlotStyle = StyleSheet.flatten(
+        screen.getByTestId('shell-content-slot').props.style,
+      );
+      expect(contentSlotStyle.paddingRight).toBe(34);
+      expect(contentSlotStyle.paddingBottom).toBe(21);
 
       expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
       await fireEvent(screen.getByTestId('nav-strip-contacts'), 'longPress');

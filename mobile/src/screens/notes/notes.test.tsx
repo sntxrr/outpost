@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, Keyboard } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -195,5 +195,26 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
       closed: 0,
       opened: 0,
     });
+  });
+
+  it('hides FormattingBar when the software keyboard hides (e.g. Android Back button)', async () => {
+    let keyboardDidHideHandler: (() => void) | undefined;
+    jest.spyOn(Keyboard, 'addListener').mockImplementation((eventName, listener) => {
+      if (eventName === 'keyboardDidHide') {
+        keyboardDidHideHandler = listener as () => void;
+      }
+      return { remove: jest.fn() } as unknown as ReturnType<typeof Keyboard.addListener>;
+    });
+
+    await renderNotes({ width: 375, height: 667 });
+    await fireEvent.press(screen.getByTestId(`note-row-${syntheticNotes[0]!.id}`));
+    await fireEvent(screen.getByTestId('note-body-input'), 'focus');
+    expect(screen.getByTestId('notes-formatting-bar')).toBeTruthy();
+
+    expect(keyboardDidHideHandler).toBeDefined();
+    await act(async () => {
+      keyboardDidHideHandler?.();
+    });
+    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
   });
 });

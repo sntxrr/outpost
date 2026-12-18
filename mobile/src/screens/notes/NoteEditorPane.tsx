@@ -67,6 +67,10 @@ export function NoteEditorPane({
     start: note.content.length,
     end: note.content.length,
   });
+  const pendingSelectionRef = useRef<{
+    readonly expectedContent: string;
+    readonly selection: TextSelection;
+  } | null>(null);
 
   const [focusedField, setFocusedField] = useState<FocusedField>(null);
 
@@ -77,7 +81,37 @@ export function NoteEditorPane({
       start: note.content.length,
       end: note.content.length,
     };
+    pendingSelectionRef.current = null;
   }, [note.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Apply post-format native selection after React commits the updated value
+  // so native TextInput does not clamp or overwrite it with the old length.
+  useEffect(() => {
+    const pending = pendingSelectionRef.current;
+    if (!pending || pending.expectedContent !== note.content) {
+      return;
+    }
+    pendingSelectionRef.current = null;
+    const input = bodyInputRef.current as
+      | (ComponentRef<typeof TextInput> & {
+          setSelection?: (start: number, end: number) => void;
+        })
+      | null;
+    input?.setSelection?.(pending.selection.start, pending.selection.end);
+  }, [note.content]);
+
+  // On Android, dismissing the software keyboard with the system Back button
+  // leaves TextInput focused; hide the formatting bar when the keyboard hides.
+  useEffect(() => {
+    const subscription = Keyboard.addListener('keyboardDidHide', () => {
+      titleInputRef.current?.blur();
+      bodyInputRef.current?.blur();
+      setFocusedField(null);
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, []);
 
   const isEditing = focusedField !== null;
   const isCompact = layout.isCompactLandscape;
@@ -100,20 +134,16 @@ export function NoteEditorPane({
         action,
       );
       selectionRef.current = result.selection;
+      pendingSelectionRef.current = {
+        expectedContent: result.text,
+        selection: result.selection,
+      };
       onChangeContent(note.id, result.text);
 
       // Focus the Markdown body when formatting was triggered from the title field.
       if (focusedField === 'title') {
         bodyInputRef.current?.focus();
       }
-
-      // Move native cursor/selection to the newly formatted span when supported.
-      const input = bodyInputRef.current as
-        | (ComponentRef<typeof TextInput> & {
-            setSelection?: (start: number, end: number) => void;
-          })
-        | null;
-      input?.setSelection?.(result.selection.start, result.selection.end);
     },
     [focusedField, note.content, note.id, onChangeContent],
   );

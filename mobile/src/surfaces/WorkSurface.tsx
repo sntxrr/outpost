@@ -50,7 +50,10 @@ export function WorkSurface({
   const sheetShadow = surfaceMetrics.workSurfaceUsesShadow
     ? shadowTokenToStyle(shadows.shadowSheet)
     : undefined;
+  const hasRadius = surfaceMetrics.workSurfaceRadius > 0;
 
+  // Keep shadow on the outer View (overflow: 'visible') and clip children inside
+  // an inner View so iOS CALayer.masksToBounds never clips sheet drop shadows.
   return (
     <View
       testID={testID}
@@ -60,20 +63,34 @@ export function WorkSurface({
           backgroundColor: colors.bgCanvas,
           margin: surfaceMetrics.workSurfaceMargin,
           borderRadius: surfaceMetrics.workSurfaceRadius,
-          overflow: surfaceMetrics.workSurfaceRadius > 0 ? 'hidden' : 'visible',
         },
         sheetShadow,
-        padded && { paddingHorizontal: surfaceMetrics.contentPaddingHorizontal },
-        style,
       ]}
     >
-      {children}
+      <View
+        style={[
+          styles.inner,
+          hasRadius && {
+            borderRadius: surfaceMetrics.workSurfaceRadius,
+            overflow: 'hidden',
+          },
+          padded && { paddingHorizontal: surfaceMetrics.contentPaddingHorizontal },
+          style,
+        ]}
+      >
+        {children}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   base: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+  },
+  inner: {
     flex: 1,
     minHeight: 0,
     minWidth: 0,
