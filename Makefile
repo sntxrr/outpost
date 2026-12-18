@@ -89,7 +89,7 @@ check-notices:
 	@test -d web/build || npm --prefix web run build
 	go run ./cmd/outpost-notices check
 
-# Scans Go dependencies for reachable vulnerabilities and audits web production dependencies.
+# Scans Go dependencies for reachable vulnerabilities and audits web and mobile production dependencies.
 check-vulns:
 	scripts/check-vulns
 
@@ -125,7 +125,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -320,6 +320,22 @@ ci-contract-checks:
 	$(MAKE) check-bundle
 	$(MAKE) check-licenses
 	$(MAKE) check-notices
+
+# Verifies .node-version stays in sync with Dockerfile, package.json engines, and CI workflows.
+check-node-version:
+	scripts/check-node-version
+
+# Lints scripts/check-node-version and runs it against throwaway fixture repositories.
+test-check-node-version:
+	scripts/check-node-version.test.sh
+
+# Mobile Linux CI checks: Node pin sync, design-token drift & unit tests, TypeScript, ESLint, and Jest.
+ci-mobile-checks: check-node-version test-check-node-version
+	npm --prefix mobile run tokens:check
+	npm --prefix mobile run tokens:test
+	npm --prefix mobile run typecheck
+	npm --prefix mobile run lint
+	npm --prefix mobile test
 
 # One slice of the Chromium scenarios: make ci-e2e SHARD=2/3. With no SHARD it
 # runs them all.

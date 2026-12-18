@@ -143,7 +143,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@v6
         with:
-          node-version: 26
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm --prefix web ci
@@ -193,7 +193,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@v6
         with:
-          node-version: 26
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: actions/cache@v6
@@ -218,11 +218,24 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Required check for contract checks and browser scenarios; see the note on
-  # all-go.
+  mobile-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm --prefix mobile ci
+      - run: make ci-mobile-checks
+
+  # Required check for contract checks, mobile checks, and browser scenarios;
+  # see the note on all-go.
   all-contract:
     if: ${{ always() }}
-    needs: [contract-checks, e2e]
+    needs: [contract-checks, mobile-checks, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -232,12 +245,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
-          PATTERN: '^(contract-checks$|e2e )'
-          # contract-checks and the ten e2e slices. Change it when the e2e
-          # matrix gains or loses a slice.
-          EXPECTED: 11
+          PATTERN: '^(contract-checks$|mobile-checks$|e2e )'
+          # contract-checks, mobile-checks, and the ten e2e slices. Change it
+          # when the e2e matrix gains or loses a slice.
+          EXPECTED: 12
         run: |
-          echo "contract-checks, e2e: $RESULTS"
+          echo "contract-checks, mobile-checks, e2e: $RESULTS"
           for result in $RESULTS; do
             [ "$result" = success ] || exit 1
           done

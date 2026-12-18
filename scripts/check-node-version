@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Verifies that the Node.js major version pinned in .node-version stays in sync
+# with Dockerfile's node base image, package.json engines.node declarations (when
+# present), and GitHub Actions setup-node steps.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: scripts/check-node-version
+
+Verifies that .node-version matches:
+  1. Every `FROM ... node:<tag>` stage in Dockerfile (major version).
+  2. Any `engines.node` major pin in web/package.json or mobile/package.json.
+  3. GitHub Actions `actions/setup-node` steps (must use `node-version-file: .node-version`).
+EOF
+}
+
+if (($# > 0)); then
+    case "$1" in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'check-node-version: unexpected argument: %s\n' "$1" >&2
+            usage
+            exit 2
+            ;;
+    esac
+fi
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$root"
+
+[[ -f .node-version ]] || {
+    echo "check-node-version: missing .node-version in $root" >&2
+    exit 1
+}
+[[ -f Dockerfile ]] || {
+    echo "check-node-version: missing Dockerfile in $root" >&2
+    exit 1
+}
+
+raw_version=$(tr -d '[:space:]' <.node-version)
+if [[ ! $raw_version =~ ^v?([0-9]+)(\.[0-9]+(\.[0-9]+)?)?$ ]]; then
+    printf 'check-node-version: invalid .node-version value %q (expected e.g. 26 or 26.13.1)\n' "$raw_version" >&2
+    exit 1
+fi
+expected_major="${BASH_REMATCH[1]}"
+
+failures=0
+
+# 1. Check Dockerfile node:<major>... image lines (preserving Debian/other base tags).
+docker_node_matches=0
+while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*FROM[[:space:]]+([^[:space:]]+[[:space:]]+)*([^[:space:]]*/)?node:([0-9]+)([^[:space:]]*) ]]; then
+        docker_node_matches=$((docker_node_matches + 1))
+        docker_major="${BASH_REMATCH[3]}"
+        if [[ $docker_major != "$expected_major" ]]; then
+            printf 'check-node-version: Dockerfile uses node:%s%s, expected major %s from .node-version (%s)\n' \
+                "$docker_major" "${BASH_REMATCH[4]}" "$expected_major" "$raw_version" >&2
+            failures=$((failures + 1))
+        fi
+    fi
+done <Dockerfile
+
+if ((docker_node_matches == 0)); then
+    echo "check-node-version: no 'FROM ... node:<major>...' line found in Dockerfile" >&2
+    failures=$((failures + 1))
+fi
+
+# 2. Check engines.node in mobile/package.json and web/package.json when set.
+check_package_engines() {
+    local pkg_file=$1
+    [[ -f $pkg_file ]] || return 0
+
+    local engines_node
+    engines_node=$(node -e '
+        const fs = require("node:fs");
+        const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        if (pkg.engines && typeof pkg.engines.node === "string") {
+            process.stdout.write(pkg.engines.node);
+        }
+    ' "$pkg_file")
+
+    [[ -n $engines_node ]] || return 0
+
+    if [[ $engines_node =~ ^\>=([0-9]+)[[:space:]]+\<([0-9]+)$ ]]; then
+        local lower="${BASH_REMATCH[1]}"
+        local upper="${BASH_REMATCH[2]}"
+        if ((expected_major < lower || expected_major >= upper)); then
+            printf 'check-node-version: %s engines.node (%q) does not allow Node major %s from .node-version\n' \
+                "$pkg_file" "$engines_node" "$expected_major" >&2
+            failures=$((failures + 1))
+        fi
+    elif [[ $engines_node =~ ^\^?v?([0-9]+)(\.x|\.\*|\.[0-9]+(\.[0-9]+)?)?$ ]]; then
+        local pkg_major="${BASH_REMATCH[1]}"
+        if [[ $pkg_major != "$expected_major" ]]; then
+            printf 'check-node-version: %s engines.node (%q) does not match Node major %s from .node-version\n' \
+                "$pkg_file" "$engines_node" "$expected_major" >&2
+            failures=$((failures + 1))
+        fi
+    else
+        printf 'check-node-version: %s has unsupported engines.node format %q (use e.g. ">=%s <%d" or "%s.x")\n' \
+            "$pkg_file" "$engines_node" "$expected_major" "$((expected_major + 1))" "$expected_major" >&2
+        failures=$((failures + 1))
+    fi
+}
+
+check_package_engines "web/package.json"
+check_package_engines "mobile/package.json"
+
+# 3. Check GitHub Actions workflows: every actions/setup-node step reads .node-version.
+if [[ -d .github/workflows ]]; then
+    while IFS= read -r wf; do
+        in_setup_node=0
+        step_indent=0
+        saw_file=0
+        saw_inline_version=0
+        step_line=0
+        line_no=0
+
+        flush_setup_node() {
+            if ((in_setup_node == 1)); then
+                if ((saw_inline_version == 1)) || ((saw_file == 0)); then
+                    printf 'check-node-version: %s:%d actions/setup-node must use "node-version-file: .node-version" instead of a hardcoded node-version\n' \
+                        "$wf" "$step_line" >&2
+                    failures=$((failures + 1))
+                fi
+            fi
+            in_setup_node=0
+            saw_file=0
+            saw_inline_version=0
+        }
+
+        while IFS= read -r line || [[ -n $line ]]; do
+            line_no=$((line_no + 1))
+            if [[ $line =~ ^([[:space:]]*)(-[[:space:]]+)?uses:[[:space:]]*actions/setup-node@ ]]; then
+                flush_setup_node
+                in_setup_node=1
+                # Named steps ("- name: ...\n  uses: ...") indent sibling keys
+                # at the same column as "uses:", whereas "- uses: ..." indents
+                # sibling keys past "- ". Track the column where sibling keys
+                # end (the step's list-item indent).
+                if [[ -n ${BASH_REMATCH[2]} ]]; then
+                    step_indent=${#BASH_REMATCH[1]}
+                else
+                    step_indent=$((${#BASH_REMATCH[1]} - 2))
+                    if ((step_indent < 0)); then
+                        step_indent=0
+                    fi
+                fi
+                step_line=$line_no
+                continue
+            fi
+
+            if ((in_setup_node == 1)); then
+                # Ignore blank lines and comments inside the step block.
+                if [[ $line =~ ^[[:space:]]*$ || $line =~ ^[[:space:]]*# ]]; then
+                    continue
+                fi
+                # A new list item at step_indent or any shallower key ends this step.
+                if [[ $line =~ ^([[:space:]]*) ]]; then
+                    cur_indent=${#BASH_REMATCH[1]}
+                    if ((cur_indent < step_indent)) || [[ $line =~ ^[[:space:]]{0,$step_indent}-[[:space:]] ]]; then
+                        flush_setup_node
+                        if [[ $line =~ ^([[:space:]]*)(-[[:space:]]+)?uses:[[:space:]]*actions/setup-node@ ]]; then
+                            in_setup_node=1
+                            if [[ -n ${BASH_REMATCH[2]} ]]; then
+                                step_indent=${#BASH_REMATCH[1]}
+                            else
+                                step_indent=$((${#BASH_REMATCH[1]} - 2))
+                                if ((step_indent < 0)); then
+                                    step_indent=0
+                                fi
+                            fi
+                            step_line=$line_no
+                        fi
+                        continue
+                    fi
+                fi
+                if [[ $line =~ ^[[:space:]]*node-version-file:[[:space:]]*\.node-version([[:space:]]|$) ]]; then
+                    saw_file=1
+                elif [[ $line =~ ^[[:space:]]*node-version: ]]; then
+                    saw_inline_version=1
+                fi
+            fi
+        done <"$wf"
+        flush_setup_node
+    done < <(find .github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) | sort)
+fi
+
+if ((failures > 0)); then
+    printf 'check-node-version: %d mismatch(es) found\n' "$failures" >&2
+    exit 1
+fi
+
+printf 'Node version sync check passed (.node-version=%s, major=%s).\n' "$raw_version" "$expected_major"

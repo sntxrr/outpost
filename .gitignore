@@ -18,6 +18,14 @@ outpost.toml
 web/node_modules/
 web/build/
 web/test-results/
+
+# Mobile (Expo CNG — native folders and caches are generated, never committed)
+mobile/node_modules/
+mobile/ios/
+mobile/android/
+mobile/.expo/
+mobile/dist/
+
 .DS_Store
 
 # TypeScript incremental build cache
