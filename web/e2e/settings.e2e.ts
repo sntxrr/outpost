@@ -117,7 +117,7 @@ async function seedSurfaceRecords(rows: SurfaceRow[], { context, origin, fakeMai
 
 /**
  * Opens every row at desktop width and checks that its landmarks tell the
- * three Surface styles apart. A pending landmark is measured but not judged.
+ * three Surface styles apart.
  */
 async function walkSurfaceRows(page: Page, rows: SurfaceRow[], ids: Partial<Record<SurfaceSeed, string>>) {
   await turnMotionOff(page);

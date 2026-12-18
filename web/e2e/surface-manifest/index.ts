@@ -23,13 +23,6 @@ export type SurfaceStyle = (typeof surfaceStyles)[number];
 export interface SurfaceLandmark {
   /** A CSS selector. The first element it matches is measured. */
   selector: string;
-  /**
-   * The issue number of the ticket that will make this landmark follow the
-   * Surface style. Set it only while the landmark fails today. The walk skips
-   * a pending landmark, and fails once it passes, so the marker is removed by
-   * the ticket that fixes it.
-   */
-  pending?: number;
 }
 
 /** A record the walk creates before it opens the row. When the route has a `$param`, the record's ID fills it. */
@@ -125,28 +118,18 @@ export type LandmarkReadings = Record<SurfaceStyle, string>;
  * Judges one row from what the walk measured. The container has to differ
  * between Inset & Cards and Inset & Flat, the frame between Inset & Flat and
  * Flat Architectural, and at least one of them between Inset & Cards and Flat
- * Architectural, so every pair of styles looks different. A pending landmark
- * is not judged, and is reported once it passes so its marker gets removed.
+ * Architectural, so every pair of styles looks different.
  */
 export function surfaceRowProblems(row: SurfaceRow, readings: { frame: LandmarkReadings; container: LandmarkReadings }): string[] {
   const name = row.route + (row.search ? '?' + row.search : '');
-  const containerPasses = readings.container.inset !== readings.container.hybrid;
-  const framePasses = readings.frame.hybrid !== readings.frame.flat;
   const problems: string[] = [];
-  const judge = (label: string, landmark: SurfaceLandmark, passes: boolean, pair: string) => {
-    if (landmark.pending === undefined) {
-      if (!passes) problems.push(`${name}: the ${label} ${landmark.selector} looks the same in ${pair}`);
-    } else if (passes) {
-      problems.push(`${name}: the ${label} ${landmark.selector} now differs between ${pair}, so remove its pending marker for #${landmark.pending}`);
-    }
-  };
-  judge('container', row.container, containerPasses, 'Inset & Cards and Inset & Flat');
-  judge('frame', row.frame, framePasses, 'Inset & Flat and Flat Architectural');
-  const judged = [
-    row.frame.pending === undefined ? readings.frame : null,
-    row.container.pending === undefined ? readings.container : null,
-  ].filter((reading) => reading !== null);
-  if (judged.length > 0 && judged.every((reading) => reading.inset === reading.flat)) {
+  if (readings.container.inset === readings.container.hybrid) {
+    problems.push(`${name}: the container ${row.container.selector} looks the same in Inset & Cards and Inset & Flat`);
+  }
+  if (readings.frame.hybrid === readings.frame.flat) {
+    problems.push(`${name}: the frame ${row.frame.selector} looks the same in Inset & Flat and Flat Architectural`);
+  }
+  if (readings.frame.inset === readings.frame.flat && readings.container.inset === readings.container.flat) {
     problems.push(`${name}: nothing differs between Inset & Cards and Flat Architectural`);
   }
   return problems;
