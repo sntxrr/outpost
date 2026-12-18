@@ -1,4 +1,4 @@
-import { admin, blockExternalRequests, expect, openUserMenu, post, profile, regularUser, test, timeStep, totp } from './instance';
+import { admin, blockExternalRequests, expect, newTestContext, openUserMenu, post, profile, regularUser, test, timeStep, totp } from './instance';
 
 test('first-run setup and TOTP sign-in through the embedded SPA', async ({ page, context, origin }) => {
   await page.goto('/setup');
@@ -39,7 +39,7 @@ test('isolated Workspaces and shell behavior on deep-link reload', async ({ page
   await post(context, origin, '/admin/users', regularUser);
 
   // Give the second User a separate cookie jar and localStorage.
-  const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+  const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
   try {
     const externalRequests = await blockExternalRequests(userContext, origin);
     await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
@@ -125,7 +125,8 @@ test('DAV settings provide copyable credentials for live discovery', async ({ pa
   const settings = page.getByRole('region', { name: 'Use on other devices' });
   const urlField = settings.getByRole('textbox', { name: 'Server URL' });
   const usernameField = settings.getByRole('textbox', { name: 'Username' });
-  await expect(urlField).toHaveValue(/^http:\/\/127\.0\.0\.1\/dav\/admin-[a-f0-9]{12}\/$/);
+  const escapedOrigin = origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await expect(urlField).toHaveValue(new RegExp(`^${escapedOrigin}/dav/admin-[a-f0-9]{12}/$`));
   const serverURL = new URL(await urlField.inputValue());
   const username = await usernameField.inputValue();
   expect(serverURL.pathname).toBe('/dav/' + username + '/');
@@ -136,8 +137,6 @@ test('DAV settings provide copyable credentials for live discovery', async ({ pa
   await usernameField.locator('..').getByRole('button', { name: 'Copy' }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(username);
 
-  // The fixture's configured public URL has no port. Use the ephemeral
-  // listener for the HTTP request while checking the advertised principal.
   const response = await context.request.fetch(origin + serverURL.pathname, {
     method: 'PROPFIND',
     headers: {

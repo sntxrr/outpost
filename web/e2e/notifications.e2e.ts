@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, post, setPreferences, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, newTestContext, post, setPreferences, test } from './instance';
 import type { components } from '../src/api/schema';
 
 test.use({ preSeedAdmin: true });
@@ -382,7 +382,7 @@ test('syncs Bell and reminder dismissals live across devices, keeps Restore dism
   });
 
   // Open a completely separate browser context (Device 2) signed in as the same User.
-  const device2Context = await browser.newContext({ baseURL: origin });
+  const device2Context = await newTestContext(browser, { baseURL: origin });
   try {
     await post(device2Context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const device2 = await device2Context.newPage();

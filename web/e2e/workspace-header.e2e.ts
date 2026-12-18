@@ -1,4 +1,4 @@
-import { admin, expect, openUserMenu, post, regularUser, test } from './instance';
+import { admin, expect, newTestContext, openUserMenu, post, regularUser, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -141,7 +141,7 @@ test.describe('with Drive available', () => {
     await page.keyboard.press('Escape');
 
     // Someone who is not an Admin: their own initials and name, and no Admin item.
-    const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
+    const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
     try {
       await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
       const userPage = await userContext.newPage();

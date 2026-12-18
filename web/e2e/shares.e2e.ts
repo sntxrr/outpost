@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, blockExternalRequests, expect, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
+import { admin, blockExternalRequests, expect, newTestContext, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
 
 async function listDriveItemsWhenReady(
@@ -39,7 +39,7 @@ test.describe('Read-only Share Links', () => {
     await lifetime.getByRole('button', { name: 'Save' }).click();
     await expect(page.getByTestId('share-lifetime-row')).toContainText('2 hours');
 
-    const ownerContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const ownerContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       await post(ownerContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
       const owner = await ownerContext.newPage();
@@ -126,7 +126,7 @@ test.describe('Read-only Share Links', () => {
       item_id: items.find((item) => item.name === 'Shared.png')!.id,
     });
 
-    const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const externalRequests = await blockExternalRequests(anon, origin);
       const recipient = await anon.newPage();
@@ -240,7 +240,7 @@ test.describe('Read-only Share Links', () => {
     const link = dialog.getByTestId('share-link-row').locator('code');
     await expect(link).toHaveText(/\/s\/[A-Za-z0-9_-]{22}$/);
 
-    const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', acceptDownloads: true });
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', acceptDownloads: true });
     try {
       const externalRequests = await blockExternalRequests(anon, origin);
       const listingRequests: URL[] = [];
@@ -373,7 +373,7 @@ test.describe('Read-only Share Links', () => {
     await expect(current.getByRole('button', { name: 'Copy link for Renamed.txt' })).toBeVisible();
 
     const recipientPath = new URL(link.url).pathname;
-    const recipient = await browser.newContext({ baseURL: origin });
+    const recipient = await newTestContext(browser, { baseURL: origin });
     try {
       expect((await recipient.request.get(recipientPath)).status()).toBe(200);
       const deadline = new Date(Math.ceil(Date.now() / 1000) * 1000 + 6_000).toISOString().replace('.000Z', 'Z');
@@ -492,7 +492,7 @@ test.describe('Read-only Share Links', () => {
     expect(secondURL).not.toBe(firstURL);
 
     // Anonymous recipient opens the first Share Link without an account and downloads bytes.
-    const anonContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const anonContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const externalRequests = await blockExternalRequests(anonContext, origin);
       const recipientPage = await anonContext.newPage();
@@ -708,7 +708,7 @@ test.describe('Read-only Share Links', () => {
     const target = (await driveItems(folder.id)).find((item) => item.name === 'ChunkCheck.txt')!;
     const share = await post<components['schemas']['ShareLink']>(context, origin, '/shares', { item_id: target.id });
 
-    const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const recipient = await anon.newPage();
       const cspViolations = trackCSPViolations(recipient);
