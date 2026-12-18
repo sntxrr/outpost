@@ -16,9 +16,6 @@
 
   .admin-users-table-wrap {
     container-type: inline-size;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.5rem;
-    background: var(--bg-canvas);
   }
   .admin-users-table { inline-size: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; }
   .admin-users-table thead th {

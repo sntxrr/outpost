@@ -7,7 +7,7 @@
   .admin-content[data-fit-viewport="true"] { @apply flex min-h-0 flex-1 flex-col; }
 
   /* Settings as rows: label, value in plain words, control (setting-rows.tsx). */
-  .admin-settings-page, .admin-content:has(> .admin-setting-rows) { @apply grid gap-8; }
+  .admin-settings-page, .admin-content:has(> .admin-setting-rows), .admin-connected { @apply grid gap-8; }
   .admin-setting-rows { @apply grid min-w-0 gap-2; }
   .admin-setting-rows h2 { @apply text-[1.15rem] font-semibold tracking-tight; }
   .admin-setting-rows > dl { @apply grid; }
@@ -135,6 +135,29 @@
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
   }
+  .admin-connected-provider {
+    @apply rounded-xl p-4;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+  .admin-users-table-wrap {
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.5rem;
+    background: var(--bg-canvas);
+  }
+  :is(.admin-system-card, .admin-system-chart-card, .admin-system-users-link, .admin-jobs-queue-card) {
+    border-radius: 0.5rem;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+  :is(.admin-jobs-table-wrap, .admin-backups-table-wrap, .admin-audit-list) {
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-canvas);
+  }
+  .admin-logs-viewport {
+    border-radius: 0.5rem;
+  }
   .admin-status-card-summary { @apply flex items-start gap-3; }
   .admin-status-card-summary > div { @apply grid min-w-0 justify-items-start gap-0.5; overflow-wrap: anywhere; }
   .admin-status-card-summary > svg { @apply mt-0.5 shrink-0; color: var(--text-secondary); }
@@ -145,5 +168,102 @@
   .admin-steps { @apply flex gap-1.5 text-sm; color: var(--text-secondary); }
   .admin-step-body { @apply grid gap-3; }
   .admin-step-body > h3 { @apply font-semibold; }
+
+  /* The Surface style, on tablet and desktop. Inset & Cards draws each Admin
+     group as a card on the chrome. Inset & Flat and Flat Architectural drop
+     the card boxes and divide adjacent groups with hairlines on the canvas
+     sheet (section-layout.css). Phones keep the base look and skip this. */
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    .admin-settings-page,
+    .admin-content:has(> .admin-setting-rows),
+    .admin-connected {
+      gap: 1.25rem;
+    }
+
+    :root[data-surface="inset"] :is(
+      .admin-system-panel,
+      .admin-jobs-panel,
+      .admin-logs-panel,
+      .admin-audit-panel,
+      .admin-backups-panel,
+      .admin-ai-card,
+      .admin-setting-rows
+    ) {
+      @apply rounded-xl p-5;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-hairline);
+    }
+
+    :root[data-surface="inset"] .admin-setting-badge {
+      background: var(--bg-canvas);
+    }
+
+    :root[data-surface="inset"] .admin-users-table-wrap {
+      border-radius: 0.75rem;
+      overflow: clip;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+      .admin-system-panel + .admin-system-panel,
+      .admin-jobs-panel + .admin-jobs-panel,
+      .admin-backups-panel + .admin-backups-panel,
+      .admin-ai-card + .admin-ai-card,
+      .admin-setting-rows + .admin-setting-rows,
+      .admin-setting-rows + .admin-setup,
+      .admin-setup + .admin-setting-rows,
+      .admin-setup + .admin-connected-advanced
+    ) {
+      padding-block-start: 1.25rem;
+      border-block-start: 1px solid var(--border-hairline);
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+      .admin-setup-intro,
+      .admin-status-card,
+      .admin-connected-provider
+    ) {
+      padding: 0;
+      padding-block-start: 1rem;
+      border: 0;
+      border-block-start: 1px solid var(--border-hairline);
+      border-radius: 0;
+      background: transparent;
+    }
+
+    :root:is([data-surface="hybrid"], [data-surface="flat"]) .admin-users-table-wrap {
+      border: 0;
+      border-block: 1px solid var(--border-hairline);
+      border-radius: 0;
+      background: transparent;
+    }
+
+    :root[data-surface="hybrid"] :is(
+      .admin-system-card,
+      .admin-system-chart-card,
+      .admin-system-users-link,
+      .admin-jobs-queue-card
+    ) {
+      background: var(--bg-subtle);
+    }
+
+    :root[data-surface="flat"] :is(
+      .admin-system-card,
+      .admin-system-chart-card,
+      .admin-system-users-link,
+      .admin-jobs-queue-card
+    ) {
+      border-radius: 0.25rem;
+      background: transparent;
+    }
+
+    :root[data-surface="flat"] :is(
+      .admin-jobs-table-wrap,
+      .admin-backups-table-wrap,
+      .admin-audit-list,
+      .admin-logs-viewport
+    ) {
+      border-radius: 0.25rem;
+    }
+  }
 }
 
