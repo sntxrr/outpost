@@ -1,4 +1,4 @@
-import { admin, expect, openProviderCard, post, regularUser, test } from './instance';
+import { admin, expect, newTestContext, openProviderCard, post, regularUser, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -105,7 +105,7 @@ test.describe('Connected accounts at desktop size', () => {
   test('a user who is not an admin sees none of it', async ({ page, browser, context, origin }) => {
     await post(context, origin, '/auth/setup', admin);
     await post(context, origin, '/admin/users', regularUser);
-    const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
+    const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
     try {
       await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
       const userPage = await userContext.newPage();

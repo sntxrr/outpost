@@ -3,11 +3,15 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
 import type { components } from '../src/api/schema';
-import { admin, expect, expireStepUp, post, test } from './instance';
+import { admin, expect, expireStepUp, newTestContext, post, test } from './instance';
 
 type UserMCPResource = components['schemas']['UserMCPResource'];
 
-test.use({ preSeedAdmin: true });
+// RFC 8252 loopback redirects for native/CLI OAuth clients use plain http://127.0.0.1.
+// Intercepted in-memory via page.route so no request leaves Playwright.
+const LOOPBACK_CALLBACK_ORIGIN = 'http://127.0.0.1:19876';
+
+test.use({ preSeedAdmin: true, extraAllowedOrigins: [LOOPBACK_CALLBACK_ORIGIN] });
 
 const OAUTH_VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 const OAUTH_CHALLENGE = createHash('sha256').update(OAUTH_VERIFIER).digest('base64url');
@@ -256,7 +260,7 @@ test('native Outpost app consent parity (Allow + code exchange, Deny, headers, a
   await post(context, origin, '/auth/setup', admin);
   const errors = trackPageErrors(page);
 
-  const callbackURI = `${origin}/oauth/callback`;
+  const callbackURI = `${LOOPBACK_CALLBACK_ORIGIN}/oauth/callback`;
   const getCallback = await interceptCallback(page, callbackURI);
 
   await page.goto(authorizeURL(origin, {
@@ -355,7 +359,7 @@ test('DCR MCP consent covers unverified badge, neutral heading, loopback notice,
     token_endpoint_auth_method: 'none',
   });
 
-  const callbackURI = `${origin}/dcr/callback`;
+  const callbackURI = `${LOOPBACK_CALLBACK_ORIGIN}/dcr/callback`;
   const getCallback = await interceptCallback(page, callbackURI);
 
   await page.goto(authorizeURL(origin, {
@@ -455,7 +459,7 @@ test('CIMD verified origin badge and OIDC Step-up button round-trip preserve sel
   expect(mcpRes.ok()).toBe(true);
   const mcpInfo = (await mcpRes.json()) as UserMCPResource;
 
-  const callbackURI = `${origin}/claude/callback`;
+  const callbackURI = `${LOOPBACK_CALLBACK_ORIGIN}/claude/callback`;
   const getCallback = await interceptCallback(page, callbackURI);
   const approvalID = seedCIMDApproval(dataDir, {
     redirectURI: callbackURI,
@@ -582,7 +586,7 @@ test.describe('OIDC Step-up round-trip with real fake provider', () => {
     expect(mcpRes.ok()).toBe(true);
     const mcpInfo = (await mcpRes.json()) as UserMCPResource;
 
-    const callbackURI = `${origin}/claude/callback`;
+    const callbackURI = `${LOOPBACK_CALLBACK_ORIGIN}/claude/callback`;
     const getCallback = await interceptCallback(page, callbackURI);
     const approvalID = seedCIMDApproval(dataDir, {
       redirectURI: callbackURI,
@@ -638,7 +642,7 @@ test('refusal cards when User MCP is off and when Admin ceiling is all-zero', as
     token_endpoint_auth_method: 'none',
   });
 
-  const callbackURI = `${origin}/refuse/callback`;
+  const callbackURI = `${LOOPBACK_CALLBACK_ORIGIN}/refuse/callback`;
   const getCallback = await interceptCallback(page, callbackURI);
 
   // 1. User MCP OFF -> refusal card links to /settings/connected-apps in a new tab, Cancel returns access_denied.
@@ -683,7 +687,7 @@ test('unauthenticated consent redirects to login and phone viewport renders with
   const errors = trackPageErrors(page);
 
   // Unauthenticated access to /oauth/consent redirects to /login with next preserved.
-  const visitor = await browser.newContext({ baseURL: origin });
+  const visitor = await newTestContext(browser, { baseURL: origin });
   try {
     const visitorPage = await visitor.newPage();
     await visitorPage.goto('/oauth/consent?approval=unauth-token');
@@ -715,7 +719,7 @@ test('unauthenticated consent redirects to login and phone viewport renders with
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(authorizeURL(origin, {
     clientID: dcr.client_id,
-    redirectURI: `${origin}/resp/callback`,
+    redirectURI: `${LOOPBACK_CALLBACK_ORIGIN}/resp/callback`,
     scope: 'mcp',
     state: 'responsive-check',
   }));

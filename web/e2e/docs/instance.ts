@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect } from '@playwright/test';
+import { startHTTPSProxy, type LocalHTTPSProxy } from '../tls';
 import { sanitizeInstanceEnv } from './stabilize';
 
 const execFileAsync = promisify(execFile);
@@ -54,6 +55,7 @@ export async function startShowcaseInstance(): Promise<DocsInstance> {
 
   let child: ChildProcess | undefined;
   let stdoutReader: ReturnType<typeof createInterface> | undefined;
+  let proxy: LocalHTTPSProxy | undefined;
   let logs = '';
 
   const cleanupDir = async () => {
@@ -61,10 +63,12 @@ export async function startShowcaseInstance(): Promise<DocsInstance> {
   };
 
   try {
+    proxy = await startHTTPSProxy();
+
     const seedEnv: Record<string, string> = {
       ...baseEnv,
       OUTPOST_DATA_DIR: dataDir,
-      OUTPOST_PUBLIC_URL: 'http://127.0.0.1',
+      OUTPOST_PUBLIC_URL: proxy.origin,
     };
     const { stdout: seedStdout } = await execFileAsync(
       seedBinary,
@@ -82,14 +86,15 @@ export async function startShowcaseInstance(): Promise<DocsInstance> {
         ...baseEnv,
         OUTPOST_DATA_DIR: dataDir,
         OUTPOST_LISTEN_ADDR: '127.0.0.1:0',
-        OUTPOST_PUBLIC_URL: 'http://127.0.0.1',
+        OUTPOST_PUBLIC_URL: proxy.origin,
+        OUTPOST_TRUSTED_PROXIES: '127.0.0.1/32',
         OUTPOST_LOG_FORMAT: 'json',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     const closed = new Promise<void>((resolve) => child!.once('close', () => resolve()));
-    let resolveListening!: (origin: string) => void;
+    let resolveListening!: (upstream: string) => void;
     const listeningPromise = new Promise<string>((resolve) => {
       resolveListening = resolve;
     });
@@ -115,14 +120,16 @@ export async function startShowcaseInstance(): Promise<DocsInstance> {
     });
 
     // Wait event-driven for either the bound listening address or an early exit.
-    const origin = await Promise.race([
+    const upstreamOrigin = await Promise.race([
       listeningPromise,
       closed.then(() => {
         throw new Error(`outpost serve exited before listening:\n${logs}`);
       }),
     ]);
+    proxy.setUpstream(upstreamOrigin);
+    const origin = proxy.origin;
 
-    // Confirm /readyz serves HTTP 200 (bounded by Playwright's beforeAll timeout).
+    // Confirm /readyz serves HTTP 200 through the local HTTPS proxy (bounded by Playwright's beforeAll timeout).
     await expect.poll(async () => {
       if (child!.exitCode !== null || child!.signalCode !== null) {
         return 'exited';
@@ -159,6 +166,7 @@ export async function startShowcaseInstance(): Promise<DocsInstance> {
         }
       } finally {
         stdoutReader?.close();
+        await proxy?.close();
         await cleanupDir();
       }
     };
@@ -169,6 +177,7 @@ export async function startShowcaseInstance(): Promise<DocsInstance> {
       child.kill('SIGKILL');
     }
     stdoutReader?.close();
+    await proxy?.close();
     await cleanupDir();
     throw error;
   }

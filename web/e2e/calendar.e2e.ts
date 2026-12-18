@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, openCalendarConnection, openSubscribeToCalendar, pickDate, pickTime, post, profile, regularUser, searchIn, setPreferences, test } from './instance';
+import { admin, expect, newTestContext, openCalendarConnection, openSubscribeToCalendar, pickDate, pickTime, post, profile, regularUser, searchIn, setPreferences, test } from './instance';
 import type { components } from '../src/api/schema';
 import type { Page } from '@playwright/test';
 
@@ -688,7 +688,7 @@ test('preserves imported recurrence when editing details and hides unsafe meetin
 });
 
 test('Agenda shows and sorts zoned events in the browser timezone', async ({ browser, origin }) => {
-  const context = await browser.newContext({ timezoneId: 'America/Los_Angeles' });
+  const context = await newTestContext(browser, { timezoneId: 'America/Los_Angeles' });
   try {
     await post(context, origin, '/auth/setup', admin);
     const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
@@ -941,7 +941,7 @@ test('searches Calendar immediately, opens a moved occurrence, and restores the 
   const adminWorkspace = (await profile(page)).workspace_id;
   const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Studio' });
   const otherCalendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
-  const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+  const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
   let otherEvent: { id: string };
   let otherWorkspace: string;
   try {
@@ -1070,7 +1070,7 @@ test('searches Calendar immediately, opens a moved occurrence, and restores the 
 });
 
 test('names the period in one toolbar row, flags another time zone, and moves around by key', async ({ browser, origin }) => {
-  const context = await browser.newContext({ timezoneId: 'America/Los_Angeles', viewport: { width: 1440, height: 900 } });
+  const context = await newTestContext(browser, { timezoneId: 'America/Los_Angeles', viewport: { width: 1440, height: 900 } });
   try {
     await post(context, origin, '/auth/setup', admin);
     await post(context, origin, '/calendars', { name: 'Personal' });

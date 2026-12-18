@@ -7,6 +7,7 @@ import {
   connectSendingAccount,
   expect,
   hoursAgo,
+  newTestContext,
   pickDate,
   pickTime,
   post,
@@ -425,7 +426,7 @@ test('preserves dirty Calendar drafts, works from phone More menu, and reports w
   await page.setViewportSize({ width: 1440, height: 900 });
 
   // 3. Phone MailPhoneBar More menu offers "Add to calendar".
-  const phoneContext = await browser.newContext({
+  const phoneContext = await newTestContext(browser, {
     viewport: { width: 390, height: 844 },
     hasTouch: true,
     storageState: await context.storageState(),

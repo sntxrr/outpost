@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext } from '@playwright/test';
-import { admin, expect, pickDate, post, regularUser, setPreferences, test } from './instance';
+import { admin, expect, newTestContext, pickDate, post, regularUser, setPreferences, test } from './instance';
 
 async function seedAuditEntries(context: BrowserContext, browser: import('@playwright/test').Browser, origin: string) {
   await post(context, origin, '/auth/setup', admin);
@@ -15,7 +15,7 @@ async function seedAuditEntries(context: BrowserContext, browser: import('@playw
     password: regularUser.password,
   });
   await post(context, origin, '/admin/invites', { email: 'invited@example.test' });
-  const userContext = await browser.newContext();
+  const userContext = await newTestContext(browser);
   try {
     await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
   } finally {

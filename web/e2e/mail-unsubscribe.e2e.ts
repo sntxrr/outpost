@@ -1,6 +1,6 @@
 import type { BrowserContext, Page } from '@playwright/test';
 import type { components } from '../src/api/schema';
-import { admin, blockExternalRequests, expect, type FakeMailServer, hoursAgo, post, test, trackCSPViolations } from './instance';
+import { admin, blockExternalRequests, expect, type FakeMailServer, hoursAgo, newTestContext, post, test, trackCSPViolations } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -358,7 +358,7 @@ test('handles flat single-message mailto Undo and external https referrer-free t
   origin,
   fakeMail,
 }) => {
-  const context = await browser.newContext({ baseURL: origin });
+  const context = await newTestContext(browser, { baseURL: origin });
   try {
     const blockedOrigins = await blockExternalRequests(context, origin);
     const externalRequests: { url: string; referer?: string }[] = [];

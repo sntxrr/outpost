@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BrowserContext } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, post, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, newTestContext, openUserMenu, post, test } from './instance';
 
 async function seedNoteAndSearchableDriveFile(
   context: BrowserContext,
@@ -282,7 +282,7 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
 
   test('shows draft indicator dots on the phone bottom tab bar and restores drafts on return', async ({ browser, context, origin }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
-    const phoneContext = await browser.newContext({
+    const phoneContext = await newTestContext(browser, {
       viewport: { width: 390, height: 844 },
       hasTouch: true,
       storageState: await context.storageState(),

@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, post, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, newTestContext, openUserMenu, post, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -905,7 +905,7 @@ test.describe('contextual ? shortcuts card', () => {
     await expect(page).toHaveURL(/\/admin/);
 
     // Non-admin users do not see Go to Admin in Settings -> Shortcuts and Alt+Shift+A does not navigate.
-    const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
+    const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
     try {
       await post(userContext, origin, '/auth/login', { identifier: 'regular-shortcut@outpost.test', password: 'regular-password-123' });
       const userPage = await userContext.newPage();

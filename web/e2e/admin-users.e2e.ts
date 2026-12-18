@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { admin, blockExternalRequests, expect, expireStepUp, openAdminUser, post, regularUser, test } from './instance';
+import { admin, blockExternalRequests, expect, expireStepUp, newTestContext, openAdminUser, post, regularUser, test } from './instance';
 import { FakeS3Fixture } from './s3-fixture';
 
 test.use({ preSeedAdmin: true });
@@ -141,8 +141,8 @@ test.describe('Users & invites at desktop size', () => {
     const localDir = await mkdtemp(join(tmpdir(), 'outpost-invite-local-'));
     const s3 = new FakeS3Fixture();
     await s3.start();
-    const localUserContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
-    const s3UserContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const localUserContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
+    const s3UserContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       await blockExternalRequests(localUserContext, origin);
       await blockExternalRequests(s3UserContext, origin);
@@ -355,7 +355,7 @@ test.describe('Users & invites at desktop size', () => {
   test('creates a direct user with a custom local storage location and verifies immediate Drive access', async ({ page, context, browser, origin }) => {
     await post(context, origin, '/auth/setup', admin);
     const directDir = await mkdtemp(join(tmpdir(), 'outpost-direct-local-'));
-    const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       await blockExternalRequests(userContext, origin);
       await mkdir(join(directDir, 'Projects'));

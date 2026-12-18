@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
+import { admin, expect, newTestContext, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
 
 const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 
@@ -8,7 +8,7 @@ test('Security fits on one screen, with every change in a dialog', async ({ page
   await page.setViewportSize({ width: 1440, height: 900 });
   await post(context, origin, '/auth/setup', admin);
   // A second session, signed in from a phone.
-  const phone = await browser.newContext({ baseURL: origin, userAgent: iPhone });
+  const phone = await newTestContext(browser, { baseURL: origin, userAgent: iPhone });
   try {
     await post(phone, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     await post(context, origin, '/me/app-passwords', { label: 'Laptop calendar', access: 'read_only' });

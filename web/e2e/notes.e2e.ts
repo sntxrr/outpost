@@ -1,6 +1,6 @@
 import { mkdir, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { admin, expect, openUserMenu, post, regularUser, searchIn, test } from './instance';
+import { admin, expect, newTestContext, openUserMenu, post, regularUser, searchIn, test } from './instance';
 import type { components } from '../src/api/schema';
 
 test.describe('Notes and standalone Drive Markdown', () => {
@@ -392,7 +392,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(deleted.locator('.notes-list-title')).toHaveCount(3);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     // On coarse touch pointers, Restore and Delete permanently are full-size 44px targets apart from each other.
-    const touchContext = await browser.newContext({
+    const touchContext = await newTestContext(browser, {
       baseURL: origin,
       serviceWorkers: 'block',
       viewport: { width: 390, height: 844 },
@@ -687,7 +687,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(list.getByRole('region', { name: 'Pinned' }).getByRole('link', { name: /^Alpha/ })).toBeVisible();
 
     // Touch devices (coarse pointer) keep 44px header targets on a phone note.
-    const touchContext = await browser.newContext({
+    const touchContext = await newTestContext(browser, {
       baseURL: origin,
       serviceWorkers: 'block',
       viewport: { width: 390, height: 844 },

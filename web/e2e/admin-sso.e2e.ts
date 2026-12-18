@@ -1,5 +1,5 @@
 import type { Browser, Locator, Page } from '@playwright/test';
-import { admin, expect, post, test } from './instance';
+import { admin, expect, newTestContext, post, test } from './instance';
 import type { components } from '../src/api/schema';
 
 type Settings = components['schemas']['OIDCSettingsView'];
@@ -180,7 +180,7 @@ test.describe('Single sign-on at desktop size', () => {
 
 /** What a signed-out visitor sees on the sign-in page. */
 async function signInPage(browser: Browser, origin: string) {
-  const visitor = await browser.newContext({ baseURL: origin });
+  const visitor = await newTestContext(browser, { baseURL: origin });
   const page = await visitor.newPage();
   await page.goto('/login');
   await expect(page.getByLabel('Email or username')).toBeVisible();
