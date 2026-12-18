@@ -168,7 +168,9 @@ var adminJobPublishMu sync.Mutex
 // here, and a job that fails fast is announced as failed before the request
 // announces it as queued. Sending that stale queued state last would take the
 // job out of an Admin's Failed list. The event therefore carries the job as it
-// is stored now; job is used only when the row is gone.
+// is stored now. When the row is gone or cannot be read nothing is sent: a
+// deleted job has no place in a list, and a guess could be the stale state.
+// job is sent as given only when there is no manager to read from.
 func PublishAdminJobUpdated(hub *adminstream.Hub, mgr *jobs.Manager, job jobs.Job) {
 	if hub == nil || hub.ActiveConnections() == 0 {
 		return
@@ -177,9 +179,11 @@ func PublishAdminJobUpdated(hub *adminstream.Hub, mgr *jobs.Manager, job jobs.Jo
 	defer adminJobPublishMu.Unlock()
 	var queues []AdminJobQueueCounts
 	if mgr != nil {
-		if current, err := mgr.GetJob(context.Background(), job.ID); err == nil {
-			job = current
+		current, err := mgr.GetJob(context.Background(), job.ID)
+		if err != nil {
+			return
 		}
+		job = current
 		if counts, err := mgr.QueueCounts(context.Background()); err == nil {
 			queues = adminQueueCountsFromJobs(counts)
 		}

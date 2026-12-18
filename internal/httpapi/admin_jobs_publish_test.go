@@ -112,17 +112,19 @@ func TestPublishAdminJobUpdatedSendsStoredStateForLateNotification(t *testing.T)
 		t.Fatalf("event queue counts report %d cancelled jobs, want 1", cancelled)
 	}
 
-	// A job whose row no longer exists is still announced, from the caller's copy.
+	// A job whose row no longer exists is not announced: the next event on the
+	// stream is the one published after it.
 	goneID, err := id.New(id.PrefixJob)
 	if err != nil {
 		t.Fatalf("id.New: %v", err)
 	}
 	gone := queued
 	gone.ID = goneID
-	gone.Status = jobs.StatusSucceeded
+	gone.Status = jobs.StatusFailed
 	httpapi.PublishAdminJobUpdated(hub, mgr, gone)
+	httpapi.PublishAdminJobUpdated(hub, mgr, queued)
 	got = nextAdminJobEvent(t, br)
-	if got.Job.ID != goneID || got.Job.Status != string(jobs.StatusSucceeded) {
-		t.Fatalf("missing-row notification published job %s as %q, want %s as succeeded", got.Job.ID, got.Job.Status, goneID)
+	if got.Job.ID != queued.ID {
+		t.Fatalf("event after a missing-row notification is for job %s, want %s: a deleted job was announced", got.Job.ID, queued.ID)
 	}
 }
