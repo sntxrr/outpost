@@ -33,8 +33,12 @@ One of the six core areas of a Workspace: Email, Drive, Notes, Calendar, Contact
 _Avoid_: Pillar, tool, module
 
 **Navigation Rail**:
-The vertical bar on the left edge of the Workspace used to switch between Apps; can be collapsed to icons or pinned open with labels. Shown on desktop and on tablets; on phones the same Apps are switched from a bar along the bottom edge.
+The vertical bar on the left edge of the Workspace used to switch between Apps; can be collapsed to icons or pinned open with labels. Shown on desktop and on tablets; on upright phones the same Apps are switched from a bar along the bottom edge, and on sideways phones they move to a slim icon-only strip along the left edge clear of the camera cut-out.
 _Avoid_: Left bar, app bar, nav bar
+
+**Surface style**:
+The Workspace visual layout preset chosen in **User Settings → Appearance** for desktop and tablet: **Inset & Cards** (`inset`), **Inset & Flat** (`hybrid`), or **Flat Architectural** (`flat`). Phones always use the single phone look regardless of the saved Surface style.
+_Avoid_: Chrome mode, theme layout, card style
 
 **Workspace Header**:
 The persistent top bar across all Apps holding the **Unified Search** bar, Universal Create (`+ New`) menu, Workbench toggle (desktop and tablets), notification bell, and User menu (including the Light / Dark / System switcher).
