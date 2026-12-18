@@ -14,11 +14,11 @@
     max-block-size: calc(100dvh - 2rem);
     overflow: auto;
     padding: 1rem;
-    border: 1px solid var(--border-hairline);
-    border-radius: 0.75rem;
+    border: 1px solid var(--overlay-border);
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-overlay);
+    box-shadow: var(--overlay-shadow);
     overscroll-behavior: contain;
   }
   .mail-remove-dialog::backdrop {

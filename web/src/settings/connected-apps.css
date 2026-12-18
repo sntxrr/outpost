@@ -367,11 +367,11 @@
     padding: 0;
     inline-size: min(32rem, calc(100% - 2rem));
     max-block-size: 85dvh;
-    border-radius: 0.75rem;
+    border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
     color: var(--text-primary);
-    border: 1px solid var(--border-hairline);
-    box-shadow: var(--shadow-overlay);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
     overflow: clip;
   }
 
