@@ -16,6 +16,8 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 )
@@ -117,16 +119,14 @@ func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapPublicShareProblem(ctx, deps, err)
 		}
-		secure := client.Scheme == "https"
+		var cfg *config.Config
 		if deps.Config != nil {
-			if cfg := deps.Config(); cfg != nil {
-				secure = secure || cfg.IsHTTPS()
-			}
+			cfg = deps.Config()
 		}
 		cookie := http.Cookie{
 			Name: publicShareUnlockCookie, Value: grant,
 			Path:     strings.Replace(publicSharesBasePath, "{token}", input.Token, 1),
-			HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
+			HttpOnly: true, Secure: auth.UseSecureCookiesContext(ctx, cfg), SameSite: http.SameSiteLaxMode,
 			MaxAge: int(shares.UnlockLifetime.Seconds()),
 		}
 		return &unlockShareOutput{Cookie: cookie.String()}, nil

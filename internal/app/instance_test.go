@@ -273,19 +273,46 @@ func assertOpenAPIEndpointsLive(t *testing.T, ti *testutil.TestInstance) {
 func TestNonLoopbackHTTPWarningAndBannerSignal(t *testing.T) {
 	t.Parallel()
 
-	// Non-loopback http:// emits startup log warning and insecure_http_warning=true.
+	// Warn mode (default): non-loopback http:// emits startup warning about next release and guidance.
 	// HTTPS and loopback false cases are covered in internal/config (TestPublicURLSchemeHelpers)
 	// and TestInstanceDefaultRoutingSPAAndConfigReload.
-	tiInsecure := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+	tiWarn := testutil.NewTestInstance(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
 		"OUTPOST_PUBLIC_URL": "http://outpost.lan:8080",
 	}))
-	metaInsecure := fetchMeta(t, tiInsecure)
-	if !metaInsecure.InsecureHTTPWarning {
+	metaWarn := fetchMeta(t, tiWarn)
+	if !metaWarn.InsecureHTTPWarning {
 		t.Fatal("expected insecure_http_warning=true for http://outpost.lan:8080")
 	}
-	if !strings.Contains(tiInsecure.Logs.String(), `"level":"WARN"`) ||
-		!strings.Contains(tiInsecure.Logs.String(), `"insecure_http_warning":true`) {
-		t.Fatalf("expected prominent WARN startup log for non-loopback http://, got: %s", tiInsecure.Logs.String())
+	warnLogs := tiWarn.Logs.String()
+	for _, want := range []string{
+		`"level":"WARN"`,
+		`"insecure_http_warning":true`,
+		`"https_enforcement":"warn"`,
+		"next release will refuse plain-HTTP sign-in",
+		"OUTPOST_TRUSTED_PROXIES",
+		"OUTPOST_HTTPS_ENFORCEMENT=enforce",
+	} {
+		if !strings.Contains(warnLogs, want) {
+			t.Fatalf("warn startup log missing %q:\n%s", want, warnLogs)
+		}
+	}
+
+	// Enforce mode: non-loopback http:// still boots into a limited state and logs refusal clearly.
+	tiEnforce := testutil.NewTestInstance(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
+		"OUTPOST_PUBLIC_URL":        "http://outpost.lan:8080",
+		"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+	}))
+	enforceLogs := tiEnforce.Logs.String()
+	for _, want := range []string{
+		`"level":"WARN"`,
+		`"https_enforcement":"enforce"`,
+		`"limited_http_state":true`,
+		"limited state refusing sign-in, authenticated requests, and Share Links",
+		"OUTPOST_PUBLIC_URL is changed to https://",
+	} {
+		if !strings.Contains(enforceLogs, want) {
+			t.Fatalf("enforce startup log missing %q:\n%s", want, enforceLogs)
+		}
 	}
 }
 

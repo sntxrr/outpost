@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/shares"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/testutil/apiclient"
 )
@@ -376,4 +377,163 @@ func TestPlainHTTPSessionCookieFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnforceModeCookiePolicyLoopbackTrustedProxyAndOffLoopback(t *testing.T) {
+	t.Parallel()
+
+	const password = "correct horse battery staple"
+
+	t.Run("enforce same-machine loopback allows non-Secure session, OIDC state, share unlock, and logout", func(t *testing.T) {
+		t.Parallel()
+		idp := newOIDCProvider(t)
+		ti := testutil.NewTestInstance(t,
+			testutil.WithPlainHTTP(),
+			testutil.WithOIDCHTTPClient(idp.server.Client()),
+			testutil.WithEnv(map[string]string{
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+				"OUTPOST_TRUSTED_PROXIES":   "127.0.0.1/32",
+			}),
+		)
+
+		// 1. Same-machine loopback setup + follow-up + logout uses non-Secure outpost_session.
+		setupResp, setupBody := doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/setup", map[string]any{
+			"email":    "loop@example.test",
+			"username": "loopadmin",
+			"password": password,
+		}, nil, nil)
+		assertAccountStatus(t, setupResp, setupBody, http.StatusCreated, "")
+		if findCookie(setupResp, auth.HostSessionCookieName) != nil {
+			t.Fatalf("same-machine loopback setup unexpectedly issued %s", auth.HostSessionCookieName)
+		}
+		adminCookie := findCookie(setupResp, auth.SessionCookieName)
+		if adminCookie == nil || adminCookie.Secure {
+			t.Fatalf("expected non-Secure %s on same-machine loopback, got %+v", auth.SessionCookieName, adminCookie)
+		}
+
+		meResp, meBody := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, adminCookie, nil)
+		assertAccountStatus(t, meResp, meBody, http.StatusOK, "")
+
+		// 2. OIDC state cookie on same-machine loopback omits Secure; forwarded off-loopback client forces Secure.
+		patch := map[string]any{
+			"login_mode":    "hybrid",
+			"issuer":        idp.server.URL,
+			"client_id":     "outpost",
+			"client_secret": oidcClientSecret,
+			"display_name":  "Loopback IdP",
+		}
+		resp, body := doJSONReq(t, ti, http.MethodPatch, oidcSettings, patch, adminCookie, sameOriginHeaders(ti))
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		markOIDCTested(t, ti)
+
+		oidcReq, err := http.NewRequest(http.MethodGet, ti.URL+oidcStart, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		noRedirect := ti.NewHTTPClient()
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		oidcLoopResp, err := noRedirect.Do(oidcReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = oidcLoopResp.Body.Close()
+		if oidcLoopResp.StatusCode != http.StatusFound || len(oidcLoopResp.Cookies()) != 1 || oidcLoopResp.Cookies()[0].Secure {
+			t.Fatalf("same-machine loopback OIDC state cookie = status %d cookies %+v, want 302 non-Secure", oidcLoopResp.StatusCode, oidcLoopResp.Cookies())
+		}
+
+		// Forwarded off-loopback client over plain HTTP behind loopback proxy MUST emit Secure=true under Enforce.
+		oidcOffReq, err := http.NewRequest(http.MethodGet, ti.URL+oidcStart, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oidcOffReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+		oidcOffResp, err := noRedirect.Do(oidcOffReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = oidcOffResp.Body.Close()
+		if oidcOffResp.StatusCode != http.StatusFound || len(oidcOffResp.Cookies()) != 1 || !oidcOffResp.Cookies()[0].Secure {
+			t.Fatalf("enforce forwarded off-loopback OIDC state cookie = status %d cookies %+v, want 302 Secure=true", oidcOffResp.StatusCode, oidcOffResp.Cookies())
+		}
+
+		// 3. Share Link unlock cookie: non-Secure on same-machine loopback, Secure=true when forwarded off-loopback.
+		uploadHeaders := sameOriginHeaders(ti)
+		uploadHeaders["Idempotency-Key"] = "22222222-2222-4222-8222-222222222222"
+		upResp, upBody := apiclient.DoJSON(t, ti, http.MethodPost, "/api/v1/drive/items/upload?name=share.txt",
+			apiclient.RawBody{ContentType: "application/octet-stream", Bytes: []byte("hello share")}, adminCookie, uploadHeaders)
+		assertAccountStatus(t, upResp, upBody, http.StatusCreated, "")
+		var uploaded struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(upBody, &uploaded); err != nil {
+			t.Fatalf("decode uploaded file: %v", err)
+		}
+		shareResp, shareBody := doJSONReq(t, ti, http.MethodPost, sharesAPIPath, map[string]string{
+			"item_id":  uploaded.ID,
+			"password": "unlock-secret-password",
+		}, adminCookie, sameOriginHeaders(ti))
+		assertAccountStatus(t, shareResp, shareBody, http.StatusCreated, "")
+		shareLink := decodeIsolation[shares.ShareLink](t, shareBody)
+		unlockPath := "/api/v1/public/shares/" + extractShareToken(t, shareLink.URL) + "/unlock"
+
+		unlockLoopResp, unlockLoopBody := doJSONReq(t, ti, http.MethodPost, unlockPath,
+			map[string]string{"password": "unlock-secret-password"}, nil, sameOriginHeaders(ti))
+		assertAccountStatus(t, unlockLoopResp, unlockLoopBody, http.StatusNoContent, "")
+		if len(unlockLoopResp.Cookies()) != 1 || unlockLoopResp.Cookies()[0].Secure {
+			t.Fatalf("same-machine loopback unlock cookie = %+v, want non-Secure", unlockLoopResp.Cookies())
+		}
+
+		offHeaders := sameOriginHeaders(ti)
+		offHeaders["X-Forwarded-For"] = "203.0.113.10"
+		unlockOffResp, unlockOffBody := doJSONReq(t, ti, http.MethodPost, unlockPath,
+			map[string]string{"password": "unlock-secret-password"}, nil, offHeaders)
+		assertAccountStatus(t, unlockOffResp, unlockOffBody, http.StatusNoContent, "")
+		if len(unlockOffResp.Cookies()) != 1 || !unlockOffResp.Cookies()[0].Secure {
+			t.Fatalf("enforce forwarded off-loopback unlock cookie = %+v, want Secure=true", unlockOffResp.Cookies())
+		}
+
+		// 4. Verified HTTPS via trusted proxy emits Secure + __Host-outpost_session even on plain-HTTP backend.
+		proxyLoginHeaders := map[string]string{
+			"X-Forwarded-Proto": "https",
+			"X-Forwarded-For":   "203.0.113.10",
+		}
+		proxyLoginResp, proxyLoginBody := doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/login", map[string]string{
+			"identifier": "loopadmin",
+			"password":   password,
+		}, nil, proxyLoginHeaders)
+		assertAccountStatus(t, proxyLoginResp, proxyLoginBody, http.StatusOK, "")
+		proxyCookie := assertHostCookie(t, proxyLoginResp)
+
+		proxyMeResp, proxyMeBody := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, proxyCookie, proxyLoginHeaders)
+		assertAccountStatus(t, proxyMeResp, proxyMeBody, http.StatusOK, "")
+
+		// 5. Same-machine loopback logout clears non-Secure outpost_session only.
+		outResp, outBody := doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/logout", nil, adminCookie, sameOriginHeaders(ti))
+		assertAccountStatus(t, outResp, outBody, http.StatusNoContent, "")
+		if findCookie(outResp, auth.HostSessionCookieName) != nil {
+			t.Fatalf("same-machine loopback logout unexpectedly cleared %s", auth.HostSessionCookieName)
+		}
+		if cleared := findCookie(outResp, auth.SessionCookieName); cleared == nil || cleared.MaxAge >= 0 || cleared.Secure {
+			t.Fatalf("same-machine loopback logout cleared cookie = %+v, want non-Secure expired", cleared)
+		}
+	})
+
+	t.Run("enforce non-loopback http never emits unprefixed non-Secure cookies", func(t *testing.T) {
+		t.Parallel()
+		ti := testutil.NewTestInstance(t,
+			testutil.WithPlainHTTP(),
+			testutil.WithEnv(map[string]string{
+				"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+				"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			}),
+		)
+
+		setupResp, setupBody := doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/setup", map[string]any{
+			"email":    "lan@example.test",
+			"username": "lanadmin",
+			"password": password,
+		}, nil, nil)
+		assertAccountStatus(t, setupResp, setupBody, http.StatusCreated, "")
+		_ = assertHostCookie(t, setupResp)
+	})
 }

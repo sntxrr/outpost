@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -76,26 +77,28 @@ func TestBuildSessionAndClearCookies(t *testing.T) {
 		t.Fatalf("resolve http config: %v", err)
 	}
 
-	hostCookie := buildSessionCookie(httpsCfg, clk, "tok-https", exp)
+	hostCookie := buildSessionCookie(auth.UseSecureCookies(httptest.NewRequest(http.MethodGet, "https://outpost.example.com/", nil), httpsCfg), clk, "tok-https", exp)
 	assertHostSessionCookieAttrs(t, hostCookie, "tok-https")
 	if hostCookie.MaxAge != int((48*time.Hour).Seconds()) || !hostCookie.Expires.Equal(exp) {
 		t.Fatalf("HTTPS cookie expiry = (%v, maxAge=%d), want (%v, %d)", hostCookie.Expires, hostCookie.MaxAge, exp, int((48 * time.Hour).Seconds()))
 	}
 
-	plainCookie := buildSessionCookie(httpCfg, clk, "tok-http", exp)
+	plainReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	plainReq.RemoteAddr = "127.0.0.1:54321"
+	plainCookie := buildSessionCookie(auth.UseSecureCookies(plainReq, httpCfg), clk, "tok-http", exp)
 	if plainCookie.Name != auth.SessionCookieName || plainCookie.Value != "tok-http" || plainCookie.Secure ||
 		!plainCookie.HttpOnly || plainCookie.SameSite != http.SameSiteLaxMode || plainCookie.Path != "/" || plainCookie.Domain != "" {
 		t.Fatalf("unexpected HTTP session cookie: %+v", plainCookie)
 	}
 
-	httpsClears := buildClearSessionCookies(httpsCfg)
+	httpsClears := buildClearSessionCookies(true)
 	if len(httpsClears) != 2 {
 		t.Fatalf("HTTPS clear cookie count = %d, want 2", len(httpsClears))
 	}
 	assertClearedCookie(t, httpsClears[0], auth.HostSessionCookieName, true)
 	assertClearedCookie(t, httpsClears[1], auth.SessionCookieName, true)
 
-	httpClears := buildClearSessionCookies(httpCfg)
+	httpClears := buildClearSessionCookies(false)
 	if len(httpClears) != 1 {
 		t.Fatalf("HTTP clear cookie count = %d, want 1", len(httpClears))
 	}
@@ -286,6 +289,7 @@ func TestLegacySessionCookieReissueMiddleware(t *testing.T) {
 
 			// 7. Plain HTTP + outpost_session -> no reissue.
 			reqHTTP := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/me", nil)
+			reqHTTP.RemoteAddr = "127.0.0.1:54321"
 			reqHTTP.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "http-token"})
 			recHTTP := httptest.NewRecorder()
 			httpHandler.ServeHTTP(recHTTP, reqHTTP)
@@ -294,6 +298,20 @@ func TestLegacySessionCookieReissueMiddleware(t *testing.T) {
 			}
 			if len(recHTTP.Result().Cookies()) != 0 {
 				t.Fatalf("unexpected Set-Cookie on plain HTTP request: %v", recHTTP.Header().Values("Set-Cookie"))
+			}
+
+			// 8. Verified direct TLS with http:// public URL still reissues __Host-outpost_session.
+			reqTLSWithHTTPPub := httptest.NewRequest(http.MethodGet, "https://127.0.0.1:8080/api/v1/me", nil)
+			reqTLSWithHTTPPub.TLS = &tls.ConnectionState{}
+			reqTLSWithHTTPPub.RemoteAddr = "127.0.0.1:54321"
+			reqTLSWithHTTPPub.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "upgraded-token"})
+			recTLSWithHTTPPub := httptest.NewRecorder()
+			httpHandler.ServeHTTP(recTLSWithHTTPPub, reqTLSWithHTTPPub)
+			if recTLSWithHTTPPub.Code != mode.wantOK {
+				t.Fatalf("TLS with http public URL status = %d, want %d", recTLSWithHTTPPub.Code, mode.wantOK)
+			}
+			if got := recTLSWithHTTPPub.Result().Cookies(); len(got) != 2 {
+				t.Fatalf("expected __Host- reissue + legacy clear over verified TLS, got %v", recTLSWithHTTPPub.Header().Values("Set-Cookie"))
 			}
 		})
 	}
