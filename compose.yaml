@@ -1,16 +1,65 @@
+# Quickstart and local-development Docker Compose stack for Outpost behind
+# Caddy with local HTTPS (https://localhost).
+#
+# Usage:
+#   docker compose up --build
+#
+# Open https://localhost (Caddy signs the local certificate with its internal
+# CA; accept the warning once or trust the root CA from the caddy-data volume).
+# Set OUTPOST_HTTP_PORT / OUTPOST_HTTPS_PORT to bind different host ports
+# (for example OUTPOST_HTTP_PORT=127.0.0.1:8080 OUTPOST_HTTPS_PORT=127.0.0.1:8443
+# OUTPOST_PUBLIC_URL=https://localhost:8443).
+#
+# For production deployments pulling a release image with automatic public TLS,
+# see deploy/docker-compose.yml.
+
 services:
   outpost:
     build: .
     init: true
-    ports:
-      - "127.0.0.1:${OUTPOST_HOST_PORT:-8080}:8080"
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8080"
     environment:
-      OUTPOST_PUBLIC_URL: "${OUTPOST_PUBLIC_URL:-http://localhost:${OUTPOST_HOST_PORT:-8080}}"
-      OUTPOST_TRUSTED_PROXIES: "${OUTPOST_TRUSTED_PROXIES:-}"
+      OUTPOST_DATA_DIR: "/var/lib/outpost"
+      OUTPOST_PUBLIC_URL: "${OUTPOST_PUBLIC_URL:-https://${OUTPOST_DOMAIN:-localhost}}"
+      # Outpost only listens on the private bridge network shared with Caddy.
+      # Docker allocates Compose bridge subnets from private ranges; narrow this
+      # to Caddy's exact subnet or IP if other containers join this network.
+      OUTPOST_TRUSTED_PROXIES: "${OUTPOST_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8,fc00::/7}"
     volumes:
       - outpost-data:/var/lib/outpost
-    stop_grace_period: 15s
+    networks:
+      - outpost
+
+  caddy:
+    image: "${CADDY_IMAGE:-caddy:2-alpine}"
     restart: unless-stopped
+    depends_on:
+      - outpost
+    ports:
+      - "${OUTPOST_HTTP_PORT:-127.0.0.1:80}:80"
+      - "${OUTPOST_HTTPS_PORT:-127.0.0.1:443}:443"
+      - "${OUTPOST_HTTPS_PORT:-127.0.0.1:443}:443/udp"
+    environment:
+      OUTPOST_DOMAIN: "${OUTPOST_DOMAIN:-localhost}"
+    volumes:
+      - ./deploy/Caddyfile.local:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - outpost
 
 volumes:
   outpost-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  outpost:
+    driver: bridge
