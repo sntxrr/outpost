@@ -6,11 +6,11 @@
     margin: auto;
     padding: 1.25rem;
     inline-size: min(26rem, calc(100vw - 2rem));
-    border-radius: var(--radius-lg, 0.75rem);
-    border: 1px solid var(--border-subtle, var(--border-hairline));
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
     background: var(--bg-surface, var(--bg-canvas));
     color: var(--text-primary);
-    box-shadow: var(--shadow-lg, 0 20px 50px rgb(0 0 0 / 0.35));
+    box-shadow: var(--overlay-shadow);
   }
 
   .mail-folder-dialog[open] {

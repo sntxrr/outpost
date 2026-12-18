@@ -1,11 +1,22 @@
 @reference "../styles.css";
 
 @layer components.mail {
+  dialog.mail-vips-dialog {
+    margin: auto;
+    padding: 1.25rem;
+    border-radius: var(--overlay-radius, 0.75rem);
+    border: 1px solid var(--overlay-border);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: var(--overlay-shadow);
+  }
+
   dialog.mail-vips-dialog:modal {
     overscroll-behavior: contain;
   }
 
   dialog.mail-vips-dialog::backdrop {
+    background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
   }
@@ -62,14 +73,15 @@
   }
 
   .mail-vips-suggestions {
-    @apply absolute inset-x-0 z-20 mt-1 grid gap-0.5 overflow-auto rounded-lg p-1;
+    @apply absolute inset-x-0 z-20 mt-1 grid gap-0.5 overflow-auto p-1;
     inset-block-start: 100%;
     max-block-size: 14rem;
     margin: 0.25rem 0 0;
     list-style: none;
+    border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-strong, var(--border));
-    box-shadow: var(--shadow-sheet);
+    border: 1px solid var(--overlay-border);
+    box-shadow: var(--overlay-shadow);
   }
 
   .mail-vips-suggestion {
@@ -173,12 +185,21 @@
     @apply flex items-center justify-end gap-2 pt-1;
   }
 
-  :root[data-surface="flat"] .mail-vips-dialog[open],
-  :root[data-surface="flat"] .mail-vips-suggestions,
   :root[data-surface="flat"] .mail-vip-row,
   :root[data-surface="flat"] .mail-vips-empty {
     border-radius: 0.25rem;
     border-color: var(--border-strong);
+  }
+
+  /* The dialog and suggestions list take their tight look from the overlay
+     properties (styles.css). This keeps a phone as it was until the phone
+     look (#1002) replaces it. */
+  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
+    :root[data-surface="flat"] .mail-vips-dialog[open],
+    :root[data-surface="flat"] .mail-vips-suggestions {
+      border-radius: 0.25rem;
+      border-color: var(--border-strong);
+    }
   }
 
   :root[data-surface="hybrid"] .mail-vip-row,
@@ -203,6 +224,7 @@
   }
 
   @media (forced-colors: active) {
+    dialog.mail-vips-dialog,
     .mail-vips-suggestions,
     .mail-vip-row,
     .mail-vips-empty {
