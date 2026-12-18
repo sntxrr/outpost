@@ -246,6 +246,22 @@ func TestIsSameMachineLoopback(t *testing.T) {
 			want:           false,
 		},
 		{
+			name:           "loopback trusted proxy with unparseable X-Forwarded-For fails closed",
+			publicURL:      mustURL("http://localhost:8080"),
+			remoteAddr:     "127.0.0.1:54321",
+			xff:            "not-an-ip",
+			trustedProxies: loopbackTrusted,
+			want:           false,
+		},
+		{
+			name:           "loopback trusted proxy with spoofed loopback + malformed right-most XFF fails closed",
+			publicURL:      mustURL("http://localhost:8080"),
+			remoteAddr:     "127.0.0.1:54321",
+			xff:            "127.0.0.1, garbage",
+			trustedProxies: loopbackTrusted,
+			want:           false,
+		},
+		{
 			name:           "non-loopback peer hitting http://localhost rejected",
 			publicURL:      mustURL("http://localhost:8080"),
 			remoteAddr:     "192.168.1.50:54321",
@@ -315,5 +331,14 @@ func TestIsSameMachineLoopback(t *testing.T) {
 	}
 	if httpx.IsSameMachineLoopbackContext(context.Background(), mustURL("http://localhost:8080")) {
 		t.Fatal("IsSameMachineLoopbackContext(empty) = true, want false")
+	}
+	missingIPCtx := httpx.WithClientInfo(context.Background(), httpx.ClientInfo{PeerIP: "127.0.0.1"})
+	reqMissingIP := httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/v1/meta", nil).WithContext(missingIPCtx)
+	reqMissingIP.RemoteAddr = "127.0.0.1:54321"
+	if httpx.IsSameMachineLoopback(reqMissingIP, mustURL("http://localhost:8080"), nil) {
+		t.Fatal("IsSameMachineLoopback with empty ClientInfo.IP = true, want false")
+	}
+	if httpx.IsSameMachineLoopbackContext(missingIPCtx, mustURL("http://localhost:8080")) {
+		t.Fatal("IsSameMachineLoopbackContext with empty ClientInfo.IP = true, want false")
 	}
 }

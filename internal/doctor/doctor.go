@@ -1495,7 +1495,7 @@ func checkPublicURLAndProxy(cfg *config.Config, loadKeyPairFn func(certFile, key
 		return Check{
 			ID:      id,
 			Status:  StatusWarning,
-			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https:// without direct TLS or OUTPOST_TRUSTED_PROXIES (https_enforcement=%s); Outpost ignores X-Forwarded-Proto from untrusted proxies so client addresses appear as the proxy's, Secure cookies and HSTS are skipped, and the next release will refuse sign-in", cfg.PublicURL, policy),
+			Message: fmt.Sprintf("OUTPOST_PUBLIC_URL (%s) uses https:// without direct TLS or OUTPOST_TRUSTED_PROXIES (https_enforcement=%s); Outpost ignores X-Forwarded-Proto from untrusted proxies so client addresses appear as the proxy's, HSTS is skipped, reverse-proxy HTTPS is not verified, and the next release will refuse sign-in", cfg.PublicURL, policy),
 			Fix:     "Set OUTPOST_TRUSTED_PROXIES to your reverse proxy's IP or CIDR (for example 127.0.0.1 or the Docker bridge subnet) and forward X-Forwarded-Proto: https, or configure tls.cert_file and tls.key_file for direct HTTPS.",
 		}, state
 	}

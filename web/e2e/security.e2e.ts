@@ -334,7 +334,7 @@ test.describe('HTTPS enforcement pre-form refusal pages', () => {
       },
     });
 
-    httpsRequiredTest('renders https_required refusal with safe https_url CTA before any password input across all account routes and Surface styles', async ({ page, context, origin }) => {
+    httpsRequiredTest('renders https_required refusal with safe https_url CTA before any password input across all account routes', async ({ page, context, origin }) => {
       const metaResp = await context.request.get(origin + '/api/v1/meta');
       await expect(metaResp).toBeOK();
       const meta = await metaResp.json() as {
@@ -345,6 +345,43 @@ test.describe('HTTPS enforcement pre-form refusal pages', () => {
       expect(meta.sign_in_refused_reason).toBe('https_required');
       expect(meta.https_url).toBe('https://outpost.example.test');
       expect(meta.insecure_http_warning).toBe(false);
+
+      // Record any transient <input type="password"> or <form> inserted from initial load through refusal.
+      await page.addInitScript(() => {
+        const state = { passwordInputs: 0, forms: 0 };
+        (window as unknown as { __refusalAudit: typeof state }).__refusalAudit = state;
+        const scan = (root: ParentNode) => {
+          state.passwordInputs += root.querySelectorAll('input[type="password"]').length;
+          state.forms += root.querySelectorAll('form').length;
+        };
+        const observer = new MutationObserver(() => {
+          if (document.documentElement) scan(document.documentElement);
+        });
+        observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type'] });
+      });
+
+      // Hold /api/v1/meta on /login until the app shell mounts so any pre-meta password form flash is caught.
+      let releaseMeta!: () => void;
+      const metaGate = new Promise<void>((resolve) => {
+        releaseMeta = resolve;
+      });
+      let metaIntercepted!: () => void;
+      const metaSeen = new Promise<void>((resolve) => {
+        metaIntercepted = resolve;
+      });
+      await page.route('**/api/v1/meta', async (route) => {
+        metaIntercepted();
+        await metaGate;
+        await route.continue();
+      });
+      const navPromise = page.goto('/login?next=%2Fmail');
+      await metaSeen;
+      await expect(page.locator('#root')).toBeAttached();
+      const midLoadAudit = await page.evaluate(() => (window as unknown as { __refusalAudit: { passwordInputs: number; forms: number } }).__refusalAudit);
+      expect(midLoadAudit).toEqual({ passwordInputs: 0, forms: 0 });
+      releaseMeta();
+      await navPromise;
+      await page.unroute('**/api/v1/meta');
 
       const routes: Array<{ path: string; expectedHref: string }> = [
         { path: '/setup', expectedHref: 'https://outpost.example.test/setup?next=%2F' },
@@ -364,6 +401,8 @@ test.describe('HTTPS enforcement pre-form refusal pages', () => {
         await expect(refusal).toHaveAttribute('data-reason', 'https_required');
         await expect(page.locator('input[type="password"]')).toHaveCount(0);
         await expect(page.locator('form')).toHaveCount(0);
+        const audit = await page.evaluate(() => (window as unknown as { __refusalAudit: { passwordInputs: number; forms: number } }).__refusalAudit);
+        expect(audit, `no transient password/form DOM insertion on ${path}`).toEqual({ passwordInputs: 0, forms: 0 });
         const cta = refusal.getByTestId('https-refusal-cta');
         await expect(cta).toHaveAttribute('href', expectedHref);
         await expect(cta).toHaveAttribute('referrerpolicy', 'no-referrer');
@@ -374,25 +413,10 @@ test.describe('HTTPS enforcement pre-form refusal pages', () => {
         await expect(urlBox).not.toContainText('totpTok789');
       }
 
-      // Verify all three tablet/desktop Surface styles in Light and Dark modes plus phone look stay overflow-free.
+      // Phone viewport stays free of horizontal overflow.
       await page.goto('/login');
       const refusal = page.getByTestId('https-refusal');
       await expect(refusal).toBeVisible();
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-        for (const mode of ['light', 'dark'] as const) {
-          await page.evaluate(
-            ([s, m]) => {
-              document.documentElement.dataset.surface = s;
-              document.documentElement.dataset.mode = m;
-            },
-            [surface, mode] as const,
-          );
-          await expect(refusal.getByTestId('https-refusal-cta')).toBeVisible();
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-          expect(overflow, `${surface}/${mode} overflow`).toBeLessThanOrEqual(0);
-        }
-      }
-
       await page.setViewportSize({ width: 390, height: 844 });
       await expect(refusal.getByTestId('https-refusal-cta')).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);

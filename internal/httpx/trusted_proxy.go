@@ -13,13 +13,14 @@ type clientInfoCtxKey struct{}
 // ClientInfo holds the resolved client IP, connecting peer IP, scheme, host,
 // and User-Agent after applying fail-closed trusted_proxies verification.
 type ClientInfo struct {
-	IP               string
-	PeerIP           string
-	Scheme           string
-	Host             string
-	UserAgent        string
-	DirectTLS        bool
-	FromTrustedProxy bool
+	IP                 string
+	PeerIP             string
+	Scheme             string
+	Host               string
+	UserAgent          string
+	DirectTLS          bool
+	FromTrustedProxy   bool
+	ForwardedIPInvalid bool
 }
 
 // IsSecure reports whether the request arrived over verified HTTPS:
@@ -72,9 +73,11 @@ func ResolveClientInfo(r *http.Request, trustedProxies []netip.Prefix) ClientInf
 
 	if peerOK && matchesAnyPrefix(peerAddr, trustedProxies) {
 		info.FromTrustedProxy = true
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			if resolvedIP, ok := resolveForwardedFor(xff, trustedProxies); ok {
 				info.IP = resolvedIP.String()
+			} else {
+				info.ForwardedIPInvalid = true
 			}
 		}
 		if xfp := firstCSVToken(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
@@ -146,7 +149,9 @@ func resolveForwardedFor(header string, trusted []netip.Prefix) (netip.Addr, boo
 		}
 		addr, err := netip.ParseAddr(tok)
 		if err != nil {
-			continue
+			// Fail closed on unparseable right-most/hop token so a malformed
+			// proxy entry never falls through to an earlier spoofed IP.
+			return netip.Addr{}, false
 		}
 		addr = addr.Unmap()
 		fallback = addr

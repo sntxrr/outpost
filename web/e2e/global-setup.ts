@@ -42,46 +42,45 @@ async function withServeDir<T>(dir: string, tlsCert: LoopbackTLSCert, fn: (origi
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let upstreamOrigin: string | undefined;
   let logs = '';
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  let resolveListening!: (upstream: string) => void;
+  const listeningPromise = new Promise<string>((resolve) => {
+    resolveListening = resolve;
+  });
   child.stderr.on('data', (d) => { logs += String(d); });
   const stdout = createInterface({ input: child.stdout });
   stdout.on('line', (line) => {
     logs += line + '\n';
     if (!line.startsWith('{')) return;
     try {
-      const entry = JSON.parse(line);
-      if (entry.msg === 'listening') {
-        upstreamOrigin = 'http://' + entry.addr;
-        proxy.setUpstream(upstreamOrigin);
+      const entry = JSON.parse(line) as { msg?: string; addr?: string };
+      if (entry.msg === 'listening' && entry.addr) {
+        resolveListening('http://' + entry.addr);
       }
     } catch {
       // ignore non-JSON lines
     }
   });
   try {
-    const deadline = Date.now() + 20_000;
-    let ready = false;
-    while (Date.now() < deadline) {
-      if (upstreamOrigin) {
-        try {
-          const resp = await fetch(proxy.origin + '/readyz', { signal: AbortSignal.timeout(1_000) });
-          if (resp.ok) {
-            ready = true;
-            break;
-          }
-        } catch {
-          // retry until ready
-        }
+    const upstreamOrigin = await Promise.race([
+      listeningPromise,
+      closed.then(() => {
+        throw new Error(`outpost serve exited early during E2E template setup:\n${logs}`);
+      }),
+    ]);
+    proxy.setUpstream(upstreamOrigin);
+    for (;;) {
+      try {
+        const resp = await fetch(proxy.origin + '/readyz');
+        if (resp.ok) break;
+      } catch {
+        // Socket can bind briefly before HTTP handlers accept requests.
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error(`outpost serve exited early during E2E template setup:\n${logs}`);
       }
-      await setTimeout(15);
-    }
-    if (!ready) {
-      throw new Error(`outpost serve did not become ready during E2E template setup:\n${logs}`);
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     return await fn(proxy.origin);
   } finally {

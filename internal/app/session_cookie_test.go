@@ -441,7 +441,7 @@ func TestEnforceModeCookiePolicyLoopbackTrustedProxyAndOffLoopback(t *testing.T)
 			t.Fatalf("same-machine loopback OIDC state cookie = status %d cookies %+v, want 302 non-Secure", oidcLoopResp.StatusCode, oidcLoopResp.Cookies())
 		}
 
-		// Forwarded off-loopback client over plain HTTP behind loopback proxy MUST emit Secure=true under Enforce.
+		// Forwarded off-loopback client over plain HTTP behind loopback proxy MUST be refused with no cookie under Enforce.
 		oidcOffReq, err := http.NewRequest(http.MethodGet, ti.URL+oidcStart, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -452,11 +452,11 @@ func TestEnforceModeCookiePolicyLoopbackTrustedProxyAndOffLoopback(t *testing.T)
 			t.Fatal(err)
 		}
 		_ = oidcOffResp.Body.Close()
-		if oidcOffResp.StatusCode != http.StatusFound || len(oidcOffResp.Cookies()) != 1 || !oidcOffResp.Cookies()[0].Secure {
-			t.Fatalf("enforce forwarded off-loopback OIDC state cookie = status %d cookies %+v, want 302 Secure=true", oidcOffResp.StatusCode, oidcOffResp.Cookies())
+		if oidcOffResp.StatusCode != http.StatusForbidden || len(oidcOffResp.Cookies()) != 0 {
+			t.Fatalf("enforce forwarded off-loopback OIDC start = status %d cookies %+v, want 403 with no cookies", oidcOffResp.StatusCode, oidcOffResp.Cookies())
 		}
 
-		// 3. Share Link unlock cookie: non-Secure on same-machine loopback, Secure=true when forwarded off-loopback.
+		// 3. Share Link unlock cookie: non-Secure on same-machine loopback, refused with no cookie when forwarded off-loopback.
 		uploadHeaders := sameOriginHeaders(ti)
 		uploadHeaders["Idempotency-Key"] = "22222222-2222-4222-8222-222222222222"
 		upResp, upBody := apiclient.DoJSON(t, ti, http.MethodPost, "/api/v1/drive/items/upload?name=share.txt",
@@ -487,9 +487,9 @@ func TestEnforceModeCookiePolicyLoopbackTrustedProxyAndOffLoopback(t *testing.T)
 		offHeaders["X-Forwarded-For"] = "203.0.113.10"
 		unlockOffResp, unlockOffBody := doJSONReq(t, ti, http.MethodPost, unlockPath,
 			map[string]string{"password": "unlock-secret-password"}, nil, offHeaders)
-		assertAccountStatus(t, unlockOffResp, unlockOffBody, http.StatusNoContent, "")
-		if len(unlockOffResp.Cookies()) != 1 || !unlockOffResp.Cookies()[0].Secure {
-			t.Fatalf("enforce forwarded off-loopback unlock cookie = %+v, want Secure=true", unlockOffResp.Cookies())
+		assertAccountStatus(t, unlockOffResp, unlockOffBody, http.StatusForbidden, "https_required")
+		if len(unlockOffResp.Cookies()) != 0 {
+			t.Fatalf("enforce forwarded off-loopback unlock cookies = %+v, want none", unlockOffResp.Cookies())
 		}
 
 		// 4. Verified HTTPS via trusted proxy emits Secure + __Host-outpost_session even on plain-HTTP backend.
@@ -533,7 +533,9 @@ func TestEnforceModeCookiePolicyLoopbackTrustedProxyAndOffLoopback(t *testing.T)
 			"username": "lanadmin",
 			"password": password,
 		}, nil, nil)
-		assertAccountStatus(t, setupResp, setupBody, http.StatusCreated, "")
-		_ = assertHostCookie(t, setupResp)
+		assertAccountStatus(t, setupResp, setupBody, http.StatusForbidden, "https_required")
+		if len(setupResp.Cookies()) != 0 {
+			t.Fatalf("enforce non-loopback http setup cookies = %+v, want none", setupResp.Cookies())
+		}
 	})
 }

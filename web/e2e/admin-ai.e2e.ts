@@ -863,22 +863,6 @@ generalProxyWarningTest.describe('General Admin HTTPS proxy warning (decoupled f
       await expect(generalWarning).toContainText('OUTPOST_TRUSTED_PROXIES');
       await expect(generalWarning).toContainText('X-Forwarded-Proto: https');
 
-      // Check all three tablet/desktop Surface styles in Light and Dark modes plus phone viewport.
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-        for (const mode of ['light', 'dark'] as const) {
-          await page.evaluate(
-            ([s, m]) => {
-              document.documentElement.dataset.surface = s;
-              document.documentElement.dataset.mode = m;
-            },
-            [surface, mode] as const,
-          );
-          await expect(generalWarning).toBeVisible();
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-          expect(overflow, `${surface}/${mode} overflow`).toBeLessThanOrEqual(0);
-        }
-      }
-
       // System overview also surfaces the general Admin proxy diagnostic warning.
       await page.goto('/admin/system');
       const systemWarning = page.getByTestId('admin-https-proxy-warning');

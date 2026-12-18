@@ -463,44 +463,45 @@ async function captureLoginSession(dir: string, instanceEnv: Record<string, stri
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let upstreamOrigin: string | undefined;
   let logs = '';
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  let resolveListening!: (upstream: string) => void;
+  const listeningPromise = new Promise<string>((resolve) => {
+    resolveListening = resolve;
+  });
   child.stderr.on('data', (d) => { logs += String(d); });
   const stdout = createInterface({ input: child.stdout });
   stdout.on('line', (line) => {
     logs += line + '\n';
     if (!line.startsWith('{')) return;
     try {
-      const entry = JSON.parse(line);
-      if (entry.msg === 'listening') {
-        upstreamOrigin = 'http://' + entry.addr;
-        warmupProxy.setUpstream(upstreamOrigin);
+      const entry = JSON.parse(line) as { msg?: string; addr?: string };
+      if (entry.msg === 'listening' && entry.addr) {
+        resolveListening('http://' + entry.addr);
       }
     } catch {
       // ignore
     }
   });
   try {
-    const deadline = Date.now() + 20_000;
-    let ready = false;
-    while (Date.now() < deadline) {
-      if (upstreamOrigin) {
-        try {
-          if ((await fetch(warmupProxy.origin + '/readyz', { signal: AbortSignal.timeout(1_000) })).ok) {
-            ready = true;
-            break;
-          }
-        } catch {
-          // retry
-        }
+    const upstreamOrigin = await Promise.race([
+      listeningPromise,
+      closed.then(() => {
+        throw new Error(`outpost serve exited early during driveSeed session warm-up:\n${logs}`);
+      }),
+    ]);
+    warmupProxy.setUpstream(upstreamOrigin);
+    for (;;) {
+      try {
+        if ((await fetch(warmupProxy.origin + '/readyz')).ok) break;
+      } catch {
+        // Socket can bind briefly before HTTP handlers accept requests.
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error(`outpost serve exited early during driveSeed session warm-up:\n${logs}`);
       }
-      await setTimeout(15);
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    if (!ready) throw new Error(`outpost serve did not become ready during driveSeed session warm-up:\n${logs}`);
     const resp = await fetch(warmupProxy.origin + '/api/v1/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: warmupProxy.origin },

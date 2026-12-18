@@ -83,13 +83,11 @@ func IsSameMachineLoopback(r *http.Request, publicURL *url.URL, trustedProxies [
 	if !ok {
 		info = ResolveClientInfo(r, trustedProxies)
 	}
-	if info.IP != "" {
-		clientAddr, clientOK := parseRemoteAddr(info.IP)
-		if !clientOK || !clientAddr.IsLoopback() {
-			return false
-		}
+	if info.ForwardedIPInvalid || info.IP == "" {
+		return false
 	}
-	return true
+	clientAddr, clientOK := parseRemoteAddr(info.IP)
+	return clientOK && clientAddr.IsLoopback()
 }
 
 // IsSameMachineLoopbackContext is the context-based equivalent of
@@ -107,13 +105,11 @@ func IsSameMachineLoopbackContext(ctx context.Context, publicURL *url.URL) bool 
 	if !peerOK || !peerAddr.IsLoopback() {
 		return false
 	}
-	if info.IP != "" {
-		clientAddr, clientOK := parseRemoteAddr(info.IP)
-		if !clientOK || !clientAddr.IsLoopback() {
-			return false
-		}
+	if info.ForwardedIPInvalid || info.IP == "" {
+		return false
 	}
-	return true
+	clientAddr, clientOK := parseRemoteAddr(info.IP)
+	return clientOK && clientAddr.IsLoopback()
 }
 
 func isLoopbackHTTPPublicURL(publicURL *url.URL) bool {

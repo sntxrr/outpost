@@ -290,6 +290,25 @@ func TestBuildHTTPSProxyDiagnostic(t *testing.T) {
 		}
 	})
 
+	t.Run("https public URL with trusted proxy omitting X-Forwarded-Proto warns", func(t *testing.T) {
+		t.Parallel()
+		cfg := mustResolveTestConfig(t, map[string]string{
+			"OUTPOST_PUBLIC_URL":      "https://outpost.example.com",
+			"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+		})
+		req := httptest.NewRequest(http.MethodGet, "http://outpost.example.com/api/v1/admin/settings", nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		req = attachProxyContexts(req, cfg)
+
+		diag := BuildHTTPSProxyDiagnostic(req, cfg)
+		if diag.Status != "untrusted_proxy" || !diag.Warning || diag.UntrustedProxyDetected || diag.RequestSecure {
+			t.Fatalf("unexpected diagnostic: %+v", diag)
+		}
+		if !strings.Contains(diag.Message, "X-Forwarded-Proto: https") || !strings.Contains(diag.Fix, "X-Forwarded-Proto: https") {
+			t.Fatalf("expected X-Forwarded-Proto: https guidance, got message=%q fix=%q", diag.Message, diag.Fix)
+		}
+	})
+
 	t.Run("https public URL with direct TLS cert and key reports ok", func(t *testing.T) {
 		t.Parallel()
 		cfg := mustResolveTestConfig(t, map[string]string{
