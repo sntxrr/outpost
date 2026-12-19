@@ -14,6 +14,7 @@ import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
+import { UnifiedSearchHost } from '../../src/screens/search';
 import { useTheme } from '../../src/theme';
 
 type TabsComponentProps = React.ComponentProps<typeof Tabs>;
@@ -62,6 +63,8 @@ interface TabsShellHostProps {
   readonly children: React.ReactNode;
 }
 
+const STABLE_UNIFIED_SEARCH_HOST = <UnifiedSearchHost />;
+
 function TabsShellHost({
   activeRoute,
   stateKey,
@@ -89,7 +92,12 @@ function TabsShellHost({
   }, []);
 
   return (
-    <AppShell activeRoute={activeRoute} onNavigate={handleNavigate} topBanner={topBanner}>
+    <AppShell
+      activeRoute={activeRoute}
+      onNavigate={handleNavigate}
+      topBanner={topBanner}
+      overlayHost={STABLE_UNIFIED_SEARCH_HOST}
+    >
       {children}
     </AppShell>
   );
