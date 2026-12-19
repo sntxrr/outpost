@@ -2,13 +2,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { AndroidManifest } from '@expo/config-plugins';
+import type { AndroidManifest, ExportedConfig } from '@expo/config-plugins';
+import { getConfig } from 'expo/config';
 import { paletteIds as TOKEN_PALETTE_IDS } from '@outpost/design-tokens';
 
 import {
+  ANDROID_BLOCKED_PERMISSIONS,
+  IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   PALETTE_IDS,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
+  applyAndroidPermissionHygieneManifest,
+  applyIosBackgroundAndPermissionInfoPlist,
   applyIosBackupExclusionToAppDelegate,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,
@@ -260,6 +265,195 @@ describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
       expect(fs.existsSync(path.join(tmpDir, 'AppIcon-cobalt-dark.appiconset', 'Contents.json'))).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Wave 1 iOS background task and permission hygiene plugin', () => {
+  it('configures iOS UIBackgroundModes processing, BGTaskSchedulerPermittedIdentifiers, and camera/photo usage strings idempotently', () => {
+    const infoPlist = applyIosBackgroundAndPermissionInfoPlist({
+      UIBackgroundModes: [],
+      BGTaskSchedulerPermittedIdentifiers: [],
+      NSMicrophoneUsageDescription: 'stale microphone string',
+    });
+
+    expect(infoPlist.UIBackgroundModes).toEqual(['processing']);
+    expect(infoPlist.BGTaskSchedulerPermittedIdentifiers).toEqual([
+      IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+    ]);
+    expect(IOS_BACKGROUND_MAIL_TASK_IDENTIFIER).toBe(
+      'com.expo.modules.backgroundtask.processing',
+    );
+    expect(typeof infoPlist.NSCameraUsageDescription).toBe('string');
+    expect(infoPlist.NSCameraUsageDescription).toMatch(/QR/i);
+    expect(infoPlist.NSCameraUsageDescription).toMatch(/photo/i);
+    expect(typeof infoPlist.NSPhotoLibraryUsageDescription).toBe('string');
+    expect(infoPlist.NSPhotoLibraryUsageDescription).toMatch(/photo/i);
+    expect(infoPlist.NSMicrophoneUsageDescription).toBeUndefined();
+
+    // Idempotent when applied twice (no duplicate entries).
+    const appliedAgain = applyIosBackgroundAndPermissionInfoPlist(infoPlist);
+    expect(appliedAgain.UIBackgroundModes).toEqual(['processing']);
+    expect(appliedAgain.BGTaskSchedulerPermittedIdentifiers).toEqual([
+      'com.expo.modules.backgroundtask.processing',
+    ]);
+  });
+
+  it('strips restricted Android storage/media/phone permissions, emits tools:node=remove blockers, and declares ACTION_DIAL queries', () => {
+    const dirtyManifest = createEmptyAndroidManifest();
+    dirtyManifest.manifest['uses-permission'] = [
+      { $: { 'android:name': 'android.permission.CAMERA' } },
+      { $: { 'android:name': 'android.permission.READ_EXTERNAL_STORAGE' } },
+      { $: { 'android:name': 'android.permission.MANAGE_EXTERNAL_STORAGE' } },
+      { $: { 'android:name': 'android.permission.READ_MEDIA_IMAGES' } },
+      { $: { 'android:name': 'android.permission.CALL_PHONE' } },
+    ];
+    dirtyManifest.manifest['uses-permission-sdk-23'] = [
+      { $: { 'android:name': 'android.permission.WRITE_EXTERNAL_STORAGE' } },
+    ];
+
+    const cleaned = applyAndroidPermissionHygieneManifest(dirtyManifest);
+    expect(cleaned.manifest.$['xmlns:tools']).toBe('http://schemas.android.com/tools');
+
+    const usesPermissions = cleaned.manifest['uses-permission'] ?? [];
+    const activePermissions = usesPermissions
+      .filter((entry) => entry.$['tools:node'] !== 'remove')
+      .map((entry) => entry.$['android:name']);
+    const removedPermissions = usesPermissions
+      .filter((entry) => entry.$['tools:node'] === 'remove')
+      .map((entry) => entry.$['android:name']);
+
+    expect(activePermissions).toEqual(['android.permission.CAMERA']);
+    for (const blocked of ANDROID_BLOCKED_PERMISSIONS) {
+      expect(activePermissions).not.toContain(blocked);
+      expect(removedPermissions).toContain(blocked);
+    }
+    expect(cleaned.manifest['uses-permission-sdk-23']).toEqual([]);
+
+    const queryIntents = cleaned.manifest.queries?.[0]?.intent ?? [];
+    const hasDialTel = queryIntents.some(
+      (intent) =>
+        intent.action?.[0]?.$['android:name'] === 'android.intent.action.DIAL' &&
+        intent.data?.[0]?.$['android:scheme'] === 'tel',
+    );
+    const hasSmsTo = queryIntents.some(
+      (intent) =>
+        intent.action?.[0]?.$['android:name'] === 'android.intent.action.SENDTO' &&
+        intent.data?.[0]?.$['android:scheme'] === 'smsto',
+    );
+    const hasMailTo = queryIntents.some(
+      (intent) =>
+        intent.action?.[0]?.$['android:name'] === 'android.intent.action.SENDTO' &&
+        intent.data?.[0]?.$['android:scheme'] === 'mailto',
+    );
+    expect(hasDialTel).toBe(true);
+    expect(hasSmsTo).toBe(true);
+    expect(hasMailTo).toBe(true);
+
+    // Idempotent when applied twice (no duplicate blockers or queries).
+    const cleanedAgain = applyAndroidPermissionHygieneManifest(cleaned);
+    expect(cleanedAgain.manifest['uses-permission']).toHaveLength(usesPermissions.length);
+    expect(cleanedAgain.manifest.queries?.[0]?.intent).toHaveLength(queryIntents.length);
+  });
+
+  it('evaluates app.config.ts end-to-end with BGTaskSchedulerPermittedIdentifiers and clean Android manifest', async () => {
+    const mobileRoot = path.resolve(__dirname, '..');
+    const prevVariant = process.env.APP_VARIANT;
+    try {
+      process.env.APP_VARIANT = 'production';
+      const { exp: rawExp } = getConfig(mobileRoot, {
+        skipSDKVersionRequirement: true,
+        isPublicConfig: false,
+        isModdedConfig: true,
+      });
+      const exp = rawExp as ExportedConfig;
+
+      const infoPlistMod = exp.mods?.ios?.infoPlist;
+      expect(typeof infoPlistMod).toBe('function');
+      const infoPlistRes = await infoPlistMod!({
+        ...exp,
+        modRequest: {
+          projectRoot: mobileRoot,
+          platformProjectRoot: path.join(mobileRoot, 'ios'),
+          projectName: 'Outpost',
+          platform: 'ios',
+          modName: 'infoPlist',
+          introspect: false,
+        },
+        modResults: {},
+        modRawConfig: exp,
+      });
+      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(['processing']);
+      expect(infoPlistRes.modResults.BGTaskSchedulerPermittedIdentifiers).toContain(
+        'com.expo.modules.backgroundtask.processing',
+      );
+      expect(infoPlistRes.modResults.NSCameraUsageDescription).toBeTruthy();
+      expect(infoPlistRes.modResults.NSPhotoLibraryUsageDescription).toBeTruthy();
+      expect(infoPlistRes.modResults.NSMicrophoneUsageDescription).toBeUndefined();
+
+      const entitlementsMod = exp.mods?.ios?.entitlements;
+      expect(typeof entitlementsMod).toBe('function');
+      const entitlementsRes = await entitlementsMod!({
+        ...exp,
+        modRequest: {
+          projectRoot: mobileRoot,
+          platformProjectRoot: path.join(mobileRoot, 'ios'),
+          projectName: 'Outpost',
+          platform: 'ios',
+          modName: 'entitlements',
+          introspect: false,
+        },
+        modResults: {},
+        modRawConfig: exp,
+      });
+      expect(entitlementsRes.modResults['aps-environment']).toBeUndefined();
+
+      const manifestMod = exp.mods?.android?.manifest;
+      expect(typeof manifestMod).toBe('function');
+      const manifestRes = await manifestMod!({
+        ...exp,
+        modRequest: {
+          projectRoot: mobileRoot,
+          platformProjectRoot: path.join(mobileRoot, 'android'),
+          projectName: 'Outpost',
+          platform: 'android',
+          modName: 'manifest',
+          introspect: false,
+        },
+        modResults: createEmptyAndroidManifest(),
+        modRawConfig: exp,
+      });
+
+      const usesPermissions = manifestRes.modResults.manifest['uses-permission'] ?? [];
+      const activeNames = usesPermissions
+        .filter((entry) => entry.$['tools:node'] !== 'remove')
+        .map((entry) => entry.$['android:name']);
+      const removedNames = usesPermissions
+        .filter((entry) => entry.$['tools:node'] === 'remove')
+        .map((entry) => entry.$['android:name']);
+
+      expect(activeNames).not.toContain('android.permission.READ_EXTERNAL_STORAGE');
+      expect(activeNames).not.toContain('android.permission.WRITE_EXTERNAL_STORAGE');
+      expect(activeNames).not.toContain('android.permission.MANAGE_EXTERNAL_STORAGE');
+      expect(activeNames).not.toContain('android.permission.READ_MEDIA_IMAGES');
+      expect(activeNames).not.toContain('android.permission.CALL_PHONE');
+      expect(removedNames).toContain('android.permission.READ_EXTERNAL_STORAGE');
+      expect(removedNames).toContain('android.permission.MANAGE_EXTERNAL_STORAGE');
+
+      const queryIntents = manifestRes.modResults.manifest.queries?.[0]?.intent ?? [];
+      expect(
+        queryIntents.some(
+          (intent) =>
+            intent.action?.[0]?.$['android:name'] === 'android.intent.action.DIAL' &&
+            intent.data?.[0]?.$['android:scheme'] === 'tel',
+        ),
+      ).toBe(true);
+    } finally {
+      if (prevVariant === undefined) {
+        delete process.env.APP_VARIANT;
+      } else {
+        process.env.APP_VARIANT = prevVariant;
+      }
     }
   });
 });

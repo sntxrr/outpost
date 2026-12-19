@@ -156,3 +156,18 @@ export const withOutpostIdentity: ConfigPlugin<OutpostIdentityPluginOptions>;
 export const PALETTE_IDS: readonly string[];
 export function writeOutpostAppIconSets(sourceDir: string, xcassetsDir: string): number;
 export const withOutpostAppIcons: ConfigPlugin<void>;
+
+export const ANDROID_BLOCKED_PERMISSIONS: readonly string[];
+export const ANDROID_LINK_INTENT_QUERIES: readonly {
+  readonly action: string;
+  readonly scheme: string;
+}[];
+export const IOS_ALLOWED_BACKGROUND_MODES: readonly string[];
+export const IOS_BACKGROUND_MAIL_TASK_IDENTIFIER: string;
+export const IOS_CAMERA_USAGE_DESCRIPTION: string;
+export const IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION: string;
+export function applyAndroidPermissionHygieneManifest(
+  androidManifest: AndroidManifest,
+): AndroidManifest;
+export function applyIosBackgroundAndPermissionInfoPlist(infoPlist: InfoPlist): InfoPlist;
+export const withOutpostPermissions: ConfigPlugin<void>;
