@@ -78,6 +78,8 @@ function authorizeURL(
     redirectURI: string;
     scope?: string;
     resource?: string;
+    deviceName?: string;
+    mobileProtocolRevision?: number;
     state: string;
   },
 ): string {
@@ -91,6 +93,10 @@ function authorizeURL(
   });
   if (params.scope) query.set('scope', params.scope);
   if (params.resource) query.set('resource', params.resource);
+  if (params.deviceName) query.set('device_name', params.deviceName);
+  if (params.mobileProtocolRevision !== undefined) {
+    query.set('mobile_protocol_revision', String(params.mobileProtocolRevision));
+  }
   return `${origin}/api/v1/oauth/authorize?${query.toString()}`;
 }
 
@@ -110,7 +116,7 @@ async function interceptCallback(page: Page, callbackPrefix: string) {
 async function exchangeAuthCode(
   context: BrowserContext,
   origin: string,
-  params: { clientID: string; redirectURI: string; code: string; resource?: string },
+  params: { clientID: string; redirectURI: string; code: string; resource?: string; mobileProtocolRevision?: number },
 ) {
   const form: Record<string, string> = {
     grant_type: 'authorization_code',
@@ -120,6 +126,9 @@ async function exchangeAuthCode(
     code_verifier: OAUTH_VERIFIER,
   };
   if (params.resource) form.resource = params.resource;
+  if (params.mobileProtocolRevision !== undefined) {
+    form.mobile_protocol_revision = String(params.mobileProtocolRevision);
+  }
   const res = await context.request.post(`${origin}/api/v1/oauth/token`, { form });
   expect(res.ok(), `POST /api/v1/oauth/token failed: ${res.status()} ${await res.text()}`).toBe(true);
   return (await res.json()) as { access_token: string; refresh_token?: string; token_type: string };
@@ -327,6 +336,135 @@ test('native Outpost app consent parity (Allow + code exchange, Deny, headers, a
   expect(denyCB!.searchParams.get('state')).toBe('native-deny-2');
   expect(denyCB!.searchParams.get('error')).toBe('access_denied');
   expect(denyCB!.searchParams.get('code')).toBeNull();
+
+  expect(errors.pageErrors).toEqual([]);
+});
+
+test('first-party outpost-mobile consent shows device name, Allow, Cancel (access_denied), and accepts dev redirect scheme', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+  const devCallbackURI = 'com.tumbleweedlabs.outpost.dev:/oauth/callback';
+
+  // 1. Allow flow with dev redirect scheme and device_name.
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto(authorizeURL(origin, {
+    clientID: 'outpost-mobile',
+    redirectURI: devCallbackURI,
+    scope: 'workspace:read workspace:write offline_access',
+    deviceName: "Maya's iPhone 16",
+    mobileProtocolRevision: 1,
+    state: 'mobile-allow-1',
+  }));
+
+  await expect(page).toHaveURL(/\/oauth\/consent\?approval=/);
+  const consentCard = page.getByTestId('oauth-consent-mobile');
+  await expect(consentCard).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Sign in to Outpost Mobile');
+  await expect(page.getByTestId('oauth-identity-badge')).toHaveText('Built-in Outpost app');
+  await expect(page.getByTestId('oauth-mobile-device-name')).toHaveText("Maya's iPhone 16");
+  await expect(page.locator('input[type="checkbox"]')).toHaveCount(0);
+  await expect(page.getByTestId('oauth-consent-allow')).toHaveText('Allow');
+  await expect(page.getByTestId('oauth-consent-cancel')).toHaveText('Cancel');
+
+  // Verify all 3 Surface styles are visually distinct on desktop (Light & Dark), and phone look is uniform across all 3.
+  const desktopPanelStyles = new Set<string>();
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(([s, m]) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.mode = m;
+      }, [surface, mode] as const);
+      await expect(consentCard).toBeVisible();
+      if (mode === 'light') {
+        const signature = await page.locator('.standalone-panel').evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return `${cs.borderTopWidth}|${cs.boxShadow === 'none' ? 'none' : 'shadow'}|${cs.borderRadius}`;
+        });
+        desktopPanelStyles.add(signature);
+      }
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `${surface}/${mode} mobile consent overflow`).toBeLessThanOrEqual(0);
+    }
+  }
+  expect(desktopPanelStyles.size, 'inset, hybrid, and flat desktop consent panels are visually distinct').toBe(3);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    await page.evaluate((s) => { document.documentElement.dataset.surface = s; }, surface);
+    await expect(consentCard).toBeVisible();
+    const phoneCard = await page.locator('.oauth-mobile-card').evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { radius: cs.borderRadius, bg: cs.backgroundColor, borderLeft: cs.borderLeftWidth };
+    });
+    expect(phoneCard, `phone consent card ignores data-surface=${surface}`).toEqual({
+      radius: '0px',
+      bg: 'rgba(0, 0, 0, 0)',
+      borderLeft: '0px',
+    });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  }
+
+  const allowRespPromise = page.waitForResponse(
+    (res) => res.request().method() === 'POST' && new URL(res.url()).pathname.startsWith('/api/v1/oauth/consent/'),
+  );
+  await page.getByTestId('oauth-consent-allow').click();
+  const allowResp = await allowRespPromise;
+  expect(allowResp.status()).toBe(200);
+  const allowBody = (await allowResp.json()) as { redirect_to: string };
+  const allowRedirect = new URL(allowBody.redirect_to);
+  expect(allowRedirect.protocol).toBe('com.tumbleweedlabs.outpost.dev:');
+  expect(allowRedirect.pathname).toBe('/oauth/callback');
+  expect(allowRedirect.searchParams.get('state')).toBe('mobile-allow-1');
+  expect(allowRedirect.searchParams.get('iss')).toBeTruthy();
+  const code = allowRedirect.searchParams.get('code');
+  expect(code).toBeTruthy();
+  // validateCallbackRedirectURL must accept com.tumbleweedlabs.outpost.dev: without surfacing an inline error.
+  await expect(page.locator('[role="alert"]')).toHaveCount(0);
+
+  // Exchange the code at /api/v1/oauth/token and confirm the device appears in /api/v1/me/devices.
+  const tokens = await exchangeAuthCode(context, origin, {
+    clientID: 'outpost-mobile',
+    redirectURI: devCallbackURI,
+    code: code!,
+    mobileProtocolRevision: 1,
+  });
+  expect(tokens.access_token).toBeTruthy();
+  expect(tokens.refresh_token).toBeTruthy();
+
+  const devicesRes = await context.request.get(`${origin}/api/v1/me/devices`);
+  expect(devicesRes.ok()).toBe(true);
+  const devicesPage = (await devicesRes.json()) as { items: Array<{ kind: string; name: string }> };
+  expect(devicesPage.items.some((d) => d.kind === 'mobile' && d.name === "Maya's iPhone 16")).toBe(true);
+
+  // 2. Cancel flow returns RFC 6749 access_denied to com.tumbleweedlabs.outpost.dev:.
+  await page.goto(authorizeURL(origin, {
+    clientID: 'outpost-mobile',
+    redirectURI: devCallbackURI,
+    scope: 'workspace:read workspace:write offline_access',
+    deviceName: 'Pixel 9 Dev',
+    mobileProtocolRevision: 1,
+    state: 'mobile-cancel-2',
+  }));
+  await expect(page.getByTestId('oauth-consent-mobile')).toBeVisible();
+  await expect(page.getByTestId('oauth-mobile-device-name')).toHaveText('Pixel 9 Dev');
+
+  const cancelRespPromise = page.waitForResponse(
+    (res) => res.request().method() === 'POST' && new URL(res.url()).pathname.startsWith('/api/v1/oauth/consent/'),
+  );
+  await page.getByTestId('oauth-consent-cancel').click();
+  const cancelResp = await cancelRespPromise;
+  expect(cancelResp.status()).toBe(200);
+  const cancelBody = (await cancelResp.json()) as { redirect_to: string };
+  const cancelRedirect = new URL(cancelBody.redirect_to);
+  expect(cancelRedirect.protocol).toBe('com.tumbleweedlabs.outpost.dev:');
+  expect(cancelRedirect.searchParams.get('error')).toBe('access_denied');
+  expect(cancelRedirect.searchParams.get('state')).toBe('mobile-cancel-2');
+  expect(cancelRedirect.searchParams.get('code')).toBeNull();
+  await expect(page.locator('[role="alert"]')).toHaveCount(0);
 
   expect(errors.pageErrors).toEqual([]);
 });

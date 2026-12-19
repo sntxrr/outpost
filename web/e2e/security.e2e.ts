@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, newTestContext, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
+import { admin, expect, expireStepUp, newTestContext, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
 
 const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 
@@ -234,6 +234,293 @@ test('Security activity auto-loads subsequent pages on scroll without a Load mor
   await expect(rows).toHaveCount(totalCount);
   await expect(listEnd).toHaveCount(0);
   expect(page3FailureCount).toBe(2);
+});
+
+test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
+  test.use({ preSeedAdmin: true });
+
+  test('Connect mobile app enforces Step-up, renders & regenerates QR, honors SQLite expiry, and manages phones in Signed-in devices', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await post(context, origin, '/auth/setup', admin);
+    expireStepUp(dataDir);
+
+    await page.goto('/settings/security');
+    const connectButton = page.getByRole('button', { name: 'Connect mobile app' });
+    await expect(connectButton).toBeVisible();
+
+    // 1. Expired Step-up prompts for password verification before showing the QR code.
+    await connectButton.click();
+    const stepUpDialog = page.getByTestId('step-up-dialog');
+    await expect(stepUpDialog).toBeVisible();
+
+    const firstPairingPromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/v1/me/security/mobile-pairing' && res.status() === 201,
+    );
+    await stepUpDialog.getByLabel('Current password').fill(admin.password);
+    await stepUpDialog.getByRole('button', { name: 'Verify and continue' }).click();
+
+    const firstPairing = (await (await firstPairingPromise).json()) as {
+      version: number;
+      instance_url: string;
+      code: string;
+      expires_at: string;
+    };
+    expect(firstPairing.version).toBe(1);
+    expect(firstPairing.code).toBeTruthy();
+
+    const dialog = page.getByTestId('mobile-pairing-dialog');
+    await expect(dialog).toBeVisible();
+    const qrSvg = dialog.getByTestId('mobile-pairing-qr');
+    await expect(qrSvg).toBeVisible();
+    const firstPath = await qrSvg.locator('path').getAttribute('d');
+    expect(firstPath).toBeTruthy();
+    await expect(dialog.getByTestId('mobile-pairing-countdown')).toContainText(/Expires in [12]:\d{2}/);
+    await expect(dialog.getByTestId('mobile-pairing-instance')).toContainText(firstPairing.instance_url);
+
+    // Verify all 3 Surface styles are visually distinct in Light & Dark modes on desktop,
+    // while keeping the QR frame pure white in Dark mode.
+    const desktopStageRadii = new Set<string>();
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate(([s, m]) => {
+          document.documentElement.dataset.surface = s;
+          document.documentElement.dataset.mode = m;
+        }, [surface, mode] as const);
+        await expect(qrSvg).toBeVisible();
+        const qrBg = await dialog.locator('.mobile-pairing-qr-frame').evaluate((el) => getComputedStyle(el).backgroundColor);
+        expect(qrBg, `${surface}/${mode} QR frame stays white`).toBe('rgb(255, 255, 255)');
+        if (mode === 'light') {
+          const radius = await dialog.locator('.mobile-pairing-stage').evaluate((el) => getComputedStyle(el).borderRadius);
+          desktopStageRadii.add(radius);
+        }
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        expect(overflow, `${surface}/${mode} pairing dialog overflow`).toBeLessThanOrEqual(0);
+      }
+    }
+    expect(desktopStageRadii.size, 'inset, hybrid, and flat pairing stage styles are visually distinct').toBe(3);
+
+    // Verify single phone look on narrow viewport: hairline dividers (no card) identical across all 3 saved Surface styles.
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      await page.evaluate((s) => { document.documentElement.dataset.surface = s; }, surface);
+      await expect(qrSvg).toBeVisible();
+      const stageStyle = await dialog.locator('.mobile-pairing-stage').evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { radius: cs.borderRadius, bg: cs.backgroundColor, borderLeft: cs.borderLeftWidth };
+      });
+      expect(stageStyle, `phone look ignores data-surface=${surface}`).toEqual({
+        radius: '0px',
+        bg: 'rgba(0, 0, 0, 0)',
+        borderLeft: '0px',
+      });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    }
+    await page.setViewportSize({ width: 1280, height: 860 });
+
+    // 2. Regenerate replaces the QR code and invalidates the previous unused code server-side.
+    const secondPairingPromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/v1/me/security/mobile-pairing' && res.status() === 201,
+    );
+    await dialog.getByTestId('mobile-pairing-regenerate').click();
+    const secondPairing = (await (await secondPairingPromise).json()) as typeof firstPairing;
+    expect(secondPairing.code).not.toBe(firstPairing.code);
+    await expect.poll(() => qrSvg.locator('path').getAttribute('d')).not.toBe(firstPath);
+
+    const staleExchange = await context.request.post(`${origin}/api/v1/auth/mobile-pairing/exchange`, {
+      data: {
+        code: firstPairing.code,
+        device_name: 'Stale Phone',
+        device_platform: 'ios',
+        mobile_protocol_revision: 1,
+      },
+    });
+    expect(staleExchange.ok()).toBe(false);
+
+    // 3. Backdate mobile_pairing_codes.expires_at in SQLite (zero sleeps) and prove server rejects expired code.
+    const db = new DatabaseSync(join(dataDir, 'outpost.db'));
+    try {
+      db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+      const changed = db.prepare(`UPDATE mobile_pairing_codes SET expires_at = '2020-01-01T00:00:00Z'`).run().changes;
+      expect(Number(changed)).toBeGreaterThanOrEqual(1);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+    const expiredExchange = await context.request.post(`${origin}/api/v1/auth/mobile-pairing/exchange`, {
+      data: {
+        code: secondPairing.code,
+        device_name: 'Expired Phone',
+        device_platform: 'ios',
+        mobile_protocol_revision: 1,
+      },
+    });
+    expect(expiredExchange.ok()).toBe(false);
+
+    // 4. Verify the dialog's expired UI state cleanly without any sleep.
+    let expireOnce = true;
+    await page.route('**/api/v1/me/security/mobile-pairing', async (route) => {
+      if (expireOnce && route.request().method() === 'POST') {
+        expireOnce = false;
+        const response = await route.fetch();
+        const body = (await response.json()) as typeof firstPairing;
+        await route.fulfill({
+          response,
+          json: { ...body, expires_at: '2020-01-01T00:00:00Z' },
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await dialog.getByTestId('mobile-pairing-regenerate').click();
+    await expect(dialog.getByTestId('mobile-pairing-expired')).toBeVisible();
+    await expect(dialog.getByTestId('mobile-pairing-qr')).toHaveCount(0);
+    await page.unroute('**/api/v1/me/security/mobile-pairing');
+
+    // 5. Regenerate a fresh code, redeem it as a phone, close dialog, and verify unified Signed-in devices.
+    const thirdPairingPromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/v1/me/security/mobile-pairing' && res.status() === 201,
+    );
+    await dialog.getByTestId('mobile-pairing-regenerate').click();
+    const thirdPairing = (await (await thirdPairingPromise).json()) as typeof firstPairing;
+    await expect(dialog.getByTestId('mobile-pairing-qr')).toBeVisible();
+
+    const exchangeRes = await context.request.post(`${origin}/api/v1/auth/mobile-pairing/exchange`, {
+      data: {
+        code: thirdPairing.code,
+        device_name: "Maya's iPhone 16",
+        device_platform: 'ios',
+        app_version: '0.2.0',
+        mobile_protocol_revision: 1,
+      },
+    });
+    expect(exchangeRes.ok(), `pairing exchange failed: ${exchangeRes.status()} ${await exchangeRes.text()}`).toBe(true);
+    const mobileTokens = (await exchangeRes.json()) as { access_token: string; refresh_token: string; family_id: string };
+    expect(mobileTokens.access_token).toBeTruthy();
+    expect(mobileTokens.family_id).toBeTruthy();
+
+    // Seed a non-loopback last_client_ip on the mobile family so the IP column/detail is also proven end-to-end.
+    const ipDb = new DatabaseSync(join(dataDir, 'outpost.db'));
+    try {
+      ipDb.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+      const updated = ipDb.prepare(`UPDATE oauth_families SET last_client_ip = '203.0.113.42' WHERE id = ?`).run(mobileTokens.family_id).changes;
+      expect(Number(updated)).toBe(1);
+      ipDb.exec('COMMIT');
+    } finally {
+      ipDb.close();
+    }
+
+    await dialog.getByRole('button', { name: 'Done' }).click();
+    await expect(dialog).toHaveCount(0);
+
+    const sessions = page.getByRole('region', { name: 'Signed-in devices' });
+    const rows = sessions.getByTestId('session-row');
+    await expect(rows).toHaveCount(2);
+
+    const browserRow = rows.first();
+    await expect(browserRow).toHaveAttribute('data-kind', 'browser');
+    await expect(browserRow).toHaveAttribute('data-current', 'true');
+    await expect(browserRow.getByTestId('device-kind')).toHaveText('Browser');
+
+    const mobileRow = rows.filter({ hasText: "Maya's iPhone 16" });
+    await expect(mobileRow).toHaveAttribute('data-kind', 'mobile');
+    await expect(mobileRow.getByTestId('device-kind')).toHaveText('Mobile app');
+    await expect(mobileRow.locator('p')).toContainText('iOS · Last active just now · 203.0.113.42');
+
+    // Remote sign-out of the mobile device revokes its token immediately.
+    await mobileRow.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await page.getByRole('dialog', { name: "Sign out Maya's iPhone 16?" }).getByRole('button', { name: 'Sign out' }).click();
+    await expect(rows).toHaveCount(1);
+    const revokedMe = await context.request.get(`${origin}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${mobileTokens.access_token}` },
+    });
+    expect(revokedMe.status()).toBe(401);
+
+    // 6. "Sign out of other devices" revokes paired mobile phones as well as browsers.
+    const pairMobile = async (name: string, platform: string) => {
+      const createRes = await context.request.post(`${origin}/api/v1/me/security/mobile-pairing`, {
+        headers: { Origin: origin },
+      });
+      expect(createRes.status()).toBe(201);
+      const created = (await createRes.json()) as typeof firstPairing;
+      const exRes = await context.request.post(`${origin}/api/v1/auth/mobile-pairing/exchange`, {
+        data: { code: created.code, device_name: name, device_platform: platform, mobile_protocol_revision: 1 },
+      });
+      expect(exRes.ok()).toBe(true);
+      return (await exRes.json()) as { access_token: string };
+    };
+
+    const bulkSignOutPhone = await pairMobile('iPad Bulk Signout', 'ios');
+    await page.reload();
+    await expect(rows.filter({ hasText: 'iPad Bulk Signout' })).toBeVisible();
+    await sessions.getByRole('button', { name: 'Sign out of other devices' }).click();
+    await page.getByRole('dialog', { name: 'Sign out of other devices?' }).getByRole('button', { name: 'Sign out of other devices' }).click();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Signed out 1 other device' })).toBeVisible();
+    await expect(rows).toHaveCount(1);
+    expect((await context.request.get(`${origin}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${bulkSignOutPhone.access_token}` },
+    })).status()).toBe(401);
+
+    // 7. Password change: unticked keeps mobile signed in; ticked revokes mobile device too.
+    const keptPhone = await pairMobile('Pixel 9 Keep', 'android');
+    await page.reload();
+    await expect(rows.filter({ hasText: 'Pixel 9 Keep' })).toBeVisible();
+    await expect(rows.filter({ hasText: 'Pixel 9 Keep' }).locator('p')).toContainText('Android · Last active');
+
+    // Change password with "Sign out of other devices" unticked -> phone stays signed in.
+    await page.getByRole('button', { name: 'Change password' }).click();
+    const pwDialog = page.getByRole('dialog', { name: 'Change password' });
+    await pwDialog.getByLabel('Current password').fill(admin.password);
+    await pwDialog.getByLabel('New password').fill('outpost mobile pw change 2');
+    await pwDialog.getByRole('checkbox', { name: 'Sign out of other devices' }).uncheck();
+    await pwDialog.getByRole('button', { name: 'Change password' }).click();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Password changed' })).toBeVisible();
+    await expect(rows.filter({ hasText: 'Pixel 9 Keep' })).toBeVisible();
+    expect((await context.request.get(`${origin}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${keptPhone.access_token}` },
+    })).status()).toBe(200);
+
+    // Change password with "Sign out of other devices" ticked -> phone is revoked and removed.
+    await page.getByRole('button', { name: 'Change password' }).click();
+    await pwDialog.getByLabel('Current password').fill('outpost mobile pw change 2');
+    await pwDialog.getByLabel('New password').fill('outpost mobile pw change 3');
+    await expect(pwDialog.getByRole('checkbox', { name: 'Sign out of other devices' })).toBeChecked();
+    await pwDialog.getByRole('button', { name: 'Change password' }).click();
+    await expect(rows).toHaveCount(1);
+    expect((await context.request.get(`${origin}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${keptPhone.access_token}` },
+    })).status()).toBe(401);
+  });
+
+  test('Mobile pairing dialog transitions live from active QR to expired state and announces expiry when clock advances', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await page.clock.install();
+    await page.goto('/settings/security');
+
+    await page.getByRole('button', { name: 'Connect mobile app' }).click();
+    const dialog = page.getByTestId('mobile-pairing-dialog');
+    await expect(dialog.getByTestId('mobile-pairing-qr')).toBeVisible();
+    await expect(dialog.getByTestId('mobile-pairing-countdown')).toContainText(/Expires in [12]:\d{2}/);
+
+    // Fast-forward the browser clock past the 2-minute pairing TTL (zero real sleeps).
+    await page.clock.fastForward('02:01');
+    await expect(dialog.getByTestId('mobile-pairing-expired')).toBeVisible();
+    await expect(dialog.getByTestId('mobile-pairing-qr')).toHaveCount(0);
+    await expect(dialog.getByRole('status')).toHaveText('Mobile pairing code expired. Generate a new code to try again.');
+
+    // Regenerate announces a distinct generation message and restores the active QR code.
+    await dialog.getByTestId('mobile-pairing-regenerate').click();
+    await expect(dialog.getByTestId('mobile-pairing-qr')).toBeVisible();
+    await expect(dialog.getByRole('status')).toContainText('New mobile pairing code generated (code 2).');
+  });
 });
 
 test.describe('HTTPS session cookie', () => {
