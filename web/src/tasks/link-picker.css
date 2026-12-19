@@ -317,7 +317,7 @@
   }
 
   /* Drive browser modal opened from "+ Add link" */
-  .task-link-drive-dialog {
+  :root:not([data-surface="phone"]) .task-link-drive-dialog {
     margin: auto;
     padding: 0;
     inline-size: min(32rem, calc(100vw - 2rem));
@@ -331,11 +331,16 @@
     overflow: hidden;
   }
 
+  .task-link-drive-dialog {
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
   .task-link-drive-dialog:modal {
     overscroll-behavior: contain;
   }
 
-  .task-link-drive-dialog::backdrop {
+  :root:not([data-surface="phone"]) .task-link-drive-dialog::backdrop {
     background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
@@ -344,6 +349,14 @@
   .task-link-drive-dialog[open] {
     display: flex;
     flex-direction: column;
+  }
+
+  :root[data-surface="phone"] .task-link-drive-dialog-head {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .task-link-drive-dialog-body {
+    padding: 0.75rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
   }
 
   .task-link-drive-dialog-head {

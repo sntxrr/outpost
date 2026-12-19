@@ -69,6 +69,7 @@ export function useTaskDialogAutosave({
   const latestEtagRef = useRef(task.etag);
   const titleRef = useRef(title);
   const savedTitleRef = useRef(task.title);
+  const inFlightTitleRef = useRef<string | null>(null);
   const pendingPatchRef = useRef<TaskPatch>({});
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightRef = useRef<Promise<void>>(Promise.resolve());
@@ -154,15 +155,22 @@ export function useTaskDialogAutosave({
       if (conflictRef.current || deletedRef.current) return;
       let currentBatch = batch;
       for (;;) {
+        if (currentBatch.title !== undefined) {
+          inFlightTitleRef.current = currentBatch.title;
+        }
         try {
           const updated = await patchTaskRequest(taskID, latestEtagRef.current, currentBatch, timezone);
           latestEtagRef.current = updated.etag;
           savedTitleRef.current = updated.title;
+          if (inFlightTitleRef.current === currentBatch.title) {
+            inFlightTitleRef.current = null;
+          }
           if (currentBatch.links !== undefined) {
             lastAddedLinkRef.current = null;
           }
           updateCaches(updated);
         } catch (err) {
+          inFlightTitleRef.current = null;
           if (err instanceof APIError && err.status === 412) {
             // Stop autosave on version conflict instead of overwriting another device's edit.
             conflictRef.current = true;
@@ -237,7 +245,7 @@ export function useTaskDialogAutosave({
     if (decision.action === 'restore') {
       setTitle(decision.title);
       delete pendingPatchRef.current.title;
-    } else if (decision.action === 'save') {
+    } else if (decision.action === 'save' && inFlightTitleRef.current !== decision.title) {
       pendingPatchRef.current = { ...pendingPatchRef.current, title: decision.title };
     }
     flushPending();

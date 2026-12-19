@@ -1,6 +1,9 @@
-import { X } from 'lucide-react';
+import { ArrowLeft, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { APIError } from '../../api/result';
+import '../../components/ui/dialog.css';
+import { PHONE_OVERLAY_CLASSES, useOverlayHistory } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import { useTask } from '../api/queries';
 import type { Task, TaskActionExtensions, TaskColumn, TaskDialogSlots } from '../api/types';
 import type { TasksView } from '../search-params';
@@ -12,6 +15,8 @@ export interface TaskDialogHostProps {
   userID: string;
   taskRef: string | null;
   draftColumnID?: string | null;
+  /** True when the open task is already backed by a `/tasks/$taskRef` route entry. */
+  routeBacked?: boolean;
   view: TasksView;
   listDoneOpen?: boolean;
   today: string;
@@ -30,6 +35,7 @@ export function TaskDialogHost({
   userID,
   taskRef,
   draftColumnID = null,
+  routeBacked = false,
   view,
   listDoneOpen = false,
   today,
@@ -43,6 +49,7 @@ export function TaskDialogHost({
   slots,
   actionExtensions,
 }: TaskDialogHostProps) {
+  const isPhone = useIsPhone();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
   const flushRef = useRef<() => void>(() => {});
@@ -107,18 +114,35 @@ export function TaskDialogHost({
     [onClose, task],
   );
 
-  const handleEscape = useCallback(() => {
+  const handleEscape = useCallback((): boolean => {
     flushRef.current();
     if (task?.parent_id) {
       pendingSubtaskEscapeRef.current = true;
       const parentTarget = parentTask?.ref ?? task.parent_id;
       onNavigateTask(parentTarget);
-      return;
+      return true;
     }
     pendingSubtaskEscapeRef.current = false;
     stepFocusRef.current = null;
     onClose(task);
+    return false;
   }, [onClose, onNavigateTask, parentTask?.ref, task]);
+
+  const handleEscapeRef = useRef(handleEscape);
+  handleEscapeRef.current = handleEscape;
+
+  // Non-route-backed Task pages (new-task drafts on phone, Calendar, Workbench)
+  // push a router-safe phone overlay history entry; route-backed `/tasks/$taskRef`
+  // pages already own a route history entry and pop cleanly via router history.
+  useOverlayHistory({
+    open: isOpen,
+    enabled: !routeBacked,
+    nativeDialog: true,
+    onClose: () => {
+      const stayedOnParent = handleEscapeRef.current();
+      if (stayedOnParent) return false;
+    },
+  });
 
   const isOutsideDialog = (event: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
     const rect = dialog.getBoundingClientRect();
@@ -135,7 +159,8 @@ export function TaskDialogHost({
   return (
     <dialog
       ref={setRef}
-      className="task-dialog"
+      className={`task-dialog ${PHONE_OVERLAY_CLASSES.page}`}
+      data-phone-form={isPhone ? 'page' : undefined}
       data-testid={isOpen ? 'task-dialog' : undefined}
       aria-label={label}
       onCancel={(event) => {
@@ -163,9 +188,17 @@ export function TaskDialogHost({
         }
       }}
       onPointerDown={(event) => {
+        if (isPhone) {
+          pressedOutsideRef.current = false;
+          return;
+        }
         pressedOutsideRef.current = event.target === event.currentTarget && isOutsideDialog(event, event.currentTarget);
       }}
       onPointerUp={(event) => {
+        if (isPhone) {
+          pressedOutsideRef.current = false;
+          return;
+        }
         const wasOutside = pressedOutsideRef.current;
         pressedOutsideRef.current = false;
         if (wasOutside && event.target === event.currentTarget && isOutsideDialog(event, event.currentTarget)) {
@@ -190,6 +223,7 @@ export function TaskDialogHost({
           flushRef={flushRef}
           stepFocusRef={stepFocusRef}
           onNavigateTask={onNavigateTask}
+          onBack={handleEscape}
           onClose={handleClose}
           onToggleDone={onToggleDone}
           slots={slots}
@@ -211,20 +245,36 @@ export function TaskDialogHost({
       )}
       {isOpen && !task && !draftColumnID && (
         <div className="task-dialog-body">
-          <header className="task-dialog-header">
-            <span className="task-dialog-crumbs">{taskRef ?? 'Task'}</span>
-            <div className="task-dialog-nav">
+          {isPhone ? (
+            <header className={`task-dialog-header ${PHONE_OVERLAY_CLASSES.pageBar}`}>
               <button
                 type="button"
-                className="icon-button"
-                aria-label="Close"
+                className="icon-button phone-page-back"
+                aria-label="Back"
                 data-testid="task-dialog-close"
                 onClick={() => handleClose()}
               >
-                <X size={16} aria-hidden="true" />
+                <ArrowLeft size={18} aria-hidden="true" />
               </button>
-            </div>
-          </header>
+              <h2 className="task-dialog-phone-title">{taskRef ?? 'Task'}</h2>
+              <span aria-hidden="true" />
+            </header>
+          ) : (
+            <header className="task-dialog-header">
+              <span className="task-dialog-crumbs">{taskRef ?? 'Task'}</span>
+              <div className="task-dialog-nav">
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Close"
+                  data-testid="task-dialog-close"
+                  onClick={() => handleClose()}
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              </div>
+            </header>
+          )}
           <div className="task-dialog-status" role="status">
             {isLoading
               ? 'Loading task…'
