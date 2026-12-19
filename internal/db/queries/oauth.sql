@@ -99,6 +99,11 @@ DELETE FROM oauth_families
 WHERE id = ? AND user_id = ? AND purpose = 'api'
 RETURNING id, client_id, user_id, purpose, device_platform;
 
+-- name: DeleteUserMobileOAuthFamilyReturning :one
+DELETE FROM oauth_families
+WHERE id = ? AND user_id = ? AND purpose = 'api' AND client_id = 'outpost-mobile'
+RETURNING id, client_id, user_id, purpose, device_platform;
+
 -- name: DeleteOAuthFamiliesForSession :many
 DELETE FROM oauth_families
 WHERE session_id = ? AND user_id = ? AND purpose = 'api'

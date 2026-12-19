@@ -251,7 +251,6 @@ func TestListDevicesUnifiedOrderingCurrentAndPagination(t *testing.T) {
 	if _, err := f.svc.ListDevices(t.Context(), nil, "", 10); !errors.Is(err, authctx.ErrUnauthenticated) {
 		t.Fatalf("nil principal err = %v, want ErrUnauthenticated", err)
 	}
-	_ = sqlcgen.ListActiveDevicesFirstPageParams{}
 }
 
 func TestRevokeDeviceDispatchIsolationAndAuthorization(t *testing.T) {
@@ -278,6 +277,7 @@ func TestRevokeDeviceDispatchIsolationAndAuthorization(t *testing.T) {
 		DeviceName:     "Admin iPad",
 		DevicePlatform: "ios",
 	})
+	desk, _ := f.mintOAuthFamily(f.adminPrincip, "outpost-desktop", "http://127.0.0.1/oauth/callback", "workspace:read offline_access", auth.OAuthDeviceMetadata{})
 
 	// Create Bob with his own browser session and mobile device.
 	bob, err := f.svc.CreateUser(t.Context(), f.adminPrincip, auth.NewAccount{
@@ -338,12 +338,15 @@ func TestRevokeDeviceDispatchIsolationAndAuthorization(t *testing.T) {
 		t.Fatalf("seed MCP family: %v", err)
 	}
 
-	// Cross-user attempts (both ses_* and oaf_*), MCP family, and malformed IDs return ErrNotFound.
+	// Cross-user attempts (both ses_* and oaf_*), desktop OAuth family, MCP family, and malformed IDs return ErrNotFound.
 	if err := f.svc.RevokeDevice(t.Context(), bobPrincip, adminSess2.Session.ID, "198.51.100.20"); !errors.Is(err, auth.ErrNotFound) {
 		t.Fatalf("Bob revoking Admin session = %v, want ErrNotFound", err)
 	}
 	if err := f.svc.RevokeDevice(t.Context(), bobPrincip, mob1.FamilyID, "198.51.100.20"); !errors.Is(err, auth.ErrNotFound) {
 		t.Fatalf("Bob revoking Admin mobile = %v, want ErrNotFound", err)
+	}
+	if err := f.svc.RevokeDevice(t.Context(), f.adminPrincip, desk.FamilyID, "198.51.100.1"); !errors.Is(err, auth.ErrNotFound) {
+		t.Fatalf("Admin revoking outpost-desktop family via RevokeDevice = %v, want ErrNotFound", err)
 	}
 	if err := f.svc.RevokeDevice(t.Context(), f.adminPrincip, mcpFamilyID, "198.51.100.1"); !errors.Is(err, auth.ErrNotFound) {
 		t.Fatalf("Admin revoking MCP family via RevokeDevice = %v, want ErrNotFound", err)
@@ -356,7 +359,7 @@ func TestRevokeDeviceDispatchIsolationAndAuthorization(t *testing.T) {
 	if err := f.svc.RevokeDevice(t.Context(), nil, mob1.FamilyID, "198.51.100.1"); !errors.Is(err, authctx.ErrUnauthenticated) {
 		t.Fatalf("RevokeDevice(nil) = %v, want ErrUnauthenticated", err)
 	}
-	if f.countFamilyRows(mob1.FamilyID) != 1 || f.countFamilyRows(mcpFamilyID) != 1 {
+	if f.countFamilyRows(mob1.FamilyID) != 1 || f.countFamilyRows(desk.FamilyID) != 1 || f.countFamilyRows(mcpFamilyID) != 1 {
 		t.Fatalf("rejected RevokeDevice calls unexpectedly deleted an OAuth family")
 	}
 

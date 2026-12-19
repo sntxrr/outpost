@@ -472,7 +472,17 @@ func TestMobileDevicesRemoteSignOutUnifiedTeardownAndSSE(t *testing.T) {
 		t.Fatalf("auth.session_revoked audit count for %s = (%d, %v), want 1", sess2ID, sessAuditCount, err)
 	}
 
-	// 3. MCP oaf_* family and malformed IDs return 404 not_found without touching MCP connection.
+	// 3. Desktop OAuth (outpost-desktop), MCP oaf_* families, and malformed IDs return 404 not_found
+	// without revoking the desktop or MCP families.
+	deskOnAdminSt, deskOnAdmin := oauthPost(t, ti, "token", oauthCode(t, ti, adminCookie, "workspace:read offline_access"))
+	if deskOnAdminSt != http.StatusOK || deskOnAdmin.FamilyID == "" {
+		t.Fatalf("desktop OAuth on adminCookie = (%d, %+v)", deskOnAdminSt, deskOnAdmin)
+	}
+	deskDelResp, deskDelBody := doJSONReq(t, ti, http.MethodDelete, devicePath+"/"+deskOnAdmin.FamilyID, nil, adminCookie, sameOriginHeaders(ti))
+	assertAccountStatus(t, deskDelResp, deskDelBody, http.StatusNotFound, "not_found")
+	deskCheckResp, deskCheckBody := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(deskOnAdmin.Access))
+	assertAccountStatus(t, deskCheckResp, deskCheckBody, http.StatusOK, "")
+
 	mcpDelResp, mcpDelBody := doJSONReq(t, ti, http.MethodDelete, devicePath+"/"+mcpFamilyID, nil, adminCookie, sameOriginHeaders(ti))
 	assertAccountStatus(t, mcpDelResp, mcpDelBody, http.StatusNotFound, "not_found")
 	var mcpCount int

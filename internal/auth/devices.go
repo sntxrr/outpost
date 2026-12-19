@@ -136,9 +136,10 @@ func (s *Service) ListDevices(ctx context.Context, p *authctx.Principal, rawCurs
 }
 
 // RevokeDevice signs out one of the authenticated User's active devices by
-// dispatching browser session IDs (ses_*) through RevokeSession and non-MCP
-// OAuth family IDs (oaf_*) through unified OAuth family teardown.
-// Unknown, malformed, MCP, or cross-User device IDs return ErrNotFound.
+// dispatching browser session IDs (ses_*) through RevokeSession and
+// outpost-mobile OAuth family IDs (oaf_*) through unified OAuth family
+// teardown. Unknown, malformed, desktop OAuth, MCP, or cross-User device IDs
+// return ErrNotFound.
 func (s *Service) RevokeDevice(ctx context.Context, p *authctx.Principal, deviceID, clientIP string) error {
 	if p == nil || p.UserID == "" || p.WorkspaceID == "" {
 		return authctx.ErrUnauthenticated
@@ -147,7 +148,7 @@ func (s *Service) RevokeDevice(ctx context.Context, p *authctx.Principal, device
 	case id.IsValid(id.PrefixSession, deviceID):
 		return s.revokeSession(ctx, p, p.UserID, p.WorkspaceID, deviceID, clientIP)
 	case isValidOAuthFamilyID(deviceID):
-		return s.revokeOAuthFamily(ctx, p, p.UserID, p.WorkspaceID, deviceID, clientIP)
+		return s.revokeOAuthFamily(ctx, p, true, p.UserID, p.WorkspaceID, deviceID, clientIP)
 	default:
 		return ErrNotFound
 	}
