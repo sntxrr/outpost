@@ -86,7 +86,7 @@ export function SettingsScreen({
       {
         id: 'mail',
         label: 'Mail',
-        subtitle: 'Sender avatars & list display',
+        subtitle: 'Accounts, swipes, display & triage',
         icon: Mail,
       },
       {
