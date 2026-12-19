@@ -1,37 +1,32 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import {
-  ChevronRight,
-  HardDrive,
-  Monitor,
-  Moon,
-  Palette,
-  Shield,
-  Sun,
-  type LucideIcon,
-} from 'lucide-react-native';
-import React, { useState } from 'react';
+import { Monitor, Moon, RefreshCw, Sun, type LucideIcon } from 'lucide-react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
+import type { PreFirstPaintAppearanceStore } from '@/auth';
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   shadowTokenToStyle,
-  SurfaceCard,
-  SurfaceRow,
   SurfaceSection,
-  TwoPaneLayout,
   WorkSurface,
 } from '@/surfaces';
-import { syntheticUser } from '@/synthetic';
 import {
   MODE_PREFERENCE_OPTIONS,
   useTheme,
   type ModePreference,
+  type PaletteId,
+  type SurfaceStyle,
 } from '@/theme';
 
+import {
+  fetchAppearancePreferences,
+  patchAppearancePreferences,
+  type MobileAppearancePatch,
+} from './appearance-sync';
 import { AppearancePreviewCard } from './AppearancePreviewCard';
 import { PaletteSwatchGrid } from './PaletteSwatchGrid';
-
-type SettingsSectionId = 'appearance' | 'security' | 'storage';
 
 const MODE_ICONS: Readonly<Record<ModePreference, LucideIcon>> = {
   light: Sun,
@@ -39,519 +34,418 @@ const MODE_ICONS: Readonly<Record<ModePreference, LucideIcon>> = {
   system: Monitor,
 };
 
-interface StageBSectionInfo {
-  readonly id: 'security' | 'storage';
-  readonly title: string;
-  readonly subtitle: string;
-  readonly detail: string;
-  readonly icon: LucideIcon;
+export interface AppearanceScreenProps {
+  readonly apiClient?: OutpostApiClient | null;
+  readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
 }
 
-const STAGE_B_SECTIONS: readonly StageBSectionInfo[] = [
-  {
-    id: 'security',
-    title: 'Security',
-    subtitle: 'Signed-in devices & Mobile Pairing QR',
-    detail:
-      'Arrives in Wave 0 Stage B. Shows your active Instance sign-in, lets you review browsers and phones in Signed-in devices, and signs out with a clean local wipe.',
-    icon: Shield,
-  },
-  {
-    id: 'storage',
-    title: 'Storage',
-    subtitle: 'Local cache usage & clear cache',
-    detail:
-      'Arrives in Wave 0 Stage B. Reports how much space the rebuildable SQLite cache uses on this device and lets you clear it without signing out.',
-    icon: HardDrive,
-  },
-] as const;
-
-function getInitials(displayName: string): string {
-  const parts = displayName.trim().split(/\s+/);
-  return parts
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() ?? '')
-    .join('');
+function useOptionalQueryClient() {
+  try {
+    return useQueryClient();
+  } catch {
+    return null;
+  }
 }
 
 /**
- * User Settings -> Appearance screen driving live Light/Dark/System mode,
- * all 14 Outpost palettes, and the three tablet Surface styles (with the
- * single-phone-look notice on phones).
- *
- * On wide tablets (`>= 800pt`), renders inside `TwoPaneLayout` with a Settings
- * navigation rail on the left and Appearance on the right so switching Surface
- * styles visibly transforms Settings itself in real time.
+ * User Settings -> Appearance screen (#1032, #1047):
+ * - Drives live Light/Dark/System mode and all 14 Outpost palettes.
+ * - Unifies on Flat Architectural everywhere with NO Surface style picker on mobile (#1032).
+ * - Syncs with `GET`/`PATCH /api/v1/me/preferences` using `If-Match` (handling `412` conflicts),
+ *   preserving any saved desktop Surface style preference untouched.
+ * - Persists a pre-first-paint local copy so the chosen mode + palette apply immediately on launch,
+ *   and retains offline picks (`pendingSync`) until they sync cleanly when back online.
  */
-export function AppearanceScreen() {
-  const layout = useResponsiveLayout();
-  const { theme, mode, colorScheme, setMode } = useTheme();
+export function AppearanceScreen({
+  apiClient: explicitApiClient,
+  appearanceCacheStore: explicitAppearanceCache,
+}: AppearanceScreenProps = {}) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useOptionalQueryClient();
+
+  const apiClient =
+    explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const appearanceCacheStore =
+    explicitAppearanceCache !== undefined
+      ? explicitAppearanceCache
+      : (mobileRuntime?.appearanceCache ?? null);
+  const reachabilityStatus = coreRuntime?.reachability.status ?? 'unknown';
+
+  const { theme, mode, paletteId, surface, colorScheme, setMode, setPaletteId, setSurface } =
+    useTheme();
   const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
 
-  const [activeSection, setActiveSection] =
-    useState<SettingsSectionId>('appearance');
-  const [expandedStageBId, setExpandedStageBId] = useState<
-    'security' | 'storage' | null
-  >(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [hasPendingSync, setHasPendingSync] = useState(false);
+
+  const etagRef = useRef<string | null>(null);
+  const desktopSurfaceRef = useRef<SurfaceStyle>(surface);
+  const mutationSeqRef = useRef(0);
+  const pendingPatchRef = useRef<MobileAppearancePatch>({});
+  const patchInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    desktopSurfaceRef.current = surface;
+  }, [surface]);
+
+  const persistLocalAppearance = useCallback(
+    (nextPaletteId: PaletteId, nextMode: ModePreference, pendingSync: boolean) => {
+      if (!appearanceCacheStore) {
+        return;
+      }
+      void appearanceCacheStore
+        .write({
+          paletteId: nextPaletteId,
+          mode: nextMode,
+          desktopSurface: desktopSurfaceRef.current,
+          etag: etagRef.current,
+          ...(pendingSync ? { pendingSync: true } : {}),
+        })
+        .catch(() => undefined);
+    },
+    [appearanceCacheStore],
+  );
+
+  const flushPendingPatch = useCallback(
+    async (options?: { readonly retryOnConflict?: boolean }) => {
+      if (!apiClient || patchInFlightRef.current) {
+        return;
+      }
+      patchInFlightRef.current = true;
+      try {
+        while (mountedRef.current) {
+          const nextPatch = pendingPatchRef.current;
+          if (nextPatch.mode === undefined && nextPatch.paletteId === undefined) {
+            setHasPendingSync(false);
+            break;
+          }
+          pendingPatchRef.current = {};
+
+          const result = await patchAppearancePreferences(apiClient, {
+            patch: nextPatch,
+            ifMatch: etagRef.current,
+            queryClient: queryClient ?? undefined,
+            appearanceCacheStore,
+            retryOnConflict: options?.retryOnConflict,
+          });
+
+          if (!mountedRef.current) {
+            break;
+          }
+
+          if (result.status === 'ok') {
+            etagRef.current = result.etag;
+            desktopSurfaceRef.current = result.appearance.desktopSurface;
+            setSurface(result.appearance.desktopSurface);
+            setSyncNotice(null);
+            if (
+              pendingPatchRef.current.mode === undefined &&
+              pendingPatchRef.current.paletteId === undefined
+            ) {
+              setHasPendingSync(false);
+            }
+            continue;
+          }
+
+          if (result.status === 'conflict') {
+            etagRef.current = result.etag;
+            pendingPatchRef.current = {};
+            setHasPendingSync(false);
+            if (result.latest) {
+              desktopSurfaceRef.current = result.latest.desktopSurface;
+              setSurface(result.latest.desktopSurface);
+              setPaletteId(result.latest.paletteId);
+              setMode(result.latest.mode);
+            }
+            setSyncNotice(result.message);
+            break;
+          }
+
+          // Offline / transient error: keep the user's pick queued (with any newer
+          // picks taking precedence) so it can retry once back online instead of being lost.
+          pendingPatchRef.current = {
+            ...nextPatch,
+            ...pendingPatchRef.current,
+          };
+          setHasPendingSync(true);
+          setSyncNotice(result.message);
+          break;
+        }
+      } finally {
+        patchInFlightRef.current = false;
+      }
+    },
+    [apiClient, appearanceCacheStore, queryClient, setMode, setPaletteId, setSurface],
+  );
+
+  // Hydrate ETag & latest server preferences when signed in.
+  // Never overwrite a newer local pick or an unsynced offline pick.
+  useEffect(() => {
+    if (!apiClient) {
+      return;
+    }
+    const controller = new AbortController();
+    const startSeq = mutationSeqRef.current;
+
+    void (async () => {
+      const cachedLocal = appearanceCacheStore
+        ? await appearanceCacheStore.read().catch(() => null)
+        : null;
+      if (!mountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (cachedLocal?.etag && etagRef.current === null) {
+        etagRef.current = cachedLocal.etag;
+      }
+      if (cachedLocal?.pendingSync) {
+        // Restore unsynced offline choice and flush to server rather than clobbering it.
+        pendingPatchRef.current = {
+          paletteId: cachedLocal.paletteId,
+          mode: cachedLocal.mode,
+          ...pendingPatchRef.current,
+        };
+        setHasPendingSync(true);
+        await flushPendingPatch({ retryOnConflict: true });
+        return;
+      }
+
+      const result = await fetchAppearancePreferences(apiClient, {
+        signal: controller.signal,
+        queryClient: queryClient ?? undefined,
+        appearanceCacheStore,
+      });
+      if (!mountedRef.current || controller.signal.aborted || result.status !== 'ok') {
+        return;
+      }
+      // If the user made a local pick while the initial GET was in flight, do NOT
+      // overwrite etagRef or UI state with the stale pre-pick GET response.
+      if (mutationSeqRef.current !== startSeq) {
+        return;
+      }
+      etagRef.current = result.etag;
+      desktopSurfaceRef.current = result.appearance.desktopSurface;
+      setSurface(result.appearance.desktopSurface);
+      setPaletteId(result.appearance.paletteId);
+      setMode(result.appearance.mode);
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    apiClient,
+    appearanceCacheStore,
+    flushPendingPatch,
+    queryClient,
+    setMode,
+    setPaletteId,
+    setSurface,
+  ]);
+
+  // Automatically flush any unsynced offline pick when the Instance becomes reachable again.
+  useEffect(() => {
+    if (reachabilityStatus === 'online' && hasPendingSync && apiClient) {
+      void flushPendingPatch({ retryOnConflict: true });
+    }
+  }, [reachabilityStatus, hasPendingSync, apiClient, flushPendingPatch]);
+
+  const handleSelectMode = useCallback(
+    (nextMode: ModePreference) => {
+      void Haptics.selectionAsync().catch(() => undefined);
+      mutationSeqRef.current += 1;
+      setSyncNotice(null);
+      setMode(nextMode);
+      persistLocalAppearance(paletteId, nextMode, Boolean(apiClient));
+      if (apiClient) {
+        pendingPatchRef.current = { ...pendingPatchRef.current, mode: nextMode };
+        setHasPendingSync(true);
+        void flushPendingPatch();
+      }
+    },
+    [apiClient, flushPendingPatch, paletteId, persistLocalAppearance, setMode],
+  );
+
+  const handleSelectPalette = useCallback(
+    (nextPaletteId: PaletteId) => {
+      mutationSeqRef.current += 1;
+      setSyncNotice(null);
+      setPaletteId(nextPaletteId);
+      persistLocalAppearance(nextPaletteId, mode, Boolean(apiClient));
+      if (apiClient) {
+        pendingPatchRef.current = { ...pendingPatchRef.current, paletteId: nextPaletteId };
+        setHasPendingSync(true);
+        void flushPendingPatch();
+      }
+    },
+    [apiClient, flushPendingPatch, mode, persistLocalAppearance, setPaletteId],
+  );
 
   const horizontalPadding = surfaceMetrics.itemUsesCard
     ? spacing.md
     : surfaceMetrics.contentPaddingHorizontal;
 
-  const handleSelectMode = (nextMode: ModePreference) => {
-    void Haptics.selectionAsync().catch(() => undefined);
-    setMode(nextMode);
-  };
-
-  const isFlatSidebar = theme.effectiveSurface === 'flat';
-
-  const profileHeader = (
-    <View testID="settings-profile-header" style={styles.profileHeaderWrap}>
-      <SurfaceCard
-        isLast={!isFlatSidebar}
-        style={isFlatSidebar ? { backgroundColor: colors.bgSidebar } : undefined}
-      >
-        <View style={[styles.profileRow, { gap: spacing.md }]}>
-          <View
-            style={[
-              styles.avatar,
-              {
-                borderRadius: radii.pill,
-                backgroundColor: colors.accentSoft,
-                borderColor: colors.selectionBorder,
-              },
-            ]}
-          >
-            <Text style={[typography.bodySemibold, { color: colors.accentText }]}>
-              {getInitials(syntheticUser.display_name)}
-            </Text>
-          </View>
-
-          <View style={styles.profileCopy}>
-            <View style={styles.profileNameRow}>
-              <Text
-                numberOfLines={1}
-                style={[typography.heading, { color: colors.textPrimary }]}
-              >
-                {syntheticUser.display_name}
-              </Text>
-              {syntheticUser.is_admin ? (
-                <View
-                  style={[
-                    styles.roleBadge,
-                    {
-                      borderRadius: radii.xs,
-                      backgroundColor: colors.badgeBg,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.micro, { color: colors.badgeText }]}>
-                    Admin
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-            <Text
-              numberOfLines={1}
-              style={[typography.secondary, { color: colors.textSecondary }]}
-            >
-              {syntheticUser.email}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={[typography.monoSmall, { color: colors.textMuted }]}
-            >
-              {`${syntheticUser.instance_label} · Synthetic prototype`}
-            </Text>
-          </View>
-        </View>
-      </SurfaceCard>
-    </View>
-  );
-
-  const appearanceContent = (
-    <ScrollView
-      testID="appearance-scroll"
-      contentContainerStyle={{
-        paddingTop: surfaceMetrics.itemUsesCard ? spacing.md : spacing.sm,
-        paddingBottom: spacing.xxxl,
-      }}
-      showsVerticalScrollIndicator={false}
-    >
-      {layout.paneCount === 1 ? profileHeader : null}
-
-      <SurfaceSection
-        title="Color mode"
-        description={
-          mode === 'system'
-            ? `Following device setting — currently ${colorScheme === 'dark' ? 'Dark' : 'Light'}.`
-            : `Always using ${mode === 'dark' ? 'Dark' : 'Light'} mode.`
-        }
-      >
-        <View style={{ paddingHorizontal: horizontalPadding }}>
-          <View
-            testID="appearance-mode-control"
-            accessibilityRole="radiogroup"
-            accessibilityLabel="Color mode"
-            style={[
-              styles.segmentedTrack,
-              {
-                borderRadius: radii.md,
-                borderColor: colors.borderHairline,
-                backgroundColor: colors.bgHover,
-                padding: 3,
-              },
-            ]}
-          >
-            {MODE_PREFERENCE_OPTIONS.map((option) => {
-              const selected = mode === option.id;
-              const Icon = MODE_ICONS[option.id];
-              return (
-                <Pressable
-                  key={option.id}
-                  testID={`appearance-mode-${option.id}`}
-                  onPress={() => handleSelectMode(option.id)}
-                  accessibilityRole="radio"
-                  accessibilityLabel={`${option.label} mode`}
-                  accessibilityState={{ selected }}
-                  style={({ pressed }) => [
-                    styles.segmentedItem,
-                    {
-                      borderRadius: radii.sm,
-                      backgroundColor: selected
-                        ? colors.bgElevated
-                        : pressed
-                          ? colors.bgSubtle
-                          : 'transparent',
-                    },
-                    selected ? shadowTokenToStyle(shadows.shadowSheet) : null,
-                  ]}
-                >
-                  <Icon
-                    size={15}
-                    color={selected ? colors.accentText : colors.textSecondary}
-                    strokeWidth={selected ? 2.1 : 1.75}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      typography.bodyMedium,
-                      {
-                        color: selected
-                          ? colors.textPrimary
-                          : colors.textSecondary,
-                      },
-                    ]}
-                  >
-                    {option.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      </SurfaceSection>
-
-      <SurfaceSection
-        title="Palette (14)"
-        description="Matches web palettes in real time across Light and Dark modes."
-      >
-        <PaletteSwatchGrid />
-      </SurfaceSection>
-
-      <SurfaceSection title="Live preview">
-        <AppearancePreviewCard />
-      </SurfaceSection>
-
-      {layout.paneCount === 1 ? (
-        <SurfaceSection
-          title="Coming in Wave 0 Stage B"
-          description="Preview placeholders for upcoming signed-in device controls."
-          grouped
-        >
-          {STAGE_B_SECTIONS.map((section, idx) => {
-            const Icon = section.icon;
-            const expanded = expandedStageBId === section.id;
-            return (
-              <SurfaceRow
-                key={section.id}
-                testID={`settings-stage-b-${section.id}`}
-                isLast={idx === STAGE_B_SECTIONS.length - 1}
-                accessibilityLabel={`${section.title}, Wave 0 Stage B preview`}
-                accessibilityState={{ expanded }}
-                onPress={() =>
-                  setExpandedStageBId((prev) =>
-                    prev === section.id ? null : section.id,
-                  )
-                }
-              >
-                <View style={styles.stageBRow}>
-                  <View
-                    style={[
-                      styles.stageBIconWrap,
-                      {
-                        borderRadius: radii.sm,
-                        backgroundColor: colors.bgSubtle,
-                      },
-                    ]}
-                  >
-                    <Icon
-                      size={17}
-                      color={colors.textSecondary}
-                      strokeWidth={1.85}
-                    />
-                  </View>
-                  <View style={styles.stageBCopy}>
-                    <View style={styles.stageBTitleLine}>
-                      <Text
-                        style={[
-                          typography.bodyMedium,
-                          { color: colors.textPrimary },
-                        ]}
-                      >
-                        {section.title}
-                      </Text>
-                      <View
-                        style={[
-                          styles.stageBBadge,
-                          {
-                            borderRadius: radii.xs,
-                            backgroundColor: colors.bgSubtle,
-                            borderColor: colors.borderHairline,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[typography.micro, { color: colors.textMuted }]}
-                        >
-                          Stage B
-                        </Text>
-                      </View>
-                    </View>
-                    <Text
-                      style={[
-                        typography.secondary,
-                        { color: colors.textSecondary },
-                      ]}
-                    >
-                      {section.subtitle}
-                    </Text>
-                    {expanded ? (
-                      <Text
-                        testID={`settings-stage-b-detail-${section.id}`}
-                        style={[
-                          typography.secondary,
-                          styles.stageBDetail,
-                          { color: colors.textMuted },
-                        ]}
-                      >
-                        {section.detail}
-                      </Text>
-                    ) : null}
-                  </View>
-                  <ChevronRight
-                    size={16}
-                    color={colors.textMuted}
-                    strokeWidth={1.8}
-                  />
-                </View>
-              </SurfaceRow>
-            );
-          })}
-        </SurfaceSection>
-      ) : null}
-    </ScrollView>
-  );
-
-  if (layout.paneCount === 2) {
-    const activeStageB = STAGE_B_SECTIONS.find((s) => s.id === activeSection);
-    const listPane = (
+  return (
+    <WorkSurface testID="appearance-screen">
       <ScrollView
+        testID="appearance-scroll"
         contentContainerStyle={{
-          paddingTop: surfaceMetrics.itemUsesCard ? spacing.md : 0,
-          paddingBottom: surfaceMetrics.itemUsesCard ? spacing.md : spacing.sm,
-          gap: isFlatSidebar ? 0 : spacing.sm,
+          paddingTop: spacing.sm,
+          paddingBottom: spacing.xxxl,
         }}
         showsVerticalScrollIndicator={false}
       >
-        {profileHeader}
-
-        <SurfaceSection title="Settings">
-          <SurfaceRow
-            testID="settings-nav-appearance"
-            selected={activeSection === 'appearance'}
-            onPress={() => setActiveSection('appearance')}
-            accessibilityLabel="Appearance"
+        {syncNotice ? (
+          <View
+            testID="appearance-sync-notice"
+            accessibilityRole="alert"
+            style={[
+              styles.noticeBanner,
+              {
+                paddingHorizontal: horizontalPadding,
+                paddingVertical: spacing.sm,
+                backgroundColor: colors.bgSubtle,
+                borderBottomColor: colors.borderHairline,
+              },
+            ]}
           >
-            <View style={styles.navRow}>
-              <Palette
-                size={17}
-                color={
-                  activeSection === 'appearance'
-                    ? colors.accentText
-                    : colors.textSecondary
-                }
-                strokeWidth={1.9}
-              />
-              <View style={styles.navCopy}>
-                <Text
-                  style={[
-                    typography.bodyMedium,
-                    {
-                      color:
-                        activeSection === 'appearance'
-                          ? colors.accentText
-                          : colors.textPrimary,
-                    },
-                  ]}
-                >
-                  Appearance
-                </Text>
-                <Text
-                  style={[typography.micro, { color: colors.textSecondary }]}
-                >
-                  Mode and 14 palettes
-                </Text>
-              </View>
-            </View>
-          </SurfaceRow>
-
-          {STAGE_B_SECTIONS.map((section, idx) => {
-            const Icon = section.icon;
-            const selected = activeSection === section.id;
-            return (
-              <SurfaceRow
-                key={section.id}
-                testID={`settings-stage-b-${section.id}`}
-                selected={selected}
-                isLast={idx === STAGE_B_SECTIONS.length - 1}
-                onPress={() => setActiveSection(section.id)}
-                accessibilityLabel={`${section.title}, Wave 0 Stage B`}
+            <Text style={[typography.caption, styles.noticeText, { color: colors.statusWarn }]}>
+              {syncNotice}
+            </Text>
+            {hasPendingSync && apiClient ? (
+              <Pressable
+                testID="appearance-retry-sync"
+                onPress={() => void flushPendingPatch({ retryOnConflict: true })}
+                accessibilityRole="button"
+                accessibilityLabel="Retry saving appearance"
+                style={({ pressed }) => [
+                  styles.retryButton,
+                  {
+                    borderColor: colors.borderHairline,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                  },
+                ]}
               >
-                <View style={styles.navRow}>
-                  <Icon
-                    size={17}
-                    color={selected ? colors.accentText : colors.textSecondary}
-                    strokeWidth={1.85}
-                  />
-                  <View style={styles.navCopy}>
-                    <View style={styles.stageBTitleLine}>
-                      <Text
-                        style={[
-                          typography.bodyMedium,
-                          {
-                            color: selected
-                              ? colors.accentText
-                              : colors.textPrimary,
-                          },
-                        ]}
-                      >
-                        {section.title}
-                      </Text>
-                      <View
-                        style={[
-                          styles.stageBBadge,
-                          {
-                            borderRadius: radii.xs,
-                            backgroundColor: colors.bgSubtle,
-                            borderColor: colors.borderHairline,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[typography.micro, { color: colors.textMuted }]}
-                        >
-                          Stage B
-                        </Text>
-                      </View>
-                    </View>
+                <RefreshCw size={12} color={colors.accentText} strokeWidth={2} />
+                <Text style={[typography.caption, { color: colors.accentText }]}>Retry</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        <SurfaceSection
+          title="Color mode"
+          description={
+            mode === 'system'
+              ? `Following device setting — currently ${colorScheme === 'dark' ? 'Dark' : 'Light'}.`
+              : `Always using ${mode === 'dark' ? 'Dark' : 'Light'} mode.`
+          }
+        >
+          <View style={{ paddingHorizontal: horizontalPadding }}>
+            <View
+              testID="appearance-mode-control"
+              accessibilityRole="radiogroup"
+              accessibilityLabel="Color mode"
+              style={[
+                styles.segmentedTrack,
+                {
+                  borderRadius: radii.md,
+                  borderColor: colors.borderHairline,
+                  backgroundColor: colors.bgHover,
+                  padding: 3,
+                },
+              ]}
+            >
+              {MODE_PREFERENCE_OPTIONS.map((option) => {
+                const selected = mode === option.id;
+                const Icon = MODE_ICONS[option.id];
+                return (
+                  <Pressable
+                    key={option.id}
+                    testID={`appearance-mode-${option.id}`}
+                    onPress={() => handleSelectMode(option.id)}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`${option.label} mode`}
+                    accessibilityState={{ selected }}
+                    style={({ pressed }) => [
+                      styles.segmentedItem,
+                      {
+                        borderRadius: radii.sm,
+                        backgroundColor: selected
+                          ? colors.bgElevated
+                          : pressed
+                            ? colors.bgSubtle
+                            : 'transparent',
+                      },
+                      selected ? shadowTokenToStyle(shadows.shadowSheet) : null,
+                    ]}
+                  >
+                    <Icon
+                      size={15}
+                      color={selected ? colors.accentText : colors.textSecondary}
+                      strokeWidth={selected ? 2.1 : 1.75}
+                    />
                     <Text
                       numberOfLines={1}
-                      style={[typography.micro, { color: colors.textSecondary }]}
+                      style={[
+                        typography.bodyMedium,
+                        {
+                          color: selected ? colors.textPrimary : colors.textSecondary,
+                        },
+                      ]}
                     >
-                      {section.subtitle}
+                      {option.label}
                     </Text>
-                  </View>
-                </View>
-              </SurfaceRow>
-            );
-          })}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </SurfaceSection>
+
+        <SurfaceSection
+          title="Palette (14)"
+          description="Syncs with your Outpost account across web and mobile."
+        >
+          <PaletteSwatchGrid onSelectPalette={handleSelectPalette} />
+        </SurfaceSection>
+
+        <SurfaceSection title="Live preview">
+          <AppearancePreviewCard />
         </SurfaceSection>
       </ScrollView>
-    );
-
-    const detailPane =
-      activeSection === 'appearance' || !activeStageB ? (
-        appearanceContent
-      ) : (
-        <ScrollView
-          contentContainerStyle={{
-            padding: surfaceMetrics.contentPaddingHorizontal,
-            gap: spacing.md,
-          }}
-        >
-          <SurfaceSection
-            title={`${activeStageB.title} · Wave 0 Stage B`}
-            description="Synthetic prototype placeholder"
-          >
-            <SurfaceCard isLast>
-              <View style={{ gap: spacing.sm }}>
-                <Text style={[typography.title, { color: colors.textPrimary }]}>
-                  {activeStageB.title}
-                </Text>
-                <Text
-                  style={[typography.body, { color: colors.textSecondary }]}
-                >
-                  {activeStageB.detail}
-                </Text>
-              </View>
-            </SurfaceCard>
-          </SurfaceSection>
-        </ScrollView>
-      );
-
-    return (
-      <TwoPaneLayout
-        testID="settings-screen"
-        listPane={listPane}
-        detailPane={detailPane}
-        hasSelection
-        listPaneWidth={300}
-      />
-    );
-  }
-
-  return <WorkSurface testID="settings-screen">{appearanceContent}</WorkSurface>;
+    </WorkSurface>
+  );
 }
 
 const styles = StyleSheet.create({
-  profileHeaderWrap: {
-    marginTop: 4,
-  },
-  profileRow: {
+  noticeBanner: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    borderBottomWidth: 1,
+    marginBottom: 8,
   },
-  avatar: {
-    width: 44,
-    height: 44,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  profileCopy: {
+  noticeText: {
     flex: 1,
-    minWidth: 0,
-    gap: 2,
   },
-  profileNameRow: {
+  retryButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-  },
-  roleBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    gap: 4,
+    minHeight: 30,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    flexShrink: 0,
   },
   segmentedTrack: {
     flexDirection: 'row',
@@ -566,45 +460,5 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingHorizontal: 8,
-  },
-  stageBRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  stageBIconWrap: {
-    width: 32,
-    height: 32,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 1,
-  },
-  stageBCopy: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  stageBTitleLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  stageBBadge: {
-    borderWidth: 1,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-  },
-  stageBDetail: {
-    marginTop: 6,
-  },
-  navRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  navCopy: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
   },
 });

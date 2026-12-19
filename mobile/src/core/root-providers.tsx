@@ -1,10 +1,11 @@
-import type { OutpostApiClient } from '@outpost/api-client';
+import { createOutpostClient, type OutpostApiClient } from '@outpost/api-client';
 import {
   QueryClient,
   QueryClientProvider,
   focusManager,
   onlineManager,
 } from '@tanstack/react-query';
+import Constants from 'expo-constants';
 import React, {
   createContext,
   useCallback,
@@ -18,13 +19,78 @@ import React, {
 import { AppState, type AppStateStatus } from 'react-native';
 
 import {
+  AuthStoreProvider,
+  DEFAULT_APP_PROTOCOL_POLICY,
+  DEFAULT_MOBILE_PROTOCOL_REVISION,
+  applyProtocolCompatibilityToStore,
+  createAuthSignOutController,
+  createAuthStore,
+  createFileWipeInProgressMarkerStore,
+  createManagedTerminalWipeCallback,
+  createMemoryAuthStoreBridge,
+  createNativeAuthStoreBridge,
+  createPreFirstPaintAppearanceStore,
+  createSessionMetadataStore,
+  evaluateProtocolCompatibility,
+  executeTerminalWipe,
+  getDefaultDeviceMetadata,
+  hasLeftoverLocalData,
+  isNativeOutpostAuthStoreAvailable,
+  mergeCapabilities,
+  registerDeviceWipeParticipants,
+  runStartupWipeRecovery,
+  type AppProtocolPolicy,
+  type AuthSignOutController,
+  type NativeAuthStoreBridge,
+  type OutpostAuthStore,
+  type PreFirstPaintAppearanceStore,
+  type SessionMetadataStore,
+  type WipeInProgressMarkerStore,
+} from '../auth';
+import { createOfflineIndicatorRenderer } from '../navigation/offline-indicator';
+import {
+  fetchAppearancePreferences,
+  patchAppearancePreferences,
+} from '../screens/settings/appearance-sync';
+import {
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  type PendingChangesEngine,
+  type PendingChangesRegistry,
+} from '../queue';
+import {
+  attachQueryCachePersistence,
+  createExpoSqliteDriver,
+  createExpoStorageFilesystem,
+  createExpoTextFileStore,
+  getDefaultExpoStorageRoots,
+  hydrateQueryClientFromCache,
+  openMobileStorage,
+  type MobileStorage,
+  type QueryCachePersistenceHandle,
+  type SqliteDatabaseDriver,
+  type StorageFilesystem,
+  type StorageRootPaths,
+  type TextFileStore,
+} from '../storage';
+import {
+  MOBILE_PROTOCOL_HEADER,
+  classifyReachabilityFailure,
+  createInstanceReachabilityTracker,
+  createMobileSyncEngine,
+  type InstanceReachabilityTracker,
+  type MobileSyncEngine,
+} from '../sync';
+import {
   ThemeProvider,
+  useTheme,
   type ModePreference,
   type PaletteId,
   type SurfaceStyle,
 } from '../theme';
 import type {
   AuthSessionProvider,
+  AuthSessionState,
   CoreRuntimeContextValue,
   ForegroundAppState,
   ForegroundLifecycleContextValue,
@@ -32,6 +98,7 @@ import type {
   ForegroundLifecycleSource,
   InstanceReachabilityState,
   OfflineIndicatorRenderer,
+  OutpostRuntimeIdentity,
   RegisterTerminalWipeOptions,
   TerminalWipeCallback,
   TerminalWipeCoordinator,
@@ -39,6 +106,11 @@ import type {
   TerminalWipeReason,
   TerminalWipeStage,
 } from './contracts';
+import {
+  MobileRuntimeProvider,
+  type MobileRuntimeContextValue,
+  type MobileUserProfile,
+} from './mobile-runtime-context';
 
 const DEFAULT_AUTH_SESSION: AuthSessionProvider = {
   state: { status: 'signed_out', reason: 'initial' },
@@ -138,6 +210,22 @@ function createForegroundLifecycleBridge(source: ForegroundLifecycleSource) {
 
 const CoreRuntimeContext = createContext<CoreRuntimeContextValue | null>(null);
 
+export interface LiveMobileRuntimeConfig {
+  readonly authBridge?: NativeAuthStoreBridge;
+  readonly storageRoots?: StorageRootPaths;
+  readonly sqliteDriver?: SqliteDatabaseDriver;
+  readonly filesystem?: StorageFilesystem;
+  readonly textFileStore?: TextFileStore;
+  readonly fetchImpl?: typeof fetch;
+  readonly protocolPolicy?: AppProtocolPolicy;
+  /** Subscribe to `expo-network` OS connectivity hints (default `true`). */
+  readonly enableNetworkListener?: boolean;
+  /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
+  readonly profileRetryInitialDelayMs?: number;
+  /** Optional callback invoked when boot wipe recovery + pre-first-paint hydration complete. */
+  readonly onReady?: () => void;
+}
+
 export interface RootProvidersProps {
   readonly children: React.ReactNode;
   /** Optional pre-configured QueryClient (e.g. cache-hydrated in #1044/#1047). */
@@ -158,6 +246,185 @@ export interface RootProvidersProps {
   readonly initialPaletteId?: PaletteId;
   readonly initialMode?: ModePreference;
   readonly initialSurface?: SurfaceStyle;
+  /**
+   * Enables full Stage B live runtime composition (OutpostAuthStore, crash-resilient
+   * startup wipe recovery, pre-first-paint Appearance hydration, per-User MobileStorage,
+   * MobileSyncEngine, PendingChangesEngine, and OfflineIndicator).
+   * Enabled by `mobile/app/_layout.tsx`; omitted by lightweight unit tests.
+   */
+  readonly enableLiveRuntime?: boolean;
+  /** Injectable overrides for live runtime composition (implicitly enables live runtime). */
+  readonly liveRuntime?: LiveMobileRuntimeConfig;
+}
+
+interface ThemeBridgeHandle {
+  apply(patch: {
+    readonly paletteId?: PaletteId;
+    readonly mode?: ModePreference;
+    readonly surface?: SurfaceStyle;
+  }): void;
+  reset(): void;
+}
+
+function ThemeControllerBridge({
+  bridgeRef,
+}: {
+  readonly bridgeRef: React.MutableRefObject<ThemeBridgeHandle | null>;
+}) {
+  const { setPaletteId, setMode, setSurface } = useTheme();
+  useEffect(() => {
+    bridgeRef.current = {
+      apply(patch) {
+        if (patch.paletteId !== undefined) {
+          setPaletteId(patch.paletteId);
+        }
+        if (patch.mode !== undefined) {
+          setMode(patch.mode);
+        }
+        if (patch.surface !== undefined) {
+          setSurface(patch.surface);
+        }
+      },
+      reset() {
+        setPaletteId('graphite');
+        setMode('system');
+        setSurface('flat');
+      },
+    };
+    return () => {
+      bridgeRef.current = null;
+    };
+  }, [bridgeRef, setMode, setPaletteId, setSurface]);
+
+  return null;
+}
+
+function parseBearerTokenFromHeader(headerValue: string | null): string | null {
+  if (!headerValue) {
+    return null;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+  return match?.[1]?.trim() || null;
+}
+
+async function parseAppTooOldBody(response: Response): Promise<{
+  readonly minMobileProtocolRevision?: number;
+  readonly serverVersion?: string;
+}> {
+  try {
+    const cloned = response.clone();
+    const json = (await cloned.json()) as Record<string, unknown>;
+    return {
+      minMobileProtocolRevision:
+        typeof json.min_mobile_protocol_revision === 'number'
+          ? json.min_mobile_protocol_revision
+          : undefined,
+      serverVersion: typeof json.server_version === 'string' ? json.server_version : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === 'AbortError' || /aborted/i.test(error.message))
+  );
+}
+
+function createRuntimeApiFetch(options: {
+  readonly baseFetch: typeof fetch;
+  readonly protocolRevision: number;
+  readonly reachability: InstanceReachabilityTracker;
+  readonly signOutController: AuthSignOutController;
+}): typeof fetch {
+  const { baseFetch, protocolRevision, reachability, signOutController } = options;
+
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const baseReq = new Request(input, init);
+    const headers = new Headers(baseReq.headers);
+    if (!headers.has(MOBILE_PROTOCOL_HEADER)) {
+      headers.set(MOBILE_PROTOCOL_HEADER, String(protocolRevision));
+    }
+    const firstReq = new Request(baseReq, { headers });
+    const retryTemplate = firstReq.clone();
+    let retried = false;
+
+    try {
+      let response: Response;
+      try {
+        response = await baseFetch(firstReq);
+      } catch (error) {
+        if (!isAbortError(error)) {
+          const reason =
+            classifyReachabilityFailure({
+              error,
+              osNetworkConnected: reachability.getOsNetworkConnected(),
+            }) ?? 'instance_unreachable';
+          reachability.recordFailure(reason);
+        }
+        throw error;
+      }
+
+      if (response.status === 426) {
+        reachability.recordSuccess();
+        const details = await parseAppTooOldBody(response);
+        await signOutController.handleApiAuthFailure({
+          origin: 'api',
+          status: 426,
+          errorCode: 'app_too_old',
+          minMobileProtocolRevision: details.minMobileProtocolRevision,
+          serverVersion: details.serverVersion,
+        });
+        return response;
+      }
+
+      if (response.status === 401) {
+        reachability.recordSuccess();
+        const staleAccessToken = parseBearerTokenFromHeader(firstReq.headers.get('Authorization'));
+        const outcome = await signOutController.handleApiAuthFailure(
+          { origin: 'api', status: 401 },
+          { staleAccessToken },
+        );
+        if (outcome.action === 'retry_with_token') {
+          retried = true;
+          const retryHeaders = new Headers(retryTemplate.headers);
+          retryHeaders.set('Authorization', `Bearer ${outcome.accessToken}`);
+          const retryReq = new Request(retryTemplate, { headers: retryHeaders });
+          const retryResp = await baseFetch(retryReq);
+          if (retryResp.status === 426) {
+            const details = await parseAppTooOldBody(retryResp);
+            await signOutController.handleApiAuthFailure({
+              origin: 'api',
+              status: 426,
+              errorCode: 'app_too_old',
+              minMobileProtocolRevision: details.minMobileProtocolRevision,
+              serverVersion: details.serverVersion,
+            });
+          } else if (retryResp.status >= 500) {
+            reachability.recordFailure('server_error');
+          } else {
+            reachability.recordSuccess();
+          }
+          return retryResp;
+        }
+        return response;
+      }
+
+      if (response.status >= 500) {
+        reachability.recordFailure('server_error');
+      } else {
+        reachability.recordSuccess();
+      }
+
+      return response;
+    } finally {
+      if (!retried && retryTemplate.body && !retryTemplate.bodyUsed) {
+        void retryTemplate.body.cancel().catch(() => undefined);
+      }
+    }
+  };
 }
 
 /**
@@ -169,16 +436,19 @@ export interface RootProvidersProps {
 export function RootProviders({
   children,
   queryClient: providedQueryClient,
-  authSession = DEFAULT_AUTH_SESSION,
-  apiClient = null,
+  authSession: providedAuthSession,
+  apiClient: providedApiClient,
   onTerminalWipe,
   foregroundLifecycleSource = DEFAULT_FOREGROUND_SOURCE,
-  reachability = DEFAULT_REACHABILITY,
-  renderOfflineIndicator = DEFAULT_RENDER_OFFLINE_INDICATOR,
+  reachability: providedReachability,
+  renderOfflineIndicator: providedRenderOfflineIndicator,
   initialPaletteId,
   initialMode,
   initialSurface,
+  enableLiveRuntime = false,
+  liveRuntime,
 }: RootProvidersProps) {
+  const isLiveMode = enableLiveRuntime || liveRuntime !== undefined;
   const [defaultQueryClient] = useState(() => new QueryClient());
   const queryClient = providedQueryClient ?? defaultQueryClient;
 
@@ -281,6 +551,984 @@ export function RootProviders({
     foregroundBridge.getSnapshot,
   );
 
+  // Live Stage B runtime state (only active when enableLiveRuntime or liveRuntime is passed).
+  const themeBridgeRef = useRef<ThemeBridgeHandle | null>(null);
+  const [reachabilityTracker] = useState<InstanceReachabilityTracker | null>(() =>
+    isLiveMode ? createInstanceReachabilityTracker() : null,
+  );
+  const [queueRegistry] = useState<PendingChangesRegistry | null>(() =>
+    isLiveMode ? createPendingChangesRegistry() : null,
+  );
+
+  const [liveReady, setLiveReady] = useState(!isLiveMode);
+  const [liveCredsTemporarilyUnavailable, setLiveCredsTemporarilyUnavailable] = useState(false);
+  const [liveAuthStore, setLiveAuthStore] = useState<OutpostAuthStore | null>(null);
+  const [liveSignOutController, setLiveSignOutController] = useState<AuthSignOutController | null>(
+    null,
+  );
+  const [liveAuthState, setLiveAuthState] = useState<AuthSessionState>({ status: 'loading' });
+  const [liveStorage, setLiveStorage] = useState<MobileStorage | null>(null);
+  const [liveSyncEngine, setLiveSyncEngine] = useState<MobileSyncEngine | null>(null);
+  const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
+  const [liveAppearanceCache, setLiveAppearanceCache] =
+    useState<PreFirstPaintAppearanceStore | null>(null);
+  const [liveUserProfile, setLiveUserProfile] = useState<MobileUserProfile | null>(null);
+
+  const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
+  const liveStorageRef = useRef<MobileStorage | null>(null);
+  const livePersistenceRef = useRef<QueryCachePersistenceHandle | null>(null);
+  const liveSyncEngineRef = useRef<MobileSyncEngine | null>(null);
+  const liveQueueEngineRef = useRef<PendingChangesEngine | null>(null);
+  const liveSessionTeardownRef = useRef<(() => Promise<void>) | null>(null);
+  const inFlightSessionTeardownRef = useRef<Promise<void> | null>(null);
+  const liveAppearanceCacheRef = useRef<PreFirstPaintAppearanceStore | null>(null);
+  const liveSessionMetaStoreRef = useRef<SessionMetadataStore | null>(null);
+  const liveRootsRef = useRef<StorageRootPaths | null>(null);
+  const liveSqliteDriverRef = useRef<SqliteDatabaseDriver | null>(null);
+  const liveFilesystemRef = useRef<StorageFilesystem | null>(null);
+  const liveRuntimeConfigRef = useRef<LiveMobileRuntimeConfig | undefined>(liveRuntime);
+
+  useEffect(() => {
+    liveRuntimeConfigRef.current = liveRuntime;
+  }, [liveRuntime]);
+
+  // Dispose reachability tracker on unmount.
+  useEffect(() => {
+    return () => {
+      reachabilityTracker?.dispose();
+    };
+  }, [reachabilityTracker]);
+
+  // Subscribe to live InstanceReachabilityTracker.
+  const subscribeLiveReachability = useCallback(
+    (listener: () => void) =>
+      reachabilityTracker ? reachabilityTracker.subscribe(listener) : () => undefined,
+    [reachabilityTracker],
+  );
+  const getLiveReachability = useCallback(
+    () => (reachabilityTracker ? reachabilityTracker.getState() : DEFAULT_REACHABILITY),
+    [reachabilityTracker],
+  );
+  const liveReachabilityState = useSyncExternalStore(
+    subscribeLiveReachability,
+    getLiveReachability,
+    getLiveReachability,
+  );
+
+  // Feed OS network connectivity hints into InstanceReachabilityTracker (never clears offline alone).
+  useEffect(() => {
+    if (!isLiveMode || !reachabilityTracker) {
+      return;
+    }
+    if (liveRuntimeConfigRef.current?.enableNetworkListener === false) {
+      return;
+    }
+
+    let cancelled = false;
+    let subscription: { remove(): void } | null = null;
+
+    void import('expo-network')
+      .then(async (Network) => {
+        if (cancelled) {
+          return;
+        }
+        try {
+          const initial = await Network.getNetworkStateAsync();
+          if (!cancelled && typeof initial.isConnected === 'boolean') {
+            reachabilityTracker.setOsNetworkConnected(
+              initial.isConnected && initial.isInternetReachable !== false,
+            );
+          }
+        } catch {
+          // Ignore unavailable network state in simulators/tests.
+        }
+        if (cancelled) {
+          return;
+        }
+        if (typeof Network.addNetworkStateListener === 'function') {
+          subscription = Network.addNetworkStateListener((state) => {
+            if (typeof state.isConnected === 'boolean') {
+              reachabilityTracker.setOsNetworkConnected(
+                state.isConnected && state.isInternetReachable !== false,
+              );
+            }
+          });
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      subscription?.remove();
+    };
+  }, [isLiveMode, reachabilityTracker]);
+
+  // Boot live runtime: resolve backup-excluded storage roots, register ordered wipe
+  // participants, finish any incomplete startup wipe BEFORE mounting signed-in UI,
+  // hydrate pre-first-paint Appearance, and initialize OutpostAuthStore.
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+
+    let cancelled = false;
+    let unsubscribeAuth: (() => void) | null = null;
+    let unregisterWipe: (() => void) | null = null;
+
+    const boot = async () => {
+      const cfg = liveRuntimeConfigRef.current;
+      try {
+        const runtimeIdentity = Constants.expoConfig?.extra?.outpostIdentity as
+          | OutpostRuntimeIdentity
+          | undefined;
+
+        const roots =
+          cfg?.storageRoots ??
+          (await getDefaultExpoStorageRoots({
+            appGroup: runtimeIdentity?.ios?.appGroup,
+          }));
+        if (cancelled) {
+          return;
+        }
+
+        const filesystem = cfg?.filesystem ?? createExpoStorageFilesystem();
+        const sqliteDriver = cfg?.sqliteDriver ?? createExpoSqliteDriver({ filesystem });
+        const textFileStore = cfg?.textFileStore ?? createExpoTextFileStore();
+
+        liveRootsRef.current = roots;
+        liveFilesystemRef.current = filesystem;
+        liveSqliteDriverRef.current = sqliteDriver;
+
+        const markerStore: WipeInProgressMarkerStore = createFileWipeInProgressMarkerStore(
+          roots,
+          textFileStore,
+        );
+        const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
+        const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+        liveAppearanceCacheRef.current = appearanceStore;
+        liveSessionMetaStoreRef.current = sessionMetaStore;
+        setLiveAppearanceCache(appearanceStore);
+
+        const isDevRuntime = typeof __DEV__ === 'boolean' && __DEV__;
+        const bridge: NativeAuthStoreBridge =
+          cfg?.authBridge ??
+          (isNativeOutpostAuthStoreAvailable()
+            ? createNativeAuthStoreBridge()
+            : isDevRuntime
+              ? createMemoryAuthStoreBridge({
+                  fetchImpl: cfg?.fetchImpl,
+                  initialInstallMarker: true,
+                })
+              : createNativeAuthStoreBridge());
+
+        const protocolPolicy = cfg?.protocolPolicy ?? DEFAULT_APP_PROTOCOL_POLICY;
+        const fetchImpl = cfg?.fetchImpl ?? globalThis.fetch;
+
+        const store = createAuthStore({
+          bridge,
+          fetchImpl,
+          protocolRevision: protocolPolicy.protocolRevision,
+          deviceMetadata: getDefaultDeviceMetadata,
+          onBeforeClearCredentials: async (event) => {
+            await markerStore.write(event);
+          },
+          onBeforeSaveCredentials: async () => {
+            // H2: Complete & clear any unfinished prior wipe marker before saving
+            // brand-new sign-in credentials so next launch never wipes the new session.
+            await runStartupWipeRecovery({
+              wipeCoordinator: terminalWipe,
+              markerStore,
+            });
+          },
+          onTerminalWipe: createManagedTerminalWipeCallback({
+            wipeCoordinator: terminalWipe,
+            markerStore,
+          }),
+        });
+        liveAuthStoreRef.current = store;
+
+        const signOutController = createAuthSignOutController({
+          store,
+          wipeCoordinator: terminalWipe,
+          markerStore,
+          storeTriggersWipe: true,
+        });
+
+        unregisterWipe = registerDeviceWipeParticipants({
+          wipeCoordinator: terminalWipe,
+          roots,
+          filesystem,
+          getAuthStore: () => liveAuthStoreRef.current,
+          getActiveStorage: () => liveStorageRef.current,
+          clearActiveStorageRef: () => {
+            liveStorageRef.current = null;
+            setLiveStorage(null);
+          },
+          getQueryPersistence: () => {
+            const handle = livePersistenceRef.current;
+            livePersistenceRef.current = null;
+            return handle;
+          },
+          getQueryClient: () => queryClient,
+          stopEngines: async () => {
+            // M2: Always await BOTH active and already-in-flight session teardowns
+            // so queue.stop() and storage.close() complete strictly before file deletion.
+            const teardown = liveSessionTeardownRef.current;
+            if (teardown) {
+              await teardown();
+            }
+            if (inFlightSessionTeardownRef.current) {
+              await inFlightSessionTeardownRef.current;
+            }
+            const sync = liveSyncEngineRef.current;
+            liveSyncEngineRef.current = null;
+            setLiveSyncEngine(null);
+            sync?.stop();
+
+            const queue = liveQueueEngineRef.current;
+            liveQueueEngineRef.current = null;
+            setLiveQueueEngine(null);
+            if (queue) {
+              await queue.stop();
+            }
+          },
+          appearanceCacheStore: appearanceStore,
+          sessionMetadataStore: sessionMetaStore,
+          onResetTheme: () => {
+            themeBridgeRef.current?.reset();
+          },
+          onWipeComplete: () => {
+            setLiveUserProfile(null);
+            setLiveCredsTemporarilyUnavailable(false);
+            reachabilityTracker?.reset();
+          },
+        });
+
+        setLiveAuthStore(store);
+        setLiveSignOutController(signOutController);
+
+        // Step 1 (ADR-0036 / H2): Resume and finish any incomplete durable wipe BEFORE
+        // initializing auth or mounting signed-in UI. Retry once on transient failure;
+        // if recovery still fails, force signed_out so signed-in UI never mounts over
+        // a half-wiped device.
+        let startupWipeFailed = false;
+        try {
+          await runStartupWipeRecovery({
+            wipeCoordinator: terminalWipe,
+            markerStore,
+          });
+        } catch {
+          try {
+            await runStartupWipeRecovery({
+              wipeCoordinator: terminalWipe,
+              markerStore,
+            });
+          } catch {
+            startupWipeFailed = true;
+          }
+        }
+        if (cancelled) {
+          return;
+        }
+
+        unsubscribeAuth = store.subscribe((next) => {
+          if (!cancelled) {
+            setLiveAuthState(next);
+            setLiveCredsTemporarilyUnavailable(store.isCredentialsTemporarilyUnavailable());
+          }
+        });
+
+        if (startupWipeFailed) {
+          setLiveCredsTemporarilyUnavailable(false);
+          setLiveAuthState({ status: 'signed_out', reason: 'user_sign_out' });
+          return;
+        }
+
+        // Step 2: Hydrate pre-first-paint Appearance copy before splash hides.
+        try {
+          const cachedAppearance = await appearanceStore.read();
+          if (!cancelled && cachedAppearance) {
+            themeBridgeRef.current?.apply({
+              paletteId: cachedAppearance.paletteId,
+              mode: cachedAppearance.mode,
+              surface: cachedAppearance.desktopSurface,
+            });
+          }
+        } catch {
+          // Ignore corrupt local appearance cache; default theme applies safely.
+        }
+        if (cancelled) {
+          return;
+        }
+
+        let initialState: AuthSessionState;
+        try {
+          initialState = await store.initialize();
+        } catch {
+          // H3: Never hang splash on an error during unreadable/fresh-install wipe.
+          initialState = { status: 'signed_out', reason: 'initial' };
+        }
+        if (cancelled) {
+          return;
+        }
+
+        const isTempUnavailable = store.isCredentialsTemporarilyUnavailable();
+        setLiveCredsTemporarilyUnavailable(isTempUnavailable);
+
+        // Step 3 (H1): If cold boot finds empty credentials (NOT temporarily_unavailable)
+        // while leftover storage/metadata exists on disk (e.g. another process such as
+        // OutpostAuthRefreshHelper hit invalid_grant and cleared Keychain while the app
+        // was closed), wipe every leftover artifact before showing sign-in.
+        if (initialState.status === 'signed_out' && !isTempUnavailable) {
+          try {
+            const hasLeftovers = await hasLeftoverLocalData(roots, filesystem, textFileStore);
+            if (!cancelled && hasLeftovers) {
+              await executeTerminalWipe({
+                wipeCoordinator: terminalWipe,
+                event: { reason: 'auth_revoked' },
+                markerStore,
+              });
+            }
+          } catch {
+            // Keep marker on disk if leftover wipe fails so next boot / sign-in retries.
+          }
+        }
+
+        if (cancelled) {
+          return;
+        }
+
+        if (initialState.status === 'signed_in') {
+          try {
+            const cachedMeta = await sessionMetaStore.read();
+            if (
+              !cancelled &&
+              cachedMeta &&
+              cachedMeta.instanceUrl === initialState.instanceUrl &&
+              cachedMeta.familyId === initialState.familyId
+            ) {
+              store.updateSessionMetadata({
+                userId: cachedMeta.userId,
+                isAdmin: cachedMeta.isAdmin,
+              });
+              setLiveUserProfile({
+                id: cachedMeta.userId,
+                email: cachedMeta.email ?? '',
+                username: cachedMeta.email ?? cachedMeta.userId,
+                displayName: cachedMeta.displayName ?? cachedMeta.email ?? 'Signed in',
+                isAdmin: Boolean(cachedMeta.isAdmin),
+              });
+            }
+          } catch {
+            // Ignore unreadable session metadata cache; /api/v1/me will refresh it.
+          }
+        }
+
+        if (!cancelled) {
+          setLiveAuthState(store.getState());
+        }
+      } catch {
+        // H3: Never leave the app stuck on the splash screen if boot fails.
+        if (!cancelled) {
+          setLiveCredsTemporarilyUnavailable(false);
+          setLiveAuthState({ status: 'signed_out', reason: 'initial' });
+        }
+      } finally {
+        if (!cancelled) {
+          setLiveReady(true);
+          cfg?.onReady?.();
+        }
+      }
+    };
+
+    void boot();
+
+    return () => {
+      cancelled = true;
+      unsubscribeAuth?.();
+      unregisterWipe?.();
+    };
+  }, [isLiveMode, queryClient, reachabilityTracker, terminalWipe]);
+
+  // Wired AuthSessionProvider whose signOut routes through AuthSignOutController
+  // so durable wipe-in-progress marker is ALWAYS persisted before credential deletion.
+  const wiredAuthSession = useMemo<AuthSessionProvider>(() => {
+    if (!isLiveMode || !liveAuthStore || !liveSignOutController) {
+      return {
+        ...DEFAULT_AUTH_SESSION,
+        state: isLiveMode ? liveAuthState : DEFAULT_AUTH_SESSION.state,
+      };
+    }
+    return {
+      state: liveAuthState,
+      getAccessToken: () => liveAuthStore.getAccessToken(),
+      refreshSession: () => liveAuthStore.refreshSession(),
+      signOut: async () => {
+        await liveSignOutController.signOut();
+      },
+    };
+  }, [isLiveMode, liveAuthState, liveAuthStore, liveSignOutController]);
+
+  const effectiveAuthSession = providedAuthSession ?? wiredAuthSession;
+
+  // Wired OutpostApiClient for active signed-in Instance.
+  const signedInInstanceUrl =
+    isLiveMode && liveAuthState.status === 'signed_in' ? liveAuthState.instanceUrl : null;
+  const signedInFamilyId =
+    isLiveMode && liveAuthState.status === 'signed_in' ? liveAuthState.familyId : null;
+  const signedInUserId =
+    isLiveMode && liveAuthState.status === 'signed_in' ? (liveAuthState.userId ?? null) : null;
+
+  const wiredProtocolRevision =
+    liveRuntime?.protocolPolicy?.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
+  const wiredFetchImpl = liveRuntime?.fetchImpl ?? globalThis.fetch;
+
+  const wiredApiClient = useMemo<OutpostApiClient | null>(() => {
+    if (
+      !isLiveMode ||
+      !signedInInstanceUrl ||
+      !liveAuthStore ||
+      !liveSignOutController ||
+      !reachabilityTracker
+    ) {
+      return null;
+    }
+
+    return createOutpostClient({
+      baseUrl: signedInInstanceUrl,
+      auth: {
+        mode: 'bearer',
+        getAccessToken: () => liveAuthStore.getAccessToken(),
+      },
+      fetch: createRuntimeApiFetch({
+        baseFetch: wiredFetchImpl,
+        protocolRevision: wiredProtocolRevision,
+        reachability: reachabilityTracker,
+        signOutController: liveSignOutController,
+      }),
+    });
+  }, [
+    isLiveMode,
+    signedInInstanceUrl,
+    liveAuthStore,
+    liveSignOutController,
+    reachabilityTracker,
+    wiredFetchImpl,
+    wiredProtocolRevision,
+  ]);
+
+  const effectiveApiClient =
+    providedApiClient !== undefined ? providedApiClient : wiredApiClient;
+
+  // L2: Retry credential unlock when phone booted before first unlock
+  // (`temporarily_unavailable`), both on manual tap and automatically on foreground resume.
+  const retryCredentialUnlock = useCallback(async () => {
+    const store = liveAuthStoreRef.current;
+    if (!store) {
+      return;
+    }
+    try {
+      const next = await store.initialize();
+      setLiveCredsTemporarilyUnavailable(store.isCredentialsTemporarilyUnavailable());
+      setLiveAuthState(next);
+    } catch {
+      // Keep current state; user can retry again once unlocked.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isLiveMode || !liveReady || !liveCredsTemporarilyUnavailable) {
+      return;
+    }
+    return foregroundBridge.subscribe((next) => {
+      if (next === 'foreground') {
+        void retryCredentialUnlock();
+      }
+    });
+  }, [
+    isLiveMode,
+    liveReady,
+    liveCredsTemporarilyUnavailable,
+    foregroundBridge,
+    retryCredentialUnlock,
+  ]);
+
+  // M3: Sync server Appearance preferences in the background after sign-in and
+  // on foreground resume so the saved server theme + pre-first-paint cache apply
+  // immediately without waiting for the user to open Settings -> Appearance.
+  const syncServerAppearance = useCallback(async () => {
+    if (!isLiveMode || !wiredApiClient) {
+      return;
+    }
+    const appearanceStore = liveAppearanceCacheRef.current;
+    try {
+      const cached = appearanceStore ? await appearanceStore.read().catch(() => null) : null;
+      if (cached?.pendingSync) {
+        const synced = await patchAppearancePreferences(wiredApiClient, {
+          patch: { paletteId: cached.paletteId, mode: cached.mode },
+          ifMatch: cached.etag,
+          queryClient,
+          appearanceCacheStore: appearanceStore,
+          retryOnConflict: true,
+        });
+        if (synced.status === 'ok') {
+          themeBridgeRef.current?.apply({
+            paletteId: synced.appearance.paletteId,
+            mode: synced.appearance.mode,
+            surface: synced.appearance.desktopSurface,
+          });
+        }
+        return;
+      }
+
+      const fetched = await fetchAppearancePreferences(wiredApiClient, {
+        queryClient,
+        appearanceCacheStore: appearanceStore,
+      });
+      if (fetched.status === 'ok') {
+        themeBridgeRef.current?.apply({
+          paletteId: fetched.appearance.paletteId,
+          mode: fetched.appearance.mode,
+          surface: fetched.appearance.desktopSurface,
+        });
+      }
+    } catch {
+      // Ignore offline/transient failure; pre-first-paint cache stays applied.
+    }
+  }, [isLiveMode, wiredApiClient, queryClient]);
+
+  // Post-sign-in /api/v1/meta, /api/v1/me, /api/v1/me/capabilities, and Appearance
+  // hydration driving userId, isAdmin, SignedInCompatibilityBanner, and cached metadata.
+  // Returns `true` once `userId` is known, `false` if `/api/v1/me` failed and needs retry (M1).
+  const refreshUserProfile = useCallback(async (): Promise<boolean> => {
+    if (
+      !isLiveMode ||
+      !wiredApiClient ||
+      !liveAuthStore ||
+      !signedInInstanceUrl ||
+      !signedInFamilyId
+    ) {
+      return false;
+    }
+    const cfg = liveRuntimeConfigRef.current;
+    const protocolPolicy = cfg?.protocolPolicy ?? DEFAULT_APP_PROTOCOL_POLICY;
+
+    try {
+      const [metaRes, meRes, capsRes] = await Promise.all([
+        wiredApiClient.GET('/api/v1/meta').catch(() => null),
+        wiredApiClient.GET('/api/v1/me').catch(() => null),
+        wiredApiClient.GET('/api/v1/me/capabilities').catch(() => null),
+      ]);
+
+      const currentState = liveAuthStore.getState();
+      if (
+        currentState.status !== 'signed_in' ||
+        currentState.instanceUrl !== signedInInstanceUrl ||
+        currentState.familyId !== signedInFamilyId
+      ) {
+        return true;
+      }
+
+      const metaCaps =
+        metaRes?.response.ok && Array.isArray(metaRes.data?.capabilities)
+          ? metaRes.data.capabilities
+          : [];
+      const userCaps =
+        capsRes?.response.ok && Array.isArray(capsRes.data?.capabilities)
+          ? capsRes.data.capabilities
+          : [];
+      const mergedCaps = mergeCapabilities(metaCaps, userCaps);
+
+      const meData = meRes?.response.ok ? meRes.data : undefined;
+      if (meData) {
+        const profile: MobileUserProfile = {
+          id: meData.id,
+          email: meData.email,
+          username: meData.username,
+          displayName: meData.display_name || meData.username || meData.email,
+          isAdmin: Boolean(meData.is_admin),
+        };
+        setLiveUserProfile(profile);
+        void liveSessionMetaStoreRef.current
+          ?.write({
+            instanceUrl: signedInInstanceUrl,
+            familyId: signedInFamilyId,
+            userId: profile.id,
+            email: profile.email,
+            displayName: profile.displayName,
+            isAdmin: profile.isAdmin,
+          })
+          .catch(() => undefined);
+      }
+
+      if (metaRes?.response.ok && metaRes.data) {
+        const compatibility = evaluateProtocolCompatibility(
+          {
+            mobileProtocolRevision: metaRes.data.mobile_protocol_revision,
+            minMobileProtocolRevision: metaRes.data.min_mobile_protocol_revision,
+            warnMobileProtocolRevision: metaRes.data.warn_mobile_protocol_revision,
+            serverVersion: metaRes.data.server_version,
+          },
+          protocolPolicy,
+        );
+        applyProtocolCompatibilityToStore(liveAuthStore, compatibility, {
+          capabilities: mergedCaps,
+          ...(meData ? { userId: meData.id, isAdmin: Boolean(meData.is_admin) } : {}),
+        });
+      } else if (meData || mergedCaps.length > 0) {
+        liveAuthStore.updateSessionMetadata({
+          ...(meData ? { userId: meData.id, isAdmin: Boolean(meData.is_admin) } : {}),
+          ...(mergedCaps.length > 0 ? { capabilities: mergedCaps } : {}),
+        });
+      }
+
+      void syncServerAppearance();
+
+      const updatedState = liveAuthStore.getState();
+      return (
+        updatedState.status !== 'signed_in' ||
+        Boolean(meData) ||
+        Boolean(updatedState.userId)
+      );
+    } catch {
+      // Offline / transient error — cached offline session metadata stays intact.
+      return false;
+    }
+  }, [
+    isLiveMode,
+    wiredApiClient,
+    liveAuthStore,
+    signedInInstanceUrl,
+    signedInFamilyId,
+    syncServerAppearance,
+  ]);
+
+  // M1: Re-apply cached session metadata whenever state enters signed_in without userId
+  // (e.g. after recovering from app_too_old via Retry), and retry /api/v1/me with
+  // backoff / foreground / network-online triggers until userId is resolved.
+  useEffect(() => {
+    if (!isLiveMode || !liveReady || !signedInInstanceUrl || !signedInFamilyId || !liveAuthStore) {
+      return;
+    }
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const initialRetryMs = Math.max(
+      10,
+      liveRuntimeConfigRef.current?.profileRetryInitialDelayMs ?? 2_000,
+    );
+    let nextDelayMs = initialRetryMs;
+
+    const clearTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const attemptRefresh = async () => {
+      if (cancelled) {
+        return;
+      }
+      clearTimer();
+
+      // Immediately restore userId from cached session metadata if available
+      // (covers app_too_old -> Retry -> signed_in transitions cleanly offline too).
+      if (!liveAuthStore.getState().status || liveAuthStore.getState().status === 'signed_in') {
+        const cur = liveAuthStore.getState();
+        if (cur.status === 'signed_in' && !cur.userId) {
+          const cachedMeta = await liveSessionMetaStoreRef.current?.read().catch(() => null);
+          if (
+            !cancelled &&
+            cachedMeta &&
+            cachedMeta.instanceUrl === signedInInstanceUrl &&
+            cachedMeta.familyId === signedInFamilyId
+          ) {
+            liveAuthStore.updateSessionMetadata({
+              userId: cachedMeta.userId,
+              isAdmin: cachedMeta.isAdmin,
+            });
+            setLiveUserProfile({
+              id: cachedMeta.userId,
+              email: cachedMeta.email ?? '',
+              username: cachedMeta.email ?? cachedMeta.userId,
+              displayName: cachedMeta.displayName ?? cachedMeta.email ?? 'Signed in',
+              isAdmin: Boolean(cachedMeta.isAdmin),
+            });
+          }
+        }
+      }
+
+      const resolved = await refreshUserProfile();
+      if (cancelled || resolved) {
+        return;
+      }
+
+      const delay = nextDelayMs;
+      nextDelayMs = Math.min(15_000, nextDelayMs * 2);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void attemptRefresh();
+      }, delay);
+    };
+
+    void Promise.resolve().then(() => attemptRefresh());
+
+    const unsubForeground = foregroundBridge.subscribe((next) => {
+      if (next === 'foreground') {
+        const cur = liveAuthStore.getState();
+        if (cur.status === 'signed_in' && !cur.userId) {
+          nextDelayMs = initialRetryMs;
+          void attemptRefresh();
+        } else if (cur.status === 'signed_in') {
+          void syncServerAppearance();
+        }
+      }
+    });
+
+    const unsubNetwork = reachabilityTracker?.subscribeNetworkHintOnline(() => {
+      const cur = liveAuthStore.getState();
+      if (cur.status === 'signed_in' && !cur.userId) {
+        nextDelayMs = initialRetryMs;
+        void attemptRefresh();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      unsubForeground();
+      unsubNetwork?.();
+    };
+  }, [
+    isLiveMode,
+    liveReady,
+    signedInInstanceUrl,
+    signedInFamilyId,
+    liveAuthStore,
+    foregroundBridge,
+    reachabilityTracker,
+    refreshUserProfile,
+    syncServerAppearance,
+  ]);
+
+  // Open per-(Instance, User) MobileStorage, hydrate cached QueryClient snapshots
+  // BEFORE network fetch, attach query persistence, and start MobileSyncEngine +
+  // PendingChangesEngine cleanly with zero leaked handles on unmount or sign-out.
+  useEffect(() => {
+    if (
+      !isLiveMode ||
+      !liveReady ||
+      !signedInInstanceUrl ||
+      !signedInUserId ||
+      !liveAuthStore ||
+      !liveSignOutController ||
+      !reachabilityTracker ||
+      !queueRegistry
+    ) {
+      return;
+    }
+
+    const roots = liveRootsRef.current;
+    const sqliteDriver = liveSqliteDriverRef.current;
+    const filesystem = liveFilesystemRef.current;
+    if (!roots || !sqliteDriver || !filesystem) {
+      return;
+    }
+
+    let cancelled = false;
+    let openedStorage: MobileStorage | null = null;
+    let persistenceHandle: QueryCachePersistenceHandle | null = null;
+    let syncEngine: MobileSyncEngine | null = null;
+    let queueEngine: PendingChangesEngine | null = null;
+    let startPromise: Promise<void> | null = null;
+    let teardownPromise: Promise<void> | null = null;
+
+    const handleTerminalRejection = async (event: TerminalWipeEvent) => {
+      if (liveAuthStore.getState().status !== 'signed_in') {
+        return;
+      }
+      await liveSignOutController.handleApiAuthFailure({
+        origin: event.reason === 'refresh_rejected' ? 'refresh' : 'sse',
+        errorCode: event.reason === 'refresh_rejected' ? 'invalid_grant' : 'auth.revoked',
+      });
+    };
+
+    const startSignedInSession = async () => {
+      const storage = await openMobileStorage({
+        roots,
+        scope: {
+          instanceUrl: signedInInstanceUrl,
+          userId: signedInUserId,
+        },
+        driver: sqliteDriver,
+        filesystem,
+      });
+
+      if (cancelled) {
+        await storage.close().catch(() => undefined);
+        return;
+      }
+
+      openedStorage = storage;
+      liveStorageRef.current = storage;
+
+      // Instant cached startup BEFORE network fetch (ADR-0036).
+      await hydrateQueryClientFromCache(queryClient, storage.cache).catch(() => undefined);
+      if (cancelled) {
+        liveStorageRef.current = null;
+        await storage.close().catch(() => undefined);
+        return;
+      }
+
+      persistenceHandle = attachQueryCachePersistence(queryClient, storage.cache);
+      livePersistenceRef.current = persistenceHandle;
+
+      const cfg = liveRuntimeConfigRef.current;
+      const protocolRevision =
+        cfg?.protocolPolicy?.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
+      const fetchImpl = cfg?.fetchImpl ?? globalThis.fetch;
+
+      const engineAuthSession = {
+        get state() {
+          return liveAuthStore.getState();
+        },
+        getAccessToken: () => liveAuthStore.getAccessToken(),
+        refreshSession: (opts?: { readonly force?: boolean; readonly staleAccessToken?: string | null }) =>
+          liveAuthStore.refreshSession(opts),
+        signOut: async () => {
+          await liveSignOutController.signOut();
+        },
+      };
+
+      syncEngine = createMobileSyncEngine({
+        instanceUrl: signedInInstanceUrl,
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: engineAuthSession,
+        foregroundLifecycle: foregroundLifecycleSource,
+        reachability: reachabilityTracker,
+        fetchImpl,
+        protocolRevision,
+        onRebuildCache: () => storage.rebuildCache(),
+        onAppTooOld: (details) => {
+          liveAuthStore.markAppTooOld(details);
+        },
+        onTerminalAuthRejection: handleTerminalRejection,
+      });
+
+      queueEngine = createPendingChangesEngine({
+        instanceUrl: signedInInstanceUrl,
+        durableStore: storage.durable,
+        cacheStore: storage.cache,
+        registry: queueRegistry,
+        authSession: engineAuthSession,
+        reachability: reachabilityTracker,
+        fetchImpl,
+        protocolRevision,
+        onAppTooOld: (details) => {
+          liveAuthStore.markAppTooOld(details);
+        },
+        onTerminalAuthRejection: handleTerminalRejection,
+      });
+
+      liveSyncEngineRef.current = syncEngine;
+      liveQueueEngineRef.current = queueEngine;
+      setLiveStorage(storage);
+      setLiveSyncEngine(syncEngine);
+      setLiveQueueEngine(queueEngine);
+
+      syncEngine.start();
+      await queueEngine.start();
+    };
+
+    const teardownSession = (): Promise<void> => {
+      cancelled = true;
+      if (teardownPromise) {
+        return teardownPromise;
+      }
+      const run = (async () => {
+        // Wait for any in-flight openMobileStorage/start to settle so we never
+        // delete SQLite files while an open handle is still initializing.
+        await startPromise?.catch(() => undefined);
+
+        const syncToStop = syncEngine;
+        const queueToStop = queueEngine;
+        const persistenceToDispose = persistenceHandle;
+        const storageToClose = openedStorage;
+
+        if (liveSyncEngineRef.current === syncToStop) {
+          liveSyncEngineRef.current = null;
+          setLiveSyncEngine(null);
+        }
+        if (liveQueueEngineRef.current === queueToStop) {
+          liveQueueEngineRef.current = null;
+          setLiveQueueEngine(null);
+        }
+        if (livePersistenceRef.current === persistenceToDispose) {
+          livePersistenceRef.current = null;
+        }
+        if (liveStorageRef.current === storageToClose) {
+          liveStorageRef.current = null;
+          setLiveStorage(null);
+        }
+
+        syncToStop?.stop();
+        if (queueToStop) {
+          await queueToStop.stop().catch(() => undefined);
+        }
+        if (persistenceToDispose) {
+          await persistenceToDispose.dispose().catch(() => undefined);
+        }
+        if (storageToClose) {
+          await storageToClose.close().catch(() => undefined);
+        }
+      })().finally(() => {
+        if (liveSessionTeardownRef.current === teardownSession) {
+          liveSessionTeardownRef.current = null;
+        }
+        if (inFlightSessionTeardownRef.current === run) {
+          inFlightSessionTeardownRef.current = null;
+        }
+      });
+
+      teardownPromise = run;
+      inFlightSessionTeardownRef.current = run;
+      return run;
+    };
+
+    liveSessionTeardownRef.current = teardownSession;
+    startPromise = startSignedInSession().catch(() => undefined);
+
+    return () => {
+      void teardownSession();
+    };
+  }, [
+    isLiveMode,
+    liveReady,
+    signedInInstanceUrl,
+    signedInUserId,
+    liveAuthStore,
+    liveSignOutController,
+    reachabilityTracker,
+    queueRegistry,
+    queryClient,
+    foregroundLifecycleSource,
+  ]);
+
+  const effectiveReachability = providedReachability ?? liveReachabilityState;
+
+  const wiredOfflineIndicatorRenderer = useMemo<OfflineIndicatorRenderer>(() => {
+    if (!isLiveMode) {
+      return DEFAULT_RENDER_OFFLINE_INDICATOR;
+    }
+    return createOfflineIndicatorRenderer({
+      onRetry: liveSyncEngine ? () => liveSyncEngine.triggerSyncNow() : undefined,
+    });
+  }, [isLiveMode, liveSyncEngine]);
+
+  const effectiveRenderOfflineIndicator =
+    providedRenderOfflineIndicator ?? wiredOfflineIndicatorRenderer;
+
   // Wire TanStack Query focus & online managers to React Native foreground
   // lifecycle and Instance reachability so queries refetch on resume/reconnect.
   useEffect(() => {
@@ -288,8 +1536,8 @@ export function RootProviders({
   }, [foregroundState]);
 
   useEffect(() => {
-    onlineManager.setOnline(reachability.status !== 'offline');
-  }, [reachability.status]);
+    onlineManager.setOnline(effectiveReachability.status !== 'offline');
+  }, [effectiveReachability.status]);
 
   const foregroundLifecycle = useMemo<ForegroundLifecycleContextValue>(
     () => ({
@@ -302,22 +1550,63 @@ export function RootProviders({
 
   const runtimeValue = useMemo<CoreRuntimeContextValue>(
     () => ({
-      authSession,
-      apiClient,
+      authSession: effectiveAuthSession,
+      apiClient: effectiveApiClient,
       terminalWipe,
       foregroundLifecycle,
-      reachability,
-      renderOfflineIndicator,
+      reachability: effectiveReachability,
+      renderOfflineIndicator: effectiveRenderOfflineIndicator,
     }),
     [
-      authSession,
-      apiClient,
+      effectiveAuthSession,
+      effectiveApiClient,
       terminalWipe,
       foregroundLifecycle,
-      reachability,
-      renderOfflineIndicator,
+      effectiveReachability,
+      effectiveRenderOfflineIndicator,
     ],
   );
+
+  const mobileRuntimeValue = useMemo<MobileRuntimeContextValue>(
+    () => ({
+      ready: liveReady,
+      credentialsTemporarilyUnavailable: liveCredsTemporarilyUnavailable,
+      authStore: liveAuthStore,
+      signOutController: liveSignOutController,
+      storage: liveStorage,
+      syncEngine: liveSyncEngine,
+      queueEngine: liveQueueEngine,
+      queueRegistry,
+      appearanceCache: liveAppearanceCache,
+      userProfile: liveUserProfile,
+      refreshUserProfile,
+      retryCredentialUnlock,
+    }),
+    [
+      liveReady,
+      liveCredsTemporarilyUnavailable,
+      liveAuthStore,
+      liveSignOutController,
+      liveStorage,
+      liveSyncEngine,
+      liveQueueEngine,
+      queueRegistry,
+      liveAppearanceCache,
+      liveUserProfile,
+      refreshUserProfile,
+      retryCredentialUnlock,
+    ],
+  );
+
+  let content = children;
+  if (isLiveMode && liveAuthStore) {
+    content = <AuthStoreProvider store={liveAuthStore}>{content}</AuthStoreProvider>;
+  }
+  if (isLiveMode) {
+    content = (
+      <MobileRuntimeProvider value={mobileRuntimeValue}>{content}</MobileRuntimeProvider>
+    );
+  }
 
   return (
     <QueryClientProvider client={queryClient}>
@@ -327,7 +1616,8 @@ export function RootProviders({
           initialMode={initialMode}
           initialSurface={initialSurface}
         >
-          {children}
+          {isLiveMode ? <ThemeControllerBridge bridgeRef={themeBridgeRef} /> : null}
+          {content}
         </ThemeProvider>
       </CoreRuntimeContext.Provider>
     </QueryClientProvider>

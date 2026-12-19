@@ -7,48 +7,55 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { RootProviders } from '../src/core';
+import { AuthGate, RootProviders, useOptionalMobileRuntime } from '../src/core';
 import { useOutpostFonts, useTheme } from '../src/theme';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
-function RootNavigator() {
+function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
   const { theme } = useTheme();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const runtimeReady = mobileRuntime ? mobileRuntime.ready : true;
+
+  useEffect(() => {
+    if (fontsReady && runtimeReady) {
+      void SplashScreen.hideAsync().catch(() => undefined);
+    }
+  }, [fontsReady, runtimeReady]);
+
+  if (!fontsReady || !runtimeReady) {
+    return null;
+  }
+
   return (
     <>
       <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
-      <Stack
-        screenOptions={{
-          headerShown: false,
-          contentStyle: { backgroundColor: theme.colors.bgChrome },
-        }}
-      >
-        <Stack.Screen name="index" />
-        <Stack.Screen name="(tabs)" />
-      </Stack>
+      <AuthGate>
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            contentStyle: { backgroundColor: theme.colors.bgChrome },
+          }}
+        >
+          <Stack.Screen name="index" />
+          <Stack.Screen name="(tabs)" />
+          <Stack.Screen name="sign-in" />
+        </Stack>
+      </AuthGate>
     </>
   );
 }
 
 export default function RootLayout() {
   const { loaded, error } = useOutpostFonts();
-
-  useEffect(() => {
-    if (loaded || error) {
-      void SplashScreen.hideAsync().catch(() => undefined);
-    }
-  }, [loaded, error]);
-
-  if (!loaded && !error) {
-    return null;
-  }
+  const fontsReady = loaded || Boolean(error);
 
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
         <KeyboardProvider>
-          <RootProviders>
-            <RootNavigator />
+          <RootProviders enableLiveRuntime>
+            <RootNavigator fontsReady={fontsReady} />
           </RootProviders>
         </KeyboardProvider>
       </SafeAreaProvider>

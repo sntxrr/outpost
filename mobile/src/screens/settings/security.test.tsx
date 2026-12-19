@@ -1,0 +1,207 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import React from 'react';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import type { AuthSessionProvider } from '@/core';
+import { ThemeProvider } from '@/theme';
+
+import {
+  buildWebSecuritySettingsUrl,
+  formatDeviceName,
+  isCurrentDevice,
+  sortDevicesWithCurrentFirst,
+  type SignedInDevice,
+} from './security-service';
+import { SecurityScreen } from './SecurityScreen';
+
+const initialMetrics = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 20, right: 0, bottom: 20, left: 0 },
+};
+
+function makeDevice(overrides: Partial<SignedInDevice>): SignedInDevice {
+  return {
+    id: 'oaf_other',
+    kind: 'mobile',
+    name: 'Pixel 9',
+    platform: 'android',
+    client_ip: '198.51.100.42',
+    created_at: '2026-12-18T10:00:00Z',
+    last_seen_at: '2026-12-19T01:00:00Z',
+    idle_expires_at: null,
+    absolute_expires_at: null,
+    is_current: false,
+    ...overrides,
+  };
+}
+
+describe('Settings -> SecurityScreen & security-service', () => {
+  it('formats browser/mobile device labels, marks this device via family_id, and builds HTTPS web handoff URLs', () => {
+    const current = makeDevice({
+      id: 'oaf_this_phone',
+      name: 'iPhone 16 Pro',
+      platform: 'ios',
+      is_current: false,
+    });
+    const browser = makeDevice({
+      id: 'ses_chrome_mac',
+      kind: 'browser',
+      name: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      platform: '',
+    });
+
+    expect(formatDeviceName(current)).toBe('iPhone 16 Pro');
+    expect(formatDeviceName(browser)).toBe('Chrome on Mac');
+    expect(isCurrentDevice(current, 'oaf_this_phone')).toBe(true);
+    expect(isCurrentDevice(browser, 'oaf_this_phone')).toBe(false);
+
+    const sorted = sortDevicesWithCurrentFirst([browser, current], 'oaf_this_phone');
+    expect(sorted.map((d) => d.id)).toEqual(['oaf_this_phone', 'ses_chrome_mac']);
+
+    expect(buildWebSecuritySettingsUrl('https://outpost.example.com/some/path')).toBe(
+      'https://outpost.example.com/settings/security',
+    );
+    expect(buildWebSecuritySettingsUrl('http://insecure.example.com')).toBeNull();
+  });
+
+  it('lists unified devices marking this device via family_id, signs out another device, hands off Step-up to browser, and signs out locally', async () => {
+    const devices: SignedInDevice[] = [
+      makeDevice({
+        id: 'ses_browser_1',
+        kind: 'browser',
+        name: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36',
+        platform: '',
+        client_ip: '192.168.1.20',
+      }),
+      makeDevice({
+        id: 'oaf_current_1',
+        kind: 'mobile',
+        name: 'Andrew iPhone',
+        platform: 'ios',
+        app_version: '0.1.0',
+        is_current: false,
+      }),
+    ];
+
+    const revokedIds: string[] = [];
+    const mockApiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/devices') {
+          return {
+            data: {
+              items: devices.filter((d) => !revokedIds.includes(d.id)),
+              has_more: false,
+              next_cursor: null,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+      DELETE: jest.fn(async (_path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        const id = opts?.params?.path?.id;
+        if (id) {
+          revokedIds.push(id);
+        }
+        return { response: new Response(null, { status: 204 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const signOutMock = jest.fn(async () => undefined);
+    const authSession: AuthSessionProvider = {
+      state: {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_current_1',
+        userId: 'usr_1',
+        isAdmin: true,
+        protocolStatus: 'compatible',
+        capabilities: ['mobile_pairing'],
+      },
+      getAccessToken: async () => 'tok_1',
+      refreshSession: async () => ({
+        status: 'ok',
+        accessToken: 'tok_2',
+        accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),
+      }),
+      signOut: signOutMock,
+    };
+
+    const openedUrls: string[] = [];
+    const openBrowser = jest.fn(async (url: string) => {
+      openedUrls.push(url);
+    });
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <SecurityScreen
+            authSession={authSession}
+            apiClient={mockApiClient}
+            userProfile={{
+              id: 'usr_1',
+              email: 'maya@example.test',
+              username: 'maya',
+              displayName: 'Maya Lin',
+              isAdmin: true,
+            }}
+            pendingChangesCount={2}
+            openWebBrowser={openBrowser}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('security-instance-url').props.children).toBe(
+      'https://outpost.example.test',
+    );
+    expect(screen.getByText('Maya Lin')).toBeTruthy();
+
+    // Wait for devices list to populate.
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('security-device-oaf_current_1')).toBeTruthy();
+        expect(screen.getByTestId('security-device-ses_browser_1')).toBeTruthy();
+      },
+      { timeout: 5000 },
+    );
+
+    // Current device is marked via family_id and has no remote-revoke button.
+    expect(screen.getByTestId('security-device-current-badge-oaf_current_1')).toBeTruthy();
+    expect(screen.queryByTestId('security-device-revoke-oaf_current_1')).toBeNull();
+    expect(screen.getByTestId('security-device-revoke-ses_browser_1')).toBeTruthy();
+
+    // Remotely sign out browser session.
+    await fireEvent.press(screen.getByTestId('security-device-revoke-ses_browser_1'));
+    await waitFor(
+      () => {
+        expect(revokedIds).toEqual(['ses_browser_1']);
+        expect(screen.queryByTestId('security-device-ses_browser_1')).toBeNull();
+      },
+      { timeout: 5000 },
+    );
+
+    // Step-up handoff opens Instance web security page in system browser.
+    await fireEvent.press(screen.getByTestId('security-open-web-settings'));
+    expect(openedUrls).toEqual(['https://outpost.example.test/settings/security']);
+
+    // Local sign-out requires confirmation and warns about unsent Pending Changes (M4).
+    await fireEvent.press(screen.getByTestId('security-sign-out-button'));
+    expect(signOutMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId('security-sign-out-confirm-card')).toBeTruthy();
+    expect(screen.getByTestId('security-sign-out-pending-warning').props.children).toContain(
+      '2 unsent changes',
+    );
+
+    // Cancel aborts safely.
+    await fireEvent.press(screen.getByTestId('security-sign-out-cancel'));
+    expect(screen.queryByTestId('security-sign-out-confirm-card')).toBeNull();
+    expect(signOutMock).not.toHaveBeenCalled();
+
+    // Confirm triggers authSession.signOut().
+    await fireEvent.press(screen.getByTestId('security-sign-out-button'));
+    await fireEvent.press(screen.getByTestId('security-sign-out-confirm'));
+    expect(signOutMock).toHaveBeenCalledTimes(1);
+  });
+});

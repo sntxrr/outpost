@@ -1,3 +1,4 @@
+export { AuthGate, type AuthGateProps } from './auth-gate';
 export type {
   AuthCredentialRecord,
   AuthSessionProvider,
@@ -23,6 +24,14 @@ export type {
   TerminalWipeStage,
 } from './contracts';
 export {
+  MobileRuntimeProvider,
+  useMobileRuntime,
+  useOptionalMobileRuntime,
+  type MobileRuntimeContextValue,
+  type MobileRuntimeProviderProps,
+  type MobileUserProfile,
+} from './mobile-runtime-context';
+export {
   RootProviders,
   createReactNativeForegroundLifecycleSource,
   useAuthSession,
@@ -34,5 +43,6 @@ export {
   useOptionalCoreRuntime,
   useOutpostApiClient,
   useTerminalWipe,
+  type LiveMobileRuntimeConfig,
   type RootProvidersProps,
 } from './root-providers';

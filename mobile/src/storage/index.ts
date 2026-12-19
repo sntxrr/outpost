@@ -35,6 +35,7 @@ export {
 export {
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
+  createExpoTextFileStore,
   getDefaultExpoStorageRoots,
   type CreateExpoSqliteDriverOptions,
   type ExpoSqliteModuleLike,
@@ -86,4 +87,5 @@ export {
   type SqliteRunResult,
   type SqliteTransaction,
   type StorageFilesystem,
+  type TextFileStore,
 } from './types';

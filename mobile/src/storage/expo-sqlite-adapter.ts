@@ -11,6 +11,7 @@ import {
   type SqliteRunResult,
   type SqliteTransaction,
   type StorageFilesystem,
+  type TextFileStore,
 } from './types';
 
 export interface ExpoSqliteModuleLike {
@@ -287,6 +288,44 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
         return total;
       };
       return walk(dir);
+    },
+  };
+}
+
+/**
+ * Expo UTF-8 text file store backed by `expo-file-system`.
+ */
+export function createExpoTextFileStore(): TextFileStore {
+  return {
+    async readText(filePath: string): Promise<string | null> {
+      const { File } = await loadExpoFileSystemModule();
+      const file = new File(toFileUri(filePath));
+      if (!file.exists) {
+        return null;
+      }
+      return file.text();
+    },
+
+    async writeText(filePath: string, content: string): Promise<void> {
+      const { Directory, File } = await loadExpoFileSystemModule();
+      const trimmed = filePath.replace(/\/+$/, '');
+      const slashIndex = trimmed.lastIndexOf('/');
+      if (slashIndex > 0) {
+        const parentDir = new Directory(toFileUri(trimmed.slice(0, slashIndex)));
+        if (!parentDir.exists) {
+          parentDir.create({ intermediates: true, idempotent: true });
+        }
+      }
+      const file = new File(toFileUri(filePath));
+      file.write(content);
+    },
+
+    async deleteFile(filePath: string): Promise<void> {
+      const { File } = await loadExpoFileSystemModule();
+      const file = new File(toFileUri(filePath));
+      if (file.exists) {
+        file.delete();
+      }
     },
   };
 }

@@ -1,12 +1,11 @@
 import {
   DEFAULT_ACCESS_TOKEN_LEEWAY_SECONDS,
   DEFAULT_MOBILE_PROTOCOL_REVISION,
-  createNativeAuthStoreBridge,
   type NativeAuthStoreBridge,
   type NativeCredentialReadResult,
   type NativeRefreshOptions,
   type NativeSignInMarker,
-} from '../../modules/outpost-auth-store/src';
+} from '../../modules/outpost-auth-store/src/types';
 import type {
   AuthCredentialRecord,
   AuthSessionProvider,
@@ -65,6 +64,17 @@ export interface OutpostAuthStoreOptions {
    * and `unreadable_credentials`. Never invoked on `app_too_old` or transient errors.
    */
   readonly onTerminalWipe?: TerminalWipeCallback;
+  /**
+   * Optional hook invoked strictly BEFORE `bridge.clearCredentials()` on terminal
+   * sign-out/revocation/unreadable paths so the durable wipe-in-progress marker is
+   * always written before credentials are deleted (ADR-0036).
+   */
+  readonly onBeforeClearCredentials?: (event: TerminalWipeEvent) => void | Promise<void>;
+  /**
+   * Optional hook invoked strictly BEFORE `bridge.saveCredentials()` during a new
+   * sign-in so any unfinished prior wipe marker is completed and cleared first.
+   */
+  readonly onBeforeSaveCredentials?: () => void | Promise<void>;
   /** Whether `initialize()` runs the first-launch fresh-install marker check (default `true`). */
   readonly enableFreshInstallCheck?: boolean;
 }
@@ -73,6 +83,7 @@ export interface OutpostAuthStore extends AuthSessionProvider {
   getState(): AuthSessionState;
   subscribe(listener: AuthSessionListener): () => void;
   initialize(): Promise<AuthSessionState>;
+  isCredentialsTemporarilyUnavailable(): boolean;
   getLastFreshInstallResult(): FreshInstallCheckResult | null;
   readStoredCredentials(): Promise<NativeCredentialReadResult>;
   getSignInMarker(): Promise<NativeSignInMarker>;
@@ -110,12 +121,33 @@ function isAccessTokenFresh(
   return expiresMs - nowMs > leewaySeconds * 1000;
 }
 
+function createLazyNativeAuthStoreBridge(): NativeAuthStoreBridge {
+  let cached: Promise<NativeAuthStoreBridge> | null = null;
+  const load = () => {
+    if (!cached) {
+      cached = import('../../modules/outpost-auth-store/src').then((m) =>
+        m.createNativeAuthStoreBridge(),
+      );
+    }
+    return cached;
+  };
+  return {
+    readCredentials: async () => (await load()).readCredentials(),
+    saveCredentials: async (record) => (await load()).saveCredentials(record),
+    clearCredentials: async () => (await load()).clearCredentials(),
+    refresh: async (opts) => (await load()).refresh(opts),
+    getSignInMarker: async () => (await load()).getSignInMarker(),
+    hasInstallMarker: async () => (await load()).hasInstallMarker(),
+    writeInstallMarker: async () => (await load()).writeInstallMarker(),
+  };
+}
+
 /**
  * TypeScript auth store adapter implementing `AuthSessionProvider` on top of the
  * `outpost-auth-store` native module (or an injectable `NativeAuthStoreBridge` in tests).
  */
 export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostAuthStore {
-  const bridge = options.bridge ?? createNativeAuthStoreBridge();
+  const bridge = options.bridge ?? createLazyNativeAuthStoreBridge();
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const now = options.now ?? (() => Date.now());
   const protocolRevision = options.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
@@ -125,6 +157,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
 
   let currentState: AuthSessionState = { status: 'loading' };
   let lastFreshInstallResult: FreshInstallCheckResult | null = null;
+  let credentialsTemporarilyUnavailable = false;
   const listeners = new Set<AuthSessionListener>();
 
   function setState(next: AuthSessionState): void {
@@ -157,19 +190,33 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     await options.onTerminalWipe(event);
   }
 
+  async function notifyBeforeClearCredentials(event: TerminalWipeEvent): Promise<void> {
+    if (!options.onBeforeClearCredentials) {
+      return;
+    }
+    await options.onBeforeClearCredentials(event);
+  }
+
   async function handleUnreadableCredentials(): Promise<void> {
     const context = currentInstanceContext();
+    credentialsTemporarilyUnavailable = false;
+    const event: TerminalWipeEvent = {
+      reason: 'unreadable_credentials',
+      ...(context.instanceUrl ? { instanceUrl: context.instanceUrl } : {}),
+      ...(context.familyId ? { familyId: context.familyId } : {}),
+    };
+    try {
+      await notifyBeforeClearCredentials(event);
+    } catch {
+      // Best-effort marker write; still clear unreadable credentials and notify wipe.
+    }
     try {
       await bridge.clearCredentials();
     } catch {
       // Best-effort cleanup; never hang or crash on unreadable credential recovery.
     }
     setState({ status: 'signed_out', reason: 'unreadable_credentials' });
-    await notifyTerminalWipe({
-      reason: 'unreadable_credentials',
-      ...(context.instanceUrl ? { instanceUrl: context.instanceUrl } : {}),
-      ...(context.familyId ? { familyId: context.familyId } : {}),
-    });
+    await notifyTerminalWipe(event);
   }
 
   function buildRefreshOptions(refreshOptions?: RefreshSessionOptions): NativeRefreshOptions {
@@ -249,17 +296,23 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
 
       case 'terminal_rejected': {
         const reason: TerminalWipeReason = nativeResult.reason;
+        const event: TerminalWipeEvent = {
+          reason,
+          ...(contextBefore.instanceUrl ? { instanceUrl: contextBefore.instanceUrl } : {}),
+          ...(contextBefore.familyId ? { familyId: contextBefore.familyId } : {}),
+        };
+        try {
+          await notifyBeforeClearCredentials(event);
+        } catch {
+          // Best-effort marker write before clearing credentials.
+        }
         try {
           await bridge.clearCredentials();
         } catch {
           // Best-effort clear; native layer also clears on definitive rejection.
         }
         setState({ status: 'signed_out', reason });
-        await notifyTerminalWipe({
-          reason,
-          ...(contextBefore.instanceUrl ? { instanceUrl: contextBefore.instanceUrl } : {}),
-          ...(contextBefore.familyId ? { familyId: contextBefore.familyId } : {}),
-        });
+        await notifyTerminalWipe(event);
         return {
           status: 'terminal_rejected',
           reason,
@@ -368,10 +421,12 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
         if (freshResult.deferred) {
           // Storage is temporarily unavailable (e.g. locked before first unlock).
           // Leave loading cleanly without wiping so the app never hangs.
+          credentialsTemporarilyUnavailable = true;
           setState({ status: 'signed_out', reason: 'initial' });
           return currentState;
         }
         if (freshResult.cleanedUpLeftoverCredentials) {
+          credentialsTemporarilyUnavailable = false;
           setState({ status: 'signed_out', reason: 'fresh_install' });
           await notifyTerminalWipe({
             reason: 'fresh_install',
@@ -403,9 +458,12 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     if (read.status === 'temporarily_unavailable') {
       // Device locked before first unlock or temporary lock failure — do not wipe
       // credentials and do not hang in `loading`.
+      credentialsTemporarilyUnavailable = true;
       setState({ status: 'signed_out', reason: 'initial' });
       return currentState;
     }
+
+    credentialsTemporarilyUnavailable = false;
 
     if (read.status === 'empty') {
       setState({ status: 'signed_out', reason: 'initial' });
@@ -429,6 +487,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
 
   async function signOut(): Promise<void> {
     const context = currentInstanceContext();
+    credentialsTemporarilyUnavailable = false;
     let record: AuthCredentialRecord | null = null;
     try {
       const read = await bridge.readCredentials();
@@ -437,6 +496,18 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       }
     } catch {
       record = null;
+    }
+
+    const event: TerminalWipeEvent = {
+      reason: 'user_sign_out',
+      instanceUrl: record?.instanceUrl ?? context.instanceUrl ?? null,
+      familyId: record?.familyId ?? context.familyId ?? null,
+    };
+
+    try {
+      await notifyBeforeClearCredentials(event);
+    } catch {
+      // Best-effort marker write before deleting credentials.
     }
 
     // Always clear stored credentials & shared sign-in marker before network revoke
@@ -458,17 +529,17 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     }
 
     setState({ status: 'signed_out', reason: 'user_sign_out' });
-    await notifyTerminalWipe({
-      reason: 'user_sign_out',
-      instanceUrl: record?.instanceUrl ?? context.instanceUrl ?? null,
-      familyId: record?.familyId ?? context.familyId ?? null,
-    });
+    await notifyTerminalWipe(event);
   }
 
   async function setSignedInCredentials(
     record: AuthCredentialRecord,
     metadata: SignedInSessionMetadata = {},
   ): Promise<void> {
+    if (options.onBeforeSaveCredentials) {
+      await options.onBeforeSaveCredentials();
+    }
+    credentialsTemporarilyUnavailable = false;
     await bridge.saveCredentials(record);
     setState({
       status: 'signed_in',
@@ -511,17 +582,24 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     reason: Extract<TerminalWipeReason, 'auth_revoked' | 'refresh_rejected'>,
   ): Promise<void> {
     const context = currentInstanceContext();
+    credentialsTemporarilyUnavailable = false;
+    const event: TerminalWipeEvent = {
+      reason,
+      ...(context.instanceUrl ? { instanceUrl: context.instanceUrl } : {}),
+      ...(context.familyId ? { familyId: context.familyId } : {}),
+    };
+    try {
+      await notifyBeforeClearCredentials(event);
+    } catch {
+      // Best-effort marker write before clearing credentials.
+    }
     try {
       await bridge.clearCredentials();
     } catch {
       // Best-effort clear.
     }
     setState({ status: 'signed_out', reason });
-    await notifyTerminalWipe({
-      reason,
-      ...(context.instanceUrl ? { instanceUrl: context.instanceUrl } : {}),
-      ...(context.familyId ? { familyId: context.familyId } : {}),
-    });
+    await notifyTerminalWipe(event);
   }
 
   async function clearLocalCredentials(): Promise<void> {
@@ -540,6 +618,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       };
     },
     initialize,
+    isCredentialsTemporarilyUnavailable: () => credentialsTemporarilyUnavailable,
     getLastFreshInstallResult: () => lastFreshInstallResult,
     readStoredCredentials: () => bridge.readCredentials(),
     getSignInMarker: () => bridge.getSignInMarker(),

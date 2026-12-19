@@ -63,4 +63,15 @@ export interface StorageFilesystem {
   sizeBytes(targetPath: string): Promise<number>;
 }
 
+/**
+ * Small portable UTF-8 file store used for SQLite-free metadata files that must
+ * survive or outlive database wipes (such as the durable wipe-in-progress marker
+ * and pre-first-paint Appearance preference cache).
+ */
+export interface TextFileStore {
+  readText(filePath: string): Promise<string | null>;
+  writeText(filePath: string, content: string): Promise<void>;
+  deleteFile(filePath: string): Promise<void>;
+}
+
 export const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
