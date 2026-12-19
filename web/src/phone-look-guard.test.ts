@@ -146,9 +146,15 @@ export function scanCssForPhoneViolations(relPath: string, source: string): stri
  * mutates `dataset.surface` / `data-surface`.
  */
 export function scanTsForPhoneViolations(relPath: string, source: string): string[] {
+  // Skip full TypeScript AST parsing (including huge generated files such as
+  // api/schema.d.ts) when the file contains none of the tokens that can match.
+  if (!/(?:76[78]px|(?:499|500)px|coarse|data-surface|dataset)/i.test(source)) {
+    return [];
+  }
+
   const violations: string[] = [];
   const kind = relPath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const ast = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true, kind);
+  const ast = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, false, kind);
 
   const checkText = (node: ts.Node, text: string) => {
     if (relPath === ALLOWED_PHONE_QUERY_FILE) return;
