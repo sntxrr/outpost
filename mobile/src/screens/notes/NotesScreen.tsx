@@ -1,7 +1,13 @@
+import { Plus } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { useOptionalShell } from '@/navigation';
+import { useResponsiveLayout } from '@/layout';
+import {
+  useOptionalShell,
+  useShellHeaderSlot,
+  type ShellHeaderSlotConfig,
+} from '@/navigation';
 import { TwoPaneLayout } from '@/surfaces';
 import {
   syntheticNoteFolders,
@@ -20,9 +26,10 @@ import { ALL_FOLDERS_ID, NotesListPane } from './NotesListPane';
  * keyboard-attached Markdown formatting bar proof.
  */
 export function NotesScreen() {
+  const layout = useResponsiveLayout();
   const shell = useOptionalShell();
   const { theme } = useTheme();
-  const { colors, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
 
   const [notes, setNotes] = useState<readonly SyntheticNote[]>(() => [
     ...syntheticNotes,
@@ -177,6 +184,51 @@ export function NotesScreen() {
     );
   }, []);
 
+  const hasAttachedStrip = layout.paneCount === 1 && !detailOpen;
+
+  const headerSlot = useMemo<ShellHeaderSlotConfig>(
+    () => ({
+      rightActions: (
+        <Pressable
+          testID="notes-new-button"
+          onPress={handleCreateNote}
+          accessibilityRole="button"
+          accessibilityLabel="New note"
+          style={styles.headerNewButtonTarget}
+        >
+          {({ pressed }) => (
+            <View
+              style={[
+                styles.headerNewButtonPill,
+                {
+                  borderRadius: radii.xs,
+                  backgroundColor: pressed ? colors.accentHover : colors.accent,
+                },
+              ]}
+            >
+              <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
+              <Text style={[typography.caption, { color: colors.accentFg }]}>
+                New Note
+              </Text>
+            </View>
+          )}
+        </Pressable>
+      ),
+      hasAttachedStrip,
+    }),
+    [
+      colors.accent,
+      colors.accentFg,
+      colors.accentHover,
+      handleCreateNote,
+      hasAttachedStrip,
+      radii.xs,
+      typography.caption,
+    ],
+  );
+
+  const inShellHeader = useShellHeaderSlot('notes', headerSlot);
+
   const listPane = (
     <NotesListPane
       notes={visibleNotes}
@@ -185,6 +237,8 @@ export function NotesScreen() {
       folders={syntheticNoteFolders}
       activeFolderId={activeFolderId}
       selectedNoteId={selectedNote?.id ?? null}
+      isAttachedToHeader={hasAttachedStrip && inShellHeader}
+      showFallbackHeaderBar={!inShellHeader}
       onSelectFolder={handleSelectFolder}
       onSelectNote={handleSelectNote}
       onCreateNote={handleCreateNote}
@@ -220,6 +274,19 @@ export function NotesScreen() {
 }
 
 const styles = StyleSheet.create({
+  headerNewButtonTarget: {
+    minHeight: 44,
+    minWidth: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerNewButtonPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    height: 32,
+  },
   emptyDetail: {
     flex: 1,
     alignItems: 'center',

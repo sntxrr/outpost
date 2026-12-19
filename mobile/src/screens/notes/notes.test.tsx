@@ -1,10 +1,11 @@
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Keyboard } from 'react-native';
+import { Dimensions, Keyboard, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { AppShell } from '@/navigation';
 import { syntheticNoteFolders, syntheticNotes } from '@/synthetic';
-import { ThemeProvider, type SurfaceStyle } from '@/theme';
+import { getPaletteTokens, ThemeProvider, type SurfaceStyle } from '@/theme';
 
 import { FORMATTING_CONTROLS } from './FormattingBar';
 import { NotesScreen } from './NotesScreen';
@@ -43,7 +44,9 @@ async function renderNotes(viewport: ViewportConfig) {
         initialMode="light"
         initialSurface={surface}
       >
-        <NotesScreen />
+        <AppShell activeRoute="notes" onNavigate={jest.fn()}>
+          <NotesScreen />
+        </AppShell>
       </ThemeProvider>
     </SafeAreaProvider>,
   );
@@ -96,17 +99,48 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     expect(screen.queryByTestId('note-editor-pane')).toBeNull();
   });
 
-  it('creates a new synthetic draft note in the active folder', async () => {
+  it('creates a new synthetic draft note in the active folder from ShellHeader without a redundant sub-bar', async () => {
     await renderNotes({ width: 375, height: 667 });
 
+    // + New Note lives inside ShellHeader's right action slot with >=44pt touch target.
+    const rightActions = screen.getByTestId('shell-header-right-actions');
+    const newButton = within(rightActions).getByTestId('notes-new-button');
+    const newButtonStyle = StyleSheet.flatten(newButton.props.style);
+    expect(newButtonStyle.minHeight).toBeGreaterThanOrEqual(44);
+    expect(newButtonStyle.minWidth).toBeGreaterThanOrEqual(44);
+
+    // Redundant "All Notes" sub-bar is removed from NotesListPane.
+    expect(screen.queryByTestId('notes-list-header-bar')).toBeNull();
+
+    // Unified chrome band on phone list view: ShellHeader omits hairline, folder strip sits on bgChrome with tightened padding.
+    const lightGraphite = getPaletteTokens('graphite', 'light').colors;
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(0);
+    const folderBarStyle = StyleSheet.flatten(
+      screen.getByTestId('notes-folder-strip-bar').props.style,
+    );
+    expect(folderBarStyle.backgroundColor).toBe(lightGraphite.bgChrome);
+    expect(folderBarStyle.borderBottomWidth).toBe(1);
+    const folderScrollStyle = StyleSheet.flatten(
+      screen.getByTestId('notes-folder-strip').props.contentContainerStyle,
+    );
+    expect(folderScrollStyle.paddingTop).toBe(2);
+    expect(folderScrollStyle.paddingBottom).toBe(6);
+
     await fireEvent.press(screen.getByTestId('notes-folder-nfd_reference'));
-    await fireEvent.press(screen.getByTestId('notes-new-button'));
+    await fireEvent.press(newButton);
 
     expect(screen.getByTestId('note-editor-pane')).toBeTruthy();
     expect(screen.getByTestId('note-title-input').props.value).toBe(
       'Untitled Note',
     );
     expect(screen.getByTestId('note-body-input').props.value).toBe('');
+
+    // Opening single-pane detail editor restores ShellHeader bottom hairline.
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
   });
 
   it('renders two-pane layout on 1024x768 tablet and applies Markdown formatting via KeyboardStickyView bar', async () => {
@@ -119,9 +153,17 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
       surface: 'inset',
     });
 
-    // Both panes visible simultaneously on >= 800pt tablet.
+    // Both panes visible simultaneously on >= 800pt tablet; ShellHeader keeps its hairline and hosts + New Note beside Workbench.
     expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
     expect(screen.getByTestId('note-editor-pane')).toBeTruthy();
+    expect(screen.queryByTestId('notes-list-header-bar')).toBeNull();
+    expect(
+      within(screen.getByTestId('shell-header-right-actions')).getByTestId('notes-new-button'),
+    ).toBeTruthy();
+    expect(screen.getByTestId('shell-workbench-toggle')).toBeTruthy();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
     expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
 
     const bodyInput = screen.getByTestId('note-body-input');

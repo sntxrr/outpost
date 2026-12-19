@@ -1,11 +1,13 @@
 import { fireEvent, render, screen } from '@testing-library/react-native';
-import React from 'react';
-import { Dimensions, Platform, StyleSheet, Text } from 'react-native';
+import React, { useMemo } from 'react';
+import { Dimensions, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ThemeProvider } from '../theme';
 import { AppShell } from './AppShell';
 import { OUTPOST_APPS, resolveShellRouteFromPathname, type ShellRouteId } from './apps';
+import { ShellHeaderPicker } from './ShellHeaderPicker';
+import { useShellHeaderSlot, type ShellHeaderSlotConfig } from './ShellHeaderSlot';
 
 interface ViewportConfig {
   readonly width: number;
@@ -241,5 +243,239 @@ describe('Unified six-App AppShell navigator', () => {
     expect(resolveShellRouteFromPathname('/(tabs)/settings')).toBe('settings');
     expect(resolveShellRouteFromPathname('/unknown')).toBe('email');
     expect(resolveShellRouteFromPathname(null)).toBe('email');
+  });
+
+  it.each([
+    { label: 'upright narrow phone (320x568)', width: 320, height: 568, expectedHeight: 44 },
+    { label: 'upright phone (375x667)', width: 375, height: 667, expectedHeight: 44 },
+    { label: 'sideways phone (568x320)', width: 568, height: 320, expectedHeight: 44 },
+    { label: '600pt tablet (600x800)', width: 600, height: 800, expectedHeight: 52 },
+    { label: '768pt tablet (768x1024)', width: 768, height: 1024, expectedHeight: 52 },
+    { label: '1024pt tablet (1024x768)', width: 1024, height: 768, expectedHeight: 52 },
+  ])(
+    'uses $expectedHeight pt ShellHeader row height on $label with >=44pt touch targets',
+    async ({ width, height, expectedHeight }) => {
+      await renderShell(
+        { width, height, insets: { top: 47, right: 0, bottom: 34, left: 0 } },
+        { activeRoute: 'calendar' },
+      );
+
+      const headerRow = screen.getByTestId('shell-header-row');
+      expect(StyleSheet.flatten(headerRow.props.style).height).toBe(expectedHeight);
+
+      const settingsBtn = screen.getByTestId('shell-settings-button');
+      const settingsStyle = StyleSheet.flatten(settingsBtn.props.style);
+      expect(settingsStyle.height ?? settingsStyle.minHeight).toBeGreaterThanOrEqual(44);
+      expect(settingsStyle.width ?? settingsStyle.minWidth).toBeGreaterThanOrEqual(44);
+
+      const workbenchBtn = screen.queryByTestId('shell-workbench-toggle');
+      if (workbenchBtn) {
+        const wbStyle = StyleSheet.flatten(workbenchBtn.props.style);
+        expect(wbStyle.minHeight).toBeGreaterThanOrEqual(44);
+      }
+    },
+  );
+
+  it('supports screen-owned ShellHeader slots, hairline suppression, offlineIndicator preservation, and tab cleanup', async () => {
+    function SlotContributingScreen({
+      route,
+      label,
+      actionLabel,
+      hasAttachedStrip,
+    }: {
+      route: ShellRouteId;
+      label: string;
+      actionLabel: string;
+      hasAttachedStrip: boolean;
+    }) {
+      const slot = useMemo<ShellHeaderSlotConfig>(
+        () => ({
+          title: <Text testID={`custom-title-${route}`}>{label}</Text>,
+          rightActions: (
+            <Pressable
+              testID={`custom-action-${route}`}
+              accessibilityRole="button"
+              accessibilityLabel={actionLabel}
+              style={{ minHeight: 44, minWidth: 44 }}
+            >
+              <Text>{actionLabel}</Text>
+            </Pressable>
+          ),
+          hasAttachedStrip,
+        }),
+        [route, label, actionLabel, hasAttachedStrip],
+      );
+      useShellHeaderSlot(route, slot);
+      return <View testID={`screen-body-${route}`} />;
+    }
+
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    const renderWithRoute = (
+      activeRoute: ShellRouteId,
+      options: { offlineIndicator?: React.ReactNode; mountEmail?: boolean } = {},
+    ) => (
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell
+            activeRoute={activeRoute}
+            onNavigate={jest.fn()}
+            offlineIndicator={options.offlineIndicator}
+          >
+            {options.mountEmail !== false ? (
+              <SlotContributingScreen
+                route="email"
+                label="Inbox 9"
+                actionLabel="Compose"
+                hasAttachedStrip
+              />
+            ) : null}
+            <SlotContributingScreen
+              route="notes"
+              label="Notes Custom"
+              actionLabel="New Note"
+              hasAttachedStrip={false}
+            />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+
+    const view = await render(renderWithRoute('email'));
+
+    // Active Email route shows its custom title and right action, and omits header bottom hairline.
+    expect(screen.getByTestId('custom-title-email')).toBeTruthy();
+    expect(screen.getByTestId('custom-action-email')).toBeTruthy();
+    expect(screen.queryByTestId('shell-header-title')).toBeNull();
+    expect(screen.queryByTestId('custom-title-notes')).toBeNull();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(0);
+
+    // When an offlineIndicator sits below ShellHeader, keep the hairline divider and preserve the slot.
+    await view.rerender(
+      renderWithRoute('email', {
+        offlineIndicator: <Text testID="offline-banner">Offline</Text>,
+      }),
+    );
+    expect(screen.getByTestId('shell-offline-indicator-slot')).toBeTruthy();
+    expect(screen.getByTestId('offline-banner')).toBeTruthy();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
+
+    // Switching to Calendar (no registered slot) resets header to static title, no screen actions, hairline on.
+    await view.rerender(renderWithRoute('calendar'));
+    expect(screen.getByTestId('shell-header-title').props.children).toBe('Calendar');
+    expect(screen.queryByTestId('custom-title-email')).toBeNull();
+    expect(screen.queryByTestId('custom-action-email')).toBeNull();
+    expect(screen.queryByTestId('custom-action-notes')).toBeNull();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
+
+    // Switching to Notes shows Notes' slot with hairline preserved (hasAttachedStrip=false).
+    await view.rerender(renderWithRoute('notes'));
+    expect(screen.getByTestId('custom-title-notes')).toBeTruthy();
+    expect(screen.getByTestId('custom-action-notes')).toBeTruthy();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
+
+    // Unmounting Email cleans up its slot even when Email is active.
+    await view.rerender(renderWithRoute('email', { mountEmail: false }));
+    expect(screen.getByTestId('shell-header-title').props.children).toBe('Email');
+    expect(screen.queryByTestId('custom-action-email')).toBeNull();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
+  });
+
+  it('opens ShellHeaderPicker dropdown with >=44pt targets, selects an option, and closes cleanly', async () => {
+    function PickerHost() {
+      const [selected, setSelected] = React.useState<'inbox' | 'archive'>('inbox');
+      const slot = useMemo<ShellHeaderSlotConfig>(
+        () => ({
+          title: (
+            <ShellHeaderPicker
+              testID="demo-picker"
+              menuTitle="Mailboxes"
+              accessibilityPrefix="Mailbox"
+              selectedId={selected}
+              showTriggerCount
+              triggerCountTestID="demo-picker-count"
+              options={[
+                { id: 'inbox', label: 'Inbox', count: 9, testID: 'demo-opt-inbox' },
+                { id: 'archive', label: 'Archive', count: 2, testID: 'demo-opt-archive' },
+              ]}
+              onSelect={setSelected}
+            />
+          ),
+        }),
+        [selected],
+      );
+      useShellHeaderSlot('email', slot);
+      return <Text testID="demo-selected">{selected}</Text>;
+    }
+
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 375,
+      height: 667,
+      scale: 2,
+      fontScale: 1,
+    });
+
+    await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 375, height: 667 },
+          insets: { top: 47, right: 0, bottom: 34, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <PickerHost />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const trigger = screen.getByTestId('demo-picker');
+    expect(trigger.props.accessibilityRole).toBe('button');
+    expect(trigger.props.accessibilityState).toEqual({ expanded: false });
+    expect(StyleSheet.flatten(trigger.props.style).minHeight).toBeGreaterThanOrEqual(44);
+    expect(screen.getByTestId('demo-picker-count').props.children).toBe(9);
+    expect(screen.queryByTestId('demo-picker-menu')).toBeNull();
+
+    // Open menu -> options appear with >=44pt touch targets.
+    await fireEvent.press(trigger);
+    expect(screen.getByTestId('demo-picker-menu')).toBeTruthy();
+    const archiveOption = screen.getByTestId('demo-opt-archive');
+    expect(StyleSheet.flatten(archiveOption.props.style).minHeight).toBeGreaterThanOrEqual(44);
+    expect(screen.getByTestId('demo-opt-inbox').props.accessibilityState).toEqual({
+      selected: true,
+    });
+
+    // Select Archive -> updates trigger label/count and closes menu.
+    await fireEvent.press(archiveOption);
+    expect(screen.queryByTestId('demo-picker-menu')).toBeNull();
+    expect(screen.getByTestId('demo-selected').props.children).toBe('archive');
+    expect(screen.getByTestId('demo-picker-count').props.children).toBe(2);
+
+    // Reopen and dismiss via backdrop.
+    await fireEvent.press(screen.getByTestId('demo-picker'));
+    expect(screen.getByTestId('demo-picker-menu')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('demo-picker-backdrop'));
+    expect(screen.queryByTestId('demo-picker-menu')).toBeNull();
   });
 });

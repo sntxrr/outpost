@@ -3,7 +3,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { useResponsiveLayout } from '@/layout';
-import { useOptionalShell } from '@/navigation';
+import {
+  ShellHeaderPicker,
+  useOptionalShell,
+  useShellHeaderSlot,
+  type ShellHeaderPickerOption,
+  type ShellHeaderSlotConfig,
+} from '@/navigation';
 import { SurfaceSection, TwoPaneLayout } from '@/surfaces';
 import {
   syntheticTaskColumns,
@@ -197,6 +203,50 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     );
   }, []);
 
+  const handleSelectListFilter = useCallback((nextListId: string) => {
+    setListFilter(nextListId);
+    setDetailOpen(false);
+  }, []);
+
+  const listPickerOptions = useMemo<readonly ShellHeaderPickerOption[]>(
+    () => [
+      {
+        id: 'all',
+        label: 'All Tasks',
+        count: listCounts.all ?? 0,
+        testID: 'tasks-list-filter-all',
+      },
+      ...syntheticTaskLists.map((list) => ({
+        id: list.id,
+        label: list.name,
+        count: listCounts[list.id] ?? 0,
+        testID: `tasks-list-filter-${list.id}`,
+      })),
+    ],
+    [listCounts],
+  );
+
+  const headerSlot = useMemo<ShellHeaderSlotConfig>(
+    () => ({
+      title: (
+        <ShellHeaderPicker
+          testID="tasks-list-picker"
+          menuTitle="Lists"
+          accessibilityPrefix="Task list"
+          selectedId={listFilter}
+          options={listPickerOptions}
+          showTriggerCount
+          triggerCountTestID="tasks-list-picker-count"
+          onSelect={handleSelectListFilter}
+        />
+      ),
+      hasAttachedStrip: true,
+    }),
+    [handleSelectListFilter, listFilter, listPickerOptions],
+  );
+
+  const inShellHeader = useShellHeaderSlot('tasks', headerSlot);
+
   const handleSelectTask = useCallback((taskId: string) => {
     setSelectedTaskId(taskId);
     setDetailOpen(true);
@@ -303,7 +353,9 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
         statusFilter={statusFilter}
         viewMode={activeViewMode}
         canShowBoard={layout.canShowTasksBoard}
-        onSelectListFilter={setListFilter}
+        hideListChips={inShellHeader}
+        isAttachedToHeader={inShellHeader}
+        onSelectListFilter={handleSelectListFilter}
         onSelectStatusFilter={setStatusFilter}
         onSelectViewMode={setRequestedViewMode}
       />
