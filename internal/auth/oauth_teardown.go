@@ -6,14 +6,36 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
 
-// AuditActionOAuthFamilyRevoked is written whenever an OAuth token family is
-// revoked outside direct OAuth Bearer logout ("auth.logout") and refresh-token
-// reuse detection ("auth.oauth_refresh_reused").
-const AuditActionOAuthFamilyRevoked = "auth.oauth_family_revoked"
+// Unified OAuth family teardown scope:
+//   - Covers all credential-ending paths for mobile and non-MCP ("api") OAuth
+//     families: POST /api/v1/oauth/revoke, POST /api/v1/auth/logout, remote
+//     device sign-out (RevokeOAuthFamily), password change with
+//     revoke_other_sessions=true, password/TOTP reset link redemption, offline
+//     break-glass CLI recovery, Admin suspension, Admin User deletion (invoked
+//     explicitly before q.DeleteAccount), auth-code replay, refresh-token reuse,
+//     and browser session revocation cleanup.
+//   - MCP opt-out (DisableUserMCP), individual MCP connection revocation, and
+//     password change's separate revoke_mcp_connections toggle keep their own
+//     MCP-specific teardown (DeleteUserMCPOAuthFamilies + MCP audit/disconnect).
+//   - Daily expiry pruning (PruneExpiredAuthState -> DeleteExpiredOAuthFamilies)
+//     silently removes expired desktop and MCP families (no audit or Push Relay
+//     hook) and never touches outpost-mobile offline_access families because
+//     mobile families store NULL idle/absolute expiry timestamps.
+
+const (
+	// AuditActionOAuthFamilyRevoked is written whenever an OAuth token family is
+	// revoked outside direct OAuth Bearer logout ("auth.logout") and refresh-token
+	// reuse detection ("auth.oauth_refresh_reused").
+	AuditActionOAuthFamilyRevoked = "auth.oauth_family_revoked"
+	auditActionOAuthLogout        = "auth.logout"
+	auditActionOAuthRefreshReused = "auth.oauth_refresh_reused"
+)
 
 // OAuthTeardownReason identifies why an OAuth token family was torn down.
 // Values are non-secret machine codes written into audit metadata and passed
@@ -54,7 +76,17 @@ type RevokedOAuthFamily struct {
 //
 // OnOAuthFamiliesTeardownTx runs inside the revoking write transaction after
 // family rows are deleted and audited, receiving only non-secret identifiers.
-// OnOAuthFamilyRevoked runs post-commit outside the transaction.
+//
+// OnOAuthFamilyRevoked runs post-commit synchronously on the revoking request
+// goroutine outside the transaction; implementations MUST return quickly and
+// never block on network I/O (e.g., wake or signal an asynchronous worker).
+//
+// Note: Offline break-glass CLI commands (ResetAdminPasswordOffline and
+// DisableAdminTOTPOffline) execute directly against SQLite without a live
+// auth.Service and therefore do NOT invoke runtime hooks. Wave 2 Push Relay
+// device-registration tables should cascade-delete on oauth_families(id) (and/or
+// reconcile against oauth_families on startup) so offline break-glass never
+// leaves orphaned registrations behind.
 type OAuthPushRelayHook interface {
 	OnOAuthFamiliesTeardownTx(ctx context.Context, q *sqlcgen.Queries, revoked []RevokedOAuthFamily) error
 	OnOAuthFamilyRevoked(revoked RevokedOAuthFamily)
@@ -85,14 +117,35 @@ type oauthTeardownParams struct {
 func oauthTeardownAuditAction(reason OAuthTeardownReason) string {
 	switch reason {
 	case OAuthTeardownReasonLogout:
-		action := "auth.logout"
-		return action
+		return auditActionOAuthLogout
 	case OAuthTeardownReasonRefreshReused:
-		action := "auth.oauth_refresh_reused"
-		return action
+		return auditActionOAuthRefreshReused
 	default:
 		return AuditActionOAuthFamilyRevoked
 	}
+}
+
+func mapTeardownRows[T any](rows []T, conv func(T) oauthFamilyTeardownRow) []oauthFamilyTeardownRow {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]oauthFamilyTeardownRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, conv(r))
+	}
+	return out
+}
+
+func isValidOAuthFamilyID(raw string) bool {
+	if !strings.HasPrefix(raw, "oaf_") {
+		return false
+	}
+	uuidStr := raw[len("oaf_"):]
+	if len(uuidStr) != 36 {
+		return false
+	}
+	u, err := uuid.Parse(uuidStr)
+	return err == nil && u.String() == uuidStr && u.Version() == 7
 }
 
 func teardownOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, rows []oauthFamilyTeardownRow, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
@@ -194,17 +247,15 @@ func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, use
 	if err != nil {
 		return nil, err
 	}
-	converted := make([]oauthFamilyTeardownRow, 0, len(rows))
-	for _, r := range rows {
-		converted = append(converted, oauthFamilyTeardownRow{
+	return teardownOAuthFamiliesTx(ctx, q, mapTeardownRows(rows, func(r sqlcgen.DeleteOAuthFamiliesForSessionRow) oauthFamilyTeardownRow {
+		return oauthFamilyTeardownRow{
 			ID:             r.ID,
 			ClientID:       r.ClientID,
 			UserID:         r.UserID,
 			Purpose:        r.Purpose,
 			DevicePlatform: r.DevicePlatform,
-		})
-	}
-	return teardownOAuthFamiliesTx(ctx, q, converted, params)
+		}
+	}), params)
 }
 
 func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Queries, userID, keepSessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
@@ -215,17 +266,15 @@ func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Quer
 	if err != nil {
 		return nil, err
 	}
-	converted := make([]oauthFamilyTeardownRow, 0, len(rows))
-	for _, r := range rows {
-		converted = append(converted, oauthFamilyTeardownRow{
+	return teardownOAuthFamiliesTx(ctx, q, mapTeardownRows(rows, func(r sqlcgen.DeleteOtherOAuthFamiliesForUserRow) oauthFamilyTeardownRow {
+		return oauthFamilyTeardownRow{
 			ID:             r.ID,
 			ClientID:       r.ClientID,
 			UserID:         r.UserID,
 			Purpose:        r.Purpose,
 			DevicePlatform: r.DevicePlatform,
-		})
-	}
-	return teardownOAuthFamiliesTx(ctx, q, converted, params)
+		}
+	}), params)
 }
 
 func teardownAllAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Queries, userID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
@@ -233,17 +282,15 @@ func teardownAllAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Querie
 	if err != nil {
 		return nil, err
 	}
-	converted := make([]oauthFamilyTeardownRow, 0, len(rows))
-	for _, r := range rows {
-		converted = append(converted, oauthFamilyTeardownRow{
+	return teardownOAuthFamiliesTx(ctx, q, mapTeardownRows(rows, func(r sqlcgen.DeleteAPIOAuthFamiliesForUserRow) oauthFamilyTeardownRow {
+		return oauthFamilyTeardownRow{
 			ID:             r.ID,
 			ClientID:       r.ClientID,
 			UserID:         r.UserID,
 			Purpose:        r.Purpose,
 			DevicePlatform: r.DevicePlatform,
-		})
-	}
-	return teardownOAuthFamiliesTx(ctx, q, converted, params)
+		}
+	}), params)
 }
 
 func (s *Service) pushRelayHook() OAuthPushRelayHook {
@@ -286,10 +333,10 @@ func (s *Service) finishOAuthFamilyTeardown(revoked []RevokedOAuthFamily) {
 
 // RevokeOAuthFamily revokes a non-MCP ("api") OAuth token family belonging to
 // userID through unified teardown (used by remote sign-out on
-// DELETE /api/v1/me/devices/{id}). Unknown, MCP, or cross-User family IDs
-// return ErrNotFound.
+// DELETE /api/v1/me/devices/{id}). Unknown, malformed, MCP, or cross-User
+// family IDs return ErrNotFound.
 func (s *Service) RevokeOAuthFamily(ctx context.Context, userID, workspaceID, familyID, clientIP string) error {
-	if !strings.HasPrefix(familyID, "oaf_") || len(familyID) <= len("oaf_") {
+	if !isValidOAuthFamilyID(familyID) {
 		return ErrNotFound
 	}
 	nowStr := db.FormatTime(s.clock.Now())

@@ -153,6 +153,9 @@ WHERE (
 AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE family_id = oauth_families.id AND kind = 'access')
 `
 
+// Daily expiry pruning silently deletes expired desktop and MCP OAuth families
+// (without audit logs or Push Relay hooks). Mobile offline_access families store
+// NULL idle/absolute expiry columns and are never pruned here.
 func (q *Queries) DeleteExpiredOAuthFamilies(ctx context.Context, now string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteExpiredOAuthFamilies, now)
 	if err != nil {

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/clock"
@@ -330,9 +332,14 @@ func TestRevokeOAuthFamilyOwnershipAuditAndPushRelayHook(t *testing.T) {
 		t.Fatalf("repeat RevokeOAuthFamily wrote duplicate audit entry")
 	}
 
-	// MCP families (purpose='mcp') must NOT be revocable via RevokeOAuthFamily.
+	// MCP families (purpose='mcp') must NOT be revocable via RevokeOAuthFamily,
+	// even when carrying a valid oaf_<uuidv7> ID.
 	nowStr := db.FormatTime(f.clk.Now().UTC())
-	const mcpFamilyID = "oaf_mcp_isolated_1"
+	mcpUUID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("uuid.NewV7: %v", err)
+	}
+	mcpFamilyID := "oaf_" + mcpUUID.String()
 	if err := f.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
 		if _, err := q.UpsertMCPOAuthClient(ctx, sqlcgen.UpsertMCPOAuthClientParams{
 			ID:               "https://claude.ai/oauth/client.json",

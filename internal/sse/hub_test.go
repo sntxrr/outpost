@@ -749,11 +749,16 @@ func TestSSEDisconnectOAuthFamilyEmitsAuthRevokedWhileShutdownClosesQuietly(t *t
 	}
 	defer respB.Body.Close()
 
-	waitUntil(t, func() bool { return hub.WorkspaceConnections("ws_1") == 2 }, "two OAuth family streams")
+	// Both GET responses only return after register(sub) and flushing 200 OK.
+	if got := hub.WorkspaceConnections("ws_1"); got != 2 {
+		t.Fatalf("WorkspaceConnections = %d, want 2", got)
+	}
 
-	// Revoking family A emits auth.revoked and closes only A.
+	// Revoking family A synchronously unregisters A, emits auth.revoked, and closes only A.
 	hub.DisconnectToken("oaf_mobile_a")
-	waitUntil(t, func() bool { return hub.WorkspaceConnections("ws_1") == 1 }, "only family B stays open")
+	if got := hub.WorkspaceConnections("ws_1"); got != 1 {
+		t.Fatalf("WorkspaceConnections after DisconnectToken = %d, want 1", got)
+	}
 
 	rA := bufio.NewReader(respA.Body)
 	fA, err := readNextFrame(t, rA)
@@ -776,5 +781,49 @@ func TestSSEDisconnectOAuthFamilyEmitsAuthRevokedWhileShutdownClosesQuietly(t *t
 	}
 	if strings.Contains(string(bodyB), sse.EventAuthRevoked) {
 		t.Fatalf("Shutdown emitted unexpected auth.revoked on family B: %q", string(bodyB))
+	}
+}
+
+func TestSSEDisconnectTokenDuringReplayAbortsReplayAndEmitsAuthRevoked(t *testing.T) {
+	t.Parallel()
+
+	replay := disconnectReplay{started: make(chan struct{})}
+	hub, srv := newTestSSEServer(t, sse.HubOptions{Replayer: replay}, func(_ *http.Request) *authctx.Principal {
+		return &authctx.Principal{
+			WorkspaceID:   "ws_1",
+			TokenID:       "tok_1",
+			OAuthFamilyID: "oaf_replay_revoke",
+		}
+	})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", "0")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+
+	select {
+	case <-replay.started:
+	case <-t.Context().Done():
+		t.Fatal("replay did not start")
+	}
+
+	hub.DisconnectToken("oaf_replay_revoke")
+
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body after DisconnectToken during replay: %v", err)
+	}
+	body := string(raw)
+	if strings.Contains(body, "itm_replay") {
+		t.Fatalf("revoked stream leaked replayed item: %q", body)
+	}
+	want := "event: " + sse.EventAuthRevoked + "\ndata: {\"reason\":\"token_revoked\"}\n\n"
+	if body != want {
+		t.Fatalf("body = %q, want %q", body, want)
 	}
 }

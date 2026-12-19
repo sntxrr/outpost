@@ -352,11 +352,16 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := writeEvent(nil); err != nil {
+		if errors.Is(err, context.Canceled) {
+			emitRevokedIfNeeded()
+		}
 		return
 	}
 
 	if alreadyExpired {
-		_ = writeEvent(formatEvent("", EventAuthExpired, AuthExpiredEvent{Reason: "token_expired"}))
+		if err := writeEvent(formatEvent("", EventAuthExpired, AuthExpiredEvent{Reason: "token_expired"})); errors.Is(err, context.Canceled) {
+			emitRevokedIfNeeded()
+		}
 		return
 	}
 
@@ -375,6 +380,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Reason:    "invalid_last_event_id",
 				LatestSeq: latestSeq,
 			})); err != nil {
+				if errors.Is(err, context.Canceled) {
+					emitRevokedIfNeeded()
+				}
 				return
 			}
 		} else if h.replayer != nil {
@@ -382,6 +390,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				if streamCtx.Err() == nil {
 					h.logger.ErrorContext(r.Context(), "sse replay failed", "workspace_id", principal.WorkspaceID, "error", err)
+				} else {
+					emitRevokedIfNeeded()
 				}
 				return
 			}
@@ -390,11 +400,17 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Reason:    replay.ResyncReason,
 					LatestSeq: replay.LatestSeq,
 				})); err != nil {
+					if errors.Is(err, context.Canceled) {
+						emitRevokedIfNeeded()
+					}
 					return
 				}
 			} else {
 				for _, ch := range replay.Items {
 					if err := writeEvent(formatItemChanged(ch)); err != nil {
+						if errors.Is(err, context.Canceled) {
+							emitRevokedIfNeeded()
+						}
 						return
 					}
 					if ch.Seq > replayedUpToSeq {
@@ -529,7 +545,7 @@ func (h *Hub) DisconnectWorkspace(workspaceID string) {
 	h.mu.Unlock()
 
 	for _, sub := range toDisconnect {
-		sub.revoke()
+		sub.disconnect()
 	}
 	h.notifyPresence(emptied...)
 }

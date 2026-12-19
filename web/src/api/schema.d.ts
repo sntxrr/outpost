@@ -2357,7 +2357,7 @@ export interface paths {
         };
         /**
          * Stream live Workspace events via Server-Sent Events
-         * @description Authenticated per-User thin-signal SSE stream emitting item.changed (with monotonic seq as SSE id), job.updated, sync.status, preview.ready, auth.expired, resync.required, and mail.counts_updated events plus ': ping' keepalives every 25s.
+         * @description Authenticated per-User thin-signal SSE stream emitting item.changed (with monotonic seq as SSE id), job.updated, sync.status, preview.ready, auth.expired, auth.revoked, resync.required, and mail.counts_updated events plus ': ping' keepalives every 25s.
          */
         get: operations["streamEvents"];
         put?: never;
@@ -12490,7 +12490,7 @@ export interface components {
         };
         /**
          * SSEEventEnvelope
-         * @description Union of JSON event data payloads emitted on GET /api/v1/events (event: item.changed, job.updated, sync.status, preview.ready, auth.expired, resync.required, mail.counts_updated).
+         * @description Union of JSON event data payloads emitted on GET /api/v1/events (event: item.changed, job.updated, sync.status, preview.ready, auth.expired, auth.revoked, resync.required, mail.counts_updated).
          */
         SSEEventEnvelope: components["schemas"]["SSEItemChangedEvent"] | components["schemas"]["SSEJobUpdatedEvent"] | components["schemas"]["SSESyncStatusEvent"] | components["schemas"]["SSEPreviewReadyEvent"] | components["schemas"]["SSEAuthExpiredEvent"] | components["schemas"]["SSEResyncRequiredEvent"] | components["schemas"]["SSEMailCountsUpdatedEvent"];
         SSEItemChangedEvent: {

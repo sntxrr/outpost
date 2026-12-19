@@ -17856,7 +17856,7 @@
         "type": "object"
       },
       "SSEEventEnvelope": {
-        "description": "Union of JSON event data payloads emitted on GET /api/v1/events (event: item.changed, job.updated, sync.status, preview.ready, auth.expired, resync.required, mail.counts_updated).",
+        "description": "Union of JSON event data payloads emitted on GET /api/v1/events (event: item.changed, job.updated, sync.status, preview.ready, auth.expired, auth.revoked, resync.required, mail.counts_updated).",
         "oneOf": [
           {
             "$ref": "#/components/schemas/SSEItemChangedEvent"
@@ -43413,7 +43413,7 @@
     },
     "/api/v1/events": {
       "get": {
-        "description": "Authenticated per-User thin-signal SSE stream emitting item.changed (with monotonic seq as SSE id), job.updated, sync.status, preview.ready, auth.expired, resync.required, and mail.counts_updated events plus ': ping' keepalives every 25s.",
+        "description": "Authenticated per-User thin-signal SSE stream emitting item.changed (with monotonic seq as SSE id), job.updated, sync.status, preview.ready, auth.expired, auth.revoked, resync.required, and mail.counts_updated events plus ': ping' keepalives every 25s.",
         "operationId": "streamEvents",
         "parameters": [
           {

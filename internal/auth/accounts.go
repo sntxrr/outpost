@@ -352,12 +352,14 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 			if err := q.InvalidateUserShareUnlocks(ctx, user.ID); err != nil {
 				return err
 			}
+			// Omit the Admin's ClientIP from the User's workspace-scoped
+			// auth.oauth_family_revoked entries so User Security Activity never
+			// exposes an Admin's IP (admin.user_suspended retains clientIP).
 			revokedAPI, revokedMCP, err = revokeAccountCredentials(ctx, q, user.ID, user.WorkspaceID, now, oauthTeardownParams{
 				WorkspaceID: user.WorkspaceID,
 				ActorType:   "user",
 				ActorID:     p.UserID,
 				Reason:      OAuthTeardownReasonUserSuspended,
-				ClientIP:    clientIP,
 				NowStr:      now,
 				TxHook:      s.pushRelayTxHook(),
 			})
@@ -432,13 +434,13 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 		nowStr := db.FormatTime(s.clock.Now())
 		// Tear down OAuth families explicitly BEFORE q.DeleteAccount so audit
 		// entries, Wave 2 Push Relay hooks, and post-commit SSE disconnects
-		// run instead of silent ON DELETE CASCADE.
+		// run instead of silent ON DELETE CASCADE. Omit the Admin's ClientIP
+		// from workspace-scoped auth entries (admin.user_deleted retains it).
 		revokedAPI, err = teardownAllAPIOAuthFamiliesForUserTx(ctx, q, userID, oauthTeardownParams{
 			WorkspaceID: workspaceID,
 			ActorType:   "user",
 			ActorID:     p.UserID,
 			Reason:      OAuthTeardownReasonUserDeleted,
-			ClientIP:    clientIP,
 			NowStr:      nowStr,
 			TxHook:      s.pushRelayTxHook(),
 		})

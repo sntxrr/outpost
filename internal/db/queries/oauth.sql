@@ -122,6 +122,9 @@ DELETE FROM oauth_auth_codes WHERE expires_at <= ?;
 -- name: DeleteExpiredOAuthAccess :execrows
 DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?;
 
+-- Daily expiry pruning silently deletes expired desktop and MCP OAuth families
+-- (without audit logs or Push Relay hooks). Mobile offline_access families store
+-- NULL idle/absolute expiry columns and are never pruned here.
 -- name: DeleteExpiredOAuthFamilies :execrows
 DELETE FROM oauth_families
 WHERE (

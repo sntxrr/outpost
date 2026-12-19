@@ -66,6 +66,9 @@ func recoverAdminOffline(ctx context.Context, store *db.Store, clk clock.Clock, 
 			reason = OAuthTeardownReasonBreakGlassTOTPDisable
 			action = "cli.break_glass_disable_totp"
 		}
+		// Offline CLI recovery executes without a live auth.Service, so runtime
+		// post-commit SSE/Push Relay hooks are not invoked here (see
+		// OAuthPushRelayHook for Wave 2 cascade/startup reconciliation).
 		if _, _, err := applyAccountRecovery(ctx, q, userRecordFromByIdentifierRow(row), kind, hash, now, oauthTeardownParams{
 			WorkspaceID: row.WorkspaceID,
 			ActorType:   "cli",
