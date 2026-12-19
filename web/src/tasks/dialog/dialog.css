@@ -126,7 +126,7 @@
   }
 
   /* ------------------------------------------------------------ Task dialog */
-  .task-dialog {
+  :root:not([data-surface="phone"]) .task-dialog {
     /* Fixed size so stepping between tasks never jumps under the pointer. */
     margin: auto;
     padding: 0;
@@ -142,11 +142,16 @@
     box-shadow: var(--overlay-shadow);
   }
 
+  .task-dialog {
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
   .task-dialog:modal {
     overscroll-behavior: contain;
   }
 
-  .task-dialog::backdrop {
+  :root:not([data-surface="phone"]) .task-dialog::backdrop {
     background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
@@ -160,8 +165,11 @@
   }
 
   .task-dialog-header {
-    display: flex;
     flex: none;
+  }
+
+  :root:not([data-surface="phone"]) .task-dialog-header {
+    display: flex;
     align-items: center;
     gap: 0.5rem;
     padding: 0.4rem 0.5rem 0.4rem 1rem;
@@ -466,39 +474,11 @@
   }
 
   /* ------------------------------------------------------------ Follow detach dialog */
-  .task-follow-detach-dialog {
-    margin: auto;
-    padding: 1.25rem;
-    inline-size: min(26rem, calc(100vw - 2rem));
-    max-inline-size: calc(100vw - 2rem);
-    border-radius: var(--overlay-radius, 0.75rem);
-    border: 1px solid var(--overlay-border);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    box-shadow: var(--overlay-shadow);
-  }
-
-  .task-follow-detach-dialog[open] {
+  .task-follow-detach-body {
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
-  }
-
-  .task-follow-detach-dialog:modal {
-    overscroll-behavior: contain;
-  }
-
-  .task-follow-detach-dialog::backdrop {
-    background: var(--overlay-scrim);
-    overflow: hidden;
-    overscroll-behavior: contain;
-  }
-
-  .task-follow-detach-title {
-    margin: 0;
-    font-size: 1rem;
-    font-weight: 600;
-    line-height: 1.35;
+    padding: 0.75rem 1.25rem 1.25rem;
   }
 
   .task-follow-detach-message {
@@ -537,7 +517,7 @@
     text-decoration: underline;
   }
 
-  .task-snooze-dialog {
+  :root:not([data-surface="phone"]) .task-snooze-dialog {
     margin: auto;
     padding: 0;
     inline-size: min(19.5rem, calc(100vw - 2rem));
@@ -550,8 +530,19 @@
     overflow: hidden;
   }
 
-  .task-snooze-dialog::backdrop {
+  .task-snooze-dialog {
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
+  .task-snooze-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  :root:not([data-surface="phone"]) .task-snooze-dialog::backdrop {
     background: var(--overlay-scrim);
+    overflow: hidden;
+    overscroll-behavior: contain;
   }
 
   .task-snooze-dialog-inner {
@@ -720,40 +711,124 @@
     gap: 0.35rem;
   }
 
-  /* ------------------------------------------------------------ Dialog responsive, forced-colors & motion overrides */
-  @media (width < 768px) {
-    .task-dialog {
-      margin: 0;
-      inset: 0;
-      inline-size: 100dvw;
-      max-inline-size: 100dvw;
-      block-size: 100dvh;
-      max-block-size: 100dvh;
-      border-radius: 0;
-      border: 0;
-      box-shadow: none;
-    }
+  /* ------------------------------------------------------------ Phone Task page & bottom sheets (#1059) */
+  .task-dialog-phone-heading {
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.05rem;
+  }
 
-    .task-dialog-columns {
-      grid-template-columns: minmax(0, 1fr);
-      overflow-y: auto;
-      overscroll-behavior: contain;
-    }
+  .task-dialog-phone-title {
+    margin: 0;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+    font-weight: 600;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
-    .task-dialog-main,
-    .task-dialog-fields {
-      overflow-y: visible;
-    }
+  .task-dialog-phone-sub {
+    font-size: var(--phone-row-secondary-size);
+    line-height: 1.25;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
-    .task-dialog-fields {
-      border-inline-start: 0;
-      border-block-start: 1px solid var(--border-hairline);
-    }
+  .task-dialog-phone-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    flex-shrink: 0;
+  }
+
+  .task-dialog-phone-primary {
+    min-block-size: 2.25rem;
+    padding-inline: 0.75rem;
+  }
+
+  .task-dialog-phone-parent-bar {
+    display: flex;
+    align-items: center;
+    padding: 0.35rem var(--phone-gutter);
+    border-block-end: 1px solid var(--border-hairline);
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .task-dialog-columns {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .task-dialog-main,
+  :root[data-surface="phone"] .task-dialog-fields {
+    overflow-y: visible;
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .task-dialog-fields {
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .task-dialog-footer {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(0.75rem, env(safe-area-inset-bottom));
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .tasks-delete-column-form,
+  :root[data-surface="phone"] .tasks-nest-dialog,
+  :root[data-surface="phone"] .tasks-tag-dialog-form,
+  :root[data-surface="phone"] .task-follow-detach-body {
+    min-inline-size: 0;
+    padding: 0.75rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] .tasks-nest-option {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0.5rem;
+    font-size: var(--phone-row-title-size);
+  }
+
+  :root[data-surface="phone"] .task-snooze-dialog-inner {
+    min-block-size: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .task-snooze-dialog-header {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .task-snooze-presets {
+    padding: 0.25rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] .task-snooze-option {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0.5rem;
+    font-size: var(--phone-row-title-size);
+  }
+
+  :root[data-surface="phone"] .task-snooze-custom {
+    padding: 0.75rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
   }
 
   @media (forced-colors: active) {
     .task-dialog[open] {
       border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .task-dialog[open] {
+      border: 0;
     }
   }
 

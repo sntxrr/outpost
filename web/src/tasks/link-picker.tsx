@@ -11,7 +11,7 @@ import {
   SquareCheckBig,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
 import type { Item as DriveItem } from '../drive/listing';
 import {
@@ -20,6 +20,7 @@ import {
   subscribeDateTimePreferences,
   type DateTimePrefsInput,
 } from '../lib/date-time';
+import { PHONE_OVERLAY_CLASSES } from '../lib/overlay-history';
 import { useRecentItems } from '../shell/recent-items';
 import { searchWorkspaceLinks } from './api/links';
 import type { TaskLink, TaskLinkKind } from './api/types';
@@ -34,6 +35,7 @@ import {
   type LinkCandidateGroup,
   type LinkKindFilter,
 } from './link-candidates';
+import { usePhoneNativeSheet } from './use-phone-native-sheet';
 import './link-picker.css';
 
 export {
@@ -277,6 +279,19 @@ function TaskLinkPicker({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const driveDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [driveDialogEl, setDriveDialogEl] = useState<HTMLDialogElement | null>(null);
+  const pressedOutsideDriveRef = useRef(false);
+
+  const setDriveDialogNode = useCallback((node: HTMLDialogElement | null) => {
+    driveDialogRef.current = node;
+    setDriveDialogEl(node);
+  }, []);
+
+  const { isPhone, canBackdropDismiss: canDriveBackdropDismiss } = usePhoneNativeSheet({
+    open: driveOpen,
+    dialogEl: driveDialogEl,
+    onClose: () => setDriveOpen(false),
+  });
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -616,8 +631,9 @@ function TaskLinkPicker({
       </div>
 
       <dialog
-        ref={driveDialogRef}
-        className="task-link-drive-dialog"
+        ref={setDriveDialogNode}
+        className={`task-link-drive-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
+        data-phone-form={isPhone ? 'sheet' : undefined}
         data-testid="task-link-drive-dialog"
         aria-labelledby={driveHeadingID}
         onKeyDown={(event) => event.stopPropagation()}
@@ -630,9 +646,32 @@ function TaskLinkPicker({
           event.stopPropagation();
           if (driveOpen) setDriveOpen(false);
         }}
+        onPointerDown={(event) => {
+          if (!canDriveBackdropDismiss || event.target !== event.currentTarget) {
+            pressedOutsideDriveRef.current = false;
+            return;
+          }
+          const r = event.currentTarget.getBoundingClientRect();
+          pressedOutsideDriveRef.current =
+            event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
+        }}
+        onPointerUp={(event) => {
+          const wasOutside = pressedOutsideDriveRef.current;
+          pressedOutsideDriveRef.current = false;
+          if (!canDriveBackdropDismiss || !wasOutside || event.target !== event.currentTarget) return;
+          const r = event.currentTarget.getBoundingClientRect();
+          if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+            setDriveOpen(false);
+          }
+        }}
       >
         {driveOpen && (
           <>
+            <div
+              className={PHONE_OVERLAY_CLASSES.handle}
+              aria-hidden="true"
+              data-testid="task-link-drive-dialog-handle"
+            />
             <div className="task-link-drive-dialog-head">
               <h2 id={driveHeadingID}>Browse Drive</h2>
               <button

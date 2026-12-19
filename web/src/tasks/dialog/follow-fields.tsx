@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useId, useRef, type ReactNode } from 'react';
+import { Dialog } from '../../components/ui/dialog';
 import type { TaskFollow } from '../api/types';
 import { FOLLOW_DIALOG_LEAD_OPTIONS, followDetachPrompt, formatFollowLead } from '../follow';
 import './dialog.css';
@@ -60,64 +61,41 @@ export function FollowDetachConfirmDialog({
   onCancel: () => void;
   onProceed: () => void;
 }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const titleID = useId();
-  const bodyID = useId();
   const prompt = followDetachPrompt(follow);
   const targetKindWord = follow.kind === 'birthday' ? 'birthday' : 'event';
 
-  useLayoutEffect(() => {
-    const el = dialogRef.current;
-    if (!el) return;
-    if (!el.open) el.showModal();
-    cancelRef.current?.focus();
-    return () => {
-      if (el.open) el.close();
-    };
-  }, []);
-
   return (
-    <dialog
-      ref={dialogRef}
-      className="task-follow-detach-dialog"
-      data-testid="task-follow-detach-dialog"
-      aria-labelledby={titleID}
-      aria-describedby={bodyID}
-      onCancel={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onCancel();
-      }}
-      onClose={(event) => {
-        event.stopPropagation();
-      }}
+    <Dialog
+      title={prompt}
+      testID="task-follow-detach-dialog"
+      close={onCancel}
+      initialFocus={cancelRef}
     >
-      <h2 id={titleID} className="task-follow-detach-title">
-        {prompt}
-      </h2>
-      <p id={bodyID} className="task-follow-detach-message">
-        This task will use your date and won’t move if the {targetKindWord} changes. The {targetKindWord} itself won’t be changed.
-      </p>
-      <div className="task-follow-detach-actions">
-        <button
-          ref={cancelRef}
-          type="button"
-          className="secondary-button"
-          data-testid="task-follow-detach-cancel"
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="primary-button"
-          data-testid="task-follow-detach-proceed"
-          onClick={onProceed}
-        >
-          Proceed
-        </button>
+      <div className="task-follow-detach-body">
+        <p className="task-follow-detach-message">
+          This task will use your date and won’t move if the {targetKindWord} changes. The {targetKindWord} itself won’t be changed.
+        </p>
+        <div className="task-follow-detach-actions">
+          <button
+            ref={cancelRef}
+            type="button"
+            className="secondary-button"
+            data-testid="task-follow-detach-cancel"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            data-testid="task-follow-detach-proceed"
+            onClick={onProceed}
+          >
+            Proceed
+          </button>
+        </div>
       </div>
-    </dialog>
+    </Dialog>
   );
 }

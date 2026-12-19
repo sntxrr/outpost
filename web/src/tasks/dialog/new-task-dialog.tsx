@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { ChevronRight, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, X } from 'lucide-react';
 import {
   Suspense,
   useCallback,
@@ -13,6 +13,8 @@ import {
 import { preferencesQuery } from '../../api/queries';
 import { TimeCombobox } from '../../components/ui/time-combobox';
 import { showToast } from '../../components/ui/toast';
+import { PHONE_OVERLAY_CLASSES } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import { normalizeTaskClockTime } from '../api/format';
 import { toTaskLinkInputs } from '../api/links';
 import { useCreateTask } from '../api/mutations';
@@ -50,6 +52,7 @@ export function NewTaskDialogBody({
   onCreated: (ref: string) => void;
   onClose: () => void;
 }) {
+  const isPhone = useIsPhone();
   const { weekStart, timeFormat } = useTasksCalendarPrefs(userID);
   const dueTimeID = useId();
   const dueTimeLabelID = useId();
@@ -86,8 +89,8 @@ export function NewTaskDialogBody({
   }, [dueDate, dueTime, reminderDefaults.date, reminderDefaults.timed, reminderOverride]);
 
   const commitDraft = useCallback(
-    async (navigateAfter: boolean) => {
-      if (committedRef.current) return;
+    async (navigateAfter: boolean): Promise<boolean> => {
+      if (committedRef.current) return true;
       const {
         title: t,
         description: d,
@@ -99,9 +102,9 @@ export function NewTaskDialogBody({
         tags: draftTags,
         links: draftLinks,
       } = stateRef.current;
-      if (shouldDropNewTaskDraft(t, d)) return;
+      if (shouldDropNewTaskDraft(t, d)) return false;
       const finalTitle = t.trim() || d.trim().split('\n')[0]?.slice(0, 120) || '';
-      if (!finalTitle) return;
+      if (!finalTitle) return false;
       committedRef.current = true;
       try {
         const created = await createTask.mutateAsync({
@@ -116,6 +119,7 @@ export function NewTaskDialogBody({
           links: draftLinks.length > 0 ? toTaskLinkInputs(draftLinks) : undefined,
         });
         if (navigateAfter && !closedRef.current) onCreated(created.ref);
+        return true;
       } catch (err) {
         committedRef.current = false;
         showToast({
@@ -123,6 +127,7 @@ export function NewTaskDialogBody({
           detail: err instanceof Error ? err.message : undefined,
           tone: 'error',
         });
+        return false;
       }
     },
     [createTask, onCreated],
@@ -140,20 +145,16 @@ export function NewTaskDialogBody({
   }, [commitDraft, flushRef]);
 
   const column = columns.find((c) => c.id === selectedColID);
+  const canSave = !shouldDropNewTaskDraft(title, description) && !createTask.isPending;
 
   return (
     <div className="task-dialog-body">
-      <header className="task-dialog-header">
-        <nav className="task-dialog-crumbs" aria-label="Breadcrumb">
-          <span className="task-dialog-column">{column?.name ?? 'Inbox'}</span>
-          <ChevronRight size={12} aria-hidden="true" />
-          <span>New task</span>
-        </nav>
-        <div className="task-dialog-nav">
+      {isPhone ? (
+        <header className={`task-dialog-header ${PHONE_OVERLAY_CLASSES.pageBar}`}>
           <button
             type="button"
-            className="icon-button"
-            aria-label="Close"
+            className="icon-button phone-page-back"
+            aria-label="Back"
             data-testid="task-dialog-close"
             onClick={() => {
               closedRef.current = true;
@@ -161,10 +162,50 @@ export function NewTaskDialogBody({
               onClose();
             }}
           >
-            <X size={16} aria-hidden="true" />
+            <ArrowLeft size={18} aria-hidden="true" />
           </button>
-        </div>
-      </header>
+          <h2 className="task-dialog-phone-title">New task</h2>
+          <button
+            type="button"
+            className="primary-button task-dialog-phone-primary"
+            data-testid="task-dialog-save"
+            disabled={!canSave}
+            onClick={() => {
+              void (async () => {
+                closedRef.current = true;
+                const saved = await commitDraft(false);
+                if (saved) onClose();
+                else closedRef.current = false;
+              })();
+            }}
+          >
+            Save
+          </button>
+        </header>
+      ) : (
+        <header className="task-dialog-header">
+          <nav className="task-dialog-crumbs" aria-label="Breadcrumb">
+            <span className="task-dialog-column">{column?.name ?? 'Inbox'}</span>
+            <ChevronRight size={12} aria-hidden="true" />
+            <span>New task</span>
+          </nav>
+          <div className="task-dialog-nav">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Close"
+              data-testid="task-dialog-close"
+              onClick={() => {
+                closedRef.current = true;
+                void commitDraft(false);
+                onClose();
+              }}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+      )}
       <div className="task-dialog-columns">
         <div className="task-dialog-main">
           <div className="task-dialog-title-row">
