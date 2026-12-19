@@ -404,6 +404,10 @@
       "AddressBook": {
         "additionalProperties": false,
         "properties": {
+          "color": {
+            "description": "Display color as #rrggbb.",
+            "type": "string"
+          },
           "contact_count": {
             "description": "How many Contacts it holds.",
             "format": "int64",
@@ -439,6 +443,7 @@
           "id",
           "name",
           "slug",
+          "color",
           "writable",
           "dav_exposed",
           "photos_writable",
@@ -1752,6 +1757,11 @@
       "BookInputBody": {
         "additionalProperties": false,
         "properties": {
+          "color": {
+            "description": "Display color as #rrggbb. Omit to take the next unused preset color.",
+            "pattern": "^#[0-9a-fA-F]{6}$",
+            "type": "string"
+          },
           "name": {
             "maxLength": 128,
             "minLength": 1,
@@ -3515,9 +3525,9 @@
           }
         },
         "required": [
-          "address_book_id",
           "details",
           "id",
+          "address_book_id",
           "etag",
           "first_name",
           "last_name",
@@ -3614,6 +3624,9 @@
       "ContactSummary": {
         "additionalProperties": false,
         "properties": {
+          "address_book_id": {
+            "type": "string"
+          },
           "department": {
             "maxLength": 512,
             "type": "string"
@@ -3666,6 +3679,7 @@
         },
         "required": [
           "id",
+          "address_book_id",
           "etag",
           "first_name",
           "last_name",
@@ -17357,15 +17371,18 @@
       "RenameAddressBookInputBody": {
         "additionalProperties": false,
         "properties": {
+          "color": {
+            "description": "Display color as #rrggbb. Allowed on both local and synced Address Books.",
+            "pattern": "^#[0-9a-fA-F]{6}$",
+            "type": "string"
+          },
           "name": {
+            "description": "New name for a local Address Book.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
           }
         },
-        "required": [
-          "name"
-        ],
         "type": "object"
       },
       "RenameAppPasswordInputBody": {
@@ -24263,7 +24280,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "Rename a local Address Book",
+        "summary": "Update an Address Book's name or color",
         "tags": [
           "Contacts"
         ]
@@ -37104,6 +37121,167 @@
         ]
       }
     },
+    "/api/v1/contacts": {
+      "get": {
+        "operationId": "listAllContacts",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "maxLength": 8192,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "default": "first",
+              "enum": [
+                "first",
+                "last"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Pagination direction relative to cursor: after (default) or before.",
+            "explode": false,
+            "in": "query",
+            "name": "direction",
+            "schema": {
+              "default": "after",
+              "description": "Pagination direction relative to cursor: after (default) or before.",
+              "enum": [
+                "after",
+                "before"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "group_id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageContactSummary"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List Contacts across all Address Books",
+        "tags": [
+          "Contacts"
+        ]
+      }
+    },
     "/api/v1/contacts/export": {
       "post": {
         "operationId": "exportContactSelection",
@@ -37483,6 +37661,141 @@
           }
         ],
         "summary": "Preview a vCard import",
+        "tags": [
+          "Contacts"
+        ]
+      }
+    },
+    "/api/v1/contacts/index": {
+      "get": {
+        "operationId": "getAllContactsIndex",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "default": "first",
+              "enum": [
+                "first",
+                "last"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "group_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional Contact ID to locate across all Address Books and optional Contact Group.",
+            "explode": false,
+            "in": "query",
+            "name": "contact_id",
+            "schema": {
+              "description": "Optional Contact ID to locate across all Address Books and optional Contact Group.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContactsIndex"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Get letter sections and jump cursors for Contacts across all Address Books",
         "tags": [
           "Contacts"
         ]

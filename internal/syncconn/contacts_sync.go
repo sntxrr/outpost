@@ -22,13 +22,22 @@ func davContacts(collection sqlcgen.DavCollection) bool {
 }
 
 // followDAVAddressBookTx creates the local mirror of a remote address book. It
-// is read-only when the provider or the User does not allow changes.
+// is read-only when the provider or the User does not allow changes, and its
+// initial display color inherits any matching provider Mail Account's color in
+// the same Workspace (or falls back to the next unused preset).
 func (s *Service) followDAVAddressBookTx(ctx context.Context, q *sqlcgen.Queries, collection sqlcgen.DavCollection) error {
 	bookID, err := id.New(id.PrefixAddressBook)
 	if err != nil {
 		return err
 	}
-	if _, err := s.contacts.CreateAddressBookTx(ctx, q, contacts.OriginProviderMirror(), collection.WorkspaceID, bookID, collection.RemoteName); err != nil {
+	color, err := q.GetLinkedMailAccountColorForDAVConnection(ctx, sqlcgen.GetLinkedMailAccountColorForDAVConnectionParams{
+		WorkspaceID:  collection.WorkspaceID,
+		ConnectionID: collection.ConnectionID,
+	})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := s.contacts.CreateAddressBookWithColorTx(ctx, q, contacts.OriginProviderMirror(), collection.WorkspaceID, bookID, collection.RemoteName, color); err != nil {
 		return err
 	}
 	connectionReadOnly, err := q.GetDAVConnectionReadOnly(ctx, collection.ConnectionID)
@@ -58,6 +67,39 @@ func (s *Service) applyRemoteAddressBookNameTx(ctx context.Context, q *sqlcgen.Q
 	}
 	_, err := s.contacts.RenameAddressBookTx(ctx, q, contacts.OriginProviderMirror(), collection.WorkspaceID, collection.AddressBookID.String, collection.RemoteName)
 	return err
+}
+
+// applyLinkedAddressBookColorsTx inherits a linked provider Mail Account's
+// color onto followed Address Books of connectionID whose color has not been
+// customized by the User (for OAuth providers like Google whose account email
+// is learned during the first sync).
+func (s *Service) applyLinkedAddressBookColorsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, connectionID string) error {
+	color, err := q.GetLinkedMailAccountColorForDAVConnection(ctx, sqlcgen.GetLinkedMailAccountColorForDAVConnectionParams{
+		WorkspaceID:  workspaceID,
+		ConnectionID: connectionID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	collections, err := q.ListDAVCollections(ctx, sqlcgen.ListDAVCollectionsParams{
+		WorkspaceID:  workspaceID,
+		ConnectionID: connectionID,
+	})
+	if err != nil {
+		return err
+	}
+	for _, c := range collections {
+		if !c.AddressBookID.Valid || c.ColorPreference {
+			continue
+		}
+		if _, err := s.contacts.UpdateAddressBookTx(ctx, q, contacts.OriginProviderMirror(), workspaceID, c.AddressBookID.String, contacts.AddressBookPatch{Color: &color}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // davCardLocalID is the Contact or Contact Group a stored member points at.

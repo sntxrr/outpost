@@ -11,7 +11,7 @@ import (
 )
 
 const getDAVAddressBook = `-- name: GetDAVAddressBook :one
-SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed FROM address_books WHERE workspace_id = ? AND slug = ? AND dav_exposed
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color FROM address_books WHERE workspace_id = ? AND slug = ? AND dav_exposed
 `
 
 type GetDAVAddressBookParams struct {
@@ -31,6 +31,7 @@ func (q *Queries) GetDAVAddressBook(ctx context.Context, arg GetDAVAddressBookPa
 		&i.SyncConnectionID,
 		&i.ReadOnly,
 		&i.DavExposed,
+		&i.Color,
 	)
 	return i, err
 }
@@ -185,7 +186,7 @@ func (q *Queries) ListDAVAddressBookChanges(ctx context.Context, arg ListDAVAddr
 }
 
 const listDAVAddressBooks = `-- name: ListDAVAddressBooks :many
-SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed FROM address_books WHERE workspace_id = ? AND dav_exposed ORDER BY slug
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color FROM address_books WHERE workspace_id = ? AND dav_exposed ORDER BY slug
 `
 
 // Native CardDAV serves only Address Books the User exposed, as native CalDAV
@@ -208,6 +209,7 @@ func (q *Queries) ListDAVAddressBooks(ctx context.Context, workspaceID string) (
 			&i.SyncConnectionID,
 			&i.ReadOnly,
 			&i.DavExposed,
+			&i.Color,
 		); err != nil {
 			return nil, err
 		}

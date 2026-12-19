@@ -22,7 +22,13 @@ func init() {
 		{"GET", addressBooksPath + "/{id}/contacts/index"}:        {target: contactIsolationTarget(false), allowed: 200},
 		{"POST", addressBooksPath + "/{id}/contacts"}:             {target: contactIsolationTarget(false), allowed: 201},
 		{"POST", addressBooksPath + "/{id}" + contactMergeSuffix}: {target: mergeContactIsolationTarget, allowed: 200},
-		{"GET", contactsPath + "/{id}"}:                           {target: contactIsolationTarget(true), allowed: 200},
+		{"GET", contactsPath}: {
+			target: contactGroupIsolationTarget(true), queryID: "group_id", allowed: 200,
+		},
+		{"GET", contactsPath + "/index"}: {
+			target: contactIsolationTarget(true), queryID: "contact_id", allowed: 200,
+		},
+		{"GET", contactsPath + "/{id}"}: {target: contactIsolationTarget(true), allowed: 200},
 		{"GET", contactsPath + "/{id}/vcard"}:                     {target: contactIsolationTarget(true), allowed: 200},
 		{"GET", contactsPath + "/{id}/photo"}:                     {target: contactPhotoIsolationTarget, allowed: 200},
 		{"PATCH", contactsPath + "/{id}"}:                         {target: contactIsolationTarget(true), allowed: 200},
@@ -116,6 +122,38 @@ func TestContactsIndexQueryParamWorkspaceIsolation(t *testing.T) {
 	}](t, body)
 	if got.TotalCount != 1 || got.ContactJump == nil || got.ContactJump.Offset != 0 || got.ContactJump.Cursor == "" {
 		t.Fatalf("unexpected Alice index response: %s", body)
+	}
+
+	// Unified GET /api/v1/contacts and GET /api/v1/contacts/index must also enforce
+	// Workspace isolation on group_id and contact_id query params and omit Alice's
+	// contacts from Bob's unfiltered responses.
+	unifiedIndex := contactsPath + "/index"
+	for _, query := range []url.Values{
+		{"group_id": {aliceGroup}},
+		{"contact_id": {aliceContact}},
+		{"group_id": {aliceGroup}, "contact_id": {aliceContact}},
+	} {
+		resp, body = doJSONReq(t, f.ti, "GET", unifiedIndex+"?"+query.Encode(), nil, f.bobCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+		resp, body = doJSONReq(t, f.ti, "GET", unifiedIndex+"?"+query.Encode(), nil, f.adminCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+	resp, body = doJSONReq(t, f.ti, "GET", contactsPath+"?group_id="+url.QueryEscape(aliceGroup), nil, f.bobCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	resp, body = doJSONReq(t, f.ti, "GET", contactsPath+"?group_id="+url.QueryEscape(aliceGroup), nil, f.adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+
+	resp, body = doJSONReq(t, f.ti, "GET", unifiedIndex+"?"+aliceQuery.Encode(), nil, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	gotUnified := decodeIsolation[struct {
+		TotalCount  int `json:"total_count"`
+		ContactJump *struct {
+			Offset int    `json:"offset"`
+			Cursor string `json:"cursor"`
+		} `json:"contact_jump"`
+	}](t, body)
+	if gotUnified.TotalCount != 1 || gotUnified.ContactJump == nil || gotUnified.ContactJump.Offset != 0 || gotUnified.ContactJump.Cursor == "" {
+		t.Fatalf("unexpected Alice unified index response: %s", body)
 	}
 }
 
