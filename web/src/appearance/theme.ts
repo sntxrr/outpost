@@ -27,6 +27,7 @@ export interface Appearance {
 }
 
 export const appearanceKey = 'outpost.appearance';
+export const appearanceSyncKey = 'outpost.appearance.sync';
 export const schemeQuery = '(prefers-color-scheme: dark)';
 
 // This function also runs inline before the browser paints the SPA.

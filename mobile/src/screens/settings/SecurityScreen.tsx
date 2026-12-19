@@ -23,6 +23,7 @@ import {
 import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
+  usePullToRefresh,
   type AuthSessionProvider,
   type MobileUserProfile,
 } from '@/core';
@@ -247,9 +248,18 @@ export function SecurityScreen({
     }
   }, [openWebBrowser, webSecurityUrl]);
 
+  const { refreshControl } = usePullToRefresh({
+    testID: 'security-refresh-control',
+    onRefresh: async () => {
+      await loadDevices();
+    },
+  });
+
   return (
     <WorkSurface testID="security-screen">
       <ScrollView
+        alwaysBounceVertical
+        refreshControl={refreshControl}
         contentContainerStyle={{
           paddingTop: spacing.sm,
           paddingBottom: spacing.xxxl,

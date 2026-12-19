@@ -1,4 +1,3 @@
-import { UserRound } from 'lucide-react-native';
 import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
@@ -9,15 +8,12 @@ import { EMAIL_FILTER_OPTIONS, type EmailMailboxFilter } from './types';
 export interface EmailFilterBarProps {
   readonly activeFilter: EmailMailboxFilter;
   readonly counts: Readonly<Record<EmailMailboxFilter, number>>;
-  readonly showAvatars: boolean;
   /**
-   * `'quick-filters'` renders Unread/Starred/Drafts + Avatars when ShellHeader owns
-   * the full mailbox picker; `'full'` renders all mailboxes as a standalone fallback.
+   * `'quick-filters'` renders Unread/Starred/Drafts; `'full'` renders all mailboxes as a standalone fallback.
    */
   readonly mode?: 'full' | 'quick-filters';
   /** When true, sits directly below ShellHeader on bgChrome as one unified chrome band. */
   readonly isAttachedToHeader?: boolean;
-  readonly onToggleAvatars: () => void;
   readonly onSelectFilter: (filter: EmailMailboxFilter) => void;
 }
 
@@ -28,16 +24,14 @@ const QUICK_FILTER_IDS: readonly EmailMailboxFilter[] = [
 ];
 
 /**
- * Calm horizontal email filter bar with live tabular counts and
- * an inline sender-avatar (contact tile) visibility toggle.
+ * Calm horizontal email filter bar with live tabular counts (standalone fallback
+ * when EmailScreen is rendered outside AppShell's header slot).
  */
 export function EmailFilterBar({
   activeFilter,
   counts,
-  showAvatars,
   mode = 'full',
   isAttachedToHeader = false,
-  onToggleAvatars,
   onSelectFilter,
 }: EmailFilterBarProps) {
   const { theme, effectiveSurface } = useTheme();
@@ -129,42 +123,6 @@ export function EmailFilterBar({
             </Pressable>
           );
         })}
-
-        <Pressable
-          testID="email-toggle-avatars"
-          onPress={onToggleAvatars}
-          accessibilityRole="switch"
-          accessibilityLabel="Show sender avatars"
-          accessibilityState={{ checked: showAvatars }}
-          style={({ pressed }) => [
-            styles.chip,
-            {
-              borderRadius: chipRadius,
-              borderColor: showAvatars ? colors.selectionBorder : colors.borderHairline,
-              backgroundColor: showAvatars
-                ? colors.selectionBg
-                : pressed
-                  ? colors.bgHover
-                  : effectiveSurface === 'inset'
-                    ? colors.bgElevated
-                    : 'transparent',
-            },
-          ]}
-        >
-          <UserRound
-            size={13}
-            color={showAvatars ? colors.accentText : colors.textSecondary}
-            strokeWidth={2}
-          />
-          <Text
-            style={[
-              typography.caption,
-              { color: showAvatars ? colors.accentText : colors.textSecondary },
-            ]}
-          >
-            Avatars
-          </Text>
-        </Pressable>
       </ScrollView>
     </View>
   );

@@ -76,6 +76,7 @@ export const settingsSections = settingsGroups.flatMap((group) => group.sections
 
 export const settingsControls: SettingsControl[] = [
   { id: 'appearance', label: 'Appearance', section: 'profile', hash: 'appearance', keywords: ['theme', 'dark mode', 'light mode', 'palette', 'color mode'] },
+  { id: 'appearance-sync', label: 'Sync appearance across devices', section: 'profile', hash: 'appearance-sync', keywords: ['sync', 'appearance', 'theme', 'dark mode', 'light mode', 'devices', 'mobile', 'desktop'] },
   { id: 'change-password', label: 'Change password', section: 'security', hash: 'change-password', keywords: ['password'] },
   { id: 'two-factor', label: 'Two-step verification', section: 'security', hash: 'two-factor', keywords: ['2fa', 'two-factor', 'totp', 'authenticator', 'recovery codes', 'two-step'] },
   { id: 'connect-mobile-app', label: 'Connect mobile app', section: 'security', hash: 'connect-mobile-app', keywords: ['mobile', 'phone', 'qr', 'pairing', 'ios', 'android'] },

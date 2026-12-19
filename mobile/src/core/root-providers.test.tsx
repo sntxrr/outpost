@@ -18,6 +18,7 @@ import {
 } from '../auth';
 import { AppShell } from '../navigation';
 import { SignedInCompatibilityBanner } from '../screens/auth';
+import { DEV_DIAGNOSTICS_TEST_ACTION } from '../screens/dev-diagnostics/dev-diagnostics';
 import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
 import { openMobileStorage } from '../storage';
 import {
@@ -1259,6 +1260,125 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       expect(preferenceGetCalls).toBe(getsBeforeMobilePatch);
 
       sseHandle.controller?.close();
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pre-registers dev.diagnostics.test_ping in dev live runtime so persisted offline probes drain cleanly after cold restart', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-diag-queue-'));
+    const queryClient = new QueryClient();
+    try {
+      const roots = {
+        persistentBaseDir: path.join(tempDir, 'docs'),
+        cacheBaseDir: path.join(tempDir, 'caches'),
+        handoffBaseDir: null,
+      };
+      const filesystem = createNodeStorageFilesystem();
+      const textFileStore = createNodeTextFileStore();
+      const driver = createNodeSqliteDriver();
+
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_diag_1',
+        displayName: 'Tumbleweed',
+        email: 'maya@linhome.example',
+        isAdmin: false,
+      });
+
+      // Seed a persisted dev diagnostics pending change from before an offline swipe-kill.
+      const seedStorage = await openMobileStorage({
+        roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_diag_1' },
+        driver,
+        filesystem,
+      });
+      await seedStorage.durable.enqueuePendingChange({
+        id: 'chg_cold_1',
+        itemKey: 'dev:diagnostics_ping',
+        entityType: 'dev_diagnostics',
+        entityId: 'ping',
+        action: DEV_DIAGNOSTICS_TEST_ACTION,
+        payload: { note: 'Cold restart probe' },
+        idempotencyKey: '11111111-2222-4333-8444-555555555555',
+        displayLabel: 'Dev sync test change',
+      });
+      await seedStorage.close();
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+
+      let meRequestCount = 0;
+      const onlineFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/api/v1/me')) {
+          meRequestCount += 1;
+          return new Response(
+            JSON.stringify({
+              id: 'usr_diag_1',
+              display_name: 'Tumbleweed',
+              email: 'maya@linhome.example',
+              is_admin: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ status: 'ok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+
+      let capturedRuntime: ReturnType<typeof useOptionalMobileRuntime> = null;
+      function QueueProbe() {
+        capturedRuntime = useOptionalMobileRuntime();
+        return (
+          <Text testID="diag-queue-ready">
+            {capturedRuntime?.queueEngine ? 'ready' : 'loading'}
+          </Text>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: onlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <QueueProbe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('diag-queue-ready').props.children).toBe('ready');
+          expect(capturedRuntime?.queueRegistry?.has(DEV_DIAGNOSTICS_TEST_ACTION)).toBe(true);
+          expect(capturedRuntime?.queueEngine?.getSnapshot().counts.total).toBe(0);
+          expect(capturedRuntime?.queueEngine?.getSnapshot().counts.failed).toBe(0);
+        },
+        { timeout: 5000 },
+      );
+
+      expect(meRequestCount).toBeGreaterThanOrEqual(1);
       await view.unmount();
     } finally {
       queryClient.clear();

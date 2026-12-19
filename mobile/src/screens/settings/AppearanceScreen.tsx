@@ -3,12 +3,15 @@ import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import { Monitor, Moon, RefreshCw, Sun, type LucideIcon } from 'lucide-react-native';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 
+import { useDeferAppIconSync } from '../../../modules/outpost-app-icon/src';
 import type { PreFirstPaintAppearanceStore } from '@/auth';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { useOptionalShell } from '@/navigation';
 import {
   shadowTokenToStyle,
+  SurfaceRow,
   SurfaceSection,
   WorkSurface,
 } from '@/surfaces';
@@ -62,7 +65,12 @@ export function AppearanceScreen({
 }: AppearanceScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const shell = useOptionalShell();
   const queryClient = useOptionalQueryClient();
+
+  // Hold off calling iOS setAlternateIconName while the User is actively browsing
+  // palettes and modes on Appearance; applies once as soon as they leave.
+  useDeferAppIconSync(shell ? shell.activeRoute === 'settings' : true);
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -72,8 +80,18 @@ export function AppearanceScreen({
       : (mobileRuntime?.appearanceCache ?? null);
   const reachabilityStatus = coreRuntime?.reachability.status ?? 'unknown';
 
-  const { theme, mode, paletteId, surface, colorScheme, setMode, setPaletteId, setSurface } =
-    useTheme();
+  const {
+    theme,
+    mode,
+    paletteId,
+    surface,
+    colorScheme,
+    syncWithAccount,
+    setMode,
+    setPaletteId,
+    setSurface,
+    setSyncWithAccount,
+  } = useTheme();
   const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
 
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -81,6 +99,8 @@ export function AppearanceScreen({
 
   const etagRef = useRef<string | null>(null);
   const desktopSurfaceRef = useRef<SurfaceStyle>(surface);
+  const syncWithAccountRef = useRef(syncWithAccount);
+  const cacheWriteRef = useRef<Promise<void>>(Promise.resolve());
   const mutationSeqRef = useRef(0);
   const pendingPatchRef = useRef<MobileAppearancePatch>({});
   const patchInFlightRef = useRef(false);
@@ -97,32 +117,45 @@ export function AppearanceScreen({
     desktopSurfaceRef.current = surface;
   }, [surface]);
 
+  useEffect(() => {
+    syncWithAccountRef.current = syncWithAccount;
+  }, [syncWithAccount]);
+
   const persistLocalAppearance = useCallback(
-    (nextPaletteId: PaletteId, nextMode: ModePreference, pendingSync: boolean) => {
+    (
+      nextPaletteId: PaletteId,
+      nextMode: ModePreference,
+      pendingSync: boolean,
+      nextSyncWithAccount: boolean = syncWithAccountRef.current,
+    ) => {
       if (!appearanceCacheStore) {
         return;
       }
-      void appearanceCacheStore
-        .write({
-          paletteId: nextPaletteId,
-          mode: nextMode,
-          desktopSurface: desktopSurfaceRef.current,
-          etag: etagRef.current,
-          ...(pendingSync ? { pendingSync: true } : {}),
-        })
-        .catch(() => undefined);
+      const nextWrite = cacheWriteRef.current.then(() =>
+        appearanceCacheStore
+          .write({
+            paletteId: nextPaletteId,
+            mode: nextMode,
+            desktopSurface: desktopSurfaceRef.current,
+            etag: etagRef.current,
+            ...(pendingSync && nextSyncWithAccount ? { pendingSync: true } : {}),
+            ...(nextSyncWithAccount ? {} : { syncWithAccount: false }),
+          })
+          .catch(() => undefined),
+      );
+      cacheWriteRef.current = nextWrite;
     },
     [appearanceCacheStore],
   );
 
   const flushPendingPatch = useCallback(
     async (options?: { readonly retryOnConflict?: boolean }) => {
-      if (!apiClient || patchInFlightRef.current) {
+      if (!apiClient || !syncWithAccountRef.current || patchInFlightRef.current) {
         return;
       }
       patchInFlightRef.current = true;
       try {
-        while (mountedRef.current) {
+        while (mountedRef.current && syncWithAccountRef.current) {
           const nextPatch = pendingPatchRef.current;
           if (nextPatch.mode === undefined && nextPatch.paletteId === undefined) {
             setHasPendingSync(false);
@@ -130,15 +163,21 @@ export function AppearanceScreen({
           }
           pendingPatchRef.current = {};
 
+          if (appearanceCacheStore) {
+            const latestCached = await appearanceCacheStore.read().catch(() => null);
+            if (latestCached?.etag) {
+              etagRef.current = latestCached.etag;
+            }
+          }
+
           const result = await patchAppearancePreferences(apiClient, {
             patch: nextPatch,
             ifMatch: etagRef.current,
             queryClient: queryClient ?? undefined,
-            appearanceCacheStore,
             retryOnConflict: options?.retryOnConflict,
           });
 
-          if (!mountedRef.current) {
+          if (!mountedRef.current || !syncWithAccountRef.current) {
             break;
           }
 
@@ -147,12 +186,18 @@ export function AppearanceScreen({
             desktopSurfaceRef.current = result.appearance.desktopSurface;
             setSurface(result.appearance.desktopSurface);
             setSyncNotice(null);
-            if (
-              pendingPatchRef.current.mode === undefined &&
-              pendingPatchRef.current.paletteId === undefined
-            ) {
+            const hasMorePending =
+              pendingPatchRef.current.mode !== undefined ||
+              pendingPatchRef.current.paletteId !== undefined;
+            if (!hasMorePending) {
               setHasPendingSync(false);
             }
+            persistLocalAppearance(
+              result.appearance.paletteId,
+              result.appearance.mode,
+              hasMorePending,
+              true,
+            );
             continue;
           }
 
@@ -165,6 +210,12 @@ export function AppearanceScreen({
               setSurface(result.latest.desktopSurface);
               setPaletteId(result.latest.paletteId);
               setMode(result.latest.mode);
+              persistLocalAppearance(
+                result.latest.paletteId,
+                result.latest.mode,
+                false,
+                true,
+              );
             }
             setSyncNotice(result.message);
             break;
@@ -184,23 +235,37 @@ export function AppearanceScreen({
         patchInFlightRef.current = false;
       }
     },
-    [apiClient, appearanceCacheStore, queryClient, setMode, setPaletteId, setSurface],
+    [
+      apiClient,
+      appearanceCacheStore,
+      persistLocalAppearance,
+      queryClient,
+      setMode,
+      setPaletteId,
+      setSurface,
+    ],
   );
 
-  // Hydrate ETag & latest server preferences when signed in.
-  // Never overwrite a newer local pick or an unsynced offline pick.
+  // Hydrate ETag & latest server preferences when signed in and sync is enabled.
+  // Never overwrite a newer local pick, an unsynced offline pick, or a device-only opt-out.
   useEffect(() => {
-    if (!apiClient) {
+    if (!apiClient || !syncWithAccount) {
       return;
     }
     const controller = new AbortController();
     const startSeq = mutationSeqRef.current;
 
     void (async () => {
+      await cacheWriteRef.current;
       const cachedLocal = appearanceCacheStore
         ? await appearanceCacheStore.read().catch(() => null)
         : null;
-      if (!mountedRef.current || controller.signal.aborted) {
+      if (!mountedRef.current || controller.signal.aborted || !syncWithAccountRef.current) {
+        return;
+      }
+      if (cachedLocal?.syncWithAccount === false) {
+        syncWithAccountRef.current = false;
+        setSyncWithAccount(false);
         return;
       }
       if (cachedLocal?.etag && etagRef.current === null) {
@@ -221,9 +286,13 @@ export function AppearanceScreen({
       const result = await fetchAppearancePreferences(apiClient, {
         signal: controller.signal,
         queryClient: queryClient ?? undefined,
-        appearanceCacheStore,
       });
-      if (!mountedRef.current || controller.signal.aborted || result.status !== 'ok') {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        !syncWithAccountRef.current ||
+        result.status !== 'ok'
+      ) {
         return;
       }
       // If the user made a local pick while the initial GET was in flight, do NOT
@@ -236,6 +305,12 @@ export function AppearanceScreen({
       setSurface(result.appearance.desktopSurface);
       setPaletteId(result.appearance.paletteId);
       setMode(result.appearance.mode);
+      persistLocalAppearance(
+        result.appearance.paletteId,
+        result.appearance.mode,
+        false,
+        true,
+      );
     })();
 
     return () => {
@@ -245,18 +320,37 @@ export function AppearanceScreen({
     apiClient,
     appearanceCacheStore,
     flushPendingPatch,
+    persistLocalAppearance,
     queryClient,
     setMode,
     setPaletteId,
     setSurface,
+    setSyncWithAccount,
+    syncWithAccount,
   ]);
 
   // Automatically flush any unsynced offline pick when the Instance becomes reachable again.
   useEffect(() => {
-    if (reachabilityStatus === 'online' && hasPendingSync && apiClient) {
+    if (reachabilityStatus === 'online' && hasPendingSync && apiClient && syncWithAccount) {
       void flushPendingPatch({ retryOnConflict: true });
     }
-  }, [reachabilityStatus, hasPendingSync, apiClient, flushPendingPatch]);
+  }, [reachabilityStatus, hasPendingSync, apiClient, syncWithAccount, flushPendingPatch]);
+
+  const handleToggleSync = useCallback(
+    (nextSync: boolean) => {
+      void Haptics.selectionAsync().catch(() => undefined);
+      syncWithAccountRef.current = nextSync;
+      setSyncNotice(null);
+      if (!nextSync) {
+        mutationSeqRef.current += 1;
+        pendingPatchRef.current = {};
+        setHasPendingSync(false);
+      }
+      persistLocalAppearance(paletteId, mode, false, nextSync);
+      setSyncWithAccount(nextSync);
+    },
+    [mode, paletteId, persistLocalAppearance, setSyncWithAccount],
+  );
 
   const handleSelectMode = useCallback(
     (nextMode: ModePreference) => {
@@ -264,8 +358,9 @@ export function AppearanceScreen({
       mutationSeqRef.current += 1;
       setSyncNotice(null);
       setMode(nextMode);
-      persistLocalAppearance(paletteId, nextMode, Boolean(apiClient));
-      if (apiClient) {
+      const shouldSync = Boolean(apiClient) && syncWithAccountRef.current;
+      persistLocalAppearance(paletteId, nextMode, shouldSync, syncWithAccountRef.current);
+      if (shouldSync) {
         pendingPatchRef.current = { ...pendingPatchRef.current, mode: nextMode };
         setHasPendingSync(true);
         void flushPendingPatch();
@@ -279,8 +374,9 @@ export function AppearanceScreen({
       mutationSeqRef.current += 1;
       setSyncNotice(null);
       setPaletteId(nextPaletteId);
-      persistLocalAppearance(nextPaletteId, mode, Boolean(apiClient));
-      if (apiClient) {
+      const shouldSync = Boolean(apiClient) && syncWithAccountRef.current;
+      persistLocalAppearance(nextPaletteId, mode, shouldSync, syncWithAccountRef.current);
+      if (shouldSync) {
         pendingPatchRef.current = { ...pendingPatchRef.current, paletteId: nextPaletteId };
         setHasPendingSync(true);
         void flushPendingPatch();
@@ -340,6 +436,39 @@ export function AppearanceScreen({
             ) : null}
           </View>
         ) : null}
+
+        <SurfaceSection title="Sync">
+          <SurfaceRow
+            testID="appearance-sync-toggle-row"
+            isLast
+            onPress={() => handleToggleSync(!syncWithAccount)}
+            accessibilityLabel="Sync theme and color mode across devices"
+          >
+            <View style={styles.syncRow}>
+              <View style={styles.syncCopy}>
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  Sync across devices
+                </Text>
+                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                  {syncWithAccount
+                    ? 'Color mode and palette sync between this device and the web.'
+                    : 'Color mode and palette stay on this device only.'}
+                </Text>
+              </View>
+              <Switch
+                testID="appearance-sync-switch"
+                value={syncWithAccount}
+                onValueChange={handleToggleSync}
+                accessibilityLabel="Sync theme and color mode across devices"
+                trackColor={{
+                  false: colors.borderHairline,
+                  true: colors.accent,
+                }}
+                thumbColor={colors.bgElevated}
+              />
+            </View>
+          </SurfaceRow>
+        </SurfaceSection>
 
         <SurfaceSection
           title="Color mode"
@@ -413,7 +542,11 @@ export function AppearanceScreen({
 
         <SurfaceSection
           title="Palette (14)"
-          description="Syncs with your Outpost account across web and mobile."
+          description={
+            syncWithAccount
+              ? 'Syncs across web and mobile.'
+              : 'Applies to this device only.'
+          }
         >
           <PaletteSwatchGrid onSelectPalette={handleSelectPalette} />
         </SurfaceSection>
@@ -427,6 +560,17 @@ export function AppearanceScreen({
 }
 
 const styles = StyleSheet.create({
+  syncRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  syncCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
   noticeBanner: {
     flexDirection: 'row',
     alignItems: 'center',

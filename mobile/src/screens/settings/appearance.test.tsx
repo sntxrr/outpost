@@ -1,4 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, Text } from 'react-native';
@@ -19,6 +20,7 @@ import {
   type SurfaceStyle,
 } from '@/theme';
 
+import { createLiveAppearanceSyncController } from './appearance-sync';
 import { AppearanceScreen } from './AppearanceScreen';
 import { SettingsScreen } from './SettingsScreen';
 
@@ -450,5 +452,79 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
     expect(screen.getByTestId('settings-nav-dev-diagnostics')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('settings-nav-dev-diagnostics'));
     expect(screen.getByTestId('dev-sync-diagnostics-screen')).toBeTruthy();
+  });
+
+  it('lets the user opt out of syncing theme & light/dark with desktop and keeps local picks isolated', async () => {
+    const getMock = jest.fn(async () => ({
+      data: makeServerPreferences({ theme: 'cobalt', mode: 'light', etag: '"prefs-v1"' }),
+      response: new Response(null, { status: 200, headers: { ETag: '"prefs-v1"' } }),
+    }));
+    const patchMock = jest.fn(async () => ({
+      data: makeServerPreferences({ theme: 'crimson', mode: 'dark', etag: '"prefs-v2"' }),
+      response: new Response(null, { status: 200, headers: { ETag: '"prefs-v2"' } }),
+    }));
+    const fakeClient = {
+      GET: getMock,
+      PATCH: patchMock,
+    } as unknown as OutpostApiClient;
+
+    const textFiles = createMemoryTextFileStore();
+    const appearanceCacheStore = createPreFirstPaintAppearanceStore(
+      { persistentBaseDir: '/persist', cacheBaseDir: '/cache' },
+      textFiles,
+    );
+
+    await renderAppearance({
+      width: 390,
+      height: 844,
+      apiClient: fakeClient,
+      appearanceCacheStore,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('theme-probe').props.children).toBe(
+        'cobalt|light|light|inset|phone|phone',
+      );
+    });
+    expect(getMock).toHaveBeenCalledTimes(1);
+
+    // Opt out of syncing across devices.
+    await fireEvent(screen.getByTestId('appearance-sync-switch'), 'valueChange', false);
+    await fireEvent.press(screen.getByTestId('appearance-mode-dark'));
+    await fireEvent.press(screen.getByTestId('appearance-palette-tokyo-night'));
+
+    expect(screen.getByTestId('theme-probe').props.children).toBe(
+      'tokyo-night|dark|dark|inset|phone|phone',
+    );
+    expect(patchMock).not.toHaveBeenCalled();
+
+    await waitFor(async () => {
+      const saved = await appearanceCacheStore.read();
+      expect(saved?.syncWithAccount).toBe(false);
+      expect(saved?.paletteId).toBe('tokyo-night');
+      expect(saved?.mode).toBe('dark');
+      expect(saved?.pendingSync).toBeUndefined();
+    });
+
+    // Live web SSE/foreground sync must ignore server updates while opted out.
+    const appliedFromServer = jest.fn();
+    const liveSync = createLiveAppearanceSyncController({
+      apiClient: fakeClient,
+      queryClient: new QueryClient(),
+      getAppearanceCacheStore: () => appearanceCacheStore,
+      onApply: appliedFromServer,
+    });
+    await liveSync.sync();
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(appliedFromServer).not.toHaveBeenCalled();
+
+    // Turning sync back ON pulls the latest server preferences immediately.
+    await fireEvent(screen.getByTestId('appearance-sync-switch'), 'valueChange', true);
+    await waitFor(() => {
+      expect(getMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('theme-probe').props.children).toBe(
+        'cobalt|light|light|inset|phone|phone',
+      );
+    });
   });
 });

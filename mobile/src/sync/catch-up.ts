@@ -14,10 +14,16 @@ import {
   classifyReachabilityFailure,
   type InstanceReachabilityTracker,
 } from './reachability';
-import type { SyncAuthSession, SyncChangeItem } from './types';
+import {
+  createSystemSyncClock,
+  type SyncAuthSession,
+  type SyncChangeItem,
+  type SyncClock,
+} from './types';
 
 export const DEFAULT_CATCH_UP_PAGE_LIMIT = 200;
 export const DEFAULT_CATCH_UP_MAX_PAGES = 50;
+export const DEFAULT_CATCH_UP_REQUEST_TIMEOUT_MS = 8_000;
 
 export interface RunDeltaCatchUpOptions {
   readonly instanceUrl: string;
@@ -32,6 +38,12 @@ export interface RunDeltaCatchUpOptions {
   readonly signal?: AbortSignal;
   readonly reachability?: InstanceReachabilityTracker;
   readonly invalidationRegistry?: SyncPillarInvalidationRegistry;
+  /**
+   * Per-request timeout (ms) for `GET /api/v1/sync/changes` so blackholed VPN/Tailscale
+   * sockets fail fast instead of hanging for 60s on OS defaults. Set `0` to disable.
+   */
+  readonly requestTimeoutMs?: number;
+  readonly clock?: SyncClock;
   /**
    * Rebuilds ONLY the disposable `cache.db` (e.g. `storage.rebuildCache()`).
    * Defaults to `cacheStore.rebuild()`, always leaving `durable.db` untouched.
@@ -177,7 +189,9 @@ export async function runDeltaCatchUp(
   const pageLimit = clampPageLimit(options.pageLimit);
   const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_CATCH_UP_MAX_PAGES));
   const rebuildCache = options.onRebuildCache ?? (() => cacheStore.rebuild());
-  const nowIso = options.nowIso ?? (() => new Date().toISOString());
+  const clock = options.clock ?? createSystemSyncClock();
+  const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_CATCH_UP_REQUEST_TIMEOUT_MS;
+  const nowIso = options.nowIso ?? (() => clock.nowIso());
 
   if (signal?.aborted) {
     return { status: 'aborted' };
@@ -208,6 +222,13 @@ export async function runDeltaCatchUp(
         serverVersion: authSession.state.serverVersion,
       };
     }
+    // Access token refresh failed transiently while still signed in (e.g. Tailscale/VPN off
+    // after cold restart). Record reachability failure so the offline banner surfaces promptly.
+    reachability?.recordFailure(
+      reachability.getOsNetworkConnected() === false
+        ? 'network_offline'
+        : 'instance_unreachable',
+    );
     return {
       status: 'error',
       retryable: true,
@@ -251,6 +272,22 @@ export async function runDeltaCatchUp(
 
     for (;;) {
       const url = buildSyncChangesUrl(baseUrl, currentCursor, pageLimit, options.pillars);
+      const reqController = new AbortController();
+      let timedOut = false;
+      const onOuterAbort = () => reqController.abort();
+      if (signal?.aborted) {
+        reqController.abort();
+      } else {
+        signal?.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const timeoutHandle =
+        requestTimeoutMs > 0 && !reqController.signal.aborted
+          ? clock.setTimeout(() => {
+              timedOut = true;
+              reqController.abort();
+            }, requestTimeoutMs)
+          : null;
+
       try {
         response = await fetchImpl(url, {
           method: 'GET',
@@ -259,15 +296,18 @@ export async function runDeltaCatchUp(
             Authorization: `Bearer ${activeToken}`,
             [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
           },
-          signal,
+          signal: reqController.signal,
           cache: 'no-store',
         });
       } catch (error) {
         if (signal?.aborted) {
           return { status: 'aborted' };
         }
+        const effectiveError = timedOut
+          ? new Error('Sync catch-up request timed out')
+          : error;
         const reason = classifyReachabilityFailure({
-          error,
+          error: effectiveError,
           osNetworkConnected: reachability?.getOsNetworkConnected(),
         });
         if (reason) {
@@ -276,8 +316,13 @@ export async function runDeltaCatchUp(
         return {
           status: 'error',
           retryable: true,
-          error,
+          error: effectiveError,
         };
+      } finally {
+        if (timeoutHandle !== null) {
+          clock.clearTimeout(timeoutHandle);
+        }
+        signal?.removeEventListener('abort', onOuterAbort);
       }
 
       if (signal?.aborted) {

@@ -55,9 +55,11 @@ export interface ThemeContextValue {
   readonly surface: SurfaceStyle;
   readonly effectiveSurface: EffectiveSurface;
   readonly isPhone: boolean;
+  readonly syncWithAccount: boolean;
   readonly setPaletteId: (paletteId: PaletteId) => void;
   readonly setMode: (mode: ModePreference) => void;
   readonly setSurface: (surface: SurfaceStyle) => void;
+  readonly setSyncWithAccount: (sync: boolean) => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -67,6 +69,7 @@ export interface ThemeProviderProps {
   readonly initialPaletteId?: PaletteId;
   readonly initialMode?: ModePreference;
   readonly initialSurface?: SurfaceStyle;
+  readonly initialSyncWithAccount?: boolean;
 }
 
 export function ThemeProvider({
@@ -74,10 +77,12 @@ export function ThemeProvider({
   initialPaletteId = 'graphite',
   initialMode = 'system',
   initialSurface = 'flat',
+  initialSyncWithAccount = true,
 }: ThemeProviderProps) {
   const [paletteId, setPaletteId] = useState<PaletteId>(initialPaletteId);
   const [mode, setMode] = useState<ModePreference>(initialMode);
   const [surface, setSurface] = useState<SurfaceStyle>(initialSurface);
+  const [syncWithAccount, setSyncWithAccount] = useState<boolean>(initialSyncWithAccount);
 
   const systemScheme = useColorScheme();
   const responsiveLayout = useResponsiveLayout();
@@ -104,11 +109,13 @@ export function ThemeProvider({
       surface: theme.savedSurface,
       effectiveSurface: theme.effectiveSurface,
       isPhone,
+      syncWithAccount,
       setPaletteId,
       setMode,
       setSurface,
+      setSyncWithAccount,
     }),
-    [theme, isPhone],
+    [theme, isPhone, syncWithAccount],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

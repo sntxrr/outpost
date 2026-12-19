@@ -388,15 +388,28 @@ export function createLiveAppearanceSyncController(
     const appearanceStore = getAppearanceCacheStore?.() ?? null;
     try {
       const cached = appearanceStore ? await appearanceStore.read().catch(() => null) : null;
+      if (cached?.syncWithAccount === false) {
+        return;
+      }
       if (cached?.pendingSync) {
         const synced = await patchAppearancePreferences(apiClient, {
           patch: { paletteId: cached.paletteId, mode: cached.mode },
           ifMatch: cached.etag,
           queryClient,
-          appearanceCacheStore: appearanceStore,
           retryOnConflict: true,
         });
         if (synced.status === 'ok') {
+          const latestCached = appearanceStore
+            ? await appearanceStore.read().catch(() => null)
+            : null;
+          if (latestCached?.syncWithAccount === false) {
+            return;
+          }
+          if (appearanceStore) {
+            await appearanceStore
+              .write(toPreFirstPaintSnapshot(synced.appearance))
+              .catch(() => undefined);
+          }
           onApply(synced.appearance);
         }
         return;
@@ -417,10 +430,10 @@ export function createLiveAppearanceSyncController(
         return;
       }
 
-      // Re-check before writing/applying so an offline pick made while the GET
-      // was in flight is never overwritten.
+      // Re-check before writing/applying so an offline pick or opt-out made while
+      // the GET was in flight is never overwritten.
       const latestCached = appearanceStore ? await appearanceStore.read().catch(() => null) : null;
-      if (latestCached?.pendingSync) {
+      if (latestCached?.pendingSync || latestCached?.syncWithAccount === false) {
         return;
       }
 

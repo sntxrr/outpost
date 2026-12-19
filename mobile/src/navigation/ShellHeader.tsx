@@ -1,4 +1,4 @@
-import { PanelRight, PanelRightClose, Settings } from 'lucide-react-native';
+import { PanelRight, PanelRightClose } from 'lucide-react-native';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,6 +8,7 @@ import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import { getShellRouteDefinition, type ShellRouteId } from './apps';
 import { OutpostMark } from './OutpostMark';
 import type { ShellHeaderSlotConfig } from './ShellHeaderSlot';
+import { ShellUserMenu } from './ShellUserMenu';
 
 export interface ShellHeaderProps {
   readonly activeRoute: ShellRouteId;
@@ -139,31 +140,11 @@ export function ShellHeader({
             </Pressable>
           ) : null}
 
-          <Pressable
-            testID="shell-settings-button"
-            onPress={onSelectSettings}
-            accessibilityRole="button"
-            accessibilityLabel="Settings"
-            accessibilityState={{ selected: settingsActive }}
-            style={({ pressed }) => [
-              styles.actionButton,
-              styles.iconOnlyButton,
-              {
-                borderRadius: radii.md,
-                backgroundColor: settingsActive
-                  ? colors.selectionBg
-                  : pressed
-                    ? colors.bgHover
-                    : 'transparent',
-              },
-            ]}
-          >
-            <Settings
-              size={20}
-              color={settingsActive ? colors.accentText : colors.textSecondary}
-              strokeWidth={settingsActive ? 2.15 : 1.75}
-            />
-          </Pressable>
+          <ShellUserMenu
+            layout={layout}
+            settingsActive={settingsActive}
+            onSelectSettings={onSelectSettings}
+          />
         </View>
       </View>
     </View>
@@ -219,9 +200,5 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  iconOnlyButton: {
-    width: designChromeMetrics.touchTargetMin,
-    height: designChromeMetrics.touchTargetMin,
   },
 });

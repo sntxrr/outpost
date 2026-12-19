@@ -3,8 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { preferencesQuery } from '../api/queries';
 import type { components } from '../api/schema';
 import { PHONE_MEDIA_QUERY } from '../lib/phone';
-import { appearanceKey, schemeQuery, type Appearance } from './theme';
-import { applyAppearance, attachAppearanceListeners, readAppliedAppearance } from './use-appearance';
+import { appearanceKey, appearanceSyncKey, schemeQuery, type Appearance } from './theme';
+import {
+  applyAppearance,
+  applyServerAppearance,
+  attachAppearanceListeners,
+  isAppearanceSyncEnabled,
+  readAppliedAppearance,
+  setAppearanceSyncEnabled,
+} from './use-appearance';
 import {
   createAppearanceMutationOptions,
   getAppearanceQueueSnapshot,
@@ -774,4 +781,44 @@ describe('phone viewport appearance application and persistence', () => {
       }
     },
   );
+
+  it('preserves local theme and mode on server updates when appearance sync is opted out', () => {
+    const env = createAppearanceBrowserEnv({
+      width: 1280,
+      height: 800,
+      coarse: false,
+      dark: false,
+      stored: JSON.stringify({ theme: 'tokyo-night', mode: 'dark', surface: 'inset' }),
+    });
+    const detach = attachAppearanceListeners();
+
+    try {
+      expect(isAppearanceSyncEnabled()).toBe(true);
+
+      setAppearanceSyncEnabled(false);
+      expect(isAppearanceSyncEnabled()).toBe(false);
+      expect(env.localStorage.getItem(appearanceSyncKey)).toBe('0');
+
+      // Server update from another device (e.g. phone switched to Cobalt Light) must NOT
+      // clobber this browser's local theme/mode, while still applying desktop surface.
+      applyServerAppearance({ theme: 'cobalt', mode: 'light', surface: 'flat' });
+      expect(env.dataset).toEqual({ theme: 'tokyo-night', mode: 'dark', surface: 'flat' });
+      expect(readAppliedAppearance()).toEqual({
+        theme: 'tokyo-night',
+        mode: 'dark',
+        surface: 'flat',
+      });
+
+      // Re-enabling sync applies server theme and mode immediately.
+      setAppearanceSyncEnabled(true);
+      expect(isAppearanceSyncEnabled()).toBe(true);
+      expect(env.localStorage.getItem(appearanceSyncKey)).toBeNull();
+
+      applyServerAppearance({ theme: 'cobalt', mode: 'light', surface: 'flat' });
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'light', surface: 'flat' });
+    } finally {
+      setAppearanceSyncEnabled(true);
+      detach();
+    }
+  });
 });

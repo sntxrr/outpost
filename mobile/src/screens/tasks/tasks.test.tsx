@@ -5,7 +5,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/navigation';
 import { syntheticTasks } from '@/synthetic';
-import { getPaletteTokens, ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
+import { ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
 
 import { TasksScreen } from './TasksScreen';
 
@@ -101,33 +101,30 @@ describe('TasksScreen prototype', () => {
     expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
   });
 
-  it('folds the task list picker into ShellHeader and unifies the single status strip on phone', async () => {
+  it('folds task views and lists into ShellHeader and removes the redundant filter strip on phone', async () => {
     await renderTasks({ width: 375, height: 667 });
 
-    // List picker lives inside ShellHeader's title slot (no duplicate list chips row).
+    // List/view picker lives inside ShellHeader's title slot (no redundant toolbar below it).
     const titleSlot = screen.getByTestId('shell-header-title-slot');
     const picker = within(titleSlot).getByTestId('tasks-list-picker');
     expect(StyleSheet.flatten(picker.props.style).minHeight).toBeGreaterThanOrEqual(44);
     expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
       syntheticTasks.length,
     );
-    expect(screen.queryByTestId('tasks-list-chips-row')).toBeNull();
-
-    // Unified chrome band: ShellHeader suppresses bottom hairline, toolbar renders on bgChrome with tight padding.
-    const lightGraphite = getPaletteTokens('graphite', 'light').colors;
+    expect(screen.queryByTestId('tasks-toolbar')).toBeNull();
     expect(
       StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(0);
-    const toolbarStyle = StyleSheet.flatten(
-      screen.getByTestId('tasks-toolbar').props.style,
-    );
-    expect(toolbarStyle.backgroundColor).toBe(lightGraphite.bgChrome);
-    expect(toolbarStyle.borderBottomWidth).toBe(1);
-    expect(toolbarStyle.paddingTop).toBe(2);
-    expect(toolbarStyle.paddingBottom).toBe(6);
+    ).toBe(1);
 
-    // Open list picker and switch to Personal -> filters visible tasks cleanly.
+    // Open header picker and switch to Active view, then to Personal list.
     await fireEvent.press(picker);
+    await fireEvent.press(screen.getByTestId('tasks-status-filter-active'));
+    const activeTasks = syntheticTasks.filter((t) => t.column_id !== 'done');
+    expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
+      activeTasks.length,
+    );
+
+    await fireEvent.press(screen.getByTestId('tasks-list-picker'));
     await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
     const personalTasks = syntheticTasks.filter((t) => t.list_id === 'lst_personal');
     const nonPersonalTask = syntheticTasks.find((t) => t.list_id !== 'lst_personal')!;

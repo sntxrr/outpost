@@ -95,35 +95,40 @@ describe('App entry and shell integration', () => {
         </SafeAreaProvider>,
       );
 
-      // Email active: 44pt header, mailbox picker in header, unified hairline off.
+      // Email active: 44pt header, mailbox picker in header, no redundant filter strip, hairline on.
       expect(
         StyleSheet.flatten(screen.getByTestId('shell-header-row').props.style).height,
       ).toBe(44);
       expect(screen.getByTestId('email-mailbox-picker')).toBeTruthy();
+      expect(screen.queryByTestId('email-filter-bar')).toBeNull();
       expect(screen.queryByTestId('tasks-list-picker')).toBeNull();
+      expect(screen.queryByTestId('notes-folder-picker')).toBeNull();
       expect(screen.queryByTestId('notes-new-button')).toBeNull();
       expect(
         StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-      ).toBe(0);
+      ).toBe(1);
 
-      // Switch to Tasks: list picker takes over header, Email picker gone, unified hairline off.
+      // Switch to Tasks: views/lists picker takes over header, no redundant toolbar, hairline on.
       await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
       expect(screen.getByTestId('tasks-list-picker')).toBeTruthy();
+      expect(screen.queryByTestId('tasks-toolbar')).toBeNull();
       expect(screen.queryByTestId('email-mailbox-picker')).toBeNull();
+      expect(screen.queryByTestId('notes-folder-picker')).toBeNull();
       expect(screen.queryByTestId('notes-new-button')).toBeNull();
       expect(
         StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-      ).toBe(0);
+      ).toBe(1);
 
-      // Switch to Notes: static "Notes" title + "+ New Note" in right actions, pickers gone.
+      // Switch to Notes: folder picker in title slot + "+ New Note" in right actions, no redundant strip, hairline on.
       await fireEvent.press(screen.getByTestId('nav-tab-notes'));
-      expect(screen.getByTestId('shell-header-title').props.children).toBe('Notes');
+      expect(screen.getByTestId('notes-folder-picker')).toBeTruthy();
+      expect(screen.queryByTestId('notes-folder-strip-bar')).toBeNull();
       expect(screen.getByTestId('notes-new-button')).toBeTruthy();
       expect(screen.queryByTestId('email-mailbox-picker')).toBeNull();
       expect(screen.queryByTestId('tasks-list-picker')).toBeNull();
       expect(
         StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-      ).toBe(0);
+      ).toBe(1);
 
       // Switch to Calendar: no leaked controls, bottom hairline restored.
       await fireEvent.press(screen.getByTestId('nav-tab-calendar'));
@@ -134,8 +139,9 @@ describe('App entry and shell integration', () => {
         StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
       ).toBe(1);
 
-      // Switch to Settings: no leaked controls, bottom hairline restored.
-      await fireEvent.press(screen.getByTestId('shell-settings-button'));
+      // Switch to Settings via user avatar menu: no leaked controls, bottom hairline restored.
+      await fireEvent.press(screen.getByTestId('shell-user-menu-button'));
+      await fireEvent.press(screen.getByTestId('user-menu-settings'));
       expect(screen.getByTestId('shell-header-title').props.children).toBe('Settings');
       expect(screen.queryByTestId('shell-header-title-slot')).toBeNull();
       expect(screen.queryByTestId('shell-header-right-actions')).toBeNull();

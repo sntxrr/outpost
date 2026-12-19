@@ -30,6 +30,7 @@ import type { OutpostAuthStore } from './store';
 export const WIPE_IN_PROGRESS_FILENAME = 'outpost-wipe-in-progress.json';
 export const PRE_FIRST_PAINT_APPEARANCE_FILENAME = 'outpost-appearance-cache.json';
 export const SESSION_METADATA_FILENAME = 'outpost-session-meta.json';
+export const USER_PHOTO_CACHE_FILENAME = 'outpost-user-photo.json';
 
 const VALID_WIPE_REASONS = new Set<TerminalWipeReason>([
   'user_sign_out',
@@ -54,6 +55,11 @@ export interface PreFirstPaintAppearanceSnapshot {
   readonly etag?: string | null;
   /** True when the user picked a local change offline that has not yet been PATCHed to the server. */
   readonly pendingSync?: boolean;
+  /**
+   * Whether mobile Appearance (palette & light/dark mode) syncs with the user's Outpost account
+   * across web and mobile. Defaults to `true` when omitted.
+   */
+  readonly syncWithAccount?: boolean;
 }
 
 export interface PreFirstPaintAppearanceStore {
@@ -70,12 +76,25 @@ export interface CachedSessionMetadata {
   readonly email?: string;
   readonly displayName?: string;
   readonly isAdmin?: boolean;
+  readonly photoEtag?: string | null;
 }
 
 export interface SessionMetadataStore {
   readonly filePath: string;
   read(): Promise<CachedSessionMetadata | null>;
   write(meta: CachedSessionMetadata): Promise<void>;
+  clear(): Promise<void>;
+}
+
+export interface CachedUserPhoto {
+  readonly etag: string;
+  readonly dataUri: string;
+}
+
+export interface UserPhotoCacheStore {
+  readonly filePath: string;
+  read(): Promise<CachedUserPhoto | null>;
+  write(photo: CachedUserPhoto): Promise<void>;
   clear(): Promise<void>;
 }
 
@@ -179,6 +198,8 @@ function parsePreFirstPaintAppearanceJson(raw: string): PreFirstPaintAppearanceS
     const etag =
       typeof obj.etag === 'string' ? obj.etag : obj.etag === null ? null : undefined;
     const pendingSync = typeof obj.pendingSync === 'boolean' ? obj.pendingSync : undefined;
+    const syncWithAccount =
+      typeof obj.syncWithAccount === 'boolean' ? obj.syncWithAccount : undefined;
 
     return {
       paletteId: obj.paletteId as PaletteId,
@@ -186,6 +207,7 @@ function parsePreFirstPaintAppearanceJson(raw: string): PreFirstPaintAppearanceS
       ...(desktopSurface !== undefined ? { desktopSurface } : {}),
       ...(etag !== undefined ? { etag } : {}),
       ...(pendingSync !== undefined ? { pendingSync } : {}),
+      ...(syncWithAccount !== undefined ? { syncWithAccount } : {}),
     };
   } catch {
     return null;
@@ -247,6 +269,7 @@ function parseSessionMetadataJson(raw: string): CachedSessionMetadata | null {
       ...(typeof obj.email === 'string' ? { email: obj.email } : {}),
       ...(typeof obj.displayName === 'string' ? { displayName: obj.displayName } : {}),
       ...(typeof obj.isAdmin === 'boolean' ? { isAdmin: obj.isAdmin } : {}),
+      ...(typeof obj.photoEtag === 'string' ? { photoEtag: obj.photoEtag } : {}),
     };
   } catch {
     return null;
@@ -283,6 +306,59 @@ export function createSessionMetadataStore(
   };
 }
 
+function parseUserPhotoJson(raw: string): CachedUserPhoto | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.etag !== 'string' ||
+      !obj.etag.trim() ||
+      typeof obj.dataUri !== 'string' ||
+      !obj.dataUri.startsWith('data:image/')
+    ) {
+      return null;
+    }
+    return {
+      etag: obj.etag.trim(),
+      dataUri: obj.dataUri,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * App-private backup-excluded local copy of the signed-in User's profile photo
+ * so `UserAvatar` stays crisp offline and on cold launches without network access.
+ * Always deleted on full device wipe.
+ */
+export function createUserPhotoCacheStore(
+  roots: StorageRootPaths,
+  textFiles: TextFileStore,
+): UserPhotoCacheStore {
+  const filePath = joinStoragePath(roots.persistentBaseDir, USER_PHOTO_CACHE_FILENAME);
+
+  return {
+    filePath,
+    async read(): Promise<CachedUserPhoto | null> {
+      const raw = await textFiles.readText(filePath);
+      if (raw === null) {
+        return null;
+      }
+      return parseUserPhotoJson(raw);
+    },
+    async write(photo: CachedUserPhoto): Promise<void> {
+      await textFiles.writeText(filePath, JSON.stringify(photo));
+    },
+    async clear(): Promise<void> {
+      await textFiles.deleteFile(filePath);
+    },
+  };
+}
+
 export interface RegisterDeviceWipeParticipantsOptions {
   readonly wipeCoordinator: TerminalWipeCoordinator;
   readonly roots: StorageRootPaths;
@@ -296,6 +372,7 @@ export interface RegisterDeviceWipeParticipantsOptions {
   readonly stopEngines?: () => void | Promise<void>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
+  readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
   readonly onResetTheme?: () => void;
   readonly onWipeComplete?: (event: TerminalWipeEvent) => void | Promise<void>;
 }
@@ -326,6 +403,7 @@ export function registerDeviceWipeParticipants(
     stopEngines,
     appearanceCacheStore,
     sessionMetadataStore,
+    userPhotoCacheStore,
     onResetTheme,
     onWipeComplete,
   } = options;
@@ -433,6 +511,14 @@ export function registerDeviceWipeParticipants(
         }
       }
 
+      if (userPhotoCacheStore) {
+        try {
+          await userPhotoCacheStore.clear();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
       if (errors.length === 1) {
         throw errors[0];
       }
@@ -485,13 +571,14 @@ export async function hasLeftoverLocalData(
     return true;
   }
 
-  const [sessionMetaRaw, appearanceRaw] = await Promise.all([
+  const [sessionMetaRaw, appearanceRaw, photoRaw] = await Promise.all([
     textFiles.readText(joinStoragePath(roots.persistentBaseDir, SESSION_METADATA_FILENAME)),
     textFiles.readText(
       joinStoragePath(roots.persistentBaseDir, PRE_FIRST_PAINT_APPEARANCE_FILENAME),
     ),
+    textFiles.readText(joinStoragePath(roots.persistentBaseDir, USER_PHOTO_CACHE_FILENAME)),
   ]);
-  return sessionMetaRaw !== null || appearanceRaw !== null;
+  return sessionMetaRaw !== null || appearanceRaw !== null || photoRaw !== null;
 }
 
 export interface RunStartupWipeRecoveryOptions {

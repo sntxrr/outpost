@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Standalone } from '../../account/standalone';
 import { preferencesQuery } from '../../api/queries';
 import { APIError } from '../../api/result';
-import { applyAppearance } from '../../appearance/use-appearance';
+import { applyServerAppearance, useAppearanceSyncEnabled } from '../../appearance/use-appearance';
 import { readOverlayHistoryStack } from '../../lib/overlay-history';
 import { isPhoneViewport, useIsPhone } from '../../lib/phone';
 import { useMailAccounts } from '../accounts-query';
@@ -101,9 +101,10 @@ export function ComposeWindow({ userID, draftID }: { userID: string; draftID: st
   // Keep the pop-out window in sync with the user's saved Surface, theme and
   // mode even when opened directly without visiting the Workspace first.
   const { data: prefs } = useQuery(preferencesQuery(userID));
+  const appearanceSyncEnabled = useAppearanceSyncEnabled();
   useEffect(() => {
-    if (prefs) applyAppearance({ theme: prefs.theme, mode: prefs.mode, surface: prefs.surface });
-  }, [prefs]);
+    if (prefs) applyServerAppearance({ theme: prefs.theme, mode: prefs.mode, surface: prefs.surface });
+  }, [prefs, appearanceSyncEnabled]);
 
   useEffect(() => {
     document.title = 'New message · Outpost';
