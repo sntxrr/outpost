@@ -40,7 +40,14 @@ INSERT INTO oauth_families (
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: InsertOAuthToken :exec
-INSERT INTO oauth_tokens (token_hash, family_id, kind, expires_at, scopes) VALUES (?, ?, ?, ?, ?);
+INSERT INTO oauth_tokens (token_hash, family_id, kind, expires_at, scopes, parent_refresh_hash)
+VALUES (?, ?, ?, ?, ?, ?);
+
+-- name: GetOAuthTokenByHash :one
+SELECT * FROM oauth_tokens WHERE token_hash = ? AND kind = ?;
+
+-- name: DeleteOAuthTokenByHash :exec
+DELETE FROM oauth_tokens WHERE token_hash = ? AND kind = ?;
 
 -- name: GetOAuthCredential :one
 SELECT t.*, f.client_id, f.user_id, f.purpose, f.resource, f.idle_expires_at, f.absolute_expires_at,
@@ -53,8 +60,24 @@ JOIN workspaces w ON w.user_id = u.id
 WHERE t.token_hash = ? AND t.kind = ?;
 
 -- name: RotateOAuthRefresh :exec
-UPDATE oauth_tokens SET rotated_at = ?, retry_envelope = ?
+UPDATE oauth_tokens
+SET rotated_at = ?, retry_envelope = ?, retry_attempt_id = ?, parent_refresh_hash = NULL
 WHERE token_hash = ?;
+
+-- name: UpdateOAuthRetryEnvelope :exec
+UPDATE oauth_tokens
+SET retry_envelope = ?
+WHERE token_hash = ? AND retry_envelope IS NOT NULL;
+
+-- name: ClearOAuthRetryEnvelopeByHash :execrows
+UPDATE oauth_tokens
+SET retry_envelope = NULL, retry_attempt_id = NULL
+WHERE token_hash = ? AND (retry_envelope IS NOT NULL OR retry_attempt_id IS NOT NULL);
+
+-- name: ClearOAuthTokenParentRefreshHash :exec
+UPDATE oauth_tokens
+SET parent_refresh_hash = NULL
+WHERE token_hash = ? AND parent_refresh_hash IS NOT NULL;
 
 -- name: TouchOAuthFamily :exec
 UPDATE oauth_families
@@ -93,7 +116,20 @@ WHERE (
 AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE family_id = oauth_families.id AND kind = 'access');
 
 -- name: ClearOAuthRetryEnvelopes :execrows
-UPDATE oauth_tokens SET retry_envelope = NULL WHERE rotated_at <= ? AND retry_envelope IS NOT NULL;
+UPDATE oauth_tokens
+SET retry_envelope = NULL, retry_attempt_id = NULL
+WHERE retry_envelope IS NOT NULL
+  AND rotated_at IS NOT NULL
+  AND (
+      (
+          EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          AND rotated_at <= CAST(sqlc.arg(mobile_before) AS TEXT)
+      )
+      OR (
+          NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          AND rotated_at <= CAST(sqlc.arg(default_before) AS TEXT)
+      )
+  );
 
 -- name: FindOAuthTokenFamily :one
 SELECT f.id FROM oauth_tokens t JOIN oauth_families f ON f.id = t.family_id

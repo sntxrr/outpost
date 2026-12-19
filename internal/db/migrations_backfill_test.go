@@ -1289,8 +1289,7 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreDesktopID).Scan(&deskTokCount); err != nil || deskTokCount != 2 {
 		t.Fatalf("mobile_oauth_families desktop token count = (%d, %v), want 2", deskTokCount, err)
 	}
-	// Verify preserved desktop tokens keep exact kind, scopes, expires_at, and are
-	// immediately usable through the live GetOAuthCredential query.
+	// Verify preserved desktop tokens keep exact kind, scopes, and expires_at.
 	for _, want := range []struct {
 		hash   string
 		kind   string
@@ -1299,17 +1298,20 @@ func TestSQLMigrationBackfills(t *testing.T) {
 		{"tok-desktop-access-31", "access", "workspace:read offline_access"},
 		{"tok-desktop-refresh-31", "refresh", "workspace:read offline_access"},
 	} {
-		cred, err := s.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{
-			TokenHash: want.hash,
-			Kind:      want.kind,
-		})
+		var famID, scopes, expiresAt string
+		var idleExp, absExp sql.NullString
+		err := s.Reader().QueryRowContext(ctx, `
+			SELECT t.family_id, t.scopes, t.expires_at, f.idle_expires_at, f.absolute_expires_at
+			FROM oauth_tokens t JOIN oauth_families f ON f.id = t.family_id
+			WHERE t.token_hash = ? AND t.kind = ?`, want.hash, want.kind,
+		).Scan(&famID, &scopes, &expiresAt, &idleExp, &absExp)
 		if err != nil {
-			t.Fatalf("mobile_oauth_families desktop GetOAuthCredential(%s, %s): %v", want.hash, want.kind, err)
+			t.Fatalf("mobile_oauth_families desktop token(%s, %s): %v", want.hash, want.kind, err)
 		}
-		if cred.FamilyID != mobPreDesktopID || cred.Scopes != want.scopes || cred.ExpiresAt != mobFutureIdle ||
-			!cred.IdleExpiresAt.Valid || cred.IdleExpiresAt.String != mobFutureIdle ||
-			!cred.AbsoluteExpiresAt.Valid || cred.AbsoluteExpiresAt.String != mobFutureAbs {
-			t.Fatalf("mobile_oauth_families desktop credential(%s) = %+v", want.hash, cred)
+		if famID != mobPreDesktopID || scopes != want.scopes || expiresAt != mobFutureIdle ||
+			!idleExp.Valid || idleExp.String != mobFutureIdle ||
+			!absExp.Valid || absExp.String != mobFutureAbs {
+			t.Fatalf("mobile_oauth_families desktop token(%s) = (fam=%q, scopes=%q, exp=%q, idle=%v, abs=%v)", want.hash, famID, scopes, expiresAt, idleExp, absExp)
 		}
 	}
 
@@ -1336,15 +1338,19 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreMCPFamID).Scan(&mcpTokCount); err != nil || mcpTokCount != 2 {
 		t.Fatalf("mobile_oauth_families MCP token count = (%d, %v), want 2", mcpTokCount, err)
 	}
-	// Verify preserved MCP tokens remain usable through live GetOAuthCredential and GetMCPConnectionByFamilyID queries.
-	mcpCred, err := s.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{
-		TokenHash: "tok-mcp-access-31",
-		Kind:      "access",
-	})
-	if err != nil || mcpCred.FamilyID != mobPreMCPFamID || mcpCred.Purpose != "mcp" || mcpCred.Scopes != "mcp" ||
-		!mcpCred.IdleExpiresAt.Valid || mcpCred.IdleExpiresAt.String != mobFutureIdle ||
-		!mcpCred.AbsoluteExpiresAt.Valid || mcpCred.AbsoluteExpiresAt.String != mobFutureAbs {
-		t.Fatalf("mobile_oauth_families MCP GetOAuthCredential = (%+v, %v)", mcpCred, err)
+	// Verify preserved MCP tokens and connection remain intact.
+	var mcpTokFam, mcpTokPurpose, mcpTokScopes string
+	var mcpTokIdle, mcpTokAbs sql.NullString
+	if err := s.Reader().QueryRowContext(ctx, `
+		SELECT t.family_id, f.purpose, t.scopes, f.idle_expires_at, f.absolute_expires_at
+		FROM oauth_tokens t JOIN oauth_families f ON f.id = t.family_id
+		WHERE t.token_hash = 'tok-mcp-access-31' AND t.kind = 'access'`,
+	).Scan(&mcpTokFam, &mcpTokPurpose, &mcpTokScopes, &mcpTokIdle, &mcpTokAbs); err != nil ||
+		mcpTokFam != mobPreMCPFamID || mcpTokPurpose != "mcp" || mcpTokScopes != "mcp" ||
+		!mcpTokIdle.Valid || mcpTokIdle.String != mobFutureIdle ||
+		!mcpTokAbs.Valid || mcpTokAbs.String != mobFutureAbs {
+		t.Fatalf("mobile_oauth_families MCP token = (fam=%q, purpose=%q, scopes=%q, idle=%v, abs=%v, err=%v)",
+			mcpTokFam, mcpTokPurpose, mcpTokScopes, mcpTokIdle, mcpTokAbs, err)
 	}
 	mcpConnRow, err := s.Queries().GetMCPConnectionByFamilyID(ctx, mobPreMCPFamID)
 	if err != nil || mcpConnRow.ID != mobPreMCPConnID || mcpConnRow.MaxExpiresAt != mobFutureAbs {
@@ -1407,6 +1413,26 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {
 		t.Fatalf("pre-migration backup glob: %v", err)
+	}
+	// Verify migrated desktop OAuth credentials remain readable via live sqlcgen GetOAuthCredential at HEAD.
+	for _, want := range []struct {
+		hash   string
+		kind   string
+		scopes string
+	}{
+		{"tok-desktop-access-31", "access", "workspace:read offline_access"},
+		{"tok-desktop-refresh-31", "refresh", "workspace:read offline_access"},
+	} {
+		cred, err := s.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{
+			TokenHash: want.hash,
+			Kind:      want.kind,
+		})
+		if err != nil {
+			t.Fatalf("HEAD GetOAuthCredential(%s, %s): %v", want.hash, want.kind, err)
+		}
+		if cred.FamilyID != mobPreDesktopID || cred.Scopes != want.scopes || cred.RetryAttemptID.Valid || cred.ParentRefreshHash.Valid {
+			t.Fatalf("HEAD GetOAuthCredential(%s) = %+v", want.hash, cred)
+		}
 	}
 	_ = s.Close()
 }

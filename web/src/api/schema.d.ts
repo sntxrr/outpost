@@ -44959,6 +44959,7 @@ export interface operations {
             content: {
                 "application/x-www-form-urlencoded": {
                     app_version?: string;
+                    attempt_id?: string;
                     client_id: string;
                     code?: string;
                     code_verifier?: string;

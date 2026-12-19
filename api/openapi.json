@@ -68164,6 +68164,9 @@
                   "app_version": {
                     "type": "string"
                   },
+                  "attempt_id": {
+                    "type": "string"
+                  },
                   "client_id": {
                     "type": "string"
                   },

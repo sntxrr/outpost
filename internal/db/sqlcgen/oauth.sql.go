@@ -10,16 +10,59 @@ import (
 	"database/sql"
 )
 
-const clearOAuthRetryEnvelopes = `-- name: ClearOAuthRetryEnvelopes :execrows
-UPDATE oauth_tokens SET retry_envelope = NULL WHERE rotated_at <= ? AND retry_envelope IS NOT NULL
+const clearOAuthRetryEnvelopeByHash = `-- name: ClearOAuthRetryEnvelopeByHash :execrows
+UPDATE oauth_tokens
+SET retry_envelope = NULL, retry_attempt_id = NULL
+WHERE token_hash = ? AND (retry_envelope IS NOT NULL OR retry_attempt_id IS NOT NULL)
 `
 
-func (q *Queries) ClearOAuthRetryEnvelopes(ctx context.Context, rotatedAt sql.NullString) (int64, error) {
-	result, err := q.db.ExecContext(ctx, clearOAuthRetryEnvelopes, rotatedAt)
+func (q *Queries) ClearOAuthRetryEnvelopeByHash(ctx context.Context, tokenHash string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, clearOAuthRetryEnvelopeByHash, tokenHash)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const clearOAuthRetryEnvelopes = `-- name: ClearOAuthRetryEnvelopes :execrows
+UPDATE oauth_tokens
+SET retry_envelope = NULL, retry_attempt_id = NULL
+WHERE retry_envelope IS NOT NULL
+  AND rotated_at IS NOT NULL
+  AND (
+      (
+          EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          AND rotated_at <= CAST(?1 AS TEXT)
+      )
+      OR (
+          NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          AND rotated_at <= CAST(?2 AS TEXT)
+      )
+  )
+`
+
+type ClearOAuthRetryEnvelopesParams struct {
+	MobileBefore  string `json:"mobile_before"`
+	DefaultBefore string `json:"default_before"`
+}
+
+func (q *Queries) ClearOAuthRetryEnvelopes(ctx context.Context, arg ClearOAuthRetryEnvelopesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, clearOAuthRetryEnvelopes, arg.MobileBefore, arg.DefaultBefore)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const clearOAuthTokenParentRefreshHash = `-- name: ClearOAuthTokenParentRefreshHash :exec
+UPDATE oauth_tokens
+SET parent_refresh_hash = NULL
+WHERE token_hash = ? AND parent_refresh_hash IS NOT NULL
+`
+
+func (q *Queries) ClearOAuthTokenParentRefreshHash(ctx context.Context, tokenHash string) error {
+	_, err := q.db.ExecContext(ctx, clearOAuthTokenParentRefreshHash, tokenHash)
+	return err
 }
 
 const deleteExpiredOAuthAccess = `-- name: DeleteExpiredOAuthAccess :execrows
@@ -122,6 +165,20 @@ DELETE FROM oauth_families WHERE id = ?
 
 func (q *Queries) DeleteOAuthFamily(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, deleteOAuthFamily, id)
+	return err
+}
+
+const deleteOAuthTokenByHash = `-- name: DeleteOAuthTokenByHash :exec
+DELETE FROM oauth_tokens WHERE token_hash = ? AND kind = ?
+`
+
+type DeleteOAuthTokenByHashParams struct {
+	TokenHash string `json:"token_hash"`
+	Kind      string `json:"kind"`
+}
+
+func (q *Queries) DeleteOAuthTokenByHash(ctx context.Context, arg DeleteOAuthTokenByHashParams) error {
+	_, err := q.db.ExecContext(ctx, deleteOAuthTokenByHash, arg.TokenHash, arg.Kind)
 	return err
 }
 
@@ -256,7 +313,7 @@ func (q *Queries) GetOAuthCode(ctx context.Context, codeHash string) (GetOAuthCo
 }
 
 const getOAuthCredential = `-- name: GetOAuthCredential :one
-SELECT t.token_hash, t.family_id, t.kind, t.scopes, t.expires_at, t.rotated_at, t.retry_envelope, f.client_id, f.user_id, f.purpose, f.resource, f.idle_expires_at, f.absolute_expires_at,
+SELECT t.token_hash, t.family_id, t.kind, t.scopes, t.expires_at, t.rotated_at, t.retry_envelope, t.retry_attempt_id, t.parent_refresh_hash, f.client_id, f.user_id, f.purpose, f.resource, f.idle_expires_at, f.absolute_expires_at,
     f.device_name, f.device_platform, f.app_version,
     u.is_admin, u.mcp_enabled, w.id AS workspace_id
 FROM oauth_tokens t
@@ -279,6 +336,8 @@ type GetOAuthCredentialRow struct {
 	ExpiresAt         string         `json:"expires_at"`
 	RotatedAt         sql.NullString `json:"rotated_at"`
 	RetryEnvelope     sql.NullString `json:"retry_envelope"`
+	RetryAttemptID    sql.NullString `json:"retry_attempt_id"`
+	ParentRefreshHash sql.NullString `json:"parent_refresh_hash"`
 	ClientID          string         `json:"client_id"`
 	UserID            string         `json:"user_id"`
 	Purpose           string         `json:"purpose"`
@@ -304,6 +363,8 @@ func (q *Queries) GetOAuthCredential(ctx context.Context, arg GetOAuthCredential
 		&i.ExpiresAt,
 		&i.RotatedAt,
 		&i.RetryEnvelope,
+		&i.RetryAttemptID,
+		&i.ParentRefreshHash,
 		&i.ClientID,
 		&i.UserID,
 		&i.Purpose,
@@ -316,6 +377,32 @@ func (q *Queries) GetOAuthCredential(ctx context.Context, arg GetOAuthCredential
 		&i.IsAdmin,
 		&i.McpEnabled,
 		&i.WorkspaceID,
+	)
+	return i, err
+}
+
+const getOAuthTokenByHash = `-- name: GetOAuthTokenByHash :one
+SELECT token_hash, family_id, kind, scopes, expires_at, rotated_at, retry_envelope, retry_attempt_id, parent_refresh_hash FROM oauth_tokens WHERE token_hash = ? AND kind = ?
+`
+
+type GetOAuthTokenByHashParams struct {
+	TokenHash string `json:"token_hash"`
+	Kind      string `json:"kind"`
+}
+
+func (q *Queries) GetOAuthTokenByHash(ctx context.Context, arg GetOAuthTokenByHashParams) (OauthToken, error) {
+	row := q.db.QueryRowContext(ctx, getOAuthTokenByHash, arg.TokenHash, arg.Kind)
+	var i OauthToken
+	err := row.Scan(
+		&i.TokenHash,
+		&i.FamilyID,
+		&i.Kind,
+		&i.Scopes,
+		&i.ExpiresAt,
+		&i.RotatedAt,
+		&i.RetryEnvelope,
+		&i.RetryAttemptID,
+		&i.ParentRefreshHash,
 	)
 	return i, err
 }
@@ -439,15 +526,17 @@ func (q *Queries) InsertOAuthFamily(ctx context.Context, arg InsertOAuthFamilyPa
 }
 
 const insertOAuthToken = `-- name: InsertOAuthToken :exec
-INSERT INTO oauth_tokens (token_hash, family_id, kind, expires_at, scopes) VALUES (?, ?, ?, ?, ?)
+INSERT INTO oauth_tokens (token_hash, family_id, kind, expires_at, scopes, parent_refresh_hash)
+VALUES (?, ?, ?, ?, ?, ?)
 `
 
 type InsertOAuthTokenParams struct {
-	TokenHash string `json:"token_hash"`
-	FamilyID  string `json:"family_id"`
-	Kind      string `json:"kind"`
-	ExpiresAt string `json:"expires_at"`
-	Scopes    string `json:"scopes"`
+	TokenHash         string         `json:"token_hash"`
+	FamilyID          string         `json:"family_id"`
+	Kind              string         `json:"kind"`
+	ExpiresAt         string         `json:"expires_at"`
+	Scopes            string         `json:"scopes"`
+	ParentRefreshHash sql.NullString `json:"parent_refresh_hash"`
 }
 
 func (q *Queries) InsertOAuthToken(ctx context.Context, arg InsertOAuthTokenParams) error {
@@ -457,6 +546,7 @@ func (q *Queries) InsertOAuthToken(ctx context.Context, arg InsertOAuthTokenPara
 		arg.Kind,
 		arg.ExpiresAt,
 		arg.Scopes,
+		arg.ParentRefreshHash,
 	)
 	return err
 }
@@ -476,18 +566,25 @@ func (q *Queries) MarkOAuthCodeUsed(ctx context.Context, arg MarkOAuthCodeUsedPa
 }
 
 const rotateOAuthRefresh = `-- name: RotateOAuthRefresh :exec
-UPDATE oauth_tokens SET rotated_at = ?, retry_envelope = ?
+UPDATE oauth_tokens
+SET rotated_at = ?, retry_envelope = ?, retry_attempt_id = ?, parent_refresh_hash = NULL
 WHERE token_hash = ?
 `
 
 type RotateOAuthRefreshParams struct {
-	RotatedAt     sql.NullString `json:"rotated_at"`
-	RetryEnvelope sql.NullString `json:"retry_envelope"`
-	TokenHash     string         `json:"token_hash"`
+	RotatedAt      sql.NullString `json:"rotated_at"`
+	RetryEnvelope  sql.NullString `json:"retry_envelope"`
+	RetryAttemptID sql.NullString `json:"retry_attempt_id"`
+	TokenHash      string         `json:"token_hash"`
 }
 
 func (q *Queries) RotateOAuthRefresh(ctx context.Context, arg RotateOAuthRefreshParams) error {
-	_, err := q.db.ExecContext(ctx, rotateOAuthRefresh, arg.RotatedAt, arg.RetryEnvelope, arg.TokenHash)
+	_, err := q.db.ExecContext(ctx, rotateOAuthRefresh,
+		arg.RotatedAt,
+		arg.RetryEnvelope,
+		arg.RetryAttemptID,
+		arg.TokenHash,
+	)
 	return err
 }
 
@@ -559,5 +656,21 @@ func (q *Queries) TouchOAuthFamily(ctx context.Context, arg TouchOAuthFamilyPara
 		arg.AppVersion,
 		arg.ID,
 	)
+	return err
+}
+
+const updateOAuthRetryEnvelope = `-- name: UpdateOAuthRetryEnvelope :exec
+UPDATE oauth_tokens
+SET retry_envelope = ?
+WHERE token_hash = ? AND retry_envelope IS NOT NULL
+`
+
+type UpdateOAuthRetryEnvelopeParams struct {
+	RetryEnvelope sql.NullString `json:"retry_envelope"`
+	TokenHash     string         `json:"token_hash"`
+}
+
+func (q *Queries) UpdateOAuthRetryEnvelope(ctx context.Context, arg UpdateOAuthRetryEnvelopeParams) error {
+	_, err := q.db.ExecContext(ctx, updateOAuthRetryEnvelope, arg.RetryEnvelope, arg.TokenHash)
 	return err
 }

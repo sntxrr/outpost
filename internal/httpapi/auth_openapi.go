@@ -66,7 +66,7 @@ func registerAuthProtocolOperations(api huma.API) {
 		Summary: "Exchange an authorization code or rotate a refresh token",
 		RequestBody: oauthFormSchema([]string{"client_id", "grant_type"},
 			"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource",
-			"device_name", "device_platform", "app_version"),
+			"attempt_id", "device_name", "device_platform", "app_version"),
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Issued tokens", Content: map[string]*huma.MediaType{"application/json": {Schema: tokenSchema}}},
 			"400": oauthError, "503": oauthError, "500": oauthError,

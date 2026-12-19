@@ -143,7 +143,7 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			if form.Get("refresh_token") == "" {
 				return nil, oauthRequestError("invalid_request")
 			}
-			return svc.RefreshOAuth(ctx, clientID, form.Get("refresh_token"), form.Get("scope"), resource, meta, clientIP)
+			return svc.RefreshOAuth(ctx, clientID, form.Get("refresh_token"), form.Get("scope"), resource, form.Get("attempt_id"), meta, clientIP)
 		case "":
 			return nil, oauthRequestError("invalid_request")
 		default:
@@ -336,7 +336,7 @@ func oauthError(err error) (int, string) {
 		return http.StatusBadRequest, requestErr.Error()
 	case errors.Is(err, auth.ErrOAuthClient):
 		return http.StatusBadRequest, "invalid_client"
-	case errors.Is(err, auth.ErrOAuthRedirect):
+	case errors.Is(err, auth.ErrOAuthRedirect), errors.Is(err, auth.ErrOAuthRequest):
 		return http.StatusBadRequest, "invalid_request"
 	case errors.Is(err, auth.ErrOAuthScope):
 		return http.StatusBadRequest, "invalid_scope"

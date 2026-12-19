@@ -44,6 +44,7 @@ const (
 	maxOAuthDeviceNameBytes     = 128
 	maxOAuthDevicePlatformBytes = 32
 	maxOAuthAppVersionBytes     = 64
+	maxOAuthAttemptIDBytes      = 128
 
 	accessLifetime         = 15 * time.Minute
 	codeLifetime           = 5 * time.Minute
@@ -51,6 +52,7 @@ const (
 	mcpRefreshIdleLifetime = 30 * 24 * time.Hour
 	mcpRefreshMaxLifetime  = 90 * 24 * time.Hour
 	refreshGrace           = 20 * time.Second
+	mobileRefreshGrace     = 72 * time.Hour
 	retryPurpose           = "oauth.refresh_retry"
 
 	// mobileRefreshNeverExpiresAt is the non-null UTC RFC 3339 sentinel stored
@@ -64,6 +66,7 @@ const (
 var (
 	ErrOAuthClient   = errors.New("unknown OAuth client")
 	ErrOAuthRedirect = errors.New("unregistered OAuth redirect URI")
+	ErrOAuthRequest  = errors.New("invalid OAuth request")
 	ErrOAuthScope    = errors.New("invalid OAuth scope")
 	ErrOAuthTarget   = errors.New("invalid OAuth resource target")
 	ErrOAuthGrant    = errors.New("invalid or expired OAuth grant")
@@ -648,7 +651,7 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			}); err != nil {
 				return err
 			}
-			tokens, err = mintOAuthTokens(ctx, q, now, familyID, normScopes, refreshExpiry, issueRefresh, true)
+			tokens, err = mintOAuthTokens(ctx, q, now, familyID, normScopes, refreshExpiry, "", issueRefresh, true)
 			if err != nil {
 				return err
 			}
@@ -774,7 +777,7 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			}); err != nil {
 				return err
 			}
-			tokens, err = mintOAuthTokens(ctx, q, now, familyID, ScopeMCP, db.FormatTime(idle), issueRefresh, false)
+			tokens, err = mintOAuthTokens(ctx, q, now, familyID, ScopeMCP, db.FormatTime(idle), "", issueRefresh, false)
 			if err != nil {
 				return err
 			}
@@ -791,7 +794,27 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 	return tokens, err
 }
 
-func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, familyID, scopes, refreshExpiry string, issueRefresh, includeFamilyID bool) (OAuthTokens, error) {
+func validOAuthAttemptID(raw string) bool {
+	if len(raw) == 0 || len(raw) > maxOAuthAttemptIDBytes {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func retryGraceForClient(clientID string) time.Duration {
+	if clientID == ClientIDMobile {
+		return mobileRefreshGrace
+	}
+	return refreshGrace
+}
+
+func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, familyID, scopes, refreshExpiry, parentRefreshHash string, issueRefresh, includeFamilyID bool) (OAuthTokens, error) {
 	accessExp := now.Add(accessLifetime)
 	if refreshExpiry != "" {
 		if capTime, err := parseTimestamp(refreshExpiry); err == nil && capTime.Before(accessExp) {
@@ -806,6 +829,7 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	if includeFamilyID {
 		out.FamilyID = familyID
 	}
+	parentHash := nullStr(parentRefreshHash)
 	var err error
 	out.AccessToken, err = generateOpaqueToken(32)
 	if err != nil {
@@ -813,7 +837,7 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	}
 	if err := q.InsertOAuthToken(ctx, sqlcgen.InsertOAuthTokenParams{
 		TokenHash: hashOpaqueToken("oauth.access", out.AccessToken), FamilyID: familyID, Kind: "access", Scopes: scopes,
-		ExpiresAt: db.FormatTime(accessExp),
+		ExpiresAt: db.FormatTime(accessExp), ParentRefreshHash: parentHash,
 	}); err != nil || !issueRefresh {
 		return out, err
 	}
@@ -824,12 +848,112 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	}
 	err = q.InsertOAuthToken(ctx, sqlcgen.InsertOAuthTokenParams{
 		TokenHash: hashOpaqueToken("oauth.refresh", out.RefreshToken), FamilyID: familyID,
-		Kind: "refresh", ExpiresAt: refreshExpiry, Scopes: scopes,
+		Kind: "refresh", ExpiresAt: refreshExpiry, Scopes: scopes, ParentRefreshHash: parentHash,
 	})
 	return out, err
 }
 
-func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, requestedResource string, meta OAuthDeviceMetadata, clientIP string) (OAuthTokens, error) {
+func revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, nowStr, clientIP string) error {
+	if err := q.DeleteOAuthFamily(ctx, row.FamilyID); err != nil {
+		return err
+	}
+	return insertAuditLog(ctx, q, nowStr, auditEntry{
+		WorkspaceID: row.WorkspaceID, ActorType: "user", ActorID: row.UserID, ClientIP: clientIP,
+		Action: "auth.oauth_refresh_reused", TargetType: "oauth_family", TargetID: row.FamilyID,
+	})
+}
+
+func (s *Service) recoverMobileRetryTokensTx(ctx context.Context, q *sqlcgen.Queries, now time.Time, row sqlcgen.GetOAuthCredentialRow, refreshHash string, cached OAuthTokens) (OAuthTokens, bool, error) {
+	if _, err := NormalizeOAuthScopesForClient(row.ClientID, "api", cached.Scope); err != nil {
+		return OAuthTokens{}, false, err
+	}
+	if cached.RefreshToken != "" {
+		succRefresh, err := q.GetOAuthTokenByHash(ctx, sqlcgen.GetOAuthTokenByHashParams{
+			TokenHash: hashOpaqueToken("oauth.refresh", cached.RefreshToken),
+			Kind:      "refresh",
+		})
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (succRefresh.FamilyID != row.FamilyID || succRefresh.RotatedAt.Valid)) {
+			return OAuthTokens{}, true, nil
+		}
+		if err != nil {
+			return OAuthTokens{}, false, err
+		}
+	}
+
+	oldAccessHash := hashOpaqueToken("oauth.access", cached.AccessToken)
+	accRow, err := q.GetOAuthTokenByHash(ctx, sqlcgen.GetOAuthTokenByHashParams{
+		TokenHash: oldAccessHash,
+		Kind:      "access",
+	})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return OAuthTokens{}, false, err
+	}
+	if err == nil && accRow.FamilyID == row.FamilyID {
+		if exp, perr := parseTimestamp(accRow.ExpiresAt); perr == nil && now.Before(exp) {
+			remaining := int64(exp.Sub(now) / time.Second)
+			if remaining > 0 {
+				cached.ExpiresIn = remaining
+				return cached, false, nil
+			}
+		}
+		if derr := q.DeleteOAuthTokenByHash(ctx, sqlcgen.DeleteOAuthTokenByHashParams{
+			TokenHash: oldAccessHash,
+			Kind:      "access",
+		}); derr != nil {
+			return OAuthTokens{}, false, derr
+		}
+	}
+
+	accessExp := now.Add(accessLifetime)
+	if row.IdleExpiresAt.Valid {
+		if capTime, perr := parseTimestamp(row.IdleExpiresAt.String); perr == nil && capTime.Before(accessExp) {
+			accessExp = capTime
+		}
+	}
+	if row.AbsoluteExpiresAt.Valid {
+		if capTime, perr := parseTimestamp(row.AbsoluteExpiresAt.String); perr == nil && capTime.Before(accessExp) {
+			accessExp = capTime
+		}
+	}
+	expiresIn := int64(accessExp.Sub(now) / time.Second)
+	if expiresIn < 0 {
+		expiresIn = 0
+	}
+	newAccess, err := generateOpaqueToken(32)
+	if err != nil {
+		return OAuthTokens{}, false, err
+	}
+	if err := q.InsertOAuthToken(ctx, sqlcgen.InsertOAuthTokenParams{
+		TokenHash:         hashOpaqueToken("oauth.access", newAccess),
+		FamilyID:          row.FamilyID,
+		Kind:              "access",
+		Scopes:            cached.Scope,
+		ExpiresAt:         db.FormatTime(accessExp),
+		ParentRefreshHash: nullStr(refreshHash),
+	}); err != nil {
+		return OAuthTokens{}, false, err
+	}
+	cached.AccessToken = newAccess
+	cached.ExpiresIn = expiresIn
+
+	plain, err := json.Marshal(cached)
+	if err != nil {
+		return OAuthTokens{}, false, err
+	}
+	envelope, err := s.crypto.EncryptForInstance(ctx, refreshHash, retryPurpose, plain)
+	if err != nil {
+		return OAuthTokens{}, false, err
+	}
+	if err := q.UpdateOAuthRetryEnvelope(ctx, sqlcgen.UpdateOAuthRetryEnvelopeParams{
+		RetryEnvelope: nullStr(envelope),
+		TokenHash:     refreshHash,
+	}); err != nil {
+		return OAuthTokens{}, false, err
+	}
+	return cached, false, nil
+}
+
+func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, requestedResource, attemptID string, meta OAuthDeviceMetadata, clientIP string) (OAuthTokens, error) {
 	var out OAuthTokens
 	var revoked string
 	if !ValidOpaqueToken(raw) {
@@ -851,24 +975,31 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			return ErrOAuthGrant
 		}
 
-		// Detect refresh-token replay outside the retry grace window BEFORE scope
-		// or resource validation so an attacker replaying a stolen token with a
-		// disallowed scope still trips reuse revocation.
+		// Detect refresh-token replay outside the retry grace window (or on
+		// outpost-mobile after first-use invalidation / attempt_id mismatch)
+		// BEFORE scope or resource validation so an attacker replaying a stolen
+		// token with a disallowed scope still trips reuse revocation.
 		var rotatedAt time.Time
 		if row.RotatedAt.Valid {
 			rotatedAt, err = parseTimestamp(row.RotatedAt.String)
 			if err != nil {
 				return err
 			}
-			if !now.Before(rotatedAt.Add(refreshGrace)) {
-				revoked = row.FamilyID
-				if err := q.DeleteOAuthFamily(ctx, revoked); err != nil {
-					return err
+			grace := retryGraceForClient(row.ClientID)
+			reused := !now.Before(rotatedAt.Add(grace))
+			if !reused && row.ClientID == ClientIDMobile {
+				if !row.RetryEnvelope.Valid || !row.RetryAttemptID.Valid || attemptID == "" {
+					reused = true
+				} else {
+					attemptHash := hashOpaqueToken("oauth.retry_attempt", attemptID)
+					if subtle.ConstantTimeCompare([]byte(row.RetryAttemptID.String), []byte(attemptHash)) != 1 {
+						reused = true
+					}
 				}
-				return insertAuditLog(ctx, q, nowStr, auditEntry{
-					WorkspaceID: row.WorkspaceID, ActorType: "user", ActorID: row.UserID,
-					Action: "auth.oauth_refresh_reused", TargetType: "oauth_family", TargetID: revoked,
-				})
+			}
+			if reused {
+				revoked = row.FamilyID
+				return revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
 			}
 		}
 
@@ -961,6 +1092,18 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			if normRequested != "" && (!oauthScopeSubset(normRequested, out.Scope) || !oauthScopeSubset(out.Scope, normRequested)) {
 				return ErrOAuthScope
 			}
+			if row.ClientID == ClientIDMobile {
+				recovered, needsTeardown, err := s.recoverMobileRetryTokensTx(ctx, q, now, row, hash, out)
+				if err != nil {
+					return err
+				}
+				if needsTeardown {
+					revoked = row.FamilyID
+					return revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+				}
+				out = recovered
+				return nil
+			}
 			remaining := int64(rotatedAt.Add(accessLifetime).Sub(now) / time.Second)
 			if remaining < 0 {
 				remaining = 0
@@ -971,6 +1114,9 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 
 		if expired {
 			return ErrOAuthGrant
+		}
+		if row.ClientID == ClientIDMobile && attemptID != "" && !validOAuthAttemptID(attemptID) {
+			return ErrOAuthRequest
 		}
 
 		var (
@@ -1029,22 +1175,47 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			}
 		}
 
-		out, err = mintOAuthTokens(ctx, q, now, row.FamilyID, scopes, refreshExpiry, issueRefresh, row.Purpose == "api")
+		// First use of a successor refresh token atomically invalidates its
+		// parent refresh token's retry envelope in the same write transaction.
+		if row.ParentRefreshHash.Valid {
+			if _, err := q.ClearOAuthRetryEnvelopeByHash(ctx, row.ParentRefreshHash.String); err != nil {
+				return err
+			}
+		}
+
+		persistRetryEnvelope := row.ClientID != ClientIDMobile || attemptID != ""
+		parentHashForSuccessors := ""
+		if row.ClientID == ClientIDMobile && persistRetryEnvelope {
+			parentHashForSuccessors = hash
+		}
+
+		out, err = mintOAuthTokens(ctx, q, now, row.FamilyID, scopes, refreshExpiry, parentHashForSuccessors, issueRefresh, row.Purpose == "api")
 		if err != nil {
 			return err
 		}
-		// Store the exact replacement pair encrypted so concurrent retries get
-		// the same credentials. All credentials used for lookup stay hashed.
-		plain, err := json.Marshal(out)
-		if err != nil {
-			return err
-		}
-		envelope, err := s.crypto.EncryptForInstance(ctx, hash, retryPurpose, plain)
-		if err != nil {
-			return err
+
+		var retryEnvelope, retryAttemptID sql.NullString
+		if persistRetryEnvelope {
+			// Store the exact replacement pair encrypted so retries get the
+			// same credentials. All credentials used for lookup stay hashed.
+			plain, err := json.Marshal(out)
+			if err != nil {
+				return err
+			}
+			envelope, err := s.crypto.EncryptForInstance(ctx, hash, retryPurpose, plain)
+			if err != nil {
+				return err
+			}
+			retryEnvelope = nullStr(envelope)
+			if row.ClientID == ClientIDMobile {
+				retryAttemptID = nullStr(hashOpaqueToken("oauth.retry_attempt", attemptID))
+			}
 		}
 		if err := q.RotateOAuthRefresh(ctx, sqlcgen.RotateOAuthRefreshParams{
-			TokenHash: hash, RotatedAt: nullStr(nowStr), RetryEnvelope: nullStr(envelope),
+			TokenHash:      hash,
+			RotatedAt:      nullStr(nowStr),
+			RetryEnvelope:  retryEnvelope,
+			RetryAttemptID: retryAttemptID,
 		}); err != nil {
 			return err
 		}
@@ -1088,6 +1259,32 @@ func oauthScopeSubset(requested, granted string) bool {
 	return true
 }
 
+func (s *Service) consumeOAuthAccessParentRetry(ctx context.Context, accessHash string) error {
+	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		row, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: accessHash, Kind: "access"})
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return authctx.ErrUnauthenticated
+			}
+			return err
+		}
+		if row.Purpose != "api" || strings.TrimSpace(row.Resource) != "" || hasOAuthScope(row.Scopes, ScopeMCP) {
+			return authctx.ErrUnauthenticated
+		}
+		expires, err := parseTimestamp(row.ExpiresAt)
+		if err != nil || !s.clock.Now().Before(expires) {
+			return authctx.ErrUnauthenticated
+		}
+		if !row.ParentRefreshHash.Valid {
+			return nil
+		}
+		if _, err := q.ClearOAuthRetryEnvelopeByHash(ctx, row.ParentRefreshHash.String); err != nil {
+			return err
+		}
+		return q.ClearOAuthTokenParentRefreshHash(ctx, accessHash)
+	})
+}
+
 func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.Principal, error) {
 	if strings.HasPrefix(raw, MCPAccessTokenScheme) || !ValidOpaqueToken(raw) {
 		return nil, authctx.ErrUnauthenticated
@@ -1100,6 +1297,11 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	expires, err := parseTimestamp(row.ExpiresAt)
 	if err != nil || !s.clock.Now().Before(expires) {
 		return nil, authctx.ErrUnauthenticated
+	}
+	if row.ParentRefreshHash.Valid {
+		if err := s.consumeOAuthAccessParentRetry(ctx, hash); err != nil {
+			return nil, err
+		}
 	}
 	return &authctx.Principal{
 		UserID: row.UserID, WorkspaceID: row.WorkspaceID, AuthKind: authctx.AuthKindOAuthBearer,
