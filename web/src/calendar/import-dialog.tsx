@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useId, useRef, useState, type FormEvent, type PointerEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
+import { PHONE_OVERLAY_CLASSES } from '../lib/overlay-history';
 import type { CalendarResource } from './dates';
+import { useCalendarPhoneNativeOverlay } from './use-phone-native-sheet';
 
 const newCalendar = 'new';
 const maxFileSize = 5 * 1024 * 1024;
@@ -23,7 +25,9 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
   retryKey: (body: object) => string;
 }) {
   const client = useQueryClient();
-  const dialog = useRef<HTMLDialogElement>(null);
+  const dialog = useRef<HTMLDialogElement | null>(null);
+  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const heading = useId();
   const [target, setTarget] = useState<string>();
@@ -34,6 +38,10 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
   const busy = useRef(false);
   const [error, setError] = useState('');
   const [jobID, setJobID] = useState<string>();
+  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
+    dialog.current = node;
+    setDialogEl(node);
+  }, []);
   const job = useQuery({
     queryKey: ['jobs', userID, jobID],
     enabled: !!jobID,
@@ -75,6 +83,31 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
       resetPreview();
     }
     onClose();
+  }
+
+  const sheetDirty = finished
+    ? false
+    : (pending || Boolean(preview) || Boolean(jobID) || name.trim() !== '' ? true : undefined);
+
+  const { isPhone, canBackdropDismiss } = useCalendarPhoneNativeOverlay({
+    open,
+    dialogEl,
+    isSheet: true,
+    dirty: sheetDirty,
+    onBack: () => {
+      if (busy.current) return false;
+      close();
+    },
+  });
+
+  function isOutsideDialog(event: PointerEvent<HTMLDialogElement>, element: HTMLDialogElement) {
+    const rect = element.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -137,70 +170,108 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
   const collisions = preview?.result.collisions ?? [];
 
   return (
-    <dialog ref={dialog} className="calendar-event-dialog calendar-event-dialog-full" aria-labelledby={heading}
-      onCancel={(event) => { event.preventDefault(); close(); }}>
-      <h2 id={heading}>Import calendar events</h2>
-      {error && <p role="alert">{error}</p>}
-      {jobID ? <>
-        {!finished && <div className="calendar-event-fields">
-          <progress aria-label="Calendar import progress" max={progress?.total || undefined} value={progress?.processed} />
-          <p role="status">{progress ? `${progress.processed} of ${progress.total} processed` : 'Preparing import…'}</p>
-        </div>}
-        {job.isError && <p role="alert">Could not load import progress. The status will be checked again.</p>}
-        {finished && <div role="status" className="calendar-event-fields">
-          <strong>{success ? 'Import complete' : 'Import stopped'}</strong>
-          {progress && <p>{progress.created} imported, {progress.updated} updated, {progress.skipped} skipped.
-            {progress.conflicts > 0 && ` ${progress.conflicts} changed after preview and were left as-is.`}
-            {progress.warnings > 0 && ` ${progress.warnings} file warnings.`}</p>}
-          {!success && job.data?.last_error && <p>{job.data.last_error}</p>}
-        </div>}
-        <div className="calendar-event-actions"><button type="button" className="secondary-button" onClick={close}>Close</button></div>
-      </> : <form className="calendar-event-fields" aria-labelledby={heading} aria-busy={pending} onSubmit={submit}>
-        <label>iCalendar file
-          <input name="file" ref={fileInput} type="file" accept=".ics,text/calendar" required disabled={pending} onChange={resetPreview} />
-        </label>
-        <label>Destination calendar
-          <select name="calendar" value={destination} disabled={pending} onChange={(event) => { setTarget(event.currentTarget.value); resetPreview(); }}>
-            {calendars.map((calendar) => <option key={calendar.id} value={calendar.id}>{calendar.name}</option>)}
-            <option value={newCalendar}>Create a local calendar</option>
-          </select>
-        </label>
-        {destination === newCalendar && <label>New calendar name
-          <input name="calendar-name" required maxLength={128} value={name} disabled={pending}
-            onChange={(event) => { setName(event.currentTarget.value); resetPreview(); }} />
-        </label>}
-        {preview && <>
-          <p role="status">{preview.result.events} {preview.result.events === 1 ? 'event' : 'events'} or series · {preview.result.components} event {preview.result.components === 1 ? 'component' : 'components'}</p>
-          {collisions.length > 0 && <details>
-            <summary>{collisions.length} matching {collisions.length === 1 ? 'UID' : 'UIDs'}</summary>
-            <ul className="list-disc ps-5">
-              {collisions.map(({ entry, uid }) => <li key={entry}>Entry {entry} · {uid}</li>)}
-            </ul>
-          </details>}
-          {warnings.length > 0 && <details open>
-            <summary>{warnings.length} import {warnings.length === 1 ? 'warning' : 'warnings'}</summary>
-            <ul className="list-disc ps-5">
-              {warnings.map(({ entry, uid, message }, index) =>
-                <li key={index}>Entry {entry}{uid && ` · ${uid}`} · {message}</li>)}
-            </ul>
-          </details>}
-          <label>Matching events
-            <select name="duplicate-policy" value={policy} disabled={pending} onChange={(event) => setPolicy(event.currentTarget.value as Policy)}>
-              <option value="skip">Skip existing</option>
-              <option value="update">Update existing</option>
-              <option value="duplicate">Import as duplicates</option>
+    <dialog
+      ref={setDialogNode}
+      className={`calendar-event-dialog calendar-event-dialog-full ${PHONE_OVERLAY_CLASSES.sheet}`}
+      data-phone-form={isPhone ? 'sheet' : undefined}
+      aria-labelledby={heading}
+      onCancel={(event) => { event.preventDefault(); close(); }}
+      onClose={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (busy.current && !event.currentTarget.open) {
+          event.currentTarget.showModal();
+        }
+      }}
+      onPointerDown={(event) => {
+        pressedOutsideRef.current =
+          canBackdropDismiss &&
+          event.target === event.currentTarget &&
+          isOutsideDialog(event, event.currentTarget);
+      }}
+      onPointerUp={(event) => {
+        const wasOutside = pressedOutsideRef.current;
+        pressedOutsideRef.current = false;
+        if (
+          canBackdropDismiss &&
+          wasOutside &&
+          event.target === event.currentTarget &&
+          isOutsideDialog(event, event.currentTarget)
+        ) {
+          close();
+        }
+      }}
+    >
+      {isPhone && (
+        <div
+          className={PHONE_OVERLAY_CLASSES.handle}
+          aria-hidden="true"
+          data-testid="calendar-import-dialog-handle"
+        />
+      )}
+      <div className={isPhone ? 'calendar-event-sheet-body' : 'calendar-event-dialog-inner'}>
+        <h2 id={heading}>Import calendar events</h2>
+        {error && <p role="alert">{error}</p>}
+        {jobID ? <>
+          {!finished && <div className="calendar-event-fields">
+            <progress aria-label="Calendar import progress" max={progress?.total || undefined} value={progress?.processed} />
+            <p role="status">{progress ? `${progress.processed} of ${progress.total} processed` : 'Preparing import…'}</p>
+          </div>}
+          {job.isError && <p role="alert">Could not load import progress. The status will be checked again.</p>}
+          {finished && <div role="status" className="calendar-event-fields">
+            <strong>{success ? 'Import complete' : 'Import stopped'}</strong>
+            {progress && <p>{progress.created} imported, {progress.updated} updated, {progress.skipped} skipped.
+              {progress.conflicts > 0 && ` ${progress.conflicts} changed after preview and were left as-is.`}
+              {progress.warnings > 0 && ` ${progress.warnings} file warnings.`}</p>}
+            {!success && job.data?.last_error && <p>{job.data.last_error}</p>}
+          </div>}
+          <div className="calendar-event-actions"><button type="button" className="secondary-button" onClick={close}>Close</button></div>
+        </> : <form className="calendar-event-fields" aria-labelledby={heading} aria-busy={pending} onSubmit={submit}>
+          <label>iCalendar file
+            <input name="file" ref={fileInput} type="file" accept=".ics,text/calendar" required disabled={pending} onChange={resetPreview} />
+          </label>
+          <label>Destination calendar
+            <select name="calendar" value={destination} disabled={pending} onChange={(event) => { setTarget(event.currentTarget.value); resetPreview(); }}>
+              {calendars.map((calendar) => <option key={calendar.id} value={calendar.id}>{calendar.name}</option>)}
+              <option value={newCalendar}>Create a local calendar</option>
             </select>
           </label>
-          {policy === 'duplicate' && <small>Matching events get new UIDs. New events keep their original UIDs.</small>}
-          {synced && <small>This Calendar syncs with a provider account. Imported and updated events are sent there too.</small>}
-        </>}
-        <div className="calendar-event-actions">
-          <button type="button" className="secondary-button" onClick={close} disabled={pending}>Cancel</button>
-          <button type="submit" className="primary-button" disabled={pending || preview?.result.events === 0}>
-            {preview ? 'Import events' : 'Preview import'}
-          </button>
-        </div>
-      </form>}
+          {destination === newCalendar && <label>New calendar name
+            <input name="calendar-name" required maxLength={128} value={name} disabled={pending}
+              onChange={(event) => { setName(event.currentTarget.value); resetPreview(); }} />
+          </label>}
+          {preview && <>
+            <p role="status">{preview.result.events} {preview.result.events === 1 ? 'event' : 'events'} or series · {preview.result.components} event {preview.result.components === 1 ? 'component' : 'components'}</p>
+            {collisions.length > 0 && <details>
+              <summary>{collisions.length} matching {collisions.length === 1 ? 'UID' : 'UIDs'}</summary>
+              <ul className="list-disc ps-5">
+                {collisions.map(({ entry, uid }) => <li key={entry}>Entry {entry} · {uid}</li>)}
+              </ul>
+            </details>}
+            {warnings.length > 0 && <details open>
+              <summary>{warnings.length} import {warnings.length === 1 ? 'warning' : 'warnings'}</summary>
+              <ul className="list-disc ps-5">
+                {warnings.map(({ entry, uid, message }, index) =>
+                  <li key={index}>Entry {entry}{uid && ` · ${uid}`} · {message}</li>)}
+              </ul>
+            </details>}
+            <label>Matching events
+              <select name="duplicate-policy" value={policy} disabled={pending} onChange={(event) => setPolicy(event.currentTarget.value as Policy)}>
+                <option value="skip">Skip existing</option>
+                <option value="update">Update existing</option>
+                <option value="duplicate">Import as duplicates</option>
+              </select>
+            </label>
+            {policy === 'duplicate' && <small>Matching events get new UIDs. New events keep their original UIDs.</small>}
+            {synced && <small>This Calendar syncs with a provider account. Imported and updated events are sent there too.</small>}
+          </>}
+          <div className="calendar-event-actions">
+            <button type="button" className="secondary-button" onClick={close} disabled={pending}>Cancel</button>
+            <button type="submit" className="primary-button" disabled={pending || preview?.result.events === 0}>
+              {preview ? 'Import events' : 'Preview import'}
+            </button>
+          </div>
+        </form>}
+      </div>
     </dialog>
   );
 }

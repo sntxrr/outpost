@@ -36,6 +36,8 @@ export function CounterProposalForm({
   recurrenceID,
   allowScopeChoice = false,
   occurrenceNote,
+  hideHeading = false,
+  onDirtyChange,
   pending = false,
   onSubmit,
   onCancel,
@@ -54,6 +56,10 @@ export function CounterProposalForm({
   allowScopeChoice?: boolean;
   /** Optional guidance note for single-occurrence Mail invitations. */
   occurrenceNote?: string;
+  /** Omit the inner heading when an enclosing phone Sheet already renders the title. */
+  hideHeading?: boolean;
+  /** Notifies an enclosing phone Sheet when the user edits any proposal field. */
+  onDirtyChange?: (dirty: boolean) => void;
   pending?: boolean;
   onSubmit: (payload: CounterProposalPayload) => void;
   onCancel: () => void;
@@ -80,11 +86,25 @@ export function CounterProposalForm({
   const [draft, setDraft] = useState<CounterProposalDraft>(() =>
     createCounterProposalDraft(source, timezone, 'occurrence'),
   );
+  const initialDraftRef = useRef<CounterProposalDraft>(draft);
   const [validation, setValidation] = useState<CounterProposalValidationError | undefined>();
   const [startTimeValid, setStartTimeValid] = useState(true);
   const [endTimeValid, setEndTimeValid] = useState(true);
 
   const lastValidDurationRef = useRef<{ allDay: boolean; duration: number } | undefined>(undefined);
+
+  useEffect(() => {
+    if (!onDirtyChange) return;
+    const init = initialDraftRef.current;
+    const isDirty =
+      draft.start !== init.start ||
+      draft.end !== init.end ||
+      draft.allDay !== init.allDay ||
+      draft.status !== init.status ||
+      draft.scope !== init.scope ||
+      draft.comment !== init.comment;
+    onDirtyChange(isDirty);
+  }, [draft, onDirtyChange]);
 
   useEffect(() => {
     const duration = validEventDuration(draft.start, draft.end, draft.allDay);
@@ -193,15 +213,18 @@ export function CounterProposalForm({
     <form
       id={formID}
       className="counter-proposal-form"
-      aria-labelledby={headingID}
+      aria-labelledby={hideHeading ? undefined : headingID}
+      aria-label={hideHeading ? 'Propose new time' : undefined}
       aria-busy={pending || undefined}
       noValidate
       data-testid="counter-proposal-form"
       onSubmit={handleSubmit}
     >
-      <p id={headingID} className="counter-proposal-heading">
-        Propose new time
-      </p>
+      {!hideHeading && (
+        <p id={headingID} className="counter-proposal-heading">
+          Propose new time
+        </p>
+      )}
 
       {occurrenceNote && <p className="counter-proposal-hint">{occurrenceNote}</p>}
 

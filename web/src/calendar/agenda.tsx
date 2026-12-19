@@ -58,7 +58,7 @@ import { Popover } from '../components/ui/popover';
 import { IconButton, Tip } from '../components/ui/icon-button';
 import { Sheet } from '../components/ui/sheet';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
-import { useNarrowScreen } from './narrow';
+import { useIsPhone } from '../lib/phone';
 import { Menu, MenuItem, MenuLinkItem, MenuRadioGroup, MenuRadioIndicator, MenuRadioItem, MenuSeparator, MenuTrigger } from '../components/ui/menu';
 import { calendarPalette, nextCalendarColor } from './palette';
 import { calendarTimeZones, zoneLabel } from './time-zones';
@@ -193,7 +193,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
   const prefsSettled = !preferencesPending;
   const shortcuts = useMemo(() => configuredShortcuts(prefs?.shortcuts)
     .filter(({ scope }) => scope !== 'Drive'), [prefs?.shortcuts]);
-  const narrow = useNarrowScreen();
+  const narrow = useIsPhone();
   // A phone opens on the Agenda and shows three days where a desktop shows a week or work week.
   const view: CalendarView = narrow
     ? (search.view === 'week' || search.view === 'work-week' ? '3day' : search.view ?? 'agenda')
@@ -1768,7 +1768,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
   );
 
   const quickCreateOpen = !!draft;
-  const scrimOpen = eventDialogScrim || (narrow && quickCreateOpen);
+  const scrimOpen = eventDialogScrim;
   useLayoutEffect(() => {
     const frame = document.querySelector<HTMLElement>('[data-pillar="calendar"]');
     if (!frame) return;
@@ -1821,7 +1821,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
             </form>;
             // A small popover beside the button it came from; a sheet on a phone.
             return narrow
-              ? <Sheet title={title} testID="calendar-form" close={() => { if (!pending) closeForms(); }} finalFocus={() => false}>{form}</Sheet>
+              ? <Sheet title={title} testID="calendar-form" phoneForm="sheet" close={() => { if (pending) return false; closeForms(); }} finalFocus={() => false}>{form}</Sheet>
               : <Popover label={title} title={title} open side="right" align="start" className="calendar-form-popover" testID="calendar-form"
                 anchor={() => calendarAnchor.current?.isConnected ? calendarAnchor.current : findShellCreateMenuAnchor()}
                 finalFocus={() => false} onOpenChange={(open) => { if (!open && !pending) closeForms(); }}>{form}</Popover>;
