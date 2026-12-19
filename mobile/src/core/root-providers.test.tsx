@@ -20,8 +20,18 @@ import { AppShell } from '../navigation';
 import { SignedInCompatibilityBanner } from '../screens/auth';
 import { DEV_DIAGNOSTICS_TEST_ACTION } from '../screens/dev-diagnostics/dev-diagnostics';
 import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
+import {
+  BACKGROUND_MAIL_SEND_TASK_NAME,
+  BACKGROUND_TASK_STATUS,
+  buildWaitingMailReminderId,
+  enqueueOfflineDraftChain,
+  MAIL_PENDING_ACTIONS,
+  type BackgroundMailSendTaskAdapter,
+  type WaitingReminderNotificationsAdapter,
+} from '../queue';
 import { openMobileStorage } from '../storage';
 import {
+  createNodeBinaryFileStore,
   createNodeSqliteDriver,
   createNodeStorageFilesystem,
   createNodeTextFileStore,
@@ -1379,6 +1389,190 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       );
 
       expect(meRequestCount).toBeGreaterThanOrEqual(1);
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('wires background mail-send task registration, contextual ~2h reminder on offline queue (zero prompts on launch/sign-in), and sign-out wipe cancellation (#1089)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-bgmail-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const binaryFileStore = createNodeBinaryFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_bg_root',
+        userId: 'usr_bg_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+      });
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord({ familyId: 'oaf_bg_root' }),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('foreground');
+
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      const definedTasks = new Map<string, () => Promise<number>>();
+      const registeredTasks = new Set<string>();
+      const backgroundTaskAdapter: BackgroundMailSendTaskAdapter = {
+        defineTask(name, executor) {
+          definedTasks.set(name, executor);
+        },
+        isTaskDefined(name) {
+          return definedTasks.has(name);
+        },
+        async getStatusAsync() {
+          return BACKGROUND_TASK_STATUS.Available;
+        },
+        async isTaskRegisteredAsync(name) {
+          return registeredTasks.has(name);
+        },
+        async registerTaskAsync(name) {
+          registeredTasks.add(name);
+        },
+        async unregisterTaskAsync(name) {
+          registeredTasks.delete(name);
+        },
+      };
+
+      const scheduledNotifications = new Map<string, { readonly body: string }>();
+      let permissionRequests = 0;
+      let cancelAllCalls = 0;
+      const notificationsAdapter: WaitingReminderNotificationsAdapter = {
+        async getPermissionsAsync() {
+          return {
+            granted: permissionRequests > 0,
+            canAskAgain: true,
+            status: permissionRequests > 0 ? 'granted' : 'undetermined',
+          };
+        },
+        async requestPermissionsAsync() {
+          permissionRequests += 1;
+          return { granted: true, canAskAgain: true, status: 'granted' };
+        },
+        async scheduleNotificationAsync(request) {
+          scheduledNotifications.set(request.identifier, { body: request.body });
+          return request.identifier;
+        },
+        async cancelScheduledNotificationAsync(identifier) {
+          scheduledNotifications.delete(identifier);
+        },
+        async cancelAllScheduledNotificationsAsync() {
+          cancelAllCalls += 1;
+          scheduledNotifications.clear();
+        },
+        async dismissAllNotificationsAsync() {
+          return undefined;
+        },
+      };
+
+      const captured: {
+        runtime: ReturnType<typeof useOptionalMobileRuntime>;
+        authSession: AuthSessionProvider | null;
+      } = {
+        runtime: null,
+        authSession: null,
+      };
+      function BgMailProbe() {
+        captured.runtime = useOptionalMobileRuntime();
+        captured.authSession = useAuthSession();
+        return (
+          <Text testID="bg-mail-ready">
+            {captured.runtime?.queueEngine && captured.runtime?.mailStagingStore
+              ? 'ready'
+              : 'loading'}
+          </Text>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              binaryFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+              backgroundTaskAdapter,
+              notificationsAdapter,
+            }}
+          >
+            <AuthGate>
+              <BgMailProbe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('bg-mail-ready').props.children).toBe('ready');
+          expect(registeredTasks.has(BACKGROUND_MAIL_SEND_TASK_NAME)).toBe(true);
+        },
+        { timeout: 5000 },
+      );
+
+      // Mail replay rules are registered and ZERO notification permissions were requested on launch/sign-in.
+      expect(captured.runtime?.queueRegistry?.has(MAIL_PENDING_ACTIONS.DRAFT_SEND)).toBe(true);
+      expect(permissionRequests).toBe(0);
+      expect(scheduledNotifications.size).toBe(0);
+
+      // Queue an email while offline -> contextual permission request + ~2h local notification scheduled.
+      const chain = await enqueueOfflineDraftChain(
+        captured.runtime!.queueEngine!,
+        captured.runtime!.mailStagingStore!,
+        {
+          draft: {
+            account_id: 'mac_1',
+            to: [{ address: 'offline@example.test' }],
+            subject: 'Offline message',
+          },
+          send: true,
+        },
+      );
+
+      await waitFor(
+        () => {
+          expect(permissionRequests).toBe(1);
+          expect(scheduledNotifications.has(buildWaitingMailReminderId(chain.sendRecord!.id))).toBe(
+            true,
+          );
+        },
+        { timeout: 5000 },
+      );
+
+      // Sign-out wipe cancels all pending notifications AND unregisters the background mail task.
+      await act(async () => {
+        await captured.authSession!.signOut();
+      });
+
+      expect(cancelAllCalls).toBeGreaterThanOrEqual(1);
+      expect(scheduledNotifications.size).toBe(0);
+      expect(registeredTasks.has(BACKGROUND_MAIL_SEND_TASK_NAME)).toBe(false);
+
       await view.unmount();
     } finally {
       queryClient.clear();
