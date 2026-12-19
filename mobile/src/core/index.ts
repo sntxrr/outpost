@@ -1,4 +1,9 @@
 export { AuthGate, type AuthGateProps } from './auth-gate';
+export {
+  CapabilityGateNotice,
+  type CapabilityGateNoticeProps,
+  type CapabilityGateNoticeVariant,
+} from './CapabilityGateNotice';
 export type {
   AppTooOldDetails,
   AuthCredentialRecord,

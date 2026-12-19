@@ -1,8 +1,11 @@
 import { createMemoryAuthStoreBridge } from '../../modules/outpost-auth-store/src/memory-bridge';
 import type { AuthCredentialRecord, TerminalWipeEvent } from '../core/contracts';
 import {
+  CAPABILITY_MIN_SERVER_VERSION,
   MOBILE_CAPABILITIES,
   createCapabilityGate,
+  formatCapabilityGateMessage,
+  getCapabilityMinServerVersion,
   hasAllCapabilities,
   hasAnyCapability,
   hasCapability,
@@ -362,5 +365,48 @@ describe('named capability gating (ADR-0037)', () => {
       'mobile_oauth',
       'mobile_pairing',
     ]);
+  });
+
+  it('registers all five Wave 1 capability constants and maps each to a minimum Outpost server version', () => {
+    const wave1Capabilities = [
+      MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY,
+      MOBILE_CAPABILITIES.MAIL_INVITATION_IDEMPOTENCY,
+      MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES,
+      MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+      MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS,
+    ] as const;
+
+    expect(wave1Capabilities).toEqual([
+      'mail_draft_idempotency',
+      'mail_invitation_idempotency',
+      'mail_swipe_preferences',
+      'unified_contacts',
+      'address_book_colors',
+    ]);
+
+    for (const cap of wave1Capabilities) {
+      const minVersion = getCapabilityMinServerVersion(cap);
+      expect(minVersion).toBeTruthy();
+      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe(minVersion);
+      expect(formatCapabilityGateMessage(cap)).toBe(`Needs Outpost server ${minVersion} or later`);
+    }
+
+    expect(formatCapabilityGateMessage('mail_swipe_preferences', '1.3.0')).toBe(
+      'Needs Outpost server 1.3.0 or later',
+    );
+    expect(getCapabilityMinServerVersion('unregistered_future_cap')).toBeNull();
+    expect(formatCapabilityGateMessage('unregistered_future_cap')).toBe(
+      'Needs a newer Outpost server',
+    );
+
+    const gate = createCapabilityGate([
+      MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY,
+      MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+    ]);
+    expect(gate.has(MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY)).toBe(true);
+    expect(gate.has(MOBILE_CAPABILITIES.MAIL_INVITATION_IDEMPOTENCY)).toBe(false);
+    expect(gate.has(MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES)).toBe(false);
+    expect(gate.has(MOBILE_CAPABILITIES.UNIFIED_CONTACTS)).toBe(true);
+    expect(gate.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS)).toBe(false);
   });
 });
