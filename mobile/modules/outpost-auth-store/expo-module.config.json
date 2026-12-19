@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["OutpostAuthStoreModule"]
+  },
+  "android": {
+    "modules": ["com.tumbleweedlabs.outpost.authstore.OutpostAuthStoreModule"]
+  }
+}
