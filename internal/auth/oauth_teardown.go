@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
@@ -336,12 +337,21 @@ func (s *Service) finishOAuthFamilyTeardown(revoked []RevokedOAuthFamily) {
 // DELETE /api/v1/me/devices/{id}). Unknown, malformed, MCP, or cross-User
 // family IDs return ErrNotFound.
 func (s *Service) RevokeOAuthFamily(ctx context.Context, userID, workspaceID, familyID, clientIP string) error {
+	return s.revokeOAuthFamily(ctx, nil, userID, workspaceID, familyID, clientIP)
+}
+
+func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, userID, workspaceID, familyID, clientIP string) error {
 	if !isValidOAuthFamilyID(familyID) {
 		return ErrNotFound
 	}
 	nowStr := db.FormatTime(s.clock.Now())
 	var revoked []RevokedOAuthFamily
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if p != nil {
+			if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
+				return err
+			}
+		}
 		var terr error
 		revoked, terr = teardownUserAPIOAuthFamilyByIDTx(ctx, q, userID, familyID, oauthTeardownParams{
 			WorkspaceID: workspaceID,

@@ -182,6 +182,92 @@ WHERE user_id = ?
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
+-- name: ListActiveDevicesFirstPage :many
+SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+FROM (
+    SELECT
+        id,
+        CAST('mobile' AS TEXT) AS kind,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        last_client_ip AS client_ip,
+        created_at,
+        CAST(COALESCE(last_seen_at, created_at) AS TEXT) AS last_seen_at,
+        idle_expires_at,
+        absolute_expires_at
+    FROM oauth_families
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND purpose = 'api'
+      AND client_id = 'outpost-mobile'
+      AND (idle_expires_at IS NULL OR idle_expires_at > CAST(sqlc.arg(now) AS TEXT))
+      AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(sqlc.arg(now) AS TEXT))
+    UNION ALL
+    SELECT
+        id,
+        CAST('browser' AS TEXT) AS kind,
+        user_agent AS name,
+        CAST('' AS TEXT) AS platform,
+        CAST('' AS TEXT) AS app_version,
+        client_ip,
+        created_at,
+        last_seen_at,
+        NULLIF(idle_expires_at, '') AS idle_expires_at,
+        NULLIF(absolute_expires_at, '') AS absolute_expires_at
+    FROM sessions
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND revoked_at IS NULL
+      AND idle_expires_at > CAST(sqlc.arg(now) AS TEXT)
+      AND absolute_expires_at > CAST(sqlc.arg(now) AS TEXT)
+) AS devices
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(page_limit);
+
+-- name: ListActiveDevicesAfterCursor :many
+SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+FROM (
+    SELECT
+        id,
+        CAST('mobile' AS TEXT) AS kind,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        last_client_ip AS client_ip,
+        created_at,
+        CAST(COALESCE(last_seen_at, created_at) AS TEXT) AS last_seen_at,
+        idle_expires_at,
+        absolute_expires_at
+    FROM oauth_families
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND purpose = 'api'
+      AND client_id = 'outpost-mobile'
+      AND (idle_expires_at IS NULL OR idle_expires_at > CAST(sqlc.arg(now) AS TEXT))
+      AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(sqlc.arg(now) AS TEXT))
+      AND (created_at < CAST(sqlc.arg(cursor_created_at) AS TEXT)
+           OR (created_at = CAST(sqlc.arg(cursor_created_at) AS TEXT) AND id < CAST(sqlc.arg(cursor_id) AS TEXT)))
+    UNION ALL
+    SELECT
+        id,
+        CAST('browser' AS TEXT) AS kind,
+        user_agent AS name,
+        CAST('' AS TEXT) AS platform,
+        CAST('' AS TEXT) AS app_version,
+        client_ip,
+        created_at,
+        last_seen_at,
+        NULLIF(idle_expires_at, '') AS idle_expires_at,
+        NULLIF(absolute_expires_at, '') AS absolute_expires_at
+    FROM sessions
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND revoked_at IS NULL
+      AND idle_expires_at > CAST(sqlc.arg(now) AS TEXT)
+      AND absolute_expires_at > CAST(sqlc.arg(now) AS TEXT)
+      AND (created_at < CAST(sqlc.arg(cursor_created_at) AS TEXT)
+           OR (created_at = CAST(sqlc.arg(cursor_created_at) AS TEXT) AND id < CAST(sqlc.arg(cursor_id) AS TEXT)))
+) AS devices
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(page_limit);
+
 -- name: DeleteExpiredOrRevokedSessions :execrows
 DELETE FROM sessions
 WHERE revoked_at IS NOT NULL OR idle_expires_at <= ? OR absolute_expires_at <= ?;

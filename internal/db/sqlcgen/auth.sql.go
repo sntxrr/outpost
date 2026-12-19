@@ -598,6 +598,208 @@ func (q *Queries) InsertWorkspace(ctx context.Context, arg InsertWorkspaceParams
 	return i, err
 }
 
+const listActiveDevicesAfterCursor = `-- name: ListActiveDevicesAfterCursor :many
+SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+FROM (
+    SELECT
+        id,
+        CAST('mobile' AS TEXT) AS kind,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        last_client_ip AS client_ip,
+        created_at,
+        CAST(COALESCE(last_seen_at, created_at) AS TEXT) AS last_seen_at,
+        idle_expires_at,
+        absolute_expires_at
+    FROM oauth_families
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND purpose = 'api'
+      AND client_id = 'outpost-mobile'
+      AND (idle_expires_at IS NULL OR idle_expires_at > CAST(?2 AS TEXT))
+      AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(?2 AS TEXT))
+      AND (created_at < CAST(?3 AS TEXT)
+           OR (created_at = CAST(?3 AS TEXT) AND id < CAST(?4 AS TEXT)))
+    UNION ALL
+    SELECT
+        id,
+        CAST('browser' AS TEXT) AS kind,
+        user_agent AS name,
+        CAST('' AS TEXT) AS platform,
+        CAST('' AS TEXT) AS app_version,
+        client_ip,
+        created_at,
+        last_seen_at,
+        NULLIF(idle_expires_at, '') AS idle_expires_at,
+        NULLIF(absolute_expires_at, '') AS absolute_expires_at
+    FROM sessions
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND revoked_at IS NULL
+      AND idle_expires_at > CAST(?2 AS TEXT)
+      AND absolute_expires_at > CAST(?2 AS TEXT)
+      AND (created_at < CAST(?3 AS TEXT)
+           OR (created_at = CAST(?3 AS TEXT) AND id < CAST(?4 AS TEXT)))
+) AS devices
+ORDER BY created_at DESC, id DESC
+LIMIT ?5
+`
+
+type ListActiveDevicesAfterCursorParams struct {
+	UserID          string `json:"user_id"`
+	Now             string `json:"now"`
+	CursorCreatedAt string `json:"cursor_created_at"`
+	CursorID        string `json:"cursor_id"`
+	PageLimit       int64  `json:"page_limit"`
+}
+
+type ListActiveDevicesAfterCursorRow struct {
+	ID                string         `json:"id"`
+	Kind              string         `json:"kind"`
+	Name              string         `json:"name"`
+	Platform          string         `json:"platform"`
+	AppVersion        string         `json:"app_version"`
+	ClientIp          string         `json:"client_ip"`
+	CreatedAt         string         `json:"created_at"`
+	LastSeenAt        string         `json:"last_seen_at"`
+	IdleExpiresAt     sql.NullString `json:"idle_expires_at"`
+	AbsoluteExpiresAt sql.NullString `json:"absolute_expires_at"`
+}
+
+func (q *Queries) ListActiveDevicesAfterCursor(ctx context.Context, arg ListActiveDevicesAfterCursorParams) ([]ListActiveDevicesAfterCursorRow, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveDevicesAfterCursor,
+		arg.UserID,
+		arg.Now,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveDevicesAfterCursorRow{}
+	for rows.Next() {
+		var i ListActiveDevicesAfterCursorRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Name,
+			&i.Platform,
+			&i.AppVersion,
+			&i.ClientIp,
+			&i.CreatedAt,
+			&i.LastSeenAt,
+			&i.IdleExpiresAt,
+			&i.AbsoluteExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveDevicesFirstPage = `-- name: ListActiveDevicesFirstPage :many
+SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+FROM (
+    SELECT
+        id,
+        CAST('mobile' AS TEXT) AS kind,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        last_client_ip AS client_ip,
+        created_at,
+        CAST(COALESCE(last_seen_at, created_at) AS TEXT) AS last_seen_at,
+        idle_expires_at,
+        absolute_expires_at
+    FROM oauth_families
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND purpose = 'api'
+      AND client_id = 'outpost-mobile'
+      AND (idle_expires_at IS NULL OR idle_expires_at > CAST(?2 AS TEXT))
+      AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(?2 AS TEXT))
+    UNION ALL
+    SELECT
+        id,
+        CAST('browser' AS TEXT) AS kind,
+        user_agent AS name,
+        CAST('' AS TEXT) AS platform,
+        CAST('' AS TEXT) AS app_version,
+        client_ip,
+        created_at,
+        last_seen_at,
+        NULLIF(idle_expires_at, '') AS idle_expires_at,
+        NULLIF(absolute_expires_at, '') AS absolute_expires_at
+    FROM sessions
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND revoked_at IS NULL
+      AND idle_expires_at > CAST(?2 AS TEXT)
+      AND absolute_expires_at > CAST(?2 AS TEXT)
+) AS devices
+ORDER BY created_at DESC, id DESC
+LIMIT ?3
+`
+
+type ListActiveDevicesFirstPageParams struct {
+	UserID    string `json:"user_id"`
+	Now       string `json:"now"`
+	PageLimit int64  `json:"page_limit"`
+}
+
+type ListActiveDevicesFirstPageRow struct {
+	ID                string         `json:"id"`
+	Kind              string         `json:"kind"`
+	Name              string         `json:"name"`
+	Platform          string         `json:"platform"`
+	AppVersion        string         `json:"app_version"`
+	ClientIp          string         `json:"client_ip"`
+	CreatedAt         string         `json:"created_at"`
+	LastSeenAt        string         `json:"last_seen_at"`
+	IdleExpiresAt     sql.NullString `json:"idle_expires_at"`
+	AbsoluteExpiresAt sql.NullString `json:"absolute_expires_at"`
+}
+
+func (q *Queries) ListActiveDevicesFirstPage(ctx context.Context, arg ListActiveDevicesFirstPageParams) ([]ListActiveDevicesFirstPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveDevicesFirstPage, arg.UserID, arg.Now, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveDevicesFirstPageRow{}
+	for rows.Next() {
+		var i ListActiveDevicesFirstPageRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Name,
+			&i.Platform,
+			&i.AppVersion,
+			&i.ClientIp,
+			&i.CreatedAt,
+			&i.LastSeenAt,
+			&i.IdleExpiresAt,
+			&i.AbsoluteExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listActiveSessionsAfterCursor = `-- name: ListActiveSessionsAfterCursor :many
 SELECT id, user_id, workspace_id, token_hash, user_agent, client_ip,
     created_at, last_seen_at, idle_expires_at, absolute_expires_at, step_up_at, revoked_at

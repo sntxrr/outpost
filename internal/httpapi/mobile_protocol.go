@@ -325,12 +325,11 @@ func redirectMobileProtocolOAuthError(w http.ResponseWriter, r *http.Request, is
 // GET /api/v1/me/capabilities (ADR-0037). Per-Instance Admin feature toggles
 // stay in /api/v1/me/capabilities `features` booleans so disabling a toggle
 // never causes a client to display "Needs Outpost server X or later".
-// Follow-up tickets (#1038 unified devices) append their capability names here
-// when those endpoints ship.
 func instanceCapabilities() []string {
 	return []string{
 		"mobile_oauth",
 		"mobile_pairing",
 		"mobile_refresh_retry_72h",
+		"unified_devices",
 	}
 }
