@@ -1,0 +1,977 @@
+import { QueryClient } from '@tanstack/react-query';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import type {
+  ForegroundAppState,
+  ForegroundLifecycleListener,
+  ForegroundLifecycleSource,
+  TerminalWipeEvent,
+} from '../core/contracts';
+import { openMobileStorage, type MobileStorage } from '../storage';
+import {
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+} from '../storage/node-sqlite-adapter';
+import { createMobileSyncEngine } from './engine';
+import { createInstanceReachabilityTracker } from './reachability';
+import type { SyncAuthSession, SyncClock, SyncEngineSnapshot, SyncTimerHandle } from './types';
+
+function createManualClock(initialMs = Date.parse('2026-12-19T00:00:00.000Z')) {
+  let currentMs = initialMs;
+  let nextId = 1;
+  const timers = new Map<number, { runAt: number; delayMs: number; callback: () => void }>();
+
+  const clock: SyncClock = {
+    now: () => currentMs,
+    nowIso: () => new Date(currentMs).toISOString(),
+    setTimeout: (callback, delayMs) => {
+      const id = nextId++;
+      timers.set(id, { runAt: currentMs + Math.max(0, delayMs), delayMs, callback });
+      return id as unknown as SyncTimerHandle;
+    },
+    clearTimeout: (handle) => {
+      timers.delete(handle as unknown as number);
+    },
+  };
+
+  function advanceBy(ms: number): void {
+    const targetMs = currentMs + ms;
+    for (;;) {
+      let earliestId: number | null = null;
+      let earliestRunAt = Infinity;
+      for (const [id, timer] of timers) {
+        if (timer.runAt <= targetMs && timer.runAt < earliestRunAt) {
+          earliestRunAt = timer.runAt;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) {
+        break;
+      }
+      const timer = timers.get(earliestId)!;
+      timers.delete(earliestId);
+      currentMs = timer.runAt;
+      timer.callback();
+    }
+    currentMs = targetMs;
+  }
+
+  return {
+    clock,
+    advanceBy,
+    pendingDelays: () => [...timers.values()].map((t) => t.delayMs),
+  };
+}
+
+function createFakeForegroundSource(initial: ForegroundAppState = 'foreground') {
+  let state = initial;
+  const listeners = new Set<ForegroundLifecycleListener>();
+  const source: ForegroundLifecycleSource = {
+    getState: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  return {
+    source,
+    emit: (next: ForegroundAppState) => {
+      state = next;
+      for (const listener of [...listeners]) {
+        listener(next);
+      }
+    },
+  };
+}
+
+interface ControllableSseStream {
+  readonly response: Response;
+  push(chunk: string): void;
+  close(): void;
+  readonly isClosed: () => boolean;
+  readonly closed: Promise<void>;
+}
+
+function createControllableSseStream(
+  headers: Record<string, string> = {},
+  signal?: AbortSignal | null,
+): ControllableSseStream {
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let closed = false;
+  let resolveClosed!: () => void;
+  const closedPromise = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+
+  const markClosed = () => {
+    if (!closed) {
+      closed = true;
+      resolveClosed();
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      controller = ctrl;
+    },
+    cancel() {
+      markClosed();
+    },
+  });
+
+  if (signal) {
+    const onAbort = () => {
+      if (!closed) {
+        markClosed();
+        try {
+          controller.error(new DOMException('Aborted', 'AbortError'));
+        } catch {
+          // Ignore if controller is already closed/errored.
+        }
+      }
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  const response = new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream',
+      ...headers,
+    },
+  });
+
+  return {
+    response,
+    push(chunk: string) {
+      if (!closed) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+    },
+    close() {
+      if (!closed) {
+        markClosed();
+        controller.close();
+      }
+    },
+    isClosed: () => closed,
+    closed: closedPromise,
+  };
+}
+
+function waitForSnapshot(
+  engine: {
+    getSnapshot(): SyncEngineSnapshot;
+    subscribe(listener: (snapshot: SyncEngineSnapshot) => void): () => void;
+  },
+  predicate: (snapshot: SyncEngineSnapshot) => boolean,
+): Promise<SyncEngineSnapshot> {
+  const current = engine.getSnapshot();
+  if (predicate(current)) {
+    return Promise.resolve(current);
+  }
+  return new Promise<SyncEngineSnapshot>((resolve) => {
+    const unsubscribe = engine.subscribe((snapshot) => {
+      if (predicate(snapshot)) {
+        unsubscribe();
+        resolve(snapshot);
+      }
+    });
+  });
+}
+
+function createTempStorage() {
+  const rootDir = mkdtempSync(path.join(tmpdir(), 'outpost-sync-engine-'));
+  const driver = createNodeSqliteDriver();
+  const filesystem = createNodeStorageFilesystem();
+  const roots = {
+    persistentBaseDir: path.join(rootDir, 'persistent'),
+    cacheBaseDir: path.join(rootDir, 'caches'),
+    handoffBaseDir: path.join(rootDir, 'handoff'),
+  };
+
+  return {
+    open: (): Promise<MobileStorage> =>
+      openMobileStorage({
+        roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_1' },
+        driver,
+        filesystem,
+      }),
+    cleanup: () => {
+      rmSync(rootDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function createAuthSession(overrides: Partial<SyncAuthSession> = {}): SyncAuthSession {
+  return {
+    state: {
+      status: 'signed_in',
+      instanceUrl: 'https://outpost.example.test',
+      familyId: 'oaf_engine_1',
+      protocolStatus: 'compatible',
+      capabilities: [],
+    },
+    getAccessToken: async () => 'tok_1',
+    refreshSession: async () => ({
+      status: 'ok',
+      accessToken: 'tok_2',
+      accessExpiresAt: '2026-12-19T01:00:00.000Z',
+    }),
+    signOut: async () => undefined,
+    ...overrides,
+  };
+}
+
+describe('MobileSyncEngine', () => {
+  it('runs delta catch-up strictly BEFORE opening foreground SSE, handles item.changed, and closes SSE on background', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const callOrder: string[] = [];
+    const streams: ControllableSseStream[] = [];
+    const sseLastEventIds: (string | null)[] = [];
+
+    queryClient.setQueryData(['notes'], { list: ['v1'] });
+    queryClient.setQueryData(['tasks'], { list: ['t1'] });
+
+    let catchUpStartedResolve!: () => void;
+    const catchUpStarted = new Promise<void>((resolve) => {
+      catchUpStartedResolve = resolve;
+    });
+    let catchUpResolve!: (resp: Response) => void;
+    const catchUpGate = new Promise<Response>((resolve) => {
+      catchUpResolve = resolve;
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/v1/sync/changes')) {
+        callOrder.push('catch-up');
+        if (callOrder.length === 1) {
+          catchUpStartedResolve();
+          return catchUpGate;
+        }
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 11, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/events')) {
+        callOrder.push('sse');
+        sseLastEventIds.push(headers.get('Last-Event-ID'));
+        const stream = createControllableSseStream(
+          { 'X-Outpost-Latest-Seq': '10' },
+          init?.signal,
+        );
+        streams.push(stream);
+        return stream.response;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+    });
+
+    try {
+      engine.start();
+
+      // Wait until the catch-up HTTP request is actually in flight; SSE MUST NOT have opened yet.
+      await catchUpStarted;
+      expect(engine.getSnapshot().sseState).toBe('catching_up');
+      expect(callOrder).toEqual(['catch-up']);
+      expect(streams).toHaveLength(0);
+
+      // Complete catch-up -> engine opens SSE with Last-Event-ID from cursor.
+      catchUpResolve(
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                seq: 10,
+                pillar: 'notes',
+                resource_type: 'item',
+                resource_id: 'itm_10',
+                op: 'upsert',
+              },
+            ],
+            latest_seq: 10,
+            has_more: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      const connected = await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(callOrder).toEqual(['catch-up', 'sse']);
+      expect(sseLastEventIds).toEqual(['10']);
+      expect(connected.cursor).toBe('10');
+      expect(connected.reachability.status).toBe('online');
+      expect(queryClient.getQueryState(['notes'])?.isInvalidated).toBe(true);
+
+      // Push live SSE item.changed -> advances cursor and invalidates tasks query.
+      streams[0]!.push(
+        'id: 11\nevent: item.changed\ndata: {"seq":11,"pillar":"tasks","resource_type":"task","resource_id":"tsk_11","op":"upsert"}\n\n',
+      );
+
+      const afterItem = await waitForSnapshot(engine, (s) => s.cursor === '11');
+      expect(afterItem.lastSyncAt).toBe('2026-12-19T00:00:00.000Z');
+      expect(queryClient.getQueryState(['tasks'])?.isInvalidated).toBe(true);
+      expect((await storage.cache.getSyncCursor())?.lastSeq).toBe('11');
+
+      // Background app -> closes SSE cleanly without marking Instance offline.
+      lifecycle.emit('background');
+      const paused = await waitForSnapshot(engine, (s) => s.sseState === 'background_paused');
+      await streams[0]!.closed;
+      expect(paused.reachability.status).toBe('online');
+      expect(streams[0]!.isClosed()).toBe(true);
+
+      // Foreground resume -> runs catch-up BEFORE re-opening SSE.
+      lifecycle.emit('foreground');
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(callOrder).toEqual(['catch-up', 'sse', 'catch-up', 'sse']);
+      expect(sseLastEventIds).toEqual(['10', '11']);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('does not open SSE if app backgrounds while catch-up is still in flight', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    let sseOpened = false;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      sseOpened = true;
+      return createControllableSseStream().response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'catching_up');
+      lifecycle.emit('background');
+      const paused = await waitForSnapshot(engine, (s) => s.sseState === 'background_paused');
+      expect(paused.reachability.status).toBe('unknown');
+      expect(sseOpened).toBe(false);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('handles SSE auth.expired by refreshing token, running catch-up, and reconnecting WITHOUT wiping', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const onTerminalAuthRejection = jest.fn();
+
+    let currentToken = 'tok_expiring';
+    const refreshSession = jest.fn(async () => {
+      currentToken = 'tok_refreshed';
+      return {
+        status: 'ok' as const,
+        accessToken: currentToken,
+        accessExpiresAt: '2026-12-19T01:00:00.000Z',
+      };
+    });
+
+    const streams: ControllableSseStream[] = [];
+    const sseTokens: (string | null)[] = [];
+    let catchUpCount = 0;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (url.includes('/api/v1/sync/changes')) {
+        catchUpCount += 1;
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: catchUpCount, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/events')) {
+        sseTokens.push(auth);
+        const stream = createControllableSseStream(
+          { 'X-Outpost-Latest-Seq': String(catchUpCount) },
+          init?.signal,
+        );
+        streams.push(stream);
+        return stream.response;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession({
+        getAccessToken: async () => currentToken,
+        refreshSession,
+      }),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      onTerminalAuthRejection,
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected' && s.cursor === '1');
+      expect(sseTokens).toEqual(['Bearer tok_expiring']);
+
+      // Server emits auth.expired before closing stream.
+      streams[0]!.push('event: auth.expired\ndata: {"reason":"token_expired"}\n\n');
+
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected' && s.cursor === '2');
+      expect(refreshSession).toHaveBeenCalledTimes(1);
+      expect(refreshSession).toHaveBeenCalledWith({
+        force: true,
+        staleAccessToken: 'tok_expiring',
+      });
+      expect(catchUpCount).toBe(2);
+      expect(sseTokens).toEqual(['Bearer tok_expiring', 'Bearer tok_refreshed']);
+      expect(onTerminalAuthRejection).not.toHaveBeenCalled();
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('handles SSE auth.revoked by stopping permanently and delegating immediately to terminal auth rejection', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock, advanceBy, pendingDelays } = createManualClock();
+    const rejections: TerminalWipeEvent[] = [];
+    const streams: ControllableSseStream[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 1, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      onTerminalAuthRejection: (event) => {
+        rejections.push(event);
+      },
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+
+      streams[0]!.push('event: auth.revoked\ndata: {"reason":"token_revoked"}\n\n');
+
+      const revoked = await waitForSnapshot(engine, (s) => s.sseState === 'revoked');
+      expect(revoked.sseState).toBe('revoked');
+      expect(rejections).toEqual([
+        {
+          reason: 'auth_revoked',
+          instanceUrl: 'https://outpost.example.test',
+          familyId: 'oaf_engine_1',
+        },
+      ]);
+
+      // No reconnect timer scheduled, and foreground toggle does not revive revoked engine.
+      expect(pendingDelays()).toEqual([]);
+      advanceBy(60_000);
+      lifecycle.emit('background');
+      lifecycle.emit('foreground');
+      expect(engine.getSnapshot().sseState).toBe('revoked');
+      expect(streams).toHaveLength(1);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('reconnects with exponential backoff on disconnect using injectable clock and resets after healthy connection', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock, advanceBy, pendingDelays } = createManualClock();
+    let attempt = 0;
+    const streams: ControllableSseStream[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        attempt += 1;
+        if (attempt <= 2) {
+          throw new TypeError('Instance unreachable');
+        }
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: attempt, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      backoff: {
+        initialDelayMs: 1_000,
+        maxDelayMs: 8_000,
+        healthyDurationMs: 30_000,
+      },
+    });
+
+    try {
+      engine.start();
+
+      // Attempt 1 fails -> schedules 1000ms backoff.
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting' && s.retryAttempt === 1);
+      expect(pendingDelays()).toContain(1_000);
+
+      // Advance 1000ms -> Attempt 2 fails -> schedules 2000ms backoff.
+      advanceBy(1_000);
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting' && s.retryAttempt === 2);
+      expect(pendingDelays()).toContain(2_000);
+
+      // Advance 2000ms -> Attempt 3 succeeds and opens SSE.
+      advanceBy(2_000);
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(engine.getSnapshot().reachability.status).toBe('online');
+
+      // Stay connected past healthyDurationMs, then drop stream -> backoff resets to 1000ms.
+      advanceBy(30_000);
+      streams[0]!.close();
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting');
+      expect(pendingDelays()).toContain(1_000);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('rebuilds ONLY cache.db on SSE resync.required (cursor_expired) while preserving durable.db rows', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const streams: ControllableSseStream[] = [];
+    const seenSinceParams: string[] = [];
+
+    await storage.durable.enqueuePendingChange({
+      id: 'chg_survives_resync',
+      itemKey: 'note:itm_keep',
+      entityType: 'note',
+      entityId: 'itm_keep',
+      action: 'note.update',
+      payload: { body: 'keep me' },
+      idempotencyKey: 'idem-resync-keep',
+    });
+    await storage.cache.saveQuerySnapshot({
+      queryHash: '["notes"]',
+      queryKey: ['notes'],
+      data: { stale: true },
+      dataUpdatedAt: 1000,
+      etag: null,
+      latestSeq: '2',
+      persistedAt: '2026-12-19T00:00:00.000Z',
+    });
+    queryClient.setQueryData(['notes'], { stale: true });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        const parsed = new URL(url);
+        seenSinceParams.push(parsed.searchParams.get('since') ?? '');
+        const latestSeq = parsed.searchParams.get('since') === '50' ? 50 : 2;
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: latestSeq, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      onRebuildCache: () => storage.rebuildCache(),
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected' && s.cursor === '2');
+
+      streams[0]!.push(
+        'event: resync.required\ndata: {"reason":"cursor_expired","latest_seq":50}\n\n',
+      );
+
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected' && s.cursor === '50');
+      expect(seenSinceParams).toEqual(['0', '50']);
+      expect(await storage.cache.listQuerySnapshots()).toEqual([]);
+      expect((await storage.cache.getSyncCursor())?.lastSeq).toBe('50');
+      expect(queryClient.getQueryState(['notes'])?.isInvalidated).toBe(true);
+      expect(await storage.durable.countPendingChanges()).toBe(1);
+      expect((await storage.durable.getPendingChangeById('chg_survives_resync'))?.id).toBe(
+        'chg_survives_resync',
+      );
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('handles HTTP 426 app_too_old on SSE connect without wiping or reconnecting', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock, pendingDelays } = createManualClock();
+    const onAppTooOld = jest.fn();
+    const onTerminalAuthRejection = jest.fn();
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 1, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          code: 'app_too_old',
+          min_mobile_protocol_revision: 4,
+          server_version: '2.4.0',
+        }),
+        { status: 426, headers: { 'Content-Type': 'application/problem+json' } },
+      );
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      onAppTooOld,
+      onTerminalAuthRejection,
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'blocked_app_too_old');
+      expect(onAppTooOld).toHaveBeenCalledWith({
+        minMobileProtocolRevision: 4,
+        serverVersion: '2.4.0',
+      });
+      expect(onTerminalAuthRejection).not.toHaveBeenCalled();
+      expect(pendingDelays()).toEqual([]);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('recovers via backoff when storage or auth throws unexpectedly during a sync cycle', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock, advanceBy } = createManualClock();
+    const getCursorSpy = jest
+      .spyOn(storage.cache, 'getSyncCursor')
+      .mockRejectedValueOnce(new Error('transient SQLITE_BUSY'));
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 1, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return createControllableSseStream({}, init?.signal).response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 500, maxDelayMs: 4_000 },
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting' && s.retryAttempt === 1);
+      advanceBy(500);
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(getCursorSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      getCursorSpy.mockRestore();
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('backs off instead of spinning if /api/v1/events repeatedly returns 401 after refresh', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock, pendingDelays } = createManualClock();
+    const refreshSession = jest.fn(async () => ({
+      status: 'ok' as const,
+      accessToken: 'tok_still_rejected',
+      accessExpiresAt: '2026-12-19T01:00:00.000Z',
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 1, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ code: 'unauthenticated' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/problem+json' },
+      });
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession({ refreshSession }),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 1_000, maxDelayMs: 8_000 },
+    });
+
+    try {
+      engine.start();
+      // First 401 refreshes immediately; second consecutive 401 schedules backoff instead of looping.
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting' && s.retryAttempt === 1);
+      expect(refreshSession).toHaveBeenCalledTimes(2);
+      expect(pendingDelays()).toContain(1_000);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('does not mark Instance offline on 403 SSE error and supports restart after stop() and shared reachability hints', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    let sseStatus = 403;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 1, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (sseStatus !== 200) {
+        return new Response(JSON.stringify({ code: 'forbidden' }), {
+          status: sseStatus,
+          headers: { 'Content-Type': 'application/problem+json' },
+        });
+      }
+      return createControllableSseStream({}, init?.signal).response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 10_000, maxDelayMs: 30_000 },
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting' && s.retryAttempt === 1);
+      // 403 proves the Instance answered over TLS -> stays online!
+      expect(engine.getSnapshot().reachability.status).toBe('online');
+
+      // Stop and restart the same engine -> reachability stays alive (not permanently disposed).
+      engine.stop();
+      sseStatus = 200;
+      engine.start();
+      const restarted = await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(restarted.reachability.status).toBe('online');
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('triggers immediate reconnect probe when a shared reachability tracker receives an OS network-online hint', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const sharedReachability = createInstanceReachabilityTracker({
+      clock,
+      offlineDebounceMs: 0,
+    });
+    let blocked = true;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (blocked) {
+        throw new TypeError('Network request failed');
+      }
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: 2, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return createControllableSseStream({}, init?.signal).response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      reachability: sharedReachability,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 30_000, maxDelayMs: 30_000 },
+    });
+
+    try {
+      sharedReachability.setOsNetworkConnected(false);
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'reconnecting');
+      expect(sharedReachability.getState().status).toBe('offline');
+
+      // OS network comes back -> shared tracker notifies engine to probe immediately
+      // without waiting for the 30s backoff timer.
+      blocked = false;
+      sharedReachability.setOsNetworkConnected(true);
+      const connected = await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(connected.reachability.status).toBe('online');
+    } finally {
+      engine.stop();
+      sharedReachability.dispose();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+});

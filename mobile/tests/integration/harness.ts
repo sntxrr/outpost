@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, rmSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
@@ -197,6 +198,10 @@ export async function generateLocalTlsMaterial(dir: string): Promise<LocalTlsMat
   const serverCertPath = path.join(dir, 'server.crt');
   const leafExtPath = path.join(dir, 'leaf.ext');
 
+  // Keep CN <= 64 chars (X.509 ub-common-name) and unique per generated CA so
+  // OpenSSL's X509_STORE never collides multiple test CAs in the same Node process.
+  const caCommonName = `Outpost Test CA ${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+
   await execFileAsync('openssl', [
     'req',
     '-x509',
@@ -206,11 +211,13 @@ export async function generateLocalTlsMaterial(dir: string): Promise<LocalTlsMat
     'ec_paramgen_curve:prime256v1',
     '-nodes',
     '-subj',
-    '/CN=Outpost Mobile Integration Test CA',
+    `/CN=${caCommonName}`,
     '-addext',
     'basicConstraints=critical,CA:TRUE',
     '-addext',
     'keyUsage=critical,keyCertSign,cRLSign',
+    '-addext',
+    'subjectKeyIdentifier=hash',
     '-days',
     '1',
     '-keyout',
@@ -240,6 +247,7 @@ export async function generateLocalTlsMaterial(dir: string): Promise<LocalTlsMat
       'basicConstraints=critical,CA:FALSE',
       'keyUsage=critical,digitalSignature',
       'extendedKeyUsage=serverAuth',
+      'authorityKeyIdentifier=keyid:always,issuer',
       'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1',
       '',
     ].join('\n'),
