@@ -1,5 +1,7 @@
 import {
+  APIError,
   checkResponse,
+  isAPIError,
   newIdempotencyKey,
   requireData,
   type components,
@@ -13,16 +15,32 @@ import {
 } from '@tanstack/react-query';
 
 import type { ComposerRecipient } from '@/navigation';
-import { upsertContactsFromSummaries, type CacheStore } from '@/storage';
+import {
+  evictContactSearchItems,
+  upsertContactFromDetail,
+  upsertContactsFromSummaries,
+  type CacheStore,
+} from '@/storage';
 
 export type AddressBook = components['schemas']['AddressBook'];
 export type ContactSummary = components['schemas']['ContactSummary'];
+export type ContactDetail = components['schemas']['ContactOutputBody'];
+export type ContactDetailField = components['schemas']['Detail'];
+export type ContactAddress = components['schemas']['Address'];
+export type ContactEditPayload = components['schemas']['Edit'];
+export type ContactMemberships = components['schemas']['ContactMembershipsOutputBody'];
 export type ContactsIndex = components['schemas']['ContactsIndex'];
 export type ContactIndexSection = components['schemas']['ContactIndexSection'];
 export type GroupSummary = components['schemas']['GroupSummary'];
 export type SyncConnectionResource = components['schemas']['SyncConnectionResource'];
 export type ContactsTrashListBody = components['schemas']['ContactsTrashListBody'];
 export type ContactsTrashSummaryResource = components['schemas']['ContactsTrashSummaryResource'];
+export type ContactsTrashDetailResource = components['schemas']['ContactsTrashDetailResource'];
+export type MailAccountResource = components['schemas']['MailAccountResource'];
+export type MailVIPResource = components['schemas']['MailVIPResource'];
+export type MailVIPListResponse = components['schemas']['MailVIPListResponse'];
+export type MailSearchHit = components['schemas']['MailSearchHit'];
+export type TaskResource = components['schemas']['TaskResource'];
 
 export type ContactSort = 'first' | 'last';
 
@@ -89,8 +107,15 @@ export const contactsQueryKeys = {
   index: (scopeKey: string, sort: ContactSort, groupId: string | null) =>
     ['contacts', 'index', scopeKey, sort, groupId ?? ''] as const,
   groups: (bookIdsKey: string) => ['contacts', 'groups', bookIdsKey] as const,
+  detail: (contactId: string) => ['contacts', 'detail', contactId] as const,
+  memberships: (contactId: string) => ['contacts', 'memberships', contactId] as const,
+  recentMail: (query: string) => ['contacts', 'recent-mail', query] as const,
+  linkedTasks: (contactId: string) => ['contacts', 'linked-tasks', contactId] as const,
+  mailAccounts: () => ['contacts', 'mail-accounts'] as const,
+  mailVips: () => ['contacts', 'mail-vips'] as const,
   syncConnections: () => ['contacts', 'sync-connections'] as const,
   trash: () => ['contacts', 'trash'] as const,
+  trashDetail: (trashId: string) => ['contacts', 'trash', 'detail', trashId] as const,
 } as const;
 
 /**
@@ -927,5 +952,873 @@ export function useContactsTrashQuery(apiClient: OutpostApiClient | null, enable
     queryKey: contactsQueryKeys.trash(),
     queryFn: () => fetchContactsTrashList(apiClient!),
     enabled: apiClient !== null && enabled,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Contacts Detail, Mail VIP, Recent Mail, Surgical vCard CRUD & Trash (#1095)
+// ---------------------------------------------------------------------------
+
+export const OFFLINE_CONTACTS_EDIT_MESSAGE = 'Connect to edit contacts';
+export const PHOTOS_NOT_WRITABLE_NOTE =
+  'Photos cannot be edited in this Address Book (for example, Google Contacts).';
+export const CONTACT_PHOTO_MAX_PX = 512;
+export const RECENT_MAIL_LIMIT = 5;
+const RECENT_MAIL_MAX_ADDRESSES = 3;
+const EMAIL_LIKE_RE = /^[^\s@"]+@[^\s@"]+$/;
+
+export const CONTACT_NAME_FIELD_KEYS = [
+  'first_name',
+  'last_name',
+  'organization',
+  'name_prefix',
+  'middle_name',
+  'name_suffix',
+  'department',
+] as const;
+
+export type ContactNameField = (typeof CONTACT_NAME_FIELD_KEYS)[number];
+
+export const CONTACT_ADDRESS_FIELD_KEYS = [
+  'street',
+  'extended',
+  'po_box',
+  'locality',
+  'region',
+  'postal_code',
+  'country',
+] as const;
+
+export type ContactAddressFieldKey = (typeof CONTACT_ADDRESS_FIELD_KEYS)[number];
+
+export const CONTACT_ADDRESS_FIELD_LABELS: readonly (readonly [
+  ContactAddressFieldKey,
+  string,
+])[] = [
+  ['street', 'Street address'],
+  ['extended', 'Apartment or suite'],
+  ['po_box', 'PO box'],
+  ['locality', 'City'],
+  ['region', 'State or region'],
+  ['postal_code', 'Postal code'],
+  ['country', 'Country'],
+] as const;
+
+export const CONTACT_LABEL_CHOICES: Readonly<
+  Partial<Record<ContactDetailField['kind'], readonly string[]>>
+> = {
+  EMAIL: ['Home', 'Work', 'Other'],
+  TEL: ['Mobile', 'Home', 'Work', 'Main', 'Other'],
+  ADR: ['Home', 'Work', 'Other'],
+  URL: ['Home', 'Work', 'Blog', 'Other'],
+  IMPP: ['Signal', 'WhatsApp', 'Matrix', 'Other'],
+  'X-SOCIALPROFILE': ['Mastodon', 'GitHub', 'LinkedIn', 'Other'],
+  ANNIVERSARY: ['Anniversary', 'Other'],
+};
+
+const DEFAULT_FIELD_LABELS: Partial<Record<ContactDetailField['kind'], string>> = {
+  EMAIL: 'Home',
+  TEL: 'Mobile',
+  ADR: 'Home',
+  URL: 'Work',
+};
+
+export interface ContactDraftRow extends ContactDetailField {
+  readonly key: number;
+  readonly removed: boolean;
+}
+
+export interface ContactDraftFields {
+  readonly names: Record<ContactNameField, string>;
+  readonly rows: readonly ContactDraftRow[];
+  readonly photo: string | undefined;
+  readonly nextKey: number;
+}
+
+export interface ContactDraftValidationError {
+  readonly message: string;
+  readonly field: 'first_name' | number;
+}
+
+export interface SquarePhotoCropPlan {
+  readonly originX: number;
+  readonly originY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly targetSize: number;
+}
+
+export function computeSquarePhotoCrop(width: number, height: number): SquarePhotoCropPlan {
+  const safeW = Math.max(1, Math.floor(width));
+  const safeH = Math.max(1, Math.floor(height));
+  const side = Math.min(safeW, safeH);
+  const originX = Math.floor((safeW - side) / 2);
+  const originY = Math.floor((safeH - side) / 2);
+  return {
+    originX,
+    originY,
+    width: side,
+    height: side,
+    targetSize: Math.min(CONTACT_PHOTO_MAX_PX, side),
+  };
+}
+
+export function isValidEmailAddress(raw: string): boolean {
+  const trimmed = raw.trim();
+  return EMAIL_LIKE_RE.test(trimmed) && !/[\u0000-\u001f\u007f]/.test(trimmed);
+}
+
+export function buildPhoneTelUrl(raw: string): string | null {
+  const cleaned = raw.replace(/^tel:/i, '').replace(/[^\d+*#,;]/g, '');
+  if (!cleaned || !/\d/.test(cleaned)) {
+    return null;
+  }
+  return `tel:${cleaned}`;
+}
+
+export function buildPhoneSmsUrl(raw: string): string | null {
+  const cleaned = raw.replace(/^tel:/i, '').replace(/[^\d+*#,;]/g, '');
+  if (!cleaned || !/\d/.test(cleaned)) {
+    return null;
+  }
+  return `sms:${cleaned}`;
+}
+
+export function buildMapsAddressUrl(
+  addressText: string,
+  platform: 'ios' | 'android' | 'web' | string,
+): string | null {
+  const singleLine = addressText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(', ');
+  if (!singleLine) {
+    return null;
+  }
+  const encoded = encodeURIComponent(singleLine);
+  if (platform === 'ios') {
+    return `https://maps.apple.com/?q=${encoded}`;
+  }
+  return `https://maps.google.com/?q=${encoded}`;
+}
+
+export function buildSafeWebUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const candidate = /^[a-z][a-z\d+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatAddressLines(address: ContactAddress | undefined): string {
+  if (!address) {
+    return '';
+  }
+  return CONTACT_ADDRESS_FIELD_KEYS.map((key) => address[key]?.trim() ?? '')
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function formatContactDate(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^(\d{4}|--)-?(\d{2})-?(\d{2})$/.exec(trimmed);
+  if (!match) {
+    return trimmed;
+  }
+  const [, year, month, day] = match;
+  const numYear = year === '--' ? 2000 : Number(year);
+  const numMonth = Number(month);
+  const numDay = Number(day);
+  const date = new Date(Date.UTC(numYear, numMonth - 1, numDay));
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getUTCFullYear() !== numYear ||
+    date.getUTCMonth() !== numMonth - 1 ||
+    date.getUTCDate() !== numDay
+  ) {
+    return trimmed;
+  }
+  try {
+    if (year === '--') {
+      return new Intl.DateTimeFormat(undefined, {
+        month: 'long',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }).format(date);
+    }
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+      timeZone: 'UTC',
+    }).format(date);
+  } catch {
+    return year === '--' ? `${month}-${day}` : `${year}-${month}-${day}`;
+  }
+}
+
+export function getDetailFieldDisplayName(
+  detail: Pick<ContactDetailField, 'kind' | 'other_date'>,
+): string {
+  if (detail.other_date) {
+    return 'Other important date';
+  }
+  switch (detail.kind) {
+    case 'EMAIL':
+      return 'Email';
+    case 'TEL':
+      return 'Phone';
+    case 'ADR':
+      return 'Address';
+    case 'URL':
+      return 'Website';
+    case 'BDAY':
+      return 'Birthday';
+    case 'ANNIVERSARY':
+      return 'Anniversary';
+    case 'IMPP':
+      return 'Instant messaging';
+    case 'X-SOCIALPROFILE':
+      return 'Social profile';
+    case 'NOTE':
+      return 'Note';
+    case 'TITLE':
+      return 'Job title';
+    case 'NICKNAME':
+      return 'Nickname';
+  }
+}
+
+export interface RecentMailSearchPlan {
+  readonly addresses: readonly string[];
+  readonly fullQuery: string;
+  readonly cardQuery: string;
+}
+
+export function buildRecentMailSearchQuery(emails: readonly string[]): RecentMailSearchPlan {
+  const byLower = new Map<string, string>();
+  for (const raw of emails) {
+    const trimmed = raw.trim();
+    if (!isValidEmailAddress(trimmed)) {
+      continue;
+    }
+    const lower = trimmed.toLowerCase();
+    if (!byLower.has(lower)) {
+      byLower.set(lower, trimmed);
+    }
+  }
+  const addresses = [...byLower.values()].slice(0, RECENT_MAIL_MAX_ADDRESSES);
+  const fullQuery = addresses.map((addr) => `with:"${addr}"`).join(' ');
+  const cardQuery = fullQuery ? `${fullQuery} -in:drafts` : '';
+  return { addresses, fullQuery, cardQuery };
+}
+
+export function findContactMailVIP(
+  items: readonly MailVIPResource[] | undefined,
+  contactId: string,
+): MailVIPResource | undefined {
+  if (!items || !contactId) {
+    return undefined;
+  }
+  return items.find((item) => item.kind === 'contact' && item.contact_id === contactId);
+}
+
+/**
+ * Picks the default destination Address Book when creating a Contact:
+ * - Active scope's book if it is writable
+ * - Otherwise the first writable Address Book (e.g. from `"All Contacts"` or a read-only book)
+ * - `null` when no writable book exists
+ */
+export function resolveDefaultWritableBookId(
+  books: readonly AddressBook[],
+  scope: ContactsScope | null,
+): string | null {
+  const writableBooks = books.filter((b) => b.writable);
+  if (writableBooks.length === 0) {
+    return null;
+  }
+  if (scope && (scope.kind === 'book' || scope.kind === 'group')) {
+    const active = writableBooks.find((b) => b.id === scope.bookId);
+    if (active) {
+      return active.id;
+    }
+  }
+  return writableBooks[0]!.id;
+}
+
+export function nextLabelForFieldKind(
+  kind: ContactDetailField['kind'],
+  rows: readonly ContactDraftRow[],
+): string {
+  const preferred = DEFAULT_FIELD_LABELS[kind];
+  const presets = CONTACT_LABEL_CHOICES[kind] ?? [];
+  const candidates = [
+    ...(preferred ? [preferred] : []),
+    ...presets.filter((c) => c !== preferred),
+  ];
+  if (candidates.length === 0) {
+    return '';
+  }
+  const used = new Set(
+    rows
+      .filter((r) => r.kind === kind && !r.removed && r.label.trim().length > 0)
+      .map((r) => r.label.trim().toLowerCase()),
+  );
+  return candidates.find((c) => !used.has(c.toLowerCase())) ?? candidates[candidates.length - 1]!;
+}
+
+export function createContactDraftFields(card: ContactDetail | undefined): ContactDraftFields {
+  let keyCounter = 0;
+  const allocKey = () => keyCounter++;
+  const names: Record<ContactNameField, string> = {
+    first_name: card?.first_name ?? '',
+    last_name: card?.last_name ?? '',
+    organization: card?.organization ?? '',
+    name_prefix: card?.name_prefix ?? '',
+    middle_name: card?.middle_name ?? '',
+    name_suffix: card?.name_suffix ?? '',
+    department: card?.department ?? '',
+  };
+
+  const rows: ContactDraftRow[] = (card?.details ?? []).map((detail) => ({
+    ...detail,
+    ...(detail.address ? { address: { ...detail.address } } : {}),
+    key: allocKey(),
+    removed: false,
+  }));
+
+  if (!rows.some((r) => r.kind === 'EMAIL' && !r.removed)) {
+    rows.push({
+      key: allocKey(),
+      kind: 'EMAIL',
+      line: -1,
+      label: nextLabelForFieldKind('EMAIL', rows),
+      value: '',
+      removed: false,
+    });
+  }
+  if (!rows.some((r) => r.kind === 'TEL' && !r.removed)) {
+    rows.push({
+      key: allocKey(),
+      kind: 'TEL',
+      line: -1,
+      label: nextLabelForFieldKind('TEL', rows),
+      value: '',
+      removed: false,
+    });
+  }
+
+  return {
+    names,
+    rows,
+    photo: undefined,
+    nextKey: keyCounter,
+  };
+}
+
+/**
+ * Computes a lossless surgical vCard `Edit` payload containing only fields and
+ * `Detail` lines that changed relative to `original`, preserving original `line`
+ * numbers so untouched/unknown vCard properties survive round-trips intact.
+ */
+export function buildSurgicalContactEdit(
+  original: ContactDetail | undefined,
+  fields: Pick<ContactDraftFields, 'names' | 'rows' | 'photo'>,
+): ContactEditPayload {
+  const body: ContactEditPayload = {};
+  if (fields.photo !== undefined) {
+    body.photo = fields.photo;
+  }
+
+  for (const field of CONTACT_NAME_FIELD_KEYS) {
+    const trimmed = fields.names[field].trim();
+    if (original) {
+      if (trimmed !== (original[field] ?? '')) {
+        body[field] = trimmed;
+      }
+    } else if (trimmed) {
+      body[field] = trimmed;
+    }
+  }
+
+  const originalDetails = original?.details ?? [];
+  const details: ContactDetailField[] = [];
+
+  for (const row of fields.rows) {
+    const { key: _key, removed, ...detail } = row;
+    const old = detail.line >= 0 ? originalDetails.find((d) => d.line === detail.line) : undefined;
+    if (removed) {
+      if (old) {
+        details.push({ ...detail, value: '', address: undefined });
+      }
+      continue;
+    }
+
+    const addressChanged = CONTACT_ADDRESS_FIELD_KEYS.some(
+      (k) => (detail.address?.[k] ?? '') !== (old?.address?.[k] ?? ''),
+    );
+    const hasAddressContent = CONTACT_ADDRESS_FIELD_KEYS.some(
+      (k) => Boolean(detail.address?.[k]?.trim()),
+    );
+    const dirty = old
+      ? detail.value !== old.value || detail.label !== old.label || addressChanged
+      : Boolean(detail.value.trim()) || hasAddressContent;
+
+    if (dirty) {
+      details.push(detail);
+    }
+  }
+
+  if (details.length > 0) {
+    body.details = details;
+  }
+  return body;
+}
+
+const PERSONAL_NAME_KEYS: readonly ContactNameField[] = [
+  'name_prefix',
+  'first_name',
+  'middle_name',
+  'last_name',
+  'name_suffix',
+];
+
+export function isValidContactDateValue(
+  raw: string,
+  options: { readonly extendedDate?: boolean } = {},
+): boolean {
+  const full = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw) ?? /^(\d{4})(\d{2})(\d{2})$/.exec(raw);
+  if (full) {
+    const year = Number(full[1]);
+    const month = Number(full[2]);
+    const day = Number(full[3]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return (
+      !Number.isNaN(date.getTime()) &&
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
+    );
+  }
+  if (!options.extendedDate) {
+    const yearless = /^--(\d{2})(\d{2})$/.exec(raw);
+    if (yearless) {
+      const month = Number(yearless[1]);
+      const day = Number(yearless[2]);
+      const date = new Date(Date.UTC(2000, month - 1, day));
+      return (
+        !Number.isNaN(date.getTime()) &&
+        date.getUTCFullYear() === 2000 &&
+        date.getUTCMonth() === month - 1 &&
+        date.getUTCDate() === day
+      );
+    }
+  }
+  return false;
+}
+
+export function validateContactDraft(
+  original: ContactDetail | undefined,
+  fields: Pick<ContactDraftFields, 'names' | 'rows' | 'photo'>,
+): ContactDraftValidationError | null {
+  const hasPersonalName = PERSONAL_NAME_KEYS.some((k) => fields.names[k].trim().length > 0);
+  const hasOrg = fields.names.organization.trim().length > 0;
+  const hasNickname = fields.rows.some(
+    (r) => !r.removed && r.kind === 'NICKNAME' && r.value.trim().length > 0,
+  );
+
+  if (!hasPersonalName && !hasOrg && !hasNickname) {
+    const originalHadIdentity =
+      Boolean(original && PERSONAL_NAME_KEYS.some((k) => (original[k] ?? '').trim().length > 0)) ||
+      Boolean(original?.organization?.trim()) ||
+      Boolean(original?.details?.some((d) => d.kind === 'NICKNAME' && d.value.trim().length > 0));
+    const preservesDisplayName = Boolean(original?.display_name?.trim() && !originalHadIdentity);
+    if (!preservesDisplayName) {
+      return {
+        field: 'first_name',
+        message: 'Enter a name, nickname, or company.',
+      };
+    }
+  }
+
+  const originalDetails = original?.details ?? [];
+  for (const row of fields.rows) {
+    if (row.removed) {
+      continue;
+    }
+    if (row.kind !== 'BDAY' && row.kind !== 'ANNIVERSARY') {
+      continue;
+    }
+    if (!row.value.trim()) {
+      continue;
+    }
+    const old = row.line >= 0 ? originalDetails.find((d) => d.line === row.line) : undefined;
+    if (old && old.value === row.value) {
+      continue;
+    }
+    if (!isValidContactDateValue(row.value.trim(), { extendedDate: Boolean(row.other_date) })) {
+      return {
+        field: row.key,
+        message: row.other_date
+          ? 'Enter a valid date as YYYY-MM-DD.'
+          : 'Enter a valid date as YYYY-MM-DD or --MMDD.',
+      };
+    }
+  }
+
+  return null;
+}
+
+export function isPreconditionError(error: unknown): error is APIError {
+  return isAPIError(error) && (error.status === 412 || error.status === 428);
+}
+
+export interface ContactDetailResult {
+  readonly card: ContactDetail;
+  readonly etag: string;
+}
+
+export async function fetchContactDetail(
+  apiClient: OutpostApiClient,
+  contactId: string,
+  cacheStore?: CacheStore | null,
+): Promise<ContactDetailResult> {
+  const res = await apiClient.GET('/api/v1/contacts/{id}', {
+    params: { path: { id: contactId } },
+  });
+  const card = requireData(res);
+  const etag = res.response.headers.get('ETag') ?? card.etag ?? '';
+
+  if (cacheStore) {
+    await upsertContactFromDetail(cacheStore, card).catch(() => undefined);
+  }
+
+  return { card, etag };
+}
+
+export async function fetchContactMemberships(
+  apiClient: OutpostApiClient,
+  contactId: string,
+): Promise<ContactMemberships> {
+  const res = await apiClient.GET('/api/v1/contacts/{id}/groups', {
+    params: { path: { id: contactId } },
+  });
+  return requireData(res);
+}
+
+export async function fetchMailAccounts(
+  apiClient: OutpostApiClient,
+): Promise<MailAccountResource[]> {
+  try {
+    const res = await apiClient.GET('/api/v1/mail/accounts', {
+      params: { query: { limit: 100 } },
+    });
+    const data = requireData(res);
+    return data.items ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchMailVIPs(
+  apiClient: OutpostApiClient,
+): Promise<MailVIPListResponse> {
+  const res = await apiClient.GET('/api/v1/mail/vips');
+  return requireData(res);
+}
+
+export async function addContactMailVIP(
+  apiClient: OutpostApiClient,
+  contactId: string,
+): Promise<MailVIPResource | null> {
+  const res = await apiClient.POST('/api/v1/mail/vips', {
+    body: { contact_id: contactId },
+  });
+  if (res.response.status === 409) {
+    return null;
+  }
+  return requireData(res);
+}
+
+export async function removeContactMailVIP(
+  apiClient: OutpostApiClient,
+  vipId: string,
+): Promise<void> {
+  const res = await apiClient.DELETE('/api/v1/mail/vips/{id}', {
+    params: { path: { id: vipId } },
+  });
+  if (res.response.status === 404) {
+    return;
+  }
+  checkResponse(res);
+}
+
+export async function fetchRecentMailForContact(
+  apiClient: OutpostApiClient,
+  cardQuery: string,
+): Promise<MailSearchHit[]> {
+  if (!cardQuery) {
+    return [];
+  }
+  const res = await apiClient.GET('/api/v1/mail/search', {
+    params: { query: { q: cardQuery, limit: RECENT_MAIL_LIMIT } },
+  });
+  const data = requireData(res);
+  return [...(data.items ?? [])]
+    .sort((a, b) => b.sort_at.localeCompare(a.sort_at))
+    .slice(0, RECENT_MAIL_LIMIT);
+}
+
+export async function fetchContactLinkedTasks(
+  apiClient: OutpostApiClient,
+  contactId: string,
+): Promise<TaskResource[]> {
+  try {
+    const res = await apiClient.GET('/api/v1/tasks/linked', {
+      params: { query: { kind: 'contact', target_id: contactId } },
+    });
+    const data = requireData(res);
+    return data.items ?? [];
+  } catch (err) {
+    if (isAPIError(err) && err.status === 404) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+export async function exportContactVCard(
+  apiClient: OutpostApiClient,
+  contactId: string,
+): Promise<string> {
+  const res = await apiClient.GET('/api/v1/contacts/{id}/export', {
+    params: { path: { id: contactId } },
+    parseAs: 'text',
+  });
+  checkResponse(res);
+  if (typeof res.data === 'string' && res.data.trim().length > 0) {
+    return res.data;
+  }
+  return res.response.text();
+}
+
+export async function createContact(
+  apiClient: OutpostApiClient,
+  bookId: string,
+  body: ContactEditPayload,
+  idempotencyKey = newIdempotencyKey(),
+  cacheStore?: CacheStore | null,
+): Promise<ContactDetailResult> {
+  const res = await apiClient.POST('/api/v1/address-books/{id}/contacts', {
+    params: { path: { id: bookId } },
+    headers: { 'Idempotency-Key': idempotencyKey },
+    body,
+  });
+  const card = requireData(res);
+  const etag = res.response.headers.get('ETag') ?? card.etag ?? '';
+  if (cacheStore) {
+    await upsertContactFromDetail(cacheStore, card).catch(() => undefined);
+  }
+  return { card, etag };
+}
+
+export async function editContact(
+  apiClient: OutpostApiClient,
+  contactId: string,
+  ifMatch: string,
+  body: ContactEditPayload,
+  cacheStore?: CacheStore | null,
+): Promise<ContactDetailResult> {
+  const res = await apiClient.PATCH('/api/v1/contacts/{id}', {
+    params: { path: { id: contactId } },
+    headers: { 'If-Match': ifMatch },
+    body,
+  });
+  const card = requireData(res);
+  const etag = res.response.headers.get('ETag') ?? card.etag ?? '';
+  if (cacheStore) {
+    await upsertContactFromDetail(cacheStore, card).catch(() => undefined);
+  }
+  return { card, etag };
+}
+
+export async function deleteContact(
+  apiClient: OutpostApiClient,
+  contactId: string,
+  ifMatch: string,
+  followingTasksAction?: 'keep' | 'delete',
+  cacheStore?: CacheStore | null,
+): Promise<void> {
+  const res = await apiClient.DELETE('/api/v1/contacts/{id}', {
+    params: {
+      path: { id: contactId },
+      ...(followingTasksAction ? { query: { following_tasks_action: followingTasksAction } } : {}),
+    },
+    headers: { 'If-Match': ifMatch },
+  });
+  checkResponse(res);
+  if (cacheStore) {
+    await evictContactSearchItems(cacheStore, [contactId]).catch(() => undefined);
+  }
+}
+
+export async function copyOrMoveSingleContact(
+  apiClient: OutpostApiClient,
+  action: 'copy' | 'move',
+  sourceBookId: string,
+  contact: { readonly id: string; readonly etag: string },
+  destinationBookId: string,
+): Promise<number> {
+  const res = await apiClient.POST('/api/v1/address-books/{id}/contacts/bulk', {
+    params: { path: { id: sourceBookId } },
+    body: {
+      action,
+      destination_book_id: destinationBookId,
+      contacts: [{ id: contact.id, if_match: contact.etag }],
+    },
+  });
+  return requireData(res).count;
+}
+
+export async function updateContactGroupMembership(
+  apiClient: OutpostApiClient,
+  group: Pick<GroupSummary, 'id' | 'etag'>,
+  action: 'add' | 'remove',
+  contactId: string,
+): Promise<void> {
+  const res = await apiClient.PATCH('/api/v1/contact-groups/{id}', {
+    params: { path: { id: group.id } },
+    headers: { 'If-Match': group.etag },
+    body: action === 'add' ? { add_contact_ids: [contactId] } : { remove_contact_ids: [contactId] },
+  });
+  requireData(res);
+}
+
+export async function fetchContactsTrashDetail(
+  apiClient: OutpostApiClient,
+  trashId: string,
+): Promise<ContactsTrashDetailResource> {
+  const res = await apiClient.GET('/api/v1/contacts/trash/{id}', {
+    params: { path: { id: trashId } },
+  });
+  return requireData(res);
+}
+
+export async function restoreContactsTrashItem(
+  apiClient: OutpostApiClient,
+  trashId: string,
+): Promise<ContactDetail> {
+  const res = await apiClient.POST('/api/v1/contacts/trash/{id}/restore', {
+    params: { path: { id: trashId } },
+  });
+  return requireData(res);
+}
+
+export async function deleteContactsTrashItem(
+  apiClient: OutpostApiClient,
+  trashId: string,
+): Promise<void> {
+  const res = await apiClient.DELETE('/api/v1/contacts/trash/{id}', {
+    params: { path: { id: trashId } },
+  });
+  checkResponse(res);
+}
+
+export async function emptyContactsTrash(apiClient: OutpostApiClient): Promise<number> {
+  const res = await apiClient.POST('/api/v1/contacts/trash/empty');
+  return requireData(res).deleted_count;
+}
+
+export function useContactDetailQuery(
+  apiClient: OutpostApiClient | null,
+  contactId: string | null,
+  cacheStore?: CacheStore | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: contactsQueryKeys.detail(contactId ?? ''),
+    queryFn: () => fetchContactDetail(apiClient!, contactId!, cacheStore),
+    enabled: apiClient !== null && Boolean(contactId) && enabled,
+    retry: false,
+  });
+}
+
+export function useContactMembershipsQuery(
+  apiClient: OutpostApiClient | null,
+  contactId: string | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: contactsQueryKeys.memberships(contactId ?? ''),
+    queryFn: () => fetchContactMemberships(apiClient!, contactId!),
+    enabled: apiClient !== null && Boolean(contactId) && enabled,
+    retry: false,
+  });
+}
+
+export function useMailAccountsQuery(apiClient: OutpostApiClient | null, enabled = true) {
+  return useQuery({
+    queryKey: contactsQueryKeys.mailAccounts(),
+    queryFn: () => fetchMailAccounts(apiClient!),
+    enabled: apiClient !== null && enabled,
+    retry: false,
+  });
+}
+
+export function useMailVIPsQuery(apiClient: OutpostApiClient | null, enabled = true) {
+  return useQuery({
+    queryKey: contactsQueryKeys.mailVips(),
+    queryFn: () => fetchMailVIPs(apiClient!),
+    enabled: apiClient !== null && enabled,
+    retry: false,
+  });
+}
+
+export function useRecentMailForContactQuery(
+  apiClient: OutpostApiClient | null,
+  cardQuery: string,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: contactsQueryKeys.recentMail(cardQuery),
+    queryFn: () => fetchRecentMailForContact(apiClient!, cardQuery),
+    enabled: apiClient !== null && enabled && cardQuery.length > 0,
+    retry: false,
+  });
+}
+
+export function useContactLinkedTasksQuery(
+  apiClient: OutpostApiClient | null,
+  contactId: string | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: contactsQueryKeys.linkedTasks(contactId ?? ''),
+    queryFn: () => fetchContactLinkedTasks(apiClient!, contactId!),
+    enabled: apiClient !== null && Boolean(contactId) && enabled,
+    retry: false,
+  });
+}
+
+export function useContactsTrashDetailQuery(
+  apiClient: OutpostApiClient | null,
+  trashId: string | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: contactsQueryKeys.trashDetail(trashId ?? ''),
+    queryFn: () => fetchContactsTrashDetail(apiClient!, trashId!),
+    enabled: apiClient !== null && Boolean(trashId) && enabled,
+    retry: false,
   });
 }

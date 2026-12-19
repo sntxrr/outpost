@@ -1,9 +1,9 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { ContactRound, Lock, Mail, Phone, Trash2 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { FlatList, Linking, StyleSheet, Text, View, type ListRenderItemInfo } from 'react-native';
+import { AlertTriangle, ContactRound, Plus, RotateCcw, X } from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FlatList, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { hasCapability, MOBILE_CAPABILITIES, type CapabilitySource } from '@/auth';
 import {
@@ -17,6 +17,8 @@ import {
   AppDrawerToggleButton,
   openComposer,
   resolveAppDrawerMode,
+  useOpenInAppTarget,
+  useOptionalShell,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
@@ -25,21 +27,30 @@ import type { CacheStore } from '@/storage';
 import { TwoPaneLayout } from '@/surfaces';
 import { useTheme } from '@/theme';
 
+import { ContactDetailPane, registerContactsOverlayRenderer } from './ContactDetailPane';
+import { ContactEditorSheet, type CroppedContactPhoto } from './ContactEditorSheet';
 import { ContactsDrawerContent } from './ContactsDrawerContent';
 import { ContactsListPane } from './ContactsListPane';
+import { ContactsTrashView } from './ContactsTrashView';
 import {
   buildWebCalendarContactsSettingsUrl,
+  copyOrMoveSingleContact,
   createAddressBook,
   createContactGroup,
   deleteAddressBook,
+  deleteContact,
   deleteContactGroup,
+  deleteContactsTrashItem,
+  emptyContactsTrash,
   fetchGroupMemberRecipients,
   formatContactDisplayName,
-  getContactInitials,
   getContactsSyncIssues,
   invalidateContactsQueries,
+  isSyncedAddressBook,
   renameContactGroup,
   resolveDefaultContactsScope,
+  resolveDefaultWritableBookId,
+  restoreContactsTrashItem,
   runBulkAddToGroup,
   runBulkCopyOrMove,
   runBulkDelete,
@@ -51,6 +62,7 @@ import {
   useContactsTrashQuery,
   useSyncConnectionsQuery,
   type AddressBook,
+  type ContactDetail,
   type ContactIndexSection,
   type ContactSort,
   type ContactSummary,
@@ -81,11 +93,23 @@ export interface ContactsScreenProps {
   readonly instanceUrl?: string | null;
   /** Optional SQLite CacheStore override for FTS5 indexing (defaults to `MobileRuntime.storage.cache`). */
   readonly cacheStore?: CacheStore | null;
-  /** Injectable system-browser opener for Sync Conflict banner tests. */
+  /** Explicit offline override for tests (defaults to `CoreRuntime.reachability.status === 'offline'`). */
+  readonly isOffline?: boolean;
+  /** Injectable URL opener for `tel:`, `sms:`, and Maps links. */
+  readonly openUrl?: (url: string) => Promise<void>;
+  /** Injectable system-browser opener for Sync Conflict banner & Contact URLs. */
   readonly openWebBrowser?: (url: string) => Promise<void>;
-  /** Extension seam for #1095 full Contact detail pane. */
+  /** Injectable clipboard writer for Contact field Copy actions. */
+  readonly copyToClipboard?: (text: string) => Promise<void>;
+  /** Injectable `.vcf` exporter for Contact detail Export action. */
+  readonly exportVCard?: (contactId: string, displayName: string) => Promise<void>;
+  /** Injectable photo picker/cropper for Contact editor tests. */
+  readonly pickAndCropPhoto?: () => Promise<CroppedContactPhoto | null>;
+  /** Optional handler invoked when tapping `"Show all in Mail"` in Recent Mail. */
+  readonly onShowAllInMail?: (searchQuery: string) => void;
+  /** Extension seam for custom Contact detail pane. */
   readonly renderDetailPane?: (props: ContactsDetailSlotProps) => React.ReactNode;
-  /** Extension seam for #1095 full Contacts Trash view. */
+  /** Extension seam for custom Contacts Trash view. */
   readonly renderTrashView?: (props: {
     readonly items: readonly ContactsTrashSummaryResource[];
     readonly retentionDays: number;
@@ -121,23 +145,52 @@ function getErrorMessage(error: unknown): string {
  * - SQLite FTS5 indexing on query hydration, pull-to-refresh, and tablet 2-pane framing
  *   across all 3 Surface styles (Light & Dark)
  */
+type ContactEditorState =
+  | { readonly mode: 'create' }
+  | { readonly mode: 'edit'; readonly contact: ContactDetail; readonly etag: string };
+
+interface PendingDeletePrompt {
+  readonly kind: 'following_tasks' | 'synced_book';
+  readonly contact: ContactDetail;
+  readonly etag: string;
+  readonly isSynced: boolean;
+  readonly followingTaskCount: number;
+}
+
+interface SingleDeleteUndoToast {
+  readonly contactId: string;
+  readonly displayName: string;
+  readonly deletedTasksNote: boolean;
+}
+
 export function ContactsScreen({
   apiClient: apiClientProp,
   capabilities: capabilitiesProp,
   instanceUrl: instanceUrlProp,
   cacheStore: cacheStoreProp,
+  isOffline: isOfflineProp,
+  openUrl,
   openWebBrowser = defaultOpenWebBrowser,
+  copyToClipboard,
+  exportVCard,
+  pickAndCropPhoto,
+  onShowAllInMail,
   renderDetailPane,
   renderTrashView,
 }: ContactsScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const shell = useOptionalShell();
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
   const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
+  const isOffline =
+    isOfflineProp !== undefined
+      ? isOfflineProp
+      : coreRuntime?.reachability.status === 'offline';
   const sessionCapabilities =
     coreRuntime?.authSession.state.status === 'signed_in'
       ? coreRuntime.authSession.state.capabilities
@@ -176,8 +229,40 @@ export function ContactsScreen({
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [mutationBusy, setMutationBusy] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [trashError, setTrashError] = useState<string | null>(null);
+  const [editorState, setEditorState] = useState<ContactEditorState | null>(null);
+  const [deletePrompt, setDeletePrompt] = useState<PendingDeletePrompt | null>(null);
+  const [undoToast, setUndoToast] = useState<SingleDeleteUndoToast | null>(null);
 
   const flatListRef = useRef<FlatList<ContactSummary> | null>(null);
+
+  const handleShowAllInMail = useCallback(
+    (searchQuery: string) => {
+      if (onShowAllInMail) {
+        onShowAllInMail(searchQuery);
+        return;
+      }
+      shell?.navigateTo('email');
+    },
+    [onShowAllInMail, shell],
+  );
+
+  // Register ContactDetailPane with #1085 OverlayDetailHost for in-app `/contacts/:id` links.
+  useEffect(() => {
+    return registerContactsOverlayRenderer({
+      getApiClient: () => apiClient,
+      getCacheStore: () => cacheStore,
+      onShowAllInMail: handleShowAllInMail,
+    });
+  }, [apiClient, cacheStore, handleShowAllInMail]);
+
+  // Promote `"Open in Contacts"` from #1085 OverlayDetailHost directly to the target contact.
+  useOpenInAppTarget('contacts', (target) => {
+    if (target.kind === 'contact') {
+      setSelectedContactId(target.id);
+      setDetailOpen(true);
+    }
+  });
 
   const booksQuery = useAddressBooksQuery(apiClient);
   const books = booksQuery.data ?? EMPTY_BOOKS;
@@ -297,6 +382,56 @@ export function ContactsScreen({
     setDrawerOpen(!drawerOpen);
   }, [drawerOpen, setDrawerOpen]);
 
+  const defaultWritableBookId = useMemo(
+    () => resolveDefaultWritableBookId(books, effectiveScope),
+    [books, effectiveScope],
+  );
+  const canCreateContact = Boolean(defaultWritableBookId) && !isOffline;
+
+  const handleOpenCreateEditor = useCallback(() => {
+    if (!canCreateContact) {
+      return;
+    }
+    setEditorState({ mode: 'create' });
+  }, [canCreateContact]);
+
+  const newContactButton = useMemo(
+    () => (
+      <Pressable
+        testID="contacts-new-button"
+        disabled={!canCreateContact}
+        onPress={handleOpenCreateEditor}
+        accessibilityRole="button"
+        accessibilityLabel="New contact"
+        accessibilityState={{ disabled: !canCreateContact }}
+        style={({ pressed }) => [
+          styles.newContactBtn,
+          {
+            borderRadius: radii.sm,
+            borderColor: colors.borderHairline,
+            backgroundColor: pressed ? colors.bgHover : colors.accent,
+            opacity: canCreateContact ? 1 : 0.45,
+          },
+        ]}
+      >
+        <Plus size={14} color={colors.accentFg} strokeWidth={2.2} />
+        <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+          New
+        </Text>
+      </Pressable>
+    ),
+    [
+      canCreateContact,
+      colors.accent,
+      colors.accentFg,
+      colors.bgHover,
+      colors.borderHairline,
+      handleOpenCreateEditor,
+      radii.sm,
+      typography.caption,
+    ],
+  );
+
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
@@ -320,6 +455,7 @@ export function ContactsScreen({
           </Text>
         </View>
       ),
+      rightActions: newContactButton,
       hasAttachedStrip: false,
     }),
     [
@@ -327,6 +463,7 @@ export function ContactsScreen({
       drawerOpen,
       handleToggleDrawer,
       layout.isCompactLandscape,
+      newContactButton,
       scopeTitle,
       typography.heading,
       typography.title,
@@ -660,25 +797,198 @@ export function ContactsScreen({
     }
   }, [listQuery]);
 
-  const renderTrashItem = useCallback(
-    ({ item }: ListRenderItemInfo<ContactsTrashSummaryResource>) => (
-      <View
-        testID={`contacts-trash-row-${item.id}`}
-        style={[styles.trashRow, { borderBottomColor: colors.borderHairline }]}
-      >
-        <View style={styles.trashRowText}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            {item.display_name}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            {item.organization
-              ? `${item.organization} · ${item.address_book_name}`
-              : item.address_book_name}
-          </Text>
-        </View>
-      </View>
-    ),
-    [colors.borderHairline, colors.textPrimary, colors.textSecondary, typography.bodyMedium, typography.caption],
+  const executeSingleDelete = useCallback(
+    async (
+      detail: ContactDetail,
+      etag: string,
+      followingTasksAction?: 'keep' | 'delete',
+    ) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setMutationBusy(true);
+      setDeletePrompt(null);
+      try {
+        await deleteContact(apiClient, detail.id, etag, followingTasksAction, cacheStore);
+        setDetailOpen(false);
+        if (selectedContactId === detail.id) {
+          setSelectedContactId(null);
+        }
+        setUndoToast({
+          contactId: detail.id,
+          displayName: formatContactDisplayName(detail, 'first'),
+          deletedTasksNote: followingTasksAction === 'delete',
+        });
+        await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setDrawerError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, cacheStore, isOffline, queryClient, selectedContactId],
+  );
+
+  const handleRequestDeleteContact = useCallback(
+    (detail: ContactDetail, etag: string, book: AddressBook | undefined) => {
+      if (isOffline) {
+        return;
+      }
+      const followingCount = detail.following_task_count ?? 0;
+      const synced = book ? isSyncedAddressBook(book) : false;
+      if (followingCount > 0) {
+        setDeletePrompt({
+          kind: 'following_tasks',
+          contact: detail,
+          etag,
+          isSynced: synced,
+          followingTaskCount: followingCount,
+        });
+        return;
+      }
+      if (synced) {
+        setDeletePrompt({
+          kind: 'synced_book',
+          contact: detail,
+          etag,
+          isSynced: true,
+          followingTaskCount: 0,
+        });
+        return;
+      }
+      void executeSingleDelete(detail, etag);
+    },
+    [executeSingleDelete, isOffline],
+  );
+
+  const handleUndoSingleDelete = useCallback(async () => {
+    if (!apiClient || !undoToast || isOffline) {
+      return;
+    }
+    const targetId = undoToast.contactId;
+    setUndoToast(null);
+    setMutationBusy(true);
+    try {
+      await restoreContactsTrashItem(apiClient, targetId);
+      setSelectedContactId(targetId);
+      await invalidateContactsQueries(queryClient);
+    } catch (err) {
+      setDrawerError(getErrorMessage(err));
+    } finally {
+      setMutationBusy(false);
+    }
+  }, [apiClient, isOffline, queryClient, undoToast]);
+
+  const handleCopySingleContact = useCallback(
+    async (detail: ContactDetail, etag: string, destinationBookId: string) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setMutationBusy(true);
+      try {
+        await copyOrMoveSingleContact(
+          apiClient,
+          'copy',
+          detail.address_book_id,
+          { id: detail.id, etag },
+          destinationBookId,
+        );
+        await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setDrawerError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleMoveSingleContact = useCallback(
+    async (detail: ContactDetail, etag: string, destinationBookId: string) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setMutationBusy(true);
+      try {
+        await copyOrMoveSingleContact(
+          apiClient,
+          'move',
+          detail.address_book_id,
+          { id: detail.id, etag },
+          destinationBookId,
+        );
+        await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setDrawerError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleRestoreTrashItem = useCallback(
+    async (trashId: string) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setMutationBusy(true);
+      setTrashError(null);
+      try {
+        await restoreContactsTrashItem(apiClient, trashId);
+        await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setTrashError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleDeleteTrashItem = useCallback(
+    async (trashId: string) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setMutationBusy(true);
+      setTrashError(null);
+      try {
+        await deleteContactsTrashItem(apiClient, trashId);
+        await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setTrashError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleEmptyTrash = useCallback(async () => {
+    if (!apiClient || isOffline) {
+      return;
+    }
+    setMutationBusy(true);
+    setTrashError(null);
+    try {
+      await emptyContactsTrash(apiClient);
+      await invalidateContactsQueries(queryClient);
+    } catch (err) {
+      setTrashError(getErrorMessage(err));
+    } finally {
+      setMutationBusy(false);
+    }
+  }, [apiClient, isOffline, queryClient]);
+
+  const handleEditorSaved = useCallback(
+    async (saved: ContactDetail) => {
+      setEditorState(null);
+      setSelectedContactId(saved.id);
+      setDetailOpen(true);
+      await invalidateContactsQueries(queryClient);
+    },
+    [queryClient],
   );
 
   const trashPane = renderTrashView ? (
@@ -688,39 +998,18 @@ export function ContactsScreen({
       isLoading: trashQuery.isLoading,
     })
   ) : (
-    <View testID="contacts-trash-view" style={styles.trashPane}>
-      <View
-        style={[
-          styles.trashRetentionBanner,
-          {
-            backgroundColor: colors.bgSubtle,
-            borderBottomColor: colors.borderHairline,
-            paddingHorizontal: spacing.md,
-            paddingVertical: spacing.sm,
-          },
-        ]}
-      >
-        <Trash2 size={15} color={colors.textMuted} strokeWidth={1.85} />
-        <Text style={[typography.caption, { color: colors.textSecondary }]}>
-          {`Trashed contacts are kept for ${trashRetentionDays} days before permanent removal.`}
-        </Text>
-      </View>
-      <FlatList
-        testID="contacts-trash-list"
-        data={trashItems}
-        keyExtractor={(item) => item.id}
-        renderItem={renderTrashItem}
-        refreshControl={refreshControl}
-        ListEmptyComponent={
-          <View style={styles.emptyDetail}>
-            <Trash2 size={26} color={colors.textMuted} strokeWidth={1.6} />
-            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-              Trash is empty
-            </Text>
-          </View>
-        }
-      />
-    </View>
+    <ContactsTrashView
+      items={trashItems}
+      retentionDays={trashRetentionDays}
+      isLoading={trashQuery.isLoading}
+      isOffline={isOffline}
+      busy={mutationBusy}
+      errorMessage={trashError}
+      refreshControl={refreshControl}
+      onRestore={handleRestoreTrashItem}
+      onDeletePermanent={handleDeleteTrashItem}
+      onEmptyTrash={handleEmptyTrash}
+    />
   );
 
   const listPane =
@@ -789,78 +1078,27 @@ export function ContactsScreen({
         onBack: () => setDetailOpen(false),
       });
     }
-    const displayName = formatContactDisplayName(selectedContact, 'first');
     return (
-      <View
-        testID="contacts-detail-preview"
-        style={[styles.detailPreview, { padding: spacing.xl, gap: spacing.md }]}
-      >
-        <View style={styles.detailHeader}>
-          <View
-            style={[
-              styles.detailAvatar,
-              { backgroundColor: colors.bgSubtle, borderColor: colors.borderHairline },
-            ]}
-          >
-            <Text style={[typography.heading, { color: colors.textSecondary }]}>
-              {getContactInitials(selectedContact)}
-            </Text>
-          </View>
-          <View style={styles.detailTitleCol}>
-            <Text style={[typography.title, { color: colors.textPrimary }]}>{displayName}</Text>
-            {selectedContact.organization ? (
-              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                {selectedContact.organization}
-              </Text>
-            ) : null}
-            {book ? (
-              <View style={styles.bookBadgeRow}>
-                <View style={[styles.bookBadgeDot, { backgroundColor: book.color }]} />
-                <Text style={[typography.caption, { color: colors.textMuted }]}>{book.name}</Text>
-                {!book.writable ? (
-                  <Lock size={11} color={colors.textMuted} strokeWidth={1.9} />
-                ) : null}
-              </View>
-            ) : null}
-          </View>
-        </View>
-
-        {selectedContact.email ? (
-          <View
-            style={[
-              styles.detailField,
-              {
-                borderColor: colors.borderHairline,
-                borderRadius: radii.sm,
-                backgroundColor: colors.bgElevated,
-              },
-            ]}
-          >
-            <Mail size={15} color={colors.textSecondary} />
-            <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-              {selectedContact.email}
-            </Text>
-          </View>
-        ) : null}
-
-        {selectedContact.phone ? (
-          <View
-            style={[
-              styles.detailField,
-              {
-                borderColor: colors.borderHairline,
-                borderRadius: radii.sm,
-                backgroundColor: colors.bgElevated,
-              },
-            ]}
-          >
-            <Phone size={15} color={colors.textSecondary} />
-            <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-              {selectedContact.phone}
-            </Text>
-          </View>
-        ) : null}
-      </View>
+      <ContactDetailPane
+        contactId={selectedContact.id}
+        summary={selectedContact}
+        book={book}
+        books={books}
+        groupsByBook={groupsByBook}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        isOffline={isOffline}
+        busy={mutationBusy}
+        onEdit={(detail, etag) => setEditorState({ mode: 'edit', contact: detail, etag })}
+        onDelete={handleRequestDeleteContact}
+        onCopyToBook={handleCopySingleContact}
+        onMoveToBook={handleMoveSingleContact}
+        onShowAllInMail={handleShowAllInMail}
+        openUrl={openUrl}
+        openWebBrowser={openWebBrowser}
+        copyToClipboard={copyToClipboard}
+        exportVCard={exportVCard}
+      />
     );
   })();
 
@@ -914,6 +1152,7 @@ export function ContactsScreen({
           >
             {scopeTitle}
           </Text>
+          {newContactButton}
         </View>
       ) : null}
 
@@ -935,6 +1174,230 @@ export function ContactsScreen({
           backLabel={scopeTitle}
         />
       </AppDrawer>
+
+      {/* Contact Create / Edit modal sheet */}
+      {editorState ? (
+        <ContactEditorSheet
+          mode={editorState.mode}
+          contact={editorState.mode === 'edit' ? editorState.contact : undefined}
+          etag={editorState.mode === 'edit' ? editorState.etag : undefined}
+          books={books}
+          defaultBookId={defaultWritableBookId}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          pickAndCropPhoto={pickAndCropPhoto}
+          onSaved={(saved) => void handleEditorSaved(saved)}
+          onClose={() => setEditorState(null)}
+        />
+      ) : null}
+
+      {/* 3-way birthday-task delete confirmation OR synced-book upstream warning */}
+      {deletePrompt ? (
+        <View
+          testID={
+            deletePrompt.kind === 'following_tasks'
+              ? 'contact-delete-following-dialog'
+              : 'contact-delete-synced-dialog'
+          }
+          accessibilityViewIsModal
+          style={styles.dialogBackdrop}
+        >
+          <View
+            style={[
+              styles.dialogCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderStrong,
+                borderRadius: radii.lg,
+                padding: spacing.lg,
+                gap: spacing.md,
+              },
+            ]}
+          >
+            <View style={styles.dialogTitleRow}>
+              <AlertTriangle size={18} color={colors.statusWarn} strokeWidth={2} />
+              <Text style={[typography.heading, { color: colors.textPrimary, flex: 1 }]}>
+                {`Delete ${formatContactDisplayName(deletePrompt.contact, 'first')}?`}
+              </Text>
+            </View>
+
+            {deletePrompt.kind === 'following_tasks' ? (
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                {deletePrompt.followingTaskCount === 1
+                  ? '1 task follows this contact’s birthday. Deleted tasks move to Trash.'
+                  : `${deletePrompt.followingTaskCount} tasks follow this contact’s birthday. Deleted tasks move to Trash.`}
+              </Text>
+            ) : null}
+
+            {deletePrompt.isSynced ? (
+              <Text style={[typography.secondary, { color: colors.statusWarn }]}>
+                This contact is in a synced Address Book. Deleting it here will also delete it from
+                the connected provider on the next sync.
+              </Text>
+            ) : null}
+
+            {deletePrompt.kind === 'following_tasks' ? (
+              <View style={styles.dialogActions}>
+                <Pressable
+                  testID="contact-delete-following-cancel"
+                  onPress={() => setDeletePrompt(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel"
+                  style={[
+                    styles.dialogBtn,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.borderHairline,
+                      backgroundColor: colors.bgSubtle,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  testID="contact-delete-following-keep"
+                  disabled={mutationBusy}
+                  onPress={() =>
+                    void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'keep')
+                  }
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete contact only"
+                  style={[
+                    styles.dialogBtn,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.borderStrong,
+                      backgroundColor: colors.bgSubtle,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}>
+                    Delete contact only
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="contact-delete-following-delete"
+                  disabled={mutationBusy}
+                  onPress={() =>
+                    void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'delete')
+                  }
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete contact and tasks"
+                  style={[
+                    styles.dialogBtn,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.statusErr,
+                      backgroundColor: colors.statusErr,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+                    {deletePrompt.followingTaskCount === 1
+                      ? 'Delete contact & task'
+                      : `Delete contact & ${deletePrompt.followingTaskCount} tasks`}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : (
+              <View style={styles.dialogActions}>
+                <Pressable
+                  testID="contact-delete-synced-cancel"
+                  onPress={() => setDeletePrompt(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel"
+                  style={[
+                    styles.dialogBtn,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.borderHairline,
+                      backgroundColor: colors.bgSubtle,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  testID="contact-delete-synced-confirm"
+                  disabled={mutationBusy}
+                  onPress={() => void executeSingleDelete(deletePrompt.contact, deletePrompt.etag)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete contact"
+                  style={[
+                    styles.dialogBtn,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.statusErr,
+                      backgroundColor: colors.statusErr,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+                    Delete
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        </View>
+      ) : null}
+
+      {/* Single-delete Undo toast */}
+      {undoToast ? (
+        <View
+          testID="contact-delete-undo-toast"
+          style={[
+            styles.undoToast,
+            {
+              backgroundColor: colors.bgElevated,
+              borderColor: colors.borderStrong,
+              borderRadius: radii.md,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+            },
+          ]}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={[typography.secondary, { color: colors.textPrimary }]}>
+              {`Moved ${undoToast.displayName} to Trash`}
+            </Text>
+            {undoToast.deletedTasksNote ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Undo restores only the contact; linked tasks stay in Tasks Trash.
+              </Text>
+            ) : null}
+          </View>
+          <Pressable
+            testID="contact-delete-undo-button"
+            disabled={isOffline || mutationBusy}
+            onPress={() => void handleUndoSingleDelete()}
+            accessibilityRole="button"
+            accessibilityLabel="Undo delete"
+            style={[
+              styles.undoBtn,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: colors.selectionBg,
+                borderColor: colors.selectionBorder,
+              },
+            ]}
+          >
+            <RotateCcw size={13} color={colors.accentText} strokeWidth={2} />
+            <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+              Undo
+            </Text>
+          </Pressable>
+          <Pressable
+            testID="contact-delete-undo-dismiss"
+            onPress={() => setUndoToast(null)}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss"
+          >
+            <X size={15} color={colors.textMuted} />
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -963,23 +1426,14 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
-  trashPane: {
-    flex: 1,
-    minHeight: 0,
-  },
-  trashRetentionBanner: {
+  newContactBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    borderBottomWidth: 1,
-  },
-  trashRow: {
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  trashRowText: {
-    gap: 2,
+    gap: 4,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    minHeight: 32,
   },
   emptyDetail: {
     flex: 1,
@@ -990,44 +1444,56 @@ const styles = StyleSheet.create({
   emptyCopy: {
     textAlign: 'center',
   },
-  detailPreview: {
-    flex: 1,
-  },
-  detailHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-  },
-  detailAvatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 1,
+  dialogBackdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 60,
+    backgroundColor: 'rgba(0,0,0,0.45)',
     alignItems: 'center',
     justifyContent: 'center',
+    padding: 20,
   },
-  detailTitleCol: {
-    flex: 1,
-    minWidth: 0,
-    gap: 3,
+  dialogCard: {
+    width: '100%',
+    maxWidth: 420,
+    borderWidth: 1,
   },
-  bookBadgeRow: {
+  dialogTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    marginTop: 2,
+    gap: 8,
   },
-  bookBadgeDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+  dialogActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'flex-end',
+    gap: 8,
   },
-  detailField: {
+  dialogBtn: {
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  undoToast: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 16,
+    zIndex: 55,
+    borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+  },
+  undoBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
 });
