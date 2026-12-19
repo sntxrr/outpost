@@ -116,7 +116,11 @@ func normalizeContactSort(sort string) (string, error) {
 func contactsListScope(bookID, groupID, sort string) string {
 	// "keys" marks cursors that hold sort keys, so a cursor from before the
 	// keys skipped leading punctuation is refused instead of misplaced.
-	scope := bookID + ":" + sort + ":keys:"
+	bookScope := bookID
+	if bookScope == "" {
+		bookScope = "all"
+	}
+	scope := bookScope + ":" + sort + ":keys:"
 	if groupID != "" {
 		scope = groupID + ":" + scope
 	}
@@ -142,9 +146,10 @@ type indexRow struct {
 	lastKey  string
 }
 
-// GetContactsIndex walks the sorted Contact keys for an Address Book (and
-// optional Contact Group) to return total_count, contiguous letter sections
-// with opaque start cursors, and an optional contact_jump for contact_id.
+// GetContactsIndex walks the sorted Contact keys for an Address Book (or all
+// Address Books in the Workspace when AddressBookID is empty) and optional
+// Contact Group to return total_count, contiguous letter sections with opaque
+// start cursors, and an optional contact_jump for contact_id.
 func (s *Service) GetContactsIndex(ctx context.Context, workspaceID string, params ContactsIndexParams) (ContactsIndex, error) {
 	sortMode, err := normalizeContactSort(params.Sort)
 	if err != nil {
@@ -156,21 +161,21 @@ func (s *Service) GetContactsIndex(ctx context.Context, workspaceID string, para
 		Sections: make([]ContactIndexSection, 0),
 	}
 	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		if err := CheckAddressBookTx(ctx, q, workspaceID, params.AddressBookID); err != nil {
-			return err
+		bookID := params.AddressBookID
+		if bookID != "" {
+			if err := CheckAddressBookTx(ctx, q, workspaceID, bookID); err != nil {
+				return err
+			}
 		}
 		if params.GroupID != "" {
-			_, err := q.CheckContactGroupInBook(ctx, sqlcgen.CheckContactGroupInBookParams{
-				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
-				ID:            params.GroupID,
-			})
-			if errors.Is(err, sql.ErrNoRows) {
-				return httpx.NewProblem(404, "not_found", "Contact Group not found")
-			}
+			group, err := GetContactGroupTx(ctx, q, workspaceID, params.GroupID)
 			if err != nil {
 				return err
 			}
+			if bookID != "" && bookID != group.AddressBookID {
+				return httpx.NewProblem(404, "not_found", "Contact Group not found")
+			}
+			bookID = group.AddressBookID
 		}
 		if params.ContactID != "" {
 			if !id.IsValid(id.PrefixContact, params.ContactID) {
@@ -189,10 +194,29 @@ func (s *Service) GetContactsIndex(ctx context.Context, workspaceID string, para
 		}
 
 		var rows []indexRow
-		if sortMode == "last" {
+		switch {
+		case bookID == "" && sortMode == "last":
+			dbRows, err := q.ListWorkspaceContactIndexLastName(ctx, workspaceID)
+			if err != nil {
+				return err
+			}
+			rows = make([]indexRow, len(dbRows))
+			for i, r := range dbRows {
+				rows[i] = indexRow{id: r.ID, firstKey: r.FirstKey, lastKey: r.LastKey}
+			}
+		case bookID == "":
+			dbRows, err := q.ListWorkspaceContactIndexFirstName(ctx, workspaceID)
+			if err != nil {
+				return err
+			}
+			rows = make([]indexRow, len(dbRows))
+			for i, r := range dbRows {
+				rows[i] = indexRow{id: r.ID, firstKey: r.FirstKey, lastKey: r.LastKey}
+			}
+		case sortMode == "last":
 			dbRows, err := q.ListContactIndexLastName(ctx, sqlcgen.ListContactIndexLastNameParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 			})
 			if err != nil {
@@ -202,10 +226,10 @@ func (s *Service) GetContactsIndex(ctx context.Context, workspaceID string, para
 			for i, r := range dbRows {
 				rows[i] = indexRow{id: r.ID, firstKey: r.FirstKey, lastKey: r.LastKey}
 			}
-		} else {
+		default:
 			dbRows, err := q.ListContactIndexFirstName(ctx, sqlcgen.ListContactIndexFirstNameParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 			})
 			if err != nil {

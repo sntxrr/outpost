@@ -19,6 +19,7 @@ import {
 function makeContact(i: number, firstName: string, lastName = ''): ContactSummary {
   return {
     id: `cnt_${String(i).padStart(3, '0')}`,
+    address_book_id: 'abk_1',
     etag: `"v1-${i}"`,
     first_name: firstName,
     last_name: lastName,

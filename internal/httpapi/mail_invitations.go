@@ -2,12 +2,19 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
+	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 )
@@ -93,16 +100,28 @@ func registerMailInvitations(api huma.API, deps Dependencies) {
 
 	respond := accountOperation("respondToMailInvitation", http.MethodPost, mailInvitationPath+"/response", "Answer the invitation in a message", "Mail")
 	respond.Description = "Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. " +
-		"Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation."
+		"Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation. " +
+		"With an Idempotency-Key, a retry within 24 hours returns the same result and never sends a second email to the organizer."
 	respond.Errors = []int{400, 401, 403, 404, 409, 422, 500, 503}
+	respond.Middlewares = huma.Middlewares{func(hc huma.Context, next func(huma.Context)) {
+		r, _ := humachi.Unwrap(hc)
+		if r != nil && len(r.Header.Values("Idempotency-Key")) > 1 {
+			p := NewProblem(http.StatusUnprocessableEntity, "invalid_idempotency_key", "Supply one Idempotency-Key in UUID format.")
+			p.RequestID = logging.RequestIDFromContext(hc.Context())
+			_ = huma.WriteErr(api, hc, p.Status, p.Detail, p)
+			return
+		}
+		next(hc)
+	}}
 	huma.Register(api, respond, func(ctx context.Context, in *struct {
 		CalendarPath
-		Body struct {
+		IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Optional UUID retry key kept for 24 hours. A retry returns the same response and never sends a second email to the organizer."`
+		Body           struct {
 			Status     string `json:"status" enum:"accepted,tentative,declined"`
 			CalendarID string `json:"calendar_id,omitempty" maxLength:"64" doc:"The local Calendar to save a new invitation in. Remembered for next time."`
 		}
 	}) (*mailInvitationOutput, error) {
-		return respondToMailInvitation(ctx, deps, in.ID, in.Body.Status, in.Body.CalendarID)
+		return respondToMailInvitation(ctx, deps, in.ID, in.IdempotencyKey, in.Body.Status, in.Body.CalendarID)
 	})
 
 	apply := accountOperation("applyMailInvitation", http.MethodPost, mailInvitationPath+"/apply", "Apply an invitation update, cancellation or reply to the saved event", "Mail")
@@ -285,10 +304,78 @@ func readMailInvitation(ctx context.Context, deps Dependencies, messageID string
 	return out, nil
 }
 
-func respondToMailInvitation(ctx context.Context, deps Dependencies, messageID, status, calendarID string) (*mailInvitationOutput, error) {
+func respondToMailInvitation(ctx context.Context, deps Dependencies, messageID, rawIdempotencyKey, status, calendarID string) (*mailInvitationOutput, error) {
 	calSvc, p, err := calendarService(ctx, deps)
 	if err != nil {
 		return nil, err
+	}
+	var (
+		idemKey     string
+		cacheKey    httpx.IdempotencyKey
+		requestHash string
+	)
+	if rawIdempotencyKey != "" {
+		parsed, valid := httpx.ParseIdempotencyKey([]string{rawIdempotencyKey})
+		if !valid {
+			prob := NewProblem(http.StatusUnprocessableEntity, "invalid_idempotency_key", "Supply one Idempotency-Key in UUID format.")
+			prob.RequestID = logging.RequestIDFromContext(ctx)
+			return nil, prob
+		}
+		idemKey = parsed
+	}
+	var loadReplay func(ctx context.Context, q *sqlcgen.Queries) (*mailInvitationOutput, error)
+	if idemKey != "" {
+		accounts, err := availableAuth(deps)
+		if err != nil {
+			return nil, err
+		}
+		if deps.Store == nil || deps.Store() == nil || deps.Crypto == nil || deps.Crypto() == nil {
+			return nil, NewProblem(http.StatusServiceUnavailable, "service_unavailable", "storage unavailable")
+		}
+		rawReq, err := json.Marshal(struct {
+			Status     string `json:"status"`
+			CalendarID string `json:"calendar_id"`
+		}{Status: status, CalendarID: calendarID})
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(rawReq)
+		requestHash = hex.EncodeToString(sum[:])
+		cacheKey = httpx.IdempotencyKey{
+			WorkspaceID: p.WorkspaceID,
+			Method:      http.MethodPost,
+			Path:        "/api/v1/mail/messages/" + messageID + "/invitation/response",
+			Key:         idemKey,
+		}
+		engine := idempotencyEngine(deps)
+		loadReplay = func(ctx context.Context, q *sqlcgen.Queries) (*mailInvitationOutput, error) {
+			replay, err := engine.LoadReplay(ctx, q, httpx.ReplayRequest{
+				UserID:      p.UserID,
+				Key:         cacheKey,
+				RequestHash: requestHash,
+				ReuseDetail: "Idempotency-Key was already used with a different invitation response.",
+				BeforeVerify: func(ctx context.Context) error {
+					if err := accounts.AuthorizeMutation(ctx, q, p, false, false); err != nil {
+						return mapAuthError(ctx, deps.Logger, err)
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			if replay == nil {
+				return nil, nil
+			}
+			out := &mailInvitationOutput{CacheControl: "private, no-store"}
+			if err := json.Unmarshal(replay.Body, &out.Body); err != nil {
+				return nil, NewProblem(http.StatusConflict, "idempotency_response_unavailable", "The request completed, but its saved response could not be recovered.")
+			}
+			return out, nil
+		}
+		if replayed, err := loadReplay(ctx, deps.Store().Queries()); err != nil || replayed != nil {
+			return replayed, err
+		}
 	}
 	msg, inv, ok, err := invitationMessage(ctx, deps, p.WorkspaceID, messageID)
 	if err != nil {
@@ -305,7 +392,40 @@ func respondToMailInvitation(ctx context.Context, deps Dependencies, messageID, 
 		// Best effort: the answer is saved even when the choice is not.
 		_, _ = deps.Settings().UpdatePreferences(ctx, p, "", settings.PreferencePatch{MailInviteCalendarID: &calendarID}, nil)
 	}
-	return readMailInvitation(ctx, deps, messageID)
+	out, err := readMailInvitation(ctx, deps, messageID)
+	if err != nil {
+		return nil, err
+	}
+	if idemKey != "" {
+		encoded, err := json.Marshal(out.Body)
+		if err != nil {
+			return nil, err
+		}
+		engine := idempotencyEngine(deps)
+		if err := deps.Store().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			if replayed, err := loadReplay(ctx, q); err != nil {
+				return err
+			} else if replayed != nil {
+				out = replayed
+				return nil
+			}
+			return engine.Remember(ctx, q, httpx.RememberRequest{
+				UserID:             p.UserID,
+				Key:                cacheKey,
+				RequestHash:        requestHash,
+				ProtectRequestHash: true,
+				Status:             http.StatusOK,
+				Body:               encoded,
+			})
+		}); err != nil {
+			var prob *Problem
+			if errors.As(err, &prob) {
+				return nil, prob
+			}
+			return nil, calendarError(ctx, deps, err)
+		}
+	}
+	return out, nil
 }
 
 func applyMailInvitation(ctx context.Context, deps Dependencies, messageID string) (*mailInvitationOutput, error) {

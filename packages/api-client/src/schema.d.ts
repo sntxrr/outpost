@@ -36,7 +36,7 @@ export interface paths {
         delete: operations["deleteAddressBook"];
         options?: never;
         head?: never;
-        /** Rename a local Address Book */
+        /** Update an Address Book's name or color */
         patch: operations["renameAddressBook"];
         trace?: never;
     };
@@ -1690,6 +1690,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/contacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Contacts across all Address Books */
+        get: operations["listAllContacts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/contacts/export": {
         parameters: {
             query?: never;
@@ -1735,6 +1752,23 @@ export interface paths {
         put?: never;
         /** Preview a vCard import */
         post: operations["previewContactImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contacts/index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get letter sections and jump cursors for Contacts across all Address Books */
+        get: operations["getAllContactsIndex"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3290,7 +3324,7 @@ export interface paths {
         put?: never;
         /**
          * Answer the invitation in a message
-         * @description Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation.
+         * @description Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation. With an Idempotency-Key, a retry within 24 hours returns the same result and never sends a second email to the organizer.
          */
         post: operations["respondToMailInvitation"];
         delete?: never;
@@ -6526,6 +6560,8 @@ export interface components {
             street?: string;
         };
         AddressBook: {
+            /** @description Display color as #rrggbb. */
+            color: string;
             /**
              * Format: int64
              * @description How many Contacts it holds.
@@ -7085,6 +7121,8 @@ export interface components {
             summary: string;
         };
         BookInputBody: {
+            /** @description Display color as #rrggbb. Omit to take the next unused preset color. */
+            color?: string;
             name: string;
         };
         Breadcrumb: {
@@ -7716,6 +7754,7 @@ export interface components {
             total_count: number;
         };
         ContactSummary: {
+            address_book_id: string;
             department?: string;
             display_name?: string;
             /** @description The Contact's first email address, shown in lists. */
@@ -11839,6 +11878,16 @@ export interface components {
             /** @description Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes. */
             mail_startup_account_id?: string;
             mail_suggest_follow_up?: boolean;
+            /**
+             * @description Action triggered by swiping left on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_left?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
+            /**
+             * @description Action triggered by swiping right on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_right?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
             mail_tab_title_count?: boolean;
             /**
              * Format: int64
@@ -11990,6 +12039,16 @@ export interface components {
             mail_startup_account_id?: string;
             /** @description Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask. */
             mail_suggest_follow_up: boolean;
+            /**
+             * @description Action triggered by swiping left on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_left?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
+            /**
+             * @description Action triggered by swiping right on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_right?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
             /** @description Show the Unified Inbox unread count in the browser tab title. */
             mail_tab_title_count: boolean;
             /**
@@ -12403,7 +12462,10 @@ export interface components {
             outgoing_truncated: boolean;
         };
         RenameAddressBookInputBody: {
-            name: string;
+            /** @description Display color as #rrggbb. Allowed on both local and synced Address Books. */
+            color?: string;
+            /** @description New name for a local Address Book. */
+            name?: string;
         };
         RenameAppPasswordInputBody: {
             label: string;
@@ -23871,6 +23933,96 @@ export interface operations {
             };
         };
     };
+    listAllContacts: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                sort?: "first" | "last";
+                /** @description Pagination direction relative to cursor: after (default) or before. */
+                direction?: "after" | "before";
+                group_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageContactSummary"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     exportContactSelection: {
         parameters: {
             query?: never;
@@ -24126,6 +24278,94 @@ export interface operations {
             };
             /** @description Request Entity Too Large */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAllContactsIndex: {
+        parameters: {
+            query?: {
+                sort?: "first" | "last";
+                group_id?: string;
+                /** @description Optional Contact ID to locate across all Address Books and optional Contact Group. */
+                contact_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContactsIndex"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30354,7 +30594,10 @@ export interface operations {
     createMailDraft: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key kept for 24 hours. A retry with the same key returns the draft the first request created. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -35265,7 +35508,10 @@ export interface operations {
     respondToMailInvitation: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key kept for 24 hours. A retry returns the same response and never sends a second email to the organizer. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
             };

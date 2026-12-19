@@ -80,6 +80,12 @@ func TestMailPreferencesHTTP(t *testing.T) {
 		if !prefs.MailPurchasesIncludeShipping {
 			t.Errorf("MailPurchasesIncludeShipping = false, want true")
 		}
+		if prefs.MailSwipeLeft != "archive" {
+			t.Errorf("MailSwipeLeft = %q, want archive", prefs.MailSwipeLeft)
+		}
+		if prefs.MailSwipeRight != "toggle_read" {
+			t.Errorf("MailSwipeRight = %q, want toggle_read", prefs.MailSwipeRight)
+		}
 	}
 
 	// Fresh User gets all Mail defaults.
@@ -328,5 +334,76 @@ func TestPreferencesLatestSeqHeader(t *testing.T) {
 	seqAfterGet := parseSeq(resp)
 	if seqAfterGet != seqAfterPatch {
 		t.Fatalf("GET %s = %d, want %d", wsync.HeaderLatestSeq, seqAfterGet, seqAfterPatch)
+	}
+}
+
+func TestMailSwipePreferencesHTTP(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+	const path = "/api/v1/me/preferences"
+
+	getPrefs := func(cookie *http.Cookie) settings.Preferences {
+		t.Helper()
+		resp, body := doJSONReq(t, f.ti, http.MethodGet, path, nil, cookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		return decodeIsolation[settings.Preferences](t, body)
+	}
+
+	initial := getPrefs(f.aliceCookie)
+	if initial.MailSwipeLeft != "archive" || initial.MailSwipeRight != "toggle_read" {
+		t.Fatalf("defaults = (%q, %q), want (archive, toggle_read)", initial.MailSwipeLeft, initial.MailSwipeRight)
+	}
+
+	validActions := []string{"archive", "trash", "toggle_read", "snooze", "pin", "star", "move", "none"}
+	etag := initial.ETag
+	for i, left := range validActions {
+		right := validActions[(i+1)%len(validActions)]
+		headers := sameOriginHeaders(f.ti)
+		headers["If-Match"] = etag
+		resp, body := doJSONReq(t, f.ti, http.MethodPatch, path, map[string]any{
+			"mail_swipe_left":  left,
+			"mail_swipe_right": right,
+		}, f.aliceCookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		patched := decodeIsolation[settings.Preferences](t, body)
+		if patched.MailSwipeLeft != left || patched.MailSwipeRight != right {
+			t.Fatalf("PATCH returned (%q, %q), want (%q, %q)", patched.MailSwipeLeft, patched.MailSwipeRight, left, right)
+		}
+		fetched := getPrefs(f.aliceCookie)
+		if fetched.MailSwipeLeft != left || fetched.MailSwipeRight != right {
+			t.Fatalf("GET returned (%q, %q), want (%q, %q)", fetched.MailSwipeLeft, fetched.MailSwipeRight, left, right)
+		}
+		etag = fetched.ETag
+	}
+
+	// Reject invalid swipe values with 422.
+	for name, payload := range map[string]map[string]any{
+		"invalid left":  {"mail_swipe_left": "delete"},
+		"invalid right": {"mail_swipe_right": "flag"},
+		"empty left":    {"mail_swipe_left": ""},
+		"empty right":   {"mail_swipe_right": ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			headers := sameOriginHeaders(f.ti)
+			headers["If-Match"] = etag
+			resp, body := doJSONReq(t, f.ti, http.MethodPatch, path, payload, f.aliceCookie, headers)
+			if resp.StatusCode != http.StatusUnprocessableEntity {
+				t.Fatalf("%s: status = %d, want 422; body=%s", name, resp.StatusCode, body)
+			}
+		})
+	}
+
+	// Enforce If-Match 412 with a stale ETag.
+	staleHeaders := sameOriginHeaders(f.ti)
+	staleHeaders["If-Match"] = initial.ETag
+	resp, body := doJSONReq(t, f.ti, http.MethodPatch, path, map[string]any{
+		"mail_swipe_left": "trash",
+	}, f.aliceCookie, staleHeaders)
+	assertAccountStatus(t, resp, body, http.StatusPreconditionFailed, "version_conflict")
+
+	// Bob remains isolated with defaults.
+	bob := getPrefs(f.bobCookie)
+	if bob.MailSwipeLeft != "archive" || bob.MailSwipeRight != "toggle_read" {
+		t.Fatalf("bob defaults = (%q, %q), want (archive, toggle_read)", bob.MailSwipeLeft, bob.MailSwipeRight)
 	}
 }

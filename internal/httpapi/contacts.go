@@ -16,12 +16,14 @@ import (
 )
 
 const booksPath = "/api/v1/address-books"
+const contactsBasePath = "/api/v1/contacts"
 const cardsPath = "/api/v1/contacts/{id}"
 
 type addressBook struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
 	Slug             string `json:"slug"`
+	Color            string `json:"color" doc:"Display color as #rrggbb."`
 	Writable         bool   `json:"writable" doc:"Whether this Address Book accepts Contact mutations"`
 	SyncConnectionID string `json:"sync_connection_id,omitempty" doc:"Sync Connection this Address Book mirrors. It is writable when writable is true."`
 	DAVExposed       bool   `json:"dav_exposed" doc:"Whether native CardDAV clients see this Address Book. Mirrors of a Sync Connection start hidden."`
@@ -32,7 +34,8 @@ type bookOutput struct{ Body addressBook }
 type bookInput struct {
 	Key  string `header:"Idempotency-Key"`
 	Body struct {
-		Name string `json:"name" minLength:"1" maxLength:"128"`
+		Name  string  `json:"name" minLength:"1" maxLength:"128"`
+		Color *string `json:"color,omitempty" pattern:"^#[0-9a-fA-F]{6}$" doc:"Display color as #rrggbb. Omit to take the next unused preset color."`
 	}
 }
 type ContactIDInput struct {
@@ -42,12 +45,23 @@ type ContactPageInput struct {
 	Limit  int    `query:"limit" default:"50" minimum:"1" maximum:"200"`
 	Cursor string `query:"cursor" maxLength:"8192"`
 }
+type listAllContactsInput struct {
+	ContactPageInput
+	Sort      string `query:"sort" default:"first" enum:"first,last"`
+	Direction string `query:"direction" default:"after" enum:"after,before" doc:"Pagination direction relative to cursor: after (default) or before."`
+	GroupID   string `query:"group_id"`
+}
 type listContactsInput struct {
 	ContactIDInput
 	ContactPageInput
 	Sort      string `query:"sort" default:"first" enum:"first,last"`
 	Direction string `query:"direction" default:"after" enum:"after,before" doc:"Pagination direction relative to cursor: after (default) or before."`
 	GroupID   string `query:"group_id"`
+}
+type allContactsIndexInput struct {
+	Sort      string `query:"sort" default:"first" enum:"first,last"`
+	GroupID   string `query:"group_id"`
+	ContactID string `query:"contact_id" doc:"Optional Contact ID to locate across all Address Books and optional Contact Group."`
 }
 type contactsIndexInput struct {
 	ContactIDInput
@@ -60,9 +74,10 @@ type contactsIndexOutput struct {
 }
 type bookPageOutput struct{ Body pagination.Page[addressBook] }
 type ContactSummary struct {
-	ID       string `json:"id"`
-	ETag     string `json:"etag"`
-	PhotoURL string `json:"photo_url,omitempty" doc:"Same-origin URL for a supported embedded Contact photo."`
+	ID            string `json:"id"`
+	AddressBookID string `json:"address_book_id"`
+	ETag          string `json:"etag"`
+	PhotoURL      string `json:"photo_url,omitempty" doc:"Same-origin URL for a supported embedded Contact photo."`
 	contacts.Fields
 	Email string `json:"email,omitempty" doc:"The Contact's first email address, shown in lists."`
 	Phone string `json:"phone,omitempty" doc:"The Contact's first phone number, shown in lists."`
@@ -74,7 +89,6 @@ type contactOutput struct {
 	ETag string `header:"ETag"`
 	Body struct {
 		ContactSummary
-		AddressBookID      string            `json:"address_book_id"`
 		Details            []contacts.Detail `json:"details"`
 		HasPhoto           bool              `json:"has_photo,omitempty" doc:"Whether the canonical vCard has a PHOTO property, including photos unavailable for display."`
 		FollowingTaskCount int64             `json:"following_task_count,omitempty" doc:"Number of active Tasks following this Contact's birthday."`
@@ -156,6 +170,7 @@ func addressBookFromView(v contacts.AddressBookView) addressBook {
 		ID:               v.ID,
 		Name:             v.Name,
 		Slug:             v.Slug,
+		Color:            v.Color,
 		Writable:         v.Writable,
 		SyncConnectionID: v.SyncConnectionID,
 		DAVExposed:       v.DAVExposed,
@@ -166,12 +181,13 @@ func addressBookFromView(v contacts.AddressBookView) addressBook {
 
 func contactSummaryFromDomain(s contacts.ContactSummary) ContactSummary {
 	return ContactSummary{
-		ID:       s.ID,
-		ETag:     s.ETag,
-		PhotoURL: s.PhotoURL,
-		Fields:   s.Fields,
-		Email:    s.Email,
-		Phone:    s.Phone,
+		ID:            s.ID,
+		AddressBookID: s.AddressBookID,
+		ETag:          s.ETag,
+		PhotoURL:      s.PhotoURL,
+		Fields:        s.Fields,
+		Email:         s.Email,
+		Phone:         s.Phone,
 	}
 }
 
@@ -194,6 +210,7 @@ func registerContacts(api huma.API, deps Dependencies) {
 	registerContactsTrash(api, deps)
 	book := contactsOperation("createAddressBook", "POST", booksPath, "Create an Address Book")
 	book.DefaultStatus = 201
+	book.Errors = append(book.Errors, http.StatusUnprocessableEntity)
 	book.Middlewares = huma.Middlewares{transactionalCreation(deps, false, false)}
 	huma.Register(api, book, func(ctx context.Context, in *bookInput) (*bookOutput, error) {
 		svc, p, err := contactsService(ctx, deps)
@@ -204,7 +221,11 @@ func registerContacts(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, err
 		}
-		row, err := svc.CreateAddressBookTx(ctx, q, contacts.OriginUser(p.UserID), p.WorkspaceID, "", in.Body.Name)
+		color := ""
+		if in.Body.Color != nil {
+			color = *in.Body.Color
+		}
+		row, err := svc.CreateAddressBookWithColorTx(ctx, q, contacts.OriginUser(p.UserID), p.WorkspaceID, "", in.Body.Name, color)
 		if err != nil {
 			return nil, contactsError(ctx, deps, err)
 		}
@@ -228,6 +249,46 @@ func registerContacts(api huma.API, deps Dependencies) {
 			NextCursor: page.NextCursor,
 			HasMore:    page.HasMore,
 		}}, nil
+	})
+	huma.Register(api, contactsOperation("listAllContacts", "GET", contactsBasePath, "List Contacts across all Address Books"), func(ctx context.Context, in *listAllContactsInput) (*contactPageOutput, error) {
+		svc, p, err := contactsService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		page, err := svc.ListContacts(ctx, p.WorkspaceID, contacts.ListContactsParams{
+			GroupID:   in.GroupID,
+			Sort:      in.Sort,
+			Direction: in.Direction,
+			Cursor:    in.Cursor,
+			Limit:     in.Limit,
+		})
+		if err != nil {
+			return nil, contactsError(ctx, deps, err)
+		}
+		items := make([]ContactSummary, 0, len(page.Items))
+		for _, item := range page.Items {
+			items = append(items, contactSummaryFromDomain(item))
+		}
+		return &contactPageOutput{Body: pagination.Page[ContactSummary]{
+			Items:      items,
+			NextCursor: page.NextCursor,
+			HasMore:    page.HasMore,
+		}}, nil
+	})
+	huma.Register(api, contactsOperation("getAllContactsIndex", "GET", contactsBasePath+"/index", "Get letter sections and jump cursors for Contacts across all Address Books"), func(ctx context.Context, in *allContactsIndexInput) (*contactsIndexOutput, error) {
+		svc, p, err := contactsService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		index, err := svc.GetContactsIndex(ctx, p.WorkspaceID, contacts.ContactsIndexParams{
+			GroupID:   in.GroupID,
+			Sort:      in.Sort,
+			ContactID: in.ContactID,
+		})
+		if err != nil {
+			return nil, contactsError(ctx, deps, err)
+		}
+		return &contactsIndexOutput{Body: index}, nil
 	})
 	path := booksPath + "/{id}/contacts"
 	huma.Register(api, contactsOperation("listContacts", "GET", path, "List Contacts in an Address Book"), func(ctx context.Context, in *listContactsInput) (*contactPageOutput, error) {

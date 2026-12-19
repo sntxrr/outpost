@@ -94,3 +94,72 @@ func TestContactsSearchFTSQueryPlans(t *testing.T) {
 		assertContactsFTSQueryPlan(t, store, tc.name+"_page", pageQuery, pageArgs...)
 	}
 }
+
+func TestUnifiedContactsSortIndexQueryPlans(t *testing.T) {
+	t.Parallel()
+
+	store := dbtest.Open(t, db.OpenOptions{DataDir: t.TempDir()})
+	wsID := id.MustNew(id.PrefixUser)
+
+	cases := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{
+			name: "workspace_list_first_after",
+			query: `SELECT id, address_book_id FROM contacts
+				WHERE workspace_id = ? AND (sort_first, sort_last, id) > (?, ?, ?)
+				ORDER BY sort_first, sort_last, id LIMIT ?`,
+			args:      []any{wsID, "a", "b", "", 51},
+			wantIndex: "contacts_workspace_sort_first",
+		},
+		{
+			name: "workspace_list_last_before",
+			query: `SELECT id, address_book_id FROM contacts
+				WHERE workspace_id = ? AND (sort_last, sort_first, id) < (?, ?, ?)
+				ORDER BY sort_last DESC, sort_first DESC, id DESC LIMIT ?`,
+			args:      []any{wsID, "m", "a", "cnt_1", 51},
+			wantIndex: "contacts_workspace_sort_last",
+		},
+		{
+			name:      "workspace_index_first",
+			query:     `SELECT id, sort_first, sort_last FROM contacts WHERE workspace_id = ? ORDER BY sort_first, sort_last, id`,
+			args:      []any{wsID},
+			wantIndex: "contacts_workspace_sort_first",
+		},
+		{
+			name:      "workspace_index_last",
+			query:     `SELECT id, sort_first, sort_last FROM contacts WHERE workspace_id = ? ORDER BY sort_last, sort_first, id`,
+			args:      []any{wsID},
+			wantIndex: "contacts_workspace_sort_last",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := store.Reader().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+			}
+			defer func() { _ = rows.Close() }()
+			var details []string
+			for rows.Next() {
+				var rowID, parent, notUsed int
+				var detail string
+				if err := rows.Scan(&rowID, &parent, &notUsed, &detail); err != nil {
+					t.Fatal(err)
+				}
+				details = append(details, detail)
+			}
+			plan := strings.Join(details, "\n")
+			if !strings.Contains(plan, tc.wantIndex) {
+				t.Errorf("plan did not use %s:\n%s", tc.wantIndex, plan)
+			}
+			if strings.Contains(plan, "USE TEMP B-TREE FOR ORDER BY") {
+				t.Errorf("plan fell back to temp B-tree sort:\n%s", plan)
+			}
+		})
+	}
+}

@@ -1,5 +1,16 @@
 import * as Haptics from 'expo-haptics';
-import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -7,9 +18,10 @@ import { useOfflineIndicatorSlot } from '../core';
 import { useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
-import { BottomTabBar } from './BottomTabBar';
+import { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
 import { NavLabelOverlay, type LongPressNavItem } from './NavLabelOverlay';
 import { NavigationRail } from './NavigationRail';
+import { OverlayDetailHost } from './OverlayDetailHost';
 import { ShellHeader, type ShellHeaderProps } from './ShellHeader';
 import {
   ShellHeaderSlotProvider,
@@ -18,26 +30,508 @@ import {
 import { SidewaysIconStrip } from './SidewaysIconStrip';
 import { WorkbenchDrawer } from './WorkbenchDrawer';
 
-function ConnectedShellHeader(
-  props: Omit<ShellHeaderProps, 'slot'>,
-) {
-  const activeSlot = useActiveShellHeaderSlot(props.activeRoute);
-  return <ShellHeader {...props} slot={activeSlot} />;
+export interface ShellSearchTriggerContext {
+  readonly activeRoute: ShellRouteId;
+  readonly source: 'header-button' | 'keyboard-shortcut';
 }
 
+export type ShellSearchTriggerHandler = (context: ShellSearchTriggerContext) => void;
+
+export interface HardwareKeyShortcutEvent {
+  readonly key: string;
+  readonly metaKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly altKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly repeat?: boolean;
+  readonly preventDefault?: () => void;
+}
+
+type HardwareKeyListener = (event: HardwareKeyShortcutEvent) => boolean;
+
+const hardwareKeyListeners = new Set<HardwareKeyListener>();
+
+/**
+ * Pure predicate matching the tablet Unified Search shortcut (`Cmd+K` on iPadOS,
+ * `Ctrl+K` on Android tablets). Ignores repeated keydowns and Alt/Shift chords.
+ */
+export function isSearchShortcutEvent(event: HardwareKeyShortcutEvent): boolean {
+  if (event.repeat || event.altKey || event.shiftKey) {
+    return false;
+  }
+  return event.key.toLowerCase() === 'k' && Boolean(event.metaKey || event.ctrlKey);
+}
+
+/**
+ * Dispatches a hardware keyboard shortcut event to mounted tablet shortcut listeners
+ * (used by native hardware-keyboard bridges and RNTL tests). Returns `true` if handled.
+ */
+export function dispatchHardwareKeyShortcut(event: HardwareKeyShortcutEvent): boolean {
+  for (const listener of [...hardwareKeyListeners]) {
+    if (hardwareKeyListeners.has(listener) && listener(event)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Tablet hardware-keyboard `Cmd+K` / `Ctrl+K` shortcut hook used by Unified Search (#1096).
+ * Only active when `enabled` is true (tablets with a search trigger registered).
+ */
+export function useTabletSearchShortcut({
+  enabled,
+  onTrigger,
+}: {
+  readonly enabled: boolean;
+  readonly onTrigger: () => void;
+}): void {
+  const onTriggerRef = useRef(onTrigger);
+  useLayoutEffect(() => {
+    onTriggerRef.current = onTrigger;
+  }, [onTrigger]);
+
+  useEffect(() => {
+    if (!enabled) {
+      return;
+    }
+
+    const handleShortcut: HardwareKeyListener = (event) => {
+      if (!isSearchShortcutEvent(event)) {
+        return false;
+      }
+      event.preventDefault?.();
+      onTriggerRef.current();
+      return true;
+    };
+
+    hardwareKeyListeners.add(handleShortcut);
+
+    const globalTarget = globalThis as unknown as {
+      addEventListener?: (
+        type: string,
+        listener: (ev: HardwareKeyShortcutEvent) => void,
+      ) => void;
+      removeEventListener?: (
+        type: string,
+        listener: (ev: HardwareKeyShortcutEvent) => void,
+      ) => void;
+    };
+
+    const domListener = (ev: HardwareKeyShortcutEvent) => {
+      handleShortcut(ev);
+    };
+
+    if (typeof globalTarget.addEventListener === 'function') {
+      globalTarget.addEventListener('keydown', domListener);
+    }
+
+    return () => {
+      hardwareKeyListeners.delete(handleShortcut);
+      if (typeof globalTarget.removeEventListener === 'function') {
+        globalTarget.removeEventListener('keydown', domListener);
+      }
+    };
+  }, [enabled]);
+}
+
+interface OwnedNodeEntry {
+  readonly ownerId: string;
+  readonly node: React.ReactNode;
+}
+
+interface OwnedSearchEntry {
+  readonly ownerId: string;
+  readonly handler: ShellSearchTriggerHandler;
+}
+
+/**
+ * Isolated external store for Wave 1 AppShell chrome extension slots:
+ * 1. Per-route phone bottom-bar replacement slot (#1092 Email reader 5-slot thumb bar).
+ * 2. Global persistent minimize bar slot directly above the bottom tab bar (#1093 Composer).
+ * 3. Header search icon trigger + tablet Cmd+K hook (#1096 Unified Search).
+ *
+ * Kept strictly outside `AppShell` React state and `ShellContext` so registering or
+ * updating any slot re-renders only its dedicated chrome leaf, preserving #1082's
+ * zero inactive-tab render-count guarantees.
+ */
+interface ShellChromeSlotsStore {
+  readonly setPhoneBottomBar: (
+    route: ShellRouteId,
+    ownerId: string,
+    node: React.ReactNode | null,
+  ) => void;
+  readonly clearPhoneBottomBar: (route: ShellRouteId, ownerId: string) => void;
+  readonly getPhoneBottomBar: (route: ShellRouteId) => React.ReactNode | null;
+  readonly subscribePhoneBottomBar: (listener: () => void) => () => void;
+
+  readonly setMinimizeBar: (ownerId: string, node: React.ReactNode | null) => void;
+  readonly clearMinimizeBar: (ownerId: string) => void;
+  readonly getMinimizeBar: () => React.ReactNode | null;
+  readonly subscribeMinimizeBar: (listener: () => void) => () => void;
+
+  readonly setSearchTrigger: (
+    ownerId: string,
+    handler: ShellSearchTriggerHandler | null,
+  ) => void;
+  readonly clearSearchTrigger: (ownerId: string) => void;
+  readonly hasSearchTrigger: () => boolean;
+  readonly invokeSearchTrigger: (context: ShellSearchTriggerContext) => boolean;
+  readonly subscribeSearchTrigger: (listener: () => void) => () => void;
+}
+
+function createShellChromeSlotsStore(): ShellChromeSlotsStore {
+  const bottomBarByRoute = new Map<ShellRouteId, OwnedNodeEntry>();
+  const bottomBarListeners = new Set<() => void>();
+
+  const minimizeStack: OwnedNodeEntry[] = [];
+  const minimizeListeners = new Set<() => void>();
+
+  const searchStack: OwnedSearchEntry[] = [];
+  const searchListeners = new Set<() => void>();
+
+  const notify = (listeners: Set<() => void>) => {
+    for (const listener of [...listeners]) {
+      if (listeners.has(listener)) {
+        listener();
+      }
+    }
+  };
+
+  return {
+    setPhoneBottomBar: (route, ownerId, node) => {
+      const current = bottomBarByRoute.get(route);
+      if (node === null || node === undefined || node === false) {
+        if (!current || current.ownerId !== ownerId) {
+          return;
+        }
+        bottomBarByRoute.delete(route);
+        notify(bottomBarListeners);
+        return;
+      }
+      if (current && current.ownerId === ownerId && current.node === node) {
+        return;
+      }
+      bottomBarByRoute.set(route, { ownerId, node });
+      notify(bottomBarListeners);
+    },
+    clearPhoneBottomBar: (route, ownerId) => {
+      const current = bottomBarByRoute.get(route);
+      if (!current || current.ownerId !== ownerId) {
+        return;
+      }
+      bottomBarByRoute.delete(route);
+      notify(bottomBarListeners);
+    },
+    getPhoneBottomBar: (route) => bottomBarByRoute.get(route)?.node ?? null,
+    subscribePhoneBottomBar: (listener) => {
+      bottomBarListeners.add(listener);
+      return () => {
+        bottomBarListeners.delete(listener);
+      };
+    },
+
+    setMinimizeBar: (ownerId, node) => {
+      const idx = minimizeStack.findIndex((entry) => entry.ownerId === ownerId);
+      if (node === null || node === undefined || node === false) {
+        if (idx < 0) {
+          return;
+        }
+        minimizeStack.splice(idx, 1);
+        notify(minimizeListeners);
+        return;
+      }
+      if (idx >= 0) {
+        if (minimizeStack[idx]!.node === node) {
+          return;
+        }
+        minimizeStack[idx] = { ownerId, node };
+      } else {
+        minimizeStack.push({ ownerId, node });
+      }
+      notify(minimizeListeners);
+    },
+    clearMinimizeBar: (ownerId) => {
+      const idx = minimizeStack.findIndex((entry) => entry.ownerId === ownerId);
+      if (idx < 0) {
+        return;
+      }
+      minimizeStack.splice(idx, 1);
+      notify(minimizeListeners);
+    },
+    getMinimizeBar: () =>
+      minimizeStack.length > 0 ? minimizeStack[minimizeStack.length - 1]!.node : null,
+    subscribeMinimizeBar: (listener) => {
+      minimizeListeners.add(listener);
+      return () => {
+        minimizeListeners.delete(listener);
+      };
+    },
+
+    setSearchTrigger: (ownerId, handler) => {
+      const idx = searchStack.findIndex((entry) => entry.ownerId === ownerId);
+      if (!handler) {
+        if (idx < 0) {
+          return;
+        }
+        searchStack.splice(idx, 1);
+        notify(searchListeners);
+        return;
+      }
+      const hadAny = searchStack.length > 0;
+      if (idx >= 0) {
+        searchStack[idx] = { ownerId, handler };
+      } else {
+        searchStack.push({ ownerId, handler });
+      }
+      if (!hadAny) {
+        notify(searchListeners);
+      }
+    },
+    clearSearchTrigger: (ownerId) => {
+      const idx = searchStack.findIndex((entry) => entry.ownerId === ownerId);
+      if (idx < 0) {
+        return;
+      }
+      searchStack.splice(idx, 1);
+      if (searchStack.length === 0) {
+        notify(searchListeners);
+      }
+    },
+    hasSearchTrigger: () => searchStack.length > 0,
+    invokeSearchTrigger: (context) => {
+      const active = searchStack[searchStack.length - 1];
+      if (!active) {
+        return false;
+      }
+      active.handler(context);
+      return true;
+    },
+    subscribeSearchTrigger: (listener) => {
+      searchListeners.add(listener);
+      return () => {
+        searchListeners.delete(listener);
+      };
+    },
+  };
+}
+
+const ShellChromeSlotsContext = createContext<ShellChromeSlotsStore | null>(null);
+
+function ConnectedShellHeader({
+  onOpenSearch,
+  ...props
+}: Omit<ShellHeaderProps, 'slot' | 'onPressSearch'> & {
+  readonly onOpenSearch?: ShellSearchTriggerHandler;
+}) {
+  const activeSlot = useActiveShellHeaderSlot(props.activeRoute);
+  const chromeSlots = useContext(ShellChromeSlotsContext);
+
+  const subscribeSearch = chromeSlots ? chromeSlots.subscribeSearchTrigger : NOOP_SUBSCRIBE;
+  const getHasSearch = useCallback(
+    () => (chromeSlots ? chromeSlots.hasSearchTrigger() : false),
+    [chromeSlots],
+  );
+  const hasRegisteredSearch = useSyncExternalStore(subscribeSearch, getHasSearch, getHasSearch);
+  const searchEnabled = hasRegisteredSearch || Boolean(onOpenSearch);
+
+  const activeRouteRef = useRef(props.activeRoute);
+  const onOpenSearchRef = useRef(onOpenSearch);
+  useLayoutEffect(() => {
+    activeRouteRef.current = props.activeRoute;
+    onOpenSearchRef.current = onOpenSearch;
+  }, [props.activeRoute, onOpenSearch]);
+
+  const dispatchSearch = useCallback(
+    (source: ShellSearchTriggerContext['source']) => {
+      const ctx: ShellSearchTriggerContext = {
+        activeRoute: activeRouteRef.current,
+        source,
+      };
+      if (chromeSlots?.invokeSearchTrigger(ctx)) {
+        return;
+      }
+      onOpenSearchRef.current?.(ctx);
+    },
+    [chromeSlots],
+  );
+
+  const handlePressSearch = useCallback(() => {
+    dispatchSearch('header-button');
+  }, [dispatchSearch]);
+
+  const handleKeyboardSearch = useCallback(() => {
+    dispatchSearch('keyboard-shortcut');
+  }, [dispatchSearch]);
+
+  useTabletSearchShortcut({
+    enabled: props.layout.isTablet && searchEnabled,
+    onTrigger: handleKeyboardSearch,
+  });
+
+  return (
+    <ShellHeader
+      {...props}
+      slot={activeSlot}
+      onPressSearch={searchEnabled ? handlePressSearch : undefined}
+    />
+  );
+}
+
+function ConnectedPhoneBottomBar(props: BottomTabBarProps) {
+  const chromeSlots = useContext(ShellChromeSlotsContext);
+  const subscribe = chromeSlots ? chromeSlots.subscribePhoneBottomBar : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (chromeSlots ? chromeSlots.getPhoneBottomBar(props.activeRoute) : null),
+    [chromeSlots, props.activeRoute],
+  );
+  const overrideNode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  if (overrideNode !== null) {
+    return (
+      <View testID="shell-bottom-bar-override-slot" style={styles.bottomBarOverrideSlot}>
+        {overrideNode}
+      </View>
+    );
+  }
+
+  return <BottomTabBar {...props} />;
+}
+
+function ConnectedMinimizeBarSlot() {
+  const chromeSlots = useContext(ShellChromeSlotsContext);
+  const subscribe = chromeSlots ? chromeSlots.subscribeMinimizeBar : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (chromeSlots ? chromeSlots.getMinimizeBar() : null),
+    [chromeSlots],
+  );
+  const minimizeNode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  if (minimizeNode === null) {
+    return null;
+  }
+
+  return (
+    <View testID="shell-minimize-bar-slot" style={styles.minimizeBarSlot}>
+      {minimizeNode}
+    </View>
+  );
+}
+
+/**
+ * Stable shell chrome/actions context. Intentionally excludes `activeRoute` and
+ * tab-reselect signals so mounted inactive tab screens do not re-render when
+ * switching Apps or re-tapping another tab.
+ */
 export interface ShellContextValue {
-  readonly activeRoute: ShellRouteId;
   readonly workbenchOpen: boolean;
   readonly canShowWorkbench: boolean;
-  /** Increments whenever the user taps the currently active route again (pop-to-root signal). */
-  readonly reselectCount: number;
-  readonly reselectRoute: ShellRouteId | null;
   readonly setWorkbenchOpen: (open: boolean) => void;
   readonly toggleWorkbench: () => void;
   readonly navigateTo: (route: ShellRouteId) => void;
 }
 
+interface ShellRouteStore {
+  readonly getActiveRoute: () => ShellRouteId;
+  readonly setActiveRoute: (next: ShellRouteId) => void;
+  readonly subscribe: (listener: () => void) => () => void;
+}
+
+function createShellRouteStore(initialRoute: ShellRouteId): ShellRouteStore {
+  let currentRoute = initialRoute;
+  const listeners = new Set<() => void>();
+
+  return {
+    getActiveRoute: () => currentRoute,
+    setActiveRoute: (next: ShellRouteId) => {
+      if (currentRoute === next) {
+        return;
+      }
+      currentRoute = next;
+      for (const listener of [...listeners]) {
+        if (listeners.has(listener)) {
+          listener();
+        }
+      }
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+interface ShellReselectBus {
+  readonly emit: (route: ShellRouteId) => void;
+  readonly subscribe: (route: ShellRouteId, listener: () => void) => () => void;
+}
+
+function createShellReselectBus(): ShellReselectBus {
+  const listenersByRoute = new Map<ShellRouteId, Set<() => void>>();
+
+  return {
+    emit: (route: ShellRouteId) => {
+      const routeListeners = listenersByRoute.get(route);
+      if (!routeListeners || routeListeners.size === 0) {
+        return;
+      }
+      for (const listener of [...routeListeners]) {
+        if (routeListeners.has(listener)) {
+          listener();
+        }
+      }
+    },
+    subscribe: (route: ShellRouteId, listener: () => void) => {
+      let routeListeners = listenersByRoute.get(route);
+      if (!routeListeners) {
+        routeListeners = new Set<() => void>();
+        listenersByRoute.set(route, routeListeners);
+      }
+      routeListeners.add(listener);
+      return () => {
+        const current = listenersByRoute.get(route);
+        if (!current) {
+          return;
+        }
+        current.delete(listener);
+        if (current.size === 0) {
+          listenersByRoute.delete(route);
+        }
+      };
+    },
+  };
+}
+
 const ShellContext = createContext<ShellContextValue | null>(null);
+const ShellRouteStoreContext = createContext<ShellRouteStore | null>(null);
+const ShellReselectContext = createContext<ShellReselectBus | null>(null);
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+
+export interface ShellTabSceneProps {
+  readonly isActive: boolean;
+  readonly children: React.ReactNode;
+}
+
+/**
+ * Memoized freeze boundary for mounted tab scenes.
+ * Skips parent-driven re-renders whenever a tab scene is inactive (including on
+ * active -> inactive blur transitions), while letting the scene catch up
+ * cleanly if its props changed once it becomes active again.
+ */
+export const ShellTabScene = React.memo(
+  function ShellTabScene({ children }: ShellTabSceneProps) {
+    return <>{children}</>;
+  },
+  (prev, next) => {
+    if (!next.isActive) {
+      return true;
+    }
+    return prev.children === next.children;
+  },
+);
 
 export interface AppShellProps {
   readonly activeRoute: ShellRouteId;
@@ -46,20 +540,23 @@ export interface AppShellProps {
   readonly offlineIndicator?: React.ReactNode;
   /** Optional top chrome banner (e.g. `SignedInCompatibilityBanner`) rendered directly below `ShellHeader`. */
   readonly topBanner?: React.ReactNode;
+  /** Optional Unified Search trigger handler (alternative to `useShellSearchTrigger`). */
+  readonly onOpenSearch?: ShellSearchTriggerHandler;
   readonly children: React.ReactNode;
 }
 
 /**
  * Unified six-App shell host implementing all three ADR-0035 presentations:
- * - Upright phone (`bottom-tabs`): top header + content + 6-App bottom tab bar.
- * - Sideways phone (`sideways-strip`): left icon-only strip (safe-area cleared) + header + content.
- * - Tablet (`rail`, from 600pt): left Navigation Rail + header + content + Workbench drawer (>= 768pt).
+ * - Upright phone (`bottom-tabs`): top header + content + persistent minimize slot + 6-App bottom tab bar (or phone bottom-bar override).
+ * - Sideways phone (`sideways-strip`): left icon-only strip (safe-area cleared) + header + content + persistent minimize slot.
+ * - Tablet (`rail`, from 600pt): left Navigation Rail + header + content + persistent minimize slot + Workbench drawer (>= 768pt).
  */
 export function AppShell({
   activeRoute,
   onNavigate,
   offlineIndicator,
   topBanner,
+  onOpenSearch,
   children,
 }: AppShellProps) {
   const layout = useResponsiveLayout();
@@ -72,10 +569,21 @@ export function AppShell({
   const [workbenchRequested, setWorkbenchRequested] = useState(false);
   const [longPressedItem, setLongPressedItem] = useState<LongPressNavItem | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const [reselectState, setReselectState] = useState<{
-    readonly count: number;
-    readonly route: ShellRouteId | null;
-  }>({ count: 0, route: null });
+
+  const [routeStore] = useState<ShellRouteStore>(() => createShellRouteStore(activeRoute));
+  const [reselectBus] = useState<ShellReselectBus>(() => createShellReselectBus());
+  const [chromeSlotsStore] = useState<ShellChromeSlotsStore>(() =>
+    createShellChromeSlotsStore(),
+  );
+
+  const activeRouteRef = useRef<ShellRouteId>(activeRoute);
+  const onNavigateRef = useRef(onNavigate);
+
+  useLayoutEffect(() => {
+    activeRouteRef.current = activeRoute;
+    onNavigateRef.current = onNavigate;
+    routeStore.setActiveRoute(activeRoute);
+  }, [activeRoute, onNavigate, routeStore]);
 
   const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
 
@@ -87,12 +595,12 @@ export function AppShell({
     (route: ShellRouteId) => {
       setLongPressedItem(null);
       setIsScrubbing(false);
-      if (route === activeRoute) {
-        setReselectState((prev) => ({ count: prev.count + 1, route }));
+      if (route === activeRouteRef.current) {
+        reselectBus.emit(route);
       }
-      onNavigate(route);
+      onNavigateRef.current(route);
     },
-    [activeRoute, onNavigate],
+    [reselectBus],
   );
 
   const handleSelectApp = useCallback(
@@ -130,27 +638,22 @@ export function AppShell({
 
   const contextValue = useMemo<ShellContextValue>(
     () => ({
-      activeRoute,
       workbenchOpen,
       canShowWorkbench: layout.canShowWorkbench,
-      reselectCount: reselectState.count,
-      reselectRoute: reselectState.route,
       setWorkbenchOpen: setWorkbenchRequested,
       toggleWorkbench,
       navigateTo: handleNavigate,
     }),
     [
-      activeRoute,
       workbenchOpen,
       layout.canShowWorkbench,
-      reselectState.count,
-      reselectState.route,
       toggleWorkbench,
       handleNavigate,
     ],
   );
 
   const isSidewaysPhone = layout.navigationMode === 'sideways-strip';
+  const isUprightPhone = layout.navigationMode === 'bottom-tabs';
   const hasTopBanner = Boolean(resolvedOfflineIndicator || topBanner);
 
   const contentColumn = (
@@ -161,6 +664,7 @@ export function AppShell({
         workbenchOpen={workbenchOpen}
         onSelectSettings={handleSelectSettings}
         onToggleWorkbench={toggleWorkbench}
+        onOpenSearch={onOpenSearch}
         hasTopBanner={hasTopBanner}
       />
       {resolvedOfflineIndicator ? (
@@ -190,62 +694,170 @@ export function AppShell({
           <WorkbenchDrawer onClose={() => setWorkbenchRequested(false)} />
         ) : null}
       </View>
+      {!isUprightPhone ? <ConnectedMinimizeBarSlot /> : null}
     </View>
   );
 
   return (
     <ShellContext.Provider value={contextValue}>
-      <ShellHeaderSlotProvider>
-        <View
-          testID="outpost-app-shell"
-          style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
-        >
-          {layout.navigationMode === 'rail' ? (
-            <View style={styles.horizontalShell}>
-              <NavigationRail
-                activeRoute={activeRoute}
-                canShowWorkbench={layout.canShowWorkbench}
-                workbenchOpen={workbenchOpen}
-                onSelectApp={handleSelectApp}
-                onSelectSettings={handleSelectSettings}
-                onToggleWorkbench={toggleWorkbench}
-                onLongPressItem={handleLongPressItem}
-                onScrubPreview={handleScrubPreview}
-              />
-              {contentColumn}
-            </View>
-          ) : layout.navigationMode === 'sideways-strip' ? (
-            <View style={styles.horizontalShell}>
-              <SidewaysIconStrip
-                activeRoute={activeRoute}
-                isCompactLandscape={layout.isCompactLandscape}
-                onSelectApp={handleSelectApp}
-                onScrubPreview={handleScrubPreview}
-              />
-              {contentColumn}
-            </View>
-          ) : (
-            <View style={styles.verticalShell}>
-              {contentColumn}
-              <BottomTabBar
-                activeRoute={activeRoute}
-                isNarrowPhone={layout.isNarrowPhone}
-                onSelectApp={handleSelectApp}
-                onScrubPreview={handleScrubPreview}
-              />
-            </View>
-          )}
+      <ShellRouteStoreContext.Provider value={routeStore}>
+        <ShellReselectContext.Provider value={reselectBus}>
+          <ShellChromeSlotsContext.Provider value={chromeSlotsStore}>
+            <ShellHeaderSlotProvider>
+              <View
+                testID="outpost-app-shell"
+                style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
+              >
+                {layout.navigationMode === 'rail' ? (
+                  <View style={styles.horizontalShell}>
+                    <NavigationRail
+                      activeRoute={activeRoute}
+                      canShowWorkbench={layout.canShowWorkbench}
+                      workbenchOpen={workbenchOpen}
+                      onSelectApp={handleSelectApp}
+                      onSelectSettings={handleSelectSettings}
+                      onToggleWorkbench={toggleWorkbench}
+                      onLongPressItem={handleLongPressItem}
+                      onScrubPreview={handleScrubPreview}
+                    />
+                    {contentColumn}
+                  </View>
+                ) : layout.navigationMode === 'sideways-strip' ? (
+                  <View style={styles.horizontalShell}>
+                    <SidewaysIconStrip
+                      activeRoute={activeRoute}
+                      isCompactLandscape={layout.isCompactLandscape}
+                      onSelectApp={handleSelectApp}
+                      onScrubPreview={handleScrubPreview}
+                    />
+                    {contentColumn}
+                  </View>
+                ) : (
+                  <View testID="shell-vertical-container" style={styles.verticalShell}>
+                    {contentColumn}
+                    <ConnectedMinimizeBarSlot />
+                    <ConnectedPhoneBottomBar
+                      activeRoute={activeRoute}
+                      isNarrowPhone={layout.isNarrowPhone}
+                      onSelectApp={handleSelectApp}
+                      onScrubPreview={handleScrubPreview}
+                    />
+                  </View>
+                )}
 
-          <NavLabelOverlay
-            item={longPressedItem}
-            navigationMode={layout.navigationMode}
-            isScrubbing={isScrubbing}
-            onDismiss={dismissLongPress}
-          />
-        </View>
-      </ShellHeaderSlotProvider>
+                <NavLabelOverlay
+                  item={longPressedItem}
+                  navigationMode={layout.navigationMode}
+                  isScrubbing={isScrubbing}
+                  onDismiss={dismissLongPress}
+                />
+
+                <OverlayDetailHost onNavigateToApp={handleSelectApp} />
+              </View>
+            </ShellHeaderSlotProvider>
+          </ShellChromeSlotsContext.Provider>
+        </ShellReselectContext.Provider>
+      </ShellRouteStoreContext.Provider>
     </ShellContext.Provider>
   );
+}
+
+/**
+ * Registers a route-scoped phone bottom-bar replacement (e.g. #1092 Email reader's
+ * 5-slot thumb bar) without modifying `AppShell.tsx` or triggering inactive-tab re-renders.
+ * Returns `true` when mounted inside an `AppShell` host.
+ */
+export function useShellPhoneBottomBar(
+  route: ShellRouteId,
+  content: React.ReactNode | null,
+): boolean {
+  const store = useContext(ShellChromeSlotsContext);
+  const ownerId = useId();
+
+  useLayoutEffect(() => {
+    if (!store) {
+      return;
+    }
+    store.setPhoneBottomBar(route, ownerId, content);
+  }, [store, route, ownerId, content]);
+
+  useLayoutEffect(() => {
+    if (!store) {
+      return;
+    }
+    return () => {
+      store.clearPhoneBottomBar(route, ownerId);
+    };
+  }, [store, route, ownerId]);
+
+  return store !== null;
+}
+
+/**
+ * Registers a persistent bar rendered directly above the bottom tab bar on phones
+ * (and at the bottom of the workspace column on tablets), persisting across tab switches
+ * (used by #1093 Composer Minimize bar).
+ * Returns `true` when mounted inside an `AppShell` host.
+ */
+export function useShellMinimizeBar(content: React.ReactNode | null): boolean {
+  const store = useContext(ShellChromeSlotsContext);
+  const ownerId = useId();
+
+  useLayoutEffect(() => {
+    if (!store) {
+      return;
+    }
+    store.setMinimizeBar(ownerId, content);
+  }, [store, ownerId, content]);
+
+  useLayoutEffect(() => {
+    if (!store) {
+      return;
+    }
+    return () => {
+      store.clearMinimizeBar(ownerId);
+    };
+  }, [store, ownerId]);
+
+  return store !== null;
+}
+
+/**
+ * Registers the `ShellHeader` search icon trigger and tablet `Cmd+K` / `Ctrl+K`
+ * shortcut handler (used by #1096 Unified Search).
+ * Uses a ref-backed wrapper so inline callbacks never cause re-registration churn.
+ * Returns `true` when mounted inside an `AppShell` host.
+ */
+export function useShellSearchTrigger(
+  handler: ShellSearchTriggerHandler | null,
+): boolean {
+  const store = useContext(ShellChromeSlotsContext);
+  const ownerId = useId();
+  const handlerRef = useRef<ShellSearchTriggerHandler | null>(handler);
+
+  useLayoutEffect(() => {
+    handlerRef.current = handler;
+  }, [handler]);
+
+  const hasHandler = handler !== null;
+
+  useLayoutEffect(() => {
+    if (!store) {
+      return;
+    }
+    if (!hasHandler) {
+      store.clearSearchTrigger(ownerId);
+      return;
+    }
+    store.setSearchTrigger(ownerId, (ctx) => {
+      handlerRef.current?.(ctx);
+    });
+    return () => {
+      store.clearSearchTrigger(ownerId);
+    };
+  }, [store, ownerId, hasHandler]);
+
+  return store !== null;
 }
 
 export function useShell(): ShellContextValue {
@@ -259,6 +871,66 @@ export function useShell(): ShellContextValue {
 /** Optional variant for screens that may also be rendered standalone in tests. */
 export function useOptionalShell(): ShellContextValue | null {
   return useContext(ShellContext);
+}
+
+/**
+ * Subscribes to the current active shell route (`null` when rendered standalone
+ * outside `AppShell`). Prefer `useIsShellRouteActive(route)` inside tab screens
+ * so switching between two other tabs never re-renders an inactive screen.
+ */
+export function useShellActiveRoute(): ShellRouteId | null {
+  const store = useContext(ShellRouteStoreContext);
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (store ? store.getActiveRoute() : null),
+    [store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Selector hook returning whether `route` is currently active in `AppShell`.
+ * Because `useSyncExternalStore` compares the boolean snapshot, switching
+ * between two other routes (`email` -> `contacts` -> `tasks`) causes zero
+ * re-renders for subscribers watching a different route (e.g. `settings`).
+ */
+export function useIsShellRouteActive(
+  route: ShellRouteId,
+  fallbackWhenOutsideShell = true,
+): boolean {
+  const store = useContext(ShellRouteStoreContext);
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (store ? store.getActiveRoute() === route : fallbackWhenOutsideShell),
+    [store, route, fallbackWhenOutsideShell],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Subscribes to tab-reselect events for a single route (fired when the user
+ * taps the already-active tab again to pop to root). Never triggers re-renders
+ * on route switches or when another tab is re-selected.
+ */
+export function useShellRouteReselect(
+  route: ShellRouteId,
+  onReselect: () => void,
+): void {
+  const bus = useContext(ShellReselectContext);
+  const callbackRef = useRef(onReselect);
+
+  useLayoutEffect(() => {
+    callbackRef.current = onReselect;
+  }, [onReselect]);
+
+  useEffect(() => {
+    if (!bus) {
+      return;
+    }
+    return bus.subscribe(route, () => {
+      callbackRef.current();
+    });
+  }, [bus, route]);
 }
 
 const styles = StyleSheet.create({
@@ -294,5 +966,11 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+  },
+  minimizeBarSlot: {
+    flexShrink: 0,
+  },
+  bottomBarOverrideSlot: {
+    flexShrink: 0,
   },
 });
