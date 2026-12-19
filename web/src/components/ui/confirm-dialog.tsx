@@ -20,6 +20,7 @@
  */
 import { AlertDialog } from '@base-ui/react/alert-dialog';
 import { useId, useRef, useState, type ReactNode } from 'react';
+import './dialog.css';
 import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
 import './confirm-dialog.css';
 

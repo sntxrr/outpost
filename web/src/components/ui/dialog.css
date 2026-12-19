@@ -1,0 +1,203 @@
+@reference "../../styles.css";
+
+@layer components.ui {
+  .dialog-backdrop {
+    @apply fixed inset-0 z-20;
+    background: var(--overlay-scrim);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .dialog {
+    @apply fixed start-1/2 z-30 flex w-[min(35rem,calc(100%-2rem))] -translate-x-1/2 flex-col;
+    inset-block-start: min(12dvh, 5rem);
+    max-block-size: 80dvh;
+    border-radius: var(--overlay-radius, 0.75rem);
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    border: 1px solid var(--overlay-border);
+    overscroll-behavior: contain;
+  }
+
+  .dialog-heading {
+    @apply flex min-h-12 shrink-0 items-center justify-between gap-3 px-3.5 font-semibold;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  .dialog-heading h2 { @apply text-sm; }
+
+  .dialog[data-variant="account"] { @apply max-w-lg; }
+  .account-dialog-content { @apply grid min-h-0 gap-3 overflow-y-auto p-4; overscroll-behavior: contain; }
+
+  .phone-sheet-handle {
+    display: none;
+  }
+
+  /* Shared phone overlay forms: bottom sheet and full-screen page. Applies to
+     both shared Base UI Dialog/Sheet and native <dialog> overlays using
+     `.phone-overlay-sheet` / `.phone-overlay-page`. */
+  :root[data-surface="phone"] :is(.dialog[data-phone-form="sheet"], .dialog[data-variant="account"][data-phone-form="sheet"], .phone-overlay-sheet) {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] dialog.phone-overlay-sheet[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  :root[data-surface="phone"] dialog.phone-overlay-sheet::backdrop {
+    background: var(--overlay-scrim);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .phone-sheet-handle {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    padding-block: 0.5rem 0.25rem;
+    touch-action: none;
+    cursor: grab;
+  }
+
+  :root[data-surface="phone"] .phone-sheet-handle::before {
+    content: "";
+    inline-size: 2.25rem;
+    block-size: 0.25rem;
+    border-radius: 999px;
+    background: var(--border-strong);
+  }
+
+  :root[data-surface="phone"] .dialog[data-phone-form="sheet"]:not(.sheet) > .account-dialog-content {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] :is(.dialog[data-phone-form="sheet"], .phone-overlay-sheet) > .dialog-heading {
+    padding-inline: var(--phone-gutter);
+    touch-action: none;
+  }
+
+  :root[data-surface="phone"] :is(.dialog[data-phone-form="page"], .dialog[data-variant="account"][data-phone-form="page"], .phone-overlay-page) {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    translate: none;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: 100dvh;
+    max-block-size: 100dvh;
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] dialog.phone-overlay-page[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  :root[data-surface="phone"] dialog.phone-overlay-page::backdrop {
+    background: var(--bg-canvas);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] :is(.phone-page-bar, .dialog[data-phone-form="page"] > .dialog-heading) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.5rem;
+    min-block-size: max(3rem, var(--pillar-bar-size));
+    padding-block-start: env(safe-area-inset-top);
+    padding-inline: calc(var(--phone-gutter) - 0.5rem) var(--phone-gutter);
+    background: var(--bg-canvas);
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] :is(.phone-page-bar, .dialog[data-phone-form="page"] > .dialog-heading) > :is(h1, h2) {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: start;
+  }
+
+  :root[data-surface="phone"] .dialog[data-phone-form="page"] > .account-dialog-content {
+    flex: 1;
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :root[data-surface="phone"] :is(.dialog[data-phone-form="sheet"], .phone-overlay-sheet) {
+      transition: translate 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s;
+    }
+
+    :root[data-surface="phone"] :is(.dialog[data-phone-form="sheet"], .phone-overlay-sheet)[data-dragging="true"] {
+      transition: none;
+    }
+
+    :root[data-surface="phone"] :is(.dialog[data-phone-form="sheet"], .phone-overlay-sheet):is([data-starting-style], [data-ending-style]) {
+      translate: 0 2rem;
+      opacity: 0;
+    }
+
+    :root[data-surface="phone"] dialog.phone-overlay-sheet[open] {
+      @starting-style {
+        translate: 0 2rem;
+        opacity: 0;
+      }
+    }
+
+    :root[data-surface="phone"] .dialog-backdrop {
+      transition: opacity 0.22s;
+    }
+
+    :root[data-surface="phone"] .dialog-backdrop:is([data-starting-style], [data-ending-style]) {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root[data-surface="phone"] :is(.dialog[data-phone-form="sheet"], .phone-overlay-sheet) {
+      translate: none;
+      transition: none;
+    }
+
+    :root[data-surface="phone"] .dialog-backdrop {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .dialog {
+      border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] :is(.dialog[data-phone-form="page"], .phone-overlay-page) {
+      border: 0;
+    }
+  }
+}

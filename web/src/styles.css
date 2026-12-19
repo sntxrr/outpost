@@ -369,24 +369,18 @@
   .standalone p { color: var(--text-secondary); }
   .standalone a { color: var(--accent-text); text-decoration: underline; }
 
-  .dialog-backdrop {
-    @apply fixed inset-0 z-20;
-    background: var(--overlay-scrim);
+  [data-base-ui-portal][popover] {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    inline-size: 0;
+    block-size: 0;
+    overflow: visible;
+    background: transparent;
+    color: inherit;
   }
-  .dialog {
-    @apply fixed start-1/2 z-30 flex w-[min(35rem,calc(100%-2rem))] -translate-x-1/2 flex-col;
-    inset-block-start: min(12dvh, 5rem);
-    max-block-size: 80dvh;
-    border-radius: var(--overlay-radius, 0.75rem);
-    background: var(--bg-elevated);
-    box-shadow: var(--overlay-shadow);
-    border: 1px solid var(--overlay-border);
-  }
-  .dialog-heading {
-    @apply flex min-h-12 shrink-0 items-center justify-between gap-3 px-3.5 font-semibold;
-    border-block-end: 1px solid var(--border-hairline);
-  }
-  .dialog-heading h2 { @apply text-sm; }
 
   .menu-positioner { z-index: 30; } /* above a Popover, so a menu opens over the panel it came from */
   .menu-popup {
@@ -425,7 +419,7 @@
 
   @media (forced-colors: active) {
     .section-link { color: LinkText; }
-    .work-surface, .dialog, .menu-popup { border: 1px solid CanvasText; }
+    .work-surface, .menu-popup { border: 1px solid CanvasText; }
     :root[data-surface="phone"] .work-surface { border: 0; }
   }
 
@@ -485,8 +479,6 @@
   .config-lock { @apply block; color: var(--text-secondary); }
   .secret-result { @apply rounded-lg p-3; background: var(--accent-soft); }
   .copy-value :is(input, textarea), .shell-notice code { font-family: var(--font-mono); }
-  .dialog[data-variant="account"] { @apply max-w-lg; }
-  .account-dialog-content { @apply grid min-h-0 gap-3 overflow-y-auto p-4; overscroll-behavior: contain; }
   .shell-notice {
     @apply flex flex-wrap items-start gap-2 px-4 py-2.5;
     border-block-end: 1px solid var(--border-hairline);
