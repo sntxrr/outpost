@@ -658,10 +658,11 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 	}
 
 	// Start mobile authorize using the .dev redirect URI and unsanitized device metadata.
+	// Omit app_version on /authorize so we can also prove /token fills omitted fields
+	// without overriding the user-approved device_name.
 	q := mobileOAuthAuthorization(mobileDevRedirect, "workspace:read workspace:write offline_access")
-	q.Set("device_name", "  Maya's \x00iPhone\r\n 16  ")
+	q.Set("device_name", "  Maya's \x00iPhone\r\n\u202E 16  ")
 	q.Set("device_platform", "iOS")
-	q.Set("app_version", "0.1.0\n")
 	code, consent := approveMobileOAuthCode(t, ti, session, q)
 	if consent.DeviceName != "Maya's iPhone 16" {
 		t.Fatalf("consent device_name = %q, want %q", consent.DeviceName, "Maya's iPhone 16")
@@ -674,14 +675,17 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"redirect_uri":  {mobileDevRedirect},
 		"code":          {code},
 		"code_verifier": {oauthVerifier},
+		"device_name":   {"Spoofed Name Must Not Override Consent"},
+		"app_version":   {"0.1.0\n"},
 	}, map[string]string{"X-Forwarded-For": "198.51.100.10"})
 	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || tokens.Expires != 900 || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
 		t.Fatalf("mobile exchange = (%d, %+v)", status, tokens)
 	}
 
-	// Verify persisted family row: session_id = NULL, NULL expiries, metadata & IP populated.
+	// Verify persisted family row: session_id = NULL, NULL expiries, consented name wins,
+	// omitted app_version filled in, and refresh token uses non-empty far-future expires_at.
 	var (
-		sessionID, idleExp, absExp, lastSeen sql.NullString
+		sessionID, idleExp, absExp, lastSeen            sql.NullString
 		createdAt, devName, devPlatform, appVer, lastIP string
 	)
 	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
@@ -698,6 +702,31 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		!lastSeen.Valid || lastSeen.String != db.FormatTime(exchangeAt) || lastIP != "198.51.100.10" {
 		t.Fatalf("mobile family metadata = (created=%q, name=%q, platform=%q, ver=%q, seen=%v, ip=%q)",
 			createdAt, devName, devPlatform, appVer, lastSeen, lastIP)
+	}
+	var refreshTokenExp string
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT expires_at FROM oauth_tokens WHERE family_id = ? AND kind = 'refresh'`, tokens.FamilyID,
+	).Scan(&refreshTokenExp); err != nil || refreshTokenExp != "9999-12-31T23:59:59.000000Z" {
+		t.Fatalf("mobile refresh token expires_at = (%q, %v), want far-future RFC 3339 sentinel", refreshTokenExp, err)
+	}
+
+	// Desktop refresh ignores device metadata fields (mobile-only).
+	deskRefStatus, _ := oauthPost(t, ti, "token", url.Values{
+		"grant_type":      {"refresh_token"},
+		"client_id":       {auth.ClientIDDesktop},
+		"refresh_token":   {deskTokens.Refresh},
+		"device_name":     {"Desktop Spoof"},
+		"device_platform": {"macos"},
+		"app_version":     {"9.9.9"},
+	})
+	if deskRefStatus != http.StatusOK {
+		t.Fatalf("desktop refresh status = %d, want 200", deskRefStatus)
+	}
+	var deskDevName, deskDevPlatform, deskAppVer string
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT device_name, device_platform, app_version FROM oauth_families WHERE id = ?`, deskTokens.FamilyID,
+	).Scan(&deskDevName, &deskDevPlatform, &deskAppVer); err != nil || deskDevName != "" || deskDevPlatform != "" || deskAppVer != "" {
+		t.Fatalf("desktop family should ignore device metadata, got (%q, %q, %q, err=%v)", deskDevName, deskDevPlatform, deskAppVer, err)
 	}
 
 	// Logging out of the creator browser session must leave the mobile family signed in.
@@ -776,4 +805,19 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		t.Fatalf("mobile family after omitted-metadata refresh = (name=%q, platform=%q, ver=%q, seen=%v, ip=%q)",
 			devName, devPlatform, appVer, lastSeen, lastIP)
 	}
+
+	// Replaying an already-rotated mobile refresh token past grace with a disallowed
+	// scope still triggers reuse detection and revokes the family.
+	ti.Clock.Advance(30 * time.Second)
+	status, replayed := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {auth.ClientIDMobile},
+		"refresh_token": {tokens.Refresh},
+		"scope":         {"workspace:read admin"},
+	})
+	if status != http.StatusBadRequest || replayed.Error != "invalid_grant" {
+		t.Fatalf("replayed rotated token with disallowed scope = (%d, %q), want (400, invalid_grant)", status, replayed.Error)
+	}
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(refreshed2.Access))
+	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
 }

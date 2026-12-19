@@ -17,6 +17,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 )
@@ -1288,6 +1289,29 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreDesktopID).Scan(&deskTokCount); err != nil || deskTokCount != 2 {
 		t.Fatalf("mobile_oauth_families desktop token count = (%d, %v), want 2", deskTokCount, err)
 	}
+	// Verify preserved desktop tokens keep exact kind, scopes, expires_at, and are
+	// immediately usable through the live GetOAuthCredential query.
+	for _, want := range []struct {
+		hash   string
+		kind   string
+		scopes string
+	}{
+		{"tok-desktop-access-31", "access", "workspace:read offline_access"},
+		{"tok-desktop-refresh-31", "refresh", "workspace:read offline_access"},
+	} {
+		cred, err := s.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{
+			TokenHash: want.hash,
+			Kind:      want.kind,
+		})
+		if err != nil {
+			t.Fatalf("mobile_oauth_families desktop GetOAuthCredential(%s, %s): %v", want.hash, want.kind, err)
+		}
+		if cred.FamilyID != mobPreDesktopID || cred.Scopes != want.scopes || cred.ExpiresAt != mobFutureIdle ||
+			!cred.IdleExpiresAt.Valid || cred.IdleExpiresAt.String != mobFutureIdle ||
+			!cred.AbsoluteExpiresAt.Valid || cred.AbsoluteExpiresAt.String != mobFutureAbs {
+			t.Fatalf("mobile_oauth_families desktop credential(%s) = %+v", want.hash, cred)
+		}
+	}
 
 	// MCP family, tokens, and mcp_connections row survived intact, inheriting created_at & last_used_at.
 	var mcpIdle, mcpAbs, mcpLastSeen sql.NullString
@@ -1311,6 +1335,43 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	var mcpTokCount int
 	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreMCPFamID).Scan(&mcpTokCount); err != nil || mcpTokCount != 2 {
 		t.Fatalf("mobile_oauth_families MCP token count = (%d, %v), want 2", mcpTokCount, err)
+	}
+	// Verify preserved MCP tokens remain usable through live GetOAuthCredential and GetMCPConnectionByFamilyID queries.
+	mcpCred, err := s.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{
+		TokenHash: "tok-mcp-access-31",
+		Kind:      "access",
+	})
+	if err != nil || mcpCred.FamilyID != mobPreMCPFamID || mcpCred.Purpose != "mcp" || mcpCred.Scopes != "mcp" ||
+		!mcpCred.IdleExpiresAt.Valid || mcpCred.IdleExpiresAt.String != mobFutureIdle ||
+		!mcpCred.AbsoluteExpiresAt.Valid || mcpCred.AbsoluteExpiresAt.String != mobFutureAbs {
+		t.Fatalf("mobile_oauth_families MCP GetOAuthCredential = (%+v, %v)", mcpCred, err)
+	}
+	mcpConnRow, err := s.Queries().GetMCPConnectionByFamilyID(ctx, mobPreMCPFamID)
+	if err != nil || mcpConnRow.ID != mobPreMCPConnID || mcpConnRow.MaxExpiresAt != mobFutureAbs {
+		t.Fatalf("mobile_oauth_families GetMCPConnectionByFamilyID = (%+v, %v)", mcpConnRow, err)
+	}
+
+	// Verify all preserved and new indexes exist after the three-table rebuild.
+	for _, idxName := range []string{
+		"idx_oauth_families_user",
+		"idx_oauth_families_session",
+		"idx_oauth_families_expiry",
+		"idx_oauth_families_user_purpose",
+		"idx_oauth_families_client",
+		"idx_oauth_families_user_created",
+		"idx_oauth_tokens_family",
+		"idx_oauth_tokens_expiry",
+		"idx_oauth_tokens_rotation",
+		"idx_mcp_connections_user",
+		"idx_mcp_connections_workspace",
+		"idx_mcp_connections_client",
+	} {
+		var found int
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName,
+		).Scan(&found); err != nil || found != 1 {
+			t.Fatalf("mobile_oauth_families missing index %q (count=%d, err=%v)", idxName, found, err)
+		}
 	}
 
 	// Verify outpost-mobile accepts both store and .dev redirect URIs.

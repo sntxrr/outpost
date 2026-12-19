@@ -347,13 +347,19 @@ func TestNormalizeOAuthScopesForClient(t *testing.T) {
 func TestSanitizeOAuthDeviceMetadata(t *testing.T) {
 	t.Parallel()
 
-	t.Run("device_name strips controls trims and bounds UTF-8 bytes", func(t *testing.T) {
+	t.Run("device_name strips controls format chars collapses spaces and bounds UTF-8 bytes", func(t *testing.T) {
 		t.Parallel()
 		if got := SanitizeOAuthDeviceName("  Maya\u2019s \x00iPhone\r\n 16  "); got != "Maya\u2019s iPhone 16" {
 			t.Fatalf("SanitizeOAuthDeviceName = %q", got)
 		}
+		if got := SanitizeOAuthDeviceName("iPhone\n16\tPro\u2028Max\u2029Mini"); got != "iPhone 16 Pro Max Mini" {
+			t.Fatalf("SanitizeOAuthDeviceName whitespace separators = %q, want %q", got, "iPhone 16 Pro Max Mini")
+		}
+		if got := SanitizeOAuthDeviceName("iPhone\u202E16\u2066\u200B\uFEFF"); got != "iPhone16" {
+			t.Fatalf("SanitizeOAuthDeviceName Cf stripping = %q, want %q", got, "iPhone16")
+		}
 		// Multi-byte UTF-8 truncation must not split a rune or exceed 128 bytes.
-		long := "é" + string(make([]byte, 0))
+		long := "é"
 		for len(long) < 200 {
 			long += "é"
 		}
