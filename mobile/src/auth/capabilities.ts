@@ -3,14 +3,22 @@
  * and `GET /api/v1/me/capabilities` (ADR-0037).
  *
  * The mobile app gates features strictly on these named capabilities — never by
- * comparing server version strings. Per-control `"Needs Outpost server X or later"`
- * UI copy is deferred to Wave 1 when feature-gated App controls ship.
+ * comparing server version strings. When a required capability is missing, UI
+ * controls render `"Needs Outpost server X or later"` using
+ * `CAPABILITY_MIN_SERVER_VERSION` via `CapabilityGateNotice`.
  */
 export const MOBILE_CAPABILITIES = {
+  // Wave 0 foundation capabilities
   MOBILE_OAUTH: 'mobile_oauth',
   MOBILE_PAIRING: 'mobile_pairing',
   MOBILE_REFRESH_RETRY_72H: 'mobile_refresh_retry_72h',
   UNIFIED_DEVICES: 'unified_devices',
+  // Wave 1 additive server capabilities
+  MAIL_DRAFT_IDEMPOTENCY: 'mail_draft_idempotency',
+  MAIL_INVITATION_IDEMPOTENCY: 'mail_invitation_idempotency',
+  MAIL_SWIPE_PREFERENCES: 'mail_swipe_preferences',
+  UNIFIED_CONTACTS: 'unified_contacts',
+  ADDRESS_BOOK_COLORS: 'address_book_colors',
 } as const;
 
 export type KnownMobileCapability =
@@ -19,6 +27,61 @@ export type KnownMobileCapability =
 export type CapabilityName = KnownMobileCapability | (string & {});
 
 export type CapabilitySource = readonly string[] | ReadonlySet<string> | null | undefined;
+
+/**
+ * Capability -> minimum human-readable Outpost server version lookup table
+ * (populated at release time per ADR-0037).
+ *
+ * Used strictly for user-facing `"Needs Outpost server X or later"` copy when
+ * a server does not advertise a capability — NEVER for feature-gating logic.
+ */
+export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapability, string>> = {
+  [MOBILE_CAPABILITIES.MOBILE_OAUTH]: '1.1.0',
+  [MOBILE_CAPABILITIES.MOBILE_PAIRING]: '1.1.0',
+  [MOBILE_CAPABILITIES.MOBILE_REFRESH_RETRY_72H]: '1.1.0',
+  [MOBILE_CAPABILITIES.UNIFIED_DEVICES]: '1.1.0',
+  [MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY]: '1.1.0',
+  [MOBILE_CAPABILITIES.MAIL_INVITATION_IDEMPOTENCY]: '1.1.0',
+  [MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES]: '1.1.0',
+  [MOBILE_CAPABILITIES.UNIFIED_CONTACTS]: '1.1.0',
+  [MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS]: '1.1.0',
+} as const;
+
+/**
+ * Looks up the minimum Outpost server version associated with `capability`,
+ * or `null` if the capability is not registered in `CAPABILITY_MIN_SERVER_VERSION`.
+ */
+export function getCapabilityMinServerVersion(
+  capability: CapabilityName,
+  table: Readonly<Record<string, string>> = CAPABILITY_MIN_SERVER_VERSION,
+): string | null {
+  const trimmed = capability.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const version = table[trimmed];
+  return typeof version === 'string' && version.trim().length > 0 ? version.trim() : null;
+}
+
+/**
+ * Formats the canonical ADR-0037 notice copy shown when an Instance lacks `capability`:
+ * `"Needs Outpost server X or later"` (or `"Needs a newer Outpost server"` when no
+ * release version is mapped).
+ */
+export function formatCapabilityGateMessage(
+  capability: CapabilityName,
+  minServerVersionOverride?: string | null,
+): string {
+  const override =
+    typeof minServerVersionOverride === 'string' && minServerVersionOverride.trim().length > 0
+      ? minServerVersionOverride.trim()
+      : null;
+  const resolved = override ?? getCapabilityMinServerVersion(capability);
+  if (!resolved) {
+    return 'Needs a newer Outpost server';
+  }
+  return `Needs Outpost server ${resolved} or later`;
+}
 
 export interface CapabilityGate {
   readonly list: readonly string[];

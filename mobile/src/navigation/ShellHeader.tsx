@@ -1,4 +1,4 @@
-import { PanelRight, PanelRightClose } from 'lucide-react-native';
+import { PanelRight, PanelRightClose, Search } from 'lucide-react-native';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -18,6 +18,8 @@ export interface ShellHeaderProps {
   readonly onToggleWorkbench: () => void;
   /** Optional screen-owned title, right-side actions, and attached-strip flag. */
   readonly slot?: ShellHeaderSlotConfig | null;
+  /** Optional Unified Search icon trigger handler registered via `useShellSearchTrigger` (#1096). */
+  readonly onPressSearch?: () => void;
   /** When true, a top chrome banner (offline indicator or compatibility warning) sits directly below ShellHeader so the bottom hairline stays visible. */
   readonly hasTopBanner?: boolean;
   /** Back-compat alias for `hasTopBanner`. */
@@ -36,6 +38,7 @@ export function ShellHeader({
   onSelectSettings,
   onToggleWorkbench,
   slot = null,
+  onPressSearch,
   hasTopBanner = false,
   hasOfflineIndicator = false,
 }: ShellHeaderProps) {
@@ -96,6 +99,24 @@ export function ShellHeader({
             <View testID="shell-header-right-actions" style={styles.screenActions}>
               {slot.rightActions}
             </View>
+          ) : null}
+
+          {onPressSearch ? (
+            <Pressable
+              testID="shell-header-search-button"
+              onPress={onPressSearch}
+              accessibilityRole="button"
+              accessibilityLabel="Search"
+              style={({ pressed }) => [
+                styles.actionButton,
+                {
+                  borderRadius: radii.sm,
+                  backgroundColor: pressed ? colors.bgHover : 'transparent',
+                },
+              ]}
+            >
+              <Search size={18} color={colors.textSecondary} strokeWidth={1.85} />
+            </Pressable>
           ) : null}
 
           {layout.canShowWorkbench ? (
