@@ -1,6 +1,9 @@
 import type { ConfigContext, ExpoConfig } from 'expo/config';
 
 import {
+  ANDROID_BLOCKED_PERMISSIONS,
+  IOS_CAMERA_USAGE_DESCRIPTION,
+  IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
   loadIdentityManifest,
   resolveIdentity,
   resolveVariantName,
@@ -8,6 +11,7 @@ import {
   withBackupExclusion,
   withOutpostAppIcons,
   withOutpostIdentity,
+  withOutpostPermissions,
 } from './plugins';
 
 export default ({ config }: ConfigContext): ExpoConfig => {
@@ -37,10 +41,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     android: {
       package: identity.android.applicationId,
       allowBackup: false,
-      blockedPermissions: [
-        'android.permission.READ_EXTERNAL_STORAGE',
-        'android.permission.WRITE_EXTERNAL_STORAGE',
-      ],
+      blockedPermissions: [...ANDROID_BLOCKED_PERMISSIONS],
     },
     extra: {
       ...config.extra,
@@ -55,12 +56,30 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       [
         'expo-camera',
         {
-          cameraPermission: 'Outpost uses the camera to scan Mobile Pairing QR codes.',
+          cameraPermission: IOS_CAMERA_USAGE_DESCRIPTION,
           microphonePermission: false,
           recordAudioAndroid: false,
           barcodeScannerEnabled: true,
         },
       ],
+      [
+        'expo-image-picker',
+        {
+          cameraPermission: IOS_CAMERA_USAGE_DESCRIPTION,
+          photosPermission: IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
+          microphonePermission: false,
+        },
+      ],
+      [
+        'expo-notifications',
+        {
+          // Wave 1 uses local reminders only (~2h offline queued-mail reminder).
+          // APNs remote push notifications arrive in Wave 2.
+          enableRemoteNotifications: false,
+        },
+      ],
+      'expo-background-task',
+      'expo-sharing',
       [
         'expo-sqlite',
         {
@@ -81,12 +100,14 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
   };
 
-  return withOutpostAppIcons(
-    withBackupExclusion(
-      withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
-        variant: identity.variant,
-      }),
-      { appGroup: identity.ios.appGroup },
+  return withOutpostPermissions(
+    withOutpostAppIcons(
+      withBackupExclusion(
+        withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
+          variant: identity.variant,
+        }),
+        { appGroup: identity.ios.appGroup },
+      ),
     ),
   );
 };

@@ -18,12 +18,15 @@ const { getConfig } = require('expo/config');
 const {
   ANDROID_BACKUP_RULES_RELATIVE_PATH,
   ANDROID_BACKUP_RULES_RESOURCE,
+  ANDROID_BLOCKED_PERMISSIONS,
   ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH,
   ANDROID_DATA_EXTRACTION_RULES_RESOURCE,
   ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
   ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
   ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
   APPLE_TEAM_ID_PATTERN,
+  IOS_ALLOWED_BACKGROUND_MODES,
+  IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
   buildIosHelperTargetConfig,
   loadIdentityManifest,
@@ -41,12 +44,21 @@ const REQUIRED_STAGE_B_PACKAGES = [
   'eventsource-parser',
   'expo-application',
   'expo-auth-session',
+  'expo-background-task',
   'expo-camera',
+  'expo-clipboard',
   'expo-crypto',
   'expo-device',
+  'expo-document-picker',
   'expo-file-system',
+  'expo-image-manipulator',
+  'expo-image-picker',
   'expo-network',
+  'expo-notifications',
+  'expo-print',
+  'expo-sharing',
   'expo-sqlite',
+  'expo-task-manager',
   'expo-web-browser',
   'openapi-fetch',
 ];
@@ -323,6 +335,103 @@ function validateIosBackupExclusionSwift(swiftSource, appGroup) {
   return errors;
 }
 
+function validateIosWave1InfoPlist(infoPlist, variant) {
+  const errors = [];
+  const bgModes = Array.isArray(infoPlist?.UIBackgroundModes) ? infoPlist.UIBackgroundModes : [];
+  if (!bgModes.includes('processing')) {
+    errors.push(`${variant} iOS Info.plist UIBackgroundModes must include "processing"`);
+  }
+  const allowedModes = new Set(IOS_ALLOWED_BACKGROUND_MODES);
+  for (const mode of bgModes) {
+    if (!allowedModes.has(mode)) {
+      errors.push(`${variant} iOS Info.plist declares unexpected UIBackgroundModes entry "${String(mode)}"`);
+    }
+  }
+
+  const permittedIds = Array.isArray(infoPlist?.BGTaskSchedulerPermittedIdentifiers)
+    ? infoPlist.BGTaskSchedulerPermittedIdentifiers
+    : [];
+  if (!permittedIds.includes(IOS_BACKGROUND_MAIL_TASK_IDENTIFIER)) {
+    errors.push(
+      `${variant} iOS Info.plist BGTaskSchedulerPermittedIdentifiers must include "${IOS_BACKGROUND_MAIL_TASK_IDENTIFIER}"`,
+    );
+  }
+
+  if (typeof infoPlist?.NSCameraUsageDescription !== 'string' || infoPlist.NSCameraUsageDescription.trim() === '') {
+    errors.push(`${variant} iOS Info.plist must set a non-empty NSCameraUsageDescription`);
+  }
+  if (
+    typeof infoPlist?.NSPhotoLibraryUsageDescription !== 'string' ||
+    infoPlist.NSPhotoLibraryUsageDescription.trim() === ''
+  ) {
+    errors.push(`${variant} iOS Info.plist must set a non-empty NSPhotoLibraryUsageDescription`);
+  }
+  if (infoPlist?.NSMicrophoneUsageDescription !== undefined) {
+    errors.push(`${variant} iOS Info.plist must not declare NSMicrophoneUsageDescription`);
+  }
+
+  return errors;
+}
+
+function validateAndroidManifestPermissions(androidManifest, variant) {
+  const errors = [];
+  const blockedSet = new Set(ANDROID_BLOCKED_PERMISSIONS);
+  const usesPermissions = Array.isArray(androidManifest?.manifest?.['uses-permission'])
+    ? androidManifest.manifest['uses-permission']
+    : [];
+  const usesPermissionsSdk23 = Array.isArray(androidManifest?.manifest?.['uses-permission-sdk-23'])
+    ? androidManifest.manifest['uses-permission-sdk-23']
+    : [];
+
+  const removedNames = new Set();
+  for (const entry of usesPermissions) {
+    const name = entry?.$?.['android:name'];
+    if (!name || !blockedSet.has(name)) continue;
+    if (entry?.$?.['tools:node'] === 'remove') {
+      removedNames.add(name);
+    } else {
+      errors.push(`${variant} AndroidManifest must not request restricted permission "${name}"`);
+    }
+  }
+
+  for (const entry of usesPermissionsSdk23) {
+    const name = entry?.$?.['android:name'];
+    if (name && blockedSet.has(name) && entry?.$?.['tools:node'] !== 'remove') {
+      errors.push(`${variant} AndroidManifest uses-permission-sdk-23 must not request restricted permission "${name}"`);
+    }
+  }
+
+  for (const permission of ANDROID_BLOCKED_PERMISSIONS) {
+    if (!removedNames.has(permission)) {
+      errors.push(
+        `${variant} AndroidManifest must block "${permission}" with tools:node="remove"`,
+      );
+    }
+  }
+
+  const queryBlocks = Array.isArray(androidManifest?.manifest?.queries)
+    ? androidManifest.manifest.queries
+    : [];
+  const hasActionDial = queryBlocks.some(
+    (block) =>
+      Array.isArray(block?.intent) &&
+      block.intent.some(
+        (intent) =>
+          Array.isArray(intent.action) &&
+          intent.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.DIAL') &&
+          Array.isArray(intent.data) &&
+          intent.data.some((d) => d?.$?.['android:scheme'] === 'tel'),
+      ),
+  );
+  if (!hasActionDial) {
+    errors.push(
+      `${variant} AndroidManifest <queries> must declare ACTION_DIAL (android.intent.action.DIAL with tel: scheme)`,
+    );
+  }
+
+  return errors;
+}
+
 async function runModIfPresent(modFn, baseModResults, modRequest, exp) {
   if (typeof modFn !== 'function') {
     return null;
@@ -440,6 +549,9 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (!Array.isArray(keychainGroups) || !keychainGroups.includes(expected.ios.keychainAccessGroup)) {
         errors.push(`${variant} iOS entitlements keychain group mismatch: ${JSON.stringify(keychainGroups)}`);
       }
+      if (entitlements['aps-environment'] !== undefined) {
+        errors.push(`${variant} iOS entitlements must not set aps-environment in Wave 1 (local reminders only)`);
+      }
     }
 
     // Execute real iOS Info.plist mod
@@ -476,6 +588,7 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (variant === 'production' && infoPlist.NSAppTransportSecurity?.NSAllowsArbitraryLoads !== false) {
         errors.push('production iOS Info.plist must set NSAppTransportSecurity.NSAllowsArbitraryLoads = false');
       }
+      errors.push(...validateIosWave1InfoPlist(infoPlist, variant));
     }
 
     // Execute real iOS AppDelegate mod against Expo SDK 58 Swift template
@@ -526,6 +639,7 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (variant === 'production' && appAttrs['android:usesCleartextTraffic'] !== 'false') {
         errors.push('production AndroidManifest must set android:usesCleartextTraffic="false"');
       }
+      errors.push(...validateAndroidManifestPermissions(androidManifest, variant));
     }
 
     // Execute real Android dangerous mod into temp directory and validate actual files written to disk
@@ -755,10 +869,12 @@ if (require.main === module) {
 
 module.exports = {
   runAllChecks,
+  validateAndroidManifestPermissions,
   validateAndroidNetworkSecurityXml,
   validateBackupExclusionXml,
   validateEvaluatedVariant,
   validateIosBackupExclusionSwift,
+  validateIosWave1InfoPlist,
   validateManifestInvariants,
   validateStandaloneDependencies,
 };

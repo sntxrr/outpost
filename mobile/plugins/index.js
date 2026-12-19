@@ -4,4 +4,5 @@ module.exports = {
   ...require('./with-backup-exclusion'),
   ...require('./with-outpost-app-icons'),
   ...require('./with-outpost-identity'),
+  ...require('./with-outpost-permissions'),
 };
