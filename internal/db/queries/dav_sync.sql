@@ -139,6 +139,10 @@ UPDATE dav_collections SET name_preference = name_preference OR sqlc.arg(name_pr
     color_preference = color_preference OR sqlc.arg(color_preference)
 WHERE workspace_id = sqlc.arg(workspace_id) AND calendar_id = sqlc.arg(calendar_id);
 
+-- name: SetDAVAddressBookColorPreference :exec
+UPDATE dav_collections SET color_preference = TRUE
+WHERE workspace_id = sqlc.arg(workspace_id) AND address_book_id = sqlc.arg(address_book_id);
+
 -- name: SetSyncedCalendarDisplay :one
 UPDATE calendars SET name = sqlc.arg(name), color = sqlc.arg(color), version = version + 1
 WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id) RETURNING *;
@@ -151,6 +155,21 @@ WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id) RETURNING *;
 -- name: LinkDAVAddressBook :one
 UPDATE address_books SET sync_connection_id = sqlc.arg(connection_id), read_only = sqlc.arg(read_only), dav_exposed = FALSE
 WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id) RETURNING *;
+
+-- name: GetLinkedMailAccountColorForDAVConnection :one
+SELECT CAST(lower(m.color) AS TEXT) AS color
+FROM dav_connections d
+JOIN mail_accounts m ON m.workspace_id = sqlc.arg(workspace_id)
+WHERE d.connection_id = sqlc.arg(connection_id)
+  AND trim(d.account_label) <> ''
+  AND lower(trim(m.email)) = lower(trim(d.account_label))
+  AND (
+      lower(m.provider) = lower(d.provider)
+      OR (lower(d.provider) = 'google' AND lower(m.provider) = 'gmail')
+  )
+  AND m.color GLOB '#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]'
+ORDER BY m.sort_position, m.id
+LIMIT 1;
 
 -- name: SetSyncedAddressBookName :exec
 UPDATE address_books SET name = sqlc.arg(name) WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id);

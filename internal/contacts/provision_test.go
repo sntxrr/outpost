@@ -62,6 +62,9 @@ func TestProvisionNewTxCreatesOneWritableLocalAddressBook(t *testing.T) {
 	if got.Name != "Contacts" || got.Slug != "contacts" {
 		t.Errorf("got name %q and slug %q, want Contacts and contacts", got.Name, got.Slug)
 	}
+	if got.Color != contacts.AddressBookPalette[0] {
+		t.Errorf("got color %q, want first preset %q", got.Color, contacts.AddressBookPalette[0])
+	}
 	if got.ReadOnly || got.SyncConnectionID.Valid {
 		t.Errorf("default Address Book is not a writable local Address Book: read_only=%v sync_connection=%v", got.ReadOnly, got.SyncConnectionID)
 	}

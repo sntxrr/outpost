@@ -1067,6 +1067,34 @@ func (q *Queries) GetDAVPushForEvent(ctx context.Context, arg GetDAVPushForEvent
 	return i, err
 }
 
+const getLinkedMailAccountColorForDAVConnection = `-- name: GetLinkedMailAccountColorForDAVConnection :one
+SELECT CAST(lower(m.color) AS TEXT) AS color
+FROM dav_connections d
+JOIN mail_accounts m ON m.workspace_id = ?1
+WHERE d.connection_id = ?2
+  AND trim(d.account_label) <> ''
+  AND lower(trim(m.email)) = lower(trim(d.account_label))
+  AND (
+      lower(m.provider) = lower(d.provider)
+      OR (lower(d.provider) = 'google' AND lower(m.provider) = 'gmail')
+  )
+  AND m.color GLOB '#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]'
+ORDER BY m.sort_position, m.id
+LIMIT 1
+`
+
+type GetLinkedMailAccountColorForDAVConnectionParams struct {
+	WorkspaceID  string `json:"workspace_id"`
+	ConnectionID string `json:"connection_id"`
+}
+
+func (q *Queries) GetLinkedMailAccountColorForDAVConnection(ctx context.Context, arg GetLinkedMailAccountColorForDAVConnectionParams) (string, error) {
+	row := q.db.QueryRowContext(ctx, getLinkedMailAccountColorForDAVConnection, arg.WorkspaceID, arg.ConnectionID)
+	var color string
+	err := row.Scan(&color)
+	return color, err
+}
+
 const getSyncConflict = `-- name: GetSyncConflict :one
 SELECT id, workspace_id, connection_id, collection_id, href, event_id, summary, reason, detail, local_op, local_ical, remote_ical, remote_etag, created_at, version, item_kind FROM sync_conflicts WHERE workspace_id = ? AND id = ?
 `
@@ -1202,7 +1230,7 @@ func (q *Queries) GetSyncOAuthGrantByState(ctx context.Context, stateHash string
 
 const linkDAVAddressBook = `-- name: LinkDAVAddressBook :one
 UPDATE address_books SET sync_connection_id = ?1, read_only = ?2, dav_exposed = FALSE
-WHERE workspace_id = ?3 AND id = ?4 RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+WHERE workspace_id = ?3 AND id = ?4 RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color
 `
 
 type LinkDAVAddressBookParams struct {
@@ -1229,6 +1257,7 @@ func (q *Queries) LinkDAVAddressBook(ctx context.Context, arg LinkDAVAddressBook
 		&i.SyncConnectionID,
 		&i.ReadOnly,
 		&i.DavExposed,
+		&i.Color,
 	)
 	return i, err
 }
@@ -1802,7 +1831,7 @@ func (q *Queries) ListSyncConflicts(ctx context.Context, arg ListSyncConflictsPa
 }
 
 const listSyncConnectionAddressBooks = `-- name: ListSyncConnectionAddressBooks :many
-SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed FROM address_books WHERE workspace_id = ? AND sync_connection_id = ? ORDER BY id
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color FROM address_books WHERE workspace_id = ? AND sync_connection_id = ? ORDER BY id
 `
 
 type ListSyncConnectionAddressBooksParams struct {
@@ -1828,6 +1857,7 @@ func (q *Queries) ListSyncConnectionAddressBooks(ctx context.Context, arg ListSy
 			&i.SyncConnectionID,
 			&i.ReadOnly,
 			&i.DavExposed,
+			&i.Color,
 		); err != nil {
 			return nil, err
 		}
@@ -2178,7 +2208,7 @@ func (q *Queries) SaveDAVCollectionCursor(ctx context.Context, arg SaveDAVCollec
 
 const setAddressBookDAVExposed = `-- name: SetAddressBookDAVExposed :one
 UPDATE address_books SET dav_exposed = ?1
-WHERE workspace_id = ?2 AND id = ?3 AND dav_exposed <> ?1 RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+WHERE workspace_id = ?2 AND id = ?3 AND dav_exposed <> ?1 RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color
 `
 
 type SetAddressBookDAVExposedParams struct {
@@ -2199,13 +2229,14 @@ func (q *Queries) SetAddressBookDAVExposed(ctx context.Context, arg SetAddressBo
 		&i.SyncConnectionID,
 		&i.ReadOnly,
 		&i.DavExposed,
+		&i.Color,
 	)
 	return i, err
 }
 
 const setAddressBookReadOnly = `-- name: SetAddressBookReadOnly :one
 UPDATE address_books SET read_only = ?1
-WHERE workspace_id = ?2 AND id = ?3 AND read_only <> ?1 RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+WHERE workspace_id = ?2 AND id = ?3 AND read_only <> ?1 RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color
 `
 
 type SetAddressBookReadOnlyParams struct {
@@ -2226,6 +2257,7 @@ func (q *Queries) SetAddressBookReadOnly(ctx context.Context, arg SetAddressBook
 		&i.SyncConnectionID,
 		&i.ReadOnly,
 		&i.DavExposed,
+		&i.Color,
 	)
 	return i, err
 }
@@ -2309,6 +2341,21 @@ type SetDAVAccountLabelParams struct {
 
 func (q *Queries) SetDAVAccountLabel(ctx context.Context, arg SetDAVAccountLabelParams) error {
 	_, err := q.db.ExecContext(ctx, setDAVAccountLabel, arg.AccountLabel, arg.ConnectionID)
+	return err
+}
+
+const setDAVAddressBookColorPreference = `-- name: SetDAVAddressBookColorPreference :exec
+UPDATE dav_collections SET color_preference = TRUE
+WHERE workspace_id = ?1 AND address_book_id = ?2
+`
+
+type SetDAVAddressBookColorPreferenceParams struct {
+	WorkspaceID   string         `json:"workspace_id"`
+	AddressBookID sql.NullString `json:"address_book_id"`
+}
+
+func (q *Queries) SetDAVAddressBookColorPreference(ctx context.Context, arg SetDAVAddressBookColorPreferenceParams) error {
+	_, err := q.db.ExecContext(ctx, setDAVAddressBookColorPreference, arg.WorkspaceID, arg.AddressBookID)
 	return err
 }
 

@@ -1409,6 +1409,110 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	_ = s.Close()
 
+	// -------------------------------------------------------------------------
+	// 32. address_book_colors: backfills color on existing local and synced
+	//     Address Books (inheriting linked provider Mail Account color or next
+	//     unused preset) and emits workspace_changes rows.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("address_book_colors")
+	for _, idxName := range []string{
+		"contacts_workspace_sort_first",
+		"contacts_workspace_sort_last",
+	} {
+		var found int
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName,
+		).Scan(&found); err != nil || found != 1 {
+			t.Fatalf("contacts_unified_indexes missing index %q (count=%d, err=%v)", idxName, found, err)
+		}
+	}
+
+	// Seed ws2ID with a mix of synced books (matching Google->Gmail, Fastmail,
+	// and unmatched iCloud) plus local books exceeding the 6 presets, and seed
+	// a cross-Workspace distractor iCloud Mail Account in wsID that must not
+	// leak into ws2ID.
+	mustExec(s, `INSERT INTO mail_accounts (
+		id, workspace_id, name, email, color, provider, protocol, auth_kind,
+		imap_host, imap_port, imap_security, imap_username, credential_cipher,
+		state, sort_position, created_at, updated_at
+	) VALUES
+		('mac_bf_gmail',    ?, 'Bob Gmail',    'bob.gmail@example.test', '#F59E0B', 'gmail',    'imap', 'oauth',    'imap.gmail.com',    993, 'tls', 'bob.gmail@example.test', 'enc', 'ready', 0, ?, ?),
+		('mac_bf_fm',       ?, 'Bob Fastmail', 'bob@fastmail.test',      '#3b82f6', 'fastmail', 'imap', 'password', 'imap.fastmail.com', 993, 'tls', 'bob@fastmail.test',      'enc', 'ready', 1, ?, ?),
+		('mac_bf_other_ws', ?, 'Alice iCloud', 'bob@icloud.test',        '#06b6d4', 'icloud',   'imap', 'password', 'imap.mail.me.com',  993, 'tls', 'bob@icloud.test',        'enc', 'ready', 9, ?, ?)`,
+		ws2ID, now, now,
+		ws2ID, now, now,
+		wsID, now, now,
+	)
+	mustExec(s, `INSERT INTO sync_connections (id, workspace_id, kind, state) VALUES
+		('scn_bf_goog', ?, 'google', 'synced'),
+		('scn_bf_fm',   ?, 'caldav', 'synced'),
+		('scn_bf_ic',   ?, 'caldav', 'synced')`, ws2ID, ws2ID, ws2ID)
+	mustExec(s, `INSERT INTO dav_connections (
+		connection_id, provider, account_label, server_url, origin, auth_kind, credential_cipher, calendar_home_url
+	) VALUES
+		('scn_bf_goog', 'google',   'Bob.Gmail@Example.Test', 'https://www.googleapis.com', 'https://www.googleapis.com', 'oauth2', 'enc', ''),
+		('scn_bf_fm',   'fastmail', 'bob@fastmail.test',      'https://carddav.fastmail.com', 'https://carddav.fastmail.com', 'basic', 'enc', ''),
+		('scn_bf_ic',   'icloud',   'bob@icloud.test',        'https://contacts.icloud.com',  'https://contacts.icloud.com',  'basic', 'enc', '')`)
+	mustExec(s, `INSERT INTO address_books (id, workspace_id, name, slug, sync_connection_id) VALUES
+		('abk_bf_goog', ?, 'Google Contacts', 'google-contacts', 'scn_bf_goog'),
+		('abk_bf_fm',   ?, 'Fastmail',        'fastmail',        'scn_bf_fm'),
+		('abk_bf_ic',   ?, 'iCloud',          'icloud',          'scn_bf_ic'),
+		('abk_bf_loc1', ?, 'Local 1',         'local-1',         NULL),
+		('abk_bf_loc2', ?, 'Local 2',         'local-2',         NULL),
+		('abk_bf_loc3', ?, 'Local 3',         'local-3',         NULL),
+		('abk_bf_loc4', ?, 'Local 4',         'local-4',         NULL),
+		('abk_bf_loc5', ?, 'Local 5',         'local-5',         NULL)`,
+		ws2ID, ws2ID, ws2ID, ws2ID, ws2ID, ws2ID, ws2ID, ws2ID,
+	)
+	var preABChangeCount int
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM workspace_changes WHERE workspace_id = ? AND pillar = 'contacts' AND resource_type = 'address_book'`, ws2ID,
+	).Scan(&preABChangeCount); err != nil || preABChangeCount != 0 {
+		t.Fatalf("pre address_book_colors workspace_changes count = (%d, %v), want 0", preABChangeCount, err)
+	}
+	_ = s.Close()
+
+	s = migrateThrough("address_book_colors")
+	wantWS2Colors := map[string]string{
+		"abk_bf_goog": "#f59e0b", // inherited from Gmail Mail Account (normalized lowercase)
+		"abk_bf_fm":   "#3b82f6", // inherited from Fastmail Mail Account
+		"abk_bf_ic":   "#10b981", // unmatched in ws2ID (ignores wsID's icloud account) -> 1st unused preset
+		"abk_bf_loc1": "#f43f5e", // 2nd unused preset
+		"abk_bf_loc2": "#8b5cf6", // 3rd unused preset
+		"abk_bf_loc3": "#06b6d4", // 4th unused preset
+		"abk_bf_loc4": "#3b82f6", // cycles after all 6 presets taken
+		"abk_bf_loc5": "#10b981", // cycles next
+	}
+	for bookID, wantColor := range wantWS2Colors {
+		var gotColor string
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT color FROM address_books WHERE workspace_id = ? AND id = ?`, ws2ID, bookID,
+		).Scan(&gotColor); err != nil || gotColor != wantColor {
+			t.Fatalf("address_book_colors %s = (%q, %v), want %q", bookID, gotColor, err, wantColor)
+		}
+		var changeCount int
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM workspace_changes WHERE workspace_id = ? AND pillar = 'contacts' AND resource_type = 'address_book' AND resource_id = ? AND op = 'upsert'`,
+			ws2ID, bookID,
+		).Scan(&changeCount); err != nil || changeCount != 1 {
+			t.Fatalf("address_book_colors workspace_changes(%s) = (%d, %v), want 1", bookID, changeCount, err)
+		}
+	}
+	// Pre-existing wsID books also received distinct palette colors and workspace_changes rows.
+	var ws1BookCount, ws1DistinctColors, ws1ChangeCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT color) FROM address_books WHERE workspace_id = ?`, wsID).Scan(&ws1BookCount, &ws1DistinctColors); err != nil {
+		t.Fatalf("query wsID address_books: %v", err)
+	}
+	if ws1BookCount < 4 || ws1DistinctColors != ws1BookCount {
+		t.Fatalf("address_book_colors wsID books=%d distinct_colors=%d, want distinct presets", ws1BookCount, ws1DistinctColors)
+	}
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM workspace_changes WHERE workspace_id = ? AND pillar = 'contacts' AND resource_type = 'address_book' AND op = 'upsert'`, wsID,
+	).Scan(&ws1ChangeCount); err != nil || ws1ChangeCount < ws1BookCount {
+		t.Fatalf("address_book_colors wsID workspace_changes = (%d, %v), want >= %d", ws1ChangeCount, err, ws1BookCount)
+	}
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {

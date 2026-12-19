@@ -58,12 +58,14 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 		t.Fatalf("/api/v1/meta capabilities was null, want non-null array: %s", rawMeta)
 	}
 	for _, want := range []string{
+		"address_book_colors",
 		"mail_draft_idempotency",
 		"mail_invitation_idempotency",
 		"mail_swipe_preferences",
 		"mobile_oauth",
 		"mobile_pairing",
 		"mobile_refresh_retry_72h",
+		"unified_contacts",
 		"unified_devices",
 	} {
 		if !slices.Contains(typedMeta.Capabilities, want) {

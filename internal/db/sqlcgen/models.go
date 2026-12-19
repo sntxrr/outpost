@@ -24,6 +24,7 @@ type AddressBook struct {
 	SyncConnectionID sql.NullString `json:"sync_connection_id"`
 	ReadOnly         bool           `json:"read_only"`
 	DavExposed       bool           `json:"dav_exposed"`
+	Color            string         `json:"color"`
 }
 
 type AddressBookDavChange struct {

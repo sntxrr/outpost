@@ -11,6 +11,7 @@ type listedBook struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	Slug         string `json:"slug"`
+	Color        string `json:"color"`
 	ContactCount int    `json:"contact_count"`
 }
 
@@ -111,5 +112,138 @@ func TestAddressBookCountsRenameAndDeleteHTTP(t *testing.T) {
 	apiclient.AssertStatus(t, resp, body, http.StatusConflict, "synced_address_book")
 	if got := listBooks(t, f)[mirror]; got.Name != "Mirror" {
 		t.Fatalf("mirror changed: %+v", got)
+	}
+}
+
+func TestAddressBookColorsAndSyncedColorEditsHTTP(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserContactsFixture(t)
+	headers := apiclient.SameOriginHeaders(f.TI)
+
+	// The Workspace starts with one provisioned default Address Book taking preset 0 (#3b82f6).
+	initialBooks := listBooks(t, f)
+	if len(initialBooks) != 1 {
+		t.Fatalf("initial books = %+v, want 1", initialBooks)
+	}
+	for _, b := range initialBooks {
+		if b.Color != "#3b82f6" {
+			t.Fatalf("default book color = %q, want #3b82f6", b.Color)
+		}
+	}
+
+	// Creating 5 more Address Books without an explicit color takes the remaining 5
+	// Mail presets in order, and a 7th cycles back to #3b82f6.
+	wantSequence := []string{"#10b981", "#f59e0b", "#f43f5e", "#8b5cf6", "#06b6d4", "#3b82f6"}
+	var createdIDs []string
+	for i, want := range wantSequence {
+		resp, body := apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath, map[string]string{
+			"name": "Book " + string(rune('A'+i)),
+		}, f.AliceCookie, headers)
+		apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+		created := apiclient.Decode[listedBook](t, body)
+		if created.Color != want {
+			t.Fatalf("created book %d color = %q, want %q", i, created.Color, want)
+		}
+		createdIDs = append(createdIDs, created.ID)
+	}
+
+	// Explicit color on create is accepted and normalized to lowercase; invalid hex returns 422.
+	resp, body := apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath, map[string]string{
+		"name":  "Custom",
+		"color": "#ABCDEF",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+	customBook := apiclient.Decode[listedBook](t, body)
+	if customBook.Color != "#abcdef" {
+		t.Fatalf("custom color = %q, want #abcdef", customBook.Color)
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath, map[string]string{
+		"name":  "Bad Color",
+		"color": "blue",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+
+	// Local Address Book PATCH: color-only, name+color, invalid hex, and empty body.
+	localID := createdIDs[0]
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+localID, map[string]string{
+		"color": "#1234AB",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	if got := apiclient.Decode[listedBook](t, body); got.Color != "#1234ab" || got.Name != "Book A" {
+		t.Fatalf("local color-only patch = %+v, want color=#1234ab name=Book A", got)
+	}
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+localID, map[string]string{
+		"name":  "Book Alpha",
+		"color": "#654321",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	if got := apiclient.Decode[listedBook](t, body); got.Color != "#654321" || got.Name != "Book Alpha" {
+		t.Fatalf("local name+color patch = %+v, want color=#654321 name=Book Alpha", got)
+	}
+
+	for _, badBody := range []map[string]any{
+		{"color": "not-a-color"},
+		{"color": "#12345"},
+		{"color": "#gggggg"},
+		{"color": ""},
+		{},
+	} {
+		resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+localID, badBody, f.AliceCookie, headers)
+		apiclient.AssertStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+	}
+
+	// Synced Address Book PATCH: color-only succeeds (any valid #rrggbb) and records
+	// a workspace change, invalid hex fails with 422, and name edits (alone or
+	// alongside color) still fail with 409 synced_address_book without mutating color.
+	ws := f.Alice.WorkspaceID
+	const connID = "syc_00000000-0000-7000-8000-0000000000e2"
+	const syncedID = "abk_00000000-0000-7000-8000-0000000000e2"
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO sync_connections (id, workspace_id, kind, state) VALUES (?, ?, 'caldav', 'ready')`, []any{connID, ws}},
+		{`INSERT INTO address_books (id, workspace_id, name, slug, color, sync_connection_id) VALUES (?, ?, 'Synced Book', 'synced-book', '#3b82f6', ?)`, []any{syncedID, ws, connID}},
+	} {
+		if _, err := f.TI.DB.Writer().ExecContext(t.Context(), stmt.query, stmt.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+syncedID, map[string]string{
+		"color": "#F43F5E",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	if got := apiclient.Decode[listedBook](t, body); got.Color != "#f43f5e" || got.Name != "Synced Book" {
+		t.Fatalf("synced color-only patch = %+v, want color=#f43f5e name=Synced Book", got)
+	}
+
+	var changeCount int
+	if err := f.TI.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM workspace_changes WHERE workspace_id = ? AND pillar = 'contacts' AND resource_type = 'address_book' AND resource_id = ? AND op = 'upsert'`,
+		ws, syncedID,
+	).Scan(&changeCount); err != nil || changeCount != 1 {
+		t.Fatalf("synced color patch workspace_changes = (%d, %v), want 1", changeCount, err)
+	}
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+syncedID, map[string]string{
+		"color": "red",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusUnprocessableEntity, "")
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+syncedID, map[string]string{
+		"name": "Local Rename Attempt",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusConflict, "synced_address_book")
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+syncedID, map[string]string{
+		"name":  "Sneaky Rename",
+		"color": "#06b6d4",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusConflict, "synced_address_book")
+
+	if got := listBooks(t, f)[syncedID]; got.Name != "Synced Book" || got.Color != "#f43f5e" {
+		t.Fatalf("synced book mutated on 409: %+v", got)
 	}
 }
