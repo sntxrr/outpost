@@ -370,6 +370,10 @@ export interface RegisterDeviceWipeParticipantsOptions {
   readonly getQueryClient?: () => QueryClient | null | undefined;
   /** Stops live sync and Pending Changes engines before storage files are removed. */
   readonly stopEngines?: () => void | Promise<void>;
+  /** Unregisters scheduled OS background tasks (e.g. background queued-mail send) on sign-out/wipe. */
+  readonly unregisterBackgroundTasks?: () => void | Promise<void>;
+  /** Cancels all scheduled & presented local notifications (e.g. ~2h waiting-mail reminders) on sign-out/wipe. */
+  readonly cancelPendingNotifications?: () => void | Promise<void>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
@@ -401,6 +405,8 @@ export function registerDeviceWipeParticipants(
     getQueryPersistence,
     getQueryClient,
     stopEngines,
+    unregisterBackgroundTasks,
+    cancelPendingNotifications,
     appearanceCacheStore,
     sessionMetadataStore,
     userPhotoCacheStore,
@@ -415,6 +421,13 @@ export function registerDeviceWipeParticipants(
       if (stopEngines) {
         try {
           await stopEngines();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (unregisterBackgroundTasks) {
+        try {
+          await unregisterBackgroundTasks();
         } catch (error) {
           errors.push(error);
         }
@@ -514,6 +527,14 @@ export function registerDeviceWipeParticipants(
       if (userPhotoCacheStore) {
         try {
           await userPhotoCacheStore.clear();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (cancelPendingNotifications) {
+        try {
+          await cancelPendingNotifications();
         } catch (error) {
           errors.push(error);
         }
