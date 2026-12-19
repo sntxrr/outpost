@@ -905,6 +905,8 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		p = NewProblem(http.StatusBadRequest, "invalid_client", err.Error())
 	case errors.Is(err, auth.ErrOAuthRedirect):
 		p = NewProblem(http.StatusBadRequest, "invalid_redirect_uri", err.Error())
+	case errors.Is(err, auth.ErrOAuthScope):
+		p = NewProblem(http.StatusBadRequest, "invalid_scope", err.Error())
 	case errors.Is(err, authctx.ErrUnauthenticated):
 		p = NewProblem(http.StatusUnauthorized, "unauthenticated", err.Error())
 	case errors.Is(err, auth.ErrAdminRequired):
@@ -959,6 +961,8 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		p = NewProblem(http.StatusUnauthorized, "invalid_mfa_code", err.Error())
 	case errors.Is(err, auth.ErrInvalidMFAChallenge):
 		p = NewProblem(http.StatusUnauthorized, "invalid_mfa_challenge", err.Error())
+	case errors.Is(err, auth.ErrInvalidMobilePairingCode):
+		p = NewProblem(http.StatusUnauthorized, "invalid_pairing_code", err.Error())
 	case errors.Is(err, auth.ErrTOTPAlreadyEnabled):
 		p = NewProblem(http.StatusConflict, "totp_already_enabled", err.Error())
 	case errors.Is(err, auth.ErrTOTPNotEnabled):

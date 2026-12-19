@@ -298,3 +298,152 @@ func TestValidateDCRMetadataSyntax(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeOAuthScopesForClient(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		clientID string
+		purpose  string
+		raw      string
+		want     string
+		wantErr  bool
+	}{
+		{name: "mobile omitted defaults to workspace:read", clientID: ClientIDMobile, purpose: "api", raw: "", want: ScopeRead},
+		{name: "mobile allows read write offline_access", clientID: ClientIDMobile, purpose: "api", raw: "workspace:read workspace:write offline_access", want: "workspace:read workspace:write offline_access"},
+		{name: "mobile deduplicates allowed scopes", clientID: ClientIDMobile, purpose: "api", raw: "workspace:read offline_access workspace:read", want: "workspace:read offline_access"},
+		{name: "mobile rejects admin", clientID: ClientIDMobile, purpose: "api", raw: "workspace:read admin", wantErr: true},
+		{name: "mobile rejects dav", clientID: ClientIDMobile, purpose: "api", raw: "workspace:read dav", wantErr: true},
+		{name: "mobile rejects mcp", clientID: ClientIDMobile, purpose: "api", raw: "mcp", wantErr: true},
+		{name: "mobile rejects unknown", clientID: ClientIDMobile, purpose: "api", raw: "profile", wantErr: true},
+		{name: "mobile rejects empty token", clientID: ClientIDMobile, purpose: "api", raw: "workspace:read  workspace:write", wantErr: true},
+		{name: "desktop still allows admin and dav", clientID: ClientIDDesktop, purpose: "api", raw: "workspace:read workspace:write dav admin offline_access", want: "workspace:read workspace:write dav admin offline_access"},
+		{name: "desktop still rejects mcp", clientID: ClientIDDesktop, purpose: "api", raw: "mcp", wantErr: true},
+		{name: "mcp client enforces mcp scope", clientID: "https://claude.ai/oauth/client-metadata.json", purpose: "mcp", raw: "mcp offline_access", want: ScopeMCP},
+		{name: "mcp client rejects workspace:read", clientID: "https://claude.ai/oauth/client-metadata.json", purpose: "mcp", raw: "workspace:read", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := NormalizeOAuthScopesForClient(tc.clientID, tc.purpose, tc.raw)
+			if tc.wantErr {
+				if !errors.Is(err, ErrOAuthScope) {
+					t.Fatalf("NormalizeOAuthScopesForClient(%q, %q, %q) = (%q, %v), want ErrOAuthScope", tc.clientID, tc.purpose, tc.raw, got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeOAuthScopesForClient(%q, %q, %q) unexpected error: %v", tc.clientID, tc.purpose, tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeOAuthScopesForClient(%q, %q, %q) = %q, want %q", tc.clientID, tc.purpose, tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeOAuthDeviceMetadata(t *testing.T) {
+	t.Parallel()
+
+	t.Run("device_name strips controls format chars collapses spaces and bounds UTF-8 bytes", func(t *testing.T) {
+		t.Parallel()
+		if got := SanitizeOAuthDeviceName("  Maya\u2019s \x00iPhone\r\n 16  "); got != "Maya\u2019s iPhone 16" {
+			t.Fatalf("SanitizeOAuthDeviceName = %q", got)
+		}
+		if got := SanitizeOAuthDeviceName("iPhone\n16\tPro\u2028Max\u2029Mini"); got != "iPhone 16 Pro Max Mini" {
+			t.Fatalf("SanitizeOAuthDeviceName whitespace separators = %q, want %q", got, "iPhone 16 Pro Max Mini")
+		}
+		if got := SanitizeOAuthDeviceName("iPhone\u202E16\u2066\u200B\uFEFF"); got != "iPhone16" {
+			t.Fatalf("SanitizeOAuthDeviceName Cf stripping = %q, want %q", got, "iPhone16")
+		}
+		// Multi-byte UTF-8 truncation must not split a rune or exceed 128 bytes.
+		long := "é"
+		for len(long) < 200 {
+			long += "é"
+		}
+		got := SanitizeOAuthDeviceName(long)
+		if len(got) > 128 || len(got) < 126 {
+			t.Fatalf("SanitizeOAuthDeviceName bounded length = %d, want 126..128", len(got))
+		}
+		if got := SanitizeOAuthDeviceName("\xff\xfeinvalid"); got != "" {
+			t.Fatalf("SanitizeOAuthDeviceName invalid UTF-8 = %q, want empty", got)
+		}
+	})
+
+	t.Run("device_platform normalizes lowercase and rejects invalid chars", func(t *testing.T) {
+		t.Parallel()
+		if got := SanitizeOAuthDevicePlatform("  iOS\r\n "); got != "ios" {
+			t.Fatalf("SanitizeOAuthDevicePlatform(iOS) = %q, want ios", got)
+		}
+		if got := SanitizeOAuthDevicePlatform("Android_15-beta"); got != "android_15-beta" {
+			t.Fatalf("SanitizeOAuthDevicePlatform(Android) = %q", got)
+		}
+		if got := SanitizeOAuthDevicePlatform("ios; DROP TABLE users"); got != "" {
+			t.Fatalf("SanitizeOAuthDevicePlatform(injection) = %q, want empty", got)
+		}
+		long := "abcdefghijklmnopqrstuvwxyz0123456789extra"
+		if got := SanitizeOAuthDevicePlatform(long); len(got) != 32 {
+			t.Fatalf("SanitizeOAuthDevicePlatform bounded length = %d, want 32", len(got))
+		}
+	})
+
+	t.Run("app_version strips controls and bounds length", func(t *testing.T) {
+		t.Parallel()
+		if got := SanitizeOAuthAppVersion(" 0.3.0-dev.1+42\n "); got != "0.3.0-dev.1+42" {
+			t.Fatalf("SanitizeOAuthAppVersion = %q", got)
+		}
+		long := ""
+		for len(long) < 100 {
+			long += "1.2.3."
+		}
+		if got := SanitizeOAuthAppVersion(long); len(got) != 64 {
+			t.Fatalf("SanitizeOAuthAppVersion bounded length = %d, want 64", len(got))
+		}
+	})
+}
+
+func TestValidOAuthAttemptID(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "uuid", raw: "550e8400-e29b-41d4-a716-446655440000", want: true},
+		{name: "prefixed ulid-style", raw: "att_01950000-0000-7000-8000-000000000001", want: true},
+		{name: "colon and dot", raw: "retry:v1.abc_DEF-123", want: true},
+		{name: "max 128 bytes", raw: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", want: true},
+		{name: "empty rejected", raw: "", want: false},
+		{name: "too long 129 bytes", raw: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx", want: false},
+		{name: "whitespace rejected", raw: "attempt 1", want: false},
+		{name: "newline rejected", raw: "attempt\n1", want: false},
+		{name: "control char rejected", raw: "attempt\x001", want: false},
+		{name: "non-ascii rejected", raw: "attempt-é", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := validOAuthAttemptID(tc.raw); got != tc.want {
+				t.Fatalf("validOAuthAttemptID(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryGraceForClient(t *testing.T) {
+	t.Parallel()
+
+	if got := retryGraceForClient(ClientIDMobile); got != 72*time.Hour {
+		t.Fatalf("retryGraceForClient(mobile) = %v, want 72h", got)
+	}
+	if got := retryGraceForClient(ClientIDDesktop); got != 20*time.Second {
+		t.Fatalf("retryGraceForClient(desktop) = %v, want 20s", got)
+	}
+	if got := retryGraceForClient("https://claude.ai/oauth/client-metadata.json"); got != 20*time.Second {
+		t.Fatalf("retryGraceForClient(mcp) = %v, want 20s", got)
+	}
+}

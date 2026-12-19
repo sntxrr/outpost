@@ -82,6 +82,9 @@ type Dependencies struct {
 	MCPMetrics      *mcp.Metrics
 	StaticFS        fs.FS
 	ProviderNetwork outbound.Network
+	// MobileProtocol supplies the active mobile protocol revision policy
+	// (current, minimum accepted, warn-below). Nil uses version.DefaultMobileProtocolPolicy.
+	MobileProtocol func() version.MobileProtocolPolicy
 }
 
 // Router wraps the root chi HTTP handler, the Huma OpenAPI 3.1 API instance,
@@ -178,6 +181,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		return nil
 	}))
 	root.Use(httpsRequestContextMiddleware(deps.Config))
+	root.Use(mobileProtocolContextMiddleware(deps.MobileProtocol))
 	root.Use(HSTSMiddleware(deps.Config))
 	root.Use(recoverMiddleware(deps.Logger))
 	root.Use(dav.Middleware(deps.DAV))
@@ -222,7 +226,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 
 	humaCfg := huma.DefaultConfig("Outpost API", version.ServerVersion)
 	humaCfg.OpenAPI.OpenAPI = "3.1.0"
-	humaCfg.OpenAPI.Info.Description = "Outpost personal workspace and productivity suite HTTP API."
+	humaCfg.OpenAPI.Info.Description = "Outpost personal workspace and productivity suite HTTP API. Mobile clients send X-Outpost-Mobile-Protocol (integer revision); requests below min_mobile_protocol_revision are refused before token validation with HTTP 426 Upgrade Required and RFC 9457 code app_too_old (carrying min_mobile_protocol_revision)."
 	// Disable Huma's default SchemaLinkTransformer hook so responses omit bogus
 	// $schema links when schemas are disabled and custom MarshalJSON (RFC 9457
 	// Problem Details extensions such as pruned_before_seq / current_etag) is preserved.
@@ -254,6 +258,8 @@ func NewRouter(deps Dependencies) (*Router, error) {
 
 	registerOAuthRoutes(root, authedAPI, deps)
 	registerAuthRoutes(api, authedAPI, stepUpAPI, deps)
+	registerDevicesRoutes(authedAPI, deps)
+	registerMobilePairingRoutes(api, stepUpAPI, deps)
 	registerPreferences(authedAPI, deps)
 	registerNotifications(authedAPI, deps)
 	registerProfile(authedAPI, deps)

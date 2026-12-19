@@ -88,11 +88,12 @@ func (f WorkspaceFixture) CreateUser(t testing.TB, username string) auth.User {
 
 // OAuthTokens decodes the JSON body returned by /api/v1/oauth/token.
 type OAuthTokens struct {
-	Access  string `json:"access_token"`
-	Refresh string `json:"refresh_token"`
-	Type    string `json:"token_type"`
-	Expires int    `json:"expires_in"`
-	Error   string `json:"error"`
+	Access   string `json:"access_token"`
+	Refresh  string `json:"refresh_token"`
+	Type     string `json:"token_type"`
+	Expires  int    `json:"expires_in"`
+	FamilyID string `json:"family_id"`
+	Error    string `json:"error"`
 }
 
 // OAuthCode runs the PKCE authorization code approval flow for session and

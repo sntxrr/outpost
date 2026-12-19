@@ -44,6 +44,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/syncconn"
 	"github.com/tumbleweedlabs/outpost/internal/system"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
+	"github.com/tumbleweedlabs/outpost/internal/version"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
 
@@ -91,6 +92,7 @@ type Options struct {
 	S3HTTPClient     *http.Client
 	Argon2Params     *Argon2Params
 	LoginRateLimit   auth.RateLimitConfig
+	OAuthPushRelay   auth.OAuthPushRelayHook
 	ShareRateLimit   shares.RateLimitConfig
 	SkipEnvBootstrap bool
 	Authenticator    authctx.Authenticator
@@ -116,6 +118,9 @@ type Options struct {
 	OnEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
 	ModelDownloadClient          *http.Client
 	ModelCatalogOverride         []embeddings.CatalogModel
+	// MobileProtocol overrides the compiled-in mobile protocol revision policy
+	// (primarily for tests). Nil uses version.DefaultMobileProtocolPolicy.
+	MobileProtocol func() version.MobileProtocolPolicy
 }
 
 type authHolder struct {
@@ -272,6 +277,7 @@ func New(opts Options) (*Instance, error) {
 		MCPMetrics:      mcpMetrics,
 		StaticFS:        opts.StaticFS,
 		ProviderNetwork: opts.ProviderNetwork,
+		MobileProtocol:  opts.MobileProtocol,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init http router: %w", err)

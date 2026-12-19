@@ -1,0 +1,773 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+import * as WebBrowser from 'expo-web-browser';
+import {
+  AlertTriangle,
+  ExternalLink,
+  Globe,
+  LogOut,
+  RefreshCw,
+  Shield,
+  Smartphone,
+} from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  ActivityIndicator,
+  Linking,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+
+import {
+  useOptionalCoreRuntime,
+  useOptionalMobileRuntime,
+  type AuthSessionProvider,
+  type MobileUserProfile,
+} from '@/core';
+import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
+import { useTheme } from '@/theme';
+
+import {
+  buildWebSecuritySettingsUrl,
+  fetchSignedInDevices,
+  formatDeviceKind,
+  formatDeviceLocation,
+  formatDeviceName,
+  formatDevicePlatform,
+  isCurrentDevice,
+  revokeSignedInDevice,
+  sortDevicesWithCurrentFirst,
+  type SignedInDevice,
+} from './security-service';
+
+export interface SecurityScreenProps {
+  readonly authSession?: AuthSessionProvider;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly userProfile?: MobileUserProfile | null;
+  /** Optional explicit pending changes count override for tests (defaults to live `queueEngine`). */
+  readonly pendingChangesCount?: number;
+  /** Injectable browser opener for tests (defaults to `expo-web-browser` with `Linking` fallback). */
+  readonly openWebBrowser?: (url: string) => Promise<void>;
+}
+
+async function defaultOpenWebBrowser(url: string): Promise<void> {
+  try {
+    await WebBrowser.openBrowserAsync(url);
+  } catch {
+    await Linking.openURL(url);
+  }
+}
+
+function formatTimestamp(iso: string | null | undefined): string {
+  if (!iso) {
+    return 'Unknown';
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  return date.toLocaleString();
+}
+
+/**
+ * User Settings -> Security screen (#1047, ADR-0002):
+ * - Sign-in status (Instance URL, signed-in account, current session family).
+ * - Unified `GET /api/v1/me/devices` list marking this device via `family_id`.
+ * - Remote sign-out (`DELETE /api/v1/me/devices/{id}`) for other browsers/phones.
+ * - Local Sign out (works offline / expired access token, calls best-effort revoke + full wipe).
+ * - System-browser handoff to web Security settings for Step-up actions.
+ */
+export function SecurityScreen({
+  authSession: explicitAuthSession,
+  apiClient: explicitApiClient,
+  userProfile: explicitUserProfile,
+  pendingChangesCount: explicitPendingChangesCount,
+  openWebBrowser = defaultOpenWebBrowser,
+}: SecurityScreenProps) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const { theme } = useTheme();
+  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+
+  const queueEngine = mobileRuntime?.queueEngine ?? null;
+  const subscribeQueue = useCallback(
+    (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
+    [queueEngine],
+  );
+  const getQueueTotal = useCallback(
+    () => (queueEngine ? queueEngine.getSnapshot().counts.total : 0),
+    [queueEngine],
+  );
+  const livePendingChangesCount = useSyncExternalStore(
+    subscribeQueue,
+    getQueueTotal,
+    getQueueTotal,
+  );
+  const pendingChangesCount = explicitPendingChangesCount ?? livePendingChangesCount;
+
+  const authSession = explicitAuthSession ?? coreRuntime?.authSession;
+  const apiClient = explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const userProfile =
+    explicitUserProfile !== undefined ? explicitUserProfile : (mobileRuntime?.userProfile ?? null);
+
+  const sessionState = authSession?.state;
+  const instanceUrl =
+    sessionState?.status === 'signed_in' || sessionState?.status === 'app_too_old'
+      ? sessionState.instanceUrl
+      : null;
+  const currentFamilyId = sessionState?.status === 'signed_in' ? sessionState.familyId : null;
+  const isAdmin =
+    userProfile?.isAdmin ?? (sessionState?.status === 'signed_in' ? sessionState.isAdmin : false);
+
+  const [devices, setDevices] = useState<readonly SignedInDevice[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [confirmingSignOut, setConfirmingSignOut] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+
+  const loadDevices = useCallback(
+    async (options?: { readonly append?: boolean; readonly cursor?: string }) => {
+      if (!apiClient) {
+        setDevices([]);
+        setHasMore(false);
+        setNextCursor(null);
+        setDevicesError(null);
+        return;
+      }
+      const append = options?.append === true;
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoadingDevices(true);
+      }
+      setDevicesError(null);
+
+      const res = await fetchSignedInDevices(apiClient, {
+        cursor: options?.cursor,
+      });
+
+      if (res.status === 'ok') {
+        setDevices((prev) => (append ? [...prev, ...res.items] : [...res.items]));
+        setHasMore(res.hasMore);
+        setNextCursor(res.nextCursor);
+      } else {
+        setDevicesError(res.message ?? 'Could not load signed-in devices.');
+      }
+
+      setLoadingDevices(false);
+      setLoadingMore(false);
+    },
+    [apiClient],
+  );
+
+  useEffect(() => {
+    if (!apiClient) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchSignedInDevices(apiClient, { signal: controller.signal }).then((res) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (res.status === 'ok') {
+        setDevices([...res.items]);
+        setHasMore(res.hasMore);
+        setNextCursor(res.nextCursor);
+        setDevicesError(null);
+      } else {
+        setDevicesError(res.message ?? 'Could not load signed-in devices.');
+      }
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [apiClient]);
+
+  const sortedDevices = useMemo(
+    () => sortDevicesWithCurrentFirst(devices, currentFamilyId),
+    [devices, currentFamilyId],
+  );
+
+  const handleRevokeDevice = useCallback(
+    async (deviceId: string) => {
+      if (!apiClient || revokingId) {
+        return;
+      }
+      setRevokingId(deviceId);
+      setActionMessage(null);
+      const res = await revokeSignedInDevice(apiClient, deviceId);
+      setRevokingId(null);
+
+      if (res.status === 'ok') {
+        setDevices((prev) => prev.filter((item) => item.id !== deviceId));
+        setActionMessage('Device signed out.');
+      } else {
+        setActionMessage(res.message ?? 'Could not sign out that device.');
+      }
+    },
+    [apiClient, revokingId],
+  );
+
+  const handleConfirmSignOut = useCallback(async () => {
+    if (!authSession || signingOut) {
+      return;
+    }
+    setSigningOut(true);
+    setConfirmingSignOut(false);
+    setActionMessage(null);
+    try {
+      await authSession.signOut();
+    } catch (error) {
+      setActionMessage(
+        error instanceof Error ? error.message : 'Sign-out encountered an error.',
+      );
+    } finally {
+      setSigningOut(false);
+    }
+  }, [authSession, signingOut]);
+
+  const webSecurityUrl = buildWebSecuritySettingsUrl(instanceUrl);
+
+  const handleOpenWebSecurity = useCallback(async () => {
+    if (!webSecurityUrl) {
+      return;
+    }
+    setActionMessage(null);
+    try {
+      await openWebBrowser(webSecurityUrl);
+    } catch {
+      setActionMessage('Could not open the system browser.');
+    }
+  }, [openWebBrowser, webSecurityUrl]);
+
+  return (
+    <WorkSurface testID="security-screen">
+      <ScrollView
+        contentContainerStyle={{
+          paddingTop: spacing.sm,
+          paddingBottom: spacing.xxxl,
+        }}
+        showsVerticalScrollIndicator={false}
+      >
+        <SurfaceSection
+          title="Sign-in status"
+          description="Your active mobile sign-in on this device."
+          grouped
+        >
+          <SurfaceCard testID="security-status-card" isLast>
+            <View style={{ gap: spacing.sm }}>
+              <View style={styles.statusHeader}>
+                <Shield size={18} color={colors.accentText} strokeWidth={1.9} />
+                <View style={styles.statusCopy}>
+                  <View style={styles.nameRow}>
+                    <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
+                      {userProfile?.displayName || userProfile?.email || 'Signed in'}
+                    </Text>
+                    {isAdmin ? (
+                      <View
+                        style={[
+                          styles.badge,
+                          {
+                            borderRadius: radii.xs,
+                            backgroundColor: colors.badgeBg,
+                          },
+                        ]}
+                      >
+                        <Text style={[typography.micro, { color: colors.badgeText }]}>Admin</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  {userProfile?.email ? (
+                    <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                      {userProfile.email}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+
+              <View style={[styles.metaRow, { borderTopColor: colors.borderHairline }]}>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Instance</Text>
+                <Text
+                  testID="security-instance-url"
+                  numberOfLines={1}
+                  style={[typography.monoSmall, styles.metaValue, { color: colors.textPrimary }]}
+                >
+                  {instanceUrl ?? 'Not connected'}
+                </Text>
+              </View>
+
+              {currentFamilyId ? (
+                <View style={[styles.metaRow, { borderTopColor: colors.borderHairline }]}>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>Device ID</Text>
+                  <Text
+                    testID="security-family-id"
+                    numberOfLines={1}
+                    style={[typography.monoSmall, styles.metaValue, { color: colors.textSecondary }]}
+                  >
+                    {currentFamilyId}
+                  </Text>
+                </View>
+              ) : null}
+
+              {!confirmingSignOut ? (
+                <Pressable
+                  testID="security-sign-out-button"
+                  onPress={() => setConfirmingSignOut(true)}
+                  disabled={!authSession || signingOut}
+                  accessibilityRole="button"
+                  accessibilityLabel="Sign out of this device"
+                  style={({ pressed }) => [
+                    styles.dangerButton,
+                    {
+                      borderColor: colors.statusErr,
+                      backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                      opacity: !authSession || signingOut ? 0.55 : 1,
+                    },
+                  ]}
+                >
+                  {signingOut ? (
+                    <ActivityIndicator size="small" color={colors.statusErr} />
+                  ) : (
+                    <LogOut size={15} color={colors.statusErr} strokeWidth={2} />
+                  )}
+                  <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
+                    {signingOut ? 'Signing out…' : 'Sign out of this device'}
+                  </Text>
+                </Pressable>
+              ) : (
+                <View
+                  testID="security-sign-out-confirm-card"
+                  style={[
+                    styles.confirmCard,
+                    {
+                      borderColor: pendingChangesCount > 0 ? colors.statusWarn : colors.statusErr,
+                      backgroundColor: colors.bgSubtle,
+                      padding: spacing.md,
+                      gap: spacing.sm,
+                    },
+                  ]}
+                >
+                  <View style={styles.confirmTitleRow}>
+                    <AlertTriangle
+                      size={16}
+                      color={pendingChangesCount > 0 ? colors.statusWarn : colors.statusErr}
+                      strokeWidth={2}
+                    />
+                    <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
+                      Confirm sign out
+                    </Text>
+                  </View>
+                  {pendingChangesCount > 0 ? (
+                    <Text
+                      testID="security-sign-out-pending-warning"
+                      style={[typography.secondary, { color: colors.statusWarn }]}
+                    >
+                      {`You have ${pendingChangesCount} ${pendingChangesCount === 1 ? 'change' : 'changes'} waiting to send. Signing out will permanently delete ${pendingChangesCount === 1 ? 'it' : 'them'} along with all local databases and cached files on this device.`}
+                    </Text>
+                  ) : (
+                    <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                      Signing out removes all local databases, cached files, and saved credentials
+                      from this device.
+                    </Text>
+                  )}
+                  <View style={styles.confirmActions}>
+                    <Pressable
+                      testID="security-sign-out-cancel"
+                      onPress={() => setConfirmingSignOut(false)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancel sign out"
+                      style={({ pressed }) => [
+                        styles.confirmActionButton,
+                        {
+                          borderColor: colors.borderStrong,
+                          backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                        Cancel
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      testID="security-sign-out-confirm"
+                      onPress={() => void handleConfirmSignOut()}
+                      disabled={signingOut}
+                      accessibilityRole="button"
+                      accessibilityLabel="Confirm sign out and wipe device"
+                      style={({ pressed }) => [
+                        styles.confirmActionButton,
+                        {
+                          borderColor: colors.statusErr,
+                          backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
+                        Sign out &amp; wipe
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Signs out even while offline and wipes local databases, cached files, and saved
+                credentials from this device.
+              </Text>
+            </View>
+          </SurfaceCard>
+        </SurfaceSection>
+
+        <SurfaceSection
+          title="Signed-in devices"
+          description="Browsers and mobile apps signed in to your Outpost account."
+          grouped
+        >
+          <View
+            style={[
+              styles.sectionToolbar,
+              {
+                paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                paddingVertical: spacing.xs,
+                borderBottomColor: colors.borderHairline,
+              },
+            ]}
+          >
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              {sortedDevices.length === 1
+                ? '1 active device'
+                : `${sortedDevices.length} active devices`}
+            </Text>
+            <Pressable
+              testID="security-refresh-devices"
+              onPress={() => void loadDevices()}
+              disabled={loadingDevices || !apiClient}
+              accessibilityRole="button"
+              accessibilityLabel="Refresh signed-in devices"
+              style={({ pressed }) => [
+                styles.inlineButton,
+                {
+                  borderColor: colors.borderHairline,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                },
+              ]}
+            >
+              <RefreshCw size={13} color={colors.accentText} strokeWidth={2} />
+              <Text style={[typography.caption, { color: colors.accentText }]}>Refresh</Text>
+            </Pressable>
+          </View>
+
+          {actionMessage ? (
+            <View
+              testID="security-action-message"
+              style={[
+                styles.noticeBar,
+                {
+                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                  paddingVertical: spacing.sm,
+                  backgroundColor: colors.bgSubtle,
+                  borderBottomColor: colors.borderHairline,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {actionMessage}
+              </Text>
+            </View>
+          ) : null}
+
+          {loadingDevices && sortedDevices.length === 0 ? (
+            <SurfaceCard testID="security-devices-loading" isLast>
+              <View style={styles.loadingRow}>
+                <ActivityIndicator size="small" color={colors.accentText} />
+                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                  Loading signed-in devices…
+                </Text>
+              </View>
+            </SurfaceCard>
+          ) : devicesError ? (
+            <SurfaceCard testID="security-devices-error" isLast>
+              <Text style={[typography.secondary, { color: colors.statusErr }]}>
+                {devicesError}
+              </Text>
+            </SurfaceCard>
+          ) : sortedDevices.length === 0 ? (
+            <SurfaceCard testID="security-devices-empty" isLast>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                {apiClient
+                  ? 'No signed-in devices found.'
+                  : 'Sign in to an Outpost Instance to view signed-in devices.'}
+              </Text>
+            </SurfaceCard>
+          ) : (
+            <>
+              {sortedDevices.map((device, index) => {
+                const current = isCurrentDevice(device, currentFamilyId);
+                const isLast = index === sortedDevices.length - 1 && !hasMore;
+                const Icon = device.kind === 'mobile' ? Smartphone : Globe;
+                const platform = formatDevicePlatform(device.platform);
+                const location = formatDeviceLocation(device.client_ip);
+                const subtitleParts = [
+                  formatDeviceKind(device.kind),
+                  platform || null,
+                  device.app_version ? `v${device.app_version}` : null,
+                  location || null,
+                ].filter(Boolean);
+
+                return (
+                  <SurfaceCard
+                    key={device.id}
+                    testID={`security-device-${device.id}`}
+                    isLast={isLast}
+                  >
+                    <View style={styles.deviceRow}>
+                      <Icon
+                        size={17}
+                        color={current ? colors.accentText : colors.textSecondary}
+                        strokeWidth={1.85}
+                        style={styles.deviceIcon}
+                      />
+                      <View style={styles.deviceCopy}>
+                        <View style={styles.nameRow}>
+                          <Text
+                            numberOfLines={1}
+                            style={[typography.bodyMedium, { color: colors.textPrimary }]}
+                          >
+                            {formatDeviceName(device)}
+                          </Text>
+                          {current ? (
+                            <View
+                              testID={`security-device-current-badge-${device.id}`}
+                              style={[
+                                styles.badge,
+                                {
+                                  borderRadius: radii.xs,
+                                  backgroundColor: colors.selectionBg,
+                                  borderWidth: 1,
+                                  borderColor: colors.selectionBorder,
+                                },
+                              ]}
+                            >
+                              <Text style={[typography.micro, { color: colors.accentText }]}>
+                                This device
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                          {subtitleParts.join(' · ')}
+                        </Text>
+                        <Text style={[typography.micro, { color: colors.textMuted }]}>
+                          {`Last active: ${formatTimestamp(device.last_seen_at)}`}
+                        </Text>
+                      </View>
+
+                      {!current ? (
+                        <Pressable
+                          testID={`security-device-revoke-${device.id}`}
+                          onPress={() => void handleRevokeDevice(device.id)}
+                          disabled={revokingId === device.id}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Sign out ${formatDeviceName(device)}`}
+                          style={({ pressed }) => [
+                            styles.inlineButton,
+                            {
+                              borderColor: colors.borderHairline,
+                              backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                              opacity: revokingId === device.id ? 0.55 : 1,
+                            },
+                          ]}
+                        >
+                          <Text style={[typography.caption, { color: colors.statusErr }]}>
+                            {revokingId === device.id ? 'Signing out…' : 'Sign out'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </SurfaceCard>
+                );
+              })}
+
+              {hasMore && nextCursor ? (
+                <SurfaceCard isLast>
+                  <Pressable
+                    testID="security-load-more-devices"
+                    onPress={() => void loadDevices({ append: true, cursor: nextCursor })}
+                    disabled={loadingMore}
+                    accessibilityRole="button"
+                    accessibilityLabel="Load more devices"
+                    style={({ pressed }) => [
+                      styles.secondaryButton,
+                      {
+                        borderColor: colors.borderHairline,
+                        backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
+                      {loadingMore ? 'Loading…' : 'Load more devices'}
+                    </Text>
+                  </Pressable>
+                </SurfaceCard>
+              ) : null}
+            </>
+          )}
+        </SurfaceSection>
+
+        <SurfaceSection
+          title="Password, 2FA & connected accounts"
+          description="Changes that require Step-up Re-authentication open in your Instance's web Security settings."
+          grouped
+        >
+          <SurfaceCard isLast>
+            <View style={{ gap: spacing.sm }}>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                Manage your password, two-factor authentication, OIDC sign-in, DAV App Passwords,
+                Mobile Pairing QR codes, and MCP connections in the system browser.
+              </Text>
+              <Pressable
+                testID="security-open-web-settings"
+                onPress={() => void handleOpenWebSecurity()}
+                disabled={!webSecurityUrl}
+                accessibilityRole="button"
+                accessibilityLabel="Open web Security settings"
+                style={({ pressed }) => [
+                  styles.secondaryButton,
+                  {
+                    borderColor: colors.borderStrong,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    opacity: webSecurityUrl ? 1 : 0.5,
+                  },
+                ]}
+              >
+                <ExternalLink size={15} color={colors.accentText} strokeWidth={2} />
+                <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
+                  Manage security on the web
+                </Text>
+              </Pressable>
+            </View>
+          </SurfaceCard>
+        </SurfaceSection>
+      </ScrollView>
+    </WorkSurface>
+  );
+}
+
+const styles = StyleSheet.create({
+  statusHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  statusCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  badge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingTop: 8,
+    borderTopWidth: 1,
+  },
+  metaValue: {
+    flex: 1,
+    textAlign: 'right',
+  },
+  sectionToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: 1,
+  },
+  noticeBar: {
+    borderBottomWidth: 1,
+  },
+  loadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  deviceRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  deviceIcon: {
+    marginTop: 2,
+    flexShrink: 0,
+  },
+  deviceCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  inlineButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    minHeight: 32,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  dangerButton: {
+    marginTop: 4,
+    minHeight: 42,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+  },
+  secondaryButton: {
+    minHeight: 42,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+  },
+  confirmCard: {
+    marginTop: 4,
+    borderWidth: 1,
+  },
+  confirmTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  confirmActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  confirmActionButton: {
+    flex: 1,
+    minHeight: 40,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+});

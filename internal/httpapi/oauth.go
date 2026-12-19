@@ -46,6 +46,23 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
+		// Enforce mobile protocol revision BEFORE session auth or approval
+		// creation so an outdated mobile app is refused without creating
+		// consent rows or forcing a sign-in round-trip. When redirect_uri is a
+		// verified registered outpost-mobile callback URI, redirect the OAuth
+		// error back to the app so system-browser flows (ASWebAuthenticationSession /
+		// Custom Tabs) close cleanly and show the native update screen; otherwise
+		// fall back to direct JSON to avoid open redirects.
+		if clientID == auth.ClientIDMobile {
+			if res := CheckMobileProtocolRevision(r, query[ParamMobileProtocolRevision], true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				if svc.CheckOAuthRedirect(r.Context(), auth.ClientIDMobile, redirect) == nil {
+					redirectMobileProtocolOAuthError(w, r, canonicalPublicURL(deps.Config()), redirect, query.Get("state"), res)
+					return
+				}
+				writeMobileProtocolOAuthError(w, res)
+				return
+			}
+		}
 
 		// Require an authenticated browser session BEFORE performing any
 		// client resolution or outbound CIMD metadata fetch.
@@ -92,7 +109,7 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			oauthRedirect(w, r, issuer, redirect, state, "error", "invalid_request")
 			return
 		}
-		scopes, err := auth.NormalizeOAuthScopesForPurpose(client.Purpose, query.Get("scope"))
+		scopes, err := auth.NormalizeOAuthScopesForClient(client.ID, client.Purpose, query.Get("scope"))
 		if err != nil {
 			oauthRedirect(w, r, issuer, redirect, state, "error", "invalid_scope")
 			return
@@ -113,6 +130,9 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			Resource:         resource,
 			CIMDMetadataJSON: resolved.CIMDMetadataJSON,
 			DisplayName:      client.ClientName,
+			DeviceName:       query.Get("device_name"),
+			DevicePlatform:   query.Get("device_platform"),
+			AppVersion:       query.Get("app_version"),
 		})
 		if err != nil {
 			oauthRedirect(w, r, issuer, redirect, state, "error", "server_error")
@@ -121,20 +141,26 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 		http.Redirect(w, r, "/oauth/consent?"+url.Values{"approval": {approval}}.Encode(), http.StatusFound)
 	})
 
-	root.Post(auth.OAuthTokenPath, oauthFormHandler(deps, true, true, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
+	root.Post(auth.OAuthTokenPath, oauthFormHandler(deps, true, true, true, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
 		clientID := form.Get("client_id")
 		resource := form.Get("resource")
+		clientIP := ClientInfoFromContext(ctx).IP
+		meta := auth.OAuthDeviceMetadata{
+			DeviceName:     form.Get("device_name"),
+			DevicePlatform: form.Get("device_platform"),
+			AppVersion:     form.Get("app_version"),
+		}
 		switch form.Get("grant_type") {
 		case "authorization_code":
 			if form.Get("code") == "" || form.Get("redirect_uri") == "" || form.Get("code_verifier") == "" {
 				return nil, oauthRequestError("invalid_request")
 			}
-			return svc.ExchangeOAuthCode(ctx, clientID, form.Get("redirect_uri"), form.Get("code"), form.Get("code_verifier"), resource)
+			return svc.ExchangeOAuthCode(ctx, clientID, form.Get("redirect_uri"), form.Get("code"), form.Get("code_verifier"), resource, meta, clientIP)
 		case "refresh_token":
 			if form.Get("refresh_token") == "" {
 				return nil, oauthRequestError("invalid_request")
 			}
-			return svc.RefreshOAuth(ctx, clientID, form.Get("refresh_token"), form.Get("scope"), resource)
+			return svc.RefreshOAuth(ctx, clientID, form.Get("refresh_token"), form.Get("scope"), resource, form.Get("attempt_id"), meta, clientIP)
 		case "":
 			return nil, oauthRequestError("invalid_request")
 		default:
@@ -142,11 +168,11 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 		}
 	}))
 
-	root.Post(auth.OAuthRevokePath, oauthFormHandler(deps, false, false, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
+	root.Post(auth.OAuthRevokePath, oauthFormHandler(deps, false, false, false, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
 		if form.Get("token") == "" {
 			return nil, oauthRequestError("invalid_request")
 		}
-		return nil, svc.RevokeOAuthToken(ctx, form.Get("client_id"), form.Get("token"))
+		return nil, svc.RevokeOAuthToken(ctx, form.Get("client_id"), form.Get("token"), ClientInfoFromContext(ctx).IP)
 	}))
 
 	root.Post(auth.OAuthRegisterPath, func(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +258,7 @@ type oauthRequestError string
 
 func (e oauthRequestError) Error() string { return string(e) }
 
-func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS bool, handle func(context.Context, *auth.Service, url.Values) (any, error)) http.HandlerFunc {
+func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS, enforceMobileProtocol bool, handle func(context.Context, *auth.Service, url.Values) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authFlowNoStore(w)
 		if !enforceOAuthHTTPS(w, r, deps.Config) {
@@ -285,6 +311,15 @@ func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS 
 			writeOAuthErrorDescription(w, http.StatusForbidden, "invalid_request", "HTTPS is required for MCP OAuth token requests")
 			return
 		}
+		// Check mobile protocol revision strictly BEFORE code exchange or
+		// refresh-token validation so app_too_old refuses without consuming
+		// auth codes or revoking the token family.
+		if enforceMobileProtocol && client.ID == auth.ClientIDMobile {
+			if res := CheckMobileProtocolRevision(r, form[ParamMobileProtocolRevision], true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				writeMobileProtocolOAuthError(w, res)
+				return
+			}
+		}
 		body, err := handle(r.Context(), svc, form)
 		if err != nil {
 			if rateLimitAuthFailures && (errors.Is(err, auth.ErrOAuthGrant) || errors.Is(err, auth.ErrOAuthClient)) {
@@ -327,7 +362,7 @@ func oauthError(err error) (int, string) {
 		return http.StatusBadRequest, requestErr.Error()
 	case errors.Is(err, auth.ErrOAuthClient):
 		return http.StatusBadRequest, "invalid_client"
-	case errors.Is(err, auth.ErrOAuthRedirect):
+	case errors.Is(err, auth.ErrOAuthRedirect), errors.Is(err, auth.ErrOAuthRequest):
 		return http.StatusBadRequest, "invalid_request"
 	case errors.Is(err, auth.ErrOAuthScope):
 		return http.StatusBadRequest, "invalid_scope"

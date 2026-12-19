@@ -1,0 +1,571 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { QueryClient } from '@tanstack/react-query';
+
+import type {
+  AuthCredentialRecord,
+  RegisterTerminalWipeOptions,
+  TerminalWipeCallback,
+  TerminalWipeCoordinator,
+  TerminalWipeEvent,
+  TerminalWipeStage,
+} from '../core/contracts';
+import {
+  attachQueryCachePersistence,
+  openMobileStorage,
+  type StorageRootPaths,
+} from '../storage';
+import {
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+  createNodeTextFileStore,
+} from '../storage/node-sqlite-adapter';
+import { createMemoryAuthStoreBridge } from './index';
+import { createAuthSignOutController } from './signout';
+import { createAuthStore } from './store';
+import {
+  createFileWipeInProgressMarkerStore,
+  createMemoryTextFileStore,
+  createPreFirstPaintAppearanceStore,
+  createSessionMetadataStore,
+  registerDeviceWipeParticipants,
+  runStartupWipeRecovery,
+} from './wipe';
+
+const STAGE_ORDER: Readonly<Record<TerminalWipeStage, number>> = {
+  credentials: 0,
+  storage: 1,
+  cache: 2,
+  cleanup: 3,
+};
+
+function createTestWipeCoordinator(): TerminalWipeCoordinator {
+  const participants = new Map<
+    string,
+    { callback: TerminalWipeCallback; stage: TerminalWipeStage; order: number }
+  >();
+  let seq = 0;
+
+  return {
+    registerParticipant(
+      id: string,
+      callback: TerminalWipeCallback,
+      options?: RegisterTerminalWipeOptions,
+    ) {
+      const stage: TerminalWipeStage = options?.stage ?? 'storage';
+      participants.set(id, { callback, stage, order: seq++ });
+      return () => {
+        if (participants.get(id)?.callback === callback) {
+          participants.delete(id);
+        }
+      };
+    },
+    async triggerWipe(event: TerminalWipeEvent): Promise<void> {
+      const ordered = [...participants.values()].sort(
+        (a, b) => STAGE_ORDER[a.stage] - STAGE_ORDER[b.stage] || a.order - b.order,
+      );
+      const errors: unknown[] = [];
+      for (const participant of ordered) {
+        try {
+          await participant.callback(event);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'Multiple wipe participant errors');
+      }
+    },
+  };
+}
+
+function makeRecord(overrides: Partial<AuthCredentialRecord> = {}): AuthCredentialRecord {
+  return {
+    instanceUrl: 'https://outpost.example.test',
+    clientId: 'outpost-mobile',
+    familyId: 'oaf_wipe_test_1',
+    refreshToken: 'ref_secret_1',
+    accessToken: 'acc_secret_1',
+    accessExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    pendingAttemptId: null,
+    ...overrides,
+  };
+}
+
+async function createTempRoots(): Promise<{
+  readonly dir: string;
+  readonly roots: StorageRootPaths;
+  readonly cleanup: () => Promise<void>;
+}> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'outpost-wipe-test-'));
+  const roots: StorageRootPaths = {
+    persistentBaseDir: path.join(dir, 'persistent'),
+    cacheBaseDir: path.join(dir, 'caches'),
+    handoffBaseDir: path.join(dir, 'handoff'),
+  };
+  return {
+    dir,
+    roots,
+    cleanup: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
+  it('erases both SQLite DBs, both file tiers, handoff folder, credentials, sign-in marker, QueryClient cache, appearance cache, and session metadata', async () => {
+    const temp = await createTempRoots();
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeRecord(),
+        initialInstallMarker: true,
+      });
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const appearanceStore = createPreFirstPaintAppearanceStore(temp.roots, textFiles);
+      const sessionMetaStore = createSessionMetadataStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      const queryClient = new QueryClient();
+
+      const storage = await openMobileStorage({
+        roots: temp.roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_1' },
+        driver,
+        filesystem,
+      });
+      const persistence = attachQueryCachePersistence(queryClient, storage.cache);
+
+      // Populate every artifact that must be wiped.
+      await storage.durable.enqueuePendingChange({
+        id: 'chg_1',
+        itemKey: 'note:n1',
+        entityType: 'note',
+        entityId: 'n1',
+        action: 'note.update',
+        payload: { title: 'Unsent draft' },
+        idempotencyKey: 'idem-wipe-1',
+      });
+      queryClient.setQueryData(['me', 'profile'], { id: 'usr_1', email: 'maya@example.test' });
+      await persistence.flush();
+
+      const autoFile = path.join(storage.layout.automaticCacheDir, 'thumb.png');
+      const offlineFile = path.join(storage.layout.availableOfflineDir, 'doc.pdf');
+      const pendingUploadFile = path.join(storage.layout.pendingUploadsDir, 'photo.jpg');
+      const handoffFile = path.join(storage.layout.handoffDir, 'share.json');
+      await Promise.all([
+        writeFile(autoFile, 'auto-cache-bytes'),
+        writeFile(offlineFile, 'offline-file-bytes'),
+        writeFile(pendingUploadFile, 'pending-upload-bytes'),
+        writeFile(handoffFile, '{"shared":true}'),
+      ]);
+
+      await appearanceStore.write({
+        paletteId: 'tokyo-night',
+        mode: 'dark',
+        desktopSurface: 'inset',
+        etag: '"pref-etag-1"',
+      });
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_wipe_test_1',
+        userId: 'usr_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+        isAdmin: true,
+      });
+
+      const stopOrder: string[] = [];
+      let resetThemeCalled = false;
+      let navigatedToSignInEvent: TerminalWipeEvent | null = null;
+
+      const authStore = createAuthStore({
+        bridge,
+        fetchImpl: jest.fn(async () => new Response(null, { status: 200 })) as unknown as typeof fetch,
+      });
+      await authStore.initialize();
+
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        getActiveStorage: () => storage,
+        clearActiveStorageRef: () => {
+          stopOrder.push('clearStorageRef');
+        },
+        getQueryPersistence: () => persistence,
+        getQueryClient: () => queryClient,
+        stopEngines: async () => {
+          stopOrder.push('stopEngines');
+        },
+        appearanceCacheStore: appearanceStore,
+        sessionMetadataStore: sessionMetaStore,
+        onResetTheme: () => {
+          resetThemeCalled = true;
+        },
+        onWipeComplete: (event) => {
+          navigatedToSignInEvent = event;
+        },
+      });
+
+      const controller = createAuthSignOutController({
+        store: authStore,
+        wipeCoordinator: coordinator,
+        markerStore,
+      });
+
+      const outcome = await controller.signOut();
+      expect(outcome).toEqual({ action: 'wiped', reason: 'user_sign_out', wiped: true });
+
+      // Both SQLite files, both file tiers, and hand-off folder are completely erased.
+      expect(await filesystem.exists(storage.layout.cacheDbPath)).toBe(false);
+      expect(await filesystem.exists(storage.layout.durableDbPath)).toBe(false);
+      expect(await filesystem.exists(autoFile)).toBe(false);
+      expect(await filesystem.exists(offlineFile)).toBe(false);
+      expect(await filesystem.exists(pendingUploadFile)).toBe(false);
+      expect(await filesystem.exists(handoffFile)).toBe(false);
+      expect(await filesystem.exists(storage.layout.persistentScopeDir)).toBe(false);
+      expect(await filesystem.exists(storage.layout.cacheScopeDir)).toBe(false);
+      expect(await filesystem.exists(storage.layout.handoffDir)).toBe(false);
+
+      // Credentials, shared sign-in marker, QueryClient cache, appearance cache,
+      // session metadata, and wipe-in-progress marker are all cleared cleanly.
+      expect(await bridge.readCredentials()).toEqual({ status: 'empty' });
+      expect(await bridge.getSignInMarker()).toEqual({ signedIn: false });
+      expect(queryClient.getQueryData(['me', 'profile'])).toBeUndefined();
+      expect(await appearanceStore.read()).toBeNull();
+      expect(await sessionMetaStore.read()).toBeNull();
+      expect(await markerStore.read()).toBeNull();
+      expect(resetThemeCalled).toBe(true);
+      expect(stopOrder).toEqual(['stopEngines', 'clearStorageRef']);
+      expect(navigatedToSignInEvent).toMatchObject({ reason: 'user_sign_out' });
+      expect(authStore.getState()).toEqual({ status: 'signed_out', reason: 'user_sign_out' });
+
+      unregister();
+      queryClient.clear();
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('resumes an incomplete durable wipe-in-progress marker on startup before signed-in UI mounts', async () => {
+    const temp = await createTempRoots();
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeRecord(),
+        initialInstallMarker: true,
+      });
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const appearanceStore = createPreFirstPaintAppearanceStore(temp.roots, textFiles);
+      const sessionMetaStore = createSessionMetadataStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      const queryClient = new QueryClient();
+
+      // Simulate leftovers from a crash right after signout.ts persisted the
+      // wipe-in-progress marker and before local files/credentials were wiped.
+      const storage = await openMobileStorage({
+        roots: temp.roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_crash' },
+        driver,
+        filesystem,
+      });
+      await storage.durable.enqueuePendingChange({
+        id: 'chg_leftover',
+        itemKey: 'task:t1',
+        entityType: 'task',
+        entityId: 't1',
+        action: 'task.update',
+        payload: { done: true },
+        idempotencyKey: 'idem-crash-1',
+      });
+      await writeFile(path.join(storage.layout.automaticCacheDir, 'a.bin'), 'cache');
+      await writeFile(path.join(storage.layout.availableOfflineDir, 'b.bin'), 'durable');
+      await writeFile(path.join(storage.layout.handoffDir, 'c.json'), '{}');
+      await storage.close();
+
+      await appearanceStore.write({ paletteId: 'nordic', mode: 'dark' });
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_wipe_test_1',
+        userId: 'usr_crash',
+      });
+
+      // Marker left behind by a kill mid-signout.
+      await markerStore.write({
+        reason: 'auth_revoked',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_wipe_test_1',
+      });
+
+      const authStore = createAuthStore({ bridge });
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        getQueryClient: () => queryClient,
+        appearanceCacheStore: appearanceStore,
+        sessionMetadataStore: sessionMetaStore,
+      });
+
+      const resumed = await runStartupWipeRecovery({
+        wipeCoordinator: coordinator,
+        markerStore,
+      });
+      expect(resumed).toBe(true);
+
+      // Marker cleared ONLY after full wipe succeeded, and all leftovers are gone.
+      expect(await markerStore.read()).toBeNull();
+      expect(await bridge.readCredentials()).toEqual({ status: 'empty' });
+      expect(await bridge.getSignInMarker()).toEqual({ signedIn: false });
+      expect(await filesystem.exists(storage.layout.cacheDbPath)).toBe(false);
+      expect(await filesystem.exists(storage.layout.durableDbPath)).toBe(false);
+      expect(await filesystem.exists(storage.layout.automaticCacheDir)).toBe(false);
+      expect(await filesystem.exists(storage.layout.availableOfflineDir)).toBe(false);
+      expect(await filesystem.exists(storage.layout.handoffDir)).toBe(false);
+      expect(await appearanceStore.read()).toBeNull();
+      expect(await sessionMetaStore.read()).toBeNull();
+
+      // Initializing authStore after startup wipe recovery produces signed_out.
+      const state = await authStore.initialize();
+      expect(state).toEqual({ status: 'signed_out', reason: 'initial' });
+
+      // Subsequent startup sees no pending marker and does not wipe.
+      expect(
+        await runStartupWipeRecovery({
+          wipeCoordinator: coordinator,
+          markerStore,
+        }),
+      ).toBe(false);
+
+      unregister();
+      queryClient.clear();
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('keeps the durable wipe marker intact if a wipe participant fails so next launch retries', async () => {
+    const temp = await createTempRoots();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      coordinator.registerParticipant(
+        'failing-storage',
+        async () => {
+          throw new Error('disk temporarily busy');
+        },
+        { stage: 'storage' },
+      );
+
+      await markerStore.write({ reason: 'user_sign_out' });
+
+      await expect(
+        runStartupWipeRecovery({ wipeCoordinator: coordinator, markerStore }),
+      ).rejects.toThrow(/disk temporarily busy/);
+
+      // Marker MUST remain on disk so the next launch finishes wiping.
+      expect(await markerStore.read()).toEqual({ reason: 'user_sign_out' });
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('never wipes local data or revokes tokens on app_too_old, routine 15-min access expiry, or transient errors', async () => {
+    const temp = await createTempRoots();
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      let refreshCount = 0;
+      const bridgeFetch = jest.fn(async () => {
+        refreshCount += 1;
+        if (refreshCount === 1) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'acc_refreshed_2',
+              refresh_token: 'ref_refreshed_2',
+              expires_in: 900,
+              family_id: 'oaf_wipe_test_1',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (refreshCount === 2) {
+          throw new Error('Network unreachable');
+        }
+        return new Response(
+          JSON.stringify({
+            error: 'app_too_old',
+            min_mobile_protocol_revision: 3,
+          }),
+          { status: 426, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeRecord({
+          accessExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+        }),
+        initialInstallMarker: true,
+        fetchImpl: bridgeFetch as unknown as typeof fetch,
+      });
+
+      const fetchSpy = jest.fn();
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const appearanceStore = createPreFirstPaintAppearanceStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      const queryClient = new QueryClient();
+      const storage = await openMobileStorage({
+        roots: temp.roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_keep' },
+        driver,
+        filesystem,
+      });
+      await storage.durable.enqueuePendingChange({
+        id: 'chg_keep',
+        itemKey: 'note:keep',
+        entityType: 'note',
+        entityId: 'keep',
+        action: 'note.update',
+        payload: { body: 'Must survive' },
+        idempotencyKey: 'idem-keep-1',
+      });
+      queryClient.setQueryData(['notes'], [{ id: 'keep' }]);
+      await appearanceStore.write({ paletteId: 'evergreen', mode: 'dark', desktopSurface: 'hybrid' });
+
+      const authStore = createAuthStore({
+        bridge,
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      });
+      await authStore.initialize();
+
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        getActiveStorage: () => storage,
+        getQueryClient: () => queryClient,
+        appearanceCacheStore: appearanceStore,
+      });
+
+      const controller = createAuthSignOutController({
+        store: authStore,
+        wipeCoordinator: coordinator,
+        markerStore,
+      });
+
+      // 1. Routine 15-minute access token expiry (HTTP 401) refreshes without wiping.
+      const expiryOutcome = await controller.handleApiAuthFailure({
+        origin: 'api',
+        status: 401,
+      });
+      expect(expiryOutcome.action).toBe('retry_with_token');
+      expect(expiryOutcome.wiped).toBe(false);
+
+      // 2. Transient network / temporarily_unavailable error never wipes.
+      const transient1 = await controller.handleApiAuthFailure({
+        origin: 'api',
+        isNetworkError: true,
+      });
+      expect(transient1).toEqual({ action: 'retry_later', wiped: false });
+      const transient2 = await controller.handleApiAuthFailure({
+        origin: 'api',
+        isTemporarilyUnavailable: true,
+      });
+      expect(transient2).toEqual({ action: 'retry_later', wiped: false });
+      const transient3 = await controller.handleApiAuthFailure({
+        origin: 'api',
+        status: 401,
+      });
+      expect(transient3.action).toBe('retry_later');
+      expect(transient3.wiped).toBe(false);
+
+      // 3. app_too_old (426 / refresh app_too_old) transitions to update screen WITHOUT wiping.
+      const appTooOldOutcome = await controller.handleApiAuthFailure({
+        origin: 'api',
+        status: 426,
+        errorCode: 'app_too_old',
+        minMobileProtocolRevision: 3,
+        serverVersion: '2.0.0',
+      });
+      expect(appTooOldOutcome).toMatchObject({ action: 'app_too_old', wiped: false });
+      expect(authStore.getState()).toMatchObject({
+        status: 'app_too_old',
+        minMobileProtocolRevision: 3,
+        serverVersion: '2.0.0',
+      });
+
+      // Every single piece of local data and token state is still intact; zero revokes called.
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(await markerStore.read()).toBeNull();
+      expect((await bridge.readCredentials()).status).toBe('ok');
+      expect(await bridge.getSignInMarker()).toMatchObject({ signedIn: true });
+      expect(await storage.durable.countPendingChanges()).toBe(1);
+      expect(queryClient.getQueryData(['notes'])).toEqual([{ id: 'keep' }]);
+      expect(await appearanceStore.read()).toEqual({
+        paletteId: 'evergreen',
+        mode: 'dark',
+        desktopSurface: 'hybrid',
+      });
+
+      unregister();
+      queryClient.clear();
+      await storage.close();
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('validates and ignores malformed pre-first-paint appearance cache payloads safely', async () => {
+    const textFiles = createMemoryTextFileStore();
+    const roots: StorageRootPaths = {
+      persistentBaseDir: '/mem/persistent',
+      cacheBaseDir: '/mem/cache',
+    };
+    const store = createPreFirstPaintAppearanceStore(roots, textFiles);
+
+    expect(await store.read()).toBeNull();
+
+    await store.write({
+      paletteId: 'catppuccin',
+      mode: 'system',
+      desktopSurface: 'inset',
+      etag: '"v1"',
+    });
+    expect(await store.read()).toEqual({
+      paletteId: 'catppuccin',
+      mode: 'system',
+      desktopSurface: 'inset',
+      etag: '"v1"',
+    });
+
+    // Corrupt JSON on disk returns null rather than throwing before first paint.
+    await textFiles.writeText(store.filePath, '{not-json');
+    expect(await store.read()).toBeNull();
+
+    // Unknown palette or mode is rejected safely.
+    await textFiles.writeText(
+      store.filePath,
+      JSON.stringify({ paletteId: 'unknown-palette', mode: 'dark' }),
+    );
+    expect(await store.read()).toBeNull();
+
+    await store.clear();
+    expect(await store.read()).toBeNull();
+  });
+});

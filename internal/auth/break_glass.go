@@ -60,12 +60,23 @@ func recoverAdminOffline(ctx context.Context, store *db.Store, clk clock.Clock, 
 			return err
 		}
 		now := db.FormatTime(clk.Now())
-		if err := applyAccountRecovery(ctx, q, userRecordFromByIdentifierRow(row), kind, hash, now); err != nil {
-			return err
-		}
+		reason := OAuthTeardownReasonBreakGlassPasswordReset
 		action := "cli.break_glass_reset_password"
 		if kind == ResetTOTP {
+			reason = OAuthTeardownReasonBreakGlassTOTPDisable
 			action = "cli.break_glass_disable_totp"
+		}
+		// Offline CLI recovery executes without a live auth.Service, so runtime
+		// post-commit SSE/Push Relay hooks are not invoked here (see
+		// OAuthPushRelayHook for Wave 2 cascade/startup reconciliation).
+		if _, _, err := applyAccountRecovery(ctx, q, userRecordFromByIdentifierRow(row), kind, hash, now, oauthTeardownParams{
+			WorkspaceID: row.WorkspaceID,
+			ActorType:   "cli",
+			ActorID:     "cli",
+			Reason:      reason,
+			NowStr:      now,
+		}); err != nil {
+			return err
 		}
 		return insertAuditLog(ctx, q, now, auditEntry{
 			WorkspaceID: row.WorkspaceID, ActorType: "cli", ActorID: "cli", Action: action,

@@ -232,8 +232,9 @@ VALUES (?, 'api_native_client', ?, ?, 'api', '', ?, ?)`,
 				ClientID:          "https://claude.ai/oauth/client.json",
 				UserID:            in.userID,
 				Resource:          "https://outpost.example.test/mcp",
-				IdleExpiresAt:     expStr,
-				AbsoluteExpiresAt: maxExpStr,
+				IdleExpiresAt:     sql.NullString{String: expStr, Valid: true},
+				AbsoluteExpiresAt: sql.NullString{String: maxExpStr, Valid: true},
+				CreatedAt:         nowStr,
 			}); err != nil {
 				return err
 			}

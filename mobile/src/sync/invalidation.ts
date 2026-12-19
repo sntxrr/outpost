@@ -1,0 +1,165 @@
+import type { QueryClient, QueryKey } from '@tanstack/react-query';
+
+import type { SyncChangeItem } from './types';
+
+export type SyncPillarInvalidator = (
+  queryClient: QueryClient,
+  change: SyncChangeItem,
+) => void | Promise<void>;
+
+export type SyncPillarInvalidationRegistry = Readonly<Record<string, SyncPillarInvalidator>>;
+
+export function defaultQueryKeysForChange(change: SyncChangeItem): readonly QueryKey[] {
+  const pillar = change.pillar.trim().toLowerCase();
+  switch (pillar) {
+    case 'mail':
+      return [['mail']];
+    case 'drive':
+      return [['drive'], ['notes'], ['tags'], ['storage-usage']];
+    case 'notes':
+      return [['notes'], ['drive'], ['tags']];
+    case 'calendar':
+      return [['calendar'], ['calendar-birthdays']];
+    case 'contacts':
+      return [['contacts'], ['calendar-birthdays']];
+    case 'tasks':
+      return [['tasks'], ['tags']];
+    case 'settings':
+      if (change.resource_type === 'preferences') {
+        return [['settings'], ['me', 'preferences']];
+      }
+      return [['settings']];
+    case 'notifications':
+      return [['notifications']];
+    case 'shares':
+      return [['shares'], ['drive']];
+    default:
+      return pillar ? [[pillar]] : [];
+  }
+}
+
+/**
+ * Returns true when a Workspace delta change invalidates `['me', 'preferences']`.
+ */
+export function isPreferencesSyncChange(change: SyncChangeItem): boolean {
+  return (
+    change.pillar.trim().toLowerCase() === 'settings' &&
+    change.resource_type === 'preferences'
+  );
+}
+
+/**
+ * Invalidates the default TanStack Query keys for a single delta change without
+ * awaiting active refetch completion, returning the invalidated keys.
+ */
+export function invalidateDefaultQueriesForChange(
+  queryClient: QueryClient,
+  change: SyncChangeItem,
+): readonly QueryKey[] {
+  const keys = defaultQueryKeysForChange(change);
+  for (const queryKey of keys) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+  return keys;
+}
+
+/**
+ * Builds a `SyncPillarInvalidationRegistry` that keeps all default `settings`
+ * invalidations intact and invokes `onPreferencesChanged` whenever a sync change
+ * invalidates `['me', 'preferences']` (from either SSE `item.changed` or delta
+ * catch-up).
+ */
+export function createPreferencesInvalidationRegistry(
+  onPreferencesChanged: (change: SyncChangeItem) => void | Promise<void>,
+): SyncPillarInvalidationRegistry {
+  return {
+    settings: (queryClient, change) => {
+      invalidateDefaultQueriesForChange(queryClient, change);
+      if (isPreferencesSyncChange(change)) {
+        void onPreferencesChanged(change);
+      }
+    },
+  };
+}
+
+/**
+ * Invalidates affected TanStack Query keys for a batch of ordered delta changes
+ * (from `/api/v1/sync/changes` or SSE `item.changed`).
+ *
+ * Marks queries stale synchronously and triggers active refetches without awaiting
+ * network refetch completion so slow or failing screens never block catch-up
+ * pagination, cursor persistence, or opening the foreground SSE stream.
+ */
+export async function invalidateQueriesForChanges(
+  queryClient: QueryClient,
+  changes: readonly SyncChangeItem[],
+  customRegistry?: SyncPillarInvalidationRegistry,
+): Promise<void> {
+  if (changes.length === 0) {
+    return;
+  }
+
+  const defaultKeysToInvalidate = new Map<string, QueryKey>();
+  const customTasks: Promise<void>[] = [];
+
+  for (const change of changes) {
+    const pillar = change.pillar.trim().toLowerCase();
+    const customHandler =
+      customRegistry && Object.hasOwn(customRegistry, pillar) ? customRegistry[pillar] : undefined;
+    if (customHandler) {
+      customTasks.push(Promise.resolve(customHandler(queryClient, change)));
+      continue;
+    }
+
+    for (const key of defaultQueryKeysForChange(change)) {
+      defaultKeysToInvalidate.set(JSON.stringify(key), key);
+    }
+  }
+
+  for (const queryKey of defaultKeysToInvalidate.values()) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+
+  if (customTasks.length > 0) {
+    await Promise.all(customTasks);
+  }
+}
+
+/**
+ * Invalidates queries affected by operational SSE events (`sync.status`,
+ * `job.updated`, `preview.ready`, `mail.counts_updated`).
+ */
+export function invalidateQueriesForOperationalEvent(
+  queryClient: QueryClient,
+  eventName: string,
+  payload: Readonly<Record<string, unknown>> | null,
+): void {
+  switch (eventName) {
+    case 'job.updated':
+      void queryClient.invalidateQueries({ queryKey: ['jobs'] });
+      return;
+    case 'preview.ready':
+      void queryClient.invalidateQueries({ queryKey: ['drive'] });
+      return;
+    case 'mail.counts_updated':
+      void queryClient.invalidateQueries({ queryKey: ['mail'] });
+      return;
+    case 'sync.status': {
+      const pillar = typeof payload?.pillar === 'string' ? payload.pillar.trim().toLowerCase() : '';
+      if (pillar) {
+        void queryClient.invalidateQueries({ queryKey: [pillar] });
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/**
+ * Marks all cached TanStack Query entries stale after a `410` cache-only rebuild
+ * or `resync.required` signal without blocking on active refetch completion.
+ */
+export function invalidateAllSyncQueries(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries();
+}

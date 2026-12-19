@@ -2,6 +2,7 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 )
@@ -1224,10 +1226,213 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	mustExec(s, `INSERT INTO mail_purchase_sender_feedback (workspace_id, sender_address, bias_level, updated_at) VALUES (?, 'ok@example.test', 1, ?)`, wsID, now)
 	_ = s.Close()
 
+	// -------------------------------------------------------------------------
+	// 31. mobile_oauth_families: rebuilds oauth_families (nullable idle/absolute
+	//     expiry + created_at + device metadata + last_seen_at/last_client_ip)
+	//     while preserving oauth_tokens AND mcp_connections (rows, FKs,
+	//     ON DELETE CASCADE, and indexes), adds device metadata columns on
+	//     oauth_approvals and oauth_auth_codes, and registers the dev redirect
+	//     URI on outpost-mobile.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("mobile_oauth_families")
+	const (
+		mobPreSessionID = "ses_01950000-0000-7000-8000-000000000031"
+		mobPreDesktopID = "oaf_pre_mobile_desktop_31"
+		mobPreMCPFamID  = "oaf_pre_mobile_mcp_31"
+		mobPreMCPConnID = "mcc_01950000-0000-7000-8000-000000000031"
+		mobFutureIdle   = "2027-02-01T12:00:00.000000Z"
+		mobFutureAbs    = "2027-04-01T12:00:00.000000Z"
+		mobMCPCreated   = "2026-11-15T08:30:00.000000Z"
+		mobMCPLastUsed  = "2026-12-01T09:45:00.000000Z"
+	)
+	mustExec(s, `INSERT INTO sessions (id, user_id, workspace_id, token_hash, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, 'ses-hash-mob-31', ?, ?, ?, ?)`, mobPreSessionID, userID, wsID, now, now, mobFutureIdle, mobFutureAbs)
+	mustExec(s, `INSERT INTO oauth_families (id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at)
+		VALUES (?, 'outpost-desktop', ?, ?, 'api', '', ?, ?)`, mobPreDesktopID, userID, mobPreSessionID, mobFutureIdle, mobFutureAbs)
+	mustExec(s, `INSERT INTO oauth_tokens (token_hash, family_id, kind, scopes, expires_at)
+		VALUES ('tok-desktop-access-31', ?, 'access', 'workspace:read offline_access', ?),
+		       ('tok-desktop-refresh-31', ?, 'refresh', 'workspace:read offline_access', ?)`,
+		mobPreDesktopID, mobFutureIdle, mobPreDesktopID, mobFutureIdle)
+
+	mustExec(s, `INSERT INTO oauth_families (id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, NULL, 'mcp', 'https://outpost.example/mcp', ?, ?)`, mobPreMCPFamID, cimdClientID, userID, mobFutureIdle, mobFutureAbs)
+	mustExec(s, `INSERT INTO oauth_tokens (token_hash, family_id, kind, scopes, expires_at)
+		VALUES ('tok-mcp-access-31', ?, 'access', 'mcp', ?),
+		       ('tok-mcp-refresh-31', ?, 'refresh', 'mcp', ?)`,
+		mobPreMCPFamID, mobFutureIdle, mobPreMCPFamID, mobFutureIdle)
+	mustExec(s, `INSERT INTO mcp_connections (
+		id, user_id, workspace_id, oauth_family_id, client_id, display_name, redirect_uri,
+		permissions_json, allowed_identity_ids_json, created_at, updated_at, last_used_at, max_expires_at
+	) VALUES (?, ?, ?, ?, ?, 'Claude Pre-Mobile', 'https://claude.ai/api/mcp/auth_callback', '{"notes":{"read":true}}', '[]', ?, ?, ?, ?)`,
+		mobPreMCPConnID, userID, wsID, mobPreMCPFamID, cimdClientID, mobMCPCreated, mobMCPCreated, mobMCPLastUsed, mobFutureAbs)
+	_ = s.Close()
+
+	s = migrateThrough("mobile_oauth_families")
+
+	// Desktop family and its tokens survived intact with exact expiry timestamps and non-empty created_at.
+	var deskIdle, deskAbs sql.NullString
+	var deskSession sql.NullString
+	var deskCreated, deskDevName, deskDevPlatform, deskAppVer, deskLastIP string
+	if err := s.Reader().QueryRowContext(ctx, `
+		SELECT session_id, idle_expires_at, absolute_expires_at, created_at, device_name, device_platform, app_version, last_client_ip
+		FROM oauth_families WHERE id = ?`, mobPreDesktopID,
+	).Scan(&deskSession, &deskIdle, &deskAbs, &deskCreated, &deskDevName, &deskDevPlatform, &deskAppVer, &deskLastIP); err != nil {
+		t.Fatalf("mobile_oauth_families desktop family query: %v", err)
+	}
+	if !deskSession.Valid || deskSession.String != mobPreSessionID ||
+		!deskIdle.Valid || deskIdle.String != mobFutureIdle ||
+		!deskAbs.Valid || deskAbs.String != mobFutureAbs ||
+		deskCreated == "" || deskDevName != "" || deskDevPlatform != "" || deskAppVer != "" || deskLastIP != "" {
+		t.Fatalf("mobile_oauth_families preserved desktop family = (session=%v, idle=%v, abs=%v, created=%q)", deskSession, deskIdle, deskAbs, deskCreated)
+	}
+	var deskTokCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreDesktopID).Scan(&deskTokCount); err != nil || deskTokCount != 2 {
+		t.Fatalf("mobile_oauth_families desktop token count = (%d, %v), want 2", deskTokCount, err)
+	}
+	// Verify preserved desktop tokens keep exact kind, scopes, and expires_at.
+	for _, want := range []struct {
+		hash   string
+		kind   string
+		scopes string
+	}{
+		{"tok-desktop-access-31", "access", "workspace:read offline_access"},
+		{"tok-desktop-refresh-31", "refresh", "workspace:read offline_access"},
+	} {
+		var famID, scopes, expiresAt string
+		var idleExp, absExp sql.NullString
+		err := s.Reader().QueryRowContext(ctx, `
+			SELECT t.family_id, t.scopes, t.expires_at, f.idle_expires_at, f.absolute_expires_at
+			FROM oauth_tokens t JOIN oauth_families f ON f.id = t.family_id
+			WHERE t.token_hash = ? AND t.kind = ?`, want.hash, want.kind,
+		).Scan(&famID, &scopes, &expiresAt, &idleExp, &absExp)
+		if err != nil {
+			t.Fatalf("mobile_oauth_families desktop token(%s, %s): %v", want.hash, want.kind, err)
+		}
+		if famID != mobPreDesktopID || scopes != want.scopes || expiresAt != mobFutureIdle ||
+			!idleExp.Valid || idleExp.String != mobFutureIdle ||
+			!absExp.Valid || absExp.String != mobFutureAbs {
+			t.Fatalf("mobile_oauth_families desktop token(%s) = (fam=%q, scopes=%q, exp=%q, idle=%v, abs=%v)", want.hash, famID, scopes, expiresAt, idleExp, absExp)
+		}
+	}
+
+	// MCP family, tokens, and mcp_connections row survived intact, inheriting created_at & last_used_at.
+	var mcpIdle, mcpAbs, mcpLastSeen sql.NullString
+	var mcpFamCreated, mcpConnName, mcpConnMaxExp string
+	if err := s.Reader().QueryRowContext(ctx, `
+		SELECT f.idle_expires_at, f.absolute_expires_at, f.created_at, f.last_seen_at, c.display_name, c.max_expires_at
+		FROM oauth_families f
+		JOIN mcp_connections c ON c.oauth_family_id = f.id
+		WHERE f.id = ? AND c.id = ?`, mobPreMCPFamID, mobPreMCPConnID,
+	).Scan(&mcpIdle, &mcpAbs, &mcpFamCreated, &mcpLastSeen, &mcpConnName, &mcpConnMaxExp); err != nil {
+		t.Fatalf("mobile_oauth_families MCP family+connection query: %v", err)
+	}
+	if !mcpIdle.Valid || mcpIdle.String != mobFutureIdle ||
+		!mcpAbs.Valid || mcpAbs.String != mobFutureAbs ||
+		mcpFamCreated != mobMCPCreated ||
+		!mcpLastSeen.Valid || mcpLastSeen.String != mobMCPLastUsed ||
+		mcpConnName != "Claude Pre-Mobile" || mcpConnMaxExp != mobFutureAbs {
+		t.Fatalf("mobile_oauth_families preserved MCP = (idle=%v, abs=%v, created=%q, lastSeen=%v, name=%q, max=%q)",
+			mcpIdle, mcpAbs, mcpFamCreated, mcpLastSeen, mcpConnName, mcpConnMaxExp)
+	}
+	var mcpTokCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreMCPFamID).Scan(&mcpTokCount); err != nil || mcpTokCount != 2 {
+		t.Fatalf("mobile_oauth_families MCP token count = (%d, %v), want 2", mcpTokCount, err)
+	}
+	// Verify preserved MCP tokens and connection remain intact.
+	var mcpTokFam, mcpTokPurpose, mcpTokScopes string
+	var mcpTokIdle, mcpTokAbs sql.NullString
+	if err := s.Reader().QueryRowContext(ctx, `
+		SELECT t.family_id, f.purpose, t.scopes, f.idle_expires_at, f.absolute_expires_at
+		FROM oauth_tokens t JOIN oauth_families f ON f.id = t.family_id
+		WHERE t.token_hash = 'tok-mcp-access-31' AND t.kind = 'access'`,
+	).Scan(&mcpTokFam, &mcpTokPurpose, &mcpTokScopes, &mcpTokIdle, &mcpTokAbs); err != nil ||
+		mcpTokFam != mobPreMCPFamID || mcpTokPurpose != "mcp" || mcpTokScopes != "mcp" ||
+		!mcpTokIdle.Valid || mcpTokIdle.String != mobFutureIdle ||
+		!mcpTokAbs.Valid || mcpTokAbs.String != mobFutureAbs {
+		t.Fatalf("mobile_oauth_families MCP token = (fam=%q, purpose=%q, scopes=%q, idle=%v, abs=%v, err=%v)",
+			mcpTokFam, mcpTokPurpose, mcpTokScopes, mcpTokIdle, mcpTokAbs, err)
+	}
+	mcpConnRow, err := s.Queries().GetMCPConnectionByFamilyID(ctx, mobPreMCPFamID)
+	if err != nil || mcpConnRow.ID != mobPreMCPConnID || mcpConnRow.MaxExpiresAt != mobFutureAbs {
+		t.Fatalf("mobile_oauth_families GetMCPConnectionByFamilyID = (%+v, %v)", mcpConnRow, err)
+	}
+
+	// Verify all preserved and new indexes exist after the three-table rebuild.
+	for _, idxName := range []string{
+		"idx_oauth_families_user",
+		"idx_oauth_families_session",
+		"idx_oauth_families_expiry",
+		"idx_oauth_families_user_purpose",
+		"idx_oauth_families_client",
+		"idx_oauth_families_user_created",
+		"idx_oauth_tokens_family",
+		"idx_oauth_tokens_expiry",
+		"idx_oauth_tokens_rotation",
+		"idx_mcp_connections_user",
+		"idx_mcp_connections_workspace",
+		"idx_mcp_connections_client",
+	} {
+		var found int
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName,
+		).Scan(&found); err != nil || found != 1 {
+			t.Fatalf("mobile_oauth_families missing index %q (count=%d, err=%v)", idxName, found, err)
+		}
+	}
+
+	// Verify outpost-mobile accepts both store and .dev redirect URIs.
+	var mobileURIs string
+	if err := s.Reader().QueryRowContext(ctx, `SELECT redirect_uris_json FROM oauth_clients WHERE id = 'outpost-mobile'`).Scan(&mobileURIs); err != nil {
+		t.Fatalf("mobile_oauth_families outpost-mobile query: %v", err)
+	}
+	if mobileURIs != `["com.tumbleweedlabs.outpost:/oauth/callback","com.tumbleweedlabs.outpost.dev:/oauth/callback"]` {
+		t.Fatalf("mobile_oauth_families outpost-mobile redirect_uris_json = %q", mobileURIs)
+	}
+
+	// Verify mobile family can be inserted with NULL session_id and NULL expiry columns.
+	const mobNewFamID = "oaf_mobile_new_31"
+	mustExec(s, `INSERT INTO oauth_families (
+		id, client_id, user_id, session_id, purpose, resource,
+		idle_expires_at, absolute_expires_at,
+		created_at, device_name, device_platform, app_version, last_seen_at, last_client_ip
+	) VALUES (?, 'outpost-mobile', ?, NULL, 'api', '', NULL, NULL, ?, 'Maya iPhone', 'ios', '0.1.0', ?, '203.0.113.10')`,
+		mobNewFamID, userID, now, now)
+
+	// Deleting the preserved MCP family must still cascade to both oauth_tokens and mcp_connections.
+	mustExec(s, `DELETE FROM oauth_families WHERE id = ?`, mobPreMCPFamID)
+	var afterMCPTok, afterMCPConn int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, mobPreMCPFamID).Scan(&afterMCPTok); err != nil || afterMCPTok != 0 {
+		t.Fatalf("mobile_oauth_families post-rebuild oauth_tokens cascade count = (%d, %v), want 0", afterMCPTok, err)
+	}
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_connections WHERE id = ?`, mobPreMCPConnID).Scan(&afterMCPConn); err != nil || afterMCPConn != 0 {
+		t.Fatalf("mobile_oauth_families post-rebuild mcp_connections cascade count = (%d, %v), want 0", afterMCPConn, err)
+	}
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {
 		t.Fatalf("pre-migration backup glob: %v", err)
+	}
+	// Verify migrated desktop OAuth credentials remain readable via live sqlcgen GetOAuthCredential at HEAD.
+	for _, want := range []struct {
+		hash   string
+		kind   string
+		scopes string
+	}{
+		{"tok-desktop-access-31", "access", "workspace:read offline_access"},
+		{"tok-desktop-refresh-31", "refresh", "workspace:read offline_access"},
+	} {
+		cred, err := s.Queries().GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{
+			TokenHash: want.hash,
+			Kind:      want.kind,
+		})
+		if err != nil {
+			t.Fatalf("HEAD GetOAuthCredential(%s, %s): %v", want.hash, want.kind, err)
+		}
+		if cred.FamilyID != mobPreDesktopID || cred.Scopes != want.scopes || cred.RetryAttemptID.Valid || cred.ParentRefreshHash.Valid {
+			t.Fatalf("HEAD GetOAuthCredential(%s) = %+v", want.hash, cred)
+		}
 	}
 	_ = s.Close()
 }

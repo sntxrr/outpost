@@ -39,8 +39,11 @@ uncommitted and untracked files) against its merge base with <base-ref>
   4. go test (affected packages + direct reverse-dependents, excluding ./internal/app;
      always includes ./internal/db/... when internal/db/migrations/ changed)
   5. go test ./internal/app cross-cutting contract tests (if ./internal/app affected)
-  6. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
-  7. scripts/check-new-tests --fast --no-build <base-ref>
+  6. make ci-mobile-checks (if mobile/*, packages/*, or shared appearance palettes changed)
+  7. npm --prefix mobile run test:integration (if mobile/*, packages/api-client/*, or
+     server auth/sync/httpapi packages changed and mobile/node_modules is present)
+  8. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
+  9. scripts/check-new-tests --fast --no-build <base-ref>
 
 Options:
   --list      Print the planned steps and targets, then exit without running.
@@ -282,7 +285,10 @@ fi
 e2e_all=0
 raw_e2e_specs=()
 unknown_web_areas=()
+unknown_packages=()
 has_web_cross_pillar=0
+mobile_selected=0
+mobile_integration_selected=0
 
 add_e2e_patterns() {
     local had_nullglob=0 pat match
@@ -318,6 +324,45 @@ add_shared_fallback_e2e() {
 while IFS= read -r file; do
     [[ -n $file ]] || continue
     case "$file" in
+        mobile/*)
+            mobile_selected=1
+            mobile_integration_selected=1
+            ;;
+        internal/auth/* | internal/authctx/* | internal/sync/* | internal/sse/* | internal/httpapi/* | internal/httpx/*)
+            mobile_integration_selected=1
+            ;;
+        packages/*)
+            pkg_rest=${file#packages/}
+            if [[ $pkg_rest == */* ]]; then
+                pkg_name=${pkg_rest%%/*}
+                pkg_subpath=${pkg_rest#*/}
+                case "$pkg_name" in
+                    api-client)
+                        mobile_selected=1
+                        mobile_integration_selected=1
+                        if [[ $pkg_subpath == "package.json" || $pkg_subpath == "package-lock.json" ]]; then
+                            e2e_all=1
+                        else
+                            has_web_cross_pillar=1
+                            add_shared_fallback_e2e
+                        fi
+                        ;;
+                    design-tokens)
+                        mobile_selected=1
+                        ;;
+                    *)
+                        has_web_cross_pillar=1
+                        add_shared_fallback_e2e
+                        mobile_selected=1
+                        unknown_packages+=("$pkg_name")
+                        ;;
+                esac
+            else
+                has_web_cross_pillar=1
+                add_shared_fallback_e2e
+                mobile_selected=1
+            fi
+            ;;
         web/e2e/instance.ts | web/e2e/global-setup.ts | web/e2e/fake-oidc.ts | web/playwright.config.ts | web/package*.json)
             e2e_all=1
             ;;
@@ -398,6 +443,9 @@ while IFS= read -r file; do
                     appearance)
                         add_shared_fallback_e2e
                         add_e2e_patterns 'settings.e2e.ts'
+                        if [[ $subpath == "palettes.css" || $subpath == "theme.ts" ]]; then
+                            mobile_selected=1
+                        fi
                         ;;
                     shell | lib | realtime | routing | api)
                         add_shared_fallback_e2e
@@ -421,6 +469,13 @@ if ((${#unknown_web_areas[@]} > 0)); then
         [[ -n $area ]] || continue
         warn "unmapped web/src/$area/ directory; falling back to cross-pillar + shared E2E specs (update scripts/pre-pr)."
     done < <(printf '%s\n' "${unknown_web_areas[@]}" | LC_ALL=C sort -u)
+fi
+
+if ((${#unknown_packages[@]} > 0)); then
+    while IFS= read -r pkg; do
+        [[ -n $pkg ]] || continue
+        warn "unmapped packages/$pkg/ directory; falling back to cross-pillar + shared web E2E specs and mobile checks (update scripts/pre-pr)."
+    done < <(printf '%s\n' "${unknown_packages[@]}" | LC_ALL=C sort -u)
 fi
 
 e2e_specs=()
@@ -451,6 +506,20 @@ if ((app_selected)); then
     printf "  [go-app]     go test %s -run '%s' ./internal/app\n" "${go_race_flags[*]}" "$app_contract_pattern"
 else
     printf '  [go-app]     (skip: ./internal/app not affected)\n'
+fi
+if ((mobile_selected)); then
+    printf '  [mobile]     make ci-mobile-checks\n'
+else
+    printf '  [mobile]     (skip: mobile not affected)\n'
+fi
+if ((mobile_integration_selected)); then
+    if [[ -d mobile/node_modules ]]; then
+        printf '  [mobile-int] npm --prefix mobile run test:integration\n'
+    else
+        printf '  [mobile-int] (skip: mobile/node_modules not installed)\n'
+    fi
+else
+    printf '  [mobile-int] (skip: mobile integration not affected)\n'
 fi
 if ((e2e_all)); then
     printf '  [e2e]        npm --prefix web run test:e2e (all specs)\n'
@@ -527,15 +596,58 @@ if ((app_selected)); then
     fi
 fi
 
+if ((mobile_selected)); then
+    printf '\n=== [mobile] make ci-mobile-checks\n'
+    if [[ -f mobile/package.json && ! -d mobile/node_modules ]]; then
+        printf "pre-pr: mobile/node_modules is missing; run 'npm --prefix mobile ci' first\n" >&2
+        record_fail "ci-mobile-checks  (missing mobile/node_modules; run 'npm --prefix mobile ci')"
+    elif make ci-mobile-checks; then
+        record_pass "ci-mobile-checks"
+    else
+        record_fail "ci-mobile-checks"
+    fi
+fi
+
 # Reuse the binary built by ci-contract-checks whenever it passed. If
 # ci-contract-checks failed before reaching build-binary, build once before
 # running E2E / check-new-tests so Chromium scenarios never test a missing or
 # stale binary.
 e2e_binary_ready=1
+e2e_built_binary=0
 if ((!contract_ok)) && ((e2e_all || ${#e2e_specs[@]} > 0 || has_changed_e2e_files)); then
     printf '\n=== [e2e-build] make build-binary (ci-contract-checks failed; building binary for E2E)\n'
-    if ! make build-binary; then
+    if make build-binary; then
+        e2e_built_binary=1
+    else
         e2e_binary_ready=0
+    fi
+fi
+
+if ((mobile_integration_selected)) && [[ -d mobile/node_modules ]]; then
+    printf '\n=== [mobile-int] npm --prefix mobile run test:integration\n'
+    mobile_int_bin=""
+    mobile_int_tmp_bin=""
+    if ((contract_ok || e2e_built_binary)) && [[ -x "$repo_root/outpost" ]]; then
+        mobile_int_bin="$repo_root/outpost"
+    else
+        mobile_int_tmp_bin=$(mktemp "${TMPDIR:-/tmp}/pre-pr-outpost.XXXXXX")
+        printf 'pre-pr: building Outpost binary once for mobile integration tests (%s)\n' "$mobile_int_tmp_bin"
+        if go build -o "$mobile_int_tmp_bin" ./cmd/outpost; then
+            mobile_int_bin="$mobile_int_tmp_bin"
+        fi
+    fi
+
+    if [[ -z $mobile_int_bin ]]; then
+        printf 'pre-pr: skipping mobile integration tests because go build ./cmd/outpost failed\n' >&2
+        record_fail "mobile-integration  (go build ./cmd/outpost failed)"
+    elif OUTPOST_BIN="$mobile_int_bin" npm --prefix mobile run test:integration; then
+        record_pass "mobile-integration"
+    else
+        record_fail "mobile-integration"
+    fi
+
+    if [[ -n $mobile_int_tmp_bin ]]; then
+        rm -f -- "$mobile_int_tmp_bin"
     fi
 fi
 

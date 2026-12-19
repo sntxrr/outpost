@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "publisher": {
+    "accountType": "individual",
+    "iosTeamId": null,
+    "iosTeamIdEnv": "APPLE_TEAM_ID"
+  },
+  "oauth": {
+    "clientId": "outpost-mobile",
+    "scopes": [
+      "workspace:read",
+      "workspace:write",
+      "offline_access"
+    ],
+    "redirectPath": "/oauth/callback"
+  },
+  "pushRelay": {
+    "url": null
+  },
+  "variants": {
+    "production": {
+      "displayName": "Outpost",
+      "ios": {
+        "bundleIdentifier": "com.tumbleweedlabs.outpost",
+        "appGroup": "group.com.tumbleweedlabs.outpost",
+        "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
+        "targets": {
+          "app": {
+            "name": "Outpost",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost",
+            "appGroup": "group.com.tumbleweedlabs.outpost",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
+            "testOnly": false,
+            "enabled": true
+          },
+          "notificationServiceExtension": {
+            "name": "OutpostNotificationService",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.notification-service",
+            "appGroup": "group.com.tumbleweedlabs.outpost",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
+            "testOnly": false,
+            "enabled": false
+          },
+          "shareExtension": {
+            "name": "OutpostShareExtension",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.share",
+            "appGroup": "group.com.tumbleweedlabs.outpost",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
+            "testOnly": false,
+            "enabled": false
+          },
+          "fileProviderExtension": {
+            "name": "OutpostFileProvider",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.file-provider",
+            "appGroup": "group.com.tumbleweedlabs.outpost",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
+            "testOnly": false,
+            "enabled": false
+          }
+        }
+      },
+      "android": {
+        "applicationId": "com.tumbleweedlabs.outpost"
+      },
+      "oauth": {
+        "scheme": "com.tumbleweedlabs.outpost",
+        "redirectUri": "com.tumbleweedlabs.outpost:/oauth/callback"
+      }
+    },
+    "development": {
+      "displayName": "Outpost Dev",
+      "ios": {
+        "bundleIdentifier": "com.tumbleweedlabs.outpost.dev",
+        "appGroup": "group.com.tumbleweedlabs.outpost.dev",
+        "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
+        "targets": {
+          "app": {
+            "name": "OutpostDev",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.dev",
+            "appGroup": "group.com.tumbleweedlabs.outpost.dev",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
+            "testOnly": false,
+            "enabled": true
+          },
+          "authRefreshHelper": {
+            "name": "OutpostAuthRefreshHelper",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.dev.auth-refresh-helper",
+            "appGroup": "group.com.tumbleweedlabs.outpost.dev",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
+            "testOnly": true,
+            "enabled": true
+          },
+          "notificationServiceExtension": {
+            "name": "OutpostDevNotificationService",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.dev.notification-service",
+            "appGroup": "group.com.tumbleweedlabs.outpost.dev",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
+            "testOnly": false,
+            "enabled": false
+          },
+          "shareExtension": {
+            "name": "OutpostDevShareExtension",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.dev.share",
+            "appGroup": "group.com.tumbleweedlabs.outpost.dev",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
+            "testOnly": false,
+            "enabled": false
+          },
+          "fileProviderExtension": {
+            "name": "OutpostDevFileProvider",
+            "bundleIdentifier": "com.tumbleweedlabs.outpost.dev.file-provider",
+            "appGroup": "group.com.tumbleweedlabs.outpost.dev",
+            "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
+            "testOnly": false,
+            "enabled": false
+          }
+        }
+      },
+      "android": {
+        "applicationId": "com.tumbleweedlabs.outpost.dev"
+      },
+      "oauth": {
+        "scheme": "com.tumbleweedlabs.outpost.dev",
+        "redirectUri": "com.tumbleweedlabs.outpost.dev:/oauth/callback"
+      }
+    }
+  }
+}

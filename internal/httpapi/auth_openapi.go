@@ -19,7 +19,11 @@ func registerAuthProtocolOperations(api huma.API) {
 	problemSchema := registerNamedSchema[Problem](oas.Components.Schemas, "Problem")
 	oauthErrorSchema := &huma.Schema{
 		Type: "object", Required: []string{"error"},
-		Properties: map[string]*huma.Schema{"error": {Type: "string"}},
+		Properties: map[string]*huma.Schema{
+			"error":                        {Type: "string"},
+			"error_description":            {Type: "string"},
+			"min_mobile_protocol_revision": {Type: "integer"},
+		},
 	}
 	oauthError := &huma.Response{Description: "OAuth protocol error", Content: map[string]*huma.MediaType{
 		"application/json": {Schema: oauthErrorSchema},
@@ -43,10 +47,15 @@ func registerAuthProtocolOperations(api huma.API) {
 			authQuery("scope", "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.", false),
 			authQuery("resource", "RFC 8707 canonical MCP resource URL for MCP clients.", false),
 			authQuery("state", "Client-generated value echoed in the redirect.", false),
+			authQuery("device_name", "Optional human-readable device name shown during consent and stored on the sign-in.", false),
+			authQuery("device_platform", "Optional client platform identifier (for example ios or android).", false),
+			authQuery("app_version", "Optional client app version string.", false),
+			authQuery(ParamMobileProtocolRevision, "Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol); optional for desktop, web, and MCP clients.", false),
+			authHeader(HeaderMobileProtocolRevision, "Optional integer mobile protocol revision header. Enforced for outpost-mobile when mobile_protocol_revision is omitted.", false),
 		},
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent).", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
-			"302": redirect, "400": oauthError, "429": oauthError, "503": oauthError, "500": oauthError,
+			"302": redirect, "400": oauthError, "426": oauthError, "429": oauthError, "503": oauthError, "500": oauthError,
 		},
 	})
 	oas.AddOperation(&huma.Operation{
@@ -58,14 +67,29 @@ func registerAuthProtocolOperations(api huma.API) {
 			"302": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError,
 		},
 	})
+	oauthTokenBody := oauthFormSchema([]string{"client_id", "grant_type"},
+		"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource",
+		"attempt_id", "device_name", "device_platform", "app_version", ParamMobileProtocolRevision)
+	maxAttemptIDLen := 128
+	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties["attempt_id"] = &huma.Schema{
+		Type:        "string",
+		Description: "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window.",
+		MaxLength:   &maxAttemptIDLen,
+	}
+	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties[ParamMobileProtocolRevision] = &huma.Schema{
+		Type:        "string",
+		Description: "Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol) and checked before token validation; optional for desktop and MCP clients.",
+	}
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthToken", Method: http.MethodPost, Path: auth.OAuthTokenPath, Tags: []string{"OAuth"},
 		Summary: "Exchange an authorization code or rotate a refresh token",
-		RequestBody: oauthFormSchema([]string{"client_id", "grant_type"},
-			"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope"),
+		Parameters: []*huma.Param{
+			authHeader(HeaderMobileProtocolRevision, "Integer mobile protocol revision header. Enforced for outpost-mobile before token validation (unless supplied via mobile_protocol_revision); optional for desktop and MCP clients.", false),
+		},
+		RequestBody: oauthTokenBody,
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Issued tokens", Content: map[string]*huma.MediaType{"application/json": {Schema: tokenSchema}}},
-			"400": oauthError, "503": oauthError, "500": oauthError,
+			"400": oauthError, "426": oauthError, "503": oauthError, "500": oauthError,
 		},
 	})
 	oas.AddOperation(&huma.Operation{
@@ -114,6 +138,10 @@ func registerAuthProtocolOperations(api huma.API) {
 
 func authQuery(name, description string, required bool) *huma.Param {
 	return &huma.Param{Name: name, In: "query", Required: required, Description: description, Schema: &huma.Schema{Type: "string"}}
+}
+
+func authHeader(name, description string, required bool) *huma.Param {
+	return &huma.Param{Name: name, In: "header", Required: required, Description: description, Schema: &huma.Schema{Type: "string"}}
 }
 
 func oauthFormSchema(required []string, fields ...string) *huma.RequestBody {

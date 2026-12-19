@@ -62,9 +62,12 @@ func registerSSEOpenAPISchemas(api huma.API) {
 	}
 
 	// Register a top-level union schema describing all SSE event data payloads.
+	// auth.revoked carries the same {"reason": string} payload shape as
+	// SSEAuthExpiredEvent; appending a duplicate branch to response oneOf is
+	// rejected by oasdiff (response-body-one-of-added) against v1.0.0.
 	reg.Map()["SSEEventEnvelope"] = &huma.Schema{
 		Title:       "SSEEventEnvelope",
-		Description: "Union of JSON event data payloads emitted on GET /api/v1/events (event: item.changed, job.updated, sync.status, preview.ready, auth.expired, resync.required, mail.counts_updated).",
+		Description: "Union of JSON event data payloads emitted on GET /api/v1/events (event: item.changed, job.updated, sync.status, preview.ready, auth.expired, auth.revoked, resync.required, mail.counts_updated).",
 		OneOf: []*huma.Schema{
 			itemChangedRef,
 			jobUpdatedRef,
@@ -83,7 +86,7 @@ func registerSSEOpenAPISchemas(api huma.API) {
 		Get: &huma.Operation{
 			OperationID: "streamEvents",
 			Summary:     "Stream live Workspace events via Server-Sent Events",
-			Description: "Authenticated per-User thin-signal SSE stream emitting item.changed (with monotonic seq as SSE id), job.updated, sync.status, preview.ready, auth.expired, resync.required, and mail.counts_updated events plus ': ping' keepalives every 25s.",
+			Description: "Authenticated per-User thin-signal SSE stream emitting item.changed (with monotonic seq as SSE id), job.updated, sync.status, preview.ready, auth.expired, auth.revoked, resync.required, and mail.counts_updated events plus ': ping' keepalives every 25s.",
 			Tags:        []string{"Events"},
 			Security:    authenticatedSecurity,
 			Parameters: []*huma.Param{

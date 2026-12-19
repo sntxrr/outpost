@@ -1,7 +1,9 @@
 FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS web-build
 WORKDIR /src/web
+COPY packages/api-client/package.json /src/packages/api-client/package.json
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
+COPY packages/api-client/src/ /src/packages/api-client/src/
 COPY web/index.html web/tsconfig.json web/vite.config.ts ./
 COPY web/public/ ./public/
 COPY web/src/ ./src/

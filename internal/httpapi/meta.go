@@ -19,19 +19,23 @@ type OAuthMeta struct {
 
 // MetaResponseBody is the payload of unauthenticated GET /api/v1/meta.
 type MetaResponseBody struct {
-	InstanceName          string    `json:"instance_name" doc:"Human-readable display name of the Instance."`
-	ServerVersion         string    `json:"server_version" doc:"Running Outpost server version."`
-	APIVersion            string    `json:"api_version" doc:"Current major HTTP API version."`
-	MinClientAPIVersion   string    `json:"min_client_api_version" doc:"Minimum client API version supported by this Instance."`
-	Initialized           bool      `json:"initialized" doc:"True once initial Admin setup has been completed."`
-	LoginModes            []string  `json:"login_modes" doc:"Enabled login modes (built_in, oidc)."`
-	ForgotPasswordEnabled bool      `json:"forgot_password_enabled" doc:"True when signed-out Users can request a password reset email from /login."`
-	RegistrationMode      string    `json:"registration_mode" enum:"invite_only,open" doc:"Instance registration policy (invite_only or open)."`
-	OIDC                  OIDCMeta  `json:"oidc" doc:"External OIDC availability and public display metadata."`
-	OAuth                 OAuthMeta `json:"oauth" doc:"OAuth 2.0 PKCE discovery endpoints."`
-	InsecureHTTPWarning   bool      `json:"insecure_http_warning" doc:"True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host in Warn mode; always false when HTTPS enforcement is active."`
-	SignInRefusedReason   string    `json:"sign_in_refused_reason,omitempty" enum:"https_required,untrusted_proxy,public_url_not_https" doc:"Request-scoped reason sign-in and authenticated requests are refused under HTTPS enforcement; omitted when allowed."`
-	HTTPSURL              string    `json:"https_url,omitempty" doc:"Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP."`
+	InstanceName               string    `json:"instance_name" doc:"Human-readable display name of the Instance."`
+	ServerVersion              string    `json:"server_version" doc:"Running Outpost server version."`
+	APIVersion                 string    `json:"api_version" doc:"Current major HTTP API version."`
+	MinClientAPIVersion        string    `json:"min_client_api_version" doc:"Minimum client API version supported by this Instance."`
+	MobileProtocolRevision     int       `json:"mobile_protocol_revision" doc:"Current whole-number mobile protocol revision supported by this Instance."`
+	MinMobileProtocolRevision  int       `json:"min_mobile_protocol_revision" doc:"Lowest mobile protocol revision this Instance accepts before returning app_too_old."`
+	WarnMobileProtocolRevision int       `json:"warn_mobile_protocol_revision" doc:"Mobile protocol revision below which apps show an update-soon warning."`
+	Capabilities               []string  `json:"capabilities" nullable:"false" doc:"Named Instance-level capabilities supported by this server."`
+	Initialized                bool      `json:"initialized" doc:"True once initial Admin setup has been completed."`
+	LoginModes                 []string  `json:"login_modes" doc:"Enabled login modes (built_in, oidc)."`
+	ForgotPasswordEnabled      bool      `json:"forgot_password_enabled" doc:"True when signed-out Users can request a password reset email from /login."`
+	RegistrationMode           string    `json:"registration_mode" enum:"invite_only,open" doc:"Instance registration policy (invite_only or open)."`
+	OIDC                       OIDCMeta  `json:"oidc" doc:"External OIDC availability and public display metadata."`
+	OAuth                      OAuthMeta `json:"oauth" doc:"OAuth 2.0 PKCE discovery endpoints."`
+	InsecureHTTPWarning        bool      `json:"insecure_http_warning" doc:"True when OUTPOST_PUBLIC_URL uses http:// on a non-loopback host in Warn mode; always false when HTTPS enforcement is active."`
+	SignInRefusedReason        string    `json:"sign_in_refused_reason,omitempty" enum:"https_required,untrusted_proxy,public_url_not_https" doc:"Request-scoped reason sign-in and authenticated requests are refused under HTTPS enforcement; omitted when allowed."`
+	HTTPSURL                   string    `json:"https_url,omitempty" doc:"Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP."`
 }
 
 type OIDCMeta struct {
@@ -88,18 +92,23 @@ func registerMetaRoute(api huma.API, deps Dependencies) {
 		}
 		forgotPasswordEnabled := initialized && cur != nil && cur.BuiltInLoginEnabled() &&
 			deps.Mailer != nil && deps.Mailer() != nil && deps.Mailer().Configured()
+		protoPolicy := mobileProtocolPolicy(deps)
 		return &metaOutput{
 			CacheControl: "no-store",
 			Body: MetaResponseBody{
-				InstanceName:          instanceName,
-				ServerVersion:         version.ServerVersion,
-				APIVersion:            version.APIVersion,
-				MinClientAPIVersion:   version.MinClientAPIVersion,
-				Initialized:           initialized,
-				LoginModes:            loginModes,
-				ForgotPasswordEnabled: forgotPasswordEnabled,
-				OIDC:                  oidcMeta,
-				RegistrationMode:      registrationMode,
+				InstanceName:               instanceName,
+				ServerVersion:              version.ServerVersion,
+				APIVersion:                 version.APIVersion,
+				MinClientAPIVersion:        version.MinClientAPIVersion,
+				MobileProtocolRevision:     protoPolicy.Current,
+				MinMobileProtocolRevision:  protoPolicy.Min,
+				WarnMobileProtocolRevision: protoPolicy.Warn,
+				Capabilities:               instanceCapabilities(),
+				Initialized:                initialized,
+				LoginModes:                 loginModes,
+				ForgotPasswordEnabled:      forgotPasswordEnabled,
+				OIDC:                       oidcMeta,
+				RegistrationMode:           registrationMode,
 				OAuth: OAuthMeta{
 					AuthorizationEndpoint: baseURL + auth.OAuthAuthorizePath,
 					TokenEndpoint:         baseURL + auth.OAuthTokenPath,

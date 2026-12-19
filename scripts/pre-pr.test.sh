@@ -253,7 +253,10 @@ if [[ "\${1:-}" == "list" ]]; then
     exec "$real_go" "\$@"
 fi
 echo "go \$*" >>"$t/calls.log"
-if [[ -n \${FAIL_GO_TEST:-} ]]; then
+if [[ "\${1:-}" == "build" && -n \${FAIL_GO_BUILD:-} ]]; then
+    exit 1
+fi
+if [[ "\${1:-}" == "test" && -n \${FAIL_GO_TEST:-} ]]; then
     exit 1
 fi
 exit 0
@@ -261,8 +264,15 @@ EOF
 
     cat >"$t/bin/npm" <<EOF
 #!/usr/bin/env bash
-echo "npm \$*" >>"$t/calls.log"
+if [[ -n \${OUTPOST_BIN:-} ]]; then
+    echo "OUTPOST_BIN=\${OUTPOST_BIN} npm \$*" >>"$t/calls.log"
+else
+    echo "npm \$*" >>"$t/calls.log"
+fi
 if [[ -n \${FAIL_NPM:-} ]]; then
+    exit 1
+fi
+if [[ "\$*" == *"--prefix mobile run test:integration"* && -n \${FAIL_MOBILE_INT:-} ]]; then
     exit 1
 fi
 exit 0
@@ -887,6 +897,168 @@ test_usage_unknown_ref_and_subdirectory() {
     assert_contains "$(plan_line "$out" "go-test")" "./internal/mid"
 }
 
+test_packages_and_mobile_mappings() {
+    new_repo
+    local out e2e_line mobile_line calls
+
+    # packages/api-client/src/* selects cross-pillar + shared web E2E and mobile checks.
+    mkdir -p packages/api-client/src packages/design-tokens/src mobile/src
+    printf 'export const x = 1;\n' >packages/api-client/src/client.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "e2e/drafts.e2e.ts"
+    assert_contains "$e2e_line" "e2e/ui-kit.e2e.ts"
+    assert_contains "$e2e_line" "e2e/shortcuts.e2e.ts"
+    assert_contains "$e2e_line" "e2e/notifications.e2e.ts"
+    assert_not_contains "$e2e_line" "(all specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+
+    stub_tools
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1)
+    calls=$(cat "$t/calls.log")
+    assert_contains "$calls" "make ci-mobile-checks"
+    assert_contains "$out" "PASS  ci-mobile-checks"
+
+    # When mobile/package.json exists without mobile/node_modules, fail with an actionable hint.
+    printf '{"name":"outpost-mobile"}\n' >mobile/package.json
+    : >"$t/calls.log"
+    local status=0
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1) || status=$?
+    ((status != 0)) || fail "expected non-zero exit when mobile/node_modules is missing; got: $out"
+    assert_contains "$out" "npm --prefix mobile ci"
+    assert_contains "$out" "FAIL  ci-mobile-checks"
+    assert_not_contains "$(cat "$t/calls.log")" "make ci-mobile-checks"
+    rm -f mobile/package.json
+    rm -f packages/api-client/src/client.ts
+
+    # packages/api-client/package.json selects all web E2E specs + mobile checks.
+    printf '{"name":"@outpost/api-client"}\n' >packages/api-client/package.json
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "npm --prefix web run test:e2e (all specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+    rm -f packages/api-client/package.json
+
+    # packages/design-tokens/* selects mobile checks without web E2E specs.
+    printf 'export const tokens = {};\n' >packages/design-tokens/src/index.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "(skip: no affected E2E specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+    rm -f packages/design-tokens/src/index.ts
+
+    # mobile/* selects mobile checks without web E2E specs.
+    printf 'export const screen = 1;\n' >mobile/src/app.tsx
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "(skip: no affected E2E specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+    rm -f mobile/src/app.tsx
+
+    # Unknown packages/<pkg>/* falls back to cross-pillar + shared web E2E + mobile checks and warns.
+    mkdir -p packages/future-pkg/src
+    printf 'export const future = 1;\n' >packages/future-pkg/src/index.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$out" "WARNING: unmapped packages/future-pkg/ directory"
+    assert_contains "$e2e_line" "e2e/drafts.e2e.ts"
+    assert_contains "$e2e_line" "e2e/ui-kit.e2e.ts"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+}
+
+test_mobile_integration_selection_and_binary_reuse() {
+    new_repo
+    mkdir -p mobile/src mobile/node_modules packages/api-client/src internal/auth internal/sync internal/httpapi
+    printf 'package auth\n\nfunc Ok() bool { return true }\n' >internal/auth/auth.go
+    printf 'package sync\n\nfunc Ok() bool { return true }\n' >internal/sync/sync.go
+    printf 'package httpapi\n\nfunc Ok() bool { return true }\n' >internal/httpapi/api.go
+    commit "add auth sync httpapi packages"
+    git checkout -q main
+    git merge -q --no-edit branch
+    git checkout -q branch
+
+    local out mobile_line int_line calls status
+
+    # 1. Unrelated Go package does NOT select mobile integration.
+    printf 'package leaf\n\nfunc Value() int { return 99 }\n' >internal/leaf/leaf.go
+    out=$("$script" --list main 2>&1)
+    int_line=$(plan_line "$out" "mobile-int")
+    assert_contains "$int_line" "(skip: mobile integration not affected)"
+    git checkout -q -- internal/leaf/leaf.go
+
+    # 2. Server auth/sync/httpapi changes select [mobile-int] when mobile/node_modules exists,
+    #    without triggering [mobile] (ci-mobile-checks).
+    local pkg_file
+    for pkg_file in internal/auth/auth.go internal/sync/sync.go internal/httpapi/api.go; do
+        printf '\n// mobile integration trigger\n' >>"$pkg_file"
+        out=$("$script" --list main 2>&1)
+        mobile_line=$(plan_line "$out" "mobile")
+        int_line=$(plan_line "$out" "mobile-int")
+        assert_contains "$mobile_line" "(skip: mobile not affected)"
+        assert_contains "$int_line" "npm --prefix mobile run test:integration"
+        git checkout -q -- "$pkg_file"
+    done
+
+    # 3. Missing mobile/node_modules skips [mobile-int] cleanly when only server auth changed.
+    rmdir mobile/node_modules
+    printf '\n// mobile integration trigger\n' >>internal/auth/auth.go
+    out=$("$script" --list main 2>&1)
+    int_line=$(plan_line "$out" "mobile-int")
+    assert_contains "$int_line" "(skip: mobile/node_modules not installed)"
+    stub_tools
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1)
+    assert_not_contains "$(cat "$t/calls.log")" "test:integration"
+    assert_contains "$out" "Result: PASS"
+    git checkout -q -- internal/auth/auth.go
+    mkdir -p mobile/node_modules
+
+    # 4. mobile/* change + mobile/node_modules + executable ./outpost reuses ./outpost via OUTPOST_BIN.
+    printf 'export const screen = 1;\n' >mobile/src/app.tsx
+    printf '#!/usr/bin/env bash\nexit 0\n' >outpost
+    chmod +x outpost
+    stub_tools
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1)
+    calls=$(cat "$t/calls.log")
+    assert_contains "$calls" "make ci-mobile-checks"
+    assert_contains "$calls" "OUTPOST_BIN=$t/outpost npm --prefix mobile run test:integration"
+    assert_not_contains "$calls" "go build -o "
+    assert_contains "$out" "PASS  mobile-integration"
+
+    # 5. When ./outpost is absent (or ci-contract-checks failed), builds once via go build and passes OUTPOST_BIN.
+    rm -f outpost
+    : >"$t/calls.log"
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1)
+    calls=$(cat "$t/calls.log")
+    assert_contains "$calls" "go build -o "
+    assert_contains "$calls" " ./cmd/outpost"
+    assert_contains "$calls" "npm --prefix mobile run test:integration"
+    assert_contains "$out" "PASS  mobile-integration"
+
+    # 6. Failure in mobile integration is reported without aborting remaining steps.
+    : >"$t/calls.log"
+    status=0
+    out=$(FAIL_MOBILE_INT=1 PATH="$t/bin:$PATH" "$script" main 2>&1) || status=$?
+    ((status != 0)) || fail "expected non-zero exit when mobile integration fails; got: $out"
+    assert_contains "$out" "FAIL  mobile-integration"
+    assert_contains "$(cat "$t/calls.log")" "check-new-tests --fast --no-build main"
+
+    # 7. packages/api-client/* also triggers [mobile-int] when mobile/node_modules exists.
+    rm -f mobile/src/app.tsx
+    printf 'export const client = 1;\n' >packages/api-client/src/client.ts
+    out=$("$script" --list main 2>&1)
+    int_line=$(plan_line "$out" "mobile-int")
+    assert_contains "$int_line" "npm --prefix mobile run test:integration"
+}
+
 lint
 run test_go_changes_and_direct_reverse_deps
 run test_test_only_reverse_deps
@@ -899,6 +1071,8 @@ run test_docs_only_diff
 run test_ancestor_warning
 run test_execution_reuses_binary_and_runs_all_steps_on_failure
 run test_usage_unknown_ref_and_subdirectory
+run test_packages_and_mobile_mappings
+run test_mobile_integration_selection_and_binary_reuse
 wait_all
 
 if ((failures > 0)); then

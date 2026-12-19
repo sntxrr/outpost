@@ -1,0 +1,1268 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { createOutpostClient } from '@outpost/api-client';
+import { focusManager, onlineManager, QueryClient, useQueryClient } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import React, { useEffect } from 'react';
+import { AppState, Text, View } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import {
+  createFileWipeInProgressMarkerStore,
+  createMemoryAuthStoreBridge,
+  createPreFirstPaintAppearanceStore,
+  createSessionMetadataStore,
+  useOptionalAuthStore,
+} from '../auth';
+import { AppShell } from '../navigation';
+import { SignedInCompatibilityBanner } from '../screens/auth';
+import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
+import { openMobileStorage } from '../storage';
+import {
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+  createNodeTextFileStore,
+} from '../storage/node-sqlite-adapter';
+import { useTheme } from '../theme';
+import { AuthGate } from './auth-gate';
+import {
+  type AuthCredentialRecord,
+  type AuthSessionProvider,
+  type ForegroundAppState,
+  type ForegroundLifecycleListener,
+  type ForegroundLifecycleSource,
+  type InstanceReachabilityState,
+  type TerminalWipeEvent,
+} from './contracts';
+import { useOptionalMobileRuntime } from './mobile-runtime-context';
+import {
+  RootProviders,
+  useAuthSession,
+  useForegroundEffect,
+  useForegroundLifecycle,
+  useInstanceReachability,
+  useOutpostApiClient,
+  useTerminalWipe,
+} from './root-providers';
+
+const initialMetrics = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 47, left: 0, right: 0, bottom: 34 },
+};
+
+function createFakeForegroundSource(initial: ForegroundAppState = 'foreground') {
+  let state: ForegroundAppState = initial;
+  const listeners = new Set<ForegroundLifecycleListener>();
+
+  const source: ForegroundLifecycleSource = {
+    getState: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return {
+    source,
+    listenerCount: () => listeners.size,
+    emit: (next: ForegroundAppState) => {
+      state = next;
+      for (const listener of [...listeners]) {
+        listener(next);
+      }
+    },
+  };
+}
+
+describe('RootProviders and shared Stage B core contracts', () => {
+  it('provides non-destructive default adapters and QueryClient when mounted without overrides', async () => {
+    let observedClientPresent = false;
+    let defaultAuth: AuthSessionProvider | null = null;
+
+    function DefaultProbe() {
+      const auth = useAuthSession();
+      const lifecycle = useForegroundLifecycle();
+      const reachability = useInstanceReachability();
+      const queryClient = useQueryClient();
+      observedClientPresent = Boolean(queryClient);
+      defaultAuth = auth;
+
+      return (
+        <Text testID="default-probe">
+          {`${auth.state.status}|${lifecycle.state}|${reachability.status}`}
+        </Text>
+      );
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders>
+          <DefaultProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    const expectedLifecycle = AppState.currentState === 'active' ? 'foreground' : 'background';
+    expect(observedClientPresent).toBe(true);
+    expect(screen.getByTestId('default-probe').props.children).toBe(
+      `signed_out|${expectedLifecycle}|unknown`,
+    );
+
+    // Placeholder default refresh must never return terminal_rejected (which requests a wipe).
+    const refreshResult = await defaultAuth!.refreshSession();
+    expect(refreshResult.status).toBe('transient_error');
+  });
+
+  it('exposes injected AuthSessionProvider and OutpostApiClient to child hooks', async () => {
+    const authSession: AuthSessionProvider = {
+      state: {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_123',
+        isAdmin: true,
+        protocolStatus: 'compatible',
+        capabilities: ['mobile_pairing'],
+      },
+      getAccessToken: async () => 'tok_mobile_abc',
+      refreshSession: async () => ({
+        status: 'ok',
+        accessToken: 'tok_mobile_refreshed',
+        accessExpiresAt: '2026-12-19T00:00:00Z',
+      }),
+      signOut: async () => undefined,
+    };
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      auth: { mode: 'bearer', getAccessToken: authSession.getAccessToken },
+    });
+
+    let capturedAuth: AuthSessionProvider | null = null;
+    let capturedClient: ReturnType<typeof useOutpostApiClient> = null;
+
+    function AuthProbe() {
+      capturedAuth = useAuthSession();
+      capturedClient = useOutpostApiClient();
+      return <Text testID="auth-status">{capturedAuth.state.status}</Text>;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders authSession={authSession} apiClient={apiClient}>
+          <AuthProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('auth-status').props.children).toBe('signed_in');
+    expect(capturedAuth).toBe(authSession);
+    expect(capturedClient).toBe(apiClient);
+  });
+
+  it('orders terminal-wipe stages credentials-first and runs every participant even if one throws', async () => {
+    const events: string[] = [];
+    const onTerminalWipe = jest.fn(async (event: TerminalWipeEvent) => {
+      events.push(`root:${event.reason}`);
+    });
+
+    let triggerWipeRef: ((event: TerminalWipeEvent) => Promise<void>) | null = null;
+
+    function WipeProbe() {
+      const wipe = useTerminalWipe();
+      triggerWipeRef = wipe.triggerWipe;
+
+      useEffect(() => {
+        // Deliberately register cache and storage BEFORE credentials to prove stage ordering.
+        const unregCache = wipe.registerParticipant(
+          'cache',
+          async (event) => {
+            events.push(`cache:${event.reason}`);
+          },
+          { stage: 'cache' },
+        );
+        const unregStorage = wipe.registerParticipant(
+          'storage',
+          async (event) => {
+            events.push(`storage:${event.reason}`);
+            throw new Error('cache dir missing');
+          },
+          { stage: 'storage' },
+        );
+        const unregCreds = wipe.registerParticipant(
+          'credentials',
+          async (event) => {
+            events.push(`credentials:${event.reason}`);
+          },
+          { stage: 'credentials' },
+        );
+        return () => {
+          unregCache();
+          unregStorage();
+          unregCreds();
+        };
+      }, [wipe]);
+
+      return <View testID="wipe-probe" />;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders onTerminalWipe={onTerminalWipe}>
+          <WipeProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    await expect(
+      triggerWipeRef!({
+        reason: 'auth_revoked',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_123',
+      }),
+    ).rejects.toThrow(/cache dir missing/);
+
+    expect(events).toEqual([
+      'credentials:auth_revoked',
+      'storage:auth_revoked',
+      'cache:auth_revoked',
+      'root:auth_revoked',
+    ]);
+    expect(onTerminalWipe).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces concurrent terminal-wipe triggers into one pass while recording all observed reasons', async () => {
+    let markStarted!: () => void;
+    const wipeStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let releaseWipe!: () => void;
+    const wipeRelease = new Promise<void>((resolve) => {
+      releaseWipe = resolve;
+    });
+
+    const observedAtRoot: TerminalWipeEvent[] = [];
+    const onTerminalWipe = jest.fn(async (event: TerminalWipeEvent) => {
+      observedAtRoot.push(event);
+    });
+
+    let triggerWipeRef: ((event: TerminalWipeEvent) => Promise<void>) | null = null;
+    function CoalesceProbe() {
+      const wipe = useTerminalWipe();
+      triggerWipeRef = wipe.triggerWipe;
+
+      useEffect(() => {
+        return wipe.registerParticipant(
+          'credentials',
+          async () => {
+            markStarted();
+            await wipeRelease;
+          },
+          { stage: 'credentials' },
+        );
+      }, [wipe]);
+
+      return null;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders onTerminalWipe={onTerminalWipe}>
+          <CoalesceProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    const p1 = triggerWipeRef!({ reason: 'refresh_rejected' });
+    await wipeStarted;
+    const p2 = triggerWipeRef!({ reason: 'auth_revoked' });
+    releaseWipe();
+    await Promise.all([p1, p2]);
+
+    expect(onTerminalWipe).toHaveBeenCalledTimes(1);
+    expect(observedAtRoot[0]?.reason).toBe('refresh_rejected');
+    expect(observedAtRoot[0]?.coalescedReasons).toEqual(['refresh_rejected', 'auth_revoked']);
+  });
+
+  it('bridges foreground lifecycle and reachability into TanStack Query focusManager and onlineManager', async () => {
+    const fake = createFakeForegroundSource('foreground');
+    const transitions: string[] = [];
+
+    function LifecycleProbe() {
+      const lifecycle = useForegroundLifecycle();
+      useForegroundEffect({
+        onForeground: () => transitions.push('foreground'),
+        onBackground: () => transitions.push('background'),
+      });
+      return <Text testID="lifecycle-state">{lifecycle.state}</Text>;
+    }
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders
+          foregroundLifecycleSource={fake.source}
+          reachability={{ status: 'offline', lastReachableAt: null, reason: 'instance_unreachable' }}
+        >
+          <LifecycleProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('lifecycle-state').props.children).toBe('foreground');
+    expect(focusManager.isFocused()).toBe(true);
+    expect(onlineManager.isOnline()).toBe(false);
+    expect(fake.listenerCount()).toBe(1);
+
+    await act(async () => {
+      fake.emit('background');
+      // Duplicate background emission must not trigger duplicate onBackground callbacks.
+      fake.emit('background');
+    });
+    expect(screen.getByTestId('lifecycle-state').props.children).toBe('background');
+    expect(focusManager.isFocused()).toBe(false);
+    expect(transitions).toEqual(['background']);
+
+    await act(async () => {
+      fake.emit('foreground');
+    });
+    expect(screen.getByTestId('lifecycle-state').props.children).toBe('foreground');
+    expect(focusManager.isFocused()).toBe(true);
+    expect(transitions).toEqual(['background', 'foreground']);
+
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders
+          foregroundLifecycleSource={fake.source}
+          reachability={{ status: 'online', lastReachableAt: '2026-12-18T22:00:00Z', reason: null }}
+        >
+          <LifecycleProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+    expect(onlineManager.isOnline()).toBe(true);
+
+    await view.unmount();
+    expect(fake.listenerCount()).toBe(0);
+  });
+
+  it('renders the shell offline-indicator slot inside AppShell only when populated', async () => {
+    const offlineState: InstanceReachabilityState = {
+      status: 'offline',
+      lastReachableAt: '2026-12-18T22:00:00Z',
+      reason: 'instance_unreachable',
+    };
+
+    const renderOffline = (state: InstanceReachabilityState) =>
+      state.status === 'offline' ? (
+        <Text testID="custom-offline-banner">{`Cannot reach Instance (${state.reason})`}</Text>
+      ) : null;
+
+    const first = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders reachability={offlineState} renderOfflineIndicator={renderOffline}>
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <Text testID="body">Inbox</Text>
+          </AppShell>
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('shell-offline-indicator-slot')).toBeTruthy();
+    expect(screen.getByTestId('custom-offline-banner').props.children).toBe(
+      'Cannot reach Instance (instance_unreachable)',
+    );
+
+    await first.unmount();
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders
+          reachability={{ status: 'online', lastReachableAt: '2026-12-18T22:01:00Z', reason: null }}
+          renderOfflineIndicator={renderOffline}
+        >
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <Text testID="body">Inbox</Text>
+          </AppShell>
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.queryByTestId('shell-offline-indicator-slot')).toBeNull();
+  });
+});
+
+function makeAuthRecord(overrides: Partial<AuthCredentialRecord> = {}): AuthCredentialRecord {
+  return {
+    instanceUrl: 'https://outpost.example.test',
+    clientId: 'outpost-mobile',
+    familyId: 'oaf_root_1',
+    refreshToken: 'ref_root_1',
+    accessToken: 'acc_root_1',
+    accessExpiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+    pendingAttemptId: null,
+    ...overrides,
+  };
+}
+
+describe('Live RootProviders wiring & AuthGate (#1047)', () => {
+  it('gates routes by auth state: signed_out, unreadable_credentials, app_too_old, and signed_in', async () => {
+    const signedOutAuth: AuthSessionProvider = {
+      state: { status: 'signed_out', reason: 'initial' },
+      getAccessToken: () => null,
+      refreshSession: async () => ({ status: 'transient_error', error: new Error('none') }),
+      signOut: async () => undefined,
+    };
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders authSession={signedOutAuth}>
+          <AuthGate>
+            <Text testID="signed-in-app-shell">Main Shell</Text>
+          </AuthGate>
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('auth-address-screen')).toBeTruthy();
+    expect(screen.queryByTestId('signed-in-app-shell')).toBeNull();
+
+    // Unreadable credentials shows recovery screen first, then SignInFlowScreen after tap.
+    const unreadableAuth: AuthSessionProvider = {
+      ...signedOutAuth,
+      state: { status: 'signed_out', reason: 'unreadable_credentials' },
+    };
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders authSession={unreadableAuth}>
+          <AuthGate>
+            <Text testID="signed-in-app-shell">Main Shell</Text>
+          </AuthGate>
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('auth-unreadable-credentials-screen')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('auth-sign-in-again-button'));
+    expect(screen.getByTestId('auth-address-screen')).toBeTruthy();
+
+    // app_too_old renders CompatibilityBlockScreen (AppTooOldScreen), never wiping.
+    const appTooOldAuth: AuthSessionProvider = {
+      ...signedOutAuth,
+      state: {
+        status: 'app_too_old',
+        instanceUrl: 'https://outpost.example.test',
+        minMobileProtocolRevision: 2,
+        serverVersion: '1.5.0',
+      },
+    };
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders authSession={appTooOldAuth}>
+          <AuthGate>
+            <Text testID="signed-in-app-shell">Main Shell</Text>
+          </AuthGate>
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('auth-app-too-old-screen')).toBeTruthy();
+    expect(screen.queryByTestId('signed-in-app-shell')).toBeNull();
+
+    // signed_in mounts the main six-App shell + SignedInCompatibilityBanner.
+    const signedInAuth: AuthSessionProvider = {
+      ...signedOutAuth,
+      state: {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_admin',
+        isAdmin: true,
+        protocolStatus: 'warn_server_update_soon',
+        capabilities: ['mobile_pairing'],
+      },
+    };
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders authSession={signedInAuth}>
+          <AuthGate>
+            <SignedInCompatibilityBanner />
+            <Text testID="signed-in-app-shell">Main Shell</Text>
+          </AuthGate>
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('signed-in-app-shell')).toBeTruthy();
+    expect(screen.getByTestId('auth-compatibility-banner-server_update_soon')).toBeTruthy();
+  });
+
+  it('hydrates pre-first-paint appearance, opens cached SQLite storage before network, wires sync/queue/banner/offline indicator, and finishes incomplete startup wipe', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-live-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      // Seed pre-first-paint appearance, session metadata, and cached query snapshot on disk.
+      const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await appearanceStore.write({
+        paletteId: 'tokyo-night',
+        mode: 'dark',
+        desktopSurface: 'inset',
+      });
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+        isAdmin: true,
+      });
+
+      const seedStorage = await openMobileStorage({
+        roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_1' },
+        driver,
+        filesystem,
+      });
+      await seedStorage.cache.saveQuerySnapshot({
+        queryHash: '["cached","item"]',
+        queryKey: ['cached', 'item'],
+        data: { title: 'Instant offline snapshot' },
+        dataUpdatedAt: Date.now(),
+        etag: null,
+        latestSeq: null,
+        persistedAt: new Date().toISOString(),
+      });
+      await seedStorage.close();
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+
+      // Simulate offline / unreachable network so we prove cached hydration + offline banner work without network.
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      function LiveProbe() {
+        const { paletteId, mode, surface } = useTheme();
+        const authStore = useOptionalAuthStore();
+        const mobileRuntime = useOptionalMobileRuntime();
+        const qc = useQueryClient();
+        const cachedData = qc.getQueryData<{ title: string }>(['cached', 'item']);
+
+        return (
+          <View>
+            <Text testID="live-theme">{`${paletteId}|${mode}|${surface}`}</Text>
+            <Text testID="live-store">{authStore ? 'present' : 'missing'}</Text>
+            <Text testID="live-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
+            <Text testID="live-sync">{mobileRuntime?.syncEngine ? 'wired' : 'missing'}</Text>
+            <Text testID="live-queue">{mobileRuntime?.queueEngine ? 'wired' : 'missing'}</Text>
+            <Text testID="live-cached-title">{cachedData?.title ?? 'empty'}</Text>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <LiveProbe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('live-storage').props.children).toBe('open');
+          expect(screen.getByTestId('live-cached-title').props.children).toBe(
+            'Instant offline snapshot',
+          );
+        },
+        { timeout: 5000 },
+      );
+
+      expect(screen.getByTestId('live-theme').props.children).toBe('tokyo-night|dark|inset');
+      expect(screen.getByTestId('live-store').props.children).toBe('present');
+      expect(screen.getByTestId('live-sync').props.children).toBe('wired');
+      expect(screen.getByTestId('live-queue').props.children).toBe('wired');
+
+      await view.unmount();
+
+      // Now place an incomplete durable wipe-in-progress marker on disk and reboot RootProviders:
+      // it MUST finish wiping everything and render SignInFlowScreen, never mounting signed-in UI.
+      const markerStore = createFileWipeInProgressMarkerStore(roots, textFileStore);
+      await markerStore.write({
+        reason: 'auth_revoked',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+      });
+
+      const queryClient2 = new QueryClient();
+      const view2 = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient2}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <Text testID="should-not-mount">Signed In UI</Text>
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('auth-address-screen')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+
+      expect(screen.queryByTestId('should-not-mount')).toBeNull();
+      expect(await markerStore.read()).toBeNull();
+      expect(await bridge.readCredentials()).toEqual({ status: 'empty' });
+      expect(await bridge.getSignInMarker()).toEqual({ signedIn: false });
+      expect(await appearanceStore.read()).toBeNull();
+      expect(await sessionMetaStore.read()).toBeNull();
+
+      await view2.unmount();
+      queryClient2.clear();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('wipes orphaned local data when cold boot sees empty Keychain (H1) while preserving data and showing unlock screen on temporarily_unavailable (L2)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-h1-l2-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await appearanceStore.write({ paletteId: 'nordic', mode: 'dark' });
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_orphan',
+        userId: 'usr_orphan',
+        email: 'orphan@example.test',
+        displayName: 'Orphan User',
+      });
+      const seeded = await openMobileStorage({
+        roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_orphan' },
+        driver,
+        filesystem,
+      });
+      await seeded.close();
+
+      // 1. L2: Locked device before first unlock (temporarily_unavailable) must NOT wipe
+      //    and must show the unlock screen instead of SignInFlowScreen, then recover on foreground.
+      const lockedBridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord({ familyId: 'oaf_orphan' }),
+        initialInstallMarker: true,
+        initialTemporarilyUnavailableError: { message: 'Locked before first unlock' },
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Offline');
+      }) as unknown as typeof fetch;
+
+      const viewLocked = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: lockedBridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <Text testID="unlocked-shell">Unlocked Shell</Text>
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('auth-temporarily-unavailable-screen')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+      expect(screen.queryByTestId('auth-address-screen')).toBeNull();
+      expect(await sessionMetaStore.read()).not.toBeNull();
+
+      // Unlock device and return to foreground -> recovers automatically into signed-in shell!
+      lockedBridge.clearTemporarilyUnavailable();
+      await act(async () => {
+        fakeLifecycle.emit('foreground');
+      });
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('unlocked-shell')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+      await viewLocked.unmount();
+
+      // 2. H1: Empty Keychain (e.g. helper process cleared credentials on invalid_grant)
+      //    MUST wipe all orphaned databases, session metadata, and appearance copy on boot.
+      const emptyBridge = createMemoryAuthStoreBridge({
+        initialRecord: null,
+        initialInstallMarker: true,
+      });
+      const queryClient2 = new QueryClient();
+      const viewEmpty = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient2}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: emptyBridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <Text testID="should-not-mount-h1">Signed In</Text>
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('auth-address-screen')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+      expect(await filesystem.exists(seeded.layout.cacheDbPath)).toBe(false);
+      expect(await filesystem.exists(seeded.layout.durableDbPath)).toBe(false);
+      expect(await sessionMetaStore.read()).toBeNull();
+      expect(await appearanceStore.read()).toBeNull();
+
+      await viewEmpty.unmount();
+      queryClient2.clear();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries failed /api/v1/me to start storage/sync/queue (M1) and syncs server Appearance automatically on sign-in (M3)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-m1-m3-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
+
+      let meCalls = 0;
+      const mockFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith('/api/v1/me')) {
+          meCalls += 1;
+          if (meCalls === 1) {
+            return new Response(JSON.stringify({ title: 'Temporary 503' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              id: 'usr_recovered',
+              email: 'maya@example.test',
+              username: 'maya',
+              display_name: 'Maya Lin',
+              is_admin: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              mobile_protocol_revision: 1,
+              min_mobile_protocol_revision: 1,
+              warn_mobile_protocol_revision: 1,
+              server_version: '1.1.0',
+              capabilities: ['mobile_pairing'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me/capabilities')) {
+          return new Response(JSON.stringify({ capabilities: ['mobile_pairing'] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/v1/me/preferences')) {
+          return new Response(
+            JSON.stringify({
+              theme: 'evergreen',
+              mode: 'dark',
+              surface: 'hybrid',
+              etag: '"pref-m3"',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"pref-m3"' } },
+          );
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      function M1M3Probe() {
+        const { paletteId, mode, surface } = useTheme();
+        const mobileRuntime = useOptionalMobileRuntime();
+        return (
+          <View>
+            <Text testID="m1-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
+            <Text testID="m3-theme">{`${paletteId}|${mode}|${surface}`}</Text>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: mockFetch,
+              enableNetworkListener: false,
+              profileRetryInitialDelayMs: 10,
+            }}
+          >
+            <AuthGate>
+              <M1M3Probe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // Even though first /api/v1/me returned 503, retry recovers userId -> opens MobileStorage
+      // AND automatically applies server Appearance + seeds pre-first-paint cache!
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('m1-storage').props.children).toBe('open');
+          expect(screen.getByTestId('m3-theme').props.children).toBe('evergreen|dark|hybrid');
+        },
+        { timeout: 5000 },
+      );
+      expect(meCalls).toBeGreaterThanOrEqual(2);
+      expect(await appearanceStore.read()).toEqual({
+        paletteId: 'evergreen',
+        mode: 'dark',
+        desktopSurface: 'hybrid',
+        etag: '"pref-m3"',
+      });
+
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never hangs on splash if startup wipe or boot fails (H2 & H3) and forces signed_out', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-h2-h3-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const textFileStore = createNodeTextFileStore();
+    const markerStore = createFileWipeInProgressMarkerStore(roots, textFileStore);
+    const queryClient = new QueryClient();
+
+    try {
+      await markerStore.write({ reason: 'user_sign_out' });
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      // Inject a filesystem whose remove() always throws so startup wipe fails.
+      const failingFs = {
+        ...createNodeStorageFilesystem(),
+        remove: jest.fn(async () => {
+          throw new Error('EIO disk full');
+        }),
+      };
+
+      let onReadyCalled = false;
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={createFakeForegroundSource('background').source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: createNodeSqliteDriver(),
+              filesystem: failingFs,
+              textFileStore,
+              enableNetworkListener: false,
+              onReady: () => {
+                onReadyCalled = true;
+              },
+            }}
+          >
+            <AuthGate>
+              <Text testID="h2-should-not-mount">Signed In</Text>
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(onReadyCalled).toBe(true);
+          expect(screen.getByTestId('auth-address-screen')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+      expect(screen.queryByTestId('h2-should-not-mount')).toBeNull();
+
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('updates Appearance live on SSE item.changed for preferences without background/foreground resume and guards against self-patch re-entrancy (L1)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-l1-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('foreground');
+      const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
+
+      let serverPrefs = {
+        theme: 'graphite',
+        mode: 'light',
+        surface: 'inset',
+        etag: '"pref-seq-1"',
+      };
+      let serverSeq = 1;
+      let preferenceGetCalls = 0;
+
+      const encoder = new TextEncoder();
+      const sseHandle: { controller: ReadableStreamDefaultController<Uint8Array> | null } = {
+        controller: null,
+      };
+      let resolveSseConnected!: () => void;
+      const sseConnectedPromise = new Promise<void>((resolve) => {
+        resolveSseConnected = resolve;
+      });
+
+      const emitSseEvent = (eventName: string, data: Record<string, unknown>, id?: string) => {
+        const lines: string[] = [];
+        if (id) {
+          lines.push(`id: ${id}`);
+        }
+        lines.push(`event: ${eventName}`);
+        lines.push(`data: ${JSON.stringify(data)}`);
+        sseHandle.controller?.enqueue(encoder.encode(`${lines.join('\n')}\n\n`));
+      };
+
+      const mockFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const method =
+          init?.method ?? (input instanceof Request ? input.method : 'GET');
+
+        if (url.endsWith('/api/v1/me')) {
+          return new Response(
+            JSON.stringify({
+              id: 'usr_l1',
+              email: 'maya@example.test',
+              username: 'maya',
+              display_name: 'Maya Lin',
+              is_admin: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              mobile_protocol_revision: 1,
+              min_mobile_protocol_revision: 1,
+              warn_mobile_protocol_revision: 1,
+              server_version: '1.1.0',
+              capabilities: ['mobile_pairing'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me/capabilities')) {
+          return new Response(JSON.stringify({ capabilities: ['mobile_pairing'] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/v1/sync/changes')) {
+          return new Response(
+            JSON.stringify({ items: [], latest_seq: serverSeq, has_more: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/events')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              sseHandle.controller = controller;
+              resolveSseConnected();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'X-Outpost-Latest-Seq': String(serverSeq),
+            },
+          });
+        }
+        if (url.endsWith('/api/v1/me/preferences') && method === 'GET') {
+          preferenceGetCalls += 1;
+          return new Response(JSON.stringify(serverPrefs), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              ETag: serverPrefs.etag,
+              'X-Outpost-Latest-Seq': String(serverSeq),
+            },
+          });
+        }
+        if (url.endsWith('/api/v1/me/preferences') && method === 'PATCH') {
+          const rawBody =
+            typeof init?.body === 'string'
+              ? init.body
+              : input instanceof Request
+                ? await input.clone().text()
+                : '{}';
+          const patch = JSON.parse(rawBody) as Partial<typeof serverPrefs>;
+          serverSeq += 1;
+          serverPrefs = {
+            ...serverPrefs,
+            ...(patch.theme ? { theme: patch.theme } : {}),
+            ...(patch.mode ? { mode: patch.mode } : {}),
+            ...(patch.surface ? { surface: patch.surface } : {}),
+            etag: `"pref-seq-${serverSeq}"`,
+          };
+          return new Response(JSON.stringify(serverPrefs), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              ETag: serverPrefs.etag,
+              'X-Outpost-Latest-Seq': String(serverSeq),
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      let capturedApiClient: ReturnType<typeof useOutpostApiClient> = null;
+      let capturedSyncEngine: NonNullable<ReturnType<typeof useOptionalMobileRuntime>>['syncEngine'] =
+        null;
+
+      function L1Probe() {
+        const { paletteId, mode, surface } = useTheme();
+        capturedApiClient = useOutpostApiClient();
+        capturedSyncEngine = useOptionalMobileRuntime()?.syncEngine ?? null;
+        return <Text testID="l1-theme">{`${paletteId}|${mode}|${surface}`}</Text>;
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: mockFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <L1Probe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await sseConnectedPromise;
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('l1-theme').props.children).toBe('graphite|light|inset');
+          expect(capturedSyncEngine?.getSnapshot().sseState).toBe('connected');
+        },
+        { timeout: 5000 },
+      );
+
+      // 1. Web saves a new Appearance preference -> server emits SSE item.changed.
+      //    Open phone updates live without background/foreground resume!
+      serverSeq = 2;
+      serverPrefs = {
+        theme: 'tokyo-night',
+        mode: 'dark',
+        surface: 'hybrid',
+        etag: '"pref-seq-2"',
+      };
+      await act(async () => {
+        emitSseEvent(
+          'item.changed',
+          {
+            seq: 2,
+            pillar: 'settings',
+            resource_type: 'preferences',
+            resource_id: 'usr_l1',
+            op: 'upsert',
+            etag: serverPrefs.etag,
+          },
+          '2',
+        );
+      });
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('l1-theme').props.children).toBe('tokyo-night|dark|hybrid');
+        },
+        { timeout: 5000 },
+      );
+      expect(await appearanceStore.read()).toEqual({
+        paletteId: 'tokyo-night',
+        mode: 'dark',
+        desktopSurface: 'hybrid',
+        etag: '"pref-seq-2"',
+      });
+
+      // 2. Mobile itself patches preferences (seq 3) and then receives its own SSE echo.
+      //    Re-entrancy guard MUST skip a redundant GET /api/v1/me/preferences!
+      const getsBeforeMobilePatch = preferenceGetCalls;
+      expect(capturedApiClient).not.toBeNull();
+      const patched = await patchAppearancePreferences(capturedApiClient!, {
+        patch: { paletteId: 'evergreen', mode: 'light' },
+        ifMatch: '"pref-seq-2"',
+        queryClient,
+        appearanceCacheStore: appearanceStore,
+      });
+      expect(patched.status).toBe('ok');
+
+      await act(async () => {
+        emitSseEvent(
+          'item.changed',
+          {
+            seq: 3,
+            pillar: 'settings',
+            resource_type: 'preferences',
+            resource_id: 'usr_l1',
+            op: 'upsert',
+            etag: '"pref-seq-3"',
+          },
+          '3',
+        );
+      });
+
+      await waitFor(
+        () => {
+          expect(capturedSyncEngine?.getSnapshot().cursor).toBe('3');
+        },
+        { timeout: 5000 },
+      );
+      expect(preferenceGetCalls).toBe(getsBeforeMobilePatch);
+
+      sseHandle.controller?.close();
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});

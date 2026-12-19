@@ -1,0 +1,455 @@
+import { parseLatestSeq, parseProblemDetails } from '@outpost/api-client';
+import type { QueryClient } from '@tanstack/react-query';
+
+import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
+import type { AppTooOldDetails, TerminalWipeEvent, TerminalWipeReason } from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl, parseAppTooOld } from '../core/http';
+import type { CacheStore } from '../storage/cache-db';
+import {
+  invalidateAllSyncQueries,
+  invalidateQueriesForChanges,
+  type SyncPillarInvalidationRegistry,
+} from './invalidation';
+import {
+  classifyReachabilityFailure,
+  type InstanceReachabilityTracker,
+} from './reachability';
+import type { SyncAuthSession, SyncChangeItem } from './types';
+
+export const DEFAULT_CATCH_UP_PAGE_LIMIT = 200;
+export const DEFAULT_CATCH_UP_MAX_PAGES = 50;
+
+export interface RunDeltaCatchUpOptions {
+  readonly instanceUrl: string;
+  readonly cacheStore: CacheStore;
+  readonly queryClient: QueryClient;
+  readonly authSession: SyncAuthSession;
+  readonly fetchImpl?: typeof fetch;
+  readonly protocolRevision?: number;
+  readonly pillars?: readonly string[];
+  readonly pageLimit?: number;
+  readonly maxPages?: number;
+  readonly signal?: AbortSignal;
+  readonly reachability?: InstanceReachabilityTracker;
+  readonly invalidationRegistry?: SyncPillarInvalidationRegistry;
+  /**
+   * Rebuilds ONLY the disposable `cache.db` (e.g. `storage.rebuildCache()`).
+   * Defaults to `cacheStore.rebuild()`, always leaving `durable.db` untouched.
+   */
+  readonly onRebuildCache?: () => Promise<void>;
+  readonly onAppTooOld?: (details: AppTooOldDetails) => void;
+  readonly onTerminalAuthRejection?: (event: TerminalWipeEvent) => void | Promise<void>;
+  readonly nowIso?: () => string;
+}
+
+export type DeltaCatchUpResult =
+  | {
+      readonly status: 'caught_up';
+      readonly previousCursor: string | null;
+      readonly cursor: string;
+      readonly changesApplied: number;
+      readonly pagesFetched: number;
+      readonly changes: readonly SyncChangeItem[];
+    }
+  | {
+      readonly status: 'rebuilt';
+      readonly reason: 'cursor_expired' | 'backlog_too_large' | 'non_advancing_page';
+      readonly previousCursor: string | null;
+      readonly cursor: string | null;
+      readonly prunedBeforeSeq?: string;
+      readonly latestSeq?: string;
+    }
+  | ({
+      readonly status: 'app_too_old';
+    } & AppTooOldDetails)
+  | {
+      readonly status: 'terminal_rejected';
+      readonly reason: TerminalWipeReason;
+      readonly error?: unknown;
+    }
+  | { readonly status: 'signed_out' }
+  | { readonly status: 'aborted' }
+  | {
+      readonly status: 'error';
+      readonly retryable: boolean;
+      readonly statusCode?: number;
+      readonly error?: unknown;
+    };
+
+interface RawSyncChangesPayload {
+  readonly items?: SyncChangeItem[] | null;
+  readonly latest_seq?: number | string;
+  readonly has_more?: boolean;
+}
+
+function clampPageLimit(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return DEFAULT_CATCH_UP_PAGE_LIMIT;
+  }
+  const floored = Math.floor(raw);
+  return Math.max(1, Math.min(200, floored));
+}
+
+function parseNonNegativeSeq(value: unknown): bigint | undefined {
+  if (typeof value === 'bigint') {
+    return value >= 0n ? value : undefined;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      return undefined;
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    return parseLatestSeq(value);
+  }
+  return undefined;
+}
+
+async function readJsonSafe(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    return undefined;
+  }
+}
+
+function buildTerminalWipeEvent(
+  reason: TerminalWipeReason,
+  instanceUrl: string,
+  authSession: SyncAuthSession,
+): TerminalWipeEvent {
+  const familyId =
+    authSession.state.status === 'signed_in' ? authSession.state.familyId : undefined;
+  return {
+    reason,
+    instanceUrl,
+    ...(familyId ? { familyId } : {}),
+  };
+}
+
+function buildSyncChangesUrl(
+  baseUrl: string,
+  since: bigint,
+  pageLimit: number,
+  pillars?: readonly string[],
+): string {
+  const params = new URLSearchParams({
+    since: since.toString(),
+    limit: String(pageLimit),
+  });
+  if (pillars && pillars.length > 0) {
+    const cleaned = pillars.map((p) => p.trim().toLowerCase()).filter(Boolean);
+    if (cleaned.length > 0) {
+      params.set('pillars', cleaned.join(','));
+    }
+  }
+  return `${baseUrl}/api/v1/sync/changes?${params.toString()}`;
+}
+
+/**
+ * Executes unified per-Workspace delta catch-up (`GET /api/v1/sync/changes`)
+ * from the stored cursor in `cache.db`, paginating cleanly until caught up,
+ * advancing `sync_cursor`, and invalidating affected TanStack Query keys.
+ *
+ * - `410 Gone` (`sync_cursor_expired`): rebuilds ONLY `cache.db` (never `durable.db`),
+ *   invalidates in-memory queries, and seeds `sync_cursor` from the server's `latest_seq`.
+ * - `401`: triggers serialized token refresh (never wiping!) and retries catch-up.
+ * - `426` (`app_too_old`): surfaces `app_too_old` without wiping local data.
+ */
+export async function runDeltaCatchUp(
+  options: RunDeltaCatchUpOptions,
+): Promise<DeltaCatchUpResult> {
+  const {
+    cacheStore,
+    queryClient,
+    authSession,
+    signal,
+    reachability,
+    invalidationRegistry,
+    onAppTooOld,
+    onTerminalAuthRejection,
+  } = options;
+
+  const baseUrl = normalizeInstanceUrl(options.instanceUrl);
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const protocolRevision = options.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
+  const pageLimit = clampPageLimit(options.pageLimit);
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_CATCH_UP_MAX_PAGES));
+  const rebuildCache = options.onRebuildCache ?? (() => cacheStore.rebuild());
+  const nowIso = options.nowIso ?? (() => new Date().toISOString());
+
+  if (signal?.aborted) {
+    return { status: 'aborted' };
+  }
+
+  const storedCursor = await cacheStore.getSyncCursor();
+  if (signal?.aborted) {
+    return { status: 'aborted' };
+  }
+
+  const previousCursor = storedCursor?.lastSeq ?? null;
+  let currentCursor = storedCursor ? (parseLatestSeq(storedCursor.lastSeq) ?? 0n) : 0n;
+  let pagesFetched = 0;
+  const allChanges: SyncChangeItem[] = [];
+
+  let activeToken = (await authSession.getAccessToken())?.trim() || null;
+  if (signal?.aborted) {
+    return { status: 'aborted' };
+  }
+  if (!activeToken) {
+    if (authSession.state.status === 'signed_out') {
+      return { status: 'signed_out' };
+    }
+    if (authSession.state.status === 'app_too_old') {
+      return {
+        status: 'app_too_old',
+        minMobileProtocolRevision: authSession.state.minMobileProtocolRevision,
+        serverVersion: authSession.state.serverVersion,
+      };
+    }
+    return {
+      status: 'error',
+      retryable: true,
+      error: new Error('No access token available for delta catch-up'),
+    };
+  }
+
+  async function rebuildCacheOnly(
+    reason: 'cursor_expired' | 'backlog_too_large' | 'non_advancing_page',
+    horizon: { readonly prunedBeforeSeq?: bigint; readonly latestSeq?: bigint },
+  ): Promise<DeltaCatchUpResult> {
+    await rebuildCache();
+    invalidateAllSyncQueries(queryClient);
+
+    const nextSeq = horizon.latestSeq ?? horizon.prunedBeforeSeq;
+    let cursorStr: string | null = null;
+    if (nextSeq !== undefined) {
+      cursorStr = nextSeq.toString();
+      await cacheStore.setSyncCursor(nextSeq, nowIso());
+    }
+
+    return {
+      status: 'rebuilt',
+      reason,
+      previousCursor,
+      cursor: cursorStr,
+      ...(horizon.prunedBeforeSeq !== undefined
+        ? { prunedBeforeSeq: horizon.prunedBeforeSeq.toString() }
+        : {}),
+      ...(horizon.latestSeq !== undefined ? { latestSeq: horizon.latestSeq.toString() } : {}),
+    };
+  }
+
+  for (;;) {
+    if (signal?.aborted) {
+      return { status: 'aborted' };
+    }
+
+    let refreshedThisPage = false;
+    let response: Response;
+
+    for (;;) {
+      const url = buildSyncChangesUrl(baseUrl, currentCursor, pageLimit, options.pillars);
+      try {
+        response = await fetchImpl(url, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${activeToken}`,
+            [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
+          },
+          signal,
+          cache: 'no-store',
+        });
+      } catch (error) {
+        if (signal?.aborted) {
+          return { status: 'aborted' };
+        }
+        const reason = classifyReachabilityFailure({
+          error,
+          osNetworkConnected: reachability?.getOsNetworkConnected(),
+        });
+        if (reason) {
+          reachability?.recordFailure(reason);
+        }
+        return {
+          status: 'error',
+          retryable: true,
+          error,
+        };
+      }
+
+      if (signal?.aborted) {
+        return { status: 'aborted' };
+      }
+
+      // Any non-5xx HTTP response proves the Instance answered over TLS.
+      const httpFailureReason = classifyReachabilityFailure({ status: response.status });
+      if (httpFailureReason) {
+        reachability?.recordFailure(httpFailureReason);
+        return {
+          status: 'error',
+          retryable: true,
+          statusCode: response.status,
+          error: new Error(`Sync catch-up failed with HTTP ${response.status}`),
+        };
+      }
+      reachability?.recordSuccess(nowIso());
+
+      if (response.status === 426) {
+        const body = await readJsonSafe(response);
+        const problem = parseProblemDetails(body);
+        const details = parseAppTooOld(problem);
+        onAppTooOld?.(details);
+        return {
+          status: 'app_too_old',
+          ...details,
+        };
+      }
+
+      if (response.status === 401) {
+        if (refreshedThisPage) {
+          return {
+            status: 'error',
+            retryable: true,
+            statusCode: 401,
+            error: new Error('Sync catch-up remained unauthorized after access token refresh'),
+          };
+        }
+        refreshedThisPage = true;
+        const staleToken = activeToken;
+        const refreshed = await authSession.refreshSession({
+          force: true,
+          staleAccessToken: staleToken,
+        });
+        if (signal?.aborted) {
+          return { status: 'aborted' };
+        }
+        switch (refreshed.status) {
+          case 'ok':
+            activeToken = refreshed.accessToken;
+            continue;
+          case 'app_too_old': {
+            const details: AppTooOldDetails = {
+              ...(refreshed.minMobileProtocolRevision !== undefined
+                ? { minMobileProtocolRevision: refreshed.minMobileProtocolRevision }
+                : {}),
+              ...(refreshed.serverVersion !== undefined
+                ? { serverVersion: refreshed.serverVersion }
+                : {}),
+            };
+            onAppTooOld?.(details);
+            return {
+              status: 'app_too_old',
+              ...details,
+            };
+          }
+          case 'terminal_rejected': {
+            const event = buildTerminalWipeEvent(refreshed.reason, baseUrl, authSession);
+            await onTerminalAuthRejection?.(event);
+            return {
+              status: 'terminal_rejected',
+              reason: refreshed.reason,
+              error: refreshed.error,
+            };
+          }
+          case 'transient_error':
+            return {
+              status: 'error',
+              retryable: true,
+              statusCode: 401,
+              error: refreshed.error,
+            };
+        }
+      }
+
+      break;
+    }
+
+    if (response.status === 410) {
+      const body = await readJsonSafe(response);
+      const problem = parseProblemDetails(body);
+      const prunedBeforeSeq = parseNonNegativeSeq(problem?.pruned_before_seq);
+      const latestSeq = parseNonNegativeSeq(problem?.latest_seq);
+      return rebuildCacheOnly('cursor_expired', { prunedBeforeSeq, latestSeq });
+    }
+
+    if (!response.ok) {
+      const body = await readJsonSafe(response);
+      const problem = parseProblemDetails(body);
+      if (problem?.code === 'app_too_old') {
+        const details = parseAppTooOld(problem);
+        onAppTooOld?.(details);
+        return {
+          status: 'app_too_old',
+          ...details,
+        };
+      }
+      return {
+        status: 'error',
+        retryable: response.status === 408 || response.status === 429,
+        statusCode: response.status,
+        error: new Error(problem?.detail ?? `Sync catch-up failed with HTTP ${response.status}`),
+      };
+    }
+
+    const rawBody = (await readJsonSafe(response)) as RawSyncChangesPayload | undefined;
+    if (!rawBody || typeof rawBody !== 'object') {
+      return {
+        status: 'error',
+        retryable: true,
+        error: new Error('Sync catch-up returned malformed JSON payload'),
+      };
+    }
+
+    const items = Array.isArray(rawBody.items) ? rawBody.items : [];
+    const latestSeq = parseNonNegativeSeq(rawBody.latest_seq);
+    const hasMore = Boolean(rawBody.has_more);
+    pagesFetched += 1;
+
+    let maxItemSeq = currentCursor;
+    for (const item of items) {
+      const itemSeq = parseNonNegativeSeq(item.seq);
+      if (itemSeq !== undefined && itemSeq > maxItemSeq) {
+        maxItemSeq = itemSeq;
+      }
+      allChanges.push(item);
+    }
+
+    if (items.length > 0) {
+      await invalidateQueriesForChanges(queryClient, items, invalidationRegistry);
+      if (signal?.aborted) {
+        return { status: 'aborted' };
+      }
+    }
+
+    if (hasMore) {
+      if (pagesFetched >= maxPages) {
+        return rebuildCacheOnly('backlog_too_large', { latestSeq: latestSeq ?? maxItemSeq });
+      }
+      if (maxItemSeq <= currentCursor) {
+        // A page reporting `has_more: true` without advancing the cursor cannot be
+        // paginated safely without dropping intermediate changes; rebuild only cache.db.
+        return rebuildCacheOnly('non_advancing_page', { latestSeq: latestSeq ?? currentCursor });
+      }
+      currentCursor = maxItemSeq;
+      await cacheStore.setSyncCursor(currentCursor, nowIso());
+      continue;
+    }
+
+    const finalSeq =
+      latestSeq !== undefined && latestSeq > maxItemSeq ? latestSeq : maxItemSeq;
+    currentCursor = finalSeq;
+    await cacheStore.setSyncCursor(currentCursor, nowIso());
+
+    return {
+      status: 'caught_up',
+      previousCursor,
+      cursor: currentCursor.toString(),
+      changesApplied: allChanges.length,
+      pagesFetched,
+      changes: allChanges,
+    };
+  }
+}

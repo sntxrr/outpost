@@ -23,6 +23,9 @@ func authenticateRequest(r *http.Request, authFn func() authctx.Authenticator, c
 	if prob := enforceHTTPSProblem(r, cfg); prob != nil {
 		return nil, prob
 	}
+	if prob := checkOptionalMobileProtocolHeaderProblem(r); prob != nil {
+		return nil, prob
+	}
 
 	var authenticator authctx.Authenticator = authctx.DenyAllAuthenticator{}
 	if authFn != nil {

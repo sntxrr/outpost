@@ -77,8 +77,9 @@ func seedActiveMCPOAuthConnection(t *testing.T, ti *testutil.TestInstance, userI
 			ClientID:          "https://claude.ai/oauth/client.json",
 			UserID:            userID,
 			Resource:          resource,
-			IdleExpiresAt:     idleExp,
-			AbsoluteExpiresAt: maxExp,
+			IdleExpiresAt:     sql.NullString{String: idleExp, Valid: true},
+			AbsoluteExpiresAt: sql.NullString{String: maxExp, Valid: true},
+			CreatedAt:         nowStr,
 		}); err != nil {
 			return err
 		}

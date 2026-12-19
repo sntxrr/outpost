@@ -1,0 +1,53 @@
+export {
+  ALL_SHELL_ROUTES,
+  OUTPOST_APPS,
+  SETTINGS_ROUTE,
+  getShellRouteDefinition,
+  resolveShellRouteFromPathname,
+  type AppId,
+  type ShellRouteDefinition,
+  type ShellRouteId,
+} from './apps';
+export {
+  AppShell,
+  useOptionalShell,
+  useShell,
+  type AppShellProps,
+  type ShellContextValue,
+} from './AppShell';
+export { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
+export {
+  NavLabelOverlay,
+  type LongPressNavItem,
+  type NavLabelOverlayProps,
+} from './NavLabelOverlay';
+export { NavigationRail, type NavigationRailProps } from './NavigationRail';
+export {
+  OfflineIndicator,
+  createOfflineIndicatorRenderer,
+  shouldShowOfflineIndicator,
+  type CreateOfflineIndicatorRendererOptions,
+  type OfflineIndicatorCopy,
+  type OfflineIndicatorProps,
+} from './offline-indicator';
+export { OutpostMark, type OutpostMarkProps } from './OutpostMark';
+export {
+  PlaceholderAppScreen,
+  type PlaceholderAppScreenProps,
+  type PlaceholderPreviewItem,
+} from './PlaceholderAppScreen';
+export { ShellHeader, type ShellHeaderProps } from './ShellHeader';
+export {
+  ShellHeaderPicker,
+  type ShellHeaderPickerOption,
+  type ShellHeaderPickerProps,
+} from './ShellHeaderPicker';
+export {
+  ShellHeaderSlotProvider,
+  useActiveShellHeaderSlot,
+  useShellHeaderSlot,
+  type ShellHeaderSlotConfig,
+  type ShellHeaderSlotProviderProps,
+} from './ShellHeaderSlot';
+export { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
+export { WorkbenchDrawer, type WorkbenchDrawerProps } from './WorkbenchDrawer';

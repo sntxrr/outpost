@@ -1,0 +1,60 @@
+import React, { createContext, useContext } from 'react';
+
+import type {
+  AuthSignOutController,
+  OutpostAuthStore,
+  PreFirstPaintAppearanceStore,
+} from '../auth';
+import type { PendingChangesEngine, PendingChangesRegistry } from '../queue';
+import type { MobileStorage } from '../storage';
+import type { MobileSyncEngine } from '../sync';
+
+export interface MobileUserProfile {
+  readonly id: string;
+  readonly email: string;
+  readonly username: string;
+  readonly displayName: string;
+  readonly isAdmin: boolean;
+}
+
+export interface MobileRuntimeContextValue {
+  readonly ready: boolean;
+  readonly credentialsTemporarilyUnavailable: boolean;
+  readonly authStore: OutpostAuthStore | null;
+  readonly signOutController: AuthSignOutController | null;
+  readonly storage: MobileStorage | null;
+  readonly syncEngine: MobileSyncEngine | null;
+  readonly queueEngine: PendingChangesEngine | null;
+  readonly queueRegistry: PendingChangesRegistry | null;
+  readonly appearanceCache: PreFirstPaintAppearanceStore | null;
+  readonly userProfile: MobileUserProfile | null;
+  readonly refreshUserProfile: () => Promise<boolean>;
+  readonly retryCredentialUnlock: () => Promise<void>;
+}
+
+const MobileRuntimeContext = createContext<MobileRuntimeContextValue | null>(null);
+
+export interface MobileRuntimeProviderProps {
+  readonly value: MobileRuntimeContextValue;
+  readonly children: React.ReactNode;
+}
+
+export function MobileRuntimeProvider({ value, children }: MobileRuntimeProviderProps) {
+  return (
+    <MobileRuntimeContext.Provider value={value}>
+      {children}
+    </MobileRuntimeContext.Provider>
+  );
+}
+
+export function useOptionalMobileRuntime(): MobileRuntimeContextValue | null {
+  return useContext(MobileRuntimeContext);
+}
+
+export function useMobileRuntime(): MobileRuntimeContextValue {
+  const ctx = useContext(MobileRuntimeContext);
+  if (!ctx) {
+    throw new Error('useMobileRuntime must be used within MobileRuntimeProvider');
+  }
+  return ctx;
+}

@@ -203,7 +203,8 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	}
 
 	nowStr := db.FormatTime(s.clock.Now())
-	var revokedIDs, revokedFamilies, revokedMCPFamilies []string
+	var revokedIDs, revokedMCPFamilies []string
+	var revokedFamilies []RevokedOAuthFamily
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := requireCurrentCredentials(ctx, q, in.UserID, uRow.AuthGeneration); err != nil {
 			return err
@@ -230,6 +231,9 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 		if err := q.DeleteUserMFAChallenges(ctx, in.UserID); err != nil {
 			return err
 		}
+		if err := q.DeleteUserMobilePairingCodes(ctx, in.UserID); err != nil {
+			return err
+		}
 
 		if in.RevokeOtherSessions && in.SessionID != "" {
 			ids, lerr := q.ListOtherActiveSessionIDsForUser(ctx, sqlcgen.ListOtherActiveSessionIDsForUserParams{
@@ -240,8 +244,14 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 				return lerr
 			}
 			revokedIDs = ids
-			revokedFamilies, lerr = q.DeleteOtherOAuthFamiliesForUser(ctx, sqlcgen.DeleteOtherOAuthFamiliesForUserParams{
-				UserID: in.UserID, SessionID: nullStr(in.SessionID),
+			revokedFamilies, lerr = teardownOtherAPIOAuthFamiliesForUserTx(ctx, q, in.UserID, in.SessionID, oauthTeardownParams{
+				WorkspaceID: in.WorkspaceID,
+				ActorType:   "user",
+				ActorID:     in.UserID,
+				Reason:      OAuthTeardownReasonPasswordChanged,
+				ClientIP:    in.ClientIP,
+				NowStr:      nowStr,
+				TxHook:      s.pushRelayTxHook(),
 			})
 			if lerr != nil {
 				return lerr
@@ -294,9 +304,7 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	for _, sid := range revokedIDs {
 		s.disconnectCredential(sid)
 	}
-	for _, family := range revokedFamilies {
-		s.disconnectCredential(family)
-	}
+	s.finishOAuthFamilyTeardown(revokedFamilies)
 	for _, family := range revokedMCPFamilies {
 		s.disconnectCredential(family)
 	}

@@ -5,4 +5,170 @@
   .security-on { @apply font-medium; color: var(--text-primary); }
   .security-view-all { @apply inline-flex items-center gap-0.5; }
   .security-activity-row time { @apply shrink-0 text-sm; }
+
+  /* Unified Signed-in devices rows (browsers + mobile apps). */
+  .security-device-info {
+    @apply flex min-w-0 flex-1 items-start gap-2.5;
+  }
+
+  .security-device-icon {
+    @apply mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .security-device-text {
+    @apply grid min-w-0 flex-1 gap-0.5;
+  }
+
+  .security-device-title {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  .security-device-kind {
+    @apply inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .security-device-kind[data-kind="mobile"] {
+    background: var(--accent-soft);
+    border-color: var(--selection-border);
+    color: var(--accent-text);
+  }
+
+  /* Connect mobile app QR pairing dialog. */
+  .mobile-pairing-intro {
+    @apply m-0 text-sm leading-relaxed;
+    color: var(--text-secondary);
+  }
+
+  .mobile-pairing-stage {
+    @apply grid justify-items-center gap-3 rounded-lg p-4 text-center;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+  }
+
+  /* Three Surface styles on tablet and desktop; phones use data-surface="phone" below. */
+  :root[data-surface="inset"] .security-device-icon {
+    background: var(--bg-elevated);
+  }
+
+  :root[data-surface="flat"] .security-device-icon {
+    border-radius: 0.25rem;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="inset"] .security-device-kind:not([data-kind="mobile"]) {
+    background: var(--bg-elevated);
+  }
+
+  :root[data-surface="flat"] .security-device-kind {
+    border-radius: 0.25rem;
+  }
+
+  :root[data-surface="flat"] .security-device-kind:not([data-kind="mobile"]) {
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="inset"] .mobile-pairing-stage {
+    border-radius: 0.75rem;
+    background: var(--bg-subtle);
+    padding: 1.25rem;
+  }
+
+  :root[data-surface="hybrid"] .mobile-pairing-stage {
+    border-radius: 0.625rem;
+    background: var(--bg-subtle);
+    padding: 1.25rem;
+  }
+
+  :root[data-surface="flat"] .mobile-pairing-stage {
+    border-radius: 0.375rem;
+    background: var(--bg-canvas);
+    padding: 1.25rem;
+  }
+
+  .mobile-pairing-qr-frame {
+    /* Force a pure light surface with dark modules in Light & Dark modes so mobile cameras always scan reliably. */
+    color-scheme: only light;
+    forced-color-adjust: none;
+    @apply flex items-center justify-center rounded-lg p-2;
+    background: #ffffff;
+    color: #000000;
+    border: 1px solid var(--border-hairline);
+    inline-size: min(100%, 14.5rem);
+  }
+
+  .mobile-pairing-qr-svg {
+    @apply block h-auto w-full;
+    aspect-ratio: 1;
+  }
+
+  .mobile-pairing-countdown {
+    @apply m-0 text-sm;
+    color: var(--text-secondary);
+  }
+
+  .mobile-pairing-timer {
+    @apply font-semibold tabular-nums;
+    color: var(--text-primary);
+  }
+
+  .mobile-pairing-instance {
+    @apply m-0 max-w-full text-xs;
+    overflow-wrap: anywhere;
+  }
+
+  .mobile-pairing-instance code {
+    font-family: var(--font-mono);
+  }
+
+  .mobile-pairing-expired {
+    @apply grid justify-items-center gap-1.5 py-4 text-center;
+    color: var(--text-primary);
+  }
+
+  .mobile-pairing-expired > svg {
+    color: var(--status-warn);
+  }
+
+  .mobile-pairing-expired p {
+    @apply m-0 max-w-xs text-sm;
+  }
+
+  .mobile-pairing-actions {
+    @apply flex flex-wrap items-center justify-end gap-2;
+  }
+
+  .mobile-pairing-actions > button {
+    @apply inline-flex items-center gap-1.5;
+  }
+
+  /* Phone look (#1002): edge-to-edge hairline dividers instead of cards, full-width actions. */
+  :root[data-surface="phone"] .mobile-pairing-stage {
+    border-radius: 0;
+    border-inline: 0;
+    background: transparent;
+    padding-inline: 0;
+  }
+
+  :root[data-surface="phone"] .mobile-pairing-actions > button {
+    flex: 1 1 auto;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  @media (forced-colors: active) {
+    .security-device-icon,
+    .security-device-kind,
+    .mobile-pairing-stage {
+      border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .mobile-pairing-stage {
+      border-inline: 0;
+    }
+  }
 }

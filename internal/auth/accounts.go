@@ -306,6 +306,8 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 	var user User
 	var suspended bool
 	var adminRevoked bool
+	var revokedAPI []RevokedOAuthFamily
+	var revokedMCP []string
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, true, true); err != nil {
 			return err
@@ -350,7 +352,18 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 			if err := q.InvalidateUserShareUnlocks(ctx, user.ID); err != nil {
 				return err
 			}
-			if err := revokeAccountCredentials(ctx, q, user.ID, user.WorkspaceID, now); err != nil {
+			// Omit the Admin's ClientIP from the User's workspace-scoped
+			// auth.oauth_family_revoked entries so User Security Activity never
+			// exposes an Admin's IP (admin.user_suspended retains clientIP).
+			revokedAPI, revokedMCP, err = revokeAccountCredentials(ctx, q, user.ID, user.WorkspaceID, now, oauthTeardownParams{
+				WorkspaceID: user.WorkspaceID,
+				ActorType:   "user",
+				ActorID:     p.UserID,
+				Reason:      OAuthTeardownReasonUserSuspended,
+				NowStr:      now,
+				TxHook:      s.pushRelayTxHook(),
+			})
+			if err != nil {
 				return err
 			}
 			if err := q.SetUserMCPEnabled(ctx, sqlcgen.SetUserMCPEnabledParams{
@@ -385,6 +398,10 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 		return nil
 	})
 	if err == nil && suspended {
+		s.finishOAuthFamilyTeardown(revokedAPI)
+		for _, fam := range revokedMCP {
+			s.disconnectCredential(fam)
+		}
 		s.disconnectWorkspace(user.WorkspaceID)
 	}
 	if err == nil && adminRevoked {
@@ -395,6 +412,8 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 
 func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, clientIP string) error {
 	var workspaceID string
+	var revokedAPI []RevokedOAuthFamily
+	var revokedMCP []string
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, true, true); err != nil {
 			return err
@@ -411,6 +430,26 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 			if err := s.drive.RequireIdleS3StorageTx(ctx, q, workspaceID); err != nil {
 				return err
 			}
+		}
+		nowStr := db.FormatTime(s.clock.Now())
+		// Tear down OAuth families explicitly BEFORE q.DeleteAccount so audit
+		// entries, Wave 2 Push Relay hooks, and post-commit SSE disconnects
+		// run instead of silent ON DELETE CASCADE. Omit the Admin's ClientIP
+		// from workspace-scoped auth entries (admin.user_deleted retains it).
+		revokedAPI, err = teardownAllAPIOAuthFamiliesForUserTx(ctx, q, userID, oauthTeardownParams{
+			WorkspaceID: workspaceID,
+			ActorType:   "user",
+			ActorID:     p.UserID,
+			Reason:      OAuthTeardownReasonUserDeleted,
+			NowStr:      nowStr,
+			TxHook:      s.pushRelayTxHook(),
+		})
+		if err != nil {
+			return err
+		}
+		revokedMCP, err = q.DeleteUserMCPOAuthFamilies(ctx, userID)
+		if err != nil {
+			return err
 		}
 		for _, remove := range []func(context.Context, string) error{
 			q.DeleteWorkspaceIdempotencyKeys, q.DeleteWorkspaceChanges, q.DeleteWorkspaceSyncState,
@@ -439,7 +478,7 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 		if err := q.DeleteAccount(ctx, userID); err != nil {
 			return err
 		}
-		return insertAuditLog(ctx, q, db.FormatTime(s.clock.Now()), auditEntry{
+		return insertAuditLog(ctx, q, nowStr, auditEntry{
 			ActorType: "user", ActorID: p.UserID, Action: "admin.user_deleted", TargetType: "user", TargetID: userID, ClientIP: clientIP,
 		})
 	})
@@ -449,6 +488,10 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 			if rmErr := s.drive.DeleteWorkspaceScratchpad(workspaceID); rmErr != nil && s.logger != nil {
 				s.logger.WarnContext(ctx, "failed to remove deleted Workspace Scratchpad file", "workspace_id", workspaceID, "error", rmErr)
 			}
+		}
+		s.finishOAuthFamilyTeardown(revokedAPI)
+		for _, fam := range revokedMCP {
+			s.disconnectCredential(fam)
 		}
 		s.disconnectWorkspace(workspaceID)
 	}
@@ -475,35 +518,47 @@ func protectLastAdmin(ctx context.Context, q *sqlcgen.Queries, row userRecord) e
 }
 
 // revokeAccountCredentials revokes all active sessions, App Passwords, OAuth
-// families (API and MCP), MCP Access Tokens, and pending MCP approvals/codes
-// for userID. Shared by User suspension and password/TOTP recovery links so
-// compromised-account recovery never leaves static MCP tokens active while
+// families (API via unified teardown and MCP via DeleteUserMCPOAuthFamilies),
+// MCP Access Tokens, and pending MCP approvals/codes for userID. Shared by
+// User suspension, password/TOTP recovery links, and offline break-glass CLI
+// so compromised-account recovery never leaves static MCP tokens active while
 // preserving users.mcp_enabled on recovery (suspension resets mcp_enabled
 // explicitly in its own branch).
-func revokeAccountCredentials(ctx context.Context, q *sqlcgen.Queries, userID, workspaceID, now string) error {
+func revokeAccountCredentials(ctx context.Context, q *sqlcgen.Queries, userID, workspaceID, now string, teardown oauthTeardownParams) ([]RevokedOAuthFamily, []string, error) {
 	if err := q.RevokeUserSessions(ctx, sqlcgen.RevokeUserSessionsParams{UserID: userID, RevokedAt: nullStr(now)}); err != nil {
-		return err
+		return nil, nil, err
 	}
 	for _, revoke := range []func(context.Context, string) error{
-		q.DeleteUserAppPasswords, q.DeleteUserMFAChallenges, q.DeleteUserResetLinks, q.DeleteOAuthFamiliesForUser,
+		q.DeleteUserAppPasswords, q.DeleteUserMFAChallenges, q.DeleteUserResetLinks, q.DeleteUserMobilePairingCodes,
 	} {
 		if err := revoke(ctx, userID); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
+	revokedAPI, err := teardownAllAPIOAuthFamiliesForUserTx(ctx, q, userID, teardown)
+	if err != nil {
+		return nil, nil, err
+	}
+	revokedMCP, err := q.DeleteUserMCPOAuthFamilies(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
 	if _, err := q.DeleteUserMCPAccessTokens(ctx, userID); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if _, err := q.DeleteUserPendingMCPApprovals(ctx, userID); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if _, err := q.DeleteUserPendingMCPCodes(ctx, userID); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := deletePushSubscriptionsForUserTx(ctx, q, userID); err != nil {
-		return err
+		return nil, nil, err
 	}
-	return q.DeleteWorkspaceIdempotencyKeys(ctx, workspaceID)
+	if err := q.DeleteWorkspaceIdempotencyKeys(ctx, workspaceID); err != nil {
+		return nil, nil, err
+	}
+	return revokedAPI, revokedMCP, nil
 }
 
 func (s *Service) disconnectWorkspace(workspaceID string) {
