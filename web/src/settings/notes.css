@@ -15,4 +15,5 @@
   .notes-folder-row-text .setting-name { @apply font-medium; }
   .notes-folder-row-text bdi { overflow-wrap: anywhere; }
   .notes-folder-row-actions { @apply flex shrink-0 gap-2; }
+  :root[data-surface="phone"] .notes-folder-row { min-block-size: var(--phone-row-min-height); }
 }

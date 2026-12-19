@@ -41,7 +41,7 @@
   .sync-conflict-table td { white-space: pre-wrap; }
   .sync-conflict-empty { color: var(--text-secondary); }
   .sync-conflict-target { @apply grid gap-1 text-sm; }
-  .sync-conflict-target select { @apply rounded px-2 py-1.5; border: 1px solid var(--border-hairline); background: var(--bg-subtle); }
+  .sync-conflict-target select { @apply rounded px-2 py-1.5; min-inline-size: 0; max-inline-size: 100%; border: 1px solid var(--border-hairline); background: var(--bg-subtle); }
   .sync-conflict-confirm { @apply rounded-lg p-3; border: 1px solid var(--border-hairline); background: var(--bg-subtle); }
   .sync-conflict-policy { @apply grid gap-2; }
   .sync-conflict-policy > div { @apply grid gap-0.5; }
@@ -49,7 +49,7 @@
 
   .settings-surface { @apply p-4 sm:p-7; }
   /* User Settings: the open section sits in a ~720px column beside the list. */
-  .settings-content { inline-size: 100%; max-inline-size: 45rem; }
+  .settings-content { inline-size: 100%; min-inline-size: 0; max-inline-size: 45rem; }
   .settings-content [data-landed] {
     border-radius: 0.5rem;
     animation: settings-landed 1.6s ease-out;
@@ -61,32 +61,12 @@
   @media (prefers-reduced-motion: reduce) {
     .settings-content [data-landed] { animation: none; outline: 2px solid var(--accent-text); outline-offset: 4px; }
   }
-  .settings-group { @apply max-w-[43rem]; }
+  .settings-group { @apply min-w-0 max-w-[43rem]; }
   .settings-group h2 { @apply mb-4 text-[1.15rem] font-semibold tracking-tight; }
   :root[data-surface="inset"] .settings-group {
     @apply rounded-xl p-5;
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
-  }
-  /* The sheet behind the groups comes from SectionLayout on tablet and desktop
-     (section-layout.css). Phones keep what User Settings drew before that
-     moved, until #1002 gives them the one phone look. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) [data-testid="settings-layout"] > .section-layout-content {
-      background: var(--bg-canvas);
-    }
-  }
-  @media (width >= 768px) and (pointer: coarse) and (height < 500px) {
-    :root[data-surface="hybrid"] [data-testid="settings-layout"] > .section-layout-content {
-      margin: 0.75rem;
-      border-radius: 0.625rem;
-      box-shadow: var(--shadow-sheet);
-    }
-  }
-  @media (width >= 768px) and (pointer: coarse) and (height < 500px) and (forced-colors: active) {
-    :root[data-surface="hybrid"] [data-testid="settings-layout"] > .section-layout-content {
-      border: 1px solid CanvasText;
-    }
   }
   :root:is([data-surface="hybrid"], [data-surface="flat"]) .settings-group + .settings-group {
     padding-block-start: 1.25rem;
@@ -94,16 +74,23 @@
   }
   .preference {
     @apply flex min-h-14 flex-wrap items-center justify-between gap-2 py-2;
+    min-inline-size: 0;
+    max-inline-size: 100%;
     border-block-start: 1px solid var(--border-hairline);
   }
   .preference select {
     @apply min-h-9 rounded-md px-2.5;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     background: var(--bg-elevated);
     border: 1px solid var(--text-muted);
     color: var(--text-primary);
   }
 
   .account-page .settings-group { @apply grid min-w-0 content-start gap-3; }
+  .account-page .settings-group > * { min-inline-size: 0; }
   .account-page .settings-group h2 { @apply mb-0; }
   .account-page .settings-group :is(p, dd, strong, code) { overflow-wrap: anywhere; }
 
@@ -265,7 +252,7 @@
   }
   .mail-cert-actions { @apply flex flex-wrap items-center gap-2; }
   .mail-cert-file-input {
-    @apply text-xs;
+    @apply max-w-full text-xs;
     color: var(--text-secondary);
   }
   .mail-cert-fingerprint {
@@ -423,6 +410,159 @@
     @apply inline-flex shrink-0 items-center gap-1.5;
   }
 
+  /* Phone look (#1002): flat full-width settings sections split by hairlines
+     with 16px side gutter and 44px minimum touch rows; zero nested cards. */
+  :root[data-surface="phone"] .settings-heading {
+    background: var(--bg-canvas);
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .settings-content {
+    max-inline-size: none;
+  }
+  :root[data-surface="phone"] .settings-group {
+    max-inline-size: none;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .settings-group + .settings-group {
+    padding-block-start: 1.25rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .settings-back {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .preference {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .preference select {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .mail-account-cards {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-account-card {
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .mail-account-card + .mail-account-card {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-account-card-link {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .mail-settings-disclosures {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-settings-disclosure {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .mail-settings-disclosure + .mail-settings-disclosure {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-settings-disclosure-summary {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .mail-settings-disclosure-body {
+    padding-inline: 0;
+  }
+  :root[data-surface="phone"] .mail-account-edit-form,
+  :root[data-surface="phone"] .mail-fieldset,
+  :root[data-surface="phone"] .storage-fieldset {
+    padding-inline: 0;
+    border-inline: 0;
+    border-block-end: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .mail-advanced-disclosure {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .mail-advanced-disclosure > summary {
+    display: flex;
+    align-items: center;
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .mail-provider-tiles {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-provider-tile {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .mail-provider-tile + .mail-provider-tile {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-lookup,
+  :root[data-surface="phone"] .mail-provider-guide,
+  :root[data-surface="phone"] .mail-security-warning,
+  :root[data-surface="phone"] .mail-test-success {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .sync-conflict-list {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .sync-conflict,
+  :root[data-surface="phone"] .sync-conflict-confirm {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-surface="phone"] .sync-conflict {
+    border: 0;
+  }
+  :root[data-surface="phone"] .sync-conflict + .sync-conflict {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] dialog.sync-sheet-dialog.phone-overlay-sheet[open] {
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0 var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border-inline: 0;
+    border-block-end: 0;
+    overflow-y: auto;
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+  :root[data-surface="phone"] dialog.sync-sheet-dialog.phone-overlay-sheet h2 {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+    padding-block-start: 0.25rem;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .mail-settings-disclosure-chevron {
       transition: none;
@@ -432,6 +572,9 @@
   @media (forced-colors: active) {
     .mail-settings-disclosure {
       border: 1px solid CanvasText;
+    }
+    :root[data-surface="phone"] .mail-settings-disclosure {
+      border-inline: 0;
     }
 
     .mail-settings-disclosure-count {

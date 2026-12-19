@@ -79,14 +79,29 @@
 
   /* Phones and touch screens: recording a shortcut needs a hardware keyboard. */
   .shortcut-keyboard-note { display: none; }
-  @media (width < 768px), (pointer: coarse) {
-    .shortcut-keyboard-note {
+  :root[data-surface="phone"] .shortcut-settings-header { max-inline-size: none; }
+  :root[data-surface="phone"] .shortcut-settings-header + .shortcut-group {
+    padding-block-start: 1.25rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .shortcut-filter {
+    max-inline-size: none;
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .shortcut-keyboard-note {
+    @apply flex items-start gap-2 py-2.5 text-sm;
+    border-block: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+  :root[data-surface="phone"] .shortcut-keyboard-note > svg { @apply mt-0.5 shrink-0; }
+  @media (pointer: coarse) {
+    :root:not([data-surface="phone"]) .shortcut-keyboard-note {
       @apply flex items-start gap-2 rounded-md p-3 text-sm;
       background: var(--bg-subtle);
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
     }
-    .shortcut-keyboard-note > svg { @apply mt-0.5 shrink-0; }
+    :root:not([data-surface="phone"]) .shortcut-keyboard-note > svg { @apply mt-0.5 shrink-0; }
   }
 
   @container (max-width: 30rem) {

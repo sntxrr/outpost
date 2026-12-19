@@ -7,6 +7,7 @@ import { APIError, requireData } from '../api/result';
 import { SwitchRow } from '../components/ui/switch-row';
 import type { MailAccount } from '../mail/api';
 import { mailAccountsKey } from '../mail/accounts-query';
+import { useSettingsNativeSheet } from './native-sheet';
 import './mail-search-all.css';
 
 export type MailSearchArchive = NonNullable<MailAccount['search_archive']>;
@@ -247,6 +248,13 @@ export function MailSearchAll({ userID, account }: { userID: string; account: Ma
     dialog.current?.close();
   }
 
+  const sheet = useSettingsNativeSheet({
+    open: confirmOpen,
+    dialogRef: dialog,
+    busy: action.pending,
+    onDismiss: closeDialog,
+  });
+
   return (
     <div className="mail-search-all" data-testid={`mail-search-all-${account.id}`}>
       <SwitchRow
@@ -302,11 +310,13 @@ export function MailSearchAll({ userID, account }: { userID: string; account: Ma
       {!confirmOpen && <ActionError error={action.error} />}
 
       <dialog
-        ref={dialog}
-        className="mail-search-all-dialog"
+        ref={sheet.ref}
+        className={sheet.sheetClass ? `mail-search-all-dialog ${sheet.sheetClass}` : 'mail-search-all-dialog'}
         aria-labelledby={dialogHeadingID}
         aria-describedby={dialogDescID}
         data-testid={`mail-search-all-confirm-${account.id}`}
+        onPointerDown={sheet.onPointerDown}
+        onPointerUp={sheet.onPointerUp}
         onClose={() => {
           if (dialog.current) dialog.current.returnValue = '';
           setConfirmOpen(false);
@@ -316,6 +326,7 @@ export function MailSearchAll({ userID, account }: { userID: string; account: Ma
           if (action.pending) event.preventDefault();
         }}
       >
+        {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
         <h1 id={dialogHeadingID}>Turn off Make all mail searchable?</h1>
         <div id={dialogDescID} className="mail-search-all-dialog-body">
           <p>

@@ -35,4 +35,19 @@
   .mail-signatures .signature-editor .compose-editor-scroll { max-block-size: 12rem; }
   .mail-signatures .signature-editor-content { min-block-size: 4.5rem; }
   .mail-signature-actions { @apply flex flex-wrap items-center gap-2; }
+
+  :root[data-surface="phone"] .mail-signatures-list {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-signature-item {
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .mail-signature-item + .mail-signature-item {
+    border-block-start: 1px solid var(--border-hairline);
+  }
 }

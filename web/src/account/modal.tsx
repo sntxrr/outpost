@@ -11,7 +11,7 @@ export function ConfirmButton({ children, title, description, confirm, disabled 
   return (
     <>
       <button ref={trigger} type="button" className="secondary-button" disabled={disabled} onClick={() => setOpen(true)}>{children}</button>
-      {open && <Dialog title={title} variant="account" testID="account-confirmation" close={() => setOpen(false)}
+      {open && <Dialog title={title} variant="account" phoneForm="sheet" testID="account-confirmation" close={() => setOpen(false)}
         initialFocus={cancel} finalFocus={trigger}>
         <p>{description}</p>
         <div className="account-actions">

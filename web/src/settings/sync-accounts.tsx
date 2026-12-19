@@ -10,6 +10,7 @@ import type { components } from '../api/schema';
 import { IconButton } from '../components/ui/icon-button';
 import { Menu, MenuItem, MenuTrigger } from '../components/ui/menu';
 import { SwitchRow } from '../components/ui/switch-row';
+import { useSettingsNativeSheet } from './native-sheet';
 import '../calendar/calendar.css';
 import './settings.css';
 
@@ -626,6 +627,14 @@ function ConflictDrawer({ connection, userID, close }: { connection: Connection;
       return items;
     },
   });
+  const sheet = useSettingsNativeSheet({
+    open: true,
+    dialogRef: dialog,
+    busy: bulk.pending,
+    onDismiss: () => {
+      if (!bulk.pending) dialog.current?.close();
+    },
+  });
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
@@ -633,8 +642,10 @@ function ConflictDrawer({ connection, userID, close }: { connection: Connection;
   }, []);
   const items = conflicts.data ?? [];
   const last = items.at(-1);
-  return <dialog ref={dialog} className="calendar-event-dialog sync-conflict-drawer" aria-labelledby={titleID}
+  return <dialog ref={sheet.ref} className={sheet.sheetClass ? `calendar-event-dialog sync-conflict-drawer sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog sync-conflict-drawer'} aria-labelledby={titleID}
+    onPointerDown={sheet.onPointerDown} onPointerUp={sheet.onPointerUp}
     onCancel={(event) => { if (bulk.pending) event.preventDefault(); }} onClose={close}>
+    {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
     <h2 id={titleID}>Conflicts in {connection.name}</h2>
     <p>The provider's version is showing in Outpost. Your edit is saved here until you choose what to keep.</p>
     <p role="status">{notice}</p>
@@ -877,13 +888,23 @@ function UnfollowDialog({ collection, userID, close }: { collection: Collection;
     staleTime: 0,
     queryFn: async ({ signal }) => requireData(await apiClient.GET(path, { params, signal })),
   });
+  const sheet = useSettingsNativeSheet({
+    open: true,
+    dialogRef: dialog,
+    busy: action.pending,
+    onDismiss: () => {
+      if (!action.pending) dialog.current?.close();
+    },
+  });
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     return () => { element?.close(); };
   }, []);
-  return <dialog ref={dialog} className="calendar-event-dialog" aria-labelledby={titleID}
+  return <dialog ref={sheet.ref} className={sheet.sheetClass ? `calendar-event-dialog sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog'} aria-labelledby={titleID}
+    onPointerDown={sheet.onPointerDown} onPointerUp={sheet.onPointerUp}
     onCancel={(event) => { if (action.pending) event.preventDefault(); }} onClose={close}>
+    {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
     <h2 id={titleID}>{collection.available ? 'Stop following' : 'Remove'} {collection.name}?</h2>
     {count.isPending && <p role="status">Counting {items}…</p>}
     {count.isError && <p role="alert">Could not count affected {items}.</p>}

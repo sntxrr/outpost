@@ -444,6 +444,69 @@
     @apply grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_12rem];
   }
 
+  :root[data-surface="phone"] .mcp-user-toggle-wrap,
+  :root[data-surface="phone"] .mcp-setup-disclosure,
+  :root[data-surface="phone"] .mcp-identity-selector,
+  :root[data-surface="phone"] .mcp-modal-stats {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .mcp-setup-disclosure > summary {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+  }
+
+  :root[data-surface="phone"] .mcp-setup-body {
+    padding-inline: 0;
+  }
+
+  :root[data-surface="phone"] .mcp-user-notice {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .mcp-setup-tab {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .mcp-copy-button {
+    min-inline-size: var(--phone-row-min-height);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] dialog.mcp-modal-dialog.phone-overlay-sheet,
+  :root[data-surface="phone"] dialog.mcp-modal-dialog.phone-overlay-sheet[data-size="wide"] {
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border-inline: 0;
+    border-block-end: 0;
+  }
+
+  :root[data-surface="phone"] dialog.mcp-modal-dialog.phone-overlay-sheet .mcp-modal-head {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem 0.75rem;
+    touch-action: none;
+  }
+
+  :root[data-surface="phone"] dialog.mcp-modal-dialog.phone-overlay-sheet .mcp-modal-body {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] dialog.mcp-modal-dialog.phone-overlay-sheet .mcp-modal-actions {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(0.75rem, env(safe-area-inset-bottom));
+  }
+
   @media (pointer: coarse) {
     .mcp-copy-button {
       min-inline-size: 2.75rem;
@@ -466,6 +529,13 @@
     .mcp-user-notice,
     dialog.mcp-modal-dialog {
       border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .mcp-user-toggle-wrap,
+    :root[data-surface="phone"] .mcp-setup-disclosure,
+    :root[data-surface="phone"] .mcp-identity-selector,
+    :root[data-surface="phone"] .mcp-user-notice {
+      border-inline: 0;
     }
 
     .mcp-setup-tab[aria-selected="true"]::after {
