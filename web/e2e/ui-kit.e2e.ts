@@ -491,3 +491,195 @@ test('phone overlays: Back closes sheet and page without leaving screen, dirty s
     await phoneContext.close();
   }
 });
+
+test('phone menus, popovers, context menus, and confirmations render as bottom sheets with Back and dirty-guard protection', async ({ page, browser, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+
+  // Desktop non-regression: controlled Menu stays a compact floating menu, not a full-width bottom sheet.
+  await openKit(page, 'menu');
+  await page.getByRole('button', { name: 'Open controlled programmatically' }).click();
+  const desktopMenu = page.getByTestId('kit-controlled-menu');
+  await expect(desktopMenu).toBeVisible();
+  const desktopMenuBox = (await desktopMenu.boundingBox())!;
+  const desktopViewport = page.viewportSize()!;
+  expect(desktopMenuBox.width).toBeLessThan(desktopViewport.width / 2);
+  await desktopMenu.getByRole('menuitem', { name: 'Pin' }).click();
+  await expect(desktopMenu).toBeHidden();
+  await expect(page.getByTestId('kit-menu-status')).toContainText('Pin');
+
+  const phoneContext = await newTestContext(browser, {
+    baseURL: origin,
+    serviceWorkers: 'block',
+    viewport: phone,
+    hasTouch: true,
+  });
+  try {
+    await post(phoneContext, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const phonePage = await phoneContext.newPage();
+    const cdp = await phoneContext.newCDPSession(phonePage);
+
+    const expectBottomSheetBox = async (locator: ReturnType<Page['getByTestId']>) => {
+      await expect.poll(async () => {
+        const box = await locator.boundingBox();
+        return Boolean(
+          box &&
+          Math.round(box.x) === 0 &&
+          Math.round(box.width) === phone.width &&
+          Math.abs(Math.round(box.y + box.height) - phone.height) <= 2,
+        );
+      }).toBe(true);
+    };
+
+    const touchSwipeDown = async (box: { x: number; y: number; width: number; height: number }, steps = 8) => {
+      const x = Math.round(box.x + box.width / 2);
+      const startY = Math.round(box.y + box.height / 2);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: startY }] });
+      for (let step = 1; step <= steps; step += 1) {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x, y: startY + step * 24 }],
+        });
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+
+    // 1. Menu on phone: full-width bottom sheet, grab handle, 44px items, Cancel, swipe, and Back-to-close.
+    await phonePage.goto('/ui-kit');
+    await expect(phonePage.getByRole('heading', { name: 'Interface kit' })).toBeVisible();
+    await phonePage.getByRole('navigation', { name: 'Interface kit sections' }).getByRole('link', { name: 'Menu' }).click();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/menu$/);
+    await expect.poll(() => phonePage.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+    await phonePage.getByRole('button', { name: 'Open menu' }).click();
+    const phoneMenu = phonePage.getByTestId('kit-menu');
+    await expect(phoneMenu).toBeVisible();
+    await expect(phonePage.getByTestId('kit-menu-handle')).toBeVisible();
+    await expectBottomSheetBox(phoneMenu);
+    const renameItem = phonePage.getByRole('menu', { name: 'Item actions' }).getByRole('menuitem', { name: 'Rename' });
+    await expect(renameItem).toBeVisible();
+    expect((await renameItem.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+    // Back closes Menu without leaving /ui-kit/menu.
+    await phonePage.goBack();
+    await expect(phoneMenu).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/menu$/);
+
+    // Cancel button closes Menu cleanly.
+    await phonePage.getByRole('button', { name: 'Open menu' }).click();
+    await expect(phoneMenu).toBeVisible();
+    await phoneMenu.getByRole('button', { name: 'Cancel' }).click();
+    await expect(phoneMenu).toBeHidden();
+
+    // Downward touch swipe on handle closes Menu cleanly.
+    await phonePage.getByRole('button', { name: 'Open controlled programmatically' }).click();
+    const controlledPhoneMenu = phonePage.getByTestId('kit-controlled-menu');
+    await expect(controlledPhoneMenu).toBeVisible();
+    await expectBottomSheetBox(controlledPhoneMenu);
+    await touchSwipeDown((await phonePage.getByTestId('kit-controlled-menu-handle').boundingBox())!);
+    await expect(controlledPhoneMenu).toBeHidden();
+
+    // ContextMenu on phone opens as a full-width bottom sheet and closes on Back.
+    await phonePage.getByTestId('kit-context-target').click({ button: 'right' });
+    const ctxMenu = phonePage.getByRole('menu', { name: 'Context actions' });
+    await expect(ctxMenu).toBeVisible();
+    await expectBottomSheetBox(ctxMenu);
+    await phonePage.goBack();
+    await expect(ctxMenu).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/menu$/);
+
+    // Next Back returns cleanly to /ui-kit (no stale menu entries).
+    await phonePage.goBack();
+    await expect(phonePage).toHaveURL(/\/ui-kit$/);
+
+    // 2. Popover on phone: bottom sheet, Back-to-close, and dirty-guard protection after typing.
+    await phonePage.getByRole('navigation', { name: 'Interface kit sections' }).getByRole('link', { name: 'Popover' }).click();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/popover$/);
+
+    await phonePage.getByRole('button', { name: 'Snooze' }).click();
+    const phonePopover = phonePage.getByTestId('kit-popover');
+    await expect(phonePopover).toBeVisible();
+    await expect(phonePage.getByTestId('kit-popover-handle')).toBeVisible();
+    await expectBottomSheetBox(phonePopover);
+    await phonePage.goBack();
+    await expect(phonePopover).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/popover$/);
+
+    // Clean slot popover closes on outside backdrop tap.
+    await phonePage.getByTestId('kit-slot').click();
+    const slotPopover = phonePage.getByTestId('kit-slot-popover');
+    await expect(slotPopover).toBeVisible();
+    await expectBottomSheetBox(slotPopover);
+    await phonePage.mouse.click(phone.width / 2, 24);
+    await expect(slotPopover).toBeHidden();
+
+    // Typing into slot popover engages dirty guard: survives outside tap and downward swipe, closes on Back.
+    await phonePage.getByTestId('kit-slot').click();
+    await expect(slotPopover).toBeVisible();
+    const titleInput = slotPopover.getByLabel('Title');
+    await titleInput.fill('Team standup');
+    await phonePage.mouse.click(phone.width / 2, 24);
+    await expect(slotPopover).toBeVisible();
+    await touchSwipeDown((await phonePage.getByTestId('kit-slot-popover-handle').boundingBox())!, 10);
+    await expect(slotPopover).toBeVisible();
+    await expect(titleInput).toHaveValue('Team standup');
+    await phonePage.goBack();
+    await expect(slotPopover).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/popover$/);
+
+    // Return to /ui-kit cleanly.
+    await phonePage.goBack();
+    await expect(phonePage).toHaveURL(/\/ui-kit$/);
+
+    // 3. ConfirmDialog on phone: bottom sheet, Back-to-close, typeToConfirm dirty guard, and busy Back refusal + re-arm.
+    await phonePage.getByRole('navigation', { name: 'Interface kit sections' }).getByRole('link', { name: 'Confirm dialog' }).click();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/confirm$/);
+
+    // Plain confirm opens as bottom sheet and closes on Back without leaving /ui-kit/confirm.
+    await phonePage.getByRole('button', { name: 'Archive all' }).click();
+    const confirmSheet = phonePage.getByTestId('confirm-dialog');
+    await expect(confirmSheet).toBeVisible();
+    await expect(phonePage.getByTestId('confirm-dialog-handle')).toBeVisible();
+    await expectBottomSheetBox(confirmSheet);
+    await phonePage.goBack();
+    await expect(confirmSheet).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/confirm$/);
+
+    // Typed confirm: typing into typeToConfirm blocks outside tap & downward swipe; Back still closes cleanly.
+    await phonePage.getByRole('button', { name: 'Delete account' }).click();
+    await expect(confirmSheet).toBeVisible();
+    await expectBottomSheetBox(confirmSheet);
+    const confirmInput = confirmSheet.getByLabel('Type work to confirm');
+    await confirmInput.fill('wo');
+    await phonePage.mouse.click(phone.width / 2, 24);
+    await expect(confirmSheet).toBeVisible();
+    await touchSwipeDown((await phonePage.getByTestId('confirm-dialog-handle').boundingBox())!, 10);
+    await expect(confirmSheet).toBeVisible();
+    await expect(confirmInput).toHaveValue('wo');
+    await phonePage.goBack();
+    await expect(confirmSheet).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/confirm$/);
+
+    // Busy confirm: refuses outside tap, swipe, AND Back (re-arming history so Back works once busy clears).
+    await phonePage.getByRole('button', { name: 'Busy delete' }).click();
+    await expect(confirmSheet).toBeVisible();
+    await expect(confirmSheet.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await phonePage.mouse.click(phone.width / 2, 24);
+    await expect(confirmSheet).toBeVisible();
+    await touchSwipeDown((await phonePage.getByTestId('confirm-dialog-handle').boundingBox())!, 10);
+    await expect(confirmSheet).toBeVisible();
+    await phonePage.goBack();
+    await expect(confirmSheet).toBeVisible();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/confirm$/);
+
+    // Clearing busy re-enables Back to close the sheet cleanly, and the next Back returns to /ui-kit.
+    await confirmSheet.getByRole('button', { name: 'Finish busy' }).click();
+    await expect(confirmSheet.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    await phonePage.goBack();
+    await expect(confirmSheet).toBeHidden();
+    await expect(phonePage).toHaveURL(/\/ui-kit\/confirm$/);
+    await phonePage.goBack();
+    await expect(phonePage).toHaveURL(/\/ui-kit$/);
+  } finally {
+    await phoneContext.close();
+  }
+});

@@ -4,6 +4,7 @@ import { ListPlus, ListTodo, Plus, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { IconButton } from '../components/ui/icon-button';
+import '../components/ui/menu.css';
 import { showToast } from '../components/ui/toast';
 import { useRecentItems, type RecentItem } from '../shell/recent-items';
 import { requestWorkbenchQuickAdd, useWorkbenchStore } from '../workbench/workbench-store';

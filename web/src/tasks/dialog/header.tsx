@@ -5,6 +5,7 @@ import type { Task, TaskActionExtensions, TaskColumn, TaskDialogSlots } from '..
 import { TaskActionMenuContent } from '../context-menu';
 import { eventDeletedBannerText } from '../follow';
 import '../tasks.css';
+import '../../components/ui/menu.css';
 import './dialog.css';
 
 export function TaskDialogHeader({

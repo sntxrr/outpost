@@ -11,10 +11,13 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { components } from '../api/schema';
-import { CounterProposalForm } from '../calendar/counter-proposal-form';
 import type { CounterProposalPayload } from '../calendar/counter-proposal';
+
+const CounterProposalForm = lazy(() =>
+  import('../calendar/counter-proposal-form').then((mod) => ({ default: mod.CounterProposalForm })),
+);
 import { EventUrlText, JoinMeetingButton, LinkedText } from '../calendar/event-links';
 import { findMeetingLink, safeHttpURL } from '../calendar/links';
 import {
@@ -711,27 +714,29 @@ export function InviteCard({
             )}
           </div>
           {showProposeForm && (
-            <CounterProposalForm
-              id={counterFormID}
-              source={{ start: invitation.start, end: invitation.end, allDay: invitation.all_day }}
-              timezone={zone}
-              calendarID={state.choosing && calendarID ? calendarID : undefined}
-              recurrenceID={invitation.occurrence ? invitation.recurrence_id : undefined}
-              occurrenceNote={invitation.occurrence ? 'Your proposed time applies to this occurrence only.' : undefined}
-              pending={pending}
-              onSubmit={(payload) => {
-                onCounter?.(payload, {
-                  onSuccess: () => {
-                    returnFocusAfterProposeRef.current = true;
-                    setProposing(false);
-                  },
-                });
-              }}
-              onCancel={() => {
-                setProposing(false);
-                proposeButtonRef.current?.focus();
-              }}
-            />
+            <Suspense fallback={null}>
+              <CounterProposalForm
+                id={counterFormID}
+                source={{ start: invitation.start, end: invitation.end, allDay: invitation.all_day }}
+                timezone={zone}
+                calendarID={state.choosing && calendarID ? calendarID : undefined}
+                recurrenceID={invitation.occurrence ? invitation.recurrence_id : undefined}
+                occurrenceNote={invitation.occurrence ? 'Your proposed time applies to this occurrence only.' : undefined}
+                pending={pending}
+                onSubmit={(payload) => {
+                  onCounter?.(payload, {
+                    onSuccess: () => {
+                      returnFocusAfterProposeRef.current = true;
+                      setProposing(false);
+                    },
+                  });
+                }}
+                onCancel={() => {
+                  setProposing(false);
+                  proposeButtonRef.current?.focus();
+                }}
+              />
+            </Suspense>
           )}
           {state.responseNote && <p className="mail-invite-note muted">{state.responseNote}</p>}
           {state.counterBlockedNote && (

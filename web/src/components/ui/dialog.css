@@ -54,6 +54,12 @@
     overscroll-behavior: contain;
   }
 
+  :root[data-surface="phone"] .phone-overlay-sheet:not(dialog) {
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+  }
+
   :root[data-surface="phone"] dialog.phone-overlay-sheet[open] {
     display: flex;
     flex-direction: column;

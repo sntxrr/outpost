@@ -1,0 +1,82 @@
+@reference "../../styles.css";
+
+@layer components.ui {
+  .menu-positioner { z-index: 30; } /* above a Popover, so a menu opens over the panel it came from */
+  .menu-popup {
+    @apply grid w-56 gap-1 p-1.5;
+    border-radius: var(--overlay-radius, 0.5rem);
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    border: 1px solid var(--overlay-border);
+  }
+  .menu-account {
+    @apply grid min-w-0 gap-0.5 px-2 py-1.5;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  .menu-account > * { @apply truncate; }
+  .menu-account span { @apply text-xs; color: var(--text-muted); }
+  .menu-item {
+    @apply flex cursor-pointer items-center gap-2 rounded-md px-2;
+    min-block-size: var(--control-size);
+  }
+  .menu-item[data-disabled] { cursor: default; opacity: .55; }
+  .menu-item[data-tone="danger"] { color: var(--status-err); }
+  .menu-check { display: inline-grid; place-items: center; inline-size: 1rem; flex: none; }
+  .menu-separator { block-size: 1px; margin-block: .25rem; background: var(--border-hairline); }
+  /* Focus sits on the menu while it opens; its items show where the keyboard is, so the box needs no ring. */
+  .menu-popup:focus-visible { outline: none; }
+  .menu-item[data-highlighted] { background: var(--selection-bg); outline: 1px solid var(--accent-text); outline-offset: -1px; }
+
+  /* Phone bottom sheet layout for shared Menu and ContextMenu overlays. */
+  :root[data-surface="phone"] .menu-popup.phone-overlay-sheet {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+    inline-size: 100%;
+    max-inline-size: 100%;
+  }
+
+  :root[data-surface="phone"] .menu-sheet-list {
+    display: grid;
+    gap: 0.125rem;
+    min-block-size: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 0.25rem 0.5rem;
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .menu-sheet-list:focus-visible {
+    outline: none;
+  }
+
+  :root[data-surface="phone"] .menu-popup.phone-overlay-sheet .menu-item {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0.5rem;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .menu-popup.phone-overlay-sheet .menu-account {
+    padding-inline: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .menu-sheet-footer {
+    flex-shrink: 0;
+    padding-block: 0.5rem max(0.75rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .menu-sheet-cancel {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  @media (forced-colors: active) {
+    .menu-popup { border: 1px solid CanvasText; }
+  }
+}

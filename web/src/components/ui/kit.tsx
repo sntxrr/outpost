@@ -5,16 +5,18 @@
  */
 import { useParams } from '@tanstack/react-router';
 import {
-  Archive, Bell, CalendarDays, Clock, Columns2, Inbox, Keyboard, List, MessageSquare, PanelRight, Reply, ReplyAll, Rows2, Square, Trash2,
+  Archive, Bell, CalendarDays, Check, Clock, Columns2, Inbox, Keyboard, List, Menu as MenuIcon, MessageSquare, PanelRight, Reply, ReplyAll, Rows2, Square, Trash2,
 } from 'lucide-react';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmDialog } from './confirm-dialog';
+import { ContextMenu } from './context-menu';
 import { DatePicker } from './date-picker';
 import { Dialog } from './dialog';
 import './dialog.css';
 import { EmptyState } from './empty-state';
 import { IconButton, IconToolbar } from './icon-button';
 import { KeyChips } from './key-chips';
+import { Menu, MenuItem, MenuRadioGroup, MenuRadioIndicator, MenuRadioItem, MenuSeparator, MenuTrigger } from './menu';
 import { Popover } from './popover';
 import { RelativeTime } from './relative-time';
 import { SectionLayout, type SectionGroup } from './section-layout';
@@ -39,6 +41,7 @@ const groups: SectionGroup[] = [
   {
     label: 'Surfaces',
     sections: [
+      { id: 'menu', label: 'Menu', icon: MenuIcon, to: '/ui-kit/$section', params: { section: 'menu' } },
       { id: 'popover', label: 'Popover', icon: MessageSquare, to: '/ui-kit/$section', params: { section: 'popover' } },
       { id: 'sheet', label: 'Sheet', icon: PanelRight, to: '/ui-kit/$section', params: { section: 'sheet' } },
     ],
@@ -63,6 +66,7 @@ export function UIKit() {
         {section === 'confirm' && <ConfirmDemo />}
         {section === 'empty' && <EmptyState icon={Inbox} message="Nothing here yet" detail="Things you add show up here."
           action={<button type="button" className="primary-button">Add something</button>} testID="kit-empty" />}
+        {section === 'menu' && <MenuDemo />}
         {section === 'popover' && <PopoverDemo />}
         {section === 'sheet' && <SheetDemo />}
         {section === 'buttons' && <ButtonsDemo />}
@@ -92,17 +96,115 @@ function ToastDemo() {
 }
 
 function ConfirmDemo() {
-  const [open, setOpen] = useState<'plain' | 'typed' | null>(null);
+  const [open, setOpen] = useState<'plain' | 'typed' | 'busy' | null>(null);
+  const [busy, setBusy] = useState(false);
   const [result, setResult] = useState('');
   return (
     <div className="account-actions">
       <button type="button" className="secondary-button" onClick={() => setOpen('plain')}>Archive all</button>
       <button type="button" className="secondary-button" onClick={() => setOpen('typed')}>Delete account</button>
+      <button type="button" className="secondary-button" onClick={() => { setBusy(true); setOpen('busy'); }}>Busy delete</button>
       <p role="status">{result}</p>
       {open === 'plain' && <ConfirmDialog title="Archive all messages?" message="They stay searchable in Archive." confirmLabel="Archive all"
         onConfirm={() => { setResult('Archived'); setOpen(null); }} close={() => setOpen(null)} />}
       {open === 'typed' && <ConfirmDialog title="Delete this account?" message="Its mail, notes and files are deleted for good." confirmLabel="Delete account"
         destructive typeToConfirm="work" onConfirm={async () => { setResult('Deleted'); }} close={() => setOpen(null)} />}
+      {open === 'busy' && (
+        <ConfirmDialog
+          title="Deleting workspace…"
+          message={
+            <div className="grid gap-2">
+              <p>Please wait until deletion finishes.</p>
+              {busy && (
+                <button type="button" className="secondary-button w-fit" onClick={() => setBusy(false)}>
+                  Finish busy
+                </button>
+              )}
+            </div>
+          }
+          confirmLabel="Delete workspace"
+          destructive
+          pending={busy}
+          onConfirm={() => { setResult('Finished'); setOpen(null); }}
+          close={() => setOpen(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function MenuDemo() {
+  const [last, setLast] = useState('');
+  const [density, setDensity] = useState<'comfortable' | 'compact'>('comfortable');
+  const [controlledOpen, setControlledOpen] = useState(false);
+
+  return (
+    <div className="grid gap-4">
+      <div className="account-actions">
+        <Menu
+          side="bottom"
+          align="start"
+          label="Item actions"
+          popupProps={{ 'data-testid': 'kit-menu' }}
+          trigger={<MenuTrigger className="secondary-button">Open menu</MenuTrigger>}
+        >
+          <MenuItem className="menu-item" onClick={() => setLast('Rename')}>Rename</MenuItem>
+          <MenuItem className="menu-item" onClick={() => setLast('Duplicate')}>Duplicate</MenuItem>
+          <MenuSeparator className="menu-separator" />
+          <MenuRadioGroup value={density} onValueChange={(next) => setDensity(next as 'comfortable' | 'compact')} aria-label="Density">
+            <MenuRadioItem value="comfortable" className="menu-item" closeOnClick>
+              <span className="menu-check"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>
+              Comfortable
+            </MenuRadioItem>
+            <MenuRadioItem value="compact" className="menu-item" closeOnClick>
+              <span className="menu-check"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>
+              Compact
+            </MenuRadioItem>
+          </MenuRadioGroup>
+          <MenuSeparator className="menu-separator" />
+          <MenuItem className="menu-item" data-tone="danger" onClick={() => setLast('Delete')}>Delete</MenuItem>
+        </Menu>
+
+        <Menu
+          side="bottom"
+          align="start"
+          label="Controlled menu"
+          open={controlledOpen}
+          onOpenChange={setControlledOpen}
+          popupProps={{ 'data-testid': 'kit-controlled-menu' }}
+          trigger={<MenuTrigger className="secondary-button">Controlled menu</MenuTrigger>}
+        >
+          <MenuItem className="menu-item" onClick={() => setLast('Pin')}>Pin</MenuItem>
+          <MenuItem className="menu-item" onClick={() => setLast('Archive')}>Archive</MenuItem>
+        </Menu>
+
+        <button type="button" className="secondary-button" onClick={() => setControlledOpen(true)}>
+          Open controlled programmatically
+        </button>
+      </div>
+
+      <ContextMenu
+        label="Context actions"
+        ignoreTouchEvents={false}
+        resolveTarget={(event) => {
+          const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-kit-context-item]') : null;
+          return target ? { id: 'demo-item', element: target, target: 'demo-item' } : null;
+        }}
+        actions={[
+          { id: 'open', label: 'Open item', onSelect: () => setLast('Context open') },
+          { id: 'share', label: 'Share item', onSelect: () => setLast('Context share') },
+        ]}
+      >
+        <div
+          data-kit-context-item=""
+          data-testid="kit-context-target"
+          className="secondary-button inline-flex w-fit"
+        >
+          Right-click item
+        </div>
+      </ContextMenu>
+
+      <p role="status" data-testid="kit-menu-status">{last} ({density})</p>
     </div>
   );
 }

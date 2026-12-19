@@ -9,15 +9,26 @@
     overflow: hidden;
   }
 
-  /* The picker's tight look comes from the overlay properties (styles.css).
-     These keep a phone as it was until the phone look (#1002) replaces them. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .popover.emoji-picker-popover {
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sheet);
-    }
-    .emoji-shortcode-menu { border-color: var(--border-strong); }
-    :root[data-surface="flat"] .emoji-shortcode-menu { box-shadow: var(--shadow-sheet); }
+  :root[data-surface="phone"] .popover.emoji-picker-popover {
+    inline-size: 100%;
+    max-inline-size: 100%;
+    padding: 0;
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .popover.emoji-picker-popover > .popover-sheet-body {
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+  }
+
+  :root[data-surface="phone"] .emoji-picker-footer {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(0.5rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] .emoji-shortcode-menu {
+    border-color: var(--border-strong);
   }
 
   .emoji-picker {
