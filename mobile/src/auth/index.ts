@@ -118,6 +118,24 @@ export {
   type SignedInSessionMetadata,
 } from './store';
 export {
+  PRE_FIRST_PAINT_APPEARANCE_FILENAME,
+  SESSION_METADATA_FILENAME,
+  WIPE_IN_PROGRESS_FILENAME,
+  createFileWipeInProgressMarkerStore,
+  createMemoryTextFileStore,
+  createPreFirstPaintAppearanceStore,
+  createSessionMetadataStore,
+  hasLeftoverLocalData,
+  registerDeviceWipeParticipants,
+  runStartupWipeRecovery,
+  type CachedSessionMetadata,
+  type PreFirstPaintAppearanceSnapshot,
+  type PreFirstPaintAppearanceStore,
+  type RegisterDeviceWipeParticipantsOptions,
+  type RunStartupWipeRecoveryOptions,
+  type SessionMetadataStore,
+} from './wipe';
+export {
   DEFAULT_ACCESS_TOKEN_LEEWAY_SECONDS,
   DEFAULT_MOBILE_PROTOCOL_REVISION,
   createMemoryAuthStoreBridge,

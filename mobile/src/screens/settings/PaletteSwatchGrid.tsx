@@ -14,6 +14,7 @@ import {
 
 export interface PaletteSwatchGridProps {
   readonly testID?: string;
+  readonly onSelectPalette?: (paletteId: PaletteId) => void;
 }
 
 /**
@@ -23,6 +24,7 @@ export interface PaletteSwatchGridProps {
  */
 export function PaletteSwatchGrid({
   testID = 'appearance-palette-grid',
+  onSelectPalette,
 }: PaletteSwatchGridProps) {
   const layout = useResponsiveLayout();
   const { theme, paletteId, colorScheme, setPaletteId } = useTheme();
@@ -53,7 +55,11 @@ export function PaletteSwatchGrid({
 
   const handleSelect = (id: PaletteId) => {
     void Haptics.selectionAsync().catch(() => undefined);
-    setPaletteId(id);
+    if (onSelectPalette) {
+      onSelectPalette(id);
+    } else {
+      setPaletteId(id);
+    }
   };
 
   return (

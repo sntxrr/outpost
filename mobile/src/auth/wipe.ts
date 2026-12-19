@@ -1,0 +1,515 @@
+import {
+  paletteIds,
+  type ModePreference,
+  type PaletteId,
+  type SurfaceStyle,
+} from '@outpost/design-tokens';
+import type { QueryClient } from '@tanstack/react-query';
+
+import type {
+  TerminalWipeCoordinator,
+  TerminalWipeEvent,
+  TerminalWipeReason,
+} from '../core/contracts';
+import {
+  joinStoragePath,
+  resolveStorageNamespaceRoots,
+  wipeAllMobileStorage,
+  type MobileStorage,
+  type QueryCachePersistenceHandle,
+  type StorageFilesystem,
+  type StorageRootPaths,
+  type TextFileStore,
+} from '../storage';
+import {
+  resumePendingWipeIfNeeded,
+  type WipeInProgressMarkerStore,
+} from './signout';
+import type { OutpostAuthStore } from './store';
+
+export const WIPE_IN_PROGRESS_FILENAME = 'outpost-wipe-in-progress.json';
+export const PRE_FIRST_PAINT_APPEARANCE_FILENAME = 'outpost-appearance-cache.json';
+export const SESSION_METADATA_FILENAME = 'outpost-session-meta.json';
+
+const VALID_WIPE_REASONS = new Set<TerminalWipeReason>([
+  'user_sign_out',
+  'refresh_rejected',
+  'auth_revoked',
+  'unreadable_credentials',
+  'fresh_install',
+]);
+
+const VALID_PALETTE_IDS = new Set<string>(paletteIds);
+const VALID_MODES = new Set<string>(['system', 'light', 'dark']);
+const VALID_SURFACES = new Set<string>(['inset', 'hybrid', 'flat']);
+
+export interface PreFirstPaintAppearanceSnapshot {
+  readonly paletteId: PaletteId;
+  readonly mode: ModePreference;
+  /**
+   * Saved desktop Surface style preference preserved untouched for server sync
+   * (#1032). Never shown or edited on mobile.
+   */
+  readonly desktopSurface?: SurfaceStyle;
+  readonly etag?: string | null;
+  /** True when the user picked a local change offline that has not yet been PATCHed to the server. */
+  readonly pendingSync?: boolean;
+}
+
+export interface PreFirstPaintAppearanceStore {
+  readonly filePath: string;
+  read(): Promise<PreFirstPaintAppearanceSnapshot | null>;
+  write(snapshot: PreFirstPaintAppearanceSnapshot): Promise<void>;
+  clear(): Promise<void>;
+}
+
+export interface CachedSessionMetadata {
+  readonly instanceUrl: string;
+  readonly familyId: string;
+  readonly userId: string;
+  readonly email?: string;
+  readonly displayName?: string;
+  readonly isAdmin?: boolean;
+}
+
+export interface SessionMetadataStore {
+  readonly filePath: string;
+  read(): Promise<CachedSessionMetadata | null>;
+  write(meta: CachedSessionMetadata): Promise<void>;
+  clear(): Promise<void>;
+}
+
+/**
+ * In-memory `TextFileStore` for unit tests and environments without local disk.
+ */
+export function createMemoryTextFileStore(): TextFileStore {
+  const files = new Map<string, string>();
+  return {
+    async readText(filePath: string): Promise<string | null> {
+      return files.get(filePath) ?? null;
+    },
+    async writeText(filePath: string, content: string): Promise<void> {
+      files.set(filePath, content);
+    },
+    async deleteFile(filePath: string): Promise<void> {
+      files.delete(filePath);
+    },
+  };
+}
+
+function parseWipeEventJson(raw: string): TerminalWipeEvent | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    const reason =
+      typeof obj.reason === 'string' && VALID_WIPE_REASONS.has(obj.reason as TerminalWipeReason)
+        ? (obj.reason as TerminalWipeReason)
+        : 'user_sign_out';
+    const coalescedReasons = Array.isArray(obj.coalescedReasons)
+      ? obj.coalescedReasons.filter(
+          (item): item is TerminalWipeReason =>
+            typeof item === 'string' && VALID_WIPE_REASONS.has(item as TerminalWipeReason),
+        )
+      : undefined;
+
+    return {
+      reason,
+      ...(coalescedReasons && coalescedReasons.length > 0 ? { coalescedReasons } : {}),
+      ...(typeof obj.instanceUrl === 'string' ? { instanceUrl: obj.instanceUrl } : {}),
+      ...(typeof obj.familyId === 'string' ? { familyId: obj.familyId } : {}),
+    };
+  } catch {
+    // If the marker file exists on disk with corrupted contents, treat it as a
+    // pending wipe so a torn write during a crash never skips cleanup.
+    return { reason: 'user_sign_out' };
+  }
+}
+
+/**
+ * Durable SQLite-free wipe-in-progress marker stored directly under
+ * `roots.persistentBaseDir` (sibling to `outpost-storage/` so `wipeAllMobileStorage`
+ * never removes the marker before every wipe stage finishes cleanly).
+ */
+export function createFileWipeInProgressMarkerStore(
+  roots: StorageRootPaths,
+  textFiles: TextFileStore,
+): WipeInProgressMarkerStore & { readonly filePath: string } {
+  const filePath = joinStoragePath(roots.persistentBaseDir, WIPE_IN_PROGRESS_FILENAME);
+
+  return {
+    filePath,
+    async read(): Promise<TerminalWipeEvent | null> {
+      const raw = await textFiles.readText(filePath);
+      if (raw === null) {
+        return null;
+      }
+      return parseWipeEventJson(raw);
+    },
+    async write(event: TerminalWipeEvent): Promise<void> {
+      await textFiles.writeText(filePath, JSON.stringify(event));
+    },
+    async clear(): Promise<void> {
+      await textFiles.deleteFile(filePath);
+    },
+  };
+}
+
+function parsePreFirstPaintAppearanceJson(raw: string): PreFirstPaintAppearanceSnapshot | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.paletteId !== 'string' ||
+      !VALID_PALETTE_IDS.has(obj.paletteId) ||
+      typeof obj.mode !== 'string' ||
+      !VALID_MODES.has(obj.mode)
+    ) {
+      return null;
+    }
+    const desktopSurface =
+      typeof obj.desktopSurface === 'string' && VALID_SURFACES.has(obj.desktopSurface)
+        ? (obj.desktopSurface as SurfaceStyle)
+        : undefined;
+    const etag =
+      typeof obj.etag === 'string' ? obj.etag : obj.etag === null ? null : undefined;
+    const pendingSync = typeof obj.pendingSync === 'boolean' ? obj.pendingSync : undefined;
+
+    return {
+      paletteId: obj.paletteId as PaletteId,
+      mode: obj.mode as ModePreference,
+      ...(desktopSurface !== undefined ? { desktopSurface } : {}),
+      ...(etag !== undefined ? { etag } : {}),
+      ...(pendingSync !== undefined ? { pendingSync } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * App-private backup-excluded pre-first-paint Appearance preference cache.
+ * Applied on launch before first paint and deleted on full device wipe.
+ */
+export function createPreFirstPaintAppearanceStore(
+  roots: StorageRootPaths,
+  textFiles: TextFileStore,
+): PreFirstPaintAppearanceStore {
+  const filePath = joinStoragePath(roots.persistentBaseDir, PRE_FIRST_PAINT_APPEARANCE_FILENAME);
+
+  return {
+    filePath,
+    async read(): Promise<PreFirstPaintAppearanceSnapshot | null> {
+      const raw = await textFiles.readText(filePath);
+      if (raw === null) {
+        return null;
+      }
+      return parsePreFirstPaintAppearanceJson(raw);
+    },
+    async write(snapshot: PreFirstPaintAppearanceSnapshot): Promise<void> {
+      if (!VALID_PALETTE_IDS.has(snapshot.paletteId) || !VALID_MODES.has(snapshot.mode)) {
+        return;
+      }
+      await textFiles.writeText(filePath, JSON.stringify(snapshot));
+    },
+    async clear(): Promise<void> {
+      await textFiles.deleteFile(filePath);
+    },
+  };
+}
+
+function parseSessionMetadataJson(raw: string): CachedSessionMetadata | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.instanceUrl !== 'string' ||
+      !obj.instanceUrl.trim() ||
+      typeof obj.familyId !== 'string' ||
+      !obj.familyId.trim() ||
+      typeof obj.userId !== 'string' ||
+      !obj.userId.trim()
+    ) {
+      return null;
+    }
+    return {
+      instanceUrl: obj.instanceUrl.trim(),
+      familyId: obj.familyId.trim(),
+      userId: obj.userId.trim(),
+      ...(typeof obj.email === 'string' ? { email: obj.email } : {}),
+      ...(typeof obj.displayName === 'string' ? { displayName: obj.displayName } : {}),
+      ...(typeof obj.isAdmin === 'boolean' ? { isAdmin: obj.isAdmin } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Small app-private session metadata cache (`userId`, profile summary) so
+ * cold launches while offline can open the exact per-User SQLite databases
+ * and hydrate TanStack Query before any network request completes.
+ * Always deleted on full device wipe.
+ */
+export function createSessionMetadataStore(
+  roots: StorageRootPaths,
+  textFiles: TextFileStore,
+): SessionMetadataStore {
+  const filePath = joinStoragePath(roots.persistentBaseDir, SESSION_METADATA_FILENAME);
+
+  return {
+    filePath,
+    async read(): Promise<CachedSessionMetadata | null> {
+      const raw = await textFiles.readText(filePath);
+      if (raw === null) {
+        return null;
+      }
+      return parseSessionMetadataJson(raw);
+    },
+    async write(meta: CachedSessionMetadata): Promise<void> {
+      await textFiles.writeText(filePath, JSON.stringify(meta));
+    },
+    async clear(): Promise<void> {
+      await textFiles.deleteFile(filePath);
+    },
+  };
+}
+
+export interface RegisterDeviceWipeParticipantsOptions {
+  readonly wipeCoordinator: TerminalWipeCoordinator;
+  readonly roots: StorageRootPaths;
+  readonly filesystem: StorageFilesystem;
+  readonly getAuthStore?: () => OutpostAuthStore | null | undefined;
+  readonly getActiveStorage?: () => MobileStorage | null | undefined;
+  readonly clearActiveStorageRef?: () => void;
+  readonly getQueryPersistence?: () => QueryCachePersistenceHandle | null | undefined;
+  readonly getQueryClient?: () => QueryClient | null | undefined;
+  /** Stops live sync and Pending Changes engines before storage files are removed. */
+  readonly stopEngines?: () => void | Promise<void>;
+  readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
+  readonly sessionMetadataStore?: SessionMetadataStore | null;
+  readonly onResetTheme?: () => void;
+  readonly onWipeComplete?: (event: TerminalWipeEvent) => void | Promise<void>;
+}
+
+/**
+ * Registers all four ordered terminal-wipe stages on `TerminalWipeCoordinator`:
+ * 1. `credentials`: stop live sync/queue engines, clear Keychain/Keystore & shared sign-in marker.
+ * 2. `storage`: dispose query persistence, wipe active `MobileStorage` scope, AND wipe all
+ *    remaining Outpost storage namespaces (both SQLite DBs, both file tiers, hand-off folder).
+ * 3. `cache`: cancel & clear in-memory `QueryClient`, delete pre-first-paint appearance cache
+ *    and cached session metadata.
+ * 4. `cleanup`: reset UI theme and notify sign-in transition callback.
+ *
+ * Returns an unregister function that detaches all four participants cleanly.
+ */
+export function registerDeviceWipeParticipants(
+  options: RegisterDeviceWipeParticipantsOptions,
+): () => void {
+  const {
+    wipeCoordinator,
+    roots,
+    filesystem,
+    getAuthStore,
+    getActiveStorage,
+    clearActiveStorageRef,
+    getQueryPersistence,
+    getQueryClient,
+    stopEngines,
+    appearanceCacheStore,
+    sessionMetadataStore,
+    onResetTheme,
+    onWipeComplete,
+  } = options;
+
+  const unregCredentials = wipeCoordinator.registerParticipant(
+    'device-wipe:credentials',
+    async () => {
+      const errors: unknown[] = [];
+      if (stopEngines) {
+        try {
+          await stopEngines();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      const authStore = getAuthStore?.();
+      if (authStore) {
+        try {
+          await authStore.clearLocalCredentials();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'Multiple errors during credentials wipe stage');
+      }
+    },
+    { stage: 'credentials' },
+  );
+
+  const unregStorage = wipeCoordinator.registerParticipant(
+    'device-wipe:storage',
+    async () => {
+      const errors: unknown[] = [];
+
+      const persistence = getQueryPersistence?.();
+      if (persistence) {
+        try {
+          await persistence.dispose();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      const storage = getActiveStorage?.();
+      clearActiveStorageRef?.();
+      if (storage) {
+        try {
+          await storage.wipeScope();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      // Erase every Outpost storage namespace (persistent DBs + durable files,
+      // automatic cache tier, and App Group hand-off folder) so no stale scope or
+      // partially wiped leftover survives even when storage was not open.
+      try {
+        await wipeAllMobileStorage(roots, filesystem);
+      } catch (error) {
+        errors.push(error);
+      }
+
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'Multiple errors during storage wipe stage');
+      }
+    },
+    { stage: 'storage' },
+  );
+
+  const unregCache = wipeCoordinator.registerParticipant(
+    'device-wipe:cache',
+    async () => {
+      const errors: unknown[] = [];
+
+      const queryClient = getQueryClient?.();
+      if (queryClient) {
+        try {
+          await queryClient.cancelQueries();
+          queryClient.clear();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (appearanceCacheStore) {
+        try {
+          await appearanceCacheStore.clear();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (sessionMetadataStore) {
+        try {
+          await sessionMetadataStore.clear();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'Multiple errors during cache wipe stage');
+      }
+    },
+    { stage: 'cache' },
+  );
+
+  const unregCleanup = wipeCoordinator.registerParticipant(
+    'device-wipe:cleanup',
+    async (event) => {
+      onResetTheme?.();
+      await onWipeComplete?.(event);
+    },
+    { stage: 'cleanup' },
+  );
+
+  return () => {
+    unregCredentials();
+    unregStorage();
+    unregCache();
+    unregCleanup();
+  };
+}
+
+/**
+ * Detects whether any local Outpost data (SQLite/file-tier namespaces, hand-off
+ * namespace, cached session metadata, or pre-first-paint Appearance copy) exists
+ * on disk. Used on cold boot when Keychain/Keystore is empty (e.g. another process
+ * such as `OutpostAuthRefreshHelper` revoked and cleared credentials while the
+ * main app was closed) so no orphaned data remains on the device (ADR-0036).
+ */
+export async function hasLeftoverLocalData(
+  roots: StorageRootPaths,
+  filesystem: StorageFilesystem,
+  textFiles: TextFileStore,
+): Promise<boolean> {
+  const namespaces = resolveStorageNamespaceRoots(roots);
+  const dirChecks = [
+    filesystem.exists(namespaces.persistentNamespaceDir),
+    filesystem.exists(namespaces.cacheNamespaceDir),
+  ];
+  if (namespaces.handoffNamespaceDir) {
+    dirChecks.push(filesystem.exists(namespaces.handoffNamespaceDir));
+  }
+  const dirResults = await Promise.all(dirChecks);
+  if (dirResults.some(Boolean)) {
+    return true;
+  }
+
+  const [sessionMetaRaw, appearanceRaw] = await Promise.all([
+    textFiles.readText(joinStoragePath(roots.persistentBaseDir, SESSION_METADATA_FILENAME)),
+    textFiles.readText(
+      joinStoragePath(roots.persistentBaseDir, PRE_FIRST_PAINT_APPEARANCE_FILENAME),
+    ),
+  ]);
+  return sessionMetaRaw !== null || appearanceRaw !== null;
+}
+
+export interface RunStartupWipeRecoveryOptions {
+  readonly wipeCoordinator: TerminalWipeCoordinator;
+  readonly markerStore: WipeInProgressMarkerStore;
+}
+
+/**
+ * Startup crash-recovery entry point (ADR-0036): detects any unfinished durable
+ * wipe-in-progress marker written before a crash/kill and completes the full
+ * device wipe before signed-in UI or SQLite databases mount.
+ */
+export async function runStartupWipeRecovery({
+  wipeCoordinator,
+  markerStore,
+}: RunStartupWipeRecoveryOptions): Promise<boolean> {
+  return resumePendingWipeIfNeeded({
+    wipeCoordinator,
+    markerStore,
+  });
+}

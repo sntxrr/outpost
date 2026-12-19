@@ -1,6 +1,7 @@
 import { Tabs, usePathname, useRouter, type Href } from 'expo-router';
-import React, { useCallback } from 'react';
+import React, { useCallback, useState } from 'react';
 
+import { useOptionalCoreRuntime } from '../../src/core';
 import {
   ALL_SHELL_ROUTES,
   AppShell,
@@ -8,6 +9,7 @@ import {
   resolveShellRouteFromPathname,
   type ShellRouteId,
 } from '../../src/navigation';
+import { SignedInCompatibilityBanner } from '../../src/screens/auth';
 import { useTheme } from '../../src/theme';
 
 const renderEmptyTabBar = () => null;
@@ -16,6 +18,16 @@ export default function TabsLayout() {
   const pathname = usePathname();
   const router = useRouter();
   const { theme } = useTheme();
+  const coreRuntime = useOptionalCoreRuntime();
+
+  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
+
+  const authState = coreRuntime?.authSession.state;
+  const sessionBannerKey =
+    authState?.status === 'signed_in'
+      ? `${authState.instanceUrl}|${authState.familyId}|${authState.protocolStatus}`
+      : 'none';
+  const bannerDismissed = dismissedBannerKey === sessionBannerKey;
 
   const activeRoute = resolveShellRouteFromPathname(pathname);
 
@@ -29,6 +41,9 @@ export default function TabsLayout() {
 
   return (
     <AppShell activeRoute={activeRoute} onNavigate={handleNavigate}>
+      {!bannerDismissed ? (
+        <SignedInCompatibilityBanner onDismiss={() => setDismissedBannerKey(sessionBannerKey)} />
+      ) : null}
       <Tabs
         tabBar={renderEmptyTabBar}
         screenOptions={{

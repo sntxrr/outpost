@@ -1,4 +1,5 @@
-import { lstat, mkdir, readdir, rm, rmdir, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,7 @@ import {
   type SqliteRunResult,
   type SqliteTransaction,
   type StorageFilesystem,
+  type TextFileStore,
 } from './types';
 
 function toNodePath(targetPath: string): string {
@@ -272,6 +274,43 @@ export function createNodeStorageFilesystem(): StorageFilesystem {
 
     async sizeBytes(targetPath: string): Promise<number> {
       return recursiveSizeBytes(toNodePath(targetPath));
+    },
+  };
+}
+
+/**
+ * Atomic Node.js UTF-8 text file store (temp file + rename) for integration
+ * and Jest tests covering crash-resilient wipe markers and pre-first-paint caches.
+ */
+export function createNodeTextFileStore(): TextFileStore {
+  return {
+    async readText(filePath: string): Promise<string | null> {
+      try {
+        return await readFile(toNodePath(filePath), 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return null;
+        }
+        throw error;
+      }
+    },
+
+    async writeText(filePath: string, content: string): Promise<void> {
+      const fsPath = toNodePath(filePath);
+      const dir = path.dirname(fsPath);
+      await mkdir(dir, { recursive: true });
+      const tempPath = `${fsPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tempPath, content, 'utf8');
+        await rename(tempPath, fsPath);
+      } catch (error) {
+        await rm(tempPath, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    },
+
+    async deleteFile(filePath: string): Promise<void> {
+      await rm(toNodePath(filePath), { force: true });
     },
   };
 }
