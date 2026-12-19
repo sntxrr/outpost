@@ -425,7 +425,7 @@ test('preserves dirty Calendar drafts, works from phone More menu, and reports w
   await expect(eventOptions).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  // 3. Phone MailPhoneBar More menu offers "Add to calendar".
+  // 3. Phone MailPhoneBar More menu offers "Add to calendar", and pressing Back without editing sends zero POSTs.
   const phoneContext = await newTestContext(browser, {
     viewport: { width: 390, height: 844 },
     hasTouch: true,
@@ -433,23 +433,46 @@ test('preserves dirty Calendar drafts, works from phone More menu, and reports w
   });
   const phonePage = await phoneContext.newPage();
   try {
-    await phonePage.goto(origin + '/mail');
-    await phonePage.getByTestId('mail-list-pane').locator('.mail-message-row', { hasText: 'Project kickoff' }).click();
-    const phoneBar = phonePage.getByTestId('mail-thread-bar');
-    await expect(phoneBar).toBeVisible();
-    await phoneBar.getByRole('button', { name: 'More actions', exact: true }).click();
-    const phoneMenuItem = phonePage.getByRole('menuitem', { name: 'Add to calendar', exact: true });
-    await expect(phoneMenuItem).toBeVisible();
-    await phoneMenuItem.click();
+    let phoneCreatePosts = 0;
+    phonePage.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().endsWith('/api/v1/calendar/events')) {
+        phoneCreatePosts += 1;
+      }
+    });
 
+    const openSeededOnPhone = async () => {
+      await phonePage.goto(origin + '/mail');
+      await phonePage.getByTestId('mail-list-pane').locator('.mail-message-row', { hasText: 'Project kickoff' }).click();
+      const phoneBar = phonePage.getByTestId('mail-thread-bar');
+      await expect(phoneBar).toBeVisible();
+      await phoneBar.getByRole('button', { name: 'More actions', exact: true }).click();
+      const phoneMenuItem = phonePage.getByRole('menuitem', { name: 'Add to calendar', exact: true });
+      await expect(phoneMenuItem).toBeVisible();
+      await phoneMenuItem.click();
+
+      await expect(phonePage).toHaveURL(/\/calendar/);
+      const phoneEventDialog = phonePage.getByRole('dialog', { name: 'Event options' });
+      await expect(phoneEventDialog).toBeVisible();
+      await expect(phoneEventDialog).toHaveAttribute('data-phone-form', 'page');
+      await expect(phoneEventDialog.getByLabel('Event title')).toHaveValue('Project kickoff');
+      await expect(phoneEventDialog.getByLabel('Description')).toHaveValue('');
+      await expect(phoneEventDialog.getByTestId('calendar-form-linked-email')).toContainText('Cara Lin');
+      return phoneEventDialog;
+    };
+
+    // Top-bar Back on an untouched Mail-seeded event closes cleanly without creating an event.
+    const firstPhoneDialog = await openSeededOnPhone();
+    await firstPhoneDialog.getByTestId('calendar-event-back').click();
+    await expect(firstPhoneDialog).toHaveCount(0);
     await expect(phonePage).toHaveURL(/\/calendar/);
-    const phoneEventDialog = phonePage.getByRole('dialog', { name: 'Event options' });
-    await expect(phoneEventDialog).toBeVisible();
-    await expect(phoneEventDialog.getByLabel('Event title')).toHaveValue('Project kickoff');
-    await expect(phoneEventDialog.getByLabel('Description')).toHaveValue('');
-    await expect(phoneEventDialog.getByTestId('calendar-form-linked-email')).toContainText('Cara Lin');
-    await phoneEventDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
-    await expect(phoneEventDialog).toHaveCount(0);
+    expect(phoneCreatePosts).toBe(0);
+
+    // Browser Back on an untouched Mail-seeded event also closes cleanly without creating an event.
+    const secondPhoneDialog = await openSeededOnPhone();
+    await phonePage.goBack();
+    await expect(secondPhoneDialog).toHaveCount(0);
+    await expect(phonePage).toHaveURL(/\/calendar/);
+    expect(phoneCreatePosts).toBe(0);
   } finally {
     await phoneContext.close();
   }

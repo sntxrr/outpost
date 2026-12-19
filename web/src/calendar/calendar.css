@@ -80,9 +80,24 @@
   }
   .calendar-search-expand:hover { background: var(--bg-subtle); }
   .calendar-search-expand[aria-expanded="true"] svg { rotate: 180deg; }
-  @media (width < 768px) {
-    /* On a phone the results sit in the page above the agenda, which scrolls clear of the tab bar. */
-    .calendar-search-panel { position: static; inline-size: auto; max-block-size: 24rem; }
+  :root[data-surface="phone"] .calendar-search-panel {
+    /* On a phone the results sit flat above the agenda, scrolling clear of the tab bar. */
+    position: static;
+    inline-size: auto;
+    max-block-size: 24rem;
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    border-radius: 0;
+    box-shadow: none;
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="phone"] .calendar-search-results > li {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    padding-inline: 0;
+    border-block-end: 1px solid var(--border-hairline);
   }
   @media (forced-colors: active) {
     .calendar-search-panel { border-color: CanvasText; }
@@ -167,29 +182,27 @@
      - Inset & Cards (default): rounded bordered box inside the inset sheet.
      - Inset & Flat: sits directly on the inset sheet with no card box.
      - Flat Architectural: the work surface (styles.css) and grid run edge to edge.
-     Phones (< 768px or coarse pointer under 500px tall) keep the phone rules below. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-workspace:has(.calendar-time-scroll, .calendar-month-grid) {
-      padding: 0;
-      gap: 0;
-    }
-    :root[data-surface="hybrid"] .calendar-workspace:has(.calendar-time-scroll, .calendar-month-grid) {
-      overflow: clip;
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-workspace:has(.calendar-time-scroll, .calendar-month-grid) > :is([role="alert"], [role="status"]) {
-      padding: 0.5rem 1rem;
-      border-block-end: 1px solid var(--border-hairline);
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(.calendar-time-scroll, .calendar-month-grid) {
-      border: 0;
-      border-radius: 0;
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-month-grid {
-      border-block-end: 1px solid var(--border-hairline);
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-month-day:nth-child(7n + 1) {
-      border-inline-start: 0;
-    }
+     Phones set data-surface="phone" and follow the phone rules below. */
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-workspace:has(.calendar-time-scroll, .calendar-month-grid) {
+    padding: 0;
+    gap: 0;
+  }
+  :root[data-surface="hybrid"] .calendar-workspace:has(.calendar-time-scroll, .calendar-month-grid) {
+    overflow: clip;
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-workspace:has(.calendar-time-scroll, .calendar-month-grid) > :is([role="alert"], [role="status"]) {
+    padding: 0.5rem 1rem;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(.calendar-time-scroll, .calendar-month-grid) {
+    border: 0;
+    border-radius: 0;
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-month-grid {
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .calendar-month-day:nth-child(7n + 1) {
+    border-inline-start: 0;
   }
   .calendar-time-scroll {
     --hour-size: 3.5rem;
@@ -477,13 +490,6 @@
     box-shadow: var(--overlay-shadow);
     color: var(--text-primary);
   }
-  /* The time zone list's tight look comes from the overlay properties (styles.css).
-     This keeps a phone as it was until the phone look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .calendar-event-dialog .calendar-zone-popover .calendar-zone-suggestions {
-      border-radius: 0.25rem;
-    }
-  }
   .calendar-event-dialog .calendar-zone-popover .calendar-zone-suggestions:empty {
     display: none;
   }
@@ -583,10 +589,21 @@
   .calendar-month-mark { @apply block h-1 rounded-full; background: var(--calendar-color); }
   .calendar-month-more { @apply text-[0.625rem] leading-none font-medium tabular-nums; color: var(--text-secondary); }
   .calendar-month-agenda { scroll-margin-block: 1rem calc(var(--tab-bar-size, 0px) + 5.5rem); }
-  @media (width < 768px) {
+  :root[data-surface="phone"] .calendar-month-grid {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    border: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .calendar-month-day:nth-child(7n + 1) {
+    border-inline-start: 0;
+  }
+  :root[data-surface="phone"] .calendar-month-day {
     /* Bars instead of titles, so a week row needs only the date and three bars. */
-    .calendar-month-day { @apply min-h-14 gap-1 px-1 pt-1 pb-1.5; }
-    .calendar-month-day > .calendar-date-button { @apply min-h-6 min-w-6 justify-self-center; }
+    @apply min-h-14 gap-1 px-1 pt-1 pb-1.5;
+  }
+  :root[data-surface="phone"] .calendar-month-day > .calendar-date-button {
+    @apply min-h-6 min-w-6 justify-self-center;
   }
   .calendar-agenda { @apply space-y-4; }
   .calendar-agenda h3 { @apply flex items-baseline gap-2 py-2 text-sm font-semibold; border-block-end: 1px solid var(--border-hairline); }
@@ -596,10 +613,11 @@
   .agenda-events li { @apply flex flex-wrap items-center gap-2 py-2 text-sm; border-block-end: 1px solid var(--border-hairline); }
   .agenda-events li > span { @apply text-xs; color: var(--text-secondary); }
   .calendar-empty { @apply py-3 text-sm; color: var(--text-secondary); }
-  /* Non-modal workspace-scoped backdrop for the Calendar event draft editor:
-     leaves the Workspace Header (+ New, Search, Bell) and Navigation Rail
-     unobstructed so the User can jump to another Pillar without losing edits. */
-  .calendar-event-dialog-backdrop {
+  /* Non-modal workspace-scoped backdrop for the Calendar event draft editor on
+     tablet/desktop: leaves the Workspace Header (+ New, Search, Bell) and
+     Navigation Rail unobstructed so the User can jump to another Pillar
+     without losing edits. */
+  :root:not([data-surface="phone"]) .calendar-event-dialog-backdrop {
     position: fixed;
     inset-block: var(--workspace-header-size) 0;
     inset-inline-start: 3.5rem;
@@ -610,41 +628,41 @@
     padding: 1rem;
     background: var(--overlay-scrim);
   }
-  .workspace:has(.rail[data-expanded="true"]) .calendar-event-dialog-backdrop {
+  :root:not([data-surface="phone"]) .workspace:has(.rail[data-expanded="true"]) .calendar-event-dialog-backdrop {
     inset-inline-start: 11rem;
   }
-  .calendar-event-dialog-backdrop > .calendar-event-dialog[open] {
+  :root:not([data-surface="phone"]) .calendar-event-dialog-backdrop > .calendar-event-dialog[open] {
     position: relative;
     inset: auto;
     margin: 0;
     max-block-size: 100%;
     overscroll-behavior: contain;
   }
-  @media (width >= 768px) {
-    /* Leave bottom clearance below the centered Calendar draft editor so a
-       minimized Mail composer never overlaps its Save event button. */
-    :root:has(.compose-sheet:popover-open) .calendar-event-dialog-backdrop {
-      padding-block-end: 4.5rem;
-    }
-  }
-  .calendar-quick-sheet-head {
-    @apply mb-2 flex items-center justify-between gap-2;
-  }
-  .calendar-quick-sheet-head h2 {
-    @apply m-0 text-base font-semibold;
+  /* Leave bottom clearance below the centered Calendar draft editor so a
+     minimized Mail composer never overlaps its Save event button. */
+  :root:not([data-surface="phone"]):has(.compose-sheet:popover-open) .calendar-event-dialog-backdrop {
+    padding-block-end: 4.5rem;
   }
   .calendar-event-dialog[open] {
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+  :root:not([data-surface="phone"]) .calendar-event-dialog-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+  :root:not([data-surface="phone"]) .calendar-event-dialog[open] {
     @apply m-auto space-y-4 overflow-y-auto p-4 sm:p-6;
     width: min(27rem, calc(100% - 2rem));
     max-height: calc(100dvh - 2rem);
     border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
-    color: var(--text-primary);
     border: 1px solid var(--overlay-border);
     box-shadow: var(--overlay-shadow);
-    overflow-wrap: anywhere;
   }
-  .calendar-event-dialog-full[open] { width: min(36rem, calc(100% - 2rem)); }
+  :root:not([data-surface="phone"]) .calendar-event-dialog-full[open] { width: min(36rem, calc(100% - 2rem)); }
+  :root:not([data-surface="phone"]) .calendar-event-dialog::backdrop { background: var(--overlay-scrim); overflow: hidden; overscroll-behavior: contain; }
   .calendar-event-dialog-head { @apply grid gap-1; }
   .calendar-event-dialog h2 { @apply text-lg font-semibold; }
   .calendar-event-inferred-hint {
@@ -656,7 +674,6 @@
     color: var(--text-muted);
   }
   .calendar-event-dialog:modal { overscroll-behavior: contain; }
-  .calendar-event-dialog::backdrop { background: var(--overlay-scrim); overflow: hidden; overscroll-behavior: contain; }
   .calendar-event-fields { @apply grid min-w-0 gap-3 text-sm; }
   .calendar-event-fields label { @apply grid min-w-0 gap-1; }
   .calendar-field { @apply grid min-w-0 gap-1; }
@@ -872,25 +889,34 @@
   .calendar-workspace:has(.calendar-time-scroll) { display: flex; flex-direction: column; min-block-size: 0; }
   .calendar-schedule-context:has(.calendar-time-scroll) { flex: 1 1 0; min-block-size: 0; }
   .calendar-workspace .calendar-time-scroll { flex: 1 1 0; max-block-size: none; }
-  @media (width < 768px) {
-    .workspace:has(.calendar-time-scroll) { grid-template-rows: auto minmax(0, 1fr) auto; }
-    /* The grid runs to the tab bar and the New event button floats over it. */
-    .calendar-workspace.work-surface:has(.calendar-time-scroll) { padding-block-end: 0; }
-    .calendar-workspace .calendar-time-scroll {
-      border-radius: 0; border-inline: 0; border-block-end: 0; margin-inline: -0.75rem;
-      /* The last hour scrolls clear of the floating New event button. */
-      padding-block-end: 5.5rem;
-      /* Touch scrolling needs no bar, and its gutter left a blank strip on the right. */
-      scrollbar-gutter: auto;
-      scrollbar-width: none;
-    }
-    .calendar-workspace .calendar-time-scroll > .calendar-time-header {
-      scrollbar-gutter: auto;
+  :root[data-surface="phone"] .workspace:has(.calendar-time-scroll) {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .workspace:has(.calendar-time-scroll) {
+      grid-template-rows: auto minmax(0, 1fr);
     }
   }
+  :root[data-surface="phone"] .calendar-workspace.work-surface:has(.calendar-time-scroll) {
+    padding-block-end: 0;
+  }
+  :root[data-surface="phone"] .calendar-workspace .calendar-time-scroll {
+    border-radius: 0;
+    border-inline: 0;
+    border-block-end: 0;
+    margin-inline: calc(var(--phone-gutter) * -1);
+    /* The last hour scrolls clear of the bottom tab bar / action area. */
+    padding-block-end: 5.5rem;
+    /* Touch scrolling needs no bar, and its gutter left a blank strip on the right. */
+    scrollbar-gutter: auto;
+    scrollbar-width: none;
+  }
+  :root[data-surface="phone"] .calendar-workspace .calendar-time-scroll > .calendar-time-header {
+    scrollbar-gutter: auto;
+  }
 
-  /* The phone layout: one header row, the calendars in a sheet, a floating
-     New event button and bottom sheets for events. */
+  /* The phone layout: one header row, the calendars in a sheet, bottom sheets
+     for quick create/confirmations, and a full-screen page for the event editor. */
   .calendar-month-button {
     @apply me-auto inline-flex min-w-0 items-center gap-0.5 rounded-md px-1 text-sm font-semibold whitespace-nowrap;
     min-block-size: var(--control-size);
@@ -900,10 +926,8 @@
   .calendar-view-menu { @apply inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap ps-2 pe-1 text-xs; }
   /* On narrow desktop/tablet frames, collapse the 5-button view switcher into the compact view dropdown. */
   .calendar-view-dropdown { display: none; }
-  @media (width >= 768px) {
-    [data-pillar="calendar"] {
-      container: calendar-frame / inline-size;
-    }
+  :root:not([data-surface="phone"]) [data-pillar="calendar"] {
+    container: calendar-frame / inline-size;
   }
   @container calendar-frame (width < 64rem) {
     .calendar-view-switcher { display: none; }
@@ -912,61 +936,116 @@
   .calendar-sheet { @apply grid gap-4; }
   .calendar-sheet .calendar-mini { max-inline-size: 20rem; }
 
-  @media (width < 768px) {
-    /* The month button names the period, so the desktop lead stays screen-reader-only on phones. */
-    [data-pillar="calendar"] .pillar-bar-top {
-      padding-inline: 0.5rem;
-      gap: 0.25rem;
-    }
-    [data-pillar="calendar"] .pillar-bar-top > .pillar-bar-lead {
-      position: absolute;
-      inline-size: 1px;
-      block-size: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-    /* Edge to edge, as Contacts is. */
-    .calendar-workspace.work-surface { margin: 0; border-radius: 0; box-shadow: none; }
-    .calendar-workspace { @apply gap-2 px-3 pt-2; padding-block-end: 0.5rem; touch-action: pan-y pinch-zoom; }
-    .calendar-phone-toolbar { @apply gap-0.5; }
-    .calendar-phone-toolbar > .calendar-month-button { @apply ps-0; }
-    .calendar-phone-toolbar .calendar-period { @apply flex-nowrap gap-0.5; }
-    .calendar-phone-toolbar .calendar-period .secondary-button { @apply px-1.5 text-xs; }
-    /* A held finger creates; it should not select text or open the browser's menu. */
-    .calendar-time-column { -webkit-touch-callout: none; user-select: none; }
+  :root[data-surface="phone"] [data-pillar="calendar"] .pillar-bar-top {
+    padding-inline: var(--phone-gutter);
+    gap: 0.25rem;
+  }
+  :root[data-surface="phone"] [data-pillar="calendar"] .pillar-bar-top > .pillar-bar-lead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  :root[data-surface="phone"] .calendar-workspace.work-surface {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="phone"] .calendar-workspace {
+    gap: 0.5rem;
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem;
+    touch-action: pan-y pinch-zoom;
+  }
+  :root[data-surface="phone"] .calendar-phone-toolbar { @apply gap-0.5; }
+  :root[data-surface="phone"] .calendar-phone-toolbar > .calendar-month-button { @apply ps-0; }
+  :root[data-surface="phone"] .calendar-phone-toolbar .calendar-period { @apply flex-nowrap gap-0.5; }
+  :root[data-surface="phone"] .calendar-phone-toolbar .calendar-period .secondary-button { @apply px-1.5 text-xs; }
+  /* A held finger creates; it should not select text or open the browser's menu. */
+  :root[data-surface="phone"] .calendar-time-column { -webkit-touch-callout: none; user-select: none; }
 
-    /* The full event form rises from the bottom like a sheet, and its buttons
-       stay in view while the keyboard is open. Keep header and bottom tab bar reachable. */
-    .calendar-event-dialog-backdrop,
-    .workspace:has(.rail[data-expanded="true"]) .calendar-event-dialog-backdrop {
-      inset-block: var(--workspace-header-size) 3.8125rem;
-      inset-inline: 0;
-      padding: 0;
-      align-items: end;
-    }
-    .calendar-event-dialog-backdrop > .calendar-event-dialog[open] {
-      max-block-size: 100%;
-    }
-    .calendar-event-dialog[open], .calendar-event-dialog-full[open] {
-      @apply rounded-none rounded-t-xl pb-0;
-      margin: auto 0 0;
-      inline-size: 100%;
-      max-inline-size: 100%;
-      max-block-size: calc(100dvh - 2.5rem);
-      border-block-end: 0;
-    }
-    :is(.calendar-event-dialog, .sheet) .calendar-event-actions {
-      position: sticky;
-      inset-block-end: 0;
-      z-index: 1;
-      margin-inline: -1rem;
-      padding: 0.75rem 1rem max(0.75rem, env(safe-area-inset-bottom));
-      background: var(--bg-elevated);
-      border-block-start: 1px solid var(--border-hairline);
-    }
-    /* Sticks to the sheet's bottom edge, past the body's end padding. */
-    .sheet .calendar-event-actions { margin-block-end: -1rem; inset-block-end: -1rem; }
+  /* Flat full-width Agenda and calendar list containers with hairline dividers and 16px side gutter. */
+  :root[data-surface="phone"] .calendar-agenda {
+    margin-inline: calc(var(--phone-gutter) * -1);
+  }
+  :root[data-surface="phone"] .calendar-agenda h3 {
+    min-block-size: var(--phone-row-min-height);
+    align-items: center;
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .agenda-events li {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .calendar-empty {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .calendar-collection-row {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .calendar-collection-row label {
+    min-block-size: var(--phone-row-min-height);
+    flex: 1;
+  }
+  :root[data-surface="phone"] .calendar-trash-nav-btn {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    padding-inline: 0;
+  }
+
+  /* Full-screen phone page body for EventDialog (quick/create/edit). */
+  :root[data-surface="phone"] .calendar-event-page-body {
+    flex: 1 1 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: grid;
+    align-content: start;
+    gap: 1rem;
+    padding: 1rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+  :root[data-surface="phone"] .calendar-event-dialog.phone-overlay-page .calendar-event-actions {
+    justify-content: flex-start;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  /* Shared bottom-sheet body for native Calendar dialogs (import, scope/invite/delete/duplicate). */
+  :root[data-surface="phone"] .calendar-event-sheet-body {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: grid;
+    align-content: start;
+    gap: 0.75rem;
+    padding: 0.25rem var(--phone-gutter) 0;
+  }
+  :root[data-surface="phone"] :is(.calendar-event-dialog.phone-overlay-sheet, .sheet) .calendar-event-actions {
+    position: sticky;
+    inset-block-end: 0;
+    z-index: 1;
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding: 0.75rem var(--phone-gutter) max(0.75rem, env(safe-area-inset-bottom));
+    background: var(--bg-elevated);
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .sheet .calendar-event-actions {
+    margin-block-end: calc(max(1rem, env(safe-area-inset-bottom)) * -1);
+    inset-block-end: calc(max(1rem, env(safe-area-inset-bottom)) * -1);
+  }
+  :root[data-surface="phone"] .calendar-event-fields :is(input:not([type="checkbox"], [type="radio"], [type="hidden"], .time-combobox-input), select) {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .calendar-event-fields label.calendar-event-all-day {
+    min-block-size: var(--phone-row-min-height);
   }
 
   /* Calendar Trash navigation and list view */
@@ -1120,5 +1199,25 @@
     padding: 3rem 1rem;
     text-align: center;
     color: var(--text-muted);
+  }
+  :root[data-surface="phone"] .calendar-trash {
+    max-inline-size: none;
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding: 0 0 1.5rem;
+  }
+  :root[data-surface="phone"] .calendar-trash-header {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .calendar-trash-row {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .calendar-trash-empty {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .calendar-trash-back-btn,
+  :root[data-surface="phone"] .calendar-empty-trash-btn,
+  :root[data-surface="phone"] .calendar-trash-action {
+    min-block-size: var(--phone-row-min-height);
   }
 }

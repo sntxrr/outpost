@@ -13,16 +13,11 @@
     background: var(--bg-chrome);
   }
 
-  /* Tight corners come from the overlay properties (styles.css).
-     These keep a phone as it was until the phone look (#1002) replaces them. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="hybrid"] .counter-proposal-form {
-      border-radius: 0.375rem;
-    }
-
-    :root[data-surface="flat"] .counter-proposal-form {
-      border-radius: 0.25rem;
-    }
+  :root[data-surface="phone"] .sheet .counter-proposal-form {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
   }
 
   .counter-proposal-heading {
