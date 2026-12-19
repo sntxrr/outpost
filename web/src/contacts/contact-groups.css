@@ -66,4 +66,13 @@
 .contact-group-chips li > span {
   min-width: 0;
 }
+:root[data-surface="phone"] .contact-groups-sidebar {
+  gap: 0;
+  margin-inline-start: 0.75rem;
+  padding-inline-start: 0.75rem;
+}
+:root[data-surface="phone"] .contact-groups-sidebar .contacts-nav-add {
+  min-block-size: var(--phone-row-min-height);
+  border-block-end: 1px solid var(--border-hairline);
+}
 }

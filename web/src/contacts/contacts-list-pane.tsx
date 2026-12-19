@@ -242,7 +242,7 @@ export function ContactsListPane({
   const contactTasks = useAddToTasksController(userID, null);
   const [rawVCardID, setRawVCardID] = useState<string | null>(null);
   const skipContextFinalFocusRef = useRef(false);
-  const error = books.error || list.error || detail.error || (changed ? null : save.error);
+  const error = books.error || list.error || detail.error || (changed || mode ? null : save.error);
   const bulkFailure = formatBulkFailure(bulk.error, bulk.variables?.action, bulk.variables?.contacts ?? selectedContacts);
 
   const moreMenu = (

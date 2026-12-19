@@ -6,13 +6,13 @@ import type { SelectionController } from '../components/selection';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { SplitPane } from '../components/ui/split-pane';
 import { showToast } from '../components/ui/toast';
+import { useIsPhone } from '../lib/phone';
 import { registerCreateHandlers, useCreateRegistry, type CreateActionSeed } from '../shell/create-actions';
 import { PillarLayout } from '../shell/pillar-frame';
 import { pillars } from '../shell/pillars';
 import { splitName } from './add-contact-sheet';
 import { AddressBookSidebar } from './address-book-sidebar';
 import type { ContactDraftSession } from './contact-draft-store';
-import { usePhone } from './contact-form';
 import type { ContactListHandle, ContactRevealTarget, ContactSort } from './contact-list';
 import { useExportSelectedContacts, type ContactImportHandle } from './contact-transfer';
 import { ContactsDetailPane } from './contacts-detail-pane';
@@ -117,7 +117,7 @@ export function ContactsPage({ userID, contactID: routeContactID, onSelectContac
   const [newBookOpen, setNewBookOpen] = useState(false);
   const [newBookSeed, setNewBookSeed] = useState('');
   // A phone shows the list or the card full screen, and the Address Books in a sheet.
-  const phone = usePhone();
+  const phone = useIsPhone();
   const [listsOpen, setListsOpen] = useState(false);
 
   const importerRef = useRef<ContactImportHandle>(null);
