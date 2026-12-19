@@ -2,6 +2,7 @@ package mail
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -199,5 +200,94 @@ func TestNormalizeCalendarInviteValidation(t *testing.T) {
 				t.Fatalf("%s: err = %v, want ErrInvalidDraft", name, err)
 			}
 		})
+	}
+}
+
+func TestCreateDraftIdempotency(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	h := newFollowUpTestHarness(t, now)
+	if _, err := h.fake.AddAccount("alice@example.test", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	acct, err := h.svc.CreateAccount(t.Context(), h.wsID, h.userID, CreateAccountParams{
+		Name:         "Alice",
+		Email:        "alice@example.test",
+		IMAPHost:     "imap.example.test",
+		IMAPPort:     993,
+		IMAPSecurity: "tls",
+		IMAPUsername: "alice@example.test",
+		IMAPPassword: "secret",
+		SMTPHost:     "smtp.example.test",
+		SMTPPort:     587,
+		SMTPSecurity: "starttls",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	const key = "11111111-2222-4333-8444-555555555555"
+	params := DraftParams{
+		AccountID: acct.ID,
+		To:        []MailAddress{{Address: "bob@example.test"}},
+		Subject:   "Draft retry",
+		BodyHTML:  "<p>Hello world</p>",
+	}
+
+	// Invalid UUID is rejected.
+	if _, err := h.svc.createDraftWithIdempotency(t.Context(), h.wsID, h.userID, params, http.MethodPost, mailDraftsPath, "not-a-uuid"); !errors.Is(err, ErrInvalidIdempotencyKey) {
+		t.Fatalf("invalid key err = %v, want ErrInvalidIdempotencyKey", err)
+	}
+
+	// First create succeeds and stores a sealed request hash.
+	d1, err := h.svc.createDraftWithIdempotency(t.Context(), h.wsID, h.userID, params, http.MethodPost, mailDraftsPath, key)
+	if err != nil {
+		t.Fatalf("first createDraftWithIdempotency: %v", err)
+	}
+	stored, err := h.store.Queries().GetIdempotencyKey(t.Context(), sqlcgen.GetIdempotencyKeyParams{
+		WorkspaceID: h.wsID,
+		Method:      http.MethodPost,
+		Path:        mailDraftsPath,
+		Key:         key,
+	})
+	if err != nil {
+		t.Fatalf("GetIdempotencyKey: %v", err)
+	}
+	if !strings.HasPrefix(stored.RequestHash, sealedRequestHashPrefix) {
+		t.Fatalf("stored RequestHash = %q, want sealed prefix %q", stored.RequestHash, sealedRequestHashPrefix)
+	}
+
+	// Replay within 24h returns the exact same draft without creating a duplicate.
+	h.clk.Advance(23*time.Hour + 59*time.Minute)
+	dReplay, err := h.svc.createDraftWithIdempotency(t.Context(), h.wsID, h.userID, params, http.MethodPost, mailDraftsPath, key)
+	if err != nil {
+		t.Fatalf("replay createDraftWithIdempotency: %v", err)
+	}
+	if dReplay.ID != d1.ID || dReplay.ETag != d1.ETag || dReplay.Subject != d1.Subject {
+		t.Fatalf("replay = %+v, want %+v", dReplay, d1)
+	}
+
+	// Different payload with the same live key returns ErrIdempotencyConflict.
+	different := params
+	different.Subject = "Changed subject"
+	if _, err := h.svc.createDraftWithIdempotency(t.Context(), h.wsID, h.userID, different, http.MethodPost, mailDraftsPath, key); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("conflict err = %v, want ErrIdempotencyConflict", err)
+	}
+
+	// Past 24h TTL, the key expires cleanly and allows creating a new draft.
+	h.clk.Advance(2 * time.Minute)
+	d2, err := h.svc.createDraftWithIdempotency(t.Context(), h.wsID, h.userID, different, http.MethodPost, mailDraftsPath, key)
+	if err != nil {
+		t.Fatalf("post-expiry createDraftWithIdempotency: %v", err)
+	}
+	if d2.ID == d1.ID || d2.Subject != different.Subject {
+		t.Fatalf("post-expiry draft = %+v, want new draft distinct from %s", d2, d1.ID)
+	}
+	drafts, err := h.svc.ListDrafts(t.Context(), h.wsID, 50)
+	if err != nil {
+		t.Fatalf("ListDrafts: %v", err)
+	}
+	if len(drafts) != 2 {
+		t.Fatalf("ListDrafts len = %d, want 2", len(drafts))
 	}
 }

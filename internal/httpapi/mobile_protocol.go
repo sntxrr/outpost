@@ -327,6 +327,9 @@ func redirectMobileProtocolOAuthError(w http.ResponseWriter, r *http.Request, is
 // never causes a client to display "Needs Outpost server X or later".
 func instanceCapabilities() []string {
 	return []string{
+		"mail_draft_idempotency",
+		"mail_invitation_idempotency",
+		"mail_swipe_preferences",
 		"mobile_oauth",
 		"mobile_pairing",
 		"mobile_refresh_retry_72h",
