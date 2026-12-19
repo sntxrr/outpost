@@ -18,6 +18,35 @@
   .popover[data-starting-style], .popover[data-ending-style] { opacity: 0; scale: 0.97; }
   .popover-title { @apply text-sm font-semibold; }
 
+  /* Phone bottom sheet layout when Popover renders through BaseDialog. */
+  :root[data-surface="phone"] .dialog.popover[data-phone-form="sheet"] {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    max-block-size: calc(100dvh - 2.5rem);
+    overflow: hidden;
+    transform-origin: bottom center;
+  }
+
+  :root[data-surface="phone"] .dialog.popover[data-phone-form="sheet"]:is([data-starting-style], [data-ending-style]) {
+    scale: 1;
+  }
+
+  :root[data-surface="phone"] .popover-sheet-body {
+    display: grid;
+    gap: 0.5rem;
+    min-block-size: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 0.75rem max(1rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .popover { transition: none; }
   }

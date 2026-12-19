@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { addDays, addMonths } from '../lib/civil-date';
 import { MiniMonth } from '../components/ui/mini-month';
+import '../components/ui/menu.css';
 import { TimeCombobox } from '../components/ui/time-combobox';
 import {
   formatWeekdayDate,

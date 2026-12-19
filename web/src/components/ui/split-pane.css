@@ -108,15 +108,13 @@
     pointer-events: none;
   }
 
-  /* Below 768px the panes stack to a single column and the divider hides. */
-  @media (width < 768px) {
-    .split-pane[data-orientation] {
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(0, 1fr);
-    }
+  /* On phone viewports the panes stack to a single column and the divider hides. */
+  :root[data-surface="phone"] .split-pane[data-orientation] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
 
-    .split-pane-separator {
-      display: none;
-    }
+  :root[data-surface="phone"] .split-pane-separator {
+    display: none;
   }
 }

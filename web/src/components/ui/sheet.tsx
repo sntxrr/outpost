@@ -29,14 +29,12 @@
  */
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { ArrowLeft, X } from 'lucide-react';
-import { useCallback, useState, type ReactNode, type RefObject } from 'react';
-import { useOverlayHistory } from '../../lib/overlay-history';
-import { useIsPhone } from '../../lib/phone';
+import { useCallback, type ReactNode, type RefObject } from 'react';
 import type { PhoneOverlayForm } from './dialog';
 import './dialog.css';
-import { shouldBlockOverlayDismiss, useOverlayDirtyGuard, useSheetSwipeDismiss } from './overlay-dirty-guard';
+import { shouldBlockOverlayDismiss } from './overlay-dirty-guard';
 import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
-import { useModalOverlayTopLayer } from './overlay-top-layer';
+import { usePhoneOverlay } from './overlay-top-layer';
 import './sheet.css';
 
 interface SheetProps {
@@ -81,36 +79,24 @@ export function Sheet({
   trailing,
 }: SheetProps) {
   const resolvedPhoneForm: PhoneOverlayForm = phoneForm ?? (size === 'full' ? 'page' : 'sheet');
-  const isPhone = useIsPhone();
-  const isPhoneSheet = isPhone && resolvedPhoneForm === 'sheet';
-  const isPhonePage = isPhone && resolvedPhoneForm === 'page';
-
   const { popupRef, finalFocus: resolvedFinalFocus } = useOverlayFinalFocus(finalFocus);
-  const [popupEl, setPopupEl] = useState<HTMLDivElement | null>(null);
+  const { isPhone, isPhoneSheet, setPopupEl, portalRef, portalContainer, effectiveDirty, onPopupKeyDown } = usePhoneOverlay({
+    open: true,
+    onBack: () => close('back'),
+    onSwipeDismiss: () => close('swipe-down'),
+    dirty,
+    isSheet: resolvedPhoneForm === 'sheet',
+    history,
+    modalOnly: true,
+  });
+  const isPhonePage = isPhone && resolvedPhoneForm === 'page';
   const setCombinedPopupRef = useCallback(
     (node: HTMLDivElement | null) => {
       popupRef.current = node;
       setPopupEl(node);
     },
-    [popupRef],
+    [popupRef, setPopupEl],
   );
-
-  const { portalRef, portalContainer, inModalDialog } = useModalOverlayTopLayer();
-  const effectiveDirty = useOverlayDirtyGuard({ open: true, dirty, popupEl });
-
-  useOverlayHistory({
-    open: true,
-    onClose: () => close('back'),
-    enabled: history,
-    inModalDialog,
-  });
-
-  useSheetSwipeDismiss({
-    enabled: isPhoneSheet,
-    dirty: effectiveDirty,
-    popupEl,
-    onDismiss: () => close('swipe-down'),
-  });
 
   const headerLeading = isPhonePage
     ? (leading ?? (
@@ -156,11 +142,7 @@ export function Sheet({
           data-testid={testID}
           initialFocus={initialFocus}
           finalFocus={resolvedFinalFocus}
-          onKeyDown={(event) => {
-            if ((inModalDialog || isPhone) && event.key === 'Escape') {
-              event.preventDefault();
-            }
-          }}
+          onKeyDown={onPopupKeyDown}
         >
           {resolvedPhoneForm === 'sheet' && (
             <div className="phone-sheet-handle" aria-hidden="true" data-testid={`${testID}-handle`} />

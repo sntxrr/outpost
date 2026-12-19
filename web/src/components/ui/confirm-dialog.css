@@ -7,4 +7,25 @@
   .confirm-dialog-message { color: var(--text-secondary); overflow-wrap: anywhere; }
   .confirm-dialog-actions { @apply flex flex-wrap justify-end gap-2 pt-1; }
   .confirm-dialog-actions > * { @apply min-h-10; }
+
+  :root[data-surface="phone"] .dialog.confirm-dialog[data-phone-form="sheet"] {
+    inline-size: 100%;
+    max-inline-size: 100%;
+  }
+
+  :root[data-surface="phone"] .confirm-dialog-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 0.75rem max(1rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] .confirm-dialog-title {
+    touch-action: none;
+  }
+
+  :root[data-surface="phone"] .confirm-dialog-actions > * {
+    min-block-size: var(--phone-row-min-height);
+  }
 }

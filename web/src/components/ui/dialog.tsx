@@ -1,11 +1,9 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { ArrowLeft, X } from 'lucide-react';
-import { useCallback, useState, type ReactNode, type RefObject } from 'react';
-import { useOverlayHistory } from '../../lib/overlay-history';
-import { useIsPhone } from '../../lib/phone';
-import { shouldBlockOverlayDismiss, useOverlayDirtyGuard, useSheetSwipeDismiss } from './overlay-dirty-guard';
+import { useCallback, type ReactNode, type RefObject } from 'react';
+import { shouldBlockOverlayDismiss } from './overlay-dirty-guard';
 import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
-import { useModalOverlayTopLayer } from './overlay-top-layer';
+import { usePhoneOverlay } from './overlay-top-layer';
 import './dialog.css';
 
 export type PhoneOverlayForm = 'sheet' | 'page';
@@ -47,36 +45,24 @@ export function Dialog({
   finalFocus,
   children,
 }: DialogProps) {
-  const isPhone = useIsPhone();
-  const isPhoneSheet = isPhone && phoneForm === 'sheet';
-  const isPhonePage = isPhone && phoneForm === 'page';
-
   const { popupRef, finalFocus: resolvedFinalFocus } = useOverlayFinalFocus(finalFocus);
-  const [popupEl, setPopupEl] = useState<HTMLDivElement | null>(null);
+  const { isPhone, isPhoneSheet, setPopupEl, portalRef, portalContainer, effectiveDirty, onPopupKeyDown } = usePhoneOverlay({
+    open: true,
+    onBack: () => close('back'),
+    onSwipeDismiss: () => close('swipe-down'),
+    dirty,
+    isSheet: phoneForm === 'sheet',
+    history,
+    modalOnly: true,
+  });
+  const isPhonePage = isPhone && phoneForm === 'page';
   const setCombinedPopupRef = useCallback(
     (node: HTMLDivElement | null) => {
       popupRef.current = node;
       setPopupEl(node);
     },
-    [popupRef],
+    [popupRef, setPopupEl],
   );
-
-  const { portalRef, portalContainer, inModalDialog } = useModalOverlayTopLayer();
-  const effectiveDirty = useOverlayDirtyGuard({ open: true, dirty, popupEl });
-
-  useOverlayHistory({
-    open: true,
-    onClose: () => close('back'),
-    enabled: history,
-    inModalDialog,
-  });
-
-  useSheetSwipeDismiss({
-    enabled: isPhoneSheet,
-    dirty: effectiveDirty,
-    popupEl,
-    onDismiss: () => close('swipe-down'),
-  });
 
   const defaultCloseButton = (
     <BaseDialog.Close className="icon-button" aria-label="Close dialog">
@@ -120,11 +106,7 @@ export function Dialog({
           data-testid={testID}
           initialFocus={initialFocus}
           finalFocus={resolvedFinalFocus}
-          onKeyDown={(event) => {
-            if ((inModalDialog || isPhone) && event.key === 'Escape') {
-              event.preventDefault();
-            }
-          }}
+          onKeyDown={onPopupKeyDown}
         >
           {phoneForm === 'sheet' && (
             <div className="phone-sheet-handle" aria-hidden="true" data-testid={`${testID}-handle`} />

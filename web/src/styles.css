@@ -382,32 +382,6 @@
     color: inherit;
   }
 
-  .menu-positioner { z-index: 30; } /* above a Popover, so a menu opens over the panel it came from */
-  .menu-popup {
-    @apply grid w-56 gap-1 p-1.5;
-    border-radius: var(--overlay-radius, 0.5rem);
-    background: var(--bg-elevated);
-    box-shadow: var(--overlay-shadow);
-    border: 1px solid var(--overlay-border);
-  }
-  .menu-account {
-    @apply grid min-w-0 gap-0.5 px-2 py-1.5;
-    border-block-end: 1px solid var(--border-hairline);
-  }
-  .menu-account > * { @apply truncate; }
-  .menu-account span { @apply text-xs; color: var(--text-muted); }
-  .menu-item {
-    @apply flex cursor-pointer items-center gap-2 rounded-md px-2;
-    min-block-size: var(--control-size);
-  }
-  .menu-item[data-disabled] { cursor: default; opacity: .55; }
-  .menu-item[data-tone="danger"] { color: var(--status-err); }
-  .menu-check { display: inline-grid; place-items: center; inline-size: 1rem; flex: none; }
-  .menu-separator { block-size: 1px; margin-block: .25rem; background: var(--border-hairline); }
-  /* Focus sits on the menu while it opens; its items show where the keyboard is, so the box needs no ring. */
-  .menu-popup:focus-visible { outline: none; }
-  .menu-item[data-highlighted] { background: var(--selection-bg); outline: 1px solid var(--accent-text); outline-offset: -1px; }
-
   @media (width < 768px) {
     /* The bottom tab bar's height: its top border, padding and 3rem entries. */
     :root { --tab-bar-size: calc(3.375rem + 1px + max(0.375rem, env(safe-area-inset-bottom))); }
@@ -419,7 +393,7 @@
 
   @media (forced-colors: active) {
     .section-link { color: LinkText; }
-    .work-surface, .menu-popup { border: 1px solid CanvasText; }
+    .work-surface { border: 1px solid CanvasText; }
     :root[data-surface="phone"] .work-surface { border: 0; }
   }
 

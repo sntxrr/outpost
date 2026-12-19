@@ -1,28 +1,44 @@
-/*
- * ConfirmDialog: asks before an action goes ahead.
- *
- *   {confirming && (
- *     <ConfirmDialog title="Delete this folder?" confirmLabel="Delete folder" destructive
- *       message="Its 12 files move to Trash."
- *       onConfirm={() => remove.mutate()} pending={remove.isPending} error={remove.error?.message}
- *       close={() => setConfirming(false)} />
- *   )}
- *
- * For actions that cannot be undone, `typeToConfirm` adds a field: the
- * confirm button stays disabled until the person types that exact text (for
- * example the account's name). `destructive` makes the confirm button red,
- * and focus starts on Cancel (or the field) instead of the confirm button.
- *
- * `onConfirm` may return a promise; the dialog stays open while it runs and
- * closes when it resolves. Keep it open yourself instead by passing
- * `pending` and `error` from a mutation and closing in its onSuccess.
- * Mount it while it is open, as with Dialog.
- */
 import { AlertDialog } from '@base-ui/react/alert-dialog';
-import { useId, useRef, useState, type ReactNode } from 'react';
-import './dialog.css';
-import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
+import { useCallback, useId, useRef, useState, type ReactNode } from 'react';
 import './confirm-dialog.css';
+import './dialog.css';
+import { shouldBlockOverlayDismiss, type OverlayCloseReason } from './overlay-dirty-guard';
+import { useOverlayFinalFocus, type OverlayFinalFocus } from './overlay-focus';
+import { usePhoneOverlay } from './overlay-top-layer';
+
+/**
+ * Resolves the explicit dirty-guard override for ConfirmDialog:
+ * - While `busy`, always `true` (blocks stray swipe/outside-tap).
+ * - When `typeToConfirm` is enabled, `true` iff the user has typed into the field.
+ * - Otherwise `undefined`, allowing default `input`/`change` detection if custom content has inputs.
+ */
+export function resolveConfirmDirtyState(options: {
+  busy: boolean;
+  typeToConfirm?: string;
+  typed: string;
+}): boolean | undefined {
+  if (options.busy) return true;
+  if (options.typeToConfirm !== undefined) return options.typed.length > 0;
+  return undefined;
+}
+
+/**
+ * Returns whether ConfirmDialog may dismiss for a given reason.
+ * Never dismisses while `busy`, and blocks stray outside-press / swipe-down
+ * on a dirty phone sheet while allowing explicit Cancel, Escape, and Back.
+ */
+export function canDismissConfirmDialog(options: {
+  busy: boolean;
+  dirty: boolean;
+  reason: OverlayCloseReason;
+  isPhone: boolean;
+}): boolean {
+  if (options.busy) return false;
+  if (shouldBlockOverlayDismiss({ dirty: options.dirty, reason: options.reason, isPhoneSheet: options.isPhone })) {
+    return false;
+  }
+  return true;
+}
 
 interface ConfirmDialogProps {
   title: string;
@@ -37,13 +53,26 @@ interface ConfirmDialogProps {
   pending?: boolean;
   error?: string;
   testID?: string;
+  /** Push/pop a router-safe phone Back history entry while open (default `true`). */
+  history?: boolean;
   /** Where focus returns when the confirmation closes. */
   finalFocus?: OverlayFinalFocus;
 }
 
 export function ConfirmDialog({
-  title, message, confirmLabel, cancelLabel = 'Cancel', destructive = false, typeToConfirm,
-  onConfirm, close, pending = false, error, testID = 'confirm-dialog', finalFocus,
+  title,
+  message,
+  confirmLabel,
+  cancelLabel = 'Cancel',
+  destructive = false,
+  typeToConfirm,
+  onConfirm,
+  close,
+  pending = false,
+  error,
+  testID = 'confirm-dialog',
+  history = true,
+  finalFocus,
 }: ConfirmDialogProps) {
   const { popupRef, finalFocus: resolvedFinalFocus } = useOverlayFinalFocus(finalFocus);
   const [typed, setTyped] = useState('');
@@ -54,6 +83,39 @@ export function ConfirmDialog({
   const fieldID = useId();
   const busy = pending || running;
   const matches = typeToConfirm === undefined || typed === typeToConfirm;
+
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const dirtyRef = useRef(false);
+  const closeRef = useRef(close);
+  closeRef.current = close;
+
+  const { isPhone, setPopupEl, portalRef, portalContainer, effectiveDirty, onPopupKeyDown } = usePhoneOverlay({
+    open: true,
+    dirty: resolveConfirmDirtyState({ busy, typeToConfirm, typed }),
+    history,
+    modalOnly: true,
+    onBack: () => {
+      if (!canDismissConfirmDialog({ busy: busyRef.current, dirty: dirtyRef.current, reason: 'back', isPhone: true })) {
+        return false;
+      }
+      closeRef.current();
+    },
+    onSwipeDismiss: () => {
+      if (canDismissConfirmDialog({ busy: busyRef.current, dirty: dirtyRef.current, reason: 'swipe-down', isPhone: true })) {
+        closeRef.current();
+      }
+    },
+  });
+  dirtyRef.current = effectiveDirty;
+
+  const setCombinedPopupRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popupRef.current = node;
+      setPopupEl(node);
+    },
+    [popupRef, setPopupEl],
+  );
 
   async function confirm() {
     if (!matches || busy) return;
@@ -73,12 +135,40 @@ export function ConfirmDialog({
 
   const shownError = error ?? failure;
   return (
-    <AlertDialog.Root open onOpenChange={(open) => { if (!open && !busy) close(); }}>
-      <AlertDialog.Portal>
-        <AlertDialog.Backdrop className="dialog-backdrop" />
-        <AlertDialog.Popup ref={popupRef} className="dialog confirm-dialog" data-testid={testID}
+    <AlertDialog.Root
+      open
+      onOpenChange={(open, details) => {
+        if (!open && canDismissConfirmDialog({ busy, dirty: effectiveDirty, reason: details?.reason, isPhone })) {
+          close();
+        }
+      }}
+    >
+      <AlertDialog.Portal ref={portalRef} container={portalContainer}>
+        <AlertDialog.Backdrop
+          className="dialog-backdrop"
+          onClick={
+            isPhone
+              ? (event) => {
+                  if (
+                    event.target === event.currentTarget &&
+                    canDismissConfirmDialog({ busy, dirty: effectiveDirty, reason: 'outside-press', isPhone: true })
+                  ) {
+                    close();
+                  }
+                }
+              : undefined
+          }
+        />
+        <AlertDialog.Popup
+          ref={setCombinedPopupRef}
+          className="dialog confirm-dialog"
+          data-phone-form="sheet"
+          data-testid={testID}
           initialFocus={typeToConfirm !== undefined ? field : destructive ? cancel : undefined}
-          finalFocus={resolvedFinalFocus}>
+          finalFocus={resolvedFinalFocus}
+          onKeyDown={onPopupKeyDown}
+        >
+          <div className="phone-sheet-handle" aria-hidden="true" data-testid={`${testID}-handle`} />
           <form className="confirm-dialog-body" onSubmit={(event) => { event.preventDefault(); void confirm(); }}>
             <AlertDialog.Title className="confirm-dialog-title">{title}</AlertDialog.Title>
             {message && <AlertDialog.Description className="confirm-dialog-message" render={<div />}>{message}</AlertDialog.Description>}
