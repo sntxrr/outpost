@@ -95,19 +95,17 @@
   /* Multi-pane Pillars fill the exact remaining viewport height (even when an
      Admin notice sits above the frame) and sit flush against the sidebar and
      top bar so pane headers align on one continuous ~44px row across columns. */
-  @media (width >= 768px) {
-    .workspace:has([data-bar-layout="panes"]) {
-      block-size: 100dvh;
-      grid-template-rows: auto minmax(0, 1fr);
-    }
+  :root:not([data-surface="phone"]) .workspace:has([data-bar-layout="panes"]) {
+    block-size: 100dvh;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
 
-    .workspace:has([data-bar-layout="panes"]) .workspace-main {
-      min-block-size: 0;
-    }
+  :root:not([data-surface="phone"]) .workspace:has([data-bar-layout="panes"]) .workspace-main {
+    min-block-size: 0;
+  }
 
-    .pillar-frame[data-bar-layout="panes"] {
-      min-block-size: 0;
-    }
+  :root:not([data-surface="phone"]) .pillar-frame[data-bar-layout="panes"] {
+    min-block-size: 0;
   }
 
   .pillar-frame[data-bar-layout="panes"] .pillar-panes {
@@ -119,13 +117,13 @@
      - flat: edge-to-edge panes separated by crisp 1px hairlines.
      - hybrid: one inset rounded working sheet framed by recessed chrome with hairline dividers.
      - inset: inset rounded pane cards framed by recessed chrome with subtle card elevation. */
-  :root[data-surface="flat"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > :is(.work-surface, .split-pane) {
+  :root:is([data-surface="flat"], [data-surface="phone"]) .pillar-frame[data-bar-layout="panes"] > .pillar-panes > :is(.work-surface, .split-pane) {
     margin: 0;
     border-radius: 0;
     box-shadow: none;
   }
 
-  @media (width >= 768px) {
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
     :root[data-surface="hybrid"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > :is(.work-surface, .split-pane) {
       margin: 0.75rem;
       border-radius: 0.625rem;
@@ -183,7 +181,7 @@
     }
   }
 
-  @media (forced-colors: active) and (width >= 768px) {
+  @media (forced-colors: active) and (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
     :root[data-surface="hybrid"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane,
     :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane > .split-pane-panel,
     :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane > .split-pane-panel {
@@ -242,19 +240,30 @@
     }
   }
 
-  @media (width < 768px) {
-    .pillar-frame[data-bar-layout="panes"] > .pillar-panes > :is(.work-surface, .split-pane) {
-      margin: 0;
-      border-radius: 0;
-      box-shadow: none;
-    }
+  :root[data-surface="phone"] .pillar-frame .pillar-bar:not([data-overlay="true"]) {
+    position: sticky;
+    inset-block-start: var(--workspace-sticky-top);
+    z-index: 4;
+    background: var(--bg-canvas);
+    transition: inset-block-start 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
 
-    .pillar-bar-lead[data-hide-phone] {
-      display: none;
-    }
+  :root[data-surface="phone"] .pillar-frame .pillar-bar[data-selecting="true"]:not([data-overlay="true"]) {
+    background: var(--bg-subtle);
+  }
 
-    .pillar-sidebar[data-structured="true"] .pillar-sidebar-body {
-      overflow: visible;
+  :root[data-surface="phone"] .pillar-bar-lead[data-hide-phone] {
+    display: none;
+  }
+
+  :root[data-surface="phone"] .pillar-sidebar[data-structured="true"],
+  :root[data-surface="phone"] .pillar-sidebar[data-structured="true"] .pillar-sidebar-body {
+    overflow: visible;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root[data-surface="phone"] .pillar-frame .pillar-bar:not([data-overlay="true"]) {
+      transition: none;
     }
   }
 }
