@@ -63,6 +63,7 @@ type listedAddressBook struct {
 	ID               string
 	Name             string
 	Slug             string
+	Color            string
 	Writable         bool
 	SyncConnectionID string `json:"sync_connection_id"`
 	DAVExposed       bool   `json:"dav_exposed"`

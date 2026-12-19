@@ -279,7 +279,7 @@ func authenticatedIDOperations(t *testing.T) map[isolationOperation]bool {
 			op := decodeIsolation[operation](t, data)
 			hasResourceID := strings.Contains(path, "{id}")
 			for _, param := range op.Parameters {
-				if param.In == "query" && (param.Name == "parent_id" || param.Name == "item_id" || param.Name == "folder_id" || param.Name == "calendar_id" || param.Name == "address_book_id" || param.Name == "target_id" || param.Name == "column_id") {
+				if param.In == "query" && (param.Name == "parent_id" || param.Name == "item_id" || param.Name == "folder_id" || param.Name == "calendar_id" || param.Name == "address_book_id" || param.Name == "group_id" || param.Name == "contact_id" || param.Name == "target_id" || param.Name == "column_id") {
 					hasResourceID = true
 				}
 			}

@@ -42,8 +42,8 @@ function fakeDragEvent(initial: Record<string, string> = {}): DragEvent & {
 
 describe('contact drag helpers', () => {
   it('drags all selected contacts with captured ETags when dragging a selected row, and only the row when unselected', () => {
-    const ada = { id: 'cnt_ada', etag: '"v2"', display_name: 'Ada Lovelace', first_name: 'Ada', last_name: 'Lovelace', organization: '', email: '', phone: '' };
-    const lin = { id: 'cnt_lin', etag: '"v1"', display_name: 'Lin', first_name: 'Lin', last_name: '', organization: '', email: '', phone: '' };
+    const ada = { id: 'cnt_ada', address_book_id: 'abk_personal', etag: '"v2"', display_name: 'Ada Lovelace', first_name: 'Ada', last_name: 'Lovelace', organization: '', email: '', phone: '' };
+    const lin = { id: 'cnt_lin', address_book_id: 'abk_personal', etag: '"v1"', display_name: 'Lin', first_name: 'Lin', last_name: '', organization: '', email: '', phone: '' };
     const selected = [
       { id: 'cnt_ada', if_match: '"v1"', name: 'Ada Lovelace' },
       { id: 'cnt_grace', if_match: '"v3"', name: 'Grace Hopper' },

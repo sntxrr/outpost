@@ -428,6 +428,9 @@ func (s *Service) applyDAVFetchTx(ctx context.Context, q *sqlcgen.Queries, row s
 		if err := q.SetDAVAccountLabel(ctx, sqlcgen.SetDAVAccountLabelParams{AccountLabel: fetched.Label, ConnectionID: row.ID}); err != nil {
 			return 0, 0, davSyncCounts{}, err
 		}
+		if err := s.applyLinkedAddressBookColorsTx(ctx, q, row.WorkspaceID, row.ID); err != nil {
+			return 0, 0, davSyncCounts{}, err
+		}
 	}
 	if fetched.Home != "" && fetched.Home != row.CalendarHomeUrl {
 		if err := q.SetDAVCalendarHome(ctx, sqlcgen.SetDAVCalendarHomeParams{CalendarHomeUrl: fetched.Home, ConnectionID: row.ID}); err != nil {
