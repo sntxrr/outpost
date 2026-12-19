@@ -106,14 +106,14 @@ function applyAndroidPermissionHygieneManifest(androidManifest) {
     return !name || !blockedSet.has(name);
   });
 
-  if (Array.isArray(manifestWithTools.manifest['uses-permission-sdk-23'])) {
-    manifestWithTools.manifest['uses-permission-sdk-23'] = manifestWithTools.manifest[
-      'uses-permission-sdk-23'
-    ].filter((entry) => {
-      const name = entry?.$?.['android:name'];
-      return !name || !blockedSet.has(name);
-    });
-  }
+  const keptUsesSdk23 = (
+    Array.isArray(manifestWithTools.manifest['uses-permission-sdk-23'])
+      ? manifestWithTools.manifest['uses-permission-sdk-23']
+      : []
+  ).filter((entry) => {
+    const name = entry?.$?.['android:name'];
+    return !name || !blockedSet.has(name);
+  });
 
   for (const permission of ANDROID_BLOCKED_PERMISSIONS) {
     keptUses.push({
@@ -122,8 +122,15 @@ function applyAndroidPermissionHygieneManifest(androidManifest) {
         'tools:node': 'remove',
       },
     });
+    keptUsesSdk23.push({
+      $: {
+        'android:name': permission,
+        'tools:node': 'remove',
+      },
+    });
   }
   manifestWithTools.manifest['uses-permission'] = keptUses;
+  manifestWithTools.manifest['uses-permission-sdk-23'] = keptUsesSdk23;
 
   // Ensure Android 11+ <queries> declares ACTION_DIAL (tel:) and SENDTO (sms:/smsto:/mailto:).
   if (!Array.isArray(manifestWithTools.manifest.queries) || manifestWithTools.manifest.queries.length === 0) {

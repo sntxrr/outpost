@@ -554,13 +554,24 @@ export async function searchMailOffline(
   options?: SearchMailOptions,
 ): Promise<MailSearchHit[]> {
   const ftsQuery = buildFts5MatchQuery(query);
-  if (!ftsQuery) {
+  const hasExplicitFilter = Boolean(
+    options?.accountId ||
+      options?.folderId ||
+      options?.unreadOnly ||
+      options?.starredOnly ||
+      options?.hasAttachmentsOnly,
+  );
+  if (!ftsQuery && !hasExplicitFilter) {
     return [];
   }
   const limit = clampSearchLimit(options?.limit);
 
-  const whereClauses: string[] = ['mail_search_fts MATCH ?'];
-  const params: SqliteBindValue[] = [ftsQuery];
+  const whereClauses: string[] = [];
+  const params: SqliteBindValue[] = [];
+  if (ftsQuery) {
+    whereClauses.push('mail_search_fts MATCH ?');
+    params.push(ftsQuery);
+  }
 
   if (options?.accountId) {
     whereClauses.push('m.account_id = ?');
@@ -582,28 +593,45 @@ export async function searchMailOffline(
   params.push(limit);
 
   return cache.withDatabase(async (db) => {
-    const rows = await db.getAll<RawMailSearchRow>(
-      `SELECT
-        m.message_id,
-        m.thread_id,
-        m.account_id,
-        m.folder_id,
-        m.subject,
-        m.sender_name,
-        m.sender_address,
-        m.snippet,
-        m.date_iso,
-        m.is_read,
-        m.is_starred,
-        m.has_attachments,
-        bm25(mail_search_fts, 4.0, 2.0, 2.0) AS rank
-       FROM mail_search_fts
-       JOIN mail_search_items m ON m.fts_rowid = mail_search_fts.rowid
-       WHERE ${whereClauses.join(' AND ')}
-       ORDER BY rank ASC, m.date_ms DESC, m.message_id ASC
-       LIMIT ?`,
-      params,
-    );
+    const sql = ftsQuery
+      ? `SELECT
+          m.message_id,
+          m.thread_id,
+          m.account_id,
+          m.folder_id,
+          m.subject,
+          m.sender_name,
+          m.sender_address,
+          m.snippet,
+          m.date_iso,
+          m.is_read,
+          m.is_starred,
+          m.has_attachments,
+          bm25(mail_search_fts, 4.0, 2.0, 2.0) AS rank
+         FROM mail_search_fts
+         JOIN mail_search_items m ON m.fts_rowid = mail_search_fts.rowid
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY rank ASC, m.date_ms DESC, m.message_id ASC
+         LIMIT ?`
+      : `SELECT
+          m.message_id,
+          m.thread_id,
+          m.account_id,
+          m.folder_id,
+          m.subject,
+          m.sender_name,
+          m.sender_address,
+          m.snippet,
+          m.date_iso,
+          m.is_read,
+          m.is_starred,
+          m.has_attachments,
+          0 AS rank
+         FROM mail_search_items m
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY m.date_ms DESC, m.message_id ASC
+         LIMIT ?`;
+    const rows = await db.getAll<RawMailSearchRow>(sql, params);
 
     return rows.map((row) => ({
       messageId: row.message_id,
@@ -1146,9 +1174,10 @@ export async function reconcileSearchIndexForSyncChanges(
             recentItemsRemoved += rec.changes;
           } else if (op === 'upsert' && parentId) {
             // A folder change (move, archive, trash, spam) changes `parent_id`.
-            // Evict the stale row immediately so offline search never returns moved/trashed items.
+            // Evict the stale row immediately so offline search never returns moved/trashed items,
+            // while preserving grouped Unified View / Mail View rows whose `folder_id` is empty.
             const del = await tx.run(
-              'DELETE FROM mail_search_items WHERE message_id = ? AND folder_id <> ?',
+              "DELETE FROM mail_search_items WHERE message_id = ? AND folder_id <> '' AND folder_id <> ?",
               [resourceId, parentId],
             );
             mailEvicted += del.changes;

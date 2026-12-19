@@ -51,6 +51,7 @@ export async function fetchComposerBootstrapData(
   const prefRaw = prefRes.data;
   const preferences: ComposerPreferencesSnapshot = prefRaw
     ? {
+        mail_startup_account_id: prefRaw.mail_startup_account_id,
         mail_inline_image_size: prefRaw.mail_inline_image_size,
         mail_send_checks_enabled: prefRaw.mail_send_checks_enabled,
         mail_suggest_follow_up: prefRaw.mail_suggest_follow_up,
@@ -74,6 +75,16 @@ export async function fetchDraftById(
 ): Promise<MailDraftResource | null> {
   const res = await apiClient.GET('/api/v1/mail/drafts/{id}', {
     params: { path: { id: draftId } },
+  });
+  return res.data ?? null;
+}
+
+export async function promoteMessageToDraft(
+  apiClient: OutpostApiClient,
+  messageId: string,
+): Promise<MailDraftResource | null> {
+  const res = await apiClient.POST('/api/v1/mail/messages/{id}/draft', {
+    params: { path: { id: messageId } },
   });
   return res.data ?? null;
 }

@@ -17,7 +17,6 @@ import {
 } from 'lucide-react-native';
 import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
-  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -25,6 +24,7 @@ import {
   type GestureResponderEvent,
 } from 'react-native';
 
+import { AuthorizedImage } from '@/core';
 import { SurfaceRow } from '@/surfaces';
 import { useTheme } from '@/theme';
 
@@ -224,16 +224,21 @@ export const EmailRow = memo(function EmailRow({
     [leftActions.length, rightActions.length, selectionMode],
   );
 
-  const handleResponderMove = useCallback((evt: GestureResponderEvent) => {
-    const start = gestureRef.current;
-    if (!start) {
-      return;
-    }
-    const dx = evt.nativeEvent.pageX - start.startX;
-    start.lastDx = dx;
-    const clamped = Math.max(-SWIPE_MAX_OFFSET, Math.min(SWIPE_MAX_OFFSET, dx));
-    setDragOffset(clamped);
-  }, []);
+  const handleResponderMove = useCallback(
+    (evt: GestureResponderEvent) => {
+      const start = gestureRef.current;
+      if (!start) {
+        return;
+      }
+      const dx = evt.nativeEvent.pageX - start.startX;
+      start.lastDx = dx;
+      const minOffset = leftActions.length > 0 ? -SWIPE_MAX_OFFSET : 0;
+      const maxOffset = rightActions.length > 0 ? SWIPE_MAX_OFFSET : 0;
+      const clamped = Math.max(minOffset, Math.min(maxOffset, dx));
+      setDragOffset(clamped);
+    },
+    [leftActions.length, rightActions.length],
+  );
 
   const handleResponderRelease = useCallback(
     (evt: GestureResponderEvent) => {
@@ -387,9 +392,9 @@ export const EmailRow = memo(function EmailRow({
         ]}
       >
         {canRenderImage && (avatar.kind === 'contact' || avatar.kind === 'bimi') ? (
-          <Image
+          <AuthorizedImage
             testID={`email-avatar-image-${item.id}`}
-            source={{ uri: avatar.url }}
+            uri={avatar.url}
             accessibilityLabel={
               avatar.kind === 'bimi'
                 ? `Verified BIMI logo for ${senderLabel}`
@@ -397,6 +402,18 @@ export const EmailRow = memo(function EmailRow({
             }
             style={styles.avatarImage}
             onError={() => setImageFailedUrl(avatar.url)}
+            fallback={
+              <Text
+                testID={`email-avatar-initials-${item.id}`}
+                style={[
+                  typography.caption,
+                  styles.avatarInitials,
+                  { color: colors.textPrimary },
+                ]}
+              >
+                {senderLabel.slice(0, 1).toUpperCase()}
+              </Text>
+            }
           />
         ) : (
           <Text

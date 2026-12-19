@@ -246,4 +246,31 @@ func TestAddressBookColorsAndSyncedColorEditsHTTP(t *testing.T) {
 	if got := listBooks(t, f)[syncedID]; got.Name != "Synced Book" || got.Color != "#f43f5e" {
 		t.Fatalf("synced book mutated on 409: %+v", got)
 	}
+
+	// No-op color PATCH on a synced Address Book before first sync still sets
+	// dav_collections.color_preference = TRUE so the provider default won't overwrite it.
+	const syncedNoopID = "abk_00000000-0000-7000-8000-0000000000e3"
+	const colID = "dvc_00000000-0000-7000-8000-0000000000e3"
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO address_books (id, workspace_id, name, slug, color, sync_connection_id) VALUES (?, ?, 'Synced Noop', 'synced-noop', '#3b82f6', ?)`, []any{syncedNoopID, ws, connID}},
+		{`INSERT INTO dav_collections (id, connection_id, workspace_id, pillar, href, remote_name, remote_color, remote_writable, available, address_book_id, state, color_preference) VALUES (?, ?, ?, 'contacts', '/dav/noop/', 'Synced Noop', '#10b981', 1, 1, ?, 'ready', 0)`, []any{colID, connID, ws, syncedNoopID}},
+	} {
+		if _, err := f.TI.DB.Writer().ExecContext(t.Context(), stmt.query, stmt.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, addressBooksPath+"/"+syncedNoopID, map[string]string{
+		"color": "#3b82f6",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	var colorPref bool
+	if err := f.TI.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT color_preference FROM dav_collections WHERE workspace_id = ? AND address_book_id = ?`,
+		ws, syncedNoopID,
+	).Scan(&colorPref); err != nil || !colorPref {
+		t.Fatalf("color_preference after no-op color PATCH = (%v, %v), want (true, nil)", colorPref, err)
+	}
 }

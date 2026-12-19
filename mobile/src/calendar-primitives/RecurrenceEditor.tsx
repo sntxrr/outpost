@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Minus, Plus, Repeat } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
@@ -126,6 +126,30 @@ export function RecurrenceEditor({
   const [countText, setCountText] = useState<string>(String(initialRule.count ?? 10));
   const [untilText, setUntilText] = useState<string>(initialRule.until ?? startDate);
 
+  const normalizedValueKey = useMemo(() => JSON.stringify(initialRule), [initialRule]);
+  const lastEmittedKeyRef = useRef<string>(normalizedValueKey);
+
+  // Keep internal editor fields in sync when the controlled `value` prop changes externally
+  // (e.g. loading another draft or resetting the form).
+  useEffect(() => {
+    if (normalizedValueKey === lastEmittedKeyRef.current) {
+      return;
+    }
+    lastEmittedKeyRef.current = normalizedValueKey;
+    setPreservingAdvanced(Boolean(advancedSummary && initialRule.frequency === 'none'));
+    setFrequency(initialRule.frequency);
+    const nextInterval = initialRule.interval ?? 1;
+    setInterval(nextInterval);
+    setIntervalText(String(nextInterval));
+    setWeekdays((initialRule.weekdays as RecurrenceWeekday[] | undefined) ?? []);
+    setMonthlyBy(initialRule.monthly_by ?? 'date');
+    setEndMode(initialRule.count ? 'count' : initialRule.until ? 'date' : 'never');
+    const nextCount = initialRule.count ?? 10;
+    setCount(nextCount);
+    setCountText(String(nextCount));
+    setUntilText(initialRule.until ?? startDate);
+  }, [advancedSummary, initialRule, normalizedValueKey, startDate]);
+
   function buildRule(overrides: {
     frequency?: RecurrenceRule['frequency'];
     interval?: number;
@@ -167,11 +191,23 @@ export function RecurrenceEditor({
   const currentRule = buildRule();
   const validation = useMemo(() => {
     if (preservingAdvanced) return { valid: true as const };
-    if (frequency !== 'none' && endMode === 'date' && !untilText.trim()) {
-      return { valid: false as const, error: 'Enter a valid repeat end date (YYYY-MM-DD).' };
+    if (frequency !== 'none') {
+      const parsedInterval = Number(intervalText.trim());
+      if (!intervalText.trim() || !Number.isInteger(parsedInterval) || parsedInterval < 1 || parsedInterval > 999) {
+        return { valid: false as const, error: 'Repeat interval must be a whole number from 1 to 999.' };
+      }
+      if (endMode === 'count') {
+        const parsedCount = Number(countText.trim());
+        if (!countText.trim() || !Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > 10000) {
+          return { valid: false as const, error: 'Occurrence count must be a whole number from 1 to 10,000.' };
+        }
+      }
+      if (endMode === 'date' && !untilText.trim()) {
+        return { valid: false as const, error: 'Enter a valid repeat end date (YYYY-MM-DD).' };
+      }
     }
     return validateRecurrenceRule(currentRule, start);
-  }, [preservingAdvanced, frequency, endMode, untilText, currentRule, start]);
+  }, [preservingAdvanced, frequency, intervalText, endMode, countText, untilText, currentRule, start]);
 
   const summaryText = useMemo(() => {
     if (preservingAdvanced && advancedSummary) {
@@ -183,6 +219,7 @@ export function RecurrenceEditor({
   function emit(overrides: Parameters<typeof buildRule>[0]) {
     setPreservingAdvanced(false);
     const nextRule = buildRule(overrides);
+    lastEmittedKeyRef.current = JSON.stringify(normalizeRecurrenceRule(nextRule));
     onChange(nextRule);
   }
 

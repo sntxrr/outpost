@@ -253,7 +253,7 @@ export function EmailThreadView({
     return null;
   }, [authSession, explicitGetAccessToken]);
 
-  const isPhone = layout.windowWidth < 768;
+  const isPhone = layout.isPhone || layout.windowWidth < 768;
   const targetThreadId = mode === 'grouped' ? (threadId ?? item?.threadId ?? item?.id ?? '') : '';
   const targetMessageId = messageId ?? item?.latestMessageId ?? (mode === 'flat' ? (item?.id ?? '') : '');
   const selectionScopeKey = `${mode}:${targetThreadId || targetMessageId}`;

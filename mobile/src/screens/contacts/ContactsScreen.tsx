@@ -18,14 +18,15 @@ import {
   openComposer,
   resolveAppDrawerMode,
   useOpenInAppTarget,
-  useOptionalShell,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
-import type { CacheStore } from '@/storage';
+import { recordRecentOpenedItem, type CacheStore } from '@/storage';
 import { TwoPaneLayout } from '@/surfaces';
 import { useTheme } from '@/theme';
+
+import { openUnifiedSearch } from '../search/search-bus';
 
 import { ContactDetailPane, registerContactsOverlayRenderer } from './ContactDetailPane';
 import { ContactEditorSheet, type CroppedContactPhoto } from './ContactEditorSheet';
@@ -180,7 +181,6 @@ export function ContactsScreen({
 }: ContactsScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
-  const shell = useOptionalShell();
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
@@ -205,7 +205,7 @@ export function ContactsScreen({
     cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
 
   const hasUnifiedContacts = hasCapability(capabilities, MOBILE_CAPABILITIES.UNIFIED_CONTACTS);
-  const drawerMode = resolveAppDrawerMode(layout.windowWidth);
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
 
   const [drawerOpenByMode, setDrawerOpenByMode] = useState<
     Partial<Record<'overlay' | 'persistent', boolean>>
@@ -242,9 +242,9 @@ export function ContactsScreen({
         onShowAllInMail(searchQuery);
         return;
       }
-      shell?.navigateTo('email');
+      openUnifiedSearch({ scope: 'email', query: searchQuery });
     },
-    [onShowAllInMail, shell],
+    [onShowAllInMail],
   );
 
   // Register ContactDetailPane with #1085 OverlayDetailHost for in-app `/contacts/:id` links.
@@ -350,17 +350,13 @@ export function ContactsScreen({
   );
 
   const selectedContact = useMemo(() => {
-    if (contacts.length === 0) {
-      return null;
-    }
     if (selectedContactId) {
-      const exact = contacts.find((c) => c.id === selectedContactId);
-      if (exact) {
-        return exact;
-      }
+      return contacts.find((c) => c.id === selectedContactId) ?? null;
     }
     return contacts[0] ?? null;
   }, [contacts, selectedContactId]);
+
+  const activeDetailContactId = selectedContactId ?? contacts[0]?.id ?? null;
 
   const scopeTitle = useMemo(() => {
     if (!effectiveScope || effectiveScope.kind === 'all') {
@@ -523,10 +519,22 @@ export function ContactsScreen({
     flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
   }, []);
 
-  const handleSelectContact = useCallback((contact: ContactSummary) => {
-    setSelectedContactId(contact.id);
-    setDetailOpen(true);
-  }, []);
+  const handleSelectContact = useCallback(
+    (contact: ContactSummary) => {
+      setSelectedContactId(contact.id);
+      setDetailOpen(true);
+      if (cacheStore) {
+        void recordRecentOpenedItem(cacheStore, {
+          pillar: 'contacts',
+          itemId: contact.id,
+          route: `/contacts/${encodeURIComponent(contact.id)}`,
+          title: formatContactDisplayName(contact, sort),
+          subtitle: contact.email || contact.organization || '',
+        }).catch(() => undefined);
+      }
+    },
+    [cacheStore, sort],
+  );
 
   const handleToggleSelectionMode = useCallback(() => {
     setSelectionMode((prev) => {
@@ -715,46 +723,53 @@ export function ContactsScreen({
 
   const handleBulkCopyToBook = useCallback(
     async (destinationBookId: string) => {
-      if (!apiClient || selectedContactObjects.length === 0) {
+      if (!apiClient || isOffline || selectedContactObjects.length === 0) {
         return;
       }
       setMutationBusy(true);
+      setDrawerError(null);
       try {
         await runBulkCopyOrMove(apiClient, 'copy', selectedContactObjects, destinationBookId);
         setSelectionMode(false);
         setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setDrawerError(getErrorMessage(err));
       } finally {
         setMutationBusy(false);
       }
     },
-    [apiClient, queryClient, selectedContactObjects],
+    [apiClient, isOffline, queryClient, selectedContactObjects],
   );
 
   const handleBulkMoveToBook = useCallback(
     async (destinationBookId: string) => {
-      if (!apiClient || selectedContactObjects.length === 0) {
+      if (!apiClient || isOffline || selectedContactObjects.length === 0) {
         return;
       }
       setMutationBusy(true);
+      setDrawerError(null);
       try {
         await runBulkCopyOrMove(apiClient, 'move', selectedContactObjects, destinationBookId);
         setSelectionMode(false);
         setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setDrawerError(getErrorMessage(err));
       } finally {
         setMutationBusy(false);
       }
     },
-    [apiClient, queryClient, selectedContactObjects],
+    [apiClient, isOffline, queryClient, selectedContactObjects],
   );
 
   const handleBulkAddToGroup = useCallback(
     async (group: GroupSummary) => {
-      if (!apiClient || selectedContactObjects.length === 0) {
+      if (!apiClient || isOffline || selectedContactObjects.length === 0) {
         return;
       }
       setMutationBusy(true);
+      setDrawerError(null);
       try {
         await runBulkAddToGroup(
           apiClient,
@@ -764,27 +779,32 @@ export function ContactsScreen({
         setSelectionMode(false);
         setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
+      } catch (err) {
+        setDrawerError(getErrorMessage(err));
       } finally {
         setMutationBusy(false);
       }
     },
-    [apiClient, queryClient, selectedContactObjects],
+    [apiClient, isOffline, queryClient, selectedContactObjects],
   );
 
   const handleBulkDelete = useCallback(async () => {
-    if (!apiClient || selectedContactObjects.length === 0) {
+    if (!apiClient || isOffline || selectedContactObjects.length === 0) {
       return;
     }
     setMutationBusy(true);
+    setDrawerError(null);
     try {
-      await runBulkDelete(apiClient, selectedContactObjects);
+      await runBulkDelete(apiClient, selectedContactObjects, cacheStore);
       setSelectionMode(false);
       setSelectedIds(new Set());
       await invalidateContactsQueries(queryClient);
+    } catch (err) {
+      setDrawerError(getErrorMessage(err));
     } finally {
       setMutationBusy(false);
     }
-  }, [apiClient, queryClient, selectedContactObjects]);
+  }, [apiClient, cacheStore, isOffline, queryClient, selectedContactObjects]);
 
   const { refreshControl } = usePullToRefresh({
     testID: 'contacts-refresh-control',
@@ -869,8 +889,8 @@ export function ContactsScreen({
     setUndoToast(null);
     setMutationBusy(true);
     try {
-      await restoreContactsTrashItem(apiClient, targetId);
-      setSelectedContactId(targetId);
+      const restored = await restoreContactsTrashItem(apiClient, targetId);
+      setSelectedContactId(restored.id || targetId);
       await invalidateContactsQueries(queryClient);
     } catch (err) {
       setDrawerError(getErrorMessage(err));
@@ -1066,11 +1086,11 @@ export function ContactsScreen({
   );
 
   const detailPane = (() => {
-    if (effectiveScope?.kind === 'trash' || !selectedContact) {
+    if (effectiveScope?.kind === 'trash' || !activeDetailContactId) {
       return emptyDetail;
     }
-    const book = booksById.get(selectedContact.address_book_id);
-    if (renderDetailPane) {
+    const book = selectedContact ? booksById.get(selectedContact.address_book_id) : undefined;
+    if (renderDetailPane && selectedContact) {
       return renderDetailPane({
         contact: selectedContact,
         book,
@@ -1080,8 +1100,8 @@ export function ContactsScreen({
     }
     return (
       <ContactDetailPane
-        contactId={selectedContact.id}
-        summary={selectedContact}
+        contactId={activeDetailContactId}
+        summary={selectedContact ?? undefined}
         book={book}
         books={books}
         groupsByBook={groupsByBook}
@@ -1112,6 +1132,7 @@ export function ContactsScreen({
       trashRetentionDays={trashRetentionDays}
       syncBanner={syncBanner}
       busy={mutationBusy}
+      isOffline={isOffline}
       errorMessage={drawerError}
       onSelectScope={handleSelectScope}
       onCreateBook={handleCreateBook}
@@ -1168,7 +1189,7 @@ export function ContactsScreen({
           listPane={listPane}
           detailPane={detailPane}
           emptyDetail={emptyDetail}
-          hasSelection={effectiveScope?.kind !== 'trash' && Boolean(selectedContact)}
+          hasSelection={effectiveScope?.kind !== 'trash' && Boolean(activeDetailContactId)}
           isDetailOpen={detailOpen}
           onBack={() => setDetailOpen(false)}
           backLabel={scopeTitle}

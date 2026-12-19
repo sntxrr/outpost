@@ -36,6 +36,7 @@ export interface ComposerAttachmentItem {
 }
 
 export interface ComposerPreferencesSnapshot {
+  readonly mail_startup_account_id?: string;
   readonly mail_inline_image_size?: InlineImageSizePreset;
   readonly mail_send_checks_enabled?: boolean;
   readonly mail_suggest_follow_up?: boolean;

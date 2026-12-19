@@ -318,7 +318,6 @@ func (s *Service) UpdateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 		nextColor = *validated.Color
 	}
 	if nextName != row.Name || nextColor != row.Color {
-		colorChanged := nextColor != row.Color
 		// The slug, and so the CardDAV URL, stays the same.
 		row, err = q.UpdateAddressBook(ctx, sqlcgen.UpdateAddressBookParams{
 			WorkspaceID: workspaceID,
@@ -329,15 +328,17 @@ func (s *Service) UpdateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 		if err != nil {
 			return sqlcgen.AddressBook{}, err
 		}
-		if row.SyncConnectionID.Valid && colorChanged && origin.Kind() != OriginKindProviderMirror {
-			if err := q.SetDAVAddressBookColorPreference(ctx, sqlcgen.SetDAVAddressBookColorPreferenceParams{
-				WorkspaceID:   workspaceID,
-				AddressBookID: sql.NullString{String: row.ID, Valid: true},
-			}); err != nil {
-				return sqlcgen.AddressBook{}, err
-			}
-		}
 		if err := s.RecordAddressBookChangeTx(ctx, q, workspaceID, row.ID, wsync.OpUpsert); err != nil {
+			return sqlcgen.AddressBook{}, err
+		}
+	}
+	// Record an explicit user color choice even on a no-op PATCH so the first
+	// sync does not overwrite the chosen color with a provider default.
+	if validated.Color != nil && row.SyncConnectionID.Valid && origin.Kind() != OriginKindProviderMirror {
+		if err := q.SetDAVAddressBookColorPreference(ctx, sqlcgen.SetDAVAddressBookColorPreferenceParams{
+			WorkspaceID:   workspaceID,
+			AddressBookID: sql.NullString{String: row.ID, Valid: true},
+		}); err != nil {
 			return sqlcgen.AddressBook{}, err
 		}
 	}

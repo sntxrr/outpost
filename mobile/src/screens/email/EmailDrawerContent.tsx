@@ -438,18 +438,28 @@ export function EmailDrawerContent({
             >
               {folderDisplayLabel(folder)}
             </Text>
-            {badgeCount > 0 ? (
-              <Text
-                testID={`email-drawer-folder-count-${folder.id}`}
-                style={[
-                  typography.micro,
-                  styles.tabular,
-                  { color: active ? colors.accentText : colors.textMuted },
-                ]}
-              >
-                {String(badgeCount)}
-              </Text>
-            ) : null}
+            {badgeCount > 0 && badgeMode !== 'off'
+              ? badgeMode === 'dot'
+                ? renderDrawerBadge(
+                    {
+                      kind: 'dot',
+                      ariaLabel: `${folderDisplayLabel(folder)} has unread mail`,
+                    },
+                    `email-drawer-folder-${folder.id}`,
+                  )
+                : (
+                    <Text
+                      testID={`email-drawer-folder-count-${folder.id}`}
+                      style={[
+                        typography.micro,
+                        styles.tabular,
+                        { color: active ? colors.accentText : colors.textMuted },
+                      ]}
+                    >
+                      {String(badgeCount)}
+                    </Text>
+                  )
+              : null}
           </Pressable>
 
           {showMenu ? (

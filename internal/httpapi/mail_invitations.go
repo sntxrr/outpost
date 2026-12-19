@@ -374,7 +374,10 @@ func respondToMailInvitation(ctx context.Context, deps Dependencies, messageID, 
 			return out, nil
 		}
 		if replayed, err := loadReplay(ctx, deps.Store().Queries()); err != nil || replayed != nil {
-			return replayed, err
+			if err != nil {
+				return nil, calendarError(ctx, deps, err)
+			}
+			return replayed, nil
 		}
 	}
 	msg, inv, ok, err := invitationMessage(ctx, deps, p.WorkspaceID, messageID)
@@ -384,30 +387,30 @@ func respondToMailInvitation(ctx context.Context, deps Dependencies, messageID, 
 	if !ok || inv.Method != calendar.MethodRequest {
 		return nil, NewProblem(409, "not_an_invitation", "This message has no invitation to answer.")
 	}
-	remember, err := calSvc.RespondToEmailInvitation(ctx, p, msg, inv, status, calendarID)
-	if err != nil {
-		return nil, mailInvitationError(ctx, deps, err)
-	}
-	if remember && calendarID != "" && deps.Settings != nil && deps.Settings() != nil {
-		// Best effort: the answer is saved even when the choice is not.
-		_, _ = deps.Settings().UpdatePreferences(ctx, p, "", settings.PreferencePatch{MailInviteCalendarID: &calendarID}, nil)
-	}
-	out, err := readMailInvitation(ctx, deps, messageID)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		replayedOut *mailInvitationOutput
+		opts        calendar.RespondEmailInvitationOptions
+	)
 	if idemKey != "" {
-		encoded, err := json.Marshal(out.Body)
-		if err != nil {
-			return nil, err
-		}
 		engine := idempotencyEngine(deps)
-		if err := deps.Store().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-			if replayed, err := loadReplay(ctx, q); err != nil {
+		opts.LoadReplay = func(ctx context.Context, q *sqlcgen.Queries) (bool, error) {
+			hit, err := loadReplay(ctx, q)
+			if err != nil {
+				return false, err
+			}
+			if hit != nil {
+				replayedOut = hit
+				return true, nil
+			}
+			return false, nil
+		}
+		opts.Remember = func(ctx context.Context, q *sqlcgen.Queries, view calendar.EmailInvitationView) error {
+			out := &mailInvitationOutput{CacheControl: "private, no-store"}
+			mapped := mailInvitationFromView(view)
+			out.Body.Invitation = &mapped
+			encoded, err := json.Marshal(out.Body)
+			if err != nil {
 				return err
-			} else if replayed != nil {
-				out = replayed
-				return nil
 			}
 			return engine.Remember(ctx, q, httpx.RememberRequest{
 				UserID:             p.UserID,
@@ -417,14 +420,22 @@ func respondToMailInvitation(ctx context.Context, deps Dependencies, messageID, 
 				Status:             http.StatusOK,
 				Body:               encoded,
 			})
-		}); err != nil {
-			var prob *Problem
-			if errors.As(err, &prob) {
-				return nil, prob
-			}
-			return nil, calendarError(ctx, deps, err)
 		}
 	}
+	remember, postView, replayed, err := calSvc.RespondToEmailInvitationWithOptions(ctx, p, msg, inv, status, calendarID, opts)
+	if err != nil {
+		return nil, mailInvitationError(ctx, deps, err)
+	}
+	if replayed && replayedOut != nil {
+		return replayedOut, nil
+	}
+	if remember && calendarID != "" && deps.Settings != nil && deps.Settings() != nil {
+		// Best effort: the answer is saved even when the choice is not.
+		_, _ = deps.Settings().UpdatePreferences(ctx, p, "", settings.PreferencePatch{MailInviteCalendarID: &calendarID}, nil)
+	}
+	out := &mailInvitationOutput{CacheControl: "private, no-store"}
+	mapped := mailInvitationFromView(postView)
+	out.Body.Invitation = &mapped
 	return out, nil
 }
 

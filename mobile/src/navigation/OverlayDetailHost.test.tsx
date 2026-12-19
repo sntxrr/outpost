@@ -5,11 +5,13 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '../theme';
 import {
+  emitOverlayOpenInApp,
   openInAppLink,
   registerOverlayDetailRenderer,
   resetLinkRouter,
   subscribeOverlayOpenInApp,
   updateOverlayDetailStatus,
+  useOpenInAppTarget,
   type WorkspaceLinkTarget,
 } from './link-router';
 import { OverlayDetailHost, UnbuiltAppLinkChip } from './OverlayDetailHost';
@@ -251,5 +253,44 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
       expect(chip.props.onPress).toBeUndefined();
       expect(screen.getByText(label)).toBeTruthy();
     }
+  });
+
+  it('buffers "Open in <App>" promotions until the lazy destination tab mounts (Spec #11) and keeps sideways phones in phone layout (Standards #4)', async () => {
+    // Emit promotion BEFORE the Contacts tab has ever mounted.
+    emitOverlayOpenInApp({
+      kind: 'contact',
+      appId: 'contacts',
+      id: 'cnt_lazy_42',
+      canonicalPath: '/contacts/cnt_lazy_42',
+    });
+
+    const received: WorkspaceLinkTarget[] = [];
+    function LazyContactsTab() {
+      useOpenInAppTarget('contacts', (target) => {
+        received.push(target);
+      });
+      return <Text testID="lazy-contacts-mounted">Mounted</Text>;
+    }
+
+    // Sideways phone: width=844 >= 768, height=390 < 600 -> shortSide=390 => isPhone=true!
+    const metrics = mockViewport(844, 390);
+    await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <LazyContactsTab />
+          <OverlayDetailHost />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(received).toHaveLength(1);
+    expect(received[0]?.id).toBe('cnt_lazy_42');
+
+    // Open an overlay link on the sideways phone -> must stay full-screen phone sheet (not tablet modal).
+    await act(async () => {
+      openInAppLink('/contacts/cnt_lazy_42', { label: 'Ada' });
+    });
+    expect(screen.getByTestId('overlay-detail-phone-screen')).toBeTruthy();
+    expect(screen.queryByTestId('overlay-detail-tablet-modal')).toBeNull();
   });
 });

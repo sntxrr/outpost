@@ -1,7 +1,6 @@
 import { isAPIError, type OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
-import { File as ExpoFile, Paths as ExpoPaths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 import {
@@ -24,7 +23,6 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Linking,
   Platform,
   Pressable,
@@ -34,7 +32,7 @@ import {
   View,
 } from 'react-native';
 
-import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { AuthorizedImage, useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   UnbuiltAppLinkChip,
   openComposer,
@@ -44,6 +42,10 @@ import {
   type OverlayTargetResolution,
 } from '@/navigation';
 import type { CacheStore } from '@/storage';
+import {
+  resolveScopedCacheTargetFile,
+  safeDeleteExpoFile,
+} from '@/storage/scoped-cache-file';
 import { useTheme } from '@/theme';
 
 import {
@@ -55,6 +57,7 @@ import {
   buildRecentMailSearchQuery,
   buildSafeWebUrl,
   contactsQueryKeys,
+  copyOrMoveSingleContact,
   exportContactVCard,
   findContactMailVIP,
   formatAddressLines,
@@ -246,6 +249,8 @@ export function ContactDetailPane({
   onOverlayStatusChange,
 }: ContactDetailPaneProps) {
   const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir;
   const queryClient = useQueryClient();
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
@@ -619,6 +624,7 @@ export function ContactDetailPane({
     }
     setExportBusy(true);
     setActionError(null);
+    let tempFile: ReturnType<typeof resolveScopedCacheTargetFile> | null = null;
     try {
       if (exportVCard) {
         await exportVCard(contactId, displayName);
@@ -630,7 +636,11 @@ export function ContactDetailPane({
       }
       const vcardText = await exportContactVCard(apiClient, contactId);
       const filename = sanitizeVCardFilename(displayName, contactId);
-      const tempFile = new ExpoFile(ExpoPaths.cache, filename);
+      tempFile = resolveScopedCacheTargetFile(
+        automaticCacheDir,
+        'exports',
+        filename,
+      );
       tempFile.write(vcardText);
       const available = await Sharing.isAvailableAsync();
       if (available) {
@@ -643,9 +653,18 @@ export function ContactDetailPane({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Could not export vCard.');
     } finally {
+      safeDeleteExpoFile(tempFile);
       setExportBusy(false);
     }
-  }, [apiClient, contactId, displayName, exportBusy, exportVCard, isOffline]);
+  }, [
+    apiClient,
+    automaticCacheDir,
+    contactId,
+    displayName,
+    exportBusy,
+    exportVCard,
+    isOffline,
+  ]);
 
   const handleTransferSelect = useCallback(
     async (destinationBookId: string) => {
@@ -822,11 +841,16 @@ export function ContactDetailPane({
             ]}
           >
             {photoUri ? (
-              <Image
+              <AuthorizedImage
                 testID="contact-detail-photo"
-                source={{ uri: photoUri }}
+                uri={photoUri}
                 style={styles.avatarImage}
                 onError={() => setPhotoFailedUri(photoUri)}
+                fallback={
+                  <Text style={[typography.title, { color: colors.textSecondary }]}>
+                    {getContactInitials(resolvedDetail)}
+                  </Text>
+                }
               />
             ) : (
               <Text style={[typography.title, { color: colors.textSecondary }]}>
@@ -976,11 +1000,11 @@ export function ContactDetailPane({
             </Pressable>
           ) : null}
 
-          {isWritableBook && !overlayMode ? (
+          {isWritableBook && !overlayMode && onEdit ? (
             <Pressable
               testID="contact-action-edit"
               disabled={isOffline || busy}
-              onPress={() => onEdit?.(resolvedDetail, resolvedEtag)}
+              onPress={() => onEdit(resolvedDetail, resolvedEtag)}
               accessibilityRole="button"
               accessibilityLabel="Edit contact"
               accessibilityState={{ disabled: isOffline || busy }}
@@ -999,7 +1023,8 @@ export function ContactDetailPane({
             </Pressable>
           ) : null}
 
-          {(isReadOnlyBook ? allWritableBooks.length > 0 : writableDestinations.length > 0) ? (
+          {onCopyToBook &&
+          (isReadOnlyBook ? allWritableBooks.length > 0 : writableDestinations.length > 0) ? (
             <Pressable
               testID="contact-action-copy"
               disabled={isOffline || busy}
@@ -1022,7 +1047,7 @@ export function ContactDetailPane({
             </Pressable>
           ) : null}
 
-          {isWritableBook && writableDestinations.length > 0 && !overlayMode ? (
+          {isWritableBook && writableDestinations.length > 0 && !overlayMode && onMoveToBook ? (
             <Pressable
               testID="contact-action-move"
               disabled={isOffline || busy}
@@ -1066,11 +1091,11 @@ export function ContactDetailPane({
             <Text style={[typography.caption, { color: colors.textPrimary }]}>Export .vcf</Text>
           </Pressable>
 
-          {isWritableBook && !overlayMode ? (
+          {isWritableBook && !overlayMode && onDelete ? (
             <Pressable
               testID="contact-action-delete"
               disabled={isOffline || busy}
-              onPress={() => onDelete?.(resolvedDetail, resolvedEtag, resolvedBook)}
+              onPress={() => onDelete(resolvedDetail, resolvedEtag, resolvedBook)}
               accessibilityRole="button"
               accessibilityLabel="Delete contact"
               accessibilityState={{ disabled: isOffline || busy }}
@@ -1582,17 +1607,36 @@ function ContactOverlayView({
   readonly props: OverlayDetailRenderProps;
   readonly config?: OverlayContactRendererConfig;
 }) {
+  const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const apiClient = config?.getApiClient ? config.getApiClient() : (coreRuntime?.apiClient ?? null);
   const cacheStore = config?.getCacheStore
     ? config.getCacheStore()
     : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline = coreRuntime?.reachability.status === 'offline';
 
   const booksQuery = useAddressBooksQuery(apiClient);
   const books = booksQuery.data ?? [];
   const groupsQuery = useAllContactGroupsQuery(apiClient, books);
   const groupsByBook = groupsQuery.data ?? {};
+
+  const handleCopyToBook = useCallback(
+    async (detail: ContactDetail, etag: string, destinationBookId: string) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      await copyOrMoveSingleContact(
+        apiClient,
+        'copy',
+        detail.address_book_id,
+        { id: detail.id, etag },
+        destinationBookId,
+      );
+      await invalidateContactsQueries(queryClient);
+    },
+    [apiClient, isOffline, queryClient],
+  );
 
   return (
     <ContactDetailPane
@@ -1601,7 +1645,9 @@ function ContactOverlayView({
       groupsByBook={groupsByBook}
       apiClient={apiClient}
       cacheStore={cacheStore}
+      isOffline={isOffline}
       overlayMode
+      onCopyToBook={handleCopyToBook}
       onOverlayStatusChange={props.onUpdateStatus}
       onShowAllInMail={config?.onShowAllInMail}
       onOpenMailMessage={(hit) => {

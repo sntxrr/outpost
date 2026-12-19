@@ -8,7 +8,6 @@ import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate, RootProviders, useOptionalMobileRuntime } from '../src/core';
-import { Gate2ComposerHarness } from '../src/mail/composer-engine';
 import { useOutpostFonts, useTheme } from '../src/theme';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
@@ -32,6 +31,10 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
   // Dev-only Gate 2 composer verification harness bypasses AuthGate so
   // simulator/emulator checks can run without a signed-in Instance.
   if (__DEV__ && process.env.EXPO_PUBLIC_GATE2_HARNESS === '1') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { Gate2ComposerHarness } = require('../src/mail/composer-engine/Gate2ComposerHarness') as {
+      Gate2ComposerHarness: React.ComponentType<{ readonly autoVerify?: boolean }>;
+    };
     return (
       <>
         <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
@@ -51,7 +54,7 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
       <Stack.Screen name="index" />
       <Stack.Screen name="(tabs)" />
       <Stack.Screen name="sign-in" />
-      <Stack.Screen name="dev-composer-gate2" />
+      {__DEV__ ? <Stack.Screen name="dev-composer-gate2" /> : null}
     </Stack>
   );
 

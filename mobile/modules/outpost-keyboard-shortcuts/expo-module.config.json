@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["OutpostKeyboardShortcutsModule"]
+  },
+  "android": {
+    "modules": ["com.tumbleweedlabs.outpost.keyboard.OutpostKeyboardShortcutsModule"]
+  }
+}

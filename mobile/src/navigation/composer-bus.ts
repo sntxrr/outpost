@@ -20,6 +20,9 @@ export interface ComposerSeed {
   readonly accountId?: string;
   readonly identityId?: string;
   readonly draftId?: string;
+  readonly localDraftId?: string;
+  readonly pendingSendChangeId?: string;
+  readonly localDraftPayload?: Readonly<Record<string, unknown>>;
   readonly messageId?: string;
   readonly threadId?: string;
   readonly to?: readonly ComposerRecipient[];

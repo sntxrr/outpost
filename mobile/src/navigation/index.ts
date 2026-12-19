@@ -66,6 +66,7 @@ export {
   OUTPOST_LINK_SCHEMES,
   WAVE1_BUILT_APPS,
   buildOutpostOpenUrl,
+  clearPendingOpenInAppTargets,
   closeAllOverlayDetails,
   emitOverlayOpenInApp,
   getOverlayDetailRenderer,

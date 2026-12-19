@@ -6,8 +6,9 @@ import {
   WifiOff,
   X,
 } from 'lucide-react-native';
-import React, { useCallback } from 'react';
+import React, { useCallback, useEffect } from 'react';
 import {
+  BackHandler,
   Pressable,
   StyleSheet,
   Text,
@@ -249,11 +250,25 @@ export function OverlayDetailHost({
     emitOverlayOpenInApp(target);
   }, [topEntry, onNavigateToApp]);
 
+  // Android hardware Back unwinds one overlay detail at a time.
+  useEffect(() => {
+    if (stack.length === 0) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      popOverlayDetail();
+      return true;
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [stack.length]);
+
   if (!topEntry) {
     return null;
   }
 
-  const isTabletSheet = layout.windowWidth >= 768;
+  const isTabletSheet = !layout.isPhone && layout.windowWidth >= 768;
   const appDef = getShellRouteDefinition(topEntry.target.appId);
   const titleText = topEntry.target.label ?? appDef.label;
   const openInAppLabel = `Open in ${appDef.label}`;

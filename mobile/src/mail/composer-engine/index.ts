@@ -5,7 +5,6 @@ export {
   ComposerToolbar,
   type ComposerToolbarProps,
 } from './ComposerToolbar';
-export { Gate2ComposerHarness } from './Gate2ComposerHarness';
 export {
   GATE2_DEFAULT_PREVIEW_MAP,
   GATE2_INSERTED_PNG_DATA_URL,

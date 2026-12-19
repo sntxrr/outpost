@@ -36,19 +36,20 @@ import {
   AppDrawerToggleButton,
   openComposer,
   resolveAppDrawerMode,
-  subscribeOverlayOpenInApp,
+  useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
 import { useResponsiveLayout } from '@/layout';
 import {
+  MAIL_PENDING_ACTIONS,
   confirmExpiredQueuedSend,
   confirmForegroundCalendarInviteSend,
   type PendingChangesEngine,
   type PendingChangesSnapshot,
 } from '@/queue';
-import type { CacheStore } from '@/storage';
+import { recordRecentOpenedItem, type CacheStore } from '@/storage';
 import { TwoPaneLayout } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
@@ -185,11 +186,17 @@ function EmailScreenInner({
 
   const { rowDensity, showAvatars } = useMailPreferences();
 
-  const drawerMode = resolveAppDrawerMode(layout.windowWidth);
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(() => drawerMode === 'persistent');
   const [pickedSelection, setPickedSelection] = useState<MailSelection | null>(null);
   const [sort] = useState<MailListSort>('default');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [explicitDetailTarget, setExplicitDetailTarget] = useState<{
+    readonly id: string;
+    readonly mode: 'grouped' | 'flat';
+    readonly threadId?: string;
+    readonly messageId?: string;
+  } | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [scopedOptimisticRemoved, setScopedOptimisticRemoved] = useState<{
     readonly scopeKey: string;
@@ -220,17 +227,23 @@ function EmailScreenInner({
       instanceUrl,
       isOffline,
     });
-    const unsubscribeOpenInApp = subscribeOverlayOpenInApp((target) => {
-      if (target.kind === 'email-thread' || target.kind === 'email-message') {
-        setSelectedItemId(target.id);
-        setDetailOpen(true);
-      }
-    });
     return () => {
       unregisterOverlay();
-      unsubscribeOpenInApp();
     };
   }, [apiClient, cacheStore, instanceUrl, isOffline, queueEngine]);
+
+  // Consume both live and buffered "Open in Email" target promotions
+  useOpenInAppTarget('email', (target) => {
+    if (target.kind === 'email-thread') {
+      setSelectedItemId(target.id);
+      setExplicitDetailTarget({ id: target.id, mode: 'grouped', threadId: target.id });
+      setDetailOpen(true);
+    } else if (target.kind === 'email-message') {
+      setSelectedItemId(target.id);
+      setExplicitDetailTarget({ id: target.id, mode: 'flat', messageId: target.id });
+      setDetailOpen(true);
+    }
+  });
 
   // Subscribe to PendingChangesEngine for local "Waiting to send" items
   const subscribeQueue = useCallback(
@@ -592,6 +605,9 @@ function EmailScreenInner({
       if (exact) {
         return exact;
       }
+      // Never silently fall back to visibleItems[0] when an explicit selection or
+      // promoted deep link is not on the current list page.
+      return null;
     }
     return visibleItems[0] ?? null;
   }, [selectedItemId, visibleItems]);
@@ -696,7 +712,38 @@ function EmailScreenInner({
       if (targets.length === 0) {
         return;
       }
-      const messageIds = targets.flatMap((t) => t.messageIds);
+      // Snapshot ALL thread message_ids in grouped mode (from query cache or conversation endpoint)
+      // rather than acting only on latest_message_id.
+      const resolvedMessageIdSet = new Set<string>();
+      for (const target of targets) {
+        let ids: readonly string[] = target.messageIds;
+        if (target.mode === 'grouped' && target.messageCount > ids.length && target.threadId) {
+          const cachedConv = queryClient.getQueryData<{
+            readonly messages?: readonly { readonly id: string }[];
+          }>(MAIL_QUERY_KEYS.conversation(target.threadId));
+          if (cachedConv?.messages && cachedConv.messages.length > 0) {
+            ids = cachedConv.messages.map((m) => m.id);
+          } else if (!isOffline && apiClient) {
+            try {
+              const res = await apiClient.GET('/api/v1/mail/conversations/{id}', {
+                params: { path: { id: target.threadId } },
+              });
+              const fetchedMsgs = res.data?.messages;
+              if (res.response.ok && fetchedMsgs && fetchedMsgs.length > 0) {
+                ids = fetchedMsgs.map((m) => m.id);
+              }
+            } catch {
+              // Fall back to known messageIds if conversation fetch fails.
+            }
+          }
+        }
+        for (const id of ids) {
+          if (id) {
+            resolvedMessageIdSet.add(id);
+          }
+        }
+      }
+      const messageIds = [...resolvedMessageIdSet];
       const result = await executeMailTriageAction({
         actionKind,
         messageIds,
@@ -726,6 +773,7 @@ function EmailScreenInner({
         'snooze',
       ]);
       if (removingActions.has(actionKind)) {
+        const removedSet = new Set(targets.map((t) => t.id));
         setOptimisticRemovedIds((prev) => {
           const next = new Set(prev);
           for (const target of targets) {
@@ -733,6 +781,13 @@ function EmailScreenInner({
           }
           return next;
         });
+        if (selectedItemId && removedSet.has(selectedItemId)) {
+          setSelectedItemId(null);
+          setExplicitDetailTarget(null);
+          if (layout.isPhone || layout.windowWidth < 768) {
+            setDetailOpen(false);
+          }
+        }
       } else {
         setOptimisticPatches((prev) => {
           const next = { ...prev };
@@ -764,17 +819,38 @@ function EmailScreenInner({
     [
       apiClient,
       isOffline,
+      layout.isPhone,
+      layout.windowWidth,
       queryClient,
       queueEngine,
+      selectedItemId,
       setOptimisticPatches,
       setOptimisticRemovedIds,
     ],
   );
 
-  const handleSelectItem = useCallback((item: EmailListItem) => {
-    setSelectedItemId(item.id);
-    setDetailOpen(true);
-  }, []);
+  const handleSelectItem = useCallback(
+    (item: EmailListItem) => {
+      setSelectedItemId(item.id);
+      setExplicitDetailTarget(null);
+      setDetailOpen(true);
+      if (cacheStore) {
+        const itemId = item.mode === 'grouped' ? item.threadId : item.latestMessageId;
+        const canonicalPath =
+          item.mode === 'grouped'
+            ? `/mail/threads/${encodeURIComponent(item.threadId)}`
+            : `/mail/messages/${encodeURIComponent(item.latestMessageId)}`;
+        void recordRecentOpenedItem(cacheStore, {
+          pillar: 'mail',
+          itemId,
+          route: canonicalPath,
+          title: item.subject || '(No subject)',
+          subtitle: item.from?.name || item.from?.address || '',
+        }).catch(() => undefined);
+      }
+    },
+    [cacheStore],
+  );
 
   const handleToggleCheck = useCallback(
     (item: EmailListItem) => {
@@ -864,17 +940,44 @@ function EmailScreenInner({
 
   const handleEditWaitingToSend = useCallback(
     (item: WaitingToSendItemSummary) => {
-      if (queueEngine) {
-        void queueEngine.discardItem(item.recordId);
-      }
+      // Extract the durable draft payload from Pending Changes BEFORE opening composer;
+      // MailComposerHost cancels the queued send only after hydrating the full draft.
+      const sendRecord = queueSnapshot.items.find((r) => r.id === item.recordId);
+      const createRecord = item.localDraftId
+        ? queueSnapshot.items.find(
+            (r) =>
+              r.action === MAIL_PENDING_ACTIONS.DRAFT_CREATE &&
+              r.entityId === item.localDraftId,
+          )
+        : undefined;
+      const sendPayload =
+        sendRecord?.payload && typeof sendRecord.payload === 'object'
+          ? (sendRecord.payload as Record<string, unknown>)
+          : undefined;
+      const createPayload =
+        createRecord?.payload && typeof createRecord.payload === 'object'
+          ? (createRecord.payload as Record<string, unknown>)
+          : undefined;
+      const localDraftPayload =
+        (sendPayload?.draftForStagedFlush as Record<string, unknown> | undefined) ??
+        (createPayload?.draft as Record<string, unknown> | undefined);
+
       openComposer({
         mode: 'draft',
-        draftId: item.serverDraftId ?? item.localDraftId ?? undefined,
+        ...(item.localDraftId
+          ? {
+              localDraftId: item.localDraftId,
+              pendingSendChangeId: item.recordId,
+              localDraftPayload,
+            }
+          : {
+              draftId: item.serverDraftId ?? undefined,
+            }),
         subject: item.subject,
         source: 'draft',
       });
     },
-    [queueEngine],
+    [queueSnapshot.items],
   );
 
   const handleConfirmExpiredWaitingToSend = useCallback(
@@ -997,6 +1100,10 @@ function EmailScreenInner({
       statusBanner={statusBanner}
       refreshControl={refreshControl}
       now={now}
+      weekStart={
+        prefsQuery.data?.calendar_week_start === 'monday' ? 'monday' : 'sunday'
+      }
+      timeZone={prefsQuery.data?.calendar_timezone || undefined}
       onLoadMore={() => {
         if (listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
           void listQuery.fetchNextPage();
@@ -1010,6 +1117,88 @@ function EmailScreenInner({
       onOpenDraft={(draftId, accountId) =>
         openComposer({ mode: 'draft', draftId, accountId, source: 'draft' })
       }
+      onOpenFollowUp={(followUp) => {
+        if (followUp.thread_id) {
+          setSelectedItemId(followUp.thread_id);
+          setExplicitDetailTarget({
+            id: followUp.thread_id,
+            mode: 'grouped',
+            threadId: followUp.thread_id,
+            messageId: followUp.sent_message_id || undefined,
+          });
+          setDetailOpen(true);
+        } else if (followUp.sent_message_id) {
+          setSelectedItemId(followUp.sent_message_id);
+          setExplicitDetailTarget({
+            id: followUp.sent_message_id,
+            mode: 'flat',
+            messageId: followUp.sent_message_id,
+          });
+          setDetailOpen(true);
+        } else {
+          setStatusBanner('Sent message is still syncing to your account.');
+        }
+      }}
+      onOpenScheduled={(outboxItem) => {
+        if (outboxItem.calendar) {
+          setStatusBanner('Calendar invitation sends cannot be edited as drafts.');
+          return;
+        }
+        if (isOffline || !apiClient) {
+          setStatusBanner('Connect to edit or cancel scheduled messages.');
+          return;
+        }
+        void apiClient
+          .POST('/api/v1/mail/outbox/{id}/undo', {
+            params: { path: { id: outboxItem.id } },
+          })
+          .then((res) => {
+            if (res.response.ok && res.data?.id) {
+              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+              openComposer({
+                mode: 'draft',
+                draftId: res.data.id,
+                accountId: res.data.account_id,
+                source: 'draft',
+              });
+            } else {
+              setStatusBanner('This scheduled message can no longer be edited.');
+            }
+          })
+          .catch(() => {
+            setStatusBanner('Could not reopen scheduled message.');
+          });
+      }}
+      onOpenOutbox={(outboxItem) => {
+        if (outboxItem.calendar) {
+          setStatusBanner('Calendar invitation is waiting in Outbox.');
+          return;
+        }
+        if (isOffline || !apiClient) {
+          setStatusBanner('Connect to inspect or cancel server Outbox messages.');
+          return;
+        }
+        void apiClient
+          .POST('/api/v1/mail/outbox/{id}/undo', {
+            params: { path: { id: outboxItem.id } },
+          })
+          .then((res) => {
+            if (res.response.ok && res.data?.id) {
+              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+              openComposer({
+                mode: 'draft',
+                draftId: res.data.id,
+                accountId: res.data.account_id,
+                source: 'draft',
+              });
+            } else {
+              setStatusBanner(outboxItem.last_error || `Outbox status: ${outboxItem.status}`);
+            }
+          })
+          .catch(() => {
+            setStatusBanner(outboxItem.last_error || `Outbox status: ${outboxItem.status}`);
+          });
+      }}
       onExecuteSwipeAction={handleExecuteSwipeAction}
       onBulkAction={handleBulkAction}
       onApplyViewOverride={handleApplyViewOverride}
@@ -1066,6 +1255,9 @@ function EmailScreenInner({
     [prefsQuery.data],
   );
 
+  const hasActiveDetail = Boolean(selectedItem || explicitDetailTarget);
+  const isPhoneLayout = layout.isPhone || layout.windowWidth < 768;
+
   const detailPane = selectedItem
     ? renderDetailPane
       ? renderDetailPane(selectedItem)
@@ -1083,7 +1275,7 @@ function EmailScreenInner({
             calendarDefaultId={prefsQuery.data?.calendar_default_id ?? null}
             dateTimePrefs={dateTimePrefs}
             markReadDelay={syncedPrefs.markReadDelay}
-            registerPhoneBottomBar={detailOpen && layout.windowWidth < 768}
+            registerPhoneBottomBar={detailOpen && isPhoneLayout}
             apiClient={apiClient}
             queueEngine={queueEngine}
             cacheStore={cacheStore}
@@ -1102,7 +1294,33 @@ function EmailScreenInner({
             now={now}
           />
         )
-    : emptyDetail;
+    : explicitDetailTarget
+      ? (
+          <EmailThreadView
+            mode={explicitDetailTarget.mode}
+            threadId={explicitDetailTarget.threadId}
+            messageId={explicitDetailTarget.messageId}
+            folderRole={activeFolderRole}
+            accounts={accounts}
+            folders={folders}
+            views={views}
+            mailInviteCalendarId={prefsQuery.data?.mail_invite_calendar_id ?? null}
+            calendarDefaultId={prefsQuery.data?.calendar_default_id ?? null}
+            dateTimePrefs={dateTimePrefs}
+            markReadDelay={syncedPrefs.markReadDelay}
+            registerPhoneBottomBar={detailOpen && isPhoneLayout}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            isOffline={isOffline}
+            onApplyViewOverride={(viewId, action, msgIds) =>
+              handleApplyViewOverride(viewId, action, msgIds)
+            }
+            now={now}
+          />
+        )
+      : emptyDetail;
 
   return (
     <AppDrawer
@@ -1117,7 +1335,7 @@ function EmailScreenInner({
         listPane={listPane}
         detailPane={detailPane}
         emptyDetail={emptyDetail}
-        hasSelection={Boolean(selectedItem)}
+        hasSelection={hasActiveDetail}
         isDetailOpen={detailOpen}
         onBack={() => setDetailOpen(false)}
         backLabel={`Back to ${headerTitle}`}

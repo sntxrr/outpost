@@ -863,6 +863,8 @@ describe('ContactDetailPane', () => {
               groupsByBook={serverNoMail.groupsByBook}
               apiClient={serverNoMail.apiClient}
               openUrl={openUrl}
+              onEdit={jest.fn()}
+              onDelete={jest.fn()}
               isOffline
             />
           </ThemeProvider>

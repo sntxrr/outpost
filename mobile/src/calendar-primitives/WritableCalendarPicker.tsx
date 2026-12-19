@@ -94,7 +94,10 @@ export function WritableCalendarPicker({
     forToken: 0,
   });
   const [reloadToken, setReloadToken] = useState(0);
-  const [storedLocalId, setStoredLocalId] = useState<string | null>(null);
+  const [localStoreResult, setLocalStoreResult] = useState<{
+    readonly store: InviteCalendarPreferenceStore | undefined;
+    readonly value: string | null;
+  }>({ store: undefined, value: null });
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(value ?? null);
   const [modalOpen, setModalOpen] = useState(false);
 
@@ -106,20 +109,29 @@ export function WritableCalendarPicker({
   }, [onChange]);
 
   useEffect(() => {
-    if (!localStore) return;
+    if (!localStore) {
+      return;
+    }
     let cancelled = false;
     void localStore
       .read()
       .then((saved) => {
-        if (!cancelled && saved) {
-          setStoredLocalId(saved);
+        if (!cancelled) {
+          setLocalStoreResult({ store: localStore, value: saved ?? null });
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) {
+          setLocalStoreResult({ store: localStore, value: null });
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [localStore]);
+
+  const localStoreReady = !localStore || localStoreResult.store === localStore;
+  const storedLocalId = localStore && localStoreResult.store === localStore ? localStoreResult.value : null;
 
   useEffect(() => {
     if (providedCalendars || !apiClient) {
@@ -174,8 +186,9 @@ export function WritableCalendarPicker({
   );
 
   // Notify caller once when a default calendar resolves and no valid value was provided.
+  // Wait until localStore.read() completes so persisted preferences win over synchronous defaults.
   useEffect(() => {
-    if (loadState !== 'ready' || !selectedCalendar) return;
+    if (loadState !== 'ready' || !localStoreReady || !selectedCalendar) return;
     const currentValueValid = Boolean(
       value && writableLocal.some((cal) => cal.id === value),
     );
@@ -183,7 +196,7 @@ export function WritableCalendarPicker({
       lastNotifiedDefaultRef.current = selectedCalendar.id;
       onChangeRef.current(selectedCalendar.id, selectedCalendar);
     }
-  }, [loadState, selectedCalendar, value, writableLocal]);
+  }, [loadState, localStoreReady, selectedCalendar, value, writableLocal]);
 
   const handleSelect = useCallback(
     (calendar: CalendarResource) => {

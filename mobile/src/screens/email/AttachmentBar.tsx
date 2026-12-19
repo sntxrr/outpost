@@ -1,4 +1,4 @@
-import { File, Paths } from 'expo-file-system';
+import { File } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import {
   Eye,
@@ -15,7 +15,9 @@ import {
 import React, { useCallback, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { useOptionalMobileRuntime } from '@/core';
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '@/core/http';
+import { resolveScopedCacheTargetFile } from '@/storage/scoped-cache-file';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import type { MailAttachmentMeta } from './mail-queries';
@@ -109,6 +111,7 @@ export function AttachmentBar({
 }: AttachmentBarProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
+  const mobileRuntime = useOptionalMobileRuntime();
   const [busyPartId, setBusyPartId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -133,13 +136,17 @@ export function AttachmentBar({
       if (token) {
         headers.Authorization = `Bearer ${token}`;
       }
-      const targetFile = new File(Paths.cache, sanitizeCacheFilename(messageId, attachment));
+      const targetFile = resolveScopedCacheTargetFile(
+        mobileRuntime?.storage?.layout.automaticCacheDir,
+        'mail-attachments',
+        sanitizeCacheFilename(messageId, attachment),
+      );
       return File.downloadFileAsync(partUrl, targetFile, {
         headers,
         idempotent: true,
       });
     },
-    [getAccessToken, instanceUrl, messageId],
+    [getAccessToken, instanceUrl, messageId, mobileRuntime?.storage?.layout.automaticCacheDir],
   );
 
   const handlePreview = useCallback(
