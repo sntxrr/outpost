@@ -49,8 +49,8 @@ import {
 } from '../auth';
 import { createOfflineIndicatorRenderer } from '../navigation/offline-indicator';
 import {
-  fetchAppearancePreferences,
-  patchAppearancePreferences,
+  createLiveAppearanceSyncController,
+  type LiveAppearanceSyncController,
 } from '../screens/settings/appearance-sync';
 import {
   createPendingChangesEngine,
@@ -74,10 +74,10 @@ import {
   type TextFileStore,
 } from '../storage';
 import {
-  MOBILE_PROTOCOL_HEADER,
   classifyReachabilityFailure,
   createInstanceReachabilityTracker,
   createMobileSyncEngine,
+  createPreferencesInvalidationRegistry,
   type InstanceReachabilityTracker,
   type MobileSyncEngine,
 } from '../sync';
@@ -106,6 +106,11 @@ import type {
   TerminalWipeReason,
   TerminalWipeStage,
 } from './contracts';
+import {
+  MOBILE_PROTOCOL_HEADER,
+  isAbortError,
+  parseAppTooOldResponse,
+} from './http';
 import {
   MobileRuntimeProvider,
   type MobileRuntimeContextValue,
@@ -307,32 +312,6 @@ function parseBearerTokenFromHeader(headerValue: string | null): string | null {
   return match?.[1]?.trim() || null;
 }
 
-async function parseAppTooOldBody(response: Response): Promise<{
-  readonly minMobileProtocolRevision?: number;
-  readonly serverVersion?: string;
-}> {
-  try {
-    const cloned = response.clone();
-    const json = (await cloned.json()) as Record<string, unknown>;
-    return {
-      minMobileProtocolRevision:
-        typeof json.min_mobile_protocol_revision === 'number'
-          ? json.min_mobile_protocol_revision
-          : undefined,
-      serverVersion: typeof json.server_version === 'string' ? json.server_version : undefined,
-    };
-  } catch {
-    return {};
-  }
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === 'AbortError' || /aborted/i.test(error.message))
-  );
-}
-
 function createRuntimeApiFetch(options: {
   readonly baseFetch: typeof fetch;
   readonly protocolRevision: number;
@@ -369,13 +348,12 @@ function createRuntimeApiFetch(options: {
 
       if (response.status === 426) {
         reachability.recordSuccess();
-        const details = await parseAppTooOldBody(response);
+        const details = await parseAppTooOldResponse(response);
         await signOutController.handleApiAuthFailure({
           origin: 'api',
           status: 426,
           errorCode: 'app_too_old',
-          minMobileProtocolRevision: details.minMobileProtocolRevision,
-          serverVersion: details.serverVersion,
+          ...details,
         });
         return response;
       }
@@ -394,13 +372,12 @@ function createRuntimeApiFetch(options: {
           const retryReq = new Request(retryTemplate, { headers: retryHeaders });
           const retryResp = await baseFetch(retryReq);
           if (retryResp.status === 426) {
-            const details = await parseAppTooOldBody(retryResp);
+            const details = await parseAppTooOldResponse(retryResp);
             await signOutController.handleApiAuthFailure({
               origin: 'api',
               status: 426,
               errorCode: 'app_too_old',
-              minMobileProtocolRevision: details.minMobileProtocolRevision,
-              serverVersion: details.serverVersion,
+              ...details,
             });
           } else if (retryResp.status >= 500) {
             reachability.recordFailure('server_error');
@@ -1053,49 +1030,36 @@ export function RootProviders({
     retryCredentialUnlock,
   ]);
 
-  // M3: Sync server Appearance preferences in the background after sign-in and
-  // on foreground resume so the saved server theme + pre-first-paint cache apply
-  // immediately without waiting for the user to open Settings -> Appearance.
-  const syncServerAppearance = useCallback(async () => {
+  const liveAppearanceSyncRef = useRef<LiveAppearanceSyncController | null>(null);
+
+  // M3 / L1: Sync server Appearance preferences after sign-in, on foreground
+  // resume, and live whenever SSE `item.changed` or delta catch-up invalidates
+  // `['me', 'preferences']` (guarding against self-patch re-entrancy and offline picks).
+  useEffect(() => {
     if (!isLiveMode || !wiredApiClient) {
+      liveAppearanceSyncRef.current = null;
       return;
     }
-    const appearanceStore = liveAppearanceCacheRef.current;
-    try {
-      const cached = appearanceStore ? await appearanceStore.read().catch(() => null) : null;
-      if (cached?.pendingSync) {
-        const synced = await patchAppearancePreferences(wiredApiClient, {
-          patch: { paletteId: cached.paletteId, mode: cached.mode },
-          ifMatch: cached.etag,
-          queryClient,
-          appearanceCacheStore: appearanceStore,
-          retryOnConflict: true,
-        });
-        if (synced.status === 'ok') {
-          themeBridgeRef.current?.apply({
-            paletteId: synced.appearance.paletteId,
-            mode: synced.appearance.mode,
-            surface: synced.appearance.desktopSurface,
-          });
-        }
-        return;
-      }
-
-      const fetched = await fetchAppearancePreferences(wiredApiClient, {
-        queryClient,
-        appearanceCacheStore: appearanceStore,
-      });
-      if (fetched.status === 'ok') {
+    liveAppearanceSyncRef.current = createLiveAppearanceSyncController({
+      apiClient: wiredApiClient,
+      queryClient,
+      getAppearanceCacheStore: () => liveAppearanceCacheRef.current,
+      onApply: (appearance) => {
         themeBridgeRef.current?.apply({
-          paletteId: fetched.appearance.paletteId,
-          mode: fetched.appearance.mode,
-          surface: fetched.appearance.desktopSurface,
+          paletteId: appearance.paletteId,
+          mode: appearance.mode,
+          surface: appearance.desktopSurface,
         });
-      }
-    } catch {
-      // Ignore offline/transient failure; pre-first-paint cache stays applied.
-    }
+      },
+    });
+    return () => {
+      liveAppearanceSyncRef.current = null;
+    };
   }, [isLiveMode, wiredApiClient, queryClient]);
+
+  const syncServerAppearance = useCallback(async () => {
+    await liveAppearanceSyncRef.current?.sync();
+  }, []);
 
   // Post-sign-in /api/v1/meta, /api/v1/me, /api/v1/me/capabilities, and Appearance
   // hydration driving userId, isAdmin, SignedInCompatibilityBanner, and cached metadata.
@@ -1409,6 +1373,9 @@ export function RootProviders({
         reachability: reachabilityTracker,
         fetchImpl,
         protocolRevision,
+        invalidationRegistry: createPreferencesInvalidationRegistry((change) => {
+          void liveAppearanceSyncRef.current?.sync({ syncChange: change });
+        }),
         onRebuildCache: () => storage.rebuildCache(),
         onAppTooOld: (details) => {
           liveAuthStore.markAppTooOld(details);

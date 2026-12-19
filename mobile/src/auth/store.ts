@@ -7,6 +7,7 @@ import {
   type NativeSignInMarker,
 } from '../../modules/outpost-auth-store/src/types';
 import type {
+  AppTooOldDetails,
   AuthCredentialRecord,
   AuthSessionProvider,
   AuthSessionState,
@@ -92,10 +93,7 @@ export interface OutpostAuthStore extends AuthSessionProvider {
     metadata?: SignedInSessionMetadata,
   ): Promise<void>;
   updateSessionMetadata(patch: SignedInSessionMetadata): void;
-  markAppTooOld(details?: {
-    readonly minMobileProtocolRevision?: number;
-    readonly serverVersion?: string;
-  }): void;
+  markAppTooOld(details?: AppTooOldDetails): void;
   refreshSession(options?: RefreshSessionOptions): Promise<RefreshTokenResult>;
   handleExternalRevocation(reason: Extract<TerminalWipeReason, 'auth_revoked' | 'refresh_rejected'>): Promise<void>;
   clearLocalCredentials(): Promise<void>;
@@ -565,10 +563,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     });
   }
 
-  function markAppTooOld(details?: {
-    readonly minMobileProtocolRevision?: number;
-    readonly serverVersion?: string;
-  }): void {
+  function markAppTooOld(details?: AppTooOldDetails): void {
     const context = currentInstanceContext();
     setState({
       status: 'app_too_old',

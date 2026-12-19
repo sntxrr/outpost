@@ -6,7 +6,12 @@ import { Platform } from 'react-native';
 
 import identityManifest from '../../identity.manifest.json';
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
-import type { AuthCredentialRecord, OutpostRuntimeIdentity } from '../core/contracts';
+import type {
+  AppTooOldDetails,
+  AuthCredentialRecord,
+  OutpostRuntimeIdentity,
+} from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER, parseAppTooOld } from '../core/http';
 import {
   INSECURE_HTTP_EXPLANATION,
   isUntrustedCertificateError,
@@ -92,12 +97,10 @@ export type BrowserOAuthResult =
       readonly reason: 'dismissed' | 'access_denied';
       readonly message: string;
     }
-  | {
+  | ({
       readonly status: 'app_too_old';
-      readonly minMobileProtocolRevision?: number;
-      readonly serverVersion?: string;
       readonly message: string;
-    }
+    } & AppTooOldDetails)
   | {
       readonly status: 'error';
       readonly code:
@@ -636,7 +639,7 @@ export async function signInWithBrowserOAuth(
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
-        'X-Outpost-Mobile-Protocol': String(protocolRevision),
+        [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
       },
       body: form.toString(),
       signal: controller.signal,
@@ -673,16 +676,9 @@ export async function signInWithBrowserOAuth(
         : undefined;
 
   if (response.status === 426 || errorCode === 'app_too_old') {
-    const minRev =
-      typeof parsed?.min_mobile_protocol_revision === 'number'
-        ? parsed.min_mobile_protocol_revision
-        : undefined;
-    const serverVersion =
-      typeof parsed?.server_version === 'string' ? parsed.server_version : undefined;
     return {
       status: 'app_too_old',
-      ...(minRev !== undefined ? { minMobileProtocolRevision: minRev } : {}),
-      ...(serverVersion ? { serverVersion } : {}),
+      ...parseAppTooOld(parsed),
       message:
         typeof parsed?.error_description === 'string'
           ? parsed.error_description

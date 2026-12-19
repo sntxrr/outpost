@@ -2,7 +2,8 @@ import { parseLatestSeq, parseProblemDetails } from '@outpost/api-client';
 import { createParser, type EventSourceMessage } from 'eventsource-parser';
 
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
-import { MOBILE_PROTOCOL_HEADER, type AppTooOldDetails } from './types';
+import type { AppTooOldDetails } from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl, parseAppTooOld } from '../core/http';
 
 export const DEFAULT_SSE_MAX_BUFFER_SIZE = 64 * 1024;
 
@@ -42,10 +43,6 @@ export type SseStreamOutcome =
       readonly error?: unknown;
     };
 
-function normalizeInstanceUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
-}
-
 function buildEventsUrl(baseUrl: string, pillars?: readonly string[]): string {
   const endpoint = `${baseUrl}/api/v1/events`;
   if (!pillars || pillars.length === 0) {
@@ -77,20 +74,6 @@ async function readJsonSafe(response: Response): Promise<unknown> {
   } catch {
     return undefined;
   }
-}
-
-function extractAppTooOldDetails(problem: Record<string, unknown> | undefined): AppTooOldDetails {
-  const minRevRaw = problem?.min_mobile_protocol_revision;
-  const minMobileProtocolRevision =
-    typeof minRevRaw === 'number' && Number.isFinite(minRevRaw) ? minRevRaw : undefined;
-  const serverVersion =
-    typeof problem?.server_version === 'string' && problem.server_version.trim().length > 0
-      ? problem.server_version.trim()
-      : undefined;
-  return {
-    ...(minMobileProtocolRevision !== undefined ? { minMobileProtocolRevision } : {}),
-    ...(serverVersion !== undefined ? { serverVersion } : {}),
-  };
 }
 
 function parseSeqField(value: unknown): bigint | undefined {
@@ -171,7 +154,7 @@ export async function connectMobileSseStream(
     const problem = parseProblemDetails(body);
     return {
       kind: 'app_too_old',
-      ...extractAppTooOldDetails(problem),
+      ...parseAppTooOld(problem),
     };
   }
 
@@ -198,7 +181,7 @@ export async function connectMobileSseStream(
     if (problem?.code === 'app_too_old') {
       return {
         kind: 'app_too_old',
-        ...extractAppTooOldDetails(problem),
+        ...parseAppTooOld(problem),
       };
     }
     return {

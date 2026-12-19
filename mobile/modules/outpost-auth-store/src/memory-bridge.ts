@@ -365,12 +365,9 @@ export function createMemoryAuthStoreBridge(
             typeof parsed?.min_mobile_protocol_revision === 'number'
               ? parsed.min_mobile_protocol_revision
               : undefined;
-          const serverVersion =
-            typeof parsed?.server_version === 'string' ? parsed.server_version : undefined;
           return {
             status: 'app_too_old',
             minMobileProtocolRevision: minRev,
-            serverVersion,
           };
         }
 

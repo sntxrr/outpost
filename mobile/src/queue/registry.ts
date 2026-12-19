@@ -1,5 +1,6 @@
 import { parseProblemDetails, type ProblemDetails } from '@outpost/api-client';
 
+import { parseAppTooOld } from '../core/http';
 import type {
   PendingActionReplayRule,
   PendingChangesRegistry,
@@ -164,22 +165,6 @@ function extractCurrentEtag(problem: ProblemDetails | undefined): string | null 
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
 }
 
-function extractAppTooOldFields(problem: ProblemDetails | undefined): {
-  readonly minMobileProtocolRevision?: number;
-  readonly serverVersion?: string;
-} {
-  const minRev = problem?.min_mobile_protocol_revision;
-  const serverVersion = problem?.server_version;
-  return {
-    ...(typeof minRev === 'number' && Number.isFinite(minRev)
-      ? { minMobileProtocolRevision: minRev }
-      : {}),
-    ...(typeof serverVersion === 'string' && serverVersion.trim().length > 0
-      ? { serverVersion: serverVersion.trim() }
-      : {}),
-  };
-}
-
 function resolveProblemMessage(problem: ProblemDetails | undefined, fallback: string): string {
   if (typeof problem?.detail === 'string' && problem.detail.trim()) {
     return problem.detail.trim();
@@ -212,7 +197,7 @@ export async function classifyHttpReplayResponse(
     return {
       kind: 'app_too_old',
       statusCode: response.status,
-      ...extractAppTooOldFields(problem),
+      ...parseAppTooOld(problem),
     };
   }
 

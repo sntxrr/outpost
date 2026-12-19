@@ -15,6 +15,19 @@ export {
   type ProblemDetails,
   type ProblemFieldError,
 } from './result';
+export {
+  deviceName,
+  formatDeviceKind,
+  formatDeviceLocation,
+  formatDeviceName,
+  formatDevicePlatform,
+  isCurrentDevice,
+  placeName,
+  sortDevices,
+  sortDevicesWithCurrentFirst,
+  type SignedInDevice,
+  type SignedInDevicesPage,
+} from './devices';
 export { IDEMPOTENCY_KEY_HEADER, newIdempotencyKey } from './idempotency';
 export {
   getQuerySeq,

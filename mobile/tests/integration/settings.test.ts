@@ -21,6 +21,11 @@ import {
 } from '../../src/auth/wipe';
 import type {
   AuthCredentialRecord,
+  AuthSessionState,
+  ForegroundAppState,
+  ForegroundLifecycleListener,
+  ForegroundLifecycleSource,
+  RefreshTokenResult,
   RegisterTerminalWipeOptions,
   TerminalWipeCallback,
   TerminalWipeCoordinator,
@@ -28,8 +33,10 @@ import type {
   TerminalWipeStage,
 } from '../../src/core/contracts';
 import {
+  createLiveAppearanceSyncController,
   fetchAppearancePreferences,
   patchAppearancePreferences,
+  type SyncedAppearanceState,
 } from '../../src/screens/settings/appearance-sync';
 import {
   fetchSignedInDevices,
@@ -50,6 +57,12 @@ import {
   createNodeStorageFilesystem,
   createNodeTextFileStore,
 } from '../../src/storage/node-sqlite-adapter';
+import {
+  createMobileSyncEngine,
+  createPreferencesInvalidationRegistry,
+  type SyncAuthSession,
+  type SyncEngineSnapshot,
+} from '../../src/sync';
 import { createTempMobileStorageRoots, startTestOutpostServer } from './harness';
 
 const STAGE_ORDER: Readonly<Record<TerminalWipeStage, number>> = {
@@ -447,6 +460,237 @@ describe('Mobile settings, full wipe, and crash recovery against live TLS Outpos
         desktopSurface: 'hybrid',
         etag: recovered.etag,
       });
+    } finally {
+      queryClient.clear();
+      await server.stop();
+      await device.cleanup();
+    }
+  });
+
+  it('drives a live web-to-phone Appearance update over SSE without foreground resume, guards against self-patch re-entrancy, and protects offline pending picks (L1)', async (t) => {
+    const server = await startTestOutpostServer({ signal: t.signal });
+    const device = await createTempMobileStorageRoots();
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const session = await server.bootstrapMobileSession({
+        email: 'liveappear@example.test',
+        username: 'liveappearuser',
+      });
+      const appearanceStore = createPreFirstPaintAppearanceStore(device.roots, textFiles);
+      const storage = await openMobileStorage({
+        roots: device.roots,
+        scope: { instanceUrl: server.baseUrl, userId: session.userId },
+        driver,
+        filesystem,
+      });
+
+      const appliedAppearances: SyncedAppearanceState[] = [];
+      let waitForAppliedResolve: ((value: SyncedAppearanceState) => void) | null = null;
+      const nextApplied = (predicate: (state: SyncedAppearanceState) => boolean) => {
+        const existing = appliedAppearances.find(predicate);
+        if (existing) {
+          return Promise.resolve(existing);
+        }
+        return new Promise<SyncedAppearanceState>((resolve) => {
+          waitForAppliedResolve = (state) => {
+            if (predicate(state)) {
+              waitForAppliedResolve = null;
+              resolve(state);
+            }
+          };
+        });
+      };
+
+      let preferenceGetCount = 0;
+      const countingFetch: typeof fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+        if (url.endsWith('/api/v1/me/preferences') && method === 'GET') {
+          preferenceGetCount += 1;
+        }
+        return fetch(input, init);
+      };
+
+      const { createOutpostClient } = await import('@outpost/api-client');
+      const mobileApiClient = createOutpostClient({
+        baseUrl: server.baseUrl,
+        auth: {
+          mode: 'bearer',
+          getAccessToken: () => session.accessToken,
+        },
+        fetch: countingFetch,
+      });
+
+      const liveAppearanceSync = createLiveAppearanceSyncController({
+        apiClient: mobileApiClient,
+        queryClient,
+        getAppearanceCacheStore: () => appearanceStore,
+        onApply: (appearance) => {
+          appliedAppearances.push(appearance);
+          waitForAppliedResolve?.(appearance);
+        },
+      });
+
+      let lifecycleState: ForegroundAppState = 'foreground';
+      const lifecycleListeners = new Set<ForegroundLifecycleListener>();
+      const foregroundLifecycle: ForegroundLifecycleSource = {
+        getState: () => lifecycleState,
+        subscribe: (listener) => {
+          lifecycleListeners.add(listener);
+          return () => {
+            lifecycleListeners.delete(listener);
+          };
+        },
+      };
+
+      const authState: AuthSessionState = {
+        status: 'signed_in',
+        instanceUrl: server.baseUrl,
+        familyId: session.familyId,
+        userId: session.userId,
+        protocolStatus: 'compatible',
+        capabilities: ['mobile_pairing'],
+      };
+      const syncAuthSession: SyncAuthSession = {
+        get state() {
+          return authState;
+        },
+        getAccessToken: async () => session.accessToken,
+        refreshSession: async (): Promise<RefreshTokenResult> => ({
+          status: 'ok',
+          accessToken: session.accessToken,
+          accessExpiresAt: new Date(Date.now() + session.expiresIn * 1000).toISOString(),
+        }),
+        signOut: async () => undefined,
+      };
+
+      const engine = createMobileSyncEngine({
+        instanceUrl: server.baseUrl,
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: syncAuthSession,
+        foregroundLifecycle,
+        onRebuildCache: () => storage.rebuildCache(),
+        invalidationRegistry: createPreferencesInvalidationRegistry((change) => {
+          void liveAppearanceSync.sync({ syncChange: change });
+        }),
+      });
+
+      const waitForEngine = (predicate: (snapshot: SyncEngineSnapshot) => boolean) => {
+        const cur = engine.getSnapshot();
+        if (predicate(cur)) {
+          return Promise.resolve(cur);
+        }
+        return new Promise<SyncEngineSnapshot>((resolve) => {
+          const unsub = engine.subscribe((snap) => {
+            if (predicate(snap)) {
+              unsub();
+              resolve(snap);
+            }
+          });
+        });
+      };
+
+      try {
+        // Initial appearance sync + open live foreground SSE stream.
+        await liveAppearanceSync.sync();
+        engine.start();
+        const connected = await waitForEngine((s) => s.sseState === 'connected');
+        const cursorBeforeWebPatch = BigInt(connected.cursor ?? '0');
+
+        // 1. Web user updates Appearance via PATCH /api/v1/me/preferences.
+        //    Open phone stays in foreground (no resume transition) and updates live via SSE!
+        const webUpdatePromise = nextApplied(
+          (a) => a.paletteId === 'tokyo-night' && a.mode === 'dark' && a.desktopSurface === 'inset',
+        );
+        const webPatchResp = await fetch(`${server.baseUrl}/api/v1/me/preferences`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: session.sessionCookie,
+            Origin: server.baseUrl,
+          },
+          body: JSON.stringify({ theme: 'tokyo-night', mode: 'dark', surface: 'inset' }),
+        });
+        assert.equal(webPatchResp.status, 200);
+
+        const appliedFromWeb = await webUpdatePromise;
+        assert.equal(appliedFromWeb.paletteId, 'tokyo-night');
+        assert.equal(appliedFromWeb.mode, 'dark');
+        assert.equal(appliedFromWeb.desktopSurface, 'inset');
+        assert.deepEqual(await appearanceStore.read(), {
+          paletteId: 'tokyo-night',
+          mode: 'dark',
+          desktopSurface: 'inset',
+          etag: appliedFromWeb.etag,
+        });
+
+        const afterWebSnap = await waitForEngine(
+          (s) => s.cursor !== null && BigInt(s.cursor) > cursorBeforeWebPatch,
+        );
+        const cursorAfterWebPatch = BigInt(afterWebSnap.cursor!);
+
+        // 2. Mobile itself patches Appearance -> SSE echoes item.changed back to this device,
+        //    and the re-entrancy guard MUST NOT issue a redundant GET /api/v1/me/preferences!
+        const getsBeforeSelfPatch = preferenceGetCount;
+        const selfPatch = await patchAppearancePreferences(mobileApiClient, {
+          patch: { paletteId: 'evergreen', mode: 'light' },
+          ifMatch: appliedFromWeb.etag,
+          queryClient,
+          appearanceCacheStore: appearanceStore,
+        });
+        assert.equal(selfPatch.status, 'ok');
+
+        const afterSelfEcho = await waitForEngine(
+          (s) => s.cursor !== null && BigInt(s.cursor) > cursorAfterWebPatch,
+        );
+        const cursorAfterSelfPatch = BigInt(afterSelfEcho.cursor!);
+        assert.equal(preferenceGetCount, getsBeforeSelfPatch);
+
+        // 3. Offline pending local pick protection: if mobile has `pendingSync: true` in its
+        //    local appearance store when a web-side preferences event arrives, mobile reconciles
+        //    its pending pick onto the server instead of clobbering it with the web palette.
+        await appearanceStore.write({
+          paletteId: 'nordic',
+          mode: 'dark',
+          desktopSurface: 'inset',
+          etag: selfPatch.etag,
+          pendingSync: true,
+        });
+
+        const pendingReconciledPromise = nextApplied(
+          (a) => a.paletteId === 'nordic' && a.mode === 'dark' && a.desktopSurface === 'hybrid',
+        );
+        const concurrentWebResp = await fetch(`${server.baseUrl}/api/v1/me/preferences`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: session.sessionCookie,
+            Origin: server.baseUrl,
+          },
+          body: JSON.stringify({ theme: 'cobalt', surface: 'hybrid' }),
+        });
+        assert.equal(concurrentWebResp.status, 200);
+
+        const reconciled = await pendingReconciledPromise;
+        assert.equal(reconciled.paletteId, 'nordic');
+        assert.equal(reconciled.mode, 'dark');
+        assert.equal(reconciled.desktopSurface, 'hybrid');
+        const storedAfterReconcile = await appearanceStore.read();
+        assert.equal(storedAfterReconcile?.paletteId, 'nordic');
+        assert.equal(storedAfterReconcile?.pendingSync, undefined);
+        await waitForEngine((s) => s.cursor !== null && BigInt(s.cursor) > cursorAfterSelfPatch);
+
+        // Keep linter happy with lifecycleState reference.
+        assert.equal(lifecycleState, 'foreground');
+      } finally {
+        engine.stop();
+        await storage.close();
+      }
     } finally {
       queryClient.clear();
       await server.stop();

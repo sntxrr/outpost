@@ -615,7 +615,6 @@ describe('PendingChangesEngine', () => {
           JSON.stringify({
             code: 'app_too_old',
             min_mobile_protocol_revision: 4,
-            server_version: '2.0.0',
           }),
           { status: 426, headers: { 'Content-Type': 'application/problem+json' } },
         );
@@ -702,7 +701,7 @@ describe('PendingChangesEngine', () => {
       expect(after426.items[0]?.id).toBe('chg_net');
       expect(after426.items[0]?.status).toBe('pending');
       expect(appTooOldEvents).toEqual([
-        { minMobileProtocolRevision: 4, serverVersion: '2.0.0' },
+        { minMobileProtocolRevision: 4 },
       ]);
       expect(wipeEvents).toEqual([]);
     } finally {

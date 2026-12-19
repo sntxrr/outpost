@@ -44,6 +44,8 @@ export interface AppShellProps {
   readonly onNavigate: (route: ShellRouteId) => void;
   /** Optional override for the shared Instance-reachability offline-indicator slot. */
   readonly offlineIndicator?: React.ReactNode;
+  /** Optional top chrome banner (e.g. `SignedInCompatibilityBanner`) rendered directly below `ShellHeader`. */
+  readonly topBanner?: React.ReactNode;
   readonly children: React.ReactNode;
 }
 
@@ -57,6 +59,7 @@ export function AppShell({
   activeRoute,
   onNavigate,
   offlineIndicator,
+  topBanner,
   children,
 }: AppShellProps) {
   const layout = useResponsiveLayout();
@@ -148,6 +151,7 @@ export function AppShell({
   );
 
   const isSidewaysPhone = layout.navigationMode === 'sideways-strip';
+  const hasTopBanner = Boolean(resolvedOfflineIndicator || topBanner);
 
   const contentColumn = (
     <View style={styles.mainColumn}>
@@ -157,11 +161,16 @@ export function AppShell({
         workbenchOpen={workbenchOpen}
         onSelectSettings={handleSelectSettings}
         onToggleWorkbench={toggleWorkbench}
-        hasOfflineIndicator={Boolean(resolvedOfflineIndicator)}
+        hasTopBanner={hasTopBanner}
       />
       {resolvedOfflineIndicator ? (
-        <View testID="shell-offline-indicator-slot" style={styles.offlineIndicatorSlot}>
+        <View testID="shell-offline-indicator-slot" style={styles.topBannerSlot}>
           {resolvedOfflineIndicator}
+        </View>
+      ) : null}
+      {topBanner ? (
+        <View testID="shell-top-banner-slot" style={styles.topBannerSlot}>
+          {topBanner}
         </View>
       ) : null}
       <View style={styles.workspaceRow}>
@@ -271,7 +280,7 @@ const styles = StyleSheet.create({
     minHeight: 0,
     flexDirection: 'column',
   },
-  offlineIndicatorSlot: {
+  topBannerSlot: {
     flexShrink: 0,
   },
   workspaceRow: {

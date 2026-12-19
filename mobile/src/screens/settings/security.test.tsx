@@ -186,12 +186,12 @@ describe('Settings -> SecurityScreen & security-service', () => {
     await fireEvent.press(screen.getByTestId('security-open-web-settings'));
     expect(openedUrls).toEqual(['https://outpost.example.test/settings/security']);
 
-    // Local sign-out requires confirmation and warns about unsent Pending Changes (M4).
+    // Local sign-out requires confirmation and warns about Pending Changes waiting to send (M4).
     await fireEvent.press(screen.getByTestId('security-sign-out-button'));
     expect(signOutMock).not.toHaveBeenCalled();
     expect(screen.getByTestId('security-sign-out-confirm-card')).toBeTruthy();
     expect(screen.getByTestId('security-sign-out-pending-warning').props.children).toContain(
-      '2 unsent changes',
+      '2 changes waiting to send',
     );
 
     // Cancel aborts safely.

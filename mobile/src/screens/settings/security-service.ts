@@ -1,133 +1,18 @@
-import type { OutpostApiClient, components } from '@outpost/api-client';
+import type { OutpostApiClient, SignedInDevice } from '@outpost/api-client';
 
-export type SignedInDevice = components['schemas']['DeviceResponse'];
-export type SignedInDevicesPage = components['schemas']['PageDeviceResponse'];
-
-const BROWSERS: readonly (readonly [RegExp, string])[] = [
-  [/\bEdg(e|A|iOS)?\//u, 'Edge'],
-  [/\b(OPR|Opera)\//u, 'Opera'],
-  [/\bVivaldi\//u, 'Vivaldi'],
-  [/\bSamsungBrowser\//u, 'Samsung Internet'],
-  [/\b(Firefox|FxiOS)\//u, 'Firefox'],
-  [/\b(HeadlessChrome|Chrome|Chromium|CriOS)\//u, 'Chrome'],
-  [/\bVersion\/[\d.]+.*Safari\//u, 'Safari'],
-];
-
-const SYSTEMS: readonly (readonly [RegExp, string])[] = [
-  [/\biPhone\b/u, 'iPhone'],
-  [/\biPad\b/u, 'iPad'],
-  [/\bAndroid\b/u, 'Android'],
-  [/\bCrOS\b/u, 'ChromeOS'],
-  [/\bWindows\b/u, 'Windows'],
-  [/\bMac OS X\b|\bMacintosh\b/u, 'Mac'],
-  [/\bLinux\b/u, 'Linux'],
-];
-
-const LOOPBACK_HOSTS = new Set(['::1', '127.0.0.1', '::ffff:127.0.0.1', 'localhost']);
-
-function parseBrowserUserAgent(userAgent: string | undefined): string {
-  const agent = userAgent?.trim() ?? '';
-  if (!agent) {
-    return 'Unknown device';
-  }
-  const browser = BROWSERS.find(([pattern]) => pattern.test(agent))?.[1];
-  const system = SYSTEMS.find(([pattern]) => pattern.test(agent))?.[1];
-  const app = agent.startsWith('Mozilla/') ? undefined : agent.split(/[\s/]/u)[0];
-  if (app) {
-    return system ? `${app} on ${system}` : app;
-  }
-  if (browser && system) {
-    return `${browser} on ${system}`;
-  }
-  return browser ?? system ?? 'Unknown device';
-}
-
-function isPrivateAddress(address: string): boolean {
-  const v4 = address.replace(/^::ffff:/u, '');
-  if (/^(10\.|192\.168\.|169\.254\.)/u.test(v4)) {
-    return true;
-  }
-  const second = /^172\.(\d+)\./u.exec(v4)?.[1];
-  if (second && Number(second) >= 16 && Number(second) <= 31) {
-    return true;
-  }
-  return /^f[cd][0-9a-f]{2}:/iu.test(address) || /^fe80:/iu.test(address);
-}
-
-/**
- * Plain human-readable location label: "Local network" for private IPs, empty
- * for loopback addresses, otherwise the public IP.
- */
-export function formatDeviceLocation(address: string | undefined): string {
-  const trimmed = address?.trim() ?? '';
-  if (!trimmed || LOOPBACK_HOSTS.has(trimmed) || trimmed.startsWith('127.')) {
-    return '';
-  }
-  return isPrivateAddress(trimmed) ? 'Local network' : trimmed;
-}
-
-export function formatDevicePlatform(platform: string | undefined): string {
-  const trimmed = platform?.trim() ?? '';
-  if (!trimmed) {
-    return '';
-  }
-  switch (trimmed.toLowerCase()) {
-    case 'ios':
-      return 'iOS';
-    case 'ipados':
-      return 'iPadOS';
-    case 'android':
-      return 'Android';
-    default:
-      return trimmed;
-  }
-}
-
-export function formatDeviceKind(kind: SignedInDevice['kind']): string {
-  return kind === 'mobile' ? 'Mobile app' : 'Browser';
-}
-
-export function formatDeviceName(
-  device: Pick<SignedInDevice, 'kind' | 'name' | 'platform'>,
-): string {
-  if (device.kind === 'browser') {
-    return parseBrowserUserAgent(device.name);
-  }
-  const cleanName = device.name.trim();
-  if (cleanName) {
-    return cleanName;
-  }
-  const platform = formatDevicePlatform(device.platform);
-  return platform ? `Outpost for ${platform}` : 'Outpost Mobile';
-}
-
-/**
- * Determines whether a device entry represents this mobile device by matching
- * the signed-in token family's `family_id` (or server-flagged `is_current`).
- */
-export function isCurrentDevice(
-  device: Pick<SignedInDevice, 'id' | 'is_current'>,
-  currentFamilyId: string | null | undefined,
-): boolean {
-  const normalizedFamilyId = currentFamilyId?.trim();
-  if (normalizedFamilyId && device.id === normalizedFamilyId) {
-    return true;
-  }
-  return device.is_current === true;
-}
-
-/**
- * Places this device first while preserving server ordering for all other devices.
- */
-export function sortDevicesWithCurrentFirst<T extends Pick<SignedInDevice, 'id' | 'is_current'>>(
-  devices: readonly T[],
-  currentFamilyId: string | null | undefined,
-): T[] {
-  return [...devices].sort(
-    (a, b) =>
-      Number(isCurrentDevice(b, currentFamilyId)) - Number(isCurrentDevice(a, currentFamilyId)),
-  );
-}
+export {
+  deviceName,
+  formatDeviceKind,
+  formatDeviceLocation,
+  formatDeviceName,
+  formatDevicePlatform,
+  isCurrentDevice,
+  placeName,
+  sortDevices,
+  sortDevicesWithCurrentFirst,
+  type SignedInDevice,
+  type SignedInDevicesPage,
+} from '@outpost/api-client';
 
 /**
  * Builds the canonical HTTPS URL for the Instance's web Security settings page

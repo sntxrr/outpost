@@ -369,7 +369,7 @@ export function SecurityScreen({
                       testID="security-sign-out-pending-warning"
                       style={[typography.secondary, { color: colors.statusWarn }]}
                     >
-                      {`You have ${pendingChangesCount} unsent ${pendingChangesCount === 1 ? 'change' : 'changes'} waiting to send. Signing out will permanently delete them along with all local databases and cached files on this device.`}
+                      {`You have ${pendingChangesCount} ${pendingChangesCount === 1 ? 'change' : 'changes'} waiting to send. Signing out will permanently delete ${pendingChangesCount === 1 ? 'it' : 'them'} along with all local databases and cached files on this device.`}
                     </Text>
                   ) : (
                     <Text style={[typography.secondary, { color: colors.textSecondary }]}>

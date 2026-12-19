@@ -9,7 +9,7 @@ export type SyncPillarInvalidator = (
 
 export type SyncPillarInvalidationRegistry = Readonly<Record<string, SyncPillarInvalidator>>;
 
-function defaultQueryKeysForChange(change: SyncChangeItem): readonly QueryKey[] {
+export function defaultQueryKeysForChange(change: SyncChangeItem): readonly QueryKey[] {
   const pillar = change.pillar.trim().toLowerCase();
   switch (pillar) {
     case 'mail':
@@ -36,6 +36,50 @@ function defaultQueryKeysForChange(change: SyncChangeItem): readonly QueryKey[] 
     default:
       return pillar ? [[pillar]] : [];
   }
+}
+
+/**
+ * Returns true when a Workspace delta change invalidates `['me', 'preferences']`.
+ */
+export function isPreferencesSyncChange(change: SyncChangeItem): boolean {
+  return (
+    change.pillar.trim().toLowerCase() === 'settings' &&
+    change.resource_type === 'preferences'
+  );
+}
+
+/**
+ * Invalidates the default TanStack Query keys for a single delta change without
+ * awaiting active refetch completion, returning the invalidated keys.
+ */
+export function invalidateDefaultQueriesForChange(
+  queryClient: QueryClient,
+  change: SyncChangeItem,
+): readonly QueryKey[] {
+  const keys = defaultQueryKeysForChange(change);
+  for (const queryKey of keys) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+  return keys;
+}
+
+/**
+ * Builds a `SyncPillarInvalidationRegistry` that keeps all default `settings`
+ * invalidations intact and invokes `onPreferencesChanged` whenever a sync change
+ * invalidates `['me', 'preferences']` (from either SSE `item.changed` or delta
+ * catch-up).
+ */
+export function createPreferencesInvalidationRegistry(
+  onPreferencesChanged: (change: SyncChangeItem) => void | Promise<void>,
+): SyncPillarInvalidationRegistry {
+  return {
+    settings: (queryClient, change) => {
+      invalidateDefaultQueriesForChange(queryClient, change);
+      if (isPreferencesSyncChange(change)) {
+        void onPreferencesChanged(change);
+      }
+    },
+  };
 }
 
 /**

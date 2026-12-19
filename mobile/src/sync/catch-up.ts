@@ -2,7 +2,8 @@ import { parseLatestSeq, parseProblemDetails } from '@outpost/api-client';
 import type { QueryClient } from '@tanstack/react-query';
 
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
-import type { TerminalWipeEvent, TerminalWipeReason } from '../core/contracts';
+import type { AppTooOldDetails, TerminalWipeEvent, TerminalWipeReason } from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl, parseAppTooOld } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import {
   invalidateAllSyncQueries,
@@ -13,12 +14,7 @@ import {
   classifyReachabilityFailure,
   type InstanceReachabilityTracker,
 } from './reachability';
-import {
-  MOBILE_PROTOCOL_HEADER,
-  type AppTooOldDetails,
-  type SyncAuthSession,
-  type SyncChangeItem,
-} from './types';
+import type { SyncAuthSession, SyncChangeItem } from './types';
 
 export const DEFAULT_CATCH_UP_PAGE_LIMIT = 200;
 export const DEFAULT_CATCH_UP_MAX_PAGES = 50;
@@ -63,11 +59,9 @@ export type DeltaCatchUpResult =
       readonly prunedBeforeSeq?: string;
       readonly latestSeq?: string;
     }
-  | {
+  | ({
       readonly status: 'app_too_old';
-      readonly minMobileProtocolRevision?: number;
-      readonly serverVersion?: string;
-    }
+    } & AppTooOldDetails)
   | {
       readonly status: 'terminal_rejected';
       readonly reason: TerminalWipeReason;
@@ -86,10 +80,6 @@ interface RawSyncChangesPayload {
   readonly items?: SyncChangeItem[] | null;
   readonly latest_seq?: number | string;
   readonly has_more?: boolean;
-}
-
-function normalizeInstanceUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
 }
 
 function clampPageLimit(raw: number | undefined): number {
@@ -122,20 +112,6 @@ async function readJsonSafe(response: Response): Promise<unknown> {
   } catch {
     return undefined;
   }
-}
-
-function extractAppTooOldDetails(problem: Record<string, unknown> | undefined): AppTooOldDetails {
-  const minRevRaw = problem?.min_mobile_protocol_revision;
-  const minMobileProtocolRevision =
-    typeof minRevRaw === 'number' && Number.isFinite(minRevRaw) ? minRevRaw : undefined;
-  const serverVersion =
-    typeof problem?.server_version === 'string' && problem.server_version.trim().length > 0
-      ? problem.server_version.trim()
-      : undefined;
-  return {
-    ...(minMobileProtocolRevision !== undefined ? { minMobileProtocolRevision } : {}),
-    ...(serverVersion !== undefined ? { serverVersion } : {}),
-  };
 }
 
 function buildTerminalWipeEvent(
@@ -324,7 +300,7 @@ export async function runDeltaCatchUp(
       if (response.status === 426) {
         const body = await readJsonSafe(response);
         const problem = parseProblemDetails(body);
-        const details = extractAppTooOldDetails(problem);
+        const details = parseAppTooOld(problem);
         onAppTooOld?.(details);
         return {
           status: 'app_too_old',
@@ -403,7 +379,7 @@ export async function runDeltaCatchUp(
       const body = await readJsonSafe(response);
       const problem = parseProblemDetails(body);
       if (problem?.code === 'app_too_old') {
-        const details = extractAppTooOldDetails(problem);
+        const details = parseAppTooOld(problem);
         onAppTooOld?.(details);
         return {
           status: 'app_too_old',

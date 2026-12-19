@@ -18,6 +18,7 @@ import {
 } from '../auth';
 import { AppShell } from '../navigation';
 import { SignedInCompatibilityBanner } from '../screens/auth';
+import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
 import { openMobileStorage } from '../storage';
 import {
   createNodeSqliteDriver,
@@ -993,6 +994,271 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       );
       expect(screen.queryByTestId('h2-should-not-mount')).toBeNull();
 
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('updates Appearance live on SSE item.changed for preferences without background/foreground resume and guards against self-patch re-entrancy (L1)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-l1-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('foreground');
+      const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
+
+      let serverPrefs = {
+        theme: 'graphite',
+        mode: 'light',
+        surface: 'inset',
+        etag: '"pref-seq-1"',
+      };
+      let serverSeq = 1;
+      let preferenceGetCalls = 0;
+
+      const encoder = new TextEncoder();
+      const sseHandle: { controller: ReadableStreamDefaultController<Uint8Array> | null } = {
+        controller: null,
+      };
+      let resolveSseConnected!: () => void;
+      const sseConnectedPromise = new Promise<void>((resolve) => {
+        resolveSseConnected = resolve;
+      });
+
+      const emitSseEvent = (eventName: string, data: Record<string, unknown>, id?: string) => {
+        const lines: string[] = [];
+        if (id) {
+          lines.push(`id: ${id}`);
+        }
+        lines.push(`event: ${eventName}`);
+        lines.push(`data: ${JSON.stringify(data)}`);
+        sseHandle.controller?.enqueue(encoder.encode(`${lines.join('\n')}\n\n`));
+      };
+
+      const mockFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const method =
+          init?.method ?? (input instanceof Request ? input.method : 'GET');
+
+        if (url.endsWith('/api/v1/me')) {
+          return new Response(
+            JSON.stringify({
+              id: 'usr_l1',
+              email: 'maya@example.test',
+              username: 'maya',
+              display_name: 'Maya Lin',
+              is_admin: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              mobile_protocol_revision: 1,
+              min_mobile_protocol_revision: 1,
+              warn_mobile_protocol_revision: 1,
+              server_version: '1.1.0',
+              capabilities: ['mobile_pairing'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me/capabilities')) {
+          return new Response(JSON.stringify({ capabilities: ['mobile_pairing'] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/v1/sync/changes')) {
+          return new Response(
+            JSON.stringify({ items: [], latest_seq: serverSeq, has_more: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/events')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              sseHandle.controller = controller;
+              resolveSseConnected();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'X-Outpost-Latest-Seq': String(serverSeq),
+            },
+          });
+        }
+        if (url.endsWith('/api/v1/me/preferences') && method === 'GET') {
+          preferenceGetCalls += 1;
+          return new Response(JSON.stringify(serverPrefs), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              ETag: serverPrefs.etag,
+              'X-Outpost-Latest-Seq': String(serverSeq),
+            },
+          });
+        }
+        if (url.endsWith('/api/v1/me/preferences') && method === 'PATCH') {
+          const rawBody =
+            typeof init?.body === 'string'
+              ? init.body
+              : input instanceof Request
+                ? await input.clone().text()
+                : '{}';
+          const patch = JSON.parse(rawBody) as Partial<typeof serverPrefs>;
+          serverSeq += 1;
+          serverPrefs = {
+            ...serverPrefs,
+            ...(patch.theme ? { theme: patch.theme } : {}),
+            ...(patch.mode ? { mode: patch.mode } : {}),
+            ...(patch.surface ? { surface: patch.surface } : {}),
+            etag: `"pref-seq-${serverSeq}"`,
+          };
+          return new Response(JSON.stringify(serverPrefs), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              ETag: serverPrefs.etag,
+              'X-Outpost-Latest-Seq': String(serverSeq),
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      let capturedApiClient: ReturnType<typeof useOutpostApiClient> = null;
+      let capturedSyncEngine: NonNullable<ReturnType<typeof useOptionalMobileRuntime>>['syncEngine'] =
+        null;
+
+      function L1Probe() {
+        const { paletteId, mode, surface } = useTheme();
+        capturedApiClient = useOutpostApiClient();
+        capturedSyncEngine = useOptionalMobileRuntime()?.syncEngine ?? null;
+        return <Text testID="l1-theme">{`${paletteId}|${mode}|${surface}`}</Text>;
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: mockFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <L1Probe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await sseConnectedPromise;
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('l1-theme').props.children).toBe('graphite|light|inset');
+          expect(capturedSyncEngine?.getSnapshot().sseState).toBe('connected');
+        },
+        { timeout: 5000 },
+      );
+
+      // 1. Web saves a new Appearance preference -> server emits SSE item.changed.
+      //    Open phone updates live without background/foreground resume!
+      serverSeq = 2;
+      serverPrefs = {
+        theme: 'tokyo-night',
+        mode: 'dark',
+        surface: 'hybrid',
+        etag: '"pref-seq-2"',
+      };
+      await act(async () => {
+        emitSseEvent(
+          'item.changed',
+          {
+            seq: 2,
+            pillar: 'settings',
+            resource_type: 'preferences',
+            resource_id: 'usr_l1',
+            op: 'upsert',
+            etag: serverPrefs.etag,
+          },
+          '2',
+        );
+      });
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('l1-theme').props.children).toBe('tokyo-night|dark|hybrid');
+        },
+        { timeout: 5000 },
+      );
+      expect(await appearanceStore.read()).toEqual({
+        paletteId: 'tokyo-night',
+        mode: 'dark',
+        desktopSurface: 'hybrid',
+        etag: '"pref-seq-2"',
+      });
+
+      // 2. Mobile itself patches preferences (seq 3) and then receives its own SSE echo.
+      //    Re-entrancy guard MUST skip a redundant GET /api/v1/me/preferences!
+      const getsBeforeMobilePatch = preferenceGetCalls;
+      expect(capturedApiClient).not.toBeNull();
+      const patched = await patchAppearancePreferences(capturedApiClient!, {
+        patch: { paletteId: 'evergreen', mode: 'light' },
+        ifMatch: '"pref-seq-2"',
+        queryClient,
+        appearanceCacheStore: appearanceStore,
+      });
+      expect(patched.status).toBe('ok');
+
+      await act(async () => {
+        emitSseEvent(
+          'item.changed',
+          {
+            seq: 3,
+            pillar: 'settings',
+            resource_type: 'preferences',
+            resource_id: 'usr_l1',
+            op: 'upsert',
+            etag: '"pref-seq-3"',
+          },
+          '3',
+        );
+      });
+
+      await waitFor(
+        () => {
+          expect(capturedSyncEngine?.getSnapshot().cursor).toBe('3');
+        },
+        { timeout: 5000 },
+      );
+      expect(preferenceGetCalls).toBe(getsBeforeMobilePatch);
+
+      sseHandle.controller?.close();
       await view.unmount();
     } finally {
       queryClient.clear();

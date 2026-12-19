@@ -387,7 +387,6 @@ describe('runDeltaCatchUp', () => {
             {
               code: 'app_too_old',
               min_mobile_protocol_revision: 3,
-              server_version: '2.0.0',
             },
             426,
           ),
@@ -399,11 +398,9 @@ describe('runDeltaCatchUp', () => {
       expect(result).toEqual({
         status: 'app_too_old',
         minMobileProtocolRevision: 3,
-        serverVersion: '2.0.0',
       });
       expect(onAppTooOld).toHaveBeenCalledWith({
         minMobileProtocolRevision: 3,
-        serverVersion: '2.0.0',
       });
       expect(onTerminalAuthRejection).not.toHaveBeenCalled();
       expect(reachability.getState().status).toBe('online');

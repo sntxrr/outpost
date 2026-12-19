@@ -1,4 +1,5 @@
 import type {
+  AppTooOldDetails,
   RefreshTokenResult,
   TerminalWipeCallback,
   TerminalWipeCoordinator,
@@ -9,7 +10,7 @@ import type { OutpostAuthStore } from './store';
 
 export type AuthResponseOrigin = 'api' | 'refresh' | 'sse';
 
-export interface AuthResponseSignal {
+export interface AuthResponseSignal extends AppTooOldDetails {
   /**
    * Where this response originated. OAuth token-endpoint errors such as
    * `invalid_grant` / `invalid_client` / `invalid_scope` / `unauthorized_client`
@@ -19,8 +20,6 @@ export interface AuthResponseSignal {
   readonly origin?: AuthResponseOrigin;
   readonly status?: number;
   readonly errorCode?: string;
-  readonly minMobileProtocolRevision?: number;
-  readonly serverVersion?: string;
   readonly isNetworkError?: boolean;
   readonly isTemporarilyUnavailable?: boolean;
   readonly isUnreadableCredentials?: boolean;
@@ -65,12 +64,10 @@ export type AuthFailureHandlingOutcome =
       readonly error?: unknown;
       readonly wiped: false;
     }
-  | {
+  | ({
       readonly action: 'app_too_old';
-      readonly minMobileProtocolRevision?: number;
-      readonly serverVersion?: string;
       readonly wiped: false;
-    }
+    } & AppTooOldDetails)
   | {
       readonly action: 'wiped';
       readonly reason: TerminalWipeReason;
