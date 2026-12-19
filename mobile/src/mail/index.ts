@@ -40,3 +40,4 @@ export {
   ZOOM_RESET_THRESHOLD,
   type MailHtmlReaderProps,
 } from './MailHtmlReader';
+export * from './composer-engine';

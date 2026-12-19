@@ -1,4 +1,4 @@
-import { Stack } from 'expo-router';
+import { Stack, usePathname } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
@@ -8,12 +8,14 @@ import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate, RootProviders, useOptionalMobileRuntime } from '../src/core';
+import { Gate2ComposerHarness } from '../src/mail/composer-engine';
 import { useOutpostFonts, useTheme } from '../src/theme';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
 function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
   const { theme } = useTheme();
+  const pathname = usePathname();
   const mobileRuntime = useOptionalMobileRuntime();
   const runtimeReady = mobileRuntime ? mobileRuntime.ready : true;
 
@@ -27,21 +29,36 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
     return null;
   }
 
+  // Dev-only Gate 2 composer verification harness bypasses AuthGate so
+  // simulator/emulator checks can run without a signed-in Instance.
+  if (__DEV__ && process.env.EXPO_PUBLIC_GATE2_HARNESS === '1') {
+    return (
+      <>
+        <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
+        <Gate2ComposerHarness autoVerify />
+      </>
+    );
+  }
+  const isDevGate2Harness = __DEV__ && pathname === '/dev-composer-gate2';
+
+  const stack = (
+    <Stack
+      screenOptions={{
+        headerShown: false,
+        contentStyle: { backgroundColor: theme.colors.bgChrome },
+      }}
+    >
+      <Stack.Screen name="index" />
+      <Stack.Screen name="(tabs)" />
+      <Stack.Screen name="sign-in" />
+      <Stack.Screen name="dev-composer-gate2" />
+    </Stack>
+  );
+
   return (
     <>
       <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
-      <AuthGate>
-        <Stack
-          screenOptions={{
-            headerShown: false,
-            contentStyle: { backgroundColor: theme.colors.bgChrome },
-          }}
-        >
-          <Stack.Screen name="index" />
-          <Stack.Screen name="(tabs)" />
-          <Stack.Screen name="sign-in" />
-        </Stack>
-      </AuthGate>
+      {isDevGate2Harness ? stack : <AuthGate>{stack}</AuthGate>}
     </>
   );
 }
