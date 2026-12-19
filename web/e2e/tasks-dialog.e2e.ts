@@ -501,7 +501,7 @@ test('Right-click context menu on Cards (single & multi-selection) and shared Ta
 
   // Move to -> To Do via context submenu.
   await menu.getByRole('menuitem', { name: 'Move to' }).hover();
-  const moveSubmenu = page.getByRole('menu', { name: 'Move to column' });
+  const moveSubmenu = page.getByRole('menu', { name: 'Move to stage' });
   await expect(moveSubmenu).toBeVisible();
   await moveSubmenu.getByRole('menuitem', { name: 'To Do' }).click();
   await expect(page.getByTestId('tasks-column-to-do').getByTestId('task-card-T-01')).toBeVisible();

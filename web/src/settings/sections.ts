@@ -56,7 +56,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
       { id: 'calendar-contacts', label: 'Calendar & Contacts', title: 'Calendar & contacts accounts', icon: CalendarSync,
         to: '/settings/calendar-contacts', keywords: ['sync', 'dav', 'caldav', 'carddav', 'google', 'icloud'] },
       { id: 'tasks', label: 'Tasks', icon: SquareCheckBig, to: '/settings/tasks',
-        keywords: ['auto-archive', 'archive', 'reminders', 'board', 'columns', 'preferences'] },
+        keywords: ['auto-archive', 'archive', 'reminders', 'board', 'stages', 'preferences'] },
       { id: 'notes', label: 'Notes', icon: NotebookPen, to: '/settings/notes', keywords: ['note folders', 'attachments', 'editor width'] },
     ],
   },

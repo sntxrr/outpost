@@ -653,7 +653,7 @@ export function WorkbenchTasksFilterPopover({
 
       {filter.scope === 'columns' && activeColumns.length > 0 && (
         <fieldset className="workbench-filter-group" data-testid="workbench-filter-columns">
-          <legend className="workbench-filter-legend">Columns</legend>
+          <legend className="workbench-filter-legend">Stages</legend>
           <div className="workbench-filter-columns">
             {activeColumns.map((col) => {
               const checked = selectedColumnSet.has(col.id);

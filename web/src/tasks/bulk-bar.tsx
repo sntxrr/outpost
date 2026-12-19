@@ -58,7 +58,7 @@ export function TasksBulkBar({
           side="bottom"
           align="start"
           sideOffset={4}
-          label="Move selected tasks to column"
+          label="Move selected tasks to stage"
           trigger={
             <MenuTrigger
               className="secondary-button tasks-bulk-btn"

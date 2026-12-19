@@ -507,7 +507,7 @@ export function WorkbenchTasksPanel({
           <span>{scopeSummary}</span>
           {showColumnSubsetMeta && (
             <span className="workbench-tasks-scope-meta">
-              {selectedColumns.length} of {activeColumns.length} columns
+              {selectedColumns.length} of {activeColumns.length} stages
             </span>
           )}
         </div>
@@ -604,7 +604,7 @@ export function WorkbenchTasksPanel({
               ))}
               {!isLoading && columnGroups.length === 0 && (
                 <p className="workbench-task-empty" data-testid="workbench-task-empty">
-                  No active columns available.
+                  No active stages available.
                 </p>
               )}
             </>

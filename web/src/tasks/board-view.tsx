@@ -254,8 +254,8 @@ export function Board({
             autoFocus
             maxLength={120}
             disabled={creatingColumn}
-            placeholder="Column name…"
-            aria-label="New column name"
+            placeholder="Stage name…"
+            aria-label="New stage name"
             data-testid="tasks-add-column-input"
             value={newColumnName}
             onChange={(event) => setNewColumnName(event.target.value)}
@@ -296,7 +296,7 @@ export function Board({
           data-testid="tasks-add-column"
           onClick={() => setAddingColumn(true)}
         >
-          <Plus size={14} aria-hidden="true" /> Column
+          <Plus size={14} aria-hidden="true" /> Stage
         </button>
       )}
     </div>

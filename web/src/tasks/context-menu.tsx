@@ -321,7 +321,7 @@ export function TaskActionMenuContent({
           </MenuItem>
         ) : (
           <DesktopSubmenu
-            label="Move to column"
+            label="Move to stage"
             portalContainer={portalTarget}
             trigger={
               <BaseMenu.SubmenuTrigger className="menu-item tasks-submenu-trigger" disabled={overBulkLimit}>

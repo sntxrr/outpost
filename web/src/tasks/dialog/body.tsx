@@ -275,9 +275,9 @@ export function TaskDialogBody({
         </div>
 
         <aside className="task-dialog-fields" data-testid="task-dialog-fields">
-          <Field label="Column">
+          <Field label="Stage">
             <select
-              aria-label="Column"
+              aria-label="Stage"
               data-testid="task-dialog-column"
               value={task.column_id}
               disabled={Boolean(task.parent_id) || actions.movingTask || autosave.conflict}

@@ -630,7 +630,7 @@ test('Workbench Tasks filter popover: Column multi-select, Today/Upcoming scopes
   const popover = page.getByTestId('workbench-tasks-filter-popover');
   await expect(popover).toBeVisible();
   await expect(popover.getByTestId('workbench-filter-scope-columns')).toHaveText('All');
-  await expect(popover.locator('[data-testid="workbench-filter-columns"] legend')).toHaveText('Columns');
+  await expect(popover.locator('[data-testid="workbench-filter-columns"] legend')).toHaveText('Stages');
   await expect(popover.getByTestId('workbench-tasks-filter-reset')).toBeDisabled();
 
   // Uncheck In Progress and select #work + #home OR pills.
@@ -640,7 +640,7 @@ test('Workbench Tasks filter popover: Column multi-select, Today/Upcoming scopes
   await popover.getByTestId('workbench-filter-col-in-progress').uncheck();
   await prefSave1;
   await expect(page.getByTestId('workbench-section-in-progress')).toHaveCount(0);
-  await expect(page.locator('.workbench-tasks-scope-meta')).toHaveText('2 of 3 columns');
+  await expect(page.locator('.workbench-tasks-scope-meta')).toHaveText('2 of 3 stages');
 
   const prefSave2 = page.waitForResponse(
     (r) => r.url().endsWith('/api/v1/me/preferences') && r.request().method() === 'PATCH' && r.ok(),
