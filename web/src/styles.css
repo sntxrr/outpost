@@ -100,6 +100,14 @@
     --pillar-bar-size: 2.75rem;
     /* Bottom room reserved for the Activity pill only while it is mounted. */
     --upload-tray-offset: 0px;
+    /* Shared phone spacing and typography scale (#1002): 16px side gutter,
+       44px minimum row height, and unified row title / secondary text scale. */
+    --phone-gutter: 1rem;
+    --phone-row-min-height: 2.75rem;
+    --phone-row-title-size: 0.9375rem;
+    --phone-row-title-line-height: 1.35;
+    --phone-row-secondary-size: 0.8125rem;
+    --phone-row-secondary-line-height: 1.35;
     /* Calm thin scrollbar thumb tokens derived from the active palette and light/dark mode. */
     --scrollbar-thumb: color-mix(in oklab, var(--text-muted) 50%, transparent);
     --scrollbar-thumb-hover: color-mix(in oklab, var(--text-muted) 72%, transparent);
@@ -272,6 +280,14 @@
     }
   }
 
+  :root[data-surface="phone"] .pillar-sidebar {
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+
   .section-link {
     @apply flex min-h-9 items-center gap-2 rounded-md px-2.5 font-medium;
     color: var(--accent-text);
@@ -286,7 +302,7 @@
     flex: 1;
   }
 
-  :root[data-surface="flat"] .work-surface {
+  :root:is([data-surface="flat"], [data-surface="phone"]) .work-surface {
     margin: 0;
     border-radius: 0;
     box-shadow: none;
@@ -323,6 +339,17 @@
     color: var(--text-secondary);
   }
   :root[data-surface="flat"] .connection-notice:not(:empty) { margin-block-start: 0.5rem; }
+  :root[data-surface="phone"] .connection-notice:not(:empty) {
+    inline-size: 100%;
+    align-self: stretch;
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-block-end: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    box-shadow: none;
+  }
 
   .standalone {
     @apply grid place-items-center p-5;
@@ -399,6 +426,7 @@
   @media (forced-colors: active) {
     .section-link { color: LinkText; }
     .work-surface, .dialog, .menu-popup { border: 1px solid CanvasText; }
+    :root[data-surface="phone"] .work-surface { border: 0; }
   }
 
   .muted, .account-field small { color: var(--text-secondary); }
@@ -479,6 +507,15 @@
     :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
       border: 1px solid CanvasText;
     }
+  }
+  :root[data-surface="phone"] .shell-notice {
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-block-start: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    border-radius: 0;
+    box-shadow: none;
   }
   .shell-notice > svg { color: var(--status-warn); flex: none; }
   .shell-notice > div { flex: 1 1 14rem; min-inline-size: 0; }

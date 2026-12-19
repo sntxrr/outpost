@@ -5,7 +5,8 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { defineConfig, type Plugin, type ProxyOptions } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
-import { appearanceKey, bootstrapAppearance, schemeQuery, themeIDs } from './src/appearance/theme.ts';
+import { renderAppearanceBootstrapScript } from './src/appearance/theme.ts';
+import { PHONE_MEDIA_QUERY } from './src/lib/phone.ts';
 
 function pdfResources(): Plugin {
   const require = createRequire(import.meta.url);
@@ -169,13 +170,7 @@ const forwardClient: ProxyOptions['configure'] = (proxy) => {
 };
 
 function appearanceBootstrap(): Plugin {
-  const renderScript = () => {
-    const key = JSON.stringify(appearanceKey);
-    const media = JSON.stringify(schemeQuery);
-    const palettes = JSON.stringify(themeIDs);
-    return '(' + bootstrapAppearance.toString() + ')(document.documentElement,()=>localStorage.getItem(' +
-      key + '),matchMedia(' + media + ').matches,' + palettes + ');\n';
-  };
+  const renderScript = () => renderAppearanceBootstrapScript(PHONE_MEDIA_QUERY);
   const devPath = '/appearance-bootstrap.js';
   let isBuild = false;
   let buildFileName = '';
