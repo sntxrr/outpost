@@ -1,4 +1,3 @@
-import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useRouter } from '@tanstack/react-router';
 import { ChevronLeft, Clock, Download, Ellipsis, HardDrive, FolderInput, Library, Link2, Star, Tag, Trash2, X } from 'lucide-react';
@@ -10,7 +9,7 @@ import { SelectionCount, useSelectionController } from '../components/selection'
 import { defineContextMenuActions } from '../components/ui/context-menu';
 import { IconButton, IconToolbar, Tip } from '../components/ui/icon-button';
 import { ListEnd } from '../components/ui/list-end';
-import { Menu, MenuItem, MenuTrigger } from '../components/ui/menu';
+import { Menu, MenuItem, MenuLinkItem, MenuSeparator, MenuTrigger } from '../components/ui/menu';
 import { Sheet } from '../components/ui/sheet';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { showToast } from '../components/ui/toast';
@@ -56,7 +55,7 @@ import { DriveWatchAlert, DriveWatchDetails } from './watch';
 import { DriveTrash } from './trash';
 import { FileIcon } from './file-icon';
 import { DriveNameEditor, nameEditorFocus } from './name-editor';
-import { useMediaQuery } from '../notes/use-media-query';
+import { useIsPhone } from '../lib/phone';
 import { isMarkdownFile, isPathInNoteFolders, useNoteFolders } from '../notes/api';
 import { NoteEditorPane } from '../notes/note-editor-pane';
 import { AddToTasksMenu, useAddToTasksController } from '../tasks/add-to-tasks';
@@ -118,11 +117,11 @@ function DriveTitle({ crumbs, dropTarget, titleRef }: {
         {shown.map((part, index) => <Fragment key={part.id ?? 'root'}>
           <li className="drive-crumb">{link(part)}</li>
           {index === 0 && folded.length > 0 && <li className="drive-crumb-more">
-            <Menu side="bottom" trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="Show hidden path"
+            <Menu side="bottom" label="Hidden path" trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="Show hidden path"
               aria-label={'Show ' + folded.length + ' more folders in the path'} />} />}>
               {folded.map((part) => (
-                <BaseMenu.LinkItem key={part.id} className="menu-item" closeOnClick
-                  render={<Link to="/drive" search={{ folder: part.id }} />}><bdi>{part.name}</bdi></BaseMenu.LinkItem>
+                <MenuLinkItem key={part.id} className="menu-item"
+                  render={<Link to="/drive" search={{ folder: part.id }} />}><bdi>{part.name}</bdi></MenuLinkItem>
               ))}
             </Menu>
           </li>}
@@ -222,7 +221,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
   const movePickerItems = movePicker && movePicker.location === selectionLocation ? movePicker.items : undefined;
   // Names are edited in their row on desktop; a phone gets a small sheet instead.
   const [editing, setEditing] = useState<{ location?: string; id?: string; initialName?: string }>();
-  const phone = useMediaQuery('(width < 768px)');
+  const phone = useIsPhone();
   const editingID = editing && editing.location === selectionLocation && !searchActive ? editing.id : undefined;
   const draftFolder = editing && editing.location === selectionLocation && !searchActive && !editing.id;
   const shareDialogItem = shareDialog && shareDialog.location === selectionLocation ? shareDialog.item : undefined;
@@ -1121,7 +1120,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
     <MenuItem className="menu-item" disabled={busy || !canShare} onClick={shareSelection}>Share</MenuItem>
     {singleItem && singleItem.kind === 'file' && !singleItem.hidden && (
       <>
-        <BaseMenu.Separator className="drive-menu-separator" />
+        <MenuSeparator className="drive-menu-separator" />
         <MenuItem
           className="menu-item"
           data-testid="drive-menu-add-to-tasks-new"
@@ -1139,7 +1138,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       </>
     )}
     {canDelete && <>
-      <BaseMenu.Separator className="drive-menu-separator" />
+      <MenuSeparator className="drive-menu-separator" />
       <MenuItem className="menu-item drive-menu-danger" disabled={busy || !canMutateSelection}
         onClick={() => void moveSelectionToTrash()}>Move to Trash</MenuItem>
     </>}
@@ -1214,7 +1213,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
         onClick={() => open({ kind: 'move', items: selectedItems })} />}
       {canDelete && !searchActive && <IconButton icon={Trash2} label="Move to Trash" tone="danger" shortcut={trashShortcut} disabled={busy || !canMutateSelection}
         onClick={() => void moveSelectionToTrash()} />}
-      <Menu side="bottom" finalFocus={nameEditorFocus} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More" />} />}>
+      <Menu side="bottom" label="Selection options" finalFocus={nameEditorFocus} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More" />} />}>
         {singleItem && <MenuItem className="menu-item" onClick={() => openItem(singleItem)}>Open</MenuItem>}
         {canDelete && <MenuItem className="menu-item" disabled={busy || !singleItem || !canMutateSelection}
           onClick={() => singleItem && startRename(singleItem)}>Rename</MenuItem>}
@@ -1252,11 +1251,11 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       {!inTrash && !inShared && !searchActive && <Menu side="bottom" label="Folder options"
         trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="Folder options" />} />}>
         <DriveSortChoices sort={sort} order={order} setSort={changeSort} />
-        <BaseMenu.Separator className="drive-menu-separator" />
+        <MenuSeparator className="drive-menu-separator" />
         <DriveViewChoices layout={layout} folderLayout={view || !showListing ? undefined : folderLayout}
           effectiveLayout={fallbackLayout} fallback={prefs.fallback} showHidden={prefs.showHidden} disabled={!prefs.canSave}
           setFolderLayout={prefs.setFolderLayout} setFallback={prefs.setFallback} setHidden={setHidden} />
-        <BaseMenu.Separator className="drive-menu-separator" />
+        <MenuSeparator className="drive-menu-separator" />
         <MenuItem className="menu-item" disabled={items.length === 0} onClick={() => selectAll(true, { touchMode: true })}>Select all</MenuItem>
         {canDownloadFolder && <MenuItem className="menu-item" disabled={download.checking}
           onClick={() => void download.start(downloadItemURL(folder))}>Download this folder</MenuItem>}
@@ -1422,7 +1421,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
                 set: (inFolder) => updateSearch({ ...search, scope: inFolder ? 'folder' : undefined }),
               } : undefined} />
           </div>
-        ) : inShared ? <ShareLinkList userID={userID} /> : inTrash ? <DriveTrash userID={userID} title={title} /> : <>
+        ) : inShared ? <ShareLinkList userID={userID} /> : inTrash ? <DriveTrash userID={userID} title={title} compact={phone} /> : <>
         <div className="drive-status-row">
           <DriveWatchAlert userID={userID} />
           {readOnly && (

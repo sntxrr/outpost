@@ -56,6 +56,7 @@ export function DriveRowMenu({ item, selectedIds, setSingle, actions, release }:
   const selectedByMenu = useRef(false);
   return (
     <Menu side="bottom" label={'Actions for ' + item.name} finalFocus={nameEditorFocus}
+      popupProps={{ 'data-testid': 'drive-row-menu' }}
       onOpenChange={(open) => {
         if (open) {
           selectedByMenu.current = !selectedIds.has(item.id);
