@@ -14,6 +14,7 @@ import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
+import { MailComposerHost } from '../../src/screens/email/composer';
 import { UnifiedSearchHost } from '../../src/screens/search';
 import { useTheme } from '../../src/theme';
 
@@ -99,6 +100,7 @@ function TabsShellHost({
       overlayHost={STABLE_UNIFIED_SEARCH_HOST}
     >
       {children}
+      <MailComposerHost />
     </AppShell>
   );
 }
