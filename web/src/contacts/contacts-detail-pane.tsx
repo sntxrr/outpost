@@ -62,6 +62,7 @@ export function ContactsDetailPane({
   ) : undefined;
 
   const showForm = mode === 'new' || (mode === 'edit' && (card ?? (restoredDraft?.mode === 'edit' ? restoredDraft.original : undefined)));
+  const awaitingRestoredContactURL = Boolean(restoredDraft?.mode === 'edit' && restoredDraft.contactID && !contactID);
 
   return (
     <section className="contacts-detail" aria-label="Contact details">
@@ -79,7 +80,11 @@ export function ContactsDetailPane({
           onDraftChange={handleDraftChange}
           detailRef={detailPaneRef}
           staleNotice={staleNotice}
+          saveError={changed ? null : save.error}
+          onClearSaveError={save.error && !changed ? () => save.reset() : undefined}
+          history={!awaitingRestoredContactURL}
           cancel={() => guard(() => { clearDraft(); save.reset(); setMode(undefined); })}
+          dismiss={() => { clearDraft(); save.reset(); setMode(undefined); }}
           save={(body, key, ifMatch) => save.mutate({ body, key, ifMatch })}
         />
       ) : card ? (

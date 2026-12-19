@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, post, searchIn, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, post, searchIn, test } from './instance';
 import type { BrowserContext, Locator, Page } from '@playwright/test';
 
 test.use({ preSeedAdmin: true });
@@ -1225,6 +1225,478 @@ test.describe('on a phone', () => {
     await page.getByRole('button', { name: 'Back to Contacts' }).click();
     await expect(search).toHaveValue('Person 3');
     await expect(hit).toBeVisible();
+  });
+
+  test('renders flat list & detail, closes bottom-sheet menus and native sheets on Back, and guards dirty sheets against stray taps or swipes', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const friends = await startingAddressBook(context, origin, 'Friends');
+    await post(context, origin, '/address-books', { name: 'Work' });
+    await post<{ id: string }>(context, origin, '/address-books/' + friends.id + '/contacts', {
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      details: [
+        { line: -1, kind: 'EMAIL', label: 'Work', value: 'ada@example.test' },
+      ],
+    });
+    await post<{ id: string }>(context, origin, '/address-books/' + friends.id + '/contacts', {
+      first_name: 'Alan',
+      last_name: 'Turing',
+      details: [
+        { line: -1, kind: 'EMAIL', label: 'Work', value: 'alan@example.test' },
+      ],
+    });
+
+    const viewport = page.viewportSize()!;
+    const cdp = await context.newCDPSession(page);
+
+    // Establish a prior history entry so we prove Back closes overlays without leaving Contacts.
+    await page.goto('/settings');
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await page.getByTestId('nav-contacts').click();
+    await expect(page).toHaveURL(/\/contacts/);
+
+    // 1. Flat list layout: edge-to-edge surface, 16px gutter, >=44px row height, hairline divider, no card shadow/radius.
+    const surfaceStyle = await page.locator('.contacts-surface').evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { boxShadow: style.boxShadow, borderRadius: style.borderRadius, marginLeft: style.marginLeft };
+    });
+    expect(surfaceStyle.boxShadow).toBe('none');
+    expect(surfaceStyle.borderRadius).toBe('0px');
+    expect(surfaceStyle.marginLeft).toBe('0px');
+
+    const adaRow = page.locator('.contacts-list-scroll').getByRole('button', { name: /Ada Lovelace/ });
+    await expect(adaRow).toBeVisible();
+    const rowMetrics = await adaRow.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        height: rect.height,
+        paddingLeft: style.paddingLeft,
+        borderRadius: style.borderRadius,
+        borderBottomWidth: style.borderBottomWidth,
+      };
+    });
+    expect(rowMetrics.height).toBeGreaterThanOrEqual(44);
+    expect(rowMetrics.paddingLeft).toBe('16px');
+    expect(rowMetrics.borderRadius).toBe('0px');
+    expect(parseFloat(rowMetrics.borderBottomWidth)).toBeGreaterThan(0);
+
+    // 2. Bottom-sheet Lists drawer and native Import vCard dialog close on browser Back without leaving Contacts.
+    await page.getByRole('button', { name: 'Lists' }).click();
+    const listsSheet = page.getByTestId('contacts-lists');
+    await expect(listsSheet).toBeVisible();
+    await expect(listsSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(page.getByTestId('contacts-lists-handle')).toBeVisible();
+    await page.goBack();
+    await expect(listsSheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/contacts/);
+
+    await page.getByRole('button', { name: 'More contact actions' }).click();
+    const moreMenu = page.getByRole('menu', { name: 'More contact actions' });
+    await expect(moreMenu).toBeVisible();
+    await expect(moreMenu).toHaveAttribute('data-phone-form', 'sheet');
+    await moreMenu.getByRole('menuitem', { name: /Import vCard/ }).click();
+    const importDialog = page.getByRole('dialog', { name: 'Import vCard' });
+    await expect(importDialog).toBeVisible();
+    await expect(importDialog).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(page.getByTestId('contact-import-dialog-handle')).toBeVisible();
+    await expect.poll(async () => {
+      const box = await importDialog.boundingBox();
+      return box ? Math.round(box.width) === viewport.width && Math.abs(box.y + box.height - viewport.height) <= 2 : false;
+    }).toBe(true);
+    await page.goBack();
+    await expect(importDialog).toBeHidden();
+    await expect(page).toHaveURL(/\/contacts/);
+
+    // 3. Native Merge & Bulk Move sheets: dirty sheet blocks outside tap and downward swipe, while Back closes it cleanly.
+    const adaBox = (await adaRow.boundingBox())!;
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: Math.round(adaBox.x + adaBox.width / 2), y: Math.round(adaBox.y + adaBox.height / 2) }],
+    });
+    const bulkBar = page.getByTestId('contacts-bulk-bar');
+    await expect(bulkBar.getByRole('status')).toHaveText('1 selected');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.locator('.contacts-list-scroll').getByRole('button', { name: /Alan Turing/ }).click();
+    await expect(bulkBar.getByRole('status')).toHaveText('2 selected');
+
+    await bulkBar.getByRole('button', { name: 'Move to address book' }).click();
+    const moveSheet = page.getByRole('dialog', { name: 'Move 2 Contacts' });
+    await expect(moveSheet).toBeVisible();
+    await expect(moveSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(page.getByTestId('contact-bulk-dialog-handle')).toBeVisible();
+    await page.goBack();
+    await expect(moveSheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/contacts/);
+
+    await bulkBar.getByRole('button', { name: 'More for selected contacts' }).click();
+    const bulkMoreMenu = page.getByRole('menu', { name: 'More for selected contacts' });
+    await expect(bulkMoreMenu).toHaveAttribute('data-phone-form', 'sheet');
+    await bulkMoreMenu.getByRole('menuitem', { name: 'Merge', exact: true }).click();
+    const mergeSheet = page.getByRole('dialog', { name: 'Merge Contacts' });
+    await expect(mergeSheet).toBeVisible();
+    await expect(mergeSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(page.getByTestId('contact-merge-dialog-handle')).toBeVisible();
+    // Selecting a survivor makes the Merge sheet dirty so stray outside taps and downward swipes do not dismiss it.
+    await mergeSheet.getByLabel('Contact to keep').selectOption({ label: 'Ada Lovelace' });
+    await expect(mergeSheet.getByRole('status')).toContainText('ada@example.test');
+    await page.mouse.click(viewport.width / 2, 24);
+    await expect(mergeSheet).toBeVisible();
+    const mergeHandle = (await page.getByTestId('contact-merge-dialog-handle').boundingBox())!;
+    const swipeX = Math.round(mergeHandle.x + mergeHandle.width / 2);
+    const swipeY = Math.round(mergeHandle.y + mergeHandle.height / 2);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: swipeY }] });
+    for (let step = 1; step <= 10; step += 1) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: swipeX, y: swipeY + step * 24 }] });
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(mergeSheet).toBeVisible();
+    await page.goBack();
+    await expect(mergeSheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/contacts/);
+    await bulkBar.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(bulkBar).toHaveCount(0);
+
+    // 4. Flat detail view, bottom-sheet actions menu, and native Photo Crop sheet closing on Back.
+    await adaRow.click();
+    await expect(page.getByRole('heading', { name: 'Ada Lovelace' })).toBeVisible();
+    const fieldsStyle = await page.locator('.contact-fields').evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { boxShadow: style.boxShadow, borderRadius: style.borderRadius };
+    });
+    expect(fieldsStyle.boxShadow).toBe('none');
+    expect(fieldsStyle.borderRadius).toBe('0px');
+    const firstField = page.locator('.contact-field').first();
+    const fieldMetrics = await firstField.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return { height: rect.height, paddingLeft: style.paddingLeft, borderBottomWidth: style.borderBottomWidth };
+    });
+    expect(fieldMetrics.height).toBeGreaterThanOrEqual(44);
+    expect(fieldMetrics.paddingLeft).toBe('16px');
+    expect(parseFloat(fieldMetrics.borderBottomWidth)).toBeGreaterThan(0);
+
+    await page.getByRole('button', { name: 'Actions for this contact' }).click();
+    const cardMenu = page.getByRole('menu', { name: 'Actions for this contact' });
+    await expect(cardMenu).toBeVisible();
+    await expect(cardMenu).toHaveAttribute('data-phone-form', 'sheet');
+    await expect.poll(async () => {
+      const box = await cardMenu.boundingBox();
+      return box ? Math.round(box.width) === viewport.width && Math.abs(box.y + box.height - viewport.height) <= 2 : false;
+    }).toBe(true);
+    await page.goBack();
+    await expect(cardMenu).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Ada Lovelace' })).toBeVisible();
+
+    // Photo crop sheet opens as a native bottom sheet over the editor and guards dirty zoom edits against outside taps.
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    const editorSheet = page.getByTestId('contact-form-sheet');
+    await expect(editorSheet).toBeVisible();
+    const pngBase64 = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 160;
+      canvas.height = 120;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#336699';
+      ctx.fillRect(0, 0, 160, 120);
+      return canvas.toDataURL('image/png').split(',')[1]!;
+    });
+    await editorSheet.locator('input[type="file"]').setInputFiles({
+      name: 'avatar.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(pngBase64, 'base64'),
+    });
+    const cropSheet = page.getByRole('dialog', { name: 'Crop photo' });
+    await expect(cropSheet).toBeVisible();
+    await expect(cropSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(page.getByTestId('contact-photo-dialog-handle')).toBeVisible();
+    await expect(cropSheet.getByRole('button', { name: 'Use crop' })).toBeEnabled();
+    await cropSheet.getByLabel('Zoom').fill('2');
+    await page.mouse.click(viewport.width / 2, 24);
+    await expect(cropSheet).toBeVisible();
+    await page.goBack();
+    await expect(cropSheet).toHaveCount(0);
+    await expect(editorSheet).toBeVisible();
+    await page.goBack();
+    await expect(editorSheet).toHaveCount(0);
+  });
+
+  test('auto-saves full-screen Contact editor on Back without leaking history and confirms discarding valid edits', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const book = await startingAddressBook(context, origin, 'Friends');
+    const ada = await post<{ id: string }>(context, origin, '/address-books/' + book.id + '/contacts', {
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      details: [
+        { line: -1, kind: 'EMAIL', label: 'Work', value: 'ada@example.test' },
+      ],
+    });
+    const viewport = page.viewportSize()!;
+
+    // Establish a prior history entry before opening Contacts and Ada.
+    await page.goto('/settings');
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await page.getByTestId('nav-contacts').click();
+    await expect(page).toHaveURL(/\/contacts$/);
+    await page.locator('.contacts-list-scroll').getByRole('button', { name: /Ada Lovelace/ }).click();
+    await expect(page.getByRole('heading', { name: 'Ada Lovelace' })).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`contact=${ada.id}`));
+
+    // 1. Clean Edit closes quietly on Back without discard dialog.
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    const editorSheet = page.getByTestId('contact-form-sheet');
+    await expect(editorSheet).toBeVisible();
+    await expect(editorSheet).toHaveAttribute('data-phone-form', 'page');
+    const editorBox = (await editorSheet.boundingBox())!;
+    expect(Math.round(editorBox.width)).toBe(viewport.width);
+    expect(Math.round(editorBox.height)).toBe(viewport.height);
+    await expect(editorSheet.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
+    await expect(editorSheet.getByRole('button', { name: 'Save', exact: true })).toBeVisible();
+    await expect(editorSheet.getByRole('button', { name: 'Discard changes' })).toHaveCount(0);
+    await page.goBack();
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByTestId('discard-contact')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Ada Lovelace' })).toBeVisible();
+
+    // 2. Valid Edit auto-saves on browser Back, and a second Back leaves Contacts cleanly back to /settings (no leaked overlay entry).
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(editorSheet).toBeVisible();
+    await editorSheet.getByLabel('First name').fill('Augusta');
+    const patchPromise = page.waitForResponse((res) => res.url().includes('/api/v1/contacts/' + ada.id) && res.request().method() === 'PATCH');
+    await page.goBack();
+    expect((await patchPromise).ok()).toBe(true);
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByTestId('discard-contact')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Augusta Lovelace' })).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/settings/);
+
+    // Return to Contacts and verify persistence across reload.
+    await page.getByTestId('nav-contacts').click();
+    await expect(page).toHaveURL(/\/contacts/);
+    await page.reload();
+    await expect(page.locator('.contacts-list-scroll').getByRole('button', { name: /Augusta Lovelace/ })).toBeVisible();
+
+    // 3. New contact full-screen page auto-saves valid input on Back without leaking history.
+    await page.getByTestId('header-new-primary').click();
+    await expect(editorSheet).toBeVisible();
+    await editorSheet.getByLabel('First name').fill('Grace');
+    await editorSheet.getByLabel('Last name').fill('Hopper');
+    const createPromise = page.waitForResponse((res) => res.url().endsWith('/contacts') && res.request().method() === 'POST');
+    await page.goBack();
+    expect((await createPromise).ok()).toBe(true);
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Grace Hopper' })).toBeVisible();
+
+    // 4. User can intentionally back out of valid edits via Discard changes with confirmation.
+    let unexpectedPatch = false;
+    page.on('request', (req) => {
+      if (req.url().includes('/api/v1/contacts/') && req.method() === 'PATCH') unexpectedPatch = true;
+    });
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(editorSheet).toBeVisible();
+    await editorSheet.getByLabel('First name').fill('Accidental');
+    const discardBtn = editorSheet.getByRole('button', { name: 'Discard changes' });
+    await expect(discardBtn).toBeVisible();
+    await discardBtn.click();
+
+    const confirmDiscard = page.getByTestId('discard-contact');
+    await expect(confirmDiscard).toBeVisible();
+    await confirmDiscard.getByRole('button', { name: 'Keep editing' }).click();
+    await expect(confirmDiscard).toHaveCount(0);
+    await expect(editorSheet).toBeVisible();
+    await expect(editorSheet.getByLabel('First name')).toHaveValue('Accidental');
+
+    await discardBtn.click();
+    await expect(confirmDiscard).toBeVisible();
+    await confirmDiscard.getByRole('button', { name: 'Discard changes' }).click();
+    await expect(confirmDiscard).toHaveCount(0);
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Grace Hopper' })).toBeVisible();
+    expect(unexpectedPatch).toBe(false);
+
+    // Next Back after confirmed Discard returns cleanly from Grace's card to /contacts, and one more returns to /settings (no leaked overlay entries).
+    await page.goBack();
+    await expect(page).toHaveURL(/\/contacts$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/settings/);
+  });
+
+  test('keeps phone Contact editor open on Back for invalid edits and server errors (500 and 412) with re-armed Back and confirmed Discard', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const book = await startingAddressBook(context, origin, 'Friends');
+    const ada = await post<{ id: string }>(context, origin, '/address-books/' + book.id + '/contacts', {
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      details: [
+        { line: -1, kind: 'EMAIL', label: 'Work', value: 'ada@example.test' },
+      ],
+    });
+
+    await page.goto('/settings');
+    await page.getByTestId('nav-contacts').click();
+    await page.locator('.contacts-list-scroll').getByRole('button', { name: /Ada Lovelace/ }).click();
+    await expect(page.getByRole('heading', { name: 'Ada Lovelace' })).toBeVisible();
+
+    const editorSheet = page.getByTestId('contact-form-sheet');
+
+    // 1. Invalid edits keep editor open on Back with validation feedback and re-armed Back history; fixing and tapping top-bar Back auto-saves.
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(editorSheet).toBeVisible();
+    await editorSheet.getByLabel('First name').fill('');
+    await editorSheet.getByLabel('Last name').fill('');
+    await page.goBack();
+    await expect(editorSheet).toBeVisible();
+    await expect(page.getByTestId('discard-contact')).toHaveCount(0);
+    await expect(editorSheet.getByRole('alert')).toContainText('Enter a name, nickname, or organization.');
+
+    // Next browser Back still hits the editor (re-armed) and keeps it open while invalid.
+    await page.goBack();
+    await expect(editorSheet).toBeVisible();
+    await expect(editorSheet.getByRole('alert')).toContainText('Enter a name, nickname, or organization.');
+
+    // Fixing the name and tapping top-bar Back auto-saves and closes cleanly.
+    await editorSheet.getByLabel('First name').fill('Ada');
+    await editorSheet.getByLabel('Last name').fill('Byron');
+    const topBackSave = page.waitForResponse((res) => res.url().includes('/api/v1/contacts/' + ada.id) && res.request().method() === 'PATCH');
+    await editorSheet.getByRole('button', { name: 'Back', exact: true }).click();
+    expect((await topBackSave).ok()).toBe(true);
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Ada Byron' })).toBeVisible();
+
+    // 2. Server 500 on Back keeps editor open with error alert + Discard button and re-armed Back; Discard asks before throwing edits away.
+    let failCount = 0;
+    await page.route('**/api/v1/contacts/' + ada.id, async (route) => {
+      if (route.request().method() === 'PATCH') {
+        failCount += 1;
+        await route.fulfill({ status: 500, contentType: 'application/json', body: '{"detail":"temporary outage"}' });
+        return;
+      }
+      await route.continue();
+    });
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(editorSheet).toBeVisible();
+    await editorSheet.getByLabel('First name').fill('ServerError');
+    const failed500 = page.waitForResponse((res) => res.url().includes('/api/v1/contacts/' + ada.id) && res.status() === 500);
+    await page.goBack();
+    await failed500;
+    await expect(editorSheet).toBeVisible();
+    await expect(editorSheet.getByRole('alert')).toContainText('temporary outage');
+    await expect(editorSheet.getByRole('button', { name: 'Discard changes' })).toBeVisible();
+
+    // Back is re-armed: another Back still targets the editor instead of leaving the page.
+    const failed500Again = page.waitForResponse((res) => res.url().includes('/api/v1/contacts/' + ada.id) && res.status() === 500);
+    await page.goBack();
+    await failed500Again;
+    expect(failCount).toBe(2);
+    await expect(editorSheet).toBeVisible();
+    await page.unroute('**/api/v1/contacts/' + ada.id);
+
+    // Clicking Discard changes opens confirmation before closing.
+    await editorSheet.getByRole('button', { name: 'Discard changes' }).click();
+    const confirmDiscard = page.getByTestId('discard-contact');
+    await expect(confirmDiscard).toBeVisible();
+    await confirmDiscard.getByRole('button', { name: 'Discard changes' }).click();
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Ada Byron' })).toBeVisible();
+
+    // 3. Server 412 conflict on Back shows stale notice + Discard button, keeps Back re-armed, and confirms Discard.
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(editorSheet).toBeVisible();
+    const current = await context.request.get(origin + '/api/v1/contacts/' + ada.id);
+    await expect(current).toBeOK();
+    await expect(await context.request.patch(origin + '/api/v1/contacts/' + ada.id, {
+      headers: { Origin: origin, 'If-Match': current.headers().etag! },
+      data: { last_name: 'King' },
+    })).toBeOK();
+
+    await editorSheet.getByLabel('First name').fill('StaleEdit');
+    const conflict412 = page.waitForResponse((res) => res.url().includes('/api/v1/contacts/' + ada.id) && res.status() === 412);
+    await page.goBack();
+    await conflict412;
+    await expect(editorSheet).toBeVisible();
+    await expect(editorSheet.getByRole('alert')).toContainText('This Contact changed. Reload it to see the latest version.');
+    await expect(editorSheet.getByRole('button', { name: 'Discard changes' })).toBeVisible();
+
+    // Re-armed Back keeps the conflicted editor open instead of navigating away.
+    await page.goBack();
+    await expect(editorSheet).toBeVisible();
+    await editorSheet.getByRole('button', { name: 'Discard changes' }).click();
+    await expect(confirmDiscard).toBeVisible();
+    await confirmDiscard.getByRole('button', { name: 'Discard changes' }).click();
+    await expect(editorSheet).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Ada King' })).toBeVisible();
+  });
+
+  test('closes pre-filled AddContactSheet quietly when untouched on phone Back, confirms Discard, and auto-saves when edited', async ({ page, context, origin, fakeMail }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const friends = await startingAddressBook(context, origin, 'Friends');
+    await fakeMail.deliverMessage({
+      from: 'Quinn Harper <quinn@harper.example>',
+      to: ['Alice <alice@example.test>'],
+      subject: 'Trail map',
+      body: 'Here is the map.',
+      date: '2026-11-20T09:00:00Z',
+    });
+    await connectLocalBridgeMailAccount(context, origin, fakeMail, {
+      name: 'Personal',
+      smtp_host: fakeMail.smtpHost,
+      smtp_port: fakeMail.smtpPort,
+      smtp_security: 'local_bridge',
+    });
+
+    await page.goto('/mail');
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await page.getByTestId('mail-list-pane').getByRole('button', { name: /Trail map/ }).click();
+    const reading = page.getByTestId('mail-reading-pane');
+    await expect(reading).toContainText('Trail map');
+
+    const openAddContactSheet = async () => {
+      await reading.getByRole('button', { name: /^to me/ }).click();
+      await page.getByTestId('mail-message-details').getByRole('button', { name: 'Quinn Harper <quinn@harper.example>', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Add to Contacts…' }).click();
+    };
+
+    // 1. Untouched pre-filled AddContactSheet closes quietly on Back without creating a Contact.
+    let postCount = 0;
+    page.on('request', (req) => {
+      if (req.url().endsWith('/contacts') && req.method() === 'POST') postCount += 1;
+    });
+    await openAddContactSheet();
+    const sheet = page.getByTestId('contact-form-sheet');
+    await expect(sheet).toBeVisible();
+    await expect(sheet).toHaveAttribute('data-phone-form', 'page');
+    await expect(sheet.getByLabel('First name')).toHaveValue('Quinn');
+    await expect(sheet.getByLabel('Last name')).toHaveValue('Harper');
+    await expect(sheet.getByRole('button', { name: 'Discard changes' })).toHaveCount(0);
+    await page.goBack();
+    await expect(sheet).toHaveCount(0);
+    await expect(page.getByTestId('discard-contact')).toHaveCount(0);
+    await expect(reading).toContainText('Trail map');
+    expect(postCount).toBe(0);
+
+    // 2. Editing the pre-filled sheet reveals Discard changes behind a confirmation dialog.
+    await openAddContactSheet();
+    await expect(sheet).toBeVisible();
+    await sheet.getByLabel('Company').fill('Harper Maps');
+    await sheet.getByRole('button', { name: 'Discard changes' }).click();
+    const confirmDiscard = page.getByTestId('discard-contact');
+    await expect(confirmDiscard).toBeVisible();
+    await confirmDiscard.getByRole('button', { name: 'Discard changes' }).click();
+    await expect(sheet).toHaveCount(0);
+    expect(postCount).toBe(0);
+
+    // 3. Editing the pre-filled sheet and pressing Back auto-saves the new Contact.
+    await openAddContactSheet();
+    await expect(sheet).toBeVisible();
+    await sheet.getByLabel('Company').fill('Harper Maps');
+    const createResp = page.waitForResponse((res) => res.url().includes(`/address-books/${friends.id}/contacts`) && res.request().method() === 'POST');
+    await page.goBack();
+    expect((await createResp).ok()).toBe(true);
+    await expect(sheet).toHaveCount(0);
+    await expect(page.getByTestId('toast').filter({ hasText: 'Added Quinn Harper to Contacts' }).last()).toBeVisible();
+    await expect(reading).toContainText('Trail map');
   });
 });
 
