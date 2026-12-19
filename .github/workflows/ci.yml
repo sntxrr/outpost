@@ -223,6 +223,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
@@ -230,6 +233,12 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - run: npm --prefix mobile ci
       - run: make ci-mobile-checks
+      - name: Build Outpost server for mobile integration tests
+        run: go build -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
+      - name: Run mobile integration tests against live TLS Outpost
+        env:
+          OUTPOST_BIN: ${{ runner.temp }}/outpost
+        run: npm --prefix mobile run test:integration
 
   # Required check for contract checks, mobile checks, and browser scenarios;
   # see the note on all-go.

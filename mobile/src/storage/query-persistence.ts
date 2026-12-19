@@ -1,0 +1,228 @@
+import { getQuerySeq, parseLatestSeq, recordQuerySeqValue } from '@outpost/api-client';
+import {
+  hashKey,
+  type Query,
+  type QueryClient,
+  type QueryKey,
+} from '@tanstack/react-query';
+
+import type { CacheStore, QuerySnapshotRecord } from './cache-db';
+
+export interface HydrateQueryCacheResult {
+  readonly hydratedCount: number;
+  readonly skippedCount: number;
+}
+
+export interface PersistQueryOptions {
+  readonly etag?: string | null;
+  readonly latestSeq?: bigint | string | null;
+  readonly persistedAt?: string;
+}
+
+export interface QueryCachePersistenceOptions {
+  readonly shouldPersistQuery?: (query: Query<unknown, Error, unknown, QueryKey>) => boolean;
+  readonly syncRemovals?: boolean;
+  readonly now?: () => string;
+  readonly onError?: (error: unknown) => void;
+}
+
+export interface QueryCachePersistenceHandle {
+  /** Awaits all currently queued SQLite persistence operations. */
+  flush(): Promise<void>;
+  /** Persists every successful query currently held in `QueryClient` in one transaction. */
+  persistAll(): Promise<number>;
+  /** Unsubscribes from `QueryClient` and flushes queued persistence writes. */
+  dispose(): Promise<void>;
+}
+
+function serializeLatestSeq(value: bigint | string | null | undefined): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === 'bigint') {
+    return value >= 0n ? value.toString() : null;
+  }
+  const parsed = parseLatestSeq(value);
+  return parsed !== undefined ? parsed.toString() : null;
+}
+
+function buildSnapshotFromQuery(
+  queryClient: QueryClient,
+  query: Query<unknown, Error, unknown, QueryKey>,
+  options?: PersistQueryOptions,
+): QuerySnapshotRecord | null {
+  if (query.state.status !== 'success' || query.state.data === undefined) {
+    return null;
+  }
+  const latestSeq =
+    options?.latestSeq !== undefined
+      ? serializeLatestSeq(options.latestSeq)
+      : serializeLatestSeq(getQuerySeq(queryClient, query.queryHash));
+
+  return {
+    queryHash: query.queryHash,
+    queryKey: query.queryKey,
+    data: query.state.data,
+    dataUpdatedAt: query.state.dataUpdatedAt,
+    etag: options?.etag ?? null,
+    latestSeq,
+    persistedAt: options?.persistedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Hydrates a fresh TanStack `QueryClient` from persisted cache DB snapshots
+ * so screens render immediately on startup before any network fetch completes.
+ */
+export async function hydrateQueryClientFromCache(
+  queryClient: QueryClient,
+  cacheStore: CacheStore,
+): Promise<HydrateQueryCacheResult> {
+  const snapshots = await cacheStore.listQuerySnapshots();
+  let hydratedCount = 0;
+  let skippedCount = 0;
+
+  for (const snapshot of snapshots) {
+    if (!Array.isArray(snapshot.queryKey) || snapshot.data === undefined) {
+      skippedCount += 1;
+      continue;
+    }
+    queryClient.setQueryData(snapshot.queryKey, snapshot.data, {
+      updatedAt: snapshot.dataUpdatedAt,
+    });
+    const parsedSeq = parseLatestSeq(snapshot.latestSeq);
+    if (parsedSeq !== undefined) {
+      recordQuerySeqValue(queryClient, snapshot.queryKey, parsedSeq);
+    }
+    hydratedCount += 1;
+  }
+
+  return { hydratedCount, skippedCount };
+}
+
+/**
+ * Persists a single query from `QueryClient` into the cache SQLite database.
+ * Returns `true` if a successful query was found and persisted, `false` otherwise.
+ */
+export async function persistQueryToCache(
+  queryClient: QueryClient,
+  cacheStore: CacheStore,
+  queryKey: QueryKey,
+  options?: PersistQueryOptions,
+): Promise<boolean> {
+  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  if (!query) {
+    return false;
+  }
+  const snapshot = buildSnapshotFromQuery(queryClient, query, options);
+  if (!snapshot) {
+    return false;
+  }
+  await cacheStore.saveQuerySnapshot(snapshot);
+  return true;
+}
+
+/**
+ * Subscribes to a `QueryClient`'s cache updates and persists successful query
+ * snapshots into the cache SQLite database asynchronously without blocking UI renders.
+ */
+export function attachQueryCachePersistence(
+  queryClient: QueryClient,
+  cacheStore: CacheStore,
+  options: QueryCachePersistenceOptions = {},
+): QueryCachePersistenceHandle {
+  const shouldPersist = options.shouldPersistQuery ?? (() => true);
+  const syncRemovals = options.syncRemovals ?? false;
+  const now = options.now ?? (() => new Date().toISOString());
+  const onError = options.onError;
+
+  let disposed = false;
+  let pendingTail: Promise<void> = Promise.resolve();
+  const lastPersistedVersionByHash = new Map<string, string>();
+
+  const snapshotVersionKey = (snapshot: QuerySnapshotRecord): string =>
+    `${snapshot.dataUpdatedAt}:${snapshot.latestSeq ?? ''}:${snapshot.etag ?? ''}`;
+
+  const enqueue = (task: () => Promise<void>): void => {
+    const next = pendingTail.then(async () => {
+      try {
+        await task();
+      } catch (error) {
+        onError?.(error);
+      }
+    });
+    pendingTail = next;
+  };
+
+  const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+    if (disposed) {
+      return;
+    }
+    if (event.type === 'added' || event.type === 'updated') {
+      // Skip non-data lifecycle updates (e.g. fetch start, pause, observer
+      // attach/detach) so one fetch does not rewrite identical JSON repeatedly.
+      if (
+        event.type === 'updated' &&
+        event.action.type !== 'success' &&
+        event.action.type !== 'setState'
+      ) {
+        return;
+      }
+      const query = event.query as Query<unknown, Error, unknown, QueryKey>;
+      if (!shouldPersist(query)) {
+        return;
+      }
+      const snapshot = buildSnapshotFromQuery(queryClient, query, { persistedAt: now() });
+      if (!snapshot) {
+        return;
+      }
+      const versionKey = snapshotVersionKey(snapshot);
+      if (lastPersistedVersionByHash.get(snapshot.queryHash) === versionKey) {
+        return;
+      }
+      lastPersistedVersionByHash.set(snapshot.queryHash, versionKey);
+      enqueue(() => cacheStore.saveQuerySnapshot(snapshot));
+      return;
+    }
+    if (syncRemovals && event.type === 'removed') {
+      const queryHash = event.query.queryHash || hashKey(event.query.queryKey);
+      lastPersistedVersionByHash.delete(queryHash);
+      enqueue(() => cacheStore.deleteQuerySnapshot(queryHash));
+    }
+  });
+
+  return {
+    async flush(): Promise<void> {
+      await pendingTail;
+    },
+
+    async persistAll(): Promise<number> {
+      const queries = queryClient.getQueryCache().getAll();
+      const snapshots: QuerySnapshotRecord[] = [];
+      const persistedAt = now();
+      for (const rawQuery of queries) {
+        const query = rawQuery as Query<unknown, Error, unknown, QueryKey>;
+        if (!shouldPersist(query)) {
+          continue;
+        }
+        const snapshot = buildSnapshotFromQuery(queryClient, query, { persistedAt });
+        if (snapshot) {
+          snapshots.push(snapshot);
+        }
+      }
+      await pendingTail;
+      await cacheStore.saveQuerySnapshots(snapshots);
+      return snapshots.length;
+    },
+
+    async dispose(): Promise<void> {
+      if (disposed) {
+        await pendingTail;
+        return;
+      }
+      disposed = true;
+      unsubscribe();
+      await pendingTail;
+    },
+  };
+}
