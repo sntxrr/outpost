@@ -542,6 +542,8 @@ export interface AppShellProps {
   readonly topBanner?: React.ReactNode;
   /** Optional Unified Search trigger handler (alternative to `useShellSearchTrigger`). */
   readonly onOpenSearch?: ShellSearchTriggerHandler;
+  /** Optional full-screen overlay host (e.g. #1096 `UnifiedSearchHost`) mounted above shell chrome and below `OverlayDetailHost`. */
+  readonly overlayHost?: React.ReactNode;
   readonly children: React.ReactNode;
 }
 
@@ -557,6 +559,7 @@ export function AppShell({
   offlineIndicator,
   topBanner,
   onOpenSearch,
+  overlayHost,
   children,
 }: AppShellProps) {
   const layout = useResponsiveLayout();
@@ -751,6 +754,8 @@ export function AppShell({
                   isScrubbing={isScrubbing}
                   onDismiss={dismissLongPress}
                 />
+
+                {overlayHost}
 
                 <OverlayDetailHost onNavigateToApp={handleSelectApp} />
               </View>
