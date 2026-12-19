@@ -223,7 +223,7 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
 
     const podfileOnce = applyIosHelperPodfileTarget("target 'OutpostDev' do\nend\n", helper!);
     expect(podfileOnce).toContain("target 'OutpostAuthRefreshHelper' do");
-    expect(podfileOnce).toContain("pod 'OutpostAuthStore'");
+    expect(podfileOnce).toContain("pod 'OutpostAuthStore/Core'");
     expect(applyIosHelperPodfileTarget(podfileOnce, helper!)).toBe(podfileOnce);
   });
 });

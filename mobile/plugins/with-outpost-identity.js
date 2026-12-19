@@ -266,7 +266,7 @@ function applyIosHelperPodfileTarget(podfileContents, helper) {
     "  use_frameworks! :linkage => ENV['USE_FRAMEWORKS'].to_sym if ENV['USE_FRAMEWORKS']",
     "  auth_store_podspec = File.expand_path('../modules/outpost-auth-store/ios/OutpostAuthStore.podspec', __dir__)",
     '  if File.exist?(auth_store_podspec)',
-    "    pod 'OutpostAuthStore', :path => '../modules/outpost-auth-store/ios'",
+    "    pod 'OutpostAuthStore/Core', :path => '../modules/outpost-auth-store/ios'",
     '  end',
     'end',
     '',

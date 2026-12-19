@@ -1,0 +1,439 @@
+package com.tumbleweedlabs.outpost.authstore
+
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Pure JVM AES-256-GCM AEAD cipher mirroring `AndroidKeyStoreAuthCipher`'s exact
+ * envelope format, 12-byte random IV, 128-bit GCM tag, and AAD binding.
+ */
+private class JvmAesGcmAuthCipher(
+  private var key: SecretKey? = generateKey()
+) : AuthCipher {
+  private val random = SecureRandom()
+
+  fun dropKey() {
+    key = null
+  }
+
+  fun rotateKey() {
+    key = generateKey()
+  }
+
+  override fun encrypt(plaintext: ByteArray): EncryptedEnvelope {
+    val activeKey = key ?: generateKey().also { key = it }
+    val iv = ByteArray(12).also { random.nextBytes(it) }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, activeKey, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+    cipher.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+    val ciphertext = cipher.doFinal(plaintext)
+    return EncryptedEnvelope(
+      version = EncryptedEnvelope.CURRENT_VERSION,
+      algorithm = EncryptedEnvelope.ALGORITHM_AES_256_GCM,
+      ivBase64 = Base64Codec.encode(iv),
+      ciphertextBase64 = Base64Codec.encode(ciphertext)
+    )
+  }
+
+  override fun decrypt(envelope: EncryptedEnvelope): ByteArray {
+    val activeKey = key ?: throw AuthCipherException("missing_keystore_key", "Keystore key missing")
+    val iv = Base64Codec.decode(envelope.ivBase64)
+    val ciphertext = Base64Codec.decode(envelope.ciphertextBase64)
+    return try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, activeKey, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+      cipher.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+      cipher.doFinal(ciphertext)
+    } catch (e: GeneralSecurityException) {
+      throw AuthCipherException("keystore_decrypt_failed", "AEAD decryption failed", e)
+    }
+  }
+
+  companion object {
+    fun generateKey(): SecretKey {
+      return KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+    }
+  }
+}
+
+private data class RecordedHttpRequest(
+  val url: String,
+  val headers: Map<String, String>,
+  val formFields: List<Pair<String, String>>
+)
+
+private class StubAuthHttpClient(
+  @Volatile var handler: (RecordedHttpRequest) -> AuthHttpResponse
+) : AuthHttpClient {
+  val requests = mutableListOf<RecordedHttpRequest>()
+
+  @Synchronized
+  private fun record(req: RecordedHttpRequest) {
+    requests.add(req)
+  }
+
+  @Synchronized
+  fun snapshotRequests(): List<RecordedHttpRequest> = requests.toList()
+
+  override fun postForm(
+    url: String,
+    headers: Map<String, String>,
+    formFields: List<Pair<String, String>>
+  ): AuthHttpResponse {
+    val req = RecordedHttpRequest(url, headers, formFields)
+    record(req)
+    return handler(req)
+  }
+}
+
+class OutpostAuthStoreCoreTest {
+  private lateinit var tempDir: File
+  private val baseTimeMs = 1_800_000_000_000L
+
+  @Before
+  fun setUp() {
+    tempDir = File(System.getProperty("java.io.tmpdir"), "outpost-auth-store-kt-${System.nanoTime()}")
+    tempDir.mkdirs()
+  }
+
+  @After
+  fun tearDown() {
+    tempDir.deleteRecursively()
+  }
+
+  private fun makeRecord(
+    expiresAtMs: Long = baseTimeMs + 900_000L,
+    pendingAttemptId: String? = null
+  ): AuthCredentialRecord {
+    return AuthCredentialRecord(
+      instanceUrl = "https://outpost.example.com",
+      clientId = "outpost-mobile",
+      familyId = "oaf_01ANDROID",
+      refreshToken = "rt_android_initial+slash/eq=",
+      accessToken = "at_android_initial",
+      accessExpiresAt = OutpostAuthStoreCore.formatIso8601Utc(expiresAtMs),
+      pendingAttemptId = pendingAttemptId
+    )
+  }
+
+  @Test
+  fun base64CodecAndIso8601ParsingHandleEdgeCases() {
+    for (sample in listOf("", "a", "ab", "abc", "hello world!", "\u0000\u00ff\u007f")) {
+      val bytes = sample.toByteArray(Charsets.UTF_8)
+      val encoded = Base64Codec.encode(bytes)
+      assertEquals(sample, String(Base64Codec.decode(encoded), Charsets.UTF_8))
+    }
+
+    val whole = OutpostAuthStoreCore.parseIso8601UtcMillis("2026-12-19T12:00:00Z")
+    val nanos = OutpostAuthStoreCore.parseIso8601UtcMillis("2026-12-19T12:00:00.500123456Z")
+    assertEquals(whole!! + 500L, nanos)
+  }
+
+  @Test
+  fun encryptedStorageRoundTripsWithAeadAndFallsBackToUnreadableOnTamperOrKeyLoss() {
+    val cipher = JvmAesGcmAuthCipher()
+    val storage = EncryptedCredentialStorage(tempDir, cipher)
+
+    assertEquals(CredentialReadResult.Empty, storage.read())
+
+    val record = makeRecord()
+    storage.save(record)
+
+    // File on disk must NOT contain plaintext refresh token.
+    val rawOnDisk = File(tempDir, EncryptedCredentialStorage.DEFAULT_FILENAME).readText()
+    assertFalse(rawOnDisk.contains(record.refreshToken))
+    assertTrue(rawOnDisk.contains("\"alg\":\"AES-256-GCM\""))
+
+    assertEquals(CredentialReadResult.Ok(record), storage.read())
+
+    // Tamper with ciphertext -> AEAD tag failure -> Unreadable without crashing.
+    val file = File(tempDir, EncryptedCredentialStorage.DEFAULT_FILENAME)
+    val tampered = rawOnDisk.replace("\"ct\":\"", "\"ct\":\"AAAA")
+    file.writeText(tampered)
+    val tamperedRead = storage.read()
+    assertTrue("Expected Unreadable after tamper, got $tamperedRead", tamperedRead is CredentialReadResult.Unreadable)
+
+    // Restore valid encrypted record, then simulate Android Keystore key loss/invalidation.
+    storage.save(record)
+    assertEquals(CredentialReadResult.Ok(record), storage.read())
+
+    cipher.dropKey()
+    val missingKeyRead = storage.read()
+    assertTrue(missingKeyRead is CredentialReadResult.Unreadable)
+    assertEquals("missing_keystore_key", (missingKeyRead as CredentialReadResult.Unreadable).code)
+
+    // Saving fresh credentials after key loss succeeds cleanly once cleared/re-keyed.
+    storage.clear()
+    assertEquals(CredentialReadResult.Empty, storage.read())
+    storage.save(record)
+    assertEquals(CredentialReadResult.Ok(record), storage.read())
+  }
+
+  @Test
+  fun concurrentRefreshesSerializeViaReentrantLockAndRotateOnce() {
+    val clockMs = AtomicLong(baseTimeMs + 1_200_000L) // expired
+    val cipher = JvmAesGcmAuthCipher()
+    val storage = EncryptedCredentialStorage(tempDir, cipher)
+    val markerStorage = FileSignInMarkerStorage(tempDir)
+    val installStorage = FileInstallMarkerStorage(tempDir)
+
+    val firstHttpStarted = CountDownLatch(1)
+    val releaseFirstHttp = CountDownLatch(1)
+    val httpCalls = AtomicInteger(0)
+
+    val httpClient = StubAuthHttpClient {
+      val n = httpCalls.incrementAndGet()
+      firstHttpStarted.countDown()
+      assertTrue(releaseFirstHttp.await(5, TimeUnit.SECONDS))
+      AuthHttpResponse(
+        statusCode = 200,
+        body = """{"token_type":"Bearer","access_token":"at_rot_$n","refresh_token":"rt_rot_$n","expires_in":900,"family_id":"oaf_01ANDROID"}"""
+      )
+    }
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = markerStorage,
+      installMarkerStorage = installStorage,
+      httpClient = httpClient,
+      clock = { clockMs.get() },
+      generateAttemptId = { "android-concurrent-1" }
+    )
+    store.saveCredentials(makeRecord())
+
+    val executor = Executors.newFixedThreadPool(2)
+    try {
+      val futureA = executor.submit<RefreshResult> {
+        store.refresh(RefreshOptions(force = true, staleAccessToken = "at_android_initial"))
+      }
+      assertTrue(firstHttpStarted.await(5, TimeUnit.SECONDS))
+
+      val futureB = executor.submit<RefreshResult> {
+        store.refresh(RefreshOptions(force = true, staleAccessToken = "at_android_initial"))
+      }
+
+      releaseFirstHttp.countDown()
+
+      val resA = futureA.get(5, TimeUnit.SECONDS)
+      val resB = futureB.get(5, TimeUnit.SECONDS)
+
+      assertEquals(1, httpCalls.get())
+      val expected = RefreshResult.Ok(
+        accessToken = "at_rot_1",
+        accessExpiresAt = OutpostAuthStoreCore.formatIso8601Utc(clockMs.get() + 900_000L),
+        familyId = "oaf_01ANDROID"
+      )
+      assertEquals(expected, resA)
+      assertEquals(expected, resB)
+      val stored = (storage.read() as CredentialReadResult.Ok).record
+      assertNull(stored.pendingAttemptId)
+      assertTrue(markerStorage.read().signedIn)
+    } finally {
+      executor.shutdownNow()
+    }
+  }
+
+  @Test
+  fun pendingAttemptIdPersistedBeforeSendPreservedAcrossTransientErrorAndReusedOnRetry() {
+    val clockMs = AtomicLong(baseTimeMs + 1_200_000L)
+    val storage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher())
+    val markerStorage = FileSignInMarkerStorage(tempDir)
+    val installStorage = FileInstallMarkerStorage(tempDir)
+    val attemptCounter = AtomicInteger(0)
+    val persistedBeforeSend = AtomicReference<String?>(null)
+
+    val httpClient = StubAuthHttpClient {
+      AuthHttpResponse(statusCode = 503, body = """{"error":"server_error"}""")
+    }
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = markerStorage,
+      installMarkerStorage = installStorage,
+      httpClient = httpClient,
+      clock = { clockMs.get() },
+      generateAttemptId = { "android-attempt-${attemptCounter.incrementAndGet()}" },
+      onBeforeRefreshRequest = { rec -> persistedBeforeSend.set(rec.pendingAttemptId) }
+    )
+    store.saveCredentials(makeRecord())
+
+    val first = store.refresh()
+    assertTrue(first is RefreshResult.TransientError)
+    assertEquals(503, (first as RefreshResult.TransientError).httpStatus)
+    assertEquals("android-attempt-1", persistedBeforeSend.get())
+    assertEquals("android-attempt-1", (storage.read() as CredentialReadResult.Ok).record.pendingAttemptId)
+
+    // Retry 2 hours later -> must reuse identical pending_attempt_id.
+    clockMs.addAndGet(7_200_000L)
+    httpClient.handler = {
+      AuthHttpResponse(
+        statusCode = 200,
+        body = """{"token_type":"Bearer","access_token":"at_recovered","refresh_token":"rt_recovered","expires_in":900,"family_id":"oaf_01ANDROID"}"""
+      )
+    }
+
+    val second = store.refresh()
+    assertEquals(
+      RefreshResult.Ok(
+        accessToken = "at_recovered",
+        accessExpiresAt = OutpostAuthStoreCore.formatIso8601Utc(clockMs.get() + 900_000L),
+        familyId = "oaf_01ANDROID"
+      ),
+      second
+    )
+    val reqs = httpClient.snapshotRequests()
+    assertEquals(2, reqs.size)
+    assertEquals("1", reqs[0].headers["X-Outpost-Mobile-Protocol"])
+    assertEquals("android-attempt-1", reqs[0].formFields.first { it.first == "attempt_id" }.second)
+    assertEquals("android-attempt-1", reqs[1].formFields.first { it.first == "attempt_id" }.second)
+    assertEquals(1, attemptCounter.get())
+    assertNull((storage.read() as CredentialReadResult.Ok).record.pendingAttemptId)
+  }
+
+  @Test
+  fun appTooOldPreservesCredentialsPendingAttemptIdAndSignInMarker() {
+    val clockMs = AtomicLong(baseTimeMs + 1_200_000L)
+    val storage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher())
+    val markerStorage = FileSignInMarkerStorage(tempDir)
+    val httpClient = StubAuthHttpClient {
+      AuthHttpResponse(
+        statusCode = 426,
+        body = """{"error":"app_too_old","min_mobile_protocol_revision":3}"""
+      )
+    }
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = markerStorage,
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = httpClient,
+      clock = { clockMs.get() },
+      generateAttemptId = { "attempt-kept-426" }
+    )
+    store.saveCredentials(makeRecord())
+
+    val result = store.refresh()
+    assertEquals(RefreshResult.AppTooOld(minMobileProtocolRevision = 3, serverVersion = null), result)
+    val stored = (storage.read() as CredentialReadResult.Ok).record
+    assertEquals("rt_android_initial+slash/eq=", stored.refreshToken)
+    assertEquals("attempt-kept-426", stored.pendingAttemptId)
+    assertTrue(markerStorage.read().signedIn)
+  }
+
+  @Test
+  fun definitiveInvalidGrantClearsCredentialsAndSignInMarker() {
+    val clockMs = AtomicLong(baseTimeMs + 1_200_000L)
+    val storage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher())
+    val markerStorage = FileSignInMarkerStorage(tempDir)
+    val httpClient = StubAuthHttpClient {
+      AuthHttpResponse(statusCode = 400, body = """{"error":"invalid_grant"}""")
+    }
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = markerStorage,
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = httpClient,
+      clock = { clockMs.get() }
+    )
+    store.saveCredentials(makeRecord())
+
+    val result = store.refresh()
+    assertTrue(result is RefreshResult.TerminalRejected)
+    assertEquals(TerminalRejectionReason.REFRESH_REJECTED, (result as RefreshResult.TerminalRejected).reason)
+    assertEquals("invalid_grant", result.errorCode)
+    assertEquals(CredentialReadResult.Empty, storage.read())
+    assertFalse(markerStorage.read().signedIn)
+  }
+
+  @Test
+  fun resolveTokenEndpointUrlAndFormEncoderEnforceHttpsAndSafeEncoding() {
+    assertNull(OutpostAuthStoreCore.resolveTokenEndpointUrl("http://remote.example.com"))
+    assertEquals(
+      "https://outpost.example.com/api/v1/oauth/token",
+      OutpostAuthStoreCore.resolveTokenEndpointUrl("https://outpost.example.com/")
+    )
+    assertEquals(
+      "http://127.0.0.1:8080/api/v1/oauth/token",
+      OutpostAuthStoreCore.resolveTokenEndpointUrl("http://127.0.0.1:8080")
+    )
+    assertEquals("token=a%2Bb%2Fc%3Dd%26e", FormUrlEncoder.encode(listOf("token" to "a+b/c=d&e")))
+  }
+
+  @Test
+  fun installMarkerAndSignInMarkerPersistAndClearCleanly() {
+    val store = OutpostAuthStoreCore(
+      credentialStorage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher()),
+      signInMarkerStorage = FileSignInMarkerStorage(tempDir),
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = StubAuthHttpClient { error("unexpected network call") }
+    )
+
+    assertFalse(store.hasInstallMarker())
+    store.writeInstallMarker()
+    assertTrue(store.hasInstallMarker())
+
+    assertFalse(store.getSignInMarker().signedIn)
+    store.saveCredentials(makeRecord())
+    val marker = store.getSignInMarker()
+    assertTrue(marker.signedIn)
+    assertEquals("oaf_01ANDROID", marker.familyId)
+
+    store.clearCredentials()
+    assertFalse(store.getSignInMarker().signedIn)
+    assertNotEquals(CredentialReadResult.Empty, CredentialReadResult.Unreadable("x", "y"))
+  }
+
+  @Test
+  fun temporarilyUnavailableStorageReturnsTransientErrorWithoutWiping() {
+    val storage = object : CredentialStorage {
+      override fun read(): CredentialReadResult =
+        CredentialReadResult.TemporarilyUnavailable("io_read_failed", "Temporary I/O lock")
+      override fun save(record: AuthCredentialRecord) {}
+      override fun clear() {
+        error("Must not clear on temporary unavailability")
+      }
+    }
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = FileSignInMarkerStorage(tempDir),
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = StubAuthHttpClient { error("unexpected network call") }
+    )
+
+    val result = store.refresh()
+    assertTrue(result is RefreshResult.TransientError)
+    assertEquals("io_read_failed", (result as RefreshResult.TransientError).errorCode)
+  }
+
+  @Test(expected = java.io.IOException::class)
+  fun clearThrowsWhenTargetFileCannotBeDeleted() {
+    // A non-empty directory at the target path causes File.delete() to return false.
+    val blockerDir = File(tempDir, EncryptedCredentialStorage.DEFAULT_FILENAME)
+    blockerDir.mkdirs()
+    File(blockerDir, "child").writeText("keep")
+
+    val storage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher())
+    storage.clear()
+  }
+}
