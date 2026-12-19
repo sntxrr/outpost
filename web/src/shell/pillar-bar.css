@@ -123,65 +123,63 @@
     box-shadow: none;
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="hybrid"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > :is(.work-surface, .split-pane) {
-      margin: 0.75rem;
-      border-radius: 0.625rem;
-      background: var(--bg-canvas);
-      box-shadow: var(--shadow-sheet);
-      overflow: clip;
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface:not(:has(> .split-pane)) {
-      margin: 0.75rem;
-      border-radius: 0.625rem;
-      background: var(--bg-canvas);
-      box-shadow: var(--shadow-sheet);
-      overflow: clip;
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface:has(> .split-pane),
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane {
-      margin: 0.75rem;
-      border-radius: 0;
-      background: transparent;
-      box-shadow: none;
-      overflow: visible;
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane[data-orientation="vertical"]:not([data-resizable="false"]),
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane[data-orientation="vertical"]:not([data-resizable="false"]) {
-      --split-gap: 0.5rem;
-      column-gap: var(--split-gap);
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane[data-orientation="horizontal"]:not([data-resizable="false"]),
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane[data-orientation="horizontal"]:not([data-resizable="false"]) {
-      --split-gap: 0.5rem;
-      row-gap: var(--split-gap);
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane > .split-pane-separator,
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane > .split-pane-separator {
-      background: transparent;
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane > .split-pane-panel,
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane > .split-pane-panel {
-      border-radius: 0.625rem;
-      background: var(--bg-canvas);
-      box-shadow: var(--shadow-sheet);
-      overflow: clip;
-    }
-
-    :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .pillar-bar[data-overlay="true"] {
-      border-radius: 0.625rem;
-      box-shadow: var(--shadow-sheet);
-      border-block-end-color: transparent;
-    }
+  :root[data-surface="hybrid"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > :is(.work-surface, .split-pane) {
+    margin: 0.75rem;
+    border-radius: 0.625rem;
+    background: var(--bg-canvas);
+    box-shadow: var(--shadow-sheet);
+    overflow: clip;
   }
 
-  @media (forced-colors: active) and (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface:not(:has(> .split-pane)) {
+    margin: 0.75rem;
+    border-radius: 0.625rem;
+    background: var(--bg-canvas);
+    box-shadow: var(--shadow-sheet);
+    overflow: clip;
+  }
+
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface:has(> .split-pane),
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane {
+    margin: 0.75rem;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    overflow: visible;
+  }
+
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane[data-orientation="vertical"]:not([data-resizable="false"]),
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane[data-orientation="vertical"]:not([data-resizable="false"]) {
+    --split-gap: 0.5rem;
+    column-gap: var(--split-gap);
+  }
+
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane[data-orientation="horizontal"]:not([data-resizable="false"]),
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane[data-orientation="horizontal"]:not([data-resizable="false"]) {
+    --split-gap: 0.5rem;
+    row-gap: var(--split-gap);
+  }
+
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane > .split-pane-separator,
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane > .split-pane-separator {
+    background: transparent;
+  }
+
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane > .split-pane-panel,
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane > .split-pane-panel {
+    border-radius: 0.625rem;
+    background: var(--bg-canvas);
+    box-shadow: var(--shadow-sheet);
+    overflow: clip;
+  }
+
+  :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .pillar-bar[data-overlay="true"] {
+    border-radius: 0.625rem;
+    box-shadow: var(--shadow-sheet);
+    border-block-end-color: transparent;
+  }
+
+  @media (forced-colors: active) {
     :root[data-surface="hybrid"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane,
     :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .work-surface > .split-pane > .split-pane-panel,
     :root[data-surface="inset"] .pillar-frame[data-bar-layout="panes"] > .pillar-panes > .split-pane > .split-pane-panel {

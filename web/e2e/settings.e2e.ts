@@ -4,8 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
 import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, regularUser, setPreferences, test, type FakeMailServer } from './instance';
 import {
-  surfaceRowProblems, surfaceStyles, surfaceWalks,
-  type LandmarkReadings, type SurfaceRow, type SurfaceSeed, type SurfaceStyle,
+  phoneLandmarksForRow, phoneRowProblems, surfaceRowProblems, surfaceStyles, surfaceWalks,
+  type LandmarkReadings, type PhoneLandmarkReading, type PhoneLandmarkReadings, type SurfaceRow, type SurfaceSeed, type SurfaceStyle,
 } from './surface-manifest';
 
 test.use({ preSeedAdmin: true });
@@ -132,6 +132,90 @@ async function walkSurfaceRows(page: Page, rows: SurfaceRow[], ids: Partial<Reco
     if (row.ready) await expect(page.locator(row.ready).first(), `${row.ready} on ${row.route}`).toBeVisible();
     const readings = await readInEverySurfaceStyle(page, { frame: row.frame.selector, container: row.container.selector });
     problems.push(...surfaceRowProblems(row, readings));
+  }
+  expect(problems).toEqual([]);
+}
+
+/** Reads the computed style snapshot for one visible landmark selector on phone. */
+async function readPhoneLandmark(page: Page, selector: string): Promise<PhoneLandmarkReading> {
+  await expect(page.locator(selector).first(), `${selector} on ${new URL(page.url()).pathname}`).toBeVisible();
+  return page.evaluate((wanted) => {
+    const style = getComputedStyle(document.querySelector(wanted)!);
+    const sides = ['top', 'right', 'bottom', 'left'].map((side) => {
+      const width = style.getPropertyValue(`border-${side}-width`);
+      const line = style.getPropertyValue(`border-${side}-style`);
+      const drawn = parseFloat(width) > 0 && line !== 'none' && line !== 'hidden';
+      return drawn ? [width, line, style.getPropertyValue(`border-${side}-color`)].join(' ') : 'none';
+    });
+    return {
+      margin: style.margin,
+      radius: style.borderRadius,
+      shadow: style.boxShadow,
+      border: sides,
+      background: style.backgroundColor,
+      image: style.backgroundImage,
+    };
+  }, selector);
+}
+
+/**
+ * Saves each of the three desktop Surface styles via API, reloads, confirms
+ * `data-surface="phone"`, and walks every row in the group to assert identical
+ * computed landmark styles across all three saved styles and phone-look
+ * invariants (no card shadow, no inset margin, no frame radius).
+ */
+async function walkPhoneSurfaceParity(
+  page: Page,
+  context: BrowserContext,
+  origin: string,
+  rows: SurfaceRow[],
+  ids: Partial<Record<SurfaceSeed, string>>,
+) {
+  await turnMotionOff(page);
+  const resolvedPath = (row: SurfaceRow) => {
+    const path = row.route.replace(/\$\w+/, () => {
+      const id = row.seed && ids[row.seed];
+      if (!id) throw new Error(`${row.route} takes an ID but no record was seeded for it`);
+      return id;
+    });
+    return path + (row.search ? '?' + row.search : '');
+  };
+
+  const collected = new Map<string, { frame: Partial<PhoneLandmarkReadings>; container: Partial<PhoneLandmarkReadings> }>();
+  for (const row of rows) {
+    const key = row.route + (row.search ? '?' + row.search : '');
+    collected.set(key, { frame: {}, container: {} });
+  }
+
+  const html = page.locator('html');
+  for (const style of surfaceStyles) {
+    await setPreferences(context, origin, { surface: style });
+    if (page.url() !== 'about:blank') {
+      await page.reload();
+      await expect(html).toHaveAttribute('data-surface', 'phone');
+    }
+    for (const row of rows) {
+      const key = row.route + (row.search ? '?' + row.search : '');
+      const landmarks = phoneLandmarksForRow(row);
+      await page.goto(resolvedPath(row));
+      if (row.ready) await expect(page.locator(row.ready).first(), `${row.ready} on ${row.route}`).toBeVisible();
+      await expect(html, `${key} under saved ${style}`).toHaveAttribute('data-surface', 'phone');
+      const entry = collected.get(key)!;
+      entry.frame[style] = await readPhoneLandmark(page, landmarks.frame.selector);
+      entry.container[style] = await readPhoneLandmark(page, landmarks.container.selector);
+    }
+  }
+
+  const problems: string[] = [];
+  for (const row of rows) {
+    const key = row.route + (row.search ? '?' + row.search : '');
+    const entry = collected.get(key)!;
+    problems.push(
+      ...phoneRowProblems(row, {
+        frame: entry.frame as PhoneLandmarkReadings,
+        container: entry.container as PhoneLandmarkReadings,
+      }),
+    );
   }
   expect(problems).toEqual([]);
 }
@@ -1693,5 +1777,45 @@ test.describe('Settings at phone size', () => {
     await expect(html).toHaveAttribute('data-surface', 'flat');
     await expect(phoneNote).toHaveCount(0);
     await expect(surfaceFieldset.getByRole('radio', { name: /Flat Architectural/ })).toBeChecked();
+  });
+
+  test('every App ignores saved Surface style and obeys phone-look invariants upright (390×800)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.apps, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.apps, ids);
+  });
+
+  test('every User Settings section ignores saved Surface style and obeys phone-look invariants upright (390×800)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.settings, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.settings, ids);
+  });
+
+  test('every Admin page ignores saved Surface style and obeys phone-look invariants upright (390×800)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.admin, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.admin, ids);
+  });
+});
+
+test.describe('Phone Surface parity sideways (844×390 touch)', () => {
+  test.use({ viewport: { width: 844, height: 390 }, hasTouch: true });
+
+  test('every App ignores saved Surface style and obeys phone-look invariants sideways (844×390)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.apps, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.apps, ids);
+  });
+
+  test('every User Settings section ignores saved Surface style and obeys phone-look invariants sideways (844×390)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.settings, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.settings, ids);
+  });
+
+  test('every Admin page ignores saved Surface style and obeys phone-look invariants sideways (844×390)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.admin, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.admin, ids);
   });
 });

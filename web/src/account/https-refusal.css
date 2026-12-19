@@ -88,64 +88,60 @@
   }
 
   /* Tablet and desktop: keep Inset & Cards, Inset & Flat, and Flat Architectural visually distinct. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .standalone-panel:has(.https-refusal) {
-      border-radius: 0.75rem;
-      box-shadow: var(--shadow-sheet);
-    }
-
-    :root[data-surface="hybrid"] .standalone-panel:has(.https-refusal) {
-      border: 1px solid var(--border-hairline);
-      border-radius: 0.625rem;
-      box-shadow: none;
-    }
-
-    :root[data-surface="hybrid"] .https-refusal-callout {
-      background: color-mix(in oklab, var(--bg-subtle) 65%, var(--bg-canvas));
-      border-radius: 0.5rem;
-    }
-
-    :root[data-surface="flat"] .standalone-panel:has(.https-refusal) {
-      border: 1px solid var(--border-strong);
-      border-radius: 0.25rem;
-      box-shadow: none;
-    }
-
-    :root[data-surface="flat"] .https-refusal-callout {
-      background: transparent;
-      border-radius: 0.25rem;
-      border-inline-start: 2px solid var(--status-warn);
-    }
-
-    :root[data-surface="flat"] .https-refusal[data-reason="https_required"] .https-refusal-callout {
-      border-inline-start-color: var(--accent);
-    }
+  :root[data-surface="inset"] .standalone-panel:has(.https-refusal) {
+    border-radius: 0.75rem;
+    box-shadow: var(--shadow-sheet);
   }
 
-  /* Single phone look (<768px or coarse touch <500px tall): edge to edge, hairline dividers, tight padding. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    .standalone:has(.https-refusal) {
-      place-items: start stretch;
-      padding: 0;
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="hybrid"] .standalone-panel:has(.https-refusal) {
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.625rem;
+    box-shadow: none;
+  }
 
-    .standalone-panel:has(.https-refusal) {
-      max-inline-size: none;
-      border: 0;
-      border-radius: 0;
-      box-shadow: none;
-      padding: 1.5rem 1rem;
-    }
+  :root[data-surface="hybrid"] .https-refusal-callout {
+    background: color-mix(in oklab, var(--bg-subtle) 65%, var(--bg-canvas));
+    border-radius: 0.5rem;
+  }
 
-    .https-refusal-callout {
-      border-inline: 0;
-      border-radius: 0;
-      padding-inline: 0;
-      padding-block: 0.875rem;
-      background: transparent;
-      border-block: 1px solid var(--border-hairline);
-    }
+  :root[data-surface="flat"] .standalone-panel:has(.https-refusal) {
+    border: 1px solid var(--border-strong);
+    border-radius: 0.25rem;
+    box-shadow: none;
+  }
+
+  :root[data-surface="flat"] .https-refusal-callout {
+    background: transparent;
+    border-radius: 0.25rem;
+    border-inline-start: 2px solid var(--status-warn);
+  }
+
+  :root[data-surface="flat"] .https-refusal[data-reason="https_required"] .https-refusal-callout {
+    border-inline-start-color: var(--accent);
+  }
+
+  /* Single phone look (#1002): edge to edge, hairline dividers, tight padding. */
+  :root[data-surface="phone"] .standalone:has(.https-refusal) {
+    place-items: start stretch;
+    padding: 0;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .standalone-panel:has(.https-refusal) {
+    max-inline-size: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 1.5rem var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .https-refusal-callout {
+    border-inline: 0;
+    border-radius: 0;
+    padding-inline: 0;
+    padding-block: 0.875rem;
+    background: transparent;
+    border-block: 1px solid var(--border-hairline);
   }
 
   @media (forced-colors: active) {
