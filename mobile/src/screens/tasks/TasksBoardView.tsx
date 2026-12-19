@@ -7,7 +7,7 @@ import {
   Clock,
 } from 'lucide-react-native';
 import React, { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { shadowTokenToStyle, WorkSurface } from '@/surfaces';
 import type {
@@ -30,6 +30,8 @@ export interface TasksBoardViewProps {
   readonly onToggleComplete: (taskId: string) => void;
   readonly onMoveToColumn: (taskId: string, columnId: SyntheticTaskColumnId) => void;
   readonly onToggleSubtask: (taskId: string, subtaskId: string) => void;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void | Promise<void>;
 }
 
 /**
@@ -45,6 +47,8 @@ export function TasksBoardView({
   onToggleComplete,
   onMoveToColumn,
   onToggleSubtask,
+  refreshing = false,
+  onRefresh,
 }: TasksBoardViewProps) {
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
@@ -156,6 +160,18 @@ export function TasksBoardView({
               <ScrollView
                 style={styles.columnCardsScroll}
                 contentContainerStyle={styles.columnCardsContent}
+                alwaysBounceVertical
+                refreshControl={
+                  onRefresh ? (
+                    <RefreshControl
+                      testID={`tasks-board-refresh-${column.id}`}
+                      refreshing={refreshing}
+                      onRefresh={() => void onRefresh()}
+                      tintColor={colors.accent}
+                      colors={[colors.accent]}
+                    />
+                  ) : undefined
+                }
                 showsVerticalScrollIndicator={false}
               >
                 {columnTasks.length === 0 ? (

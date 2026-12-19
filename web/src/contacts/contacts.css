@@ -826,6 +826,37 @@
 .contacts-surface .contact-quick-action:hover {
   background: var(--bg-hover);
 }
+.contacts-surface .contact-quick-action.contact-vip-toggle {
+  color: var(--text-secondary);
+}
+.contacts-surface .contact-quick-action.contact-vip-toggle:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.contacts-surface .contact-quick-action.contact-vip-toggle[aria-pressed="true"] {
+  border-color: var(--selection-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.contacts-surface .contact-quick-action.contact-vip-toggle[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--selection-bg);
+}
+.contacts-surface .contact-quick-action.contact-vip-toggle:disabled,
+.contacts-surface .contact-quick-action.contact-vip-toggle:disabled:hover {
+  opacity: .55;
+  cursor: default;
+  background: var(--bg-canvas);
+}
+.contacts-surface .contact-quick-action.contact-vip-toggle[aria-pressed="true"]:disabled,
+.contacts-surface .contact-quick-action.contact-vip-toggle[aria-pressed="true"]:disabled:hover {
+  background: var(--accent-soft);
+}
+@media (forced-colors: active) {
+  .contacts-surface .contact-quick-action.contact-vip-toggle[aria-pressed="true"] {
+    border-color: Highlight;
+    color: Highlight;
+  }
+}
 .contact-fields {
   display: grid;
   margin: 0;

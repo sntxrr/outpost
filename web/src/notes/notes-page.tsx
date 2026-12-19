@@ -15,6 +15,7 @@ import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { SplitPane } from '../components/ui/split-pane';
 import { showToast } from '../components/ui/toast';
 import { isIndexing, useListing } from '../drive/listing';
+import { DriveShareDialog, useSharePolicy, type ShareableItem } from '../drive/shares';
 import { canTransferTo } from '../drive/transfer';
 import { useDriveUploads } from '../drive/uploads';
 import { useIsPhone } from '../lib/phone';
@@ -30,7 +31,7 @@ import {
   createNoteRequest, getNoteRequest, isPinnedNotesListQueryKey, toMarkdownFilename, useNoteFolderStatus, useNotesList,
   type ListedNote, type NoteDocument, type NoteFolder, type NoteList,
 } from './api';
-import type { NoteMenuActions } from './note-actions';
+import { canShareNote, noteToShareableItem, type NoteMenuActions } from './note-actions';
 import { NotesFolderPane } from './folder-pane';
 import { RecentlyDeletedList } from './recently-deleted';
 import { moveFolderWithUndo, moveNotesWithUndo, NoteMoveDialog, type MovableFolder, type MovableNote } from './move-dialog';
@@ -132,6 +133,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   const router = useRouter();
   const queryClient = useQueryClient();
   const { canWrite, canDelete, readOnly } = useDriveUploads();
+  const { enabled: sharingEnabled } = useSharePolicy(userID);
   const noteTasks = useAddToTasksController(userID, null);
   const foldersScreen = phone && search.view === 'folders' && !noteID;
   const scratchpadView = search.view === 'scratchpad' && !noteID && search.in !== 'deleted';
@@ -141,6 +143,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   const [moving, setMoving] = useState<readonly MovableNote[]>();
   const [movingFolder, setMovingFolder] = useState<MovableFolder>();
   const [renamingFolder, setRenamingFolder] = useState<NoteFolder>();
+  const [sharing, setSharing] = useState<ShareableItem>();
   const editor = useRef<NoteEditorHandle>(null);
   const deleting = useRef(false);
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({});
@@ -992,7 +995,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     },
   });
 
-  function menuFor(note: { id: string; title: string; parent_id?: string | null }, pinned: boolean, fromList: boolean): NoteMenuActions {
+  function menuFor(note: { id: string; name: string; title: string; parent_id?: string | null }, pinned: boolean, fromList: boolean): NoteMenuActions {
     const open = note.id === noteID;
     return {
       pinned,
@@ -1016,6 +1019,9 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
           if (item) setMoving([item]);
         }
       } : undefined,
+      share: canShareNote({ sharingEnabled, deleted: deletedView })
+        ? () => setSharing(noteToShareableItem(note))
+        : undefined,
       showInDrive: () => void navigate({ to: '/drive', search: { folder: note.parent_id || undefined, select: note.id } }),
       addToNewTask: fromList ? () => noteTasks.startNewTask({ kind: 'note', id: note.id, title: note.title }) : undefined,
       addToExistingTask: fromList ? () => noteTasks.openExistingPicker({ kind: 'note', id: note.id, title: note.title }) : undefined,
@@ -1486,6 +1492,9 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
           await moveFolderWithUndo({ folder: movingFolder, destination, destinationName, after: refresh });
           if (destination) setOpenFolders((previous) => ({ ...previous, [destination]: true }));
         }} />}
+      {!deletedView && sharing && (
+        <DriveShareDialog userID={userID} item={sharing} close={() => setSharing(undefined)} />
+      )}
       <Outlet />
     </PillarLayout>
   );

@@ -1870,7 +1870,17 @@ func (s *Service) fetchArchiveSection(
 				}
 				if n > readCap {
 					if readCap >= int64(maxBlobDecompressedBytes) {
-						_, _ = io.Copy(io.Discard, data.Literal)
+						drained, derr := io.Copy(io.Discard, data.Literal)
+						fetchedBytes += drained
+						*dailyBytesUsed += drained
+						if derr != nil {
+							abortConn(false)
+							return fetchedBytes, received, false, false, false, fmt.Errorf("drain oversized archived mail section: %w", derr)
+						}
+						if litSize > 0 && n+drained < litSize {
+							abortConn(false)
+							return fetchedBytes, received, false, false, false, fmt.Errorf("drain oversized archived mail section: %w", io.ErrUnexpectedEOF)
+						}
 						oversized = true
 						gotBody = true
 						continue

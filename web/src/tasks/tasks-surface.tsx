@@ -81,7 +81,7 @@ export function TasksToolbar({
             aria-checked={view === 'board'}
             onClick={() => onNavigateView({ view: 'board' })}
           >
-            <Columns3 size={14} aria-hidden="true" /> Columns
+            <Columns3 size={14} aria-hidden="true" /> Board
           </button>
           <button
             type="button"

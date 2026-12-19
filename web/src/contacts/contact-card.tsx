@@ -21,6 +21,7 @@ import { AddToTasksMenu } from '../tasks/add-to-tasks';
 import { LinkedTasksList } from '../tasks/linked-tasks';
 import { ContactGroupChips } from './contact-groups';
 import { RecentMail } from './contact-mail';
+import { ContactMailVIPToggle } from './contact-mail-vip';
 import { avatarLook, displayName } from './contact-list';
 import { ContactAvatar } from './contact-photo';
 
@@ -179,11 +180,12 @@ function QuickAction({ icon: Icon, label, choices, act }: {
   );
 }
 
-export function ContactCard({ userID, card, readOnly, busy, back, editShortcut, barReplaced, detailRef, staleNotice, edit, remove, move }: {
+export function ContactCard({ userID, card, readOnly, busy, trashed = false, back, editShortcut, barReplaced, detailRef, staleNotice, edit, remove, move }: {
   userID: string;
   card: Card;
   readOnly: boolean;
   busy: boolean;
+  trashed?: boolean;
   back?: () => void;
   editShortcut?: string;
   barReplaced?: boolean;
@@ -255,6 +257,15 @@ export function ContactCard({ userID, card, readOnly, busy, back, editShortcut, 
               align="start"
               testID="contact-add-to-tasks"
             />
+            {!trashed && (
+              <ContactMailVIPToggle
+                key={'vip:' + card.id}
+                userID={userID}
+                contactID={card.id}
+                contactName={name}
+                disabled={busy}
+              />
+            )}
           </div>
           <ContactGroupChips key={card.id} scope={{ userID, bookID: card.address_book_id }} contactID={card.id} readOnly={readOnly}
             assigning={dialog === 'groups'} doneAssigning={() => setDialog(undefined)} finalFocus={more} />

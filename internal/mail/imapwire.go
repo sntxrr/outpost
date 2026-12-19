@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // imapWire sits between go-imap's client and the (already decrypted) server
@@ -144,7 +145,8 @@ func readIMAPRecord(r *bufio.Reader) ([]byte, error) {
 	return finishIMAPRecord(r, line, maxHeldLiteral, maxHeldRecord)
 }
 
-// Read is called only by the go-imap client's reader goroutine.
+// Read is called by the go-imap client's reader goroutine and, while a FETCH
+// literal is open, by the caller reading that literal.
 func (w *imapWire) Read(p []byte) (int, error) {
 	for len(w.out) == 0 {
 		if w.literal > 0 {
@@ -155,6 +157,13 @@ func (w *imapWire) Read(p []byte) (int, error) {
 				w.midRecord = true
 			}
 			if err != nil {
+				// A clean EOF while literal bytes remain is a truncated
+				// transfer, not end-of-literal. Returning io.ErrUnexpectedEOF
+				// prevents io.ReadAll from silently accepting truncated bytes
+				// and keeps go-imap's decoder from clearing its literal flag.
+				if errors.Is(err, io.EOF) && w.literal > 0 {
+					err = io.ErrUnexpectedEOF
+				}
 				w.fail(err)
 			}
 			return n, err
@@ -614,4 +623,122 @@ func dropDualIMAP4rev2(caps string) (string, bool) {
 		out = append(out, tok)
 	}
 	return strings.Join(out, " "), true
+}
+
+// collectFetchSafe drains a FetchCommand into FetchMessageBuffers without
+// triggering go-imap/v2's mid-literal discard race.
+//
+// In go-imap/v2 v2.0.0-beta.9, fetchLiteralReader.Read closes its done channel
+// on any non-nil error (including a mid-literal EOF), waking Client.read()
+// while the underlying io.LimitedReader still has unread bytes (N > 0).
+// Calling msg.Next(), FetchMessageData.Collect()'s deferred discard(), or
+// cmd.Close() afterwards calls FetchItemDataBodySection.discard() -> lit.Read()
+// concurrently with Client.read() on go-imap's internal bufio.Reader and on
+// imapWire. When a literal errors or ends short of lit.Size(), we close client
+// instead of draining the command and return the error directly.
+func collectFetchSafe(client *imapclient.Client, cmd *imapclient.FetchCommand) ([]*imapclient.FetchMessageBuffer, error) {
+	var msgs []*imapclient.FetchMessageBuffer
+	for {
+		msg := cmd.Next()
+		if msg == nil {
+			break
+		}
+		buf := &imapclient.FetchMessageBuffer{SeqNum: msg.SeqNum}
+		for {
+			item := msg.Next()
+			if item == nil {
+				break
+			}
+			switch data := item.(type) {
+			case imapclient.FetchItemDataBodySection:
+				b, err := readAllFetchLiteral(data.Literal)
+				if err != nil {
+					if client != nil {
+						_ = client.Close()
+					}
+					return msgs, err
+				}
+				buf.BodySection = append(buf.BodySection, imapclient.FetchBodySectionBuffer{
+					Section: data.Section,
+					Bytes:   b,
+				})
+			case imapclient.FetchItemDataBinarySection:
+				b, err := readAllFetchLiteral(data.Literal)
+				if err != nil {
+					if client != nil {
+						_ = client.Close()
+					}
+					return msgs, err
+				}
+				buf.BinarySection = append(buf.BinarySection, imapclient.FetchBinarySectionBuffer{
+					Section: data.Section,
+					Bytes:   b,
+				})
+			case imapclient.FetchItemDataFlags:
+				buf.Flags = data.Flags
+			case imapclient.FetchItemDataEnvelope:
+				buf.Envelope = data.Envelope
+			case imapclient.FetchItemDataInternalDate:
+				buf.InternalDate = data.Time
+			case imapclient.FetchItemDataRFC822Size:
+				buf.RFC822Size = data.Size
+			case imapclient.FetchItemDataUID:
+				buf.UID = data.UID
+			case imapclient.FetchItemDataBodyStructure:
+				buf.BodyStructure = data.BodyStructure
+			case imapclient.FetchItemDataBinarySectionSize:
+				buf.BinarySectionSize = append(buf.BinarySectionSize, data)
+			case imapclient.FetchItemDataModSeq:
+				buf.ModSeq = data.ModSeq
+			}
+		}
+		msgs = append(msgs, buf)
+	}
+	return msgs, cmd.Close()
+}
+
+func readAllFetchLiteral(lit imap.LiteralReader) ([]byte, error) {
+	if lit == nil {
+		return nil, nil
+	}
+	litSize := lit.Size()
+	b, err := io.ReadAll(lit)
+	if err != nil {
+		return b, err
+	}
+	if litSize > 0 && int64(len(b)) < litSize {
+		return b, io.ErrUnexpectedEOF
+	}
+	return b, nil
+}
+
+// readCappedFetchLiteral reads up to capBytes+1 bytes from lit and, when the
+// literal exceeds capBytes, drains the remainder so the IMAP stream stays
+// framed. When err != nil, go-imap/v2's fetchLiteralReader may have woken
+// Client.read() while unread literal bytes remain; callers MUST close the
+// client/connection instead of calling msg.Next() or cmd.Close().
+func readCappedFetchLiteral(lit imap.LiteralReader, capBytes int64) (data []byte, oversized bool, err error) {
+	if lit == nil {
+		return nil, false, nil
+	}
+	litSize := lit.Size()
+	b, err := io.ReadAll(io.LimitReader(lit, capBytes+1))
+	if err != nil {
+		return b, false, err
+	}
+	n := int64(len(b))
+	if n > capBytes {
+		drained, derr := io.Copy(io.Discard, lit)
+		if derr != nil {
+			return nil, true, derr
+		}
+		if litSize > 0 && n+drained < litSize {
+			return nil, true, io.ErrUnexpectedEOF
+		}
+		return nil, true, nil
+	}
+	if litSize > 0 && n < litSize {
+		return b, false, io.ErrUnexpectedEOF
+	}
+	return b, false, nil
 }

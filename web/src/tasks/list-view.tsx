@@ -451,7 +451,7 @@ export function ListView({
             value={prefs.groupBy}
             onChange={(event) => onChangePrefs({ ...prefs, groupBy: event.target.value as ListGroupBy })}
           >
-            <option value="column">Column</option>
+            <option value="column">Stage</option>
             <option value="due">Due date</option>
             <option value="priority">Priority</option>
             <option value="tag">Tag</option>

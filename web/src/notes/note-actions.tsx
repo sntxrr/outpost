@@ -9,6 +9,30 @@ import {
 } from '../components/ui/context-menu';
 import { IconButton } from '../components/ui/icon-button';
 import { Menu, MenuRadioGroup, MenuRadioIndicator, MenuRadioItem, MenuSeparator, MenuTrigger } from '../components/ui/menu';
+import type { ShareableItem } from '../drive/shares';
+
+/** Drive item metadata a Note carries into the shared DriveShareDialog. */
+export interface ShareableNote {
+  id: string;
+  name: string;
+}
+
+/** Whether a Note menu may offer Share (hidden in Recently deleted and when Admin has paused sharing). */
+export function canShareNote({ sharingEnabled, deleted = false }: {
+  sharingEnabled: boolean;
+  deleted?: boolean;
+}): boolean {
+  return sharingEnabled && !deleted;
+}
+
+/** Maps a Note (ListedNote or NoteDocument) to the Drive item shape DriveShareDialog expects. */
+export function noteToShareableItem(note: ShareableNote): ShareableItem {
+  return {
+    id: note.id,
+    name: note.name,
+    kind: 'file',
+  };
+}
 
 /** What a note's ⋯ menu and right-click menu can do; a missing action leaves its item out. */
 export interface NoteMenuActions {
@@ -17,6 +41,7 @@ export interface NoteMenuActions {
   rename?: () => void;
   duplicate?: () => void;
   move?: () => void;
+  share?: () => void;
   showInDrive?: () => void;
   addToNewTask?: () => void;
   addToExistingTask?: () => void;
@@ -54,6 +79,13 @@ export const noteMenuActionTable = defineContextMenuActions<NoteMenuActions>([
     scope: 'batch',
     visible: ({ target }) => Boolean(target.move),
     onSelect: ({ target }) => target.move?.(),
+  },
+  {
+    id: 'share',
+    label: 'Share',
+    scope: 'single',
+    visible: ({ target }) => Boolean(target.share),
+    onSelect: ({ target }) => target.share?.(),
   },
   {
     id: 'show-in-drive',

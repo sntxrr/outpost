@@ -1,5 +1,6 @@
 export { AppearancePreviewCard } from './AppearancePreviewCard';
 export { AppearanceScreen, type AppearanceScreenProps } from './AppearanceScreen';
+export { MailSettingsScreen } from './MailSettingsScreen';
 export {
   APPEARANCE_PREFERENCES_QUERY_KEY,
   buildMobilePreferencePatchBody,

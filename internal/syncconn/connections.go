@@ -296,56 +296,72 @@ func (s *Service) PreviewDisconnect(ctx context.Context, workspaceID, connection
 // DisconnectConnection removes or detaches a Sync Connection's mirrored
 // Calendars and Address Books and deletes the connection row.
 func (s *Service) DisconnectConnection(ctx context.Context, p *authctx.Principal, connectionID string, expectedEvents, expectedContacts int64, keepCopies bool) error {
-	return s.writeTx(ctx, p, false, false, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
-		kind, err := q.GetSyncConnectionKind(ctx, sqlcgen.GetSyncConnectionKindParams{WorkspaceID: workspace, ID: connectionID})
-		if err != nil {
-			return err
-		}
-		linked := sql.NullString{String: connectionID, Valid: true}
-		count, err := q.CountSyncConnectionEvents(ctx, sqlcgen.CountSyncConnectionEventsParams{WorkspaceID: workspace, SyncConnectionID: linked})
-		if err != nil {
-			return err
-		}
-		if count != expectedEvents {
-			return httpx.NewProblem(409, "disconnect_count_changed", "The number of events changed. Review the updated count.")
-		}
-		people, err := q.CountSyncConnectionContacts(ctx, sqlcgen.CountSyncConnectionContactsParams{WorkspaceID: workspace, SyncConnectionID: linked})
-		if err != nil {
-			return err
-		}
-		if people != expectedContacts {
-			return httpx.NewProblem(409, "disconnect_count_changed", "The number of contacts changed. Review the updated count.")
-		}
-		books, err := q.ListSyncConnectionAddressBooks(ctx, sqlcgen.ListSyncConnectionAddressBooksParams{WorkspaceID: workspace, SyncConnectionID: linked})
-		if err != nil {
-			return err
-		}
-		for _, book := range books {
-			if err := s.disconnectSyncedAddressBookTx(ctx, q, workspace, book.ID, keepCopies); err != nil {
+	if p == nil {
+		return authctx.ErrUnauthenticated
+	}
+	// Serialize the credential snapshot and row deletion against any in-flight
+	// OAuth token refresh for this connection, so post-delete webhook cleanup
+	// sees any freshly persisted credentials instead of racing with a
+	// concurrent refresh and issuing a second upstream token exchange.
+	var cleanup *googleDisconnectCleanup
+	err := s.oauth.WithRefreshLock(ctx, refreshLockKey(connectionID), func() error {
+		return s.writeTx(ctx, p, false, false, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
+			kind, err := q.GetSyncConnectionKind(ctx, sqlcgen.GetSyncConnectionKindParams{WorkspaceID: workspace, ID: connectionID})
+			if err != nil {
 				return err
 			}
-		}
-		calendars, err := q.ListSyncConnectionCalendars(ctx, sqlcgen.ListSyncConnectionCalendarsParams{WorkspaceID: workspace, SyncConnectionID: linked})
-		if err != nil {
-			return err
-		}
-		// Deleting the connection row below also ends any queued or running
-		// sync: a job re-reads it before every write.
-		for _, cal := range calendars {
-			if err := s.disconnectSubscriptionCalendarTx(ctx, q, workspace, cal.ID, keepCopies); err != nil {
+			linked := sql.NullString{String: connectionID, Valid: true}
+			count, err := q.CountSyncConnectionEvents(ctx, sqlcgen.CountSyncConnectionEventsParams{WorkspaceID: workspace, SyncConnectionID: linked})
+			if err != nil {
 				return err
 			}
-		}
-		if kind == KindGoogle {
-			if err := s.stopGoogleChannelsOnDisconnectTx(ctx, q, workspace, connectionID); err != nil {
+			if count != expectedEvents {
+				return httpx.NewProblem(409, "disconnect_count_changed", "The number of events changed. Review the updated count.")
+			}
+			people, err := q.CountSyncConnectionContacts(ctx, sqlcgen.CountSyncConnectionContactsParams{WorkspaceID: workspace, SyncConnectionID: linked})
+			if err != nil {
 				return err
 			}
-		}
-		if err := q.DeleteSyncConnection(ctx, sqlcgen.DeleteSyncConnectionParams{WorkspaceID: workspace, ID: connectionID}); err != nil {
-			return err
-		}
-		return s.recordChangeTx(ctx, q, workspace, "sync_connection", connectionID, "", "", wsync.OpDelete)
+			if people != expectedContacts {
+				return httpx.NewProblem(409, "disconnect_count_changed", "The number of contacts changed. Review the updated count.")
+			}
+			books, err := q.ListSyncConnectionAddressBooks(ctx, sqlcgen.ListSyncConnectionAddressBooksParams{WorkspaceID: workspace, SyncConnectionID: linked})
+			if err != nil {
+				return err
+			}
+			for _, book := range books {
+				if err := s.disconnectSyncedAddressBookTx(ctx, q, workspace, book.ID, keepCopies); err != nil {
+					return err
+				}
+			}
+			calendars, err := q.ListSyncConnectionCalendars(ctx, sqlcgen.ListSyncConnectionCalendarsParams{WorkspaceID: workspace, SyncConnectionID: linked})
+			if err != nil {
+				return err
+			}
+			// Deleting the connection row below also ends any queued or running
+			// sync: a job re-reads it before every write.
+			for _, cal := range calendars {
+				if err := s.disconnectSubscriptionCalendarTx(ctx, q, workspace, cal.ID, keepCopies); err != nil {
+					return err
+				}
+			}
+			if kind == KindGoogle {
+				cleanup, err = s.prepareGoogleChannelCleanupTx(ctx, q, workspace, connectionID)
+				if err != nil {
+					return err
+				}
+			}
+			if err := q.DeleteSyncConnection(ctx, sqlcgen.DeleteSyncConnectionParams{WorkspaceID: workspace, ID: connectionID}); err != nil {
+				return err
+			}
+			return s.recordChangeTx(ctx, q, workspace, "sync_connection", connectionID, "", "", wsync.OpDelete)
+		})
 	})
+	if err != nil {
+		return err
+	}
+	s.stopGoogleChannels(ctx, cleanup)
+	return nil
 }
 
 func (s *Service) disconnectSubscriptionCalendarTx(ctx context.Context, q *sqlcgen.Queries, workspace, calendarID string, keep bool) error {

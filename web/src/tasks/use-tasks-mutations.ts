@@ -264,7 +264,7 @@ export function useTasksMutations({
         return true;
       } catch (err) {
         showToast({
-          message: 'Could not add column',
+          message: 'Could not add stage',
           detail: err instanceof Error ? err.message : undefined,
           tone: 'error',
         });
@@ -283,7 +283,7 @@ export function useTasksMutations({
         return true;
       } catch (err) {
         showToast({
-          message: 'Could not rename column',
+          message: 'Could not rename stage',
           detail: err instanceof Error ? err.message : undefined,
           tone: 'error',
         });
@@ -305,11 +305,11 @@ export function useTasksMutations({
           : { column, after_id: target.id },
         {
           onSuccess: () => {
-            announceTaskAction(`Moved column ${column.name} ${direction}`);
+            announceTaskAction(`Moved stage ${column.name} ${direction}`);
           },
           onError: (err) => {
             showToast({
-              message: 'Could not reorder column',
+              message: 'Could not reorder stage',
               detail: err instanceof Error ? err.message : undefined,
               tone: 'error',
             });
@@ -330,11 +330,11 @@ export function useTasksMutations({
         },
         {
           onSuccess: () => {
-            announceTaskAction(`Moved column ${column.name}`);
+            announceTaskAction(`Moved stage ${column.name}`);
           },
           onError: (err) => {
             showToast({
-              message: 'Could not reorder column',
+              message: 'Could not reorder stage',
               detail: err instanceof Error ? err.message : undefined,
               tone: 'error',
             });

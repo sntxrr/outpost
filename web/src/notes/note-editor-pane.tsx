@@ -574,7 +574,11 @@ export function NoteEditorPane({
               {canDelete && menu(doc).remove && <IconButton icon={Trash2} label="Delete note" className="notes-delete-button"
                 disabled={working || session.offline} onClick={() => menu(doc).remove?.()} />}
               <NoteMenuButton title={doc.title} className="notes-editor-menu"
-                actions={{ ...(menuActions ?? menu(doc)), ...(back ? { mode: { value: mode, set: setMode } } : {}) }}
+                actions={{
+                  ...(menuActions ?? menu(doc)),
+                  ...(missing ? { share: undefined } : {}),
+                  ...(back ? { mode: { value: mode, set: setMode } } : {}),
+                }}
                 onOpenChange={(open) => { if (open) setMenuActions(menu(doc)); }} />
             </>}
           </div>

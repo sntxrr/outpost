@@ -350,7 +350,7 @@ export function BoardColumn({
           trigger={
             <MenuTrigger
               className="tasks-column-menu-trigger"
-              aria-label={`Column actions for ${column.name}`}
+              aria-label={`Stage actions for ${column.name}`}
               data-testid={`tasks-column-menu-${slug}`}
             >
               <MoreHorizontal size={14} aria-hidden="true" />
@@ -382,7 +382,7 @@ export function BoardColumn({
                 className="menu-item tasks-menu-danger"
                 onClick={() => onRequestDeleteColumn(column, cards.length)}
               >
-                Delete column…
+                Delete stage…
               </MenuItem>
             </>
           )}

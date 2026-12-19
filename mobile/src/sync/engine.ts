@@ -401,6 +401,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       maxPages,
       signal,
       reachability,
+      clock,
       invalidationRegistry,
       onRebuildCache: rebuildCache,
       nowIso: () => clock.nowIso(),
@@ -461,6 +462,11 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
         });
         return;
       }
+      reachability.recordFailure(
+        reachability.getOsNetworkConnected() === false
+          ? 'network_offline'
+          : 'instance_unreachable',
+      );
       scheduleReconnect(gen, 'No access token available for event stream');
       return;
     }
@@ -469,6 +475,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     emitSnapshot();
 
     let connectedAt: number | null = null;
+    let lastActivityAt: number | null = null;
 
     const outcome = await connectMobileSseStream({
       instanceUrl: baseUrl,
@@ -478,6 +485,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       pillars,
       protocolRevision,
       fetchImpl,
+      clock,
       onOpen(info) {
         if (!isCurrent(gen)) {
           return;
@@ -504,12 +512,14 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
         if (!isCurrent(gen)) {
           return;
         }
+        lastActivityAt = clock.now();
         reachability.recordSuccess(clock.nowIso());
       },
       onEvent(msg) {
         if (!isCurrent(gen)) {
           return;
         }
+        lastActivityAt = clock.now();
         reachability.recordSuccess(clock.nowIso());
         enqueueEventWork(gen, () => handleSseMessage(gen, msg));
       },
@@ -523,7 +533,17 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       return;
     }
 
-    if (connectedAt !== null && clock.now() - connectedAt >= healthyDurationMs) {
+    const wasHeartbeatTimeout =
+      outcome.kind === 'disconnected' && outcome.reason === 'heartbeat_timeout';
+    const healthyElapsed =
+      connectedAt !== null
+        ? (wasHeartbeatTimeout
+            ? lastActivityAt !== null
+              ? lastActivityAt - connectedAt
+              : 0
+            : clock.now() - connectedAt)
+        : 0;
+    if (connectedAt !== null && healthyElapsed >= healthyDurationMs) {
       resetBackoff();
     }
 

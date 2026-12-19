@@ -272,8 +272,8 @@ export function NewTaskDialogBody({
           </section>
         </div>
         <aside className="task-dialog-fields">
-          <Field label="Column">
-            <select aria-label="Column" value={selectedColID} onChange={(e) => setSelectedColID(e.target.value)}>
+          <Field label="Stage">
+            <select aria-label="Stage" value={selectedColID} onChange={(e) => setSelectedColID(e.target.value)}>
               {columns.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}

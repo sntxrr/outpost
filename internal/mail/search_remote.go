@@ -1081,20 +1081,33 @@ func (s *Service) fetchRemoteBodies(
 					}
 				}
 				readCap := min(int64(maxBlobDecompressedBytes), res+budget.remainingBytes())
+				litSize := data.Literal.Size()
 				b, err := io.ReadAll(io.LimitReader(data.Literal, readCap+1))
 				if err != nil {
-					_ = cmd.Close()
+					_ = client.Close()
 					return fmt.Errorf("read fetched message body: %w", err)
 				}
 				if int64(len(b)) > readCap {
 					if readCap >= maxBlobDecompressedBytes {
 						// Single message over the per-blob cap: drain and skip.
-						_, _ = io.Copy(io.Discard, data.Literal)
+						drained, derr := io.Copy(io.Discard, data.Literal)
+						if derr != nil {
+							_ = client.Close()
+							return fmt.Errorf("drain oversized message body: %w", derr)
+						}
+						if litSize > 0 && int64(len(b))+drained < litSize {
+							_ = client.Close()
+							return fmt.Errorf("drain oversized message body: %w", io.ErrUnexpectedEOF)
+						}
 						continue
 					}
 					budget.markLimited()
 					abortFetch()
 					return errRemoteBudgetExceeded
+				}
+				if litSize > 0 && int64(len(b)) < litSize {
+					_ = client.Close()
+					return fmt.Errorf("read fetched message body: %w", io.ErrUnexpectedEOF)
 				}
 				raw, ok = b, true
 			}

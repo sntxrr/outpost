@@ -203,7 +203,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await bravoMenu.focus();
     await page.keyboard.press('Enter');
     const menu = page.getByRole('menu', { name: 'Actions for Bravo' });
-    await expect(menu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(menu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
     // The menu names its note, and the note's row stays marked while it is open.
     await expect(menu.locator('.notes-menu-heading')).toHaveText('Bravo');
     // CSS locators: an open menu hides the rest of the page from role queries.
@@ -288,7 +288,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
 
     // Right-click on a row offers the same actions; Duplicate opens the copy.
     await charlieLink.click({ button: 'right' });
-    await expect(contextMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(contextMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
     await expect(contextMenu.locator('.notes-menu-heading')).toHaveText('Charlie');
     await expect.poll(() => outline('Charlie')).toBe('solid');
     await contextMenu.getByRole('menuitem', { name: 'Duplicate' }).click();
@@ -1630,7 +1630,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     // Right-clicking an unselected row selects only that row and offers single-note actions.
     await linkOf('Bravo').click({ button: 'right' });
     const bravoMenu = page.getByRole('menu', { name: 'Actions for Bravo' });
-    await expect(bravoMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(bravoMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
     await page.keyboard.press('Escape');
     await expect(bravoMenu).toBeHidden();
     await expect(rowOf('Bravo')).toHaveAttribute('data-selected', 'true');

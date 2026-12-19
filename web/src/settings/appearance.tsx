@@ -4,6 +4,7 @@ import { useId } from 'react';
 import { preferencesQuery } from '../api/queries';
 import { themeNames, type Appearance } from '../appearance/theme';
 import { useAppearanceMutation } from '../appearance/use-appearance-mutation';
+import { SwitchRow, useSavedMarks } from '../components/ui/switch-row';
 import { useIsPhone } from '../lib/phone';
 import './appearance.css';
 
@@ -20,13 +21,37 @@ const surfaces = [
 
 export function AppearanceSettings({ userID }: { userID: string }) {
   useSuspenseQuery(preferencesQuery(userID));
-  const { appearance: chosen, pick, error: failed } = useAppearanceMutation(userID);
+  const {
+    appearance: chosen,
+    pick,
+    error: failed,
+    syncEnabled,
+    setSyncEnabled,
+  } = useAppearanceMutation(userID);
+  const marks = useSavedMarks();
   const isPhone = useIsPhone();
   const surfacePhoneNoteID = useId();
 
   return (
     <section id="appearance" className="settings-group appearance-settings" data-testid="appearance-settings" aria-labelledby="appearance-title">
       <h2 id="appearance-title">Appearance</h2>
+
+      <div id="appearance-sync" data-testid="appearance-sync">
+        <SwitchRow
+          label="Sync across devices"
+          description={
+            syncEnabled
+              ? 'Color mode and palette sync between this browser and your other devices.'
+              : 'Color mode and palette stay on this browser only.'
+          }
+          checked={syncEnabled}
+          saved={marks.count('sync')}
+          onChange={(next) => {
+            setSyncEnabled(next);
+            marks.saved('sync');
+          }}
+        />
+      </div>
 
       <fieldset className="appearance-choice" data-testid="appearance-mode">
         <legend>Color mode</legend>

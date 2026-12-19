@@ -49,6 +49,9 @@ const (
 	DefaultBaseBackoff            = 5 * time.Second
 	DefaultMaxBackoff             = 1 * time.Hour
 	DefaultMaxAttempts            = 5
+
+	// notifyReadTimeout bounds the SQLite read made while holding notifyMu.
+	notifyReadTimeout = 5 * time.Second
 )
 
 var (
@@ -257,6 +260,12 @@ type Manager struct {
 	runningCancelFlags map[string]*runningCancelFlag
 	started            bool
 	pools              map[Pool]*poolState
+
+	// notifyMu orders job update callbacks. Each delivery reads the stored row
+	// while holding it so a late notification (for example a queued event whose
+	// AfterCommit ran after a worker already failed or finished the job) never
+	// delivers older state than one already sent.
+	notifyMu sync.Mutex
 
 	stopClaimCh chan struct{}
 	execCtx     context.Context
@@ -624,8 +633,8 @@ func (m *Manager) EnqueueTx(ctx context.Context, q *sqlcgen.Queries, in EnqueueI
 		return Job{}, err
 	}
 	db.AfterCommit(ctx, func() {
-		m.wakePool(pool)
 		m.notifyUpdated(j)
+		m.wakePool(pool)
 	})
 	return j, nil
 }
@@ -708,7 +717,7 @@ func (m *Manager) ensurePeriodicScheduled(ctx context.Context, spec PeriodicSpec
 	return err
 }
 
-func (m *Manager) reschedulePeriodicIfRegistered(job Job) {
+func (m *Manager) reschedulePeriodicTx(ctx context.Context, q *sqlcgen.Queries, job Job, now time.Time) {
 	if job.WorkspaceID != "" || job.DedupeKey == "" {
 		return
 	}
@@ -718,7 +727,14 @@ func (m *Manager) reschedulePeriodicIfRegistered(job Job) {
 	if !ok {
 		return
 	}
-	if err := m.ensurePeriodicScheduled(context.Background(), spec); err != nil {
+	if _, err := m.EnqueueTx(ctx, q, EnqueueInput{
+		Pool:        spec.Pool,
+		Kind:        spec.Kind,
+		DedupeKey:   spec.DedupeKey,
+		Payload:     spec.Payload,
+		MaxAttempts: spec.MaxAttempts,
+		RunAt:       now.UTC().Add(spec.Interval),
+	}); err != nil {
 		m.logger.Error("reschedule periodic job failed", "kind", spec.Kind, "error", err)
 	}
 }
@@ -743,7 +759,7 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 		case sem <- struct{}{}:
 		}
 
-		claimed, cancelFlag, ok, err := m.claimNextJob(context.Background(), ps.pool)
+		claimed, cancelFlag, ok, recovered, err := m.claimNextJob(context.Background(), ps.pool)
 		if err != nil {
 			<-sem
 			m.logger.Error("job claim failed", "pool", ps.pool, "error", err)
@@ -771,9 +787,13 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 			continue
 		}
 
-		// No job claimable right now; release slot and sleep until next scheduled
-		// run_at, next lease_expires_at, or a wake signal.
+		// No job claimable right now; release slot. If expired leases were just
+		// requeued and announced, loop immediately to claim them rather than
+		// sleeping.
 		<-sem
+		if recovered {
+			continue
+		}
 
 		nextAt, hasNext, err := m.nextWakeTime(context.Background(), ps.pool)
 		if err != nil {
@@ -836,12 +856,12 @@ func (m *Manager) waitErrorBackoff(ps *poolState, slotFreedCh <-chan struct{}) b
 	}
 }
 
-func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCancelFlag, bool, error) {
+func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCancelFlag, bool, bool, error) {
 	now := m.clock.Now().UTC()
 	nowStr := db.FormatTime(now)
 	leaseToken, err := id.New(id.PrefixJob)
 	if err != nil {
-		return Job{}, nil, false, fmt.Errorf("jobs: generate lease token: %w", err)
+		return Job{}, nil, false, false, fmt.Errorf("jobs: generate lease token: %w", err)
 	}
 	leaseOwner := fmt.Sprintf("%s:%s:%s", m.ownerPrefix, pool, leaseToken)
 	leaseExpStr := db.FormatTime(now.Add(m.leaseDuration))
@@ -849,8 +869,6 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 	var claimed Job
 	var cancelFlag *runningCancelFlag
 	var found bool
-	var expiredCancelled []Job
-	var expiredFailed []Job
 	var expiredRequeued []Job
 
 	err = m.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
@@ -860,8 +878,6 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 		}
 		claimed = Job{}
 		found = false
-		expiredCancelled = expiredCancelled[:0]
-		expiredFailed = expiredFailed[:0]
 		expiredRequeued = expiredRequeued[:0]
 
 		// 1. Recover any expired leases in this pool atomically before claiming.
@@ -881,7 +897,10 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 				m.logger.Warn("parse expired cancelled job row failed", "job_id", r.ID, "kind", r.Kind, "error", perr)
 				continue
 			}
-			expiredCancelled = append(expiredCancelled, j)
+			db.AfterCommit(ctx, func() {
+				m.notifyUpdated(j)
+			})
+			m.reschedulePeriodicTx(ctx, q, j, now)
 			if onFail := m.onFailedFor(j.Kind); onFail != nil {
 				if hookErr := onFail(ctx, q, j, ErrJobCancelled); hookErr != nil {
 					if ctx.Err() != nil {
@@ -906,7 +925,10 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 				m.logger.Warn("parse expired failed job row failed", "job_id", r.ID, "kind", r.Kind, "error", perr)
 				continue
 			}
-			expiredFailed = append(expiredFailed, j)
+			db.AfterCommit(ctx, func() {
+				m.notifyUpdated(j)
+			})
+			m.reschedulePeriodicTx(ctx, q, j, now)
 			if onFail := m.onFailedFor(j.Kind); onFail != nil {
 				if hookErr := onFail(ctx, q, j, ErrLeaseExpired); hookErr != nil {
 					if ctx.Err() != nil {
@@ -930,6 +952,12 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 			if j, perr := jobFromRow(r); perr == nil {
 				expiredRequeued = append(expiredRequeued, j)
 			}
+		}
+		// Commit lease-expiry requeues before claiming so subscribers observe
+		// the stored queued transition before the next dispatcher iteration
+		// claims the job as running.
+		if len(expiredRequeued) > 0 {
+			return nil
 		}
 
 		// 2. Find oldest due queued job in this pool.
@@ -971,21 +999,13 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 		if cancelFlag != nil {
 			m.unregisterRunningCancelFlag(claimed.ID, claimed.LeaseOwner)
 		}
-		return Job{}, nil, false, err
+		return Job{}, nil, false, false, err
 	}
 
-	for _, j := range expiredCancelled {
-		m.notifyUpdated(j)
-		m.reschedulePeriodicIfRegistered(j)
-	}
-	for _, j := range expiredFailed {
-		m.notifyUpdated(j)
-		m.reschedulePeriodicIfRegistered(j)
-	}
 	for _, j := range expiredRequeued {
 		m.notifyUpdated(j)
 	}
-	return claimed, cancelFlag, found, nil
+	return claimed, cancelFlag, found, len(expiredRequeued) > 0, nil
 }
 
 func (m *Manager) nextWakeTime(ctx context.Context, pool Pool) (time.Time, bool, error) {
@@ -1181,19 +1201,19 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 				}
 				return ErrLeaseLost
 			}
+			completed := job
+			completed.Status = StatusSucceeded
+			completed.Progress = progress
+			completed.Payload = nil
+			completed.LastError = nil
+			completed.LeaseOwner = ""
+			completed.LeaseExpiresAt = nil
+			completed.UpdatedAt = now
 			db.AfterCommit(ctx, func() {
 				completedInTx = true
-				completed := job
-				completed.Status = StatusSucceeded
-				completed.Progress = progress
-				completed.Payload = nil
-				completed.LastError = nil
-				completed.LeaseOwner = ""
-				completed.LeaseExpiresAt = nil
-				completed.UpdatedAt = now
 				m.notifyUpdated(completed)
-				m.reschedulePeriodicIfRegistered(completed)
 			})
+			m.reschedulePeriodicTx(ctx, q, completed, now)
 			return nil
 		},
 	}
@@ -1228,10 +1248,28 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 
 	if runErr == nil {
 		now := m.clock.Now().UTC()
-		affected, err := m.store.WriteQueries().CompleteJob(m.execCtx, sqlcgen.CompleteJobParams{
-			UpdatedAt:  db.FormatTime(now),
-			ID:         job.ID,
-			LeaseOwner: sql.NullString{String: job.LeaseOwner, Valid: true},
+		completed := job
+		completed.Status = StatusSucceeded
+		completed.LastError = nil
+		completed.LeaseOwner = ""
+		completed.LeaseExpiresAt = nil
+		completed.UpdatedAt = now
+		var affected int64
+		err := m.store.WriteTx(m.execCtx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			var err error
+			affected, err = q.CompleteJob(ctx, sqlcgen.CompleteJobParams{
+				UpdatedAt:  db.FormatTime(now),
+				ID:         job.ID,
+				LeaseOwner: sql.NullString{String: job.LeaseOwner, Valid: true},
+			})
+			if err != nil || affected == 0 {
+				return err
+			}
+			db.AfterCommit(ctx, func() {
+				m.notifyUpdated(completed)
+			})
+			m.reschedulePeriodicTx(ctx, q, completed, now)
+			return nil
 		})
 		if err != nil {
 			m.logger.Error("complete job failed", "job_id", job.ID, "error", err)
@@ -1244,13 +1282,6 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 			m.logger.Warn("job lease lost before completion", "job_id", job.ID, "kind", job.Kind)
 			return
 		}
-		job.Status = StatusSucceeded
-		job.LastError = nil
-		job.LeaseOwner = ""
-		job.LeaseExpiresAt = nil
-		job.UpdatedAt = now
-		m.notifyUpdated(job)
-		m.reschedulePeriodicIfRegistered(job)
 		return
 	}
 
@@ -1391,6 +1422,10 @@ func (m *Manager) finishCancelled(job Job) bool {
 		}
 		cancelled = j
 		found = true
+		db.AfterCommit(ctx, func() {
+			m.notifyUpdated(cancelled)
+		})
+		m.reschedulePeriodicTx(ctx, q, cancelled, now)
 		if onFail != nil {
 			if hookErr := onFail(ctx, q, cancelled, ErrJobCancelled); hookErr != nil {
 				if ctx.Err() != nil {
@@ -1408,8 +1443,6 @@ func (m *Manager) finishCancelled(job Job) bool {
 	if !found {
 		return false
 	}
-	m.notifyUpdated(cancelled)
-	m.reschedulePeriodicIfRegistered(cancelled)
 	return true
 }
 
@@ -1482,6 +1515,10 @@ func (m *Manager) finishFailed(job Job, runErr error) {
 		if err != nil || affected == 0 {
 			return err
 		}
+		db.AfterCommit(ctx, func() {
+			m.notifyUpdated(failedJob)
+		})
+		m.reschedulePeriodicTx(ctx, q, failedJob, now)
 		if onFail != nil {
 			if hookErr := onFail(ctx, q, failedJob, runErr); hookErr != nil {
 				// On a final-attempt failure (or context cancellation), roll back so
@@ -1506,8 +1543,6 @@ func (m *Manager) finishFailed(job Job, runErr error) {
 		m.logger.Warn("job lease lost before fail", "job_id", job.ID, "kind", job.Kind)
 		return
 	}
-	m.notifyUpdated(failedJob)
-	m.reschedulePeriodicIfRegistered(failedJob)
 }
 
 func (m *Manager) invokeHandlerSafely(ctx context.Context, fn HandlerFunc, rc RunContext) (err error) {
@@ -1542,16 +1577,38 @@ func (m *Manager) computeBackoff(attempt int64) time.Duration {
 	return jittered
 }
 
+func (m *Manager) currentJobForNotify(job Job) (Job, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), notifyReadTimeout)
+	defer cancel()
+	current, err := m.GetJob(ctx, job.ID)
+	if err != nil {
+		if !errors.Is(err, ErrJobNotFound) {
+			m.logger.Warn("job update not delivered: reading stored job failed", "job_id", job.ID, "error", err)
+		}
+		return Job{}, false
+	}
+	return current, true
+}
+
 func (m *Manager) notifyUpdated(job Job) {
 	m.mu.RLock()
 	wsFn := m.onJobUpdated
 	adminFn := m.onAdminJobUpdated
 	m.mu.RUnlock()
-	if job.WorkspaceID != "" && wsFn != nil {
-		wsFn(job)
+	if (job.WorkspaceID == "" || wsFn == nil) && adminFn == nil {
+		return
+	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	current, ok := m.currentJobForNotify(job)
+	if !ok {
+		return
+	}
+	if current.WorkspaceID != "" && wsFn != nil {
+		wsFn(current)
 	}
 	if adminFn != nil {
-		adminFn(job)
+		adminFn(current)
 	}
 }
 
@@ -1559,18 +1616,28 @@ func (m *Manager) notifyAdminUpdated(job Job) {
 	m.mu.RLock()
 	adminFn := m.onAdminJobUpdated
 	m.mu.RUnlock()
-	if adminFn != nil {
-		adminFn(job)
+	if adminFn == nil {
+		return
 	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	current, ok := m.currentJobForNotify(job)
+	if !ok {
+		return
+	}
+	adminFn(current)
 }
 
 func (m *Manager) notifyAdminJobsCleared(sample Job, count int64, clearedAt time.Time) {
 	m.mu.RLock()
 	fn := m.onAdminJobsCleared
 	m.mu.RUnlock()
-	if fn != nil {
-		fn(sample, count, clearedAt)
+	if fn == nil {
+		return
 	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	fn(sample, count, clearedAt)
 }
 
 func (m *Manager) notifyProgress(job Job) {
@@ -1580,9 +1647,16 @@ func (m *Manager) notifyProgress(job Job) {
 	m.mu.RLock()
 	wsFn := m.onJobUpdated
 	m.mu.RUnlock()
-	if wsFn != nil {
-		wsFn(job)
+	if wsFn == nil {
+		return
 	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	current, ok := m.currentJobForNotify(job)
+	if !ok || current.WorkspaceID == "" {
+		return
+	}
+	wsFn(current)
 }
 
 func jobFromRow(r sqlcgen.Job) (Job, error) {
@@ -1680,8 +1754,8 @@ func (m *Manager) RequeueDriveS3Job(ctx context.Context, job Job) error {
 	}
 	job.Status, job.LastError, job.ClearedAt, job.RunAt, job.UpdatedAt = StatusQueued, nil, nil, now, now
 	job.MaxAttempts = job.Attempts + DefaultMaxAttempts
-	m.wakePool(job.Pool)
 	m.notifyUpdated(job)
+	m.wakePool(job.Pool)
 	return nil
 }
 
@@ -1824,8 +1898,8 @@ func (m *Manager) afterCommitNotify(ctx context.Context, rows []sqlcgen.Job) {
 	}
 	db.AfterCommit(ctx, func() {
 		for _, j := range jobs {
-			m.wakePool(j.Pool)
 			m.notifyUpdated(j)
+			m.wakePool(j.Pool)
 		}
 	})
 }

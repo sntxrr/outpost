@@ -440,7 +440,19 @@ func TestGoogleCalendarWebhookDisconnectAfterTokenExpiryHTTP(t *testing.T) {
 	f.connectGoogle(t, nil)
 	connection := f.connection(t)
 	job := f.connectionJob(t, connection.ID)
-	resp, body := f.setWebhooks(t, true)
+	// Keep the idle polling interval longer than the 2-hour clock jump below so
+	// the background periodic poller does not race ahead of disconnect and
+	// refresh the token before the connection is deleted.
+	settings := f.syncSettings(t)
+	headers := apiclient.SameOriginHeaders(f.TI)
+	headers["If-Match"] = settings.ETag
+	origins := settings.PrivateOrigins
+	if origins == nil {
+		origins = []string{}
+	}
+	resp, body := apiclient.DoJSON(t, f.TI, http.MethodPut, "/api/v1/admin/settings/sync", map[string]any{
+		"feed_poll_minutes": settings.FeedPollMinutes, "private_origins": origins, "idle_poll_minutes": 240, "google_webhooks": true,
+	}, f.AdminCookie, headers)
 	apiclient.AssertStatus(t, resp, body, 200, "")
 	awaitSyncJob(t, f.syncFixture, f.waitJobChange(t, connection.ID, job), "succeeded")
 	if len(f.google.openChannels("")) != 2 {

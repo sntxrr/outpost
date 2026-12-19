@@ -187,7 +187,7 @@ export function DeleteColumnDialog({
           try {
             await onConfirm(transferToID);
           } catch (err) {
-            setError(err instanceof Error ? err.message : 'Could not delete column.');
+            setError(err instanceof Error ? err.message : 'Could not delete stage.');
           }
         }}
       >
@@ -197,7 +197,7 @@ export function DeleteColumnDialog({
             : `Choose where any cards belonging to “${column.name}” should move:`}
         </p>
         <div className="tasks-delete-column-field">
-          <label htmlFor={selectID}>Destination column</label>
+          <label htmlFor={selectID}>Destination stage</label>
           <select
             id={selectID}
             data-testid="tasks-delete-column-transfer"
@@ -234,7 +234,7 @@ export function DeleteColumnDialog({
             disabled={pending || !transferToID}
             aria-busy={pending || undefined}
           >
-            Delete column
+            Delete stage
           </button>
         </div>
       </form>

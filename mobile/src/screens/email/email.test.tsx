@@ -4,10 +4,12 @@ import { Dimensions, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/navigation';
+import { MailSettingsScreen } from '@/screens/settings/MailSettingsScreen';
 import { syntheticMailThreads } from '@/synthetic';
-import { getPaletteTokens, ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
+import { ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
 
 import { EmailScreen } from './EmailScreen';
+import { resetMailPreferences } from './mail-preferences';
 
 function mockWindow(width: number, height: number) {
   return jest.spyOn(Dimensions, 'get').mockReturnValue({
@@ -48,10 +50,11 @@ async function renderEmail(
 
 describe('EmailScreen prototype', () => {
   afterEach(() => {
+    resetMailPreferences();
     jest.restoreAllMocks();
   });
 
-  it('renders synthetic threads on phone with ShellHeader mailbox picker, unified quick-filter band, and drill-in detail', async () => {
+  it('renders synthetic threads on phone with ShellHeader mailbox picker, no redundant filter strip, and drill-in detail', async () => {
     await renderEmail({ width: 375, height: 667 });
 
     // ShellHeader title slot hosts the active mailbox picker (`Inbox 9 ▾`) with >=44pt touch target.
@@ -61,25 +64,11 @@ describe('EmailScreen prototype', () => {
     expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(9);
     expect(screen.queryByTestId('shell-header-title')).toBeNull();
 
-    // Unified chrome band on phone list view: ShellHeader omits hairline; quick-filter bar sits on bgChrome with tight padding.
-    const lightGraphite = getPaletteTokens('graphite', 'light').colors;
+    // No redundant filter pill strip under ShellHeader; ShellHeader keeps its bottom hairline.
+    expect(screen.queryByTestId('email-filter-bar')).toBeNull();
     expect(
       StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(0);
-    const filterBarStyle = StyleSheet.flatten(
-      screen.getByTestId('email-filter-bar').props.style,
-    );
-    expect(filterBarStyle.backgroundColor).toBe(lightGraphite.bgChrome);
-    expect(filterBarStyle.borderBottomWidth).toBe(1);
-    expect(filterBarStyle.paddingTop).toBe(2);
-    expect(filterBarStyle.paddingBottom).toBe(6);
-
-    // Quick-filter strip shows Unread, Starred, Drafts (no redundant Inbox/Archive pills).
-    expect(screen.queryByTestId('email-filter-inbox')).toBeNull();
-    expect(screen.queryByTestId('email-filter-archive')).toBeNull();
-    expect(screen.getByTestId('email-filter-count-unread').props.children).toBe(3);
-    expect(screen.getByTestId('email-filter-count-starred').props.children).toBe(3);
-    expect(screen.getByTestId('email-filter-count-drafts').props.children).toBe(1);
+    ).toBe(1);
 
     // Opening the header mailbox picker exposes all 5 mailboxes with live counts (9, 3, 3, 1, 0).
     await fireEvent.press(mailboxPicker);
@@ -129,8 +118,11 @@ describe('EmailScreen prototype', () => {
 
     expect(screen.getByTestId('email-screen-list-pane')).toBeTruthy();
     expect(screen.queryByTestId('email-screen-detail-pane')).toBeNull();
-    expect(screen.getByTestId('email-filter-count-unread').props.children).toBe(2);
     expect(screen.queryByTestId(`email-unread-dot-${firstThread.id}`)).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker'));
+    expect(screen.getByTestId('email-mailbox-count-unread').props.children).toBe(2);
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker-backdrop'));
   });
 
   it('renders side-by-side two-pane layout on 1024pt tablet and appends a local reply', async () => {
@@ -168,27 +160,28 @@ describe('EmailScreen prototype', () => {
     ).toBeGreaterThanOrEqual(2);
   });
 
-  it('updates state when starring, toggling read/unread, filtering, and archiving with Undo', async () => {
+  it('updates state when starring, toggling read/unread, filtering via header picker, and archiving with Undo', async () => {
     await renderEmail({ width: 1024, height: 768 });
 
     const thirdThread = syntheticMailThreads[2]!; // Initially unread, unstarred, inbox
-    expect(screen.getByTestId('email-filter-count-starred').props.children).toBe(3);
 
     // Star third thread -> Starred count becomes 4.
     await fireEvent.press(screen.getByTestId(`email-star-button-${thirdThread.id}`));
-    expect(screen.getByTestId('email-filter-count-starred').props.children).toBe(4);
 
     // Quick-action mark read -> Unread count drops from 3 to 2.
     await fireEvent.press(screen.getByTestId(`email-quick-read-${thirdThread.id}`));
-    expect(screen.getByTestId('email-filter-count-unread').props.children).toBe(2);
 
-    // Filter to Starred via quick filter chip -> shows 4 threads including thirdThread, updates header picker.
-    await fireEvent.press(screen.getByTestId('email-filter-starred'));
+    // Filter to Starred via header picker -> shows 4 threads including thirdThread, updates header count.
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker'));
+    expect(screen.getByTestId('email-mailbox-count-starred').props.children).toBe(4);
+    expect(screen.getByTestId('email-mailbox-count-unread').props.children).toBe(2);
+    await fireEvent.press(screen.getByTestId('email-mailbox-option-starred'));
     expect(screen.getByTestId(`email-row-${thirdThread.id}`)).toBeTruthy();
     expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(4);
 
-    // Tapping active Starred quick filter chip toggles cleanly back to Inbox.
-    await fireEvent.press(screen.getByTestId('email-filter-starred'));
+    // Switch back to Inbox via header picker.
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker'));
+    await fireEvent.press(screen.getByTestId('email-mailbox-option-inbox'));
     expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(9);
 
     // Archive thirdThread via quick action -> shows Undo banner and updates mailbox counts.
@@ -214,20 +207,35 @@ describe('EmailScreen prototype', () => {
     expect(screen.queryByTestId('email-undo-banner')).toBeNull();
   });
 
-  it('toggles sender avatar tiles in the inbox list', async () => {
-    await renderEmail({ width: 375, height: 667 });
+  it('controls sender avatar tiles from Mail settings', async () => {
+    mockWindow(375, 667);
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 375, height: 667 },
+      insets: { top: 0, right: 0, bottom: 0, left: 0 },
+    };
+    const view = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <EmailScreen />
+            <MailSettingsScreen />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
     const firstId = syntheticMailThreads[0]!.id;
 
     // Avatars are shown by default.
     expect(screen.getByTestId(`email-avatar-${firstId}`)).toBeTruthy();
 
-    // Toggling Avatars hides them cleanly.
-    await fireEvent.press(screen.getByTestId('email-toggle-avatars'));
+    // Toggling Show sender avatars in Mail settings hides them cleanly.
+    await fireEvent.press(screen.getByTestId('mail-settings-avatars-row'));
     expect(screen.queryByTestId(`email-avatar-${firstId}`)).toBeNull();
 
     // Toggling again brings them back.
-    await fireEvent.press(screen.getByTestId('email-toggle-avatars'));
+    await fireEvent.press(screen.getByTestId('mail-settings-avatars-row'));
     expect(screen.getByTestId(`email-avatar-${firstId}`)).toBeTruthy();
+    await view.unmount();
   });
 
   it('applies unified Flat Architectural on tablets and single edge-to-edge phone look across palettes', async () => {

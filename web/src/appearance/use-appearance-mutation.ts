@@ -12,7 +12,15 @@ import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { recordQuerySeq } from '../api/query-seq';
 import { bootstrapAppearance, themeIDs, type Appearance, type ModePref } from './theme';
-import { applyAppearance, readAppliedAppearance } from './use-appearance';
+import {
+  applyAppearance,
+  applyServerAppearance,
+  isAppearanceSyncEnabled,
+  readAppliedAppearance,
+  setAppearanceSyncEnabled,
+  useAppearanceSyncEnabled,
+  useAppliedAppearance,
+} from './use-appearance';
 
 export type { Appearance, ModePref } from './theme';
 
@@ -195,7 +203,7 @@ export function createAppearanceMutationOptions(
   deps?: AppearanceMutationDeps,
 ): MutationOptions<Preferences | undefined, Error, void> {
   const patchPreferences = deps?.patchPreferences ?? defaultPatchPreferences;
-  const apply = deps?.apply ?? applyAppearance;
+  const apply = deps?.apply ?? applyServerAppearance;
   const { queryKey } = preferencesQuery(userID);
   const mutationKey = appearanceMutationKey(userID);
   const scope = appearanceMutationScope(userID);
@@ -205,6 +213,13 @@ export function createAppearanceMutationOptions(
     scope,
     mutationFn: async () => {
       const queue = getOrCreateQueue(userID);
+      if (!isAppearanceSyncEnabled()) {
+        if (queue.unsaved.theme !== undefined || queue.unsaved.mode !== undefined) {
+          delete queue.unsaved.theme;
+          delete queue.unsaved.mode;
+          publishQueue(queue);
+        }
+      }
       const body: Partial<Appearance> = { ...queue.unsaved };
       const keys = Object.keys(body) as (keyof Appearance)[];
       if (keys.length === 0) {
@@ -290,6 +305,8 @@ export function useAppearanceMutation(
 ) {
   const queryClient = useQueryClient();
   const { data: prefs } = useQuery(preferencesQuery(userID));
+  const syncEnabled = useAppearanceSyncEnabled();
+  const appliedAppearance = useAppliedAppearance();
   const [errorState, setErrorState] = useState<{ message: string; pickVersion: number }>();
   const onErrorRef = useRef(options?.onError);
   useLayoutEffect(() => {
@@ -317,12 +334,67 @@ export function useAppearanceMutation(
 
   const pick = useCallback(
     (patch: Partial<Appearance>) => {
+      if (!syncEnabled) {
+        if (patch.theme !== undefined || patch.mode !== undefined) {
+          const current = readAppliedAppearance();
+          applyAppearance({
+            theme: patch.theme ?? current.theme,
+            mode: patch.mode ?? current.mode,
+            surface: patch.surface ?? current.surface,
+          });
+          setErrorState(undefined);
+        }
+        if (patch.surface !== undefined) {
+          queueAppearancePick(
+            queryClient,
+            userID,
+            { surface: patch.surface },
+            () => mutate(),
+            { apply: applyServerAppearance },
+          );
+        }
+        return;
+      }
       queueAppearancePick(queryClient, userID, patch, () => mutate());
     },
-    [mutate, queryClient, userID],
+    [mutate, queryClient, syncEnabled, userID],
   );
 
-  const appearance = resolveChosenAppearance(prefs, snapshot.pending);
+  const setSyncEnabled = useCallback(
+    (nextSync: boolean) => {
+      setAppearanceSyncEnabled(nextSync);
+      if (!nextSync) {
+        const queue = queues.get(userID);
+        if (queue && (queue.unsaved.theme !== undefined || queue.unsaved.mode !== undefined)) {
+          delete queue.unsaved.theme;
+          delete queue.unsaved.mode;
+          publishQueue(queue);
+          maybePruneQueue(userID);
+        }
+        return;
+      }
+      const { queryKey } = preferencesQuery(userID);
+      const latest = queryClient.getQueryData<Preferences>(queryKey) ?? prefs;
+      if (latest) {
+        applyAppearance({
+          theme: latest.theme,
+          mode: latest.mode,
+          surface: latest.surface,
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    [prefs, queryClient, userID],
+  );
+
+  const syncedAppearance = resolveChosenAppearance(prefs, snapshot.pending);
+  const appearance: Appearance = syncEnabled
+    ? syncedAppearance
+    : {
+        theme: appliedAppearance.theme,
+        mode: appliedAppearance.mode,
+        surface: syncedAppearance.surface,
+      };
   const error =
     errorState && errorState.pickVersion === snapshot.pickVersion
       ? errorState.message
@@ -332,5 +404,7 @@ export function useAppearanceMutation(
     appearance,
     pick,
     error,
+    syncEnabled,
+    setSyncEnabled,
   };
 }

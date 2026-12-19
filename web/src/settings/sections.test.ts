@@ -89,4 +89,10 @@ describe('settings search index', () => {
     expect(control?.section).toBe('notifications');
     expect(settingsSearchText(control!)).toContain(query);
   });
+
+  it('indexes Tasks settings section with Stage wording', () => {
+    const tasks = settingsSection('tasks');
+    expect(tasks?.keywords).toContain('stages');
+    expect(tasks?.keywords).not.toContain('columns');
+  });
 });

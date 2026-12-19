@@ -1104,7 +1104,7 @@ func findRemoteUIDsByMessageID(client *imapclient.Client, mailbox, messageID str
 	for _, u := range candidates {
 		set.AddNum(u)
 	}
-	msgs, err := client.Fetch(set, &imap.FetchOptions{UID: true, Envelope: true}).Collect()
+	msgs, err := collectFetchSafe(client, client.Fetch(set, &imap.FetchOptions{UID: true, Envelope: true}))
 	if err != nil {
 		return uv, nil, fmt.Errorf("fetch envelope %s: %w", mailbox, err)
 	}

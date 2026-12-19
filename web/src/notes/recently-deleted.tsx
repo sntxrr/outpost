@@ -61,7 +61,7 @@ export function useDeletedNotes(userID: string, notesPath: string | undefined) {
   });
 }
 
-interface DeletedMenuTarget {
+export interface DeletedMenuTarget {
   item: TrashItem;
   name: string;
   restore: () => void;
@@ -69,7 +69,7 @@ interface DeletedMenuTarget {
   disabled: boolean;
 }
 
-const deletedMenuActions = defineContextMenuActions<DeletedMenuTarget>([
+export const deletedMenuActions = defineContextMenuActions<DeletedMenuTarget>([
   {
     id: 'restore',
     label: 'Restore',

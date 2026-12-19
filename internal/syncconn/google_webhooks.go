@@ -309,21 +309,28 @@ func (s *Service) logGoogleChannelError(connectionID string, err error) {
 	}
 }
 
-// stopGoogleChannelsOnDisconnectTx asks Google to stop the account's open
-// channels once the disconnect that deletes them commits. It is best effort:
-// Google ends a channel it is not told about when the channel expires, and
-// until then its notifications match nothing.
-func (s *Service) stopGoogleChannelsOnDisconnectTx(ctx context.Context, q *sqlcgen.Queries, workspace, connectionID string) error {
+type googleDisconnectCleanup struct {
+	connectionID string
+	row          sqlcgen.GetDAVConnectionRow
+	settings     sqlcgen.SyncProviderSetting
+	open         []sqlcgen.GoogleCalendarChannel
+}
+
+// prepareGoogleChannelCleanupTx snapshots the account's credentials and open
+// webhook channels inside the disconnect write transaction so stopGoogleChannels
+// can stop them at Google once the transaction commits and the refresh lock is
+// released.
+func (s *Service) prepareGoogleChannelCleanupTx(ctx context.Context, q *sqlcgen.Queries, workspace, connectionID string) (*googleDisconnectCleanup, error) {
 	row, err := q.GetDAVConnection(ctx, sqlcgen.GetDAVConnectionParams{WorkspaceID: workspace, ID: connectionID})
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil || row.Kind != KindGoogle {
-		return err
+		return nil, err
 	}
 	channels, err := q.ListGoogleChannels(ctx, sqlcgen.ListGoogleChannelsParams{WorkspaceID: workspace, ConnectionID: connectionID})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	now := s.Now()
 	var open []sqlcgen.GoogleCalendarChannel
@@ -333,31 +340,43 @@ func (s *Service) stopGoogleChannelsOnDisconnectTx(ctx context.Context, q *sqlcg
 		}
 	}
 	if len(open) == 0 {
-		return nil
+		return nil, nil
 	}
 	settings, err := q.GetSyncProviderSettings(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	db.AfterCommit(ctx, func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		session, err := s.openDetachedSession(ctx, settings, row)
-		if err != nil {
-			s.logGoogleChannelError(connectionID, err)
-			return
-		}
-		s.logGoogleChannelError(connectionID, session.DoGoogle(ctx, func(client *providersync.GoogleClient) error {
-			var first error
-			for _, channel := range open {
-				if err := client.Stop(ctx, channel.ID, channel.ResourceID); err != nil && first == nil {
-					first = err
-				}
+	return &googleDisconnectCleanup{
+		connectionID: connectionID,
+		row:          row,
+		settings:     settings,
+		open:         open,
+	}, nil
+}
+
+// stopGoogleChannels asks Google to stop the disconnected account's open
+// channels. It is best effort: Google ends a channel it is not told about when
+// the channel expires, and until then its notifications match nothing.
+func (s *Service) stopGoogleChannels(ctx context.Context, cleanup *googleDisconnectCleanup) {
+	if cleanup == nil || len(cleanup.open) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	session, err := s.openDetachedSession(ctx, cleanup.settings, cleanup.row)
+	if err != nil {
+		s.logGoogleChannelError(cleanup.connectionID, err)
+		return
+	}
+	s.logGoogleChannelError(cleanup.connectionID, session.DoGoogle(ctx, func(client *providersync.GoogleClient) error {
+		var first error
+		for _, channel := range cleanup.open {
+			if err := client.Stop(ctx, channel.ID, channel.ResourceID); err != nil && first == nil {
+				first = err
 			}
-			return first
-		}))
-	})
-	return nil
+		}
+		return first
+	}))
 }
 
 // googleWebhookStateTx summarizes an account's channels for its Settings card:

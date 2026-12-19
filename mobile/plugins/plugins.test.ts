@@ -1,6 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import type { AndroidManifest } from '@expo/config-plugins';
+import { paletteIds as TOKEN_PALETTE_IDS } from '@outpost/design-tokens';
 
 import {
+  PALETTE_IDS,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
   applyIosBackupExclusionToAppDelegate,
@@ -19,6 +25,7 @@ import {
   renderIosHelperTargetInfoPlist,
   resolveIdentity,
   resolveVariantName,
+  writeOutpostAppIconSets,
 } from './index';
 
 function createEmptyAndroidManifest(): AndroidManifest {
@@ -225,5 +232,34 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     expect(podfileOnce).toContain("target 'OutpostAuthRefreshHelper' do");
     expect(podfileOnce).toContain("pod 'OutpostAuthStore/Core'");
     expect(applyIosHelperPodfileTarget(podfileOnce, helper!)).toBe(podfileOnce);
+  });
+});
+
+describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
+  it('stays in sync with all 14 design-token palettes and writes all 42 iOS appiconsets', () => {
+    expect([...PALETTE_IDS]).toEqual([...TOKEN_PALETTE_IDS]);
+
+    const sourceDir = path.resolve(__dirname, '..', 'assets', 'app-icons');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-app-icons-'));
+    try {
+      const written = writeOutpostAppIconSets(sourceDir, tmpDir);
+      expect(written).toBe(42);
+
+      // Primary AppIcon has Light + Dark luminosity entries.
+      const primaryContents = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, 'AppIcon.appiconset', 'Contents.json'), 'utf8'),
+      );
+      expect(primaryContents.images).toHaveLength(2);
+      expect(primaryContents.images[1].appearances).toEqual([
+        { appearance: 'luminosity', value: 'dark' },
+      ]);
+
+      // Non-graphite palette gets -system, -light, and -dark sets.
+      expect(fs.existsSync(path.join(tmpDir, 'AppIcon-cobalt-system.appiconset', 'Contents.json'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, 'AppIcon-cobalt-light.appiconset', 'Contents.json'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, 'AppIcon-cobalt-dark.appiconset', 'Contents.json'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

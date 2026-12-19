@@ -509,7 +509,11 @@ describe('search-operators', () => {
       expect(tasksStarters.mode).toBe('starter');
       expect(tasksStarters.suggestions.some((s) => s.insertText === 'due:today ')).toBe(true);
       expect(tasksStarters.suggestions.some((s) => s.insertText === 'priority:high ')).toBe(true);
-      expect(tasksStarters.suggestions.some((s) => s.insertText === 'column:')).toBe(true);
+      expect(tasksStarters.suggestions.some((s) => s.insertText === 'column:' && s.description === 'Filter by Board Stage')).toBe(true);
+      const colKeySuggestions = getOperatorSuggestions('col', { searchablePillars: ALL_PILLARS, scope: 'tasks' });
+      expect(colKeySuggestions.suggestions).toContainEqual(
+        expect.objectContaining({ label: 'column:stage', insertText: 'column:', description: 'Tasks · Filter by Board Stage' }),
+      );
       expect(tasksStarters.suggestions.some((s) => s.insertText === 'in:archive ')).toBe(true);
 
       // Unscoped empty input does not emit starter suggestions (leaves room for Recent + Quick links).

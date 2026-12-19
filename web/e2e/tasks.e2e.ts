@@ -228,13 +228,13 @@ test('Column management: + Column, double-click rename, menu reorder, protected 
   await expect(qaCol.getByTestId('tasks-column-count')).toHaveText('1');
 
   await page.getByTestId('tasks-column-menu-qa-review').click();
-  await page.getByRole('menuitem', { name: 'Delete column…' }).click();
+  await page.getByRole('menuitem', { name: 'Delete stage…' }).click();
   const deleteDialog = page.getByTestId('tasks-delete-column-dialog');
   await expect(deleteDialog).toBeVisible();
   const transferSelect = deleteDialog.getByTestId('tasks-delete-column-transfer');
   // Destination defaults to Inbox (renamed Triage).
   await expect(transferSelect.locator('option:checked')).toHaveText('Triage');
-  await deleteDialog.getByRole('button', { name: 'Delete column' }).click();
+  await deleteDialog.getByRole('button', { name: 'Delete stage' }).click();
   await expect(deleteDialog).toHaveCount(0);
 
   await expect(board.locator('.tasks-column-header h2')).toHaveText([

@@ -36,6 +36,15 @@ export {
   type PlaceholderAppScreenProps,
   type PlaceholderPreviewItem,
 } from './PlaceholderAppScreen';
+export {
+  consumeSettingsSectionRequest,
+  requestSettingsSection,
+  resetSettingsSectionRequest,
+  subscribeSettingsSectionRequests,
+  takePendingSettingsSectionRequest,
+  useRequestedSettingsSection,
+  type RequestedSettingsSectionId,
+} from './settings-section-bus';
 export { ShellHeader, type ShellHeaderProps } from './ShellHeader';
 export {
   ShellHeaderPicker,
@@ -49,5 +58,7 @@ export {
   type ShellHeaderSlotConfig,
   type ShellHeaderSlotProviderProps,
 } from './ShellHeaderSlot';
+export { ShellUserMenu, type ShellUserMenuProps } from './ShellUserMenu';
 export { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
+export { getUserInitials, UserAvatar, type UserAvatarProps } from './UserAvatar';
 export { WorkbenchDrawer, type WorkbenchDrawerProps } from './WorkbenchDrawer';

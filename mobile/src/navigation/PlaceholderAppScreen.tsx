@@ -2,6 +2,7 @@ import type { LucideIcon } from 'lucide-react-native';
 import React from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { usePullToRefresh } from '../core';
 import { SurfaceCard, SurfaceSection, WorkSurface } from '../surfaces';
 import { useTheme } from '../theme';
 
@@ -38,10 +39,15 @@ export function PlaceholderAppScreen({
 }: PlaceholderAppScreenProps) {
   const { theme } = useTheme();
   const { colors, spacing, radii, typography } = theme;
+  const { refreshControl } = usePullToRefresh({
+    testID: testID ? `${testID}-refresh-control` : undefined,
+  });
 
   return (
     <WorkSurface testID={testID}>
       <ScrollView
+        alwaysBounceVertical
+        refreshControl={refreshControl}
         contentContainerStyle={[styles.scrollContent, { paddingBottom: spacing.xxl }]}
         showsVerticalScrollIndicator={false}
       >

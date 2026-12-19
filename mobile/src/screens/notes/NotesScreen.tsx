@@ -2,10 +2,11 @@ import { Plus } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
 import {
+  ShellHeaderPicker,
   useOptionalShell,
   useShellHeaderSlot,
+  type ShellHeaderPickerOption,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
 import { TwoPaneLayout } from '@/surfaces';
@@ -18,7 +19,12 @@ import { useTheme } from '@/theme';
 
 import { deriveNotePreview } from './formatting';
 import { NoteEditorPane } from './NoteEditorPane';
-import { ALL_FOLDERS_ID, NotesListPane } from './NotesListPane';
+import {
+  ALL_FOLDERS_ID,
+  NotesListPane,
+  PINNED_NOTES_ID,
+  RECENT_NOTES_ID,
+} from './NotesListPane';
 
 /**
  * Prototype Notes screen on deterministic synthetic data with folder filtering,
@@ -26,7 +32,6 @@ import { ALL_FOLDERS_ID, NotesListPane } from './NotesListPane';
  * keyboard-attached Markdown formatting bar proof.
  */
 export function NotesScreen() {
-  const layout = useResponsiveLayout();
   const shell = useOptionalShell();
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
@@ -64,7 +69,20 @@ export function NotesScreen() {
     return counts;
   }, [notes]);
 
+  const pinnedCount = useMemo(
+    () => notes.filter((n) => n.pinned).length,
+    [notes],
+  );
+
   const visibleNotes = useMemo(() => {
+    if (activeFolderId === PINNED_NOTES_ID) {
+      return notes.filter((n) => n.pinned);
+    }
+    if (activeFolderId === RECENT_NOTES_ID) {
+      return [...notes].sort((a, b) =>
+        b.modified_at.localeCompare(a.modified_at),
+      );
+    }
     const filtered =
       activeFolderId === ALL_FOLDERS_ID
         ? notes
@@ -89,10 +107,13 @@ export function NotesScreen() {
   const handleSelectFolder = useCallback(
     (folderId: string) => {
       setActiveFolderId(folderId);
+      setDetailOpen(false);
       const matching =
-        folderId === ALL_FOLDERS_ID
+        folderId === ALL_FOLDERS_ID || folderId === RECENT_NOTES_ID
           ? notes
-          : notes.filter((n) => n.note_folder_id === folderId);
+          : folderId === PINNED_NOTES_ID
+            ? notes.filter((n) => n.pinned)
+            : notes.filter((n) => n.note_folder_id === folderId);
       if (
         matching.length > 0 &&
         !matching.some((n) => n.id === selectedNoteId)
@@ -128,9 +149,9 @@ export function NotesScreen() {
       rel_path: `${targetFolder.name}/${title}.md`,
       note_folder_id: targetFolder.id,
       folder_name: targetFolder.name,
-      pinned: false,
+      pinned: activeFolderId === PINNED_NOTES_ID,
       tags: ['draft'],
-      modified_at: '2026-12-18T18:00:00Z',
+      modified_at: new Date().toISOString(),
       display_updated: 'Just now',
       size_bytes: 0,
       preview_markdown: 'Empty note — tap to start writing.',
@@ -143,6 +164,7 @@ export function NotesScreen() {
   }, [activeFolderId]);
 
   const handleChangeTitle = useCallback((noteId: string, nextTitle: string) => {
+    const nowIso = new Date().toISOString();
     setNotes((prev) =>
       prev.map((item) =>
         item.id === noteId
@@ -150,6 +172,7 @@ export function NotesScreen() {
               ...item,
               title: nextTitle,
               name: `${nextTitle.trim() || 'Untitled'}.md`,
+              modified_at: nowIso,
               display_updated: 'Just now',
             }
           : item,
@@ -159,6 +182,7 @@ export function NotesScreen() {
 
   const handleChangeContent = useCallback(
     (noteId: string, nextContent: string) => {
+      const nowIso = new Date().toISOString();
       setNotes((prev) =>
         prev.map((item) =>
           item.id === noteId
@@ -167,6 +191,7 @@ export function NotesScreen() {
                 content: nextContent,
                 preview_markdown: deriveNotePreview(nextContent),
                 size_bytes: nextContent.length,
+                modified_at: nowIso,
                 display_updated: 'Just now',
               }
             : item,
@@ -184,10 +209,50 @@ export function NotesScreen() {
     );
   }, []);
 
-  const hasAttachedStrip = layout.paneCount === 1 && !detailOpen;
+  const folderPickerOptions = useMemo<readonly ShellHeaderPickerOption[]>(
+    () => [
+      {
+        id: ALL_FOLDERS_ID,
+        label: 'All Notes',
+        count: notes.length,
+        testID: 'notes-folder-all',
+      },
+      {
+        id: PINNED_NOTES_ID,
+        label: 'Pinned',
+        count: pinnedCount,
+        testID: 'notes-view-pinned',
+      },
+      {
+        id: RECENT_NOTES_ID,
+        label: 'Recent',
+        count: notes.length,
+        testID: 'notes-view-recent',
+      },
+      ...syntheticNoteFolders.map((folder) => ({
+        id: folder.id,
+        label: folder.name,
+        count: folderCounts[folder.id] ?? 0,
+        testID: `notes-folder-${folder.id}`,
+      })),
+    ],
+    [folderCounts, notes.length, pinnedCount],
+  );
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
+      title: (
+        <ShellHeaderPicker
+          testID="notes-folder-picker"
+          menuTitle="Folders"
+          accessibilityPrefix="Notes folder"
+          selectedId={activeFolderId}
+          options={folderPickerOptions}
+          showTriggerCount
+          triggerCountTestID="notes-folder-picker-count"
+          onSelect={handleSelectFolder}
+        />
+      ),
       rightActions: (
         <Pressable
           testID="notes-new-button"
@@ -214,14 +279,16 @@ export function NotesScreen() {
           )}
         </Pressable>
       ),
-      hasAttachedStrip,
+      hasAttachedStrip: false,
     }),
     [
+      activeFolderId,
       colors.accent,
       colors.accentFg,
       colors.accentHover,
+      folderPickerOptions,
       handleCreateNote,
-      hasAttachedStrip,
+      handleSelectFolder,
       radii.xs,
       typography.caption,
     ],
@@ -237,7 +304,7 @@ export function NotesScreen() {
       folders={syntheticNoteFolders}
       activeFolderId={activeFolderId}
       selectedNoteId={selectedNote?.id ?? null}
-      isAttachedToHeader={hasAttachedStrip && inShellHeader}
+      showFolderStrip={!inShellHeader}
       showFallbackHeaderBar={!inShellHeader}
       onSelectFolder={handleSelectFolder}
       onSelectNote={handleSelectNote}

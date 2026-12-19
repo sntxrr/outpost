@@ -408,8 +408,8 @@ func (m *Manager) RetryJobTx(ctx context.Context, q *sqlcgen.Queries, jobID stri
 		return Job{}, err
 	}
 	db.AfterCommit(ctx, func() {
-		m.wakePool(retried.Pool)
 		m.notifyUpdated(retried)
+		m.wakePool(retried.Pool)
 	})
 	return retried, nil
 }
@@ -497,7 +497,8 @@ func (m *Manager) CancelJobTx(ctx context.Context, q *sqlcgen.Queries, jobID str
 	}
 
 	prevStatus := Status(existing.Status)
-	nowStr := db.FormatTime(m.clock.Now().UTC())
+	now := m.clock.Now().UTC()
+	nowStr := db.FormatTime(now)
 	switch prevStatus {
 	case StatusQueued:
 		row, err := q.AdminCancelQueuedJob(ctx, sqlcgen.AdminCancelQueuedJobParams{
@@ -514,6 +515,10 @@ func (m *Manager) CancelJobTx(ctx context.Context, q *sqlcgen.Queries, jobID str
 		if err != nil {
 			return Job{}, "", err
 		}
+		db.AfterCommit(ctx, func() {
+			m.notifyUpdated(cancelled)
+		})
+		m.reschedulePeriodicTx(ctx, q, cancelled, now)
 		if onFail := m.onFailedFor(cancelled.Kind); onFail != nil {
 			if hookErr := onFail(ctx, q, cancelled, ErrJobCancelled); hookErr != nil {
 				if ctx.Err() != nil {
@@ -522,10 +527,6 @@ func (m *Manager) CancelJobTx(ctx context.Context, q *sqlcgen.Queries, jobID str
 				m.logger.Error("on-failed hook failed during queued job cancel", "job_id", cancelled.ID, "kind", cancelled.Kind, "error", hookErr)
 			}
 		}
-		db.AfterCommit(ctx, func() {
-			m.notifyUpdated(cancelled)
-			m.reschedulePeriodicIfRegistered(cancelled)
-		})
 		return cancelled, prevStatus, nil
 
 	case StatusRunning:
@@ -545,8 +546,8 @@ func (m *Manager) CancelJobTx(ctx context.Context, q *sqlcgen.Queries, jobID str
 			return Job{}, "", err
 		}
 		db.AfterCommit(ctx, func() {
-			m.markRunningCancelRequested(updated.ID)
 			m.notifyUpdated(updated)
+			m.markRunningCancelRequested(updated.ID)
 		})
 		return updated, prevStatus, nil
 

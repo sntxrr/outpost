@@ -768,3 +768,186 @@ func TestSyncConnRefreshPersistsRotatedTokenWhenCallerCancelsMidFlight(t *testin
 		t.Fatalf("upstream refreshes = %d, invalid_grants = %d; want 1 and 0", refreshes, invalid)
 	}
 }
+
+// TestSyncConnDisconnectSerializesWithInFlightRefresh verifies that
+// DisconnectConnection waits for an in-flight OAuth token refresh on the same
+// connection before snapshotting credentials and deleting the row, so
+// post-delete Google webhook channel cleanup reuses the freshly persisted token
+// instead of racing and issuing a second refresh (which would also fail with
+// invalid_grant against a rotating provider).
+func TestSyncConnDisconnectSerializesWithInFlightRefresh(t *testing.T) {
+	t.Parallel()
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	endpoint := &rotatingOAuthEndpoint{
+		accessToken:  "access-1",
+		refreshToken: "refresh-1",
+		onRefresh: func(seq int) {
+			if seq == 1 {
+				close(inFlight)
+				<-release
+			}
+		},
+	}
+
+	var stopMu sync.Mutex
+	var stopped []struct {
+		auth, id, resourceID string
+	}
+	googleHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/calendar/v3/channels/stop" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+endpoint.currentAccess() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var payload struct {
+			ID         string `json:"id"`
+			ResourceID string `json:"resourceId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		stopMu.Lock()
+		stopped = append(stopped, struct{ auth, id, resourceID string }{
+			auth:       r.Header.Get("Authorization"),
+			id:         payload.ID,
+			resourceID: payload.ResourceID,
+		})
+		stopMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	env := newRefreshTestEnv(t, map[string]http.Handler{
+		testOAuthHost: endpoint,
+		testDAVHost:   googleHandler,
+	})
+
+	secret := "secret-google"
+	app, err := env.oauth.CreateApplication(env.ctx, env.admin, provideroauth.ApplicationInput{
+		Provider:         providersync.ProviderGoogle,
+		Name:             "Google",
+		ServerURL:        "https://" + testDAVHost + "/calendar/v3/",
+		AuthorizationURL: "https://" + testOAuthHost + "/authorize",
+		TokenURL:         "https://" + testOAuthHost + "/token",
+		ClientID:         "client-google",
+		ClientSecret:     &secret,
+		Scopes:           providersync.GoogleCalendarScope,
+	})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	initial := syncconn.Credential{
+		AccessToken:  "access-1",
+		RefreshToken: "refresh-1",
+		TokenType:    "Bearer",
+		Expiry:       env.clk.Now().Add(time.Hour),
+		Scope:        providersync.GoogleCalendarScope,
+	}
+	cipher, err := env.svc.SealCredential(env.ctx, env.userID, connID, syncconn.CredentialPurpose, initial)
+	if err != nil {
+		t.Fatalf("SealCredential: %v", err)
+	}
+	if err := env.store.WriteTx(env.ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID:          connID,
+			WorkspaceID: env.workspaceID,
+			Kind:        syncconn.KindGoogle,
+		}); err != nil {
+			return err
+		}
+		if err := q.CreateDAVConnection(ctx, sqlcgen.CreateDAVConnectionParams{
+			ConnectionID:       connID,
+			Provider:           providersync.ProviderGoogle,
+			AccountLabel:       "alice@example.test",
+			ServerUrl:          "https://" + testDAVHost + "/calendar/v3/",
+			Origin:             "https://" + testDAVHost,
+			AuthKind:           syncconn.AuthOAuth,
+			OauthApplicationID: sql.NullString{String: app.ID, Valid: true},
+			CredentialCipher:   cipher,
+		}); err != nil {
+			return err
+		}
+		return q.InsertGoogleChannel(ctx, sqlcgen.InsertGoogleChannelParams{
+			ID:           "chan-1",
+			WorkspaceID:  env.workspaceID,
+			ConnectionID: connID,
+			CalendarHref: "https://" + testDAVHost + "/calendar/v3/calendars/primary",
+			State:        "active",
+			TokenHash:    "hash-1",
+			ResourceID:   "res-1",
+			Address:      testPublicURL + syncconn.GoogleWebhookPath,
+			ExpiresAt:    db.FormatTime(env.clk.Now().Add(7 * 24 * time.Hour)),
+		})
+	}); err != nil {
+		t.Fatalf("seed Google connection: %v", err)
+	}
+
+	row, err := env.store.Queries().GetDAVConnection(env.ctx, sqlcgen.GetDAVConnectionParams{
+		WorkspaceID: env.workspaceID,
+		ID:          connID,
+	})
+	if err != nil {
+		t.Fatalf("GetDAVConnection: %v", err)
+	}
+	settings, err := env.store.Queries().GetSyncProviderSettings(env.ctx)
+	if err != nil {
+		t.Fatalf("GetSyncProviderSettings: %v", err)
+	}
+
+	// Expire access-1 so a concurrent sync job triggers a token refresh.
+	env.clk.Advance(2 * time.Hour)
+
+	openDone := make(chan error, 1)
+	go func() {
+		_, err := env.svc.OpenSession(env.ctx, settings, row)
+		openDone <- err
+	}()
+	<-inFlight
+
+	disconnectWaiting := make(chan struct{})
+	disconnectCtx := &doneObservedContext{Context: env.ctx, observed: disconnectWaiting}
+	disconnectDone := make(chan error, 1)
+	go func() {
+		disconnectDone <- env.svc.DisconnectConnection(disconnectCtx, env.principal, connID, 0, 0, true)
+	}()
+
+	// Wait until DisconnectConnection is blocked on the connection's refresh
+	// lock, then release the in-flight refresh.
+	<-disconnectWaiting
+	select {
+	case err := <-disconnectDone:
+		t.Fatalf("DisconnectConnection finished before in-flight refresh completed: %v", err)
+	default:
+	}
+	close(release)
+
+	if err := <-openDone; err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	if err := <-disconnectDone; err != nil {
+		t.Fatalf("DisconnectConnection failed: %v", err)
+	}
+
+	if refreshes, invalid := endpoint.counts(); refreshes != 1 || invalid != 0 {
+		t.Fatalf("upstream refreshes = %d, invalid_grants = %d; want 1 and 0", refreshes, invalid)
+	}
+	stopMu.Lock()
+	gotStopped := append([]struct{ auth, id, resourceID string }(nil), stopped...)
+	stopMu.Unlock()
+	if len(gotStopped) != 1 || gotStopped[0].auth != "Bearer access-2" || gotStopped[0].id != "chan-1" || gotStopped[0].resourceID != "res-1" {
+		t.Fatalf("channels.stop calls = %+v, want one call for chan-1/res-1 with Bearer access-2", gotStopped)
+	}
+	if _, err := env.store.Queries().GetDAVConnection(env.ctx, sqlcgen.GetDAVConnectionParams{
+		WorkspaceID: env.workspaceID,
+		ID:          connID,
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetDAVConnection after disconnect = %v, want sql.ErrNoRows", err)
+	}
+}
