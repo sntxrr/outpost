@@ -463,7 +463,7 @@ export async function runDeltaCatchUp(
     }
 
     if (items.length > 0) {
-      await invalidateQueriesForChanges(queryClient, items, invalidationRegistry);
+      await invalidateQueriesForChanges(queryClient, items, invalidationRegistry, { cacheStore });
       if (signal?.aborted) {
         return { status: 'aborted' };
       }
