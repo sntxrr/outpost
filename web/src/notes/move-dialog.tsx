@@ -213,7 +213,8 @@ export function NoteMoveDialog({ userID, note, notes, folder, close, move }: {
   if (drive) {
     return (
       <Dialog title="Move to a Drive folder" testID="note-move-dialog" variant="account"
-        initialFocus={firstPickerControl} close={() => { if (!pending) close(); }}>
+        dirty={pending ? true : undefined}
+        initialFocus={firstPickerControl} close={() => { if (pending) return false; close(); }}>
         <DriveFolderPicker userID={userID} pending={pending} error={error} confirmLabel="Move here"
           initialFolder={commonParentID} invalidMessage="Choose a different folder."
           canBrowse={folder ? (item) => item.id !== folder.id : undefined}
@@ -225,7 +226,9 @@ export function NoteMoveDialog({ userID, note, notes, folder, close, move }: {
 
   const dialogTitle = folder ? 'Move folder' : single ? 'Move note' : `Move ${items.length} notes`;
   return (
-    <Dialog title={dialogTitle} testID="note-move-dialog" variant="account" close={() => { if (!pending) close(); }}>
+    <Dialog title={dialogTitle} testID="note-move-dialog" variant="account"
+      dirty={pending ? true : undefined}
+      close={() => { if (pending) return false; close(); }}>
       <p className="notes-move-what">
         {folder
           ? <>Move <bdi>“{folder.name}”</bdi> to:</>
@@ -324,6 +327,7 @@ function MoveBranch({ folder, nav, top, ancestors }: {
         </button>
         <label className="notes-folder-button" onDoubleClick={() => { if (allowed && !nav.pending) nav.confirm(folder, ancestors); }}>
           <input type="radio" name="note-move-destination" className="notes-move-radio" value={folder.id}
+            data-dirty-ignore=""
             checked={nav.selected === folder.id} disabled={!allowed || nav.pending}
             onChange={() => { if (allowed) nav.select(folder); }} onKeyDown={onKeyDown} />
           <Folder size={15} aria-hidden="true" /><bdi>{folder.name}</bdi>

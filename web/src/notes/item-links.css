@@ -37,6 +37,14 @@
     border-color: var(--border-strong);
   }
 
+  /* Phone look (#1002): embedded item-link chips keep a crisp 1px hairline border and no shadow. */
+  :root[data-surface="phone"] .outpost-cm-styled .cm-styled-item-link-trigger {
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.3125rem;
+    background: var(--bg-subtle);
+    box-shadow: none;
+  }
+
   .outpost-cm-styled .cm-styled-item-link-trigger:hover {
     background: var(--accent-soft);
     border-color: var(--selection-border);
@@ -102,24 +110,10 @@
     block-size: 0.5rem;
   }
 
-  /* The floating edit button's tight look comes from the overlay properties (styles.css).
-     These keep a phone as it was until the phone look (#1002) replaces them. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    .outpost-cm-styled .cm-styled-item-link-edit {
-      box-shadow: var(--shadow-sheet);
-    }
-
-    :root[data-surface="hybrid"] .outpost-cm-styled .cm-styled-item-link-edit {
-      background: var(--bg-subtle);
-      box-shadow: none;
-    }
-
-    :root[data-surface="flat"] .outpost-cm-styled .cm-styled-item-link-edit {
-      border-radius: 0;
-      background: var(--bg-canvas);
-      border-color: var(--border-strong);
-      box-shadow: none;
-    }
+  :root[data-surface="phone"] .outpost-cm-styled .cm-styled-item-link-edit {
+    border-color: var(--border-hairline);
+    background: var(--bg-subtle);
+    box-shadow: none;
   }
 
   .outpost-cm-styled .cm-styled-item-link:is(:hover, :focus-within) .cm-styled-item-link-edit {
@@ -223,23 +217,10 @@
   max-inline-size: min(26rem, calc(100vw - 1.5rem));
 }
 
-/* The autocomplete menus' tight look comes from the overlay properties (styles.css).
-   These keep a phone as it was until the phone look (#1002) replaces them. */
-@media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-  .cm-tooltip-autocomplete.cm-table-cell-item-picker {
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
-  }
-
-  :root[data-surface="hybrid"] .cm-tooltip-autocomplete.cm-table-cell-item-picker {
-    background: var(--bg-surface);
-  }
-
-  :root[data-surface="flat"] :is(.notes-editor-host .cm-editor .cm-tooltip-autocomplete, .cm-tooltip-autocomplete.cm-table-cell-item-picker):has(> ul > li.cm-item-link-option) {
-    border-radius: 0.25rem;
-    border-color: var(--border-strong);
-    box-shadow: none;
-  }
+:root[data-surface="phone"] .cm-tooltip-autocomplete.cm-table-cell-item-picker,
+:root[data-surface="phone"] .notes-editor-host .cm-editor .cm-tooltip-autocomplete:has(> ul > li.cm-item-link-option) {
+  border-color: var(--border-hairline);
+  box-shadow: none;
 }
 
 :is(.notes-editor-host .cm-editor .cm-tooltip-autocomplete, .cm-tooltip-autocomplete.cm-table-cell-item-picker):has(> ul > li.cm-item-link-option) > ul {
