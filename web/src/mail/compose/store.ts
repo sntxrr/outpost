@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { isPhoneViewport } from '../../lib/phone';
 import { holdDraftKeeperDiscard, markDraftKeeperDiscarded } from './autosave';
 import { fieldsFromDraft, getDraft, type ComposeAttachment, type ComposeInlineImage, type DraftRef, type MailDraft, type MailDraftCalendarInvite, type MailFollowUpSpec } from './drafts';
 import { clearAllSessionDismissals, clearSessionDismissals } from './send-check-dismissals';
@@ -52,6 +53,9 @@ export interface ComposeSeed {
   // The synced remote draft message (msg_...) promoted to create `draft`, when
   // opened from the Drafts view.
   sourceDraftMessageID?: string;
+  // When true (e.g. external mailto: hand-off), closing without further typing
+  // still saves the prefilled draft rather than dropping it as untouched.
+  persistOnClose?: boolean;
 }
 
 // Where a reply was sent from, so Undo or reopening a failed send puts it
@@ -80,9 +84,14 @@ export function hasInlineHost(threadID: string): boolean {
 }
 
 export function placementFor(origin?: ReplyOrigin): ComposePlacement {
-  return origin?.placement === 'inline' && hasInlineHost(origin.threadID)
+  return !isPhoneViewport() && origin?.placement === 'inline' && hasInlineHost(origin.threadID)
     ? 'inline'
     : 'docked';
+}
+
+/** Phone Compose always fills the viewport and never collapses into a minimized desktop bar. */
+export function resolveComposeMinimized(view: ComposeView, isPhone: boolean): boolean {
+  return !isPhone && view === 'minimized';
 }
 
 // What the send toast shows: a send still on its way to the server (Undo

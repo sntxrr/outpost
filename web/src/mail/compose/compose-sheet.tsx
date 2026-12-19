@@ -1,5 +1,6 @@
-import { CalendarPlus, Clock, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
+import { ArrowLeft, CalendarPlus, Clock, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLocation } from '@tanstack/react-router';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { apiClient } from '../../api/client';
 import { preferencesQuery, useCapabilities } from '../../api/queries';
@@ -8,16 +9,36 @@ import { calendarsQuery } from '../../calendar/calendars-query';
 import { getInvitationCalendars, resolveInvitationCalendarID } from '../../calendar/event-actions';
 import { EmojiPickerPopover } from '../../components/emoji';
 import { IconButton } from '../../components/ui/icon-button';
+import { closeToast, showToast } from '../../components/ui/toast';
+import '../../components/ui/dialog.css';
 import type { Item } from '../../drive/listing';
 import type { ShareLink } from '../../drive/shares';
 import { formatSize } from '../../drive/format-size';
 import { useDateTimePreferences } from '../../lib/date-time';
+import { useOverlayHistory } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import { useMailAccounts } from '../accounts-query';
 import { useMailSignatures, type MailSignature } from '../api';
 import { formatFollowUpTime } from '../follow-ups-times';
 import { undoAndReopen } from '../outbox/outbox';
 import { AttachButton, AttachmentChips, messageLimit, SizeWarning, useFileDrop, type PendingUpload } from './attachments';
-import { attachFromDrive, attachmentFromDraft, inlineImageFromDraft, isBlank, isDiscardableNewDraft, sendDraft, uploadAttachment, type ComposeFields, type DraftRef, type DriveAttachOutcome, type MailDraftCalendarInvite, type MailFollowUpSpec } from './drafts';
+import {
+  attachFromDrive,
+  attachmentFromDraft,
+  inlineImageFromDraft,
+  isBlank,
+  isDiscardableNewDraft,
+  mergePendingRecipients,
+  sendDraft,
+  shouldForceSaveDraftOnClose,
+  shouldShowPhoneDraftSavedToast,
+  uploadAttachment,
+  type ComposeFields,
+  type DraftRef,
+  type DriveAttachOutcome,
+  type MailDraftCalendarInvite,
+  type MailFollowUpSpec,
+} from './drafts';
 import { ComposeDriveActions } from './drive-attach';
 import { SaveConflict, SaveStatus, useAutosave, useDraft } from './autosave';
 import { ComposeEditor, SignatureMenu } from './editor';
@@ -70,17 +91,56 @@ import { ScheduleMenu, type FollowUpCustomPromptOptions } from '../scheduled/sch
 import { scheduledKey } from '../scheduled/scheduled';
 import { formatScheduledTime, userTimeZone } from '../time-presets';
 import {
-  announceSent, openCompose, subscribeDiscardedDrafts, takeUndoRequest, useCompose,
+  announceSent, openCompose, openDraft, resolveComposeMinimized, subscribeDiscardedDrafts, takeUndoRequest, useCompose,
   type ComposeSeed, type ComposeSession, type ReplyKind, type ReplyOrigin,
 } from './store';
-import { composeSeedFromMailto, type ParsedMailto } from '../mailto';
+import { composeSeedFromMailto, MAILTO_HANDLER_PATH, type ParsedMailto } from '../mailto';
 import './compose.css';
 
 export type { ComposeFields } from './drafts';
 
+let lastDraftSavedToastID: string | null = null;
+
+function clearDraftSavedToast() {
+  if (lastDraftSavedToastID) {
+    closeToast(lastDraftSavedToastID);
+    lastDraftSavedToastID = null;
+  }
+}
+
+export function showDraftSavedToast(draftID: string) {
+  clearDraftSavedToast();
+  lastDraftSavedToastID = showToast({
+    message: 'Draft saved',
+    action: {
+      label: 'Open',
+      run: () => {
+        lastDraftSavedToastID = null;
+        void openDraft(draftID).catch(() => {
+          showToast({ message: 'Could not open this draft.', tone: 'error' });
+        });
+      },
+    },
+  });
+}
+
+function readPendingRecipients(container: HTMLElement | null): Partial<Record<'to' | 'cc' | 'bcc', string>> {
+  const pending: Partial<Record<'to' | 'cc' | 'bcc', string>> = {};
+  if (!container) return pending;
+  for (const input of container.querySelectorAll<HTMLInputElement>('.compose-chip-input input[data-recipient-field]')) {
+    const value = input.value.trim();
+    if (!value) continue;
+    const field = input.dataset.recipientField;
+    if (field === 'to' || field === 'cc' || field === 'bcc') {
+      pending[field] = value;
+    }
+  }
+  return pending;
+}
+
 // Opens the docked composer pre-filled from a parsed RFC 6068 mailto: URI.
 export function openMailtoCompose(parsed: ParsedMailto): Promise<boolean> {
-  return openCompose(composeSeedFromMailto(parsed));
+  return openCompose({ ...composeSeedFromMailto(parsed), persistOnClose: true });
 }
 
 function initialFields(session: ComposeSession): ComposeFields {
@@ -150,16 +210,19 @@ type Status = { text: string; error?: boolean } | null;
 // below the message it answers. Popped out, the same form fills
 // its own browser window.
 export function ComposeSheet({
-  userID, session, mode = 'docked', isNewSession, onDone, onInlineMount,
+  userID, session, mode = 'docked', isNewSession, isPopoutWindow = false, onDone, onInlineMount,
 }: {
   userID: string;
   session: ComposeSession;
   mode?: 'docked' | 'inline' | 'window';
   isNewSession?: boolean;
-  onDone?: () => void;
+  isPopoutWindow?: boolean;
+  onDone?: (result?: { savedDraftID?: string | null }) => void;
   onInlineMount?: (key: number) => void;
 }) {
   const isReopenedDraft = isNewSession !== undefined ? !isNewSession : session.seed.draft !== undefined;
+  const isPhone = useIsPhone();
+  const pathname = useLocation({ select: (location) => location.pathname });
   const storedView = useCompose((s) => s.view);
   const setView = useCompose((s) => s.setView);
   const closeSession = useCompose((s) => s.close);
@@ -170,7 +233,19 @@ export function ComposeSheet({
   const setActiveDraftID = useCompose((s) => s.setActiveDraftID);
   const setDraftStatus = useCompose((s) => s.setDraftStatus);
   const view = mode === 'docked' ? storedView : mode;
-  const done = useCallback(() => (onDone ? onDone() : closeSession(session.key)), [onDone, closeSession, session.key]);
+  const minimized = mode === 'docked' && resolveComposeMinimized(storedView, isPhone);
+  const done = useCallback(
+    (result?: { savedDraftID?: string | null }) => (onDone ? onDone(result) : closeSession(session.key)),
+    [onDone, closeSession, session.key],
+  );
+  useEffect(() => {
+    clearDraftSavedToast();
+  }, []);
+  useEffect(() => {
+    if (isPhone && mode === 'docked' && storedView === 'minimized') {
+      setView('docked');
+    }
+  }, [isPhone, mode, setView, storedView]);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const windowRef = useRef<HTMLElement>(null);
   const toInputRef = useRef<HTMLInputElement>(null);
@@ -402,7 +477,7 @@ export function ComposeSheet({
   // navigation or restores into a minimised bar.
   const focusToOnMount = useRef(
     !session.movedFromInline &&
-    view !== 'minimized' &&
+    !minimized &&
     !(session.seed.reply !== undefined && fields.to.length > 0),
   );
   useLayoutEffect(() => {
@@ -1058,7 +1133,15 @@ export function ComposeSheet({
         void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'drafts-view'] });
       }
       if (!docked) {
-        announceSent(entry.id, scheduled ? entry.deliver_at : undefined);
+        if (isPhone && !isPopoutWindow) {
+          setSending(
+            scheduled
+              ? { kind: 'scheduled', outboxID: entry.id, deliverAt: entry.deliver_at }
+              : { kind: 'outbox', outboxID: entry.id, since },
+          );
+        } else {
+          announceSent(entry.id, scheduled ? entry.deliver_at : undefined);
+        }
         done();
         return;
       }
@@ -1106,7 +1189,7 @@ export function ComposeSheet({
       sendingNow.current = false;
       if (!docked) setBusy(false);
     }
-  }, [account, accountNote, calendarsState, dateTimePrefs, done, draft, localWritableCalendars, mode, ownIdentitiesList, ownName, queryClient, readCachedSuggestionsForText, sendChecksEnabled, session, setSending, update, userID, zone]);
+  }, [account, accountNote, calendarsState, dateTimePrefs, done, draft, isPhone, isPopoutWindow, localWritableCalendars, mode, ownIdentitiesList, ownName, queryClient, readCachedSuggestionsForText, sendChecksEnabled, session, setSending, update, userID, zone]);
 
   const handlePrimarySubmit = useCallback(() => {
     const paused = pausedSendRef.current;
@@ -1187,44 +1270,125 @@ export function ComposeSheet({
     if (closingNow.current) return;
     // A file still uploading is added to this sheet only, so it waits.
     if (uploading.current > 0) return setStatus({ text: 'Wait for the files to finish attaching.', error: true });
-    let discarding = isBlankNewDraft();
+    const container = mode === 'window' ? windowRef.current : mode === 'inline' ? inlineRef.current : dialogRef.current;
+    let discarding = isBlankNewDraft(container);
+    const hadStored = draft.hasStoredOrSaving();
     closingNow.current = true;
     try {
+      let savedRef: DraftRef | null = null;
       if (discarding) {
         await draft.discard();
-        if (!isBlankNewDraft()) {
+        if (!isBlankNewDraft(container)) {
           // The user typed while the empty draft was being deleted: keep the
           // composer open and save their new content instead of closing.
           discarding = false;
           draft.resume();
-          await draft.save(latest.current);
+          const resumedFields = mergePendingRecipients(latest.current, readPendingRecipients(container));
+          await draft.save(resumedFields, true);
           return;
         }
+        if (hadStored) {
+          void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'drafts-view'] });
+        }
       } else {
-        await draft.save(latest.current);
+        const pendingBefore = readPendingRecipients(container);
+        const initialLatest = latest.current;
+        const effectiveFields = mergePendingRecipients(initialLatest, pendingBefore);
+        const isReplyOrForward = session.seed.reply !== undefined || effectiveFields.source !== null;
+        const forceSave = shouldForceSaveDraftOnClose({
+          isReopenedDraft,
+          isReplyOrForward,
+          persistOnClose: session.seed.persistOnClose,
+          fields: effectiveFields,
+          signature: activeSignatureRef.current,
+        });
+        savedRef = await draft.save(effectiveFields, forceSave);
+        const pendingAfter = readPendingRecipients(container);
+        if (
+          latest.current !== initialLatest ||
+          pendingAfter.to !== pendingBefore.to ||
+          pendingAfter.cc !== pendingBefore.cc ||
+          pendingAfter.bcc !== pendingBefore.bcc
+        ) {
+          const latestAfterSave = mergePendingRecipients(latest.current, pendingAfter);
+          const second = await draft.save(latestAfterSave, forceSave);
+          if (second) savedRef = second;
+        }
+        if (savedRef) {
+          void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'drafts-view'] });
+        }
       }
-      done();
+      const notifySaved = shouldShowPhoneDraftSavedToast({ isPhone, discarded: discarding, savedDraftID: savedRef?.id });
+      if (notifySaved && mode !== 'window') {
+        showDraftSavedToast(savedRef!.id);
+      }
+      done(notifySaved ? { savedDraftID: savedRef!.id } : undefined);
     } catch (error) {
+      const retryVerb = isPhone ? 'Go back' : 'Close';
       setStatus({
         text: discarding
-          ? `${errorText(error)} Close again to leave without discarding.`
-          : `${errorText(error)} Close again to leave without saving.`,
+          ? `${errorText(error)} ${retryVerb} again to leave without discarding.`
+          : `${errorText(error)} ${retryVerb} again to leave without saving.`,
         error: true,
       });
       closeFailed.current = true;
     } finally {
       closingNow.current = false;
     }
-  }, [done, draft, isBlankNewDraft]);
+  }, [done, draft, isBlankNewDraft, isPhone, isReopenedDraft, mode, queryClient, session.seed.persistOnClose, session.seed.reply, userID]);
 
   const discard = useCallback(async () => {
     try {
       await draft.discard();
+      void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'drafts-view'] });
       done();
     } catch (error) {
       setStatus({ text: errorText(error), error: true });
     }
-  }, [done, draft]);
+  }, [done, draft, queryClient, userID]);
+
+  const dismissNestedOverlay = useCallback((): boolean => {
+    const root = mode === 'window' ? windowRef.current : mode === 'inline' ? inlineRef.current : dialogRef.current;
+    if (!root) return false;
+    const openDialogs = root.querySelectorAll<HTMLDialogElement>('dialog[open]');
+    if (openDialogs.length > 0) {
+      openDialogs[openDialogs.length - 1]!.close();
+      return true;
+    }
+    // Only light-dismiss auto popovers here so React-controlled manual popovers
+    // (such as emoji shortcode menus or inline image bars) never get hidden
+    // without updating their React state.
+    const openPopovers = root.querySelectorAll<HTMLElement>('[popover="auto"]:popover-open, [popover=""]:popover-open');
+    if (openPopovers.length > 0) {
+      try {
+        openPopovers[openPopovers.length - 1]!.hidePopover();
+      } catch {
+        // Ignore if already closed.
+      }
+      return true;
+    }
+    return false;
+  }, [mode]);
+
+  const handleHistoryBack = useCallback((): boolean | void => {
+    if (dismissNestedOverlay()) return false;
+    if (sendingNow.current || closingNow.current) return false;
+    if (closeFailed.current) {
+      done();
+      return;
+    }
+    if (uploading.current > 0) {
+      setStatus({ text: 'Wait for the files to finish attaching.', error: true });
+      return false;
+    }
+    void close();
+  }, [close, dismissNestedOverlay, done]);
+
+  useOverlayHistory({
+    open: isPhone && (mode === 'docked' || (mode === 'window' && !isPopoutWindow)) && pathname !== MAILTO_HANDLER_PATH,
+    onClose: handleHistoryBack,
+    phoneOnly: true,
+  });
 
   const changeView = useCallback((next: 'docked' | 'minimized' | 'expanded') => {
     setView(next);
@@ -1263,6 +1427,11 @@ export function ComposeSheet({
     if (removeInviteWarning) {
       setRemoveInviteWarning(false);
       (inviteRemoveBtnRef.current ?? inviteToggleRef.current)?.focus();
+      return true;
+    }
+    if (isPhone) {
+      if (closeFailed.current) done();
+      else void close();
       return true;
     }
     if (mode === 'window' || minimized) return false;
@@ -1557,10 +1726,52 @@ export function ComposeSheet({
   const replyKind = session.seed.reply?.kind;
   const title = mode === 'inline' && replyKind
     ? replyTitles[replyKind]
-    : fields.subject.trim() || (current.calendarInvite ? 'New meeting invite' : 'New message');
-  const minimized = view === 'minimized';
+    : fields.subject.trim() || (replyKind ? replyTitles[replyKind] : current.calendarInvite ? 'New meeting invite' : 'New message');
 
-  const header = (
+  const sendControl = (
+    <div className="compose-send-split">
+      <button
+        ref={sendButtonRef}
+        type="button"
+        className="primary-button"
+        title={`${pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'} (${/Mac|iPhone|iPad/u.test(navigator.platform) ? '⌘↵' : 'Ctrl+Enter'})`}
+        disabled={!account || busy || draft.state.kind === 'conflict'}
+        data-send-anyway={pausedSend ? pausedSend.kind : undefined}
+        onClick={handlePrimarySubmit}
+      >
+        {pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'}
+      </button>
+      <ScheduleMenu
+        variant="split"
+        zone={zone}
+        followUp={fields.followUp}
+        disabled={!account || busy || draft.state.kind === 'conflict'}
+        openMenuRef={scheduleOpenMenuRef}
+        openFollowUpCustomRef={followUpCustomRef}
+        onSchedule={schedule}
+        onFollowUpChange={(next) => update({ followUp: next })}
+      />
+    </div>
+  );
+
+  const header = isPhone ? (
+    <header className="compose-header phone-page-bar">
+      <button
+        type="button"
+        className="icon-button phone-page-back"
+        aria-label="Back"
+        title="Back"
+        data-testid="compose-back"
+        onClick={() => { if (closeFailed.current) done(); else void close(); }}
+      >
+        <ArrowLeft size={18} aria-hidden="true" />
+      </button>
+      <h2 id={titleID} className="compose-title">
+        <span className="compose-title-text">{title}</span>
+      </h2>
+      {sendControl}
+    </header>
+  ) : (
     <header className="compose-header">
       <h2 id={titleID} className="compose-title">
         {mode !== 'docked' ? <span className="compose-title-text">{title}</span> : (
@@ -1782,29 +1993,7 @@ export function ComposeSheet({
         </div>
       ) : null}
       <footer className="compose-footer">
-        <div className="compose-send-split">
-          <button
-            ref={sendButtonRef}
-            type="button"
-            className="primary-button"
-            title={`${pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'} (${/Mac|iPhone|iPad/u.test(navigator.platform) ? '⌘↵' : 'Ctrl+Enter'})`}
-            disabled={!account || busy || draft.state.kind === 'conflict'}
-            data-send-anyway={pausedSend ? pausedSend.kind : undefined}
-            onClick={handlePrimarySubmit}
-          >
-            {pausedSend?.kind === 'schedule' ? 'Schedule anyway' : pausedSend?.kind === 'send' ? 'Send anyway' : 'Send'}
-          </button>
-          <ScheduleMenu
-            variant="split"
-            zone={zone}
-            followUp={fields.followUp}
-            disabled={!account || busy || draft.state.kind === 'conflict'}
-            openMenuRef={scheduleOpenMenuRef}
-            openFollowUpCustomRef={followUpCustomRef}
-            onSchedule={schedule}
-            onFollowUpChange={(next) => update({ followUp: next })}
-          />
-        </div>
+        {!isPhone && sendControl}
         <div className="compose-attach-actions">
           <AttachButton onFiles={addFiles} disabled={busy} inputRef={attachInputRef} />
           <ComposeDriveActions

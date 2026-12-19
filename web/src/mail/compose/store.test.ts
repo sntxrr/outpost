@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDraftKeeperFlagsForTest, registerDraftKeeperForTest } from './autosave';
-import { beginDiscardOpenDrafts, useCompose } from './store';
+import { beginDiscardOpenDrafts, resolveComposeMinimized, useCompose } from './store';
 
 describe('useCompose discardOpenDrafts coordination', () => {
   beforeEach(() => {
@@ -85,5 +85,14 @@ describe('useCompose discardOpenDrafts coordination', () => {
     releaseSameAcct();
     expect(getDraftKeeperFlagsForTest(session.key)).toEqual({ discarded: true, discardPending: 0 });
     expect(useCompose.getState().session).toBeNull();
+  });
+
+  it('never keeps Compose minimized on phone viewports', () => {
+    expect(resolveComposeMinimized('minimized', false)).toBe(true);
+    expect(resolveComposeMinimized('docked', false)).toBe(false);
+    expect(resolveComposeMinimized('expanded', false)).toBe(false);
+    expect(resolveComposeMinimized('minimized', true)).toBe(false);
+    expect(resolveComposeMinimized('docked', true)).toBe(false);
+    expect(resolveComposeMinimized('expanded', true)).toBe(false);
   });
 });

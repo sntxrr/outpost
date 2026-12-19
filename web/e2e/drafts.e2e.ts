@@ -432,4 +432,42 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
     await expect(titleInput).toHaveValue('Unsaved Renamed Title');
     await page.unroute('**/api/v1/notes/*');
   });
+
+  test('restores a minimized desktop Compose session full-screen when shrinking to phone and auto-saves on Back', async ({ page, context, origin, fakeMail }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal', smtp_host: fakeMail.smtpHost, smtp_port: fakeMail.smtpPort });
+
+    await page.goto('/mail');
+    await expect(page.getByTestId('mail-list-pane')).toBeVisible();
+
+    await page.getByTestId('header-new-primary').click();
+    const compose = page.getByTestId('compose-sheet');
+    await expect(compose).toBeVisible();
+    await compose.getByLabel('Subject', { exact: true }).fill('Shrunk desktop draft');
+    await compose.getByRole('button', { name: 'Minimize', exact: true }).click();
+    await expect(compose.getByLabel('Subject', { exact: true })).toBeHidden();
+
+    // Shrink viewport to phone: Compose restores full-screen without trapping the minimized form.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await expect(compose.getByLabel('Subject', { exact: true })).toBeVisible();
+    await expect(compose.getByLabel('Subject', { exact: true })).toHaveValue('Shrunk desktop draft');
+    await expect(compose.getByRole('button', { name: 'Minimize' })).toHaveCount(0);
+    await expect(compose.getByRole('button', { name: 'Expand' })).toHaveCount(0);
+    await expect(compose.getByRole('button', { name: 'Pop out' })).toHaveCount(0);
+    const box = (await compose.boundingBox())!;
+    expect(Math.round(box.width)).toBe(390);
+    expect(Math.round(box.height)).toBe(800);
+
+    // Back auto-saves and offers Open in the Draft saved toast.
+    await page.goBack();
+    await expect(compose).toHaveCount(0);
+    await expect(page).toHaveURL(/\/mail/);
+    const toast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(toast).toBeVisible();
+    await toast.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect(compose).toBeVisible();
+    await expect(compose.getByLabel('Subject', { exact: true })).toHaveValue('Shrunk desktop draft');
+  });
 });

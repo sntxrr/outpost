@@ -34,6 +34,28 @@
     overscroll-behavior: contain;
   }
 
+  :root[data-surface="phone"] dialog.compose-drive-dialog.phone-overlay-sheet {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    border-radius: 0.875rem 0.875rem 0 0;
+    translate: 0 var(--sheet-drag-y, 0px);
+  }
+
+  :root[data-surface="phone"] .compose-drive-body {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
   .compose-drive-body {
     @apply grid min-h-0 flex-1 content-start gap-3 overflow-y-auto p-4;
     overscroll-behavior: contain;

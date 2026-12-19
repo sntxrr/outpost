@@ -49,7 +49,7 @@
     backdrop-filter: blur(4px);
   }
 
-  .compose-header {
+  :root:not([data-surface="phone"]) .compose-header {
     @apply flex shrink-0 items-center gap-2 py-1 ps-3 pe-1;
     background: var(--bg-chrome);
     border-block-end: 1px solid var(--border-hairline);
@@ -57,7 +57,7 @@
 
   .compose-sheet[data-view="minimized"] .compose-header { border-block-end: 0; }
 
-  .compose-title { @apply min-w-0 flex-1 text-sm font-semibold; }
+  :root:not([data-surface="phone"]) .compose-title { @apply min-w-0 flex-1 text-sm font-semibold; }
 
   .compose-title-button {
     @apply block w-full truncate py-1.5 text-start;
@@ -140,11 +140,9 @@
   .compose-copy-toggles { @apply flex shrink-0 gap-1 py-2; }
 
   /* On a phone the toggles stack, so the To chips keep their width. */
-  @media (width < 768px) {
-    .compose-copy-toggles {
-      @apply flex-wrap justify-end gap-y-1.5;
-      max-inline-size: 7.5rem;
-    }
+  :root[data-surface="phone"] .compose-copy-toggles {
+    @apply flex-wrap justify-end gap-y-1.5;
+    max-inline-size: 7.5rem;
   }
 
   .compose-copy-toggle {
@@ -348,10 +346,10 @@
 
   .compose-status[data-error] { color: var(--status-err); }
 
-  /* Phones and touch screens: the formatting row scrolls sideways in one line
+  /* Touch screens: the formatting row scrolls sideways in one line
      (the cut-off button at its edge shows there is more), and the footer
      tightens, wrapping before it would cut off Plain text. */
-  @media (hover: none), (width < 768px) {
+  @media (hover: none) {
     .compose-toolbar {
       flex-wrap: nowrap;
       overflow-x: auto;
@@ -383,16 +381,170 @@
 
   .compose-conflict .secondary-button { @apply min-h-8 py-1; }
 
-  /* Narrow screens: the sheet spans the width above the bottom bar. */
-  @media (max-width: 40rem) {
-    .compose-sheet,
-    .compose-sheet[data-view="minimized"],
-    .compose-sheet[data-view="expanded"] {
-      inset: auto 0.5rem 4.25rem 0.5rem;
-      inline-size: auto;
-    }
+  /* Phone full-screen Compose page (#1057): edge-to-edge on --bg-canvas with
+     top bar (Back, title, Send), shared phone gutter/row tokens, and no
+     floating card shadow, margin, or radius. */
+  :root[data-surface="phone"] .compose-sheet,
+  :root[data-surface="phone"] .compose-sheet[data-view="minimized"],
+  :root[data-surface="phone"] .compose-sheet[data-view="expanded"],
+  :root[data-surface="phone"] .compose-sheet[data-view="window"] {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: 100dvh;
+    max-block-size: 100dvh;
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+    overscroll-behavior: contain;
+  }
 
-    .compose-sheet:not([data-view="minimized"]) { block-size: calc(100dvh - 6rem); }
+  :root[data-surface="phone"] .compose-sheet::backdrop {
+    background: var(--bg-canvas);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .compose-header .phone-page-back {
+    min-inline-size: var(--phone-row-min-height);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .compose-title-text {
+    padding-block: 0;
+  }
+
+  /* Let the phone compose body scroll as a single column so header fields
+     (From/To/Subject) scroll out of the way on short/landscape viewports
+     (e.g. 844x390 touch) while preserving full-height writing space upright. */
+  :root[data-surface="phone"] .compose-form {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .compose-editor {
+    flex: 1 0 auto;
+  }
+
+  :root[data-surface="phone"] .compose-editor-scroll {
+    flex: 1 0 auto;
+    min-block-size: 10rem;
+    overflow-y: visible;
+  }
+
+  :root[data-surface="phone"] .compose-plain-body {
+    flex: 1 0 auto;
+    min-block-size: 10rem;
+  }
+
+  :root[data-surface="phone"] .compose-field {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .compose-from-note,
+  :root[data-surface="phone"] .compose-quote,
+  :root[data-surface="phone"] .compose-conflict,
+  :root[data-surface="phone"] .compose-follow-up-bar,
+  :root[data-surface="phone"] .compose-follow-up-suggestion {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .compose-editor-content {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .compose-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: none;
+    padding-inline: calc(var(--phone-gutter) - 0.375rem);
+  }
+
+  :root[data-surface="phone"] .compose-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root[data-surface="phone"] .compose-toolbar > :not(.compose-link-form) {
+    flex: none;
+  }
+
+  :root[data-surface="phone"] .compose-footer {
+    flex-wrap: wrap;
+    gap: 0.25rem 0.5rem;
+    min-block-size: var(--phone-row-min-height);
+    padding-block: 0.375rem max(0.5rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .compose-suggestions {
+    inset-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu:not(:popover-open) {
+    display: none;
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu.phone-overlay-sheet:popover-open {
+    position: fixed;
+    position-anchor: none;
+    position-area: none;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    max-block-size: calc(100dvh - 2.5rem);
+    overflow: hidden;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    border-radius: 0.875rem 0.875rem 0 0;
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    overscroll-behavior: contain;
+    translate: 0 var(--sheet-drag-y, 0px);
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu.phone-overlay-sheet:popover-open::backdrop {
+    background: var(--overlay-scrim);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu.phone-overlay-sheet .compose-signature-heading {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.375rem 0.5rem;
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu.phone-overlay-sheet .compose-signature-empty {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu.phone-overlay-sheet .compose-signature-list {
+    min-block-size: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-inline: var(--phone-gutter);
+    padding-block-end: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .compose-signature-menu.phone-overlay-sheet .compose-signature-item {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0.5rem;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
   }
 }
 
@@ -451,10 +603,8 @@
     --compose-notice-task-offset: var(--task-tray-offset, 6.5rem);
   }
 
-  @media (width >= 768px) {
-    :root:has(.compose-sheet:popover-open:not([data-view="minimized"], [data-view="expanded"])) .compose-notice {
-      --compose-notice-end: calc(min(36rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 1rem);
-    }
+  :root:not([data-surface="phone"]):has(.compose-sheet:popover-open:not([data-view="minimized"], [data-view="expanded"])) .compose-notice {
+    --compose-notice-end: calc(min(36rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 1rem);
   }
 
   .compose-notice[data-state="failed"] { color: var(--status-err); }
@@ -467,13 +617,12 @@
 
   @keyframes compose-spin { to { rotate: 360deg; } }
 
-  @media (width < 768px) {
-    .compose-notice {
-      --compose-notice-bottom: calc(4.5rem + env(safe-area-inset-bottom));
-    }
-    :root:has(.upload-tray) .compose-notice {
-      --compose-notice-bottom: calc(7.25rem + env(safe-area-inset-bottom));
-    }
+  :root[data-surface="phone"] .compose-notice {
+    --compose-notice-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"]:has(.upload-tray) .compose-notice {
+    --compose-notice-bottom: calc(7.25rem + env(safe-area-inset-bottom));
   }
 }
 

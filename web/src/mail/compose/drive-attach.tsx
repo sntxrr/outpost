@@ -1,11 +1,14 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, File as FileIcon, Folder, FolderOpen, Link2, TriangleAlert, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { value } from '../../account/controls';
 import { apiClient } from '../../api/client';
 import { APIError, requireData } from '../../api/result';
 import { LazyBoundary, lazyComponent } from '../../components/ui/lazy-boundary';
+import { shouldBlockOverlayDismiss, useOverlayDirtyGuard, useSheetSwipeDismiss } from '../../components/ui/overlay-dirty-guard';
 import '../../components/ui/dialog.css';
+import { PHONE_OVERLAY_CLASSES, useOverlayHistory } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import type { Item } from '../../drive/listing';
 import {
   EMPTY_CUSTOM_EXPIRY,
@@ -67,12 +70,20 @@ export function ComposeDriveActions({
   onAttachDriveItem: (item: Item) => Promise<DriveAttachOutcome>;
   onInsertShareLink: (link: ShareLink) => void;
 }) {
+  const isPhone = useIsPhone();
   const [mode, setMode] = useState<DialogMode | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
+  const backdropPressRef = useRef(false);
   const titleID = useId();
   const { enabled: sharingEnabled, maxHours } = useSharePolicy(userID);
+
+  const setCombinedDialogRef = useCallback((node: HTMLDialogElement | null) => {
+    dialogRef.current = node;
+    setDialogEl(node);
+  }, []);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -90,11 +101,34 @@ export function ComposeDriveActions({
     setMode(next);
   }
 
-  function close() {
+  const close = useCallback(() => {
     if (pending) return;
     setError('');
     setMode(null);
-  }
+  }, [pending]);
+
+  const isOpen = mode !== null;
+  const effectiveDirty = useOverlayDirtyGuard({
+    open: isOpen && isPhone,
+    popupEl: dialogEl,
+  });
+
+  useOverlayHistory({
+    open: isOpen,
+    onClose: () => {
+      if (pending) return false;
+      close();
+    },
+    phoneOnly: true,
+    nativeDialog: true,
+  });
+
+  useSheetSwipeDismiss({
+    enabled: isOpen && isPhone,
+    dirty: effectiveDirty || pending,
+    popupEl: dialogEl,
+    onDismiss: close,
+  });
 
   function itemHint(item: Item): string | undefined {
     if (item.kind !== 'file') return undefined;
@@ -166,13 +200,48 @@ export function ComposeDriveActions({
         <Link2 size={15} aria-hidden="true" />
       </button>
       <dialog
-        ref={dialogRef}
-        className="compose-drive-dialog"
+        ref={setCombinedDialogRef}
+        className={isPhone ? `compose-drive-dialog ${PHONE_OVERLAY_CLASSES.sheet}` : 'compose-drive-dialog'}
+        data-phone-form={isPhone ? 'sheet' : undefined}
         data-testid="compose-drive-dialog"
         aria-labelledby={titleID}
         // Keys typed here belong to the dialog: Cmd/Ctrl+Enter must not
         // reach the composer and send the message before the link is in it.
         onKeyDown={(event) => event.stopPropagation()}
+        onPointerDown={(event) => {
+          if (!isPhone) {
+            backdropPressRef.current = false;
+            return;
+          }
+          const dialog = event.currentTarget;
+          if (event.target !== dialog) {
+            backdropPressRef.current = false;
+            return;
+          }
+          const rect = dialog.getBoundingClientRect();
+          const outside =
+            event.clientX < rect.left ||
+            event.clientX > rect.right ||
+            event.clientY < rect.top ||
+            event.clientY > rect.bottom;
+          backdropPressRef.current = outside;
+        }}
+        onPointerUp={(event) => {
+          const startedOutside = backdropPressRef.current;
+          backdropPressRef.current = false;
+          if (!isPhone || !startedOutside || event.target !== event.currentTarget) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          const outside =
+            event.clientX < rect.left ||
+            event.clientX > rect.right ||
+            event.clientY < rect.top ||
+            event.clientY > rect.bottom;
+          if (!outside) return;
+          if (pending || shouldBlockOverlayDismiss({ dirty: effectiveDirty, reason: 'outside-press', isPhoneSheet: true })) {
+            return;
+          }
+          close();
+        }}
         onCancel={(event) => {
           event.preventDefault();
           close();
@@ -187,6 +256,7 @@ export function ComposeDriveActions({
       >
         {mode && (
           <>
+            {isPhone && <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="compose-drive-dialog-handle" />}
             <div className="dialog-heading">
               <h2 id={titleID}>{title}</h2>
               <button

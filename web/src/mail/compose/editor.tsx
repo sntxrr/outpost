@@ -18,9 +18,14 @@ import {
   Underline,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { EmojiPickerPopover } from '../../components/emoji';
 import { IconButton } from '../../components/ui/icon-button';
+import { useSheetSwipeDismiss } from '../../components/ui/overlay-dirty-guard';
+import '../../components/ui/dialog.css';
+import '../../components/ui/menu.css';
+import { PHONE_OVERLAY_CLASSES, useOverlayHistory } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import type { MailSignature } from '../api';
 import { EMOJI_INSERT_META, FloatingEmojiShortcodeMenu, resolveEmojiPickerFinalFocus, useTipTapEmojiShortcode } from './compose-emoji';
 import type { ComposeInlineImage } from './drafts';
@@ -392,21 +397,41 @@ export function SignatureMenu({
   variant: 'toolbar' | 'footer';
   onSelect: (signature: MailSignature | null) => void;
 }) {
+  const isPhone = useIsPhone();
   const menuID = useId();
   const triggerID = useId();
   const headingID = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const [menuEl, setMenuEl] = useState<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState(false);
   const enterOnOpen = useRef(false);
+
+  const setCombinedMenuRef = useCallback((node: HTMLDivElement | null) => {
+    menuRef.current = node;
+    setMenuEl(node);
+  }, []);
 
   const items = () =>
     Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)') ?? []);
 
-  const close = () => {
+  const close = useCallback(() => {
     const menu = menuRef.current;
     if (menu?.matches(':popover-open')) menu.hidePopover();
-  };
+  }, []);
+
+  useOverlayHistory({
+    open: isPhone && expanded,
+    onClose: close,
+    phoneOnly: true,
+  });
+
+  useSheetSwipeDismiss({
+    enabled: isPhone && expanded,
+    dirty: false,
+    popupEl: menuEl,
+    onDismiss: close,
+  });
 
   const openFromKeyboard = () => {
     const menu = menuRef.current;
@@ -484,10 +509,11 @@ export function SignatureMenu({
         <PenLine size={15} aria-hidden="true" />
       </button>
       <div
-        ref={menuRef}
+        ref={setCombinedMenuRef}
         id={menuID}
         popover="auto"
-        className="compose-signature-menu"
+        className={isPhone ? `compose-signature-menu ${PHONE_OVERLAY_CLASSES.sheet}` : 'compose-signature-menu'}
+        data-phone-form={isPhone ? 'sheet' : undefined}
         data-testid="compose-signature-menu"
         onToggle={(event) => {
           const opened = event.newState === 'open';
@@ -500,11 +526,12 @@ export function SignatureMenu({
           enterOnOpen.current = false;
         }}
       >
+        {isPhone && <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="compose-signature-menu-handle" />}
         <p id={headingID} className="compose-signature-heading">Insert signature</p>
         {signatures.length === 0 && (
           <p className="compose-signature-empty">No signatures yet. Add one in Settings → Mail.</p>
         )}
-        <div role="menu" aria-labelledby={headingID} onKeyDown={onMenuKeyDown}>
+        <div role="menu" aria-labelledby={headingID} className="compose-signature-list" onKeyDown={onMenuKeyDown}>
           {signatures.map((sig) => {
             const checked = activeSignatureID === sig.id;
             return (
@@ -539,6 +566,13 @@ export function SignatureMenu({
             <span className="compose-signature-item-name">No signature</span>
           </button>
         </div>
+        {isPhone && (
+          <div className="menu-sheet-footer" role="presentation">
+            <button type="button" className="secondary-button menu-sheet-cancel" onClick={close}>
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
     </>
   );
