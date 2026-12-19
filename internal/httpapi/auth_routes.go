@@ -961,6 +961,8 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		p = NewProblem(http.StatusUnauthorized, "invalid_mfa_code", err.Error())
 	case errors.Is(err, auth.ErrInvalidMFAChallenge):
 		p = NewProblem(http.StatusUnauthorized, "invalid_mfa_challenge", err.Error())
+	case errors.Is(err, auth.ErrInvalidMobilePairingCode):
+		p = NewProblem(http.StatusUnauthorized, "invalid_pairing_code", err.Error())
 	case errors.Is(err, auth.ErrTOTPAlreadyEnabled):
 		p = NewProblem(http.StatusConflict, "totp_already_enabled", err.Error())
 	case errors.Is(err, auth.ErrTOTPNotEnabled):

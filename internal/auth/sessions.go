@@ -235,6 +235,9 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 		if err := deletePendingOAuthForSessionTx(ctx, tx, sessionID); err != nil {
 			return err
 		}
+		if err := q.DeleteSessionMobilePairingCodes(ctx, sessionID); err != nil {
+			return err
+		}
 		if err := deletePushSubscriptionsForSessionTx(ctx, q, userID, sessionID); err != nil {
 			return err
 		}
@@ -340,6 +343,9 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 			return err
 		}
 		if err := deletePendingOAuthForSessionTx(ctx, tx, sessionID); err != nil {
+			return err
+		}
+		if err := q.DeleteSessionMobilePairingCodes(ctx, sessionID); err != nil {
 			return err
 		}
 		if err := deletePushSubscriptionsForSessionTx(ctx, q, userID, sessionID); err != nil {
