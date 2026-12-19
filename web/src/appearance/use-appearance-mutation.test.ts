@@ -2,7 +2,9 @@ import { MutationObserver, QueryClient, QueryObserver } from '@tanstack/react-qu
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { preferencesQuery } from '../api/queries';
 import type { components } from '../api/schema';
-import type { Appearance } from './theme';
+import { PHONE_MEDIA_QUERY } from '../lib/phone';
+import { appearanceKey, schemeQuery, type Appearance } from './theme';
+import { applyAppearance, attachAppearanceListeners, readAppliedAppearance } from './use-appearance';
 import {
   createAppearanceMutationOptions,
   getAppearanceQueueSnapshot,
@@ -146,6 +148,7 @@ function createCaller(
 
 afterEach(() => {
   resetAppearanceMutationStoreForTests();
+  vi.unstubAllGlobals();
 });
 
 describe('useAppearanceMutation shared queue & ETag serialization', () => {
@@ -543,4 +546,232 @@ describe('useAppearanceMutation shared queue & ETag serialization', () => {
       unsubscribe();
     }
   });
+});
+
+function createAppearanceBrowserEnv(initial: {
+  width: number;
+  height: number;
+  coarse: boolean;
+  dark: boolean;
+  stored?: string | null;
+}) {
+  let state = {
+    width: initial.width,
+    height: initial.height,
+    coarse: initial.coarse,
+    dark: initial.dark,
+  };
+  const storageMap = new Map<string, string>();
+  if (initial.stored != null) storageMap.set(appearanceKey, initial.stored);
+
+  const localStorage = {
+    getItem: (key: string) => (storageMap.has(key) ? storageMap.get(key)! : null),
+    setItem: (key: string, value: string) => {
+      storageMap.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      storageMap.delete(key);
+    },
+    clear: () => storageMap.clear(),
+  };
+
+  const evaluateQuery = (query: string) => {
+    if (query === schemeQuery) return state.dark;
+    if (query === PHONE_MEDIA_QUERY) {
+      return state.width < 768 || (state.height < 500 && state.coarse);
+    }
+    throw new Error(`unexpected matchMedia query: ${query}`);
+  };
+
+  const mediaListeners = new Map<string, Set<() => void>>();
+  const windowListeners = new Map<string, Set<(event: StorageEvent) => void>>();
+
+  const matchMedia = vi.fn((query: string): MediaQueryList => {
+    let set = mediaListeners.get(query);
+    if (!set) {
+      set = new Set();
+      mediaListeners.set(query, set);
+    }
+    return {
+      media: query,
+      get matches() {
+        return evaluateQuery(query);
+      },
+      onchange: null,
+      addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (typeof listener === 'function') set.add(listener as () => void);
+      },
+      removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (typeof listener === 'function') set.delete(listener as () => void);
+      },
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => true,
+    } as MediaQueryList;
+  });
+
+  const win = {
+    matchMedia,
+    addEventListener: (type: string, listener: (event: StorageEvent) => void) => {
+      let set = windowListeners.get(type);
+      if (!set) {
+        set = new Set();
+        windowListeners.set(type, set);
+      }
+      set.add(listener);
+    },
+    removeEventListener: (type: string, listener: (event: StorageEvent) => void) => {
+      windowListeners.get(type)?.delete(listener);
+    },
+  };
+
+  const dataset: Record<string, string> = {};
+  const doc = { documentElement: { dataset }, head: null, body: null };
+
+  vi.stubGlobal('localStorage', localStorage);
+  vi.stubGlobal('window', win);
+  vi.stubGlobal('matchMedia', matchMedia);
+  vi.stubGlobal('document', doc);
+
+  function update(patch: Partial<typeof state>) {
+    const prev = new Map<string, boolean>();
+    for (const query of mediaListeners.keys()) prev.set(query, evaluateQuery(query));
+    state = { ...state, ...patch };
+    for (const [query, set] of mediaListeners.entries()) {
+      if (evaluateQuery(query) !== prev.get(query)) {
+        for (const listener of [...set]) listener();
+      }
+    }
+  }
+
+  return {
+    dataset,
+    localStorage,
+    update,
+    mediaListenerCount: (query: string) => mediaListeners.get(query)?.size ?? 0,
+    storageListenerCount: () => windowListeners.get('storage')?.size ?? 0,
+  };
+}
+
+describe('phone viewport appearance application and persistence', () => {
+  it('updates data-surface live across wide, narrow, short-with-touch, and color-scheme transitions without overwriting saved preference', () => {
+    const env = createAppearanceBrowserEnv({
+      width: 1280,
+      height: 800,
+      coarse: false,
+      dark: false,
+      stored: JSON.stringify({ theme: 'cobalt', mode: 'system', surface: 'hybrid' }),
+    });
+
+    const detach = attachAppearanceListeners();
+    try {
+      expect(env.mediaListenerCount(schemeQuery)).toBe(1);
+      expect(env.mediaListenerCount(PHONE_MEDIA_QUERY)).toBe(1);
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'light', surface: 'hybrid' });
+
+      // Narrow upright phone viewport -> data-surface switches to "phone".
+      env.update({ width: 390, height: 844, coarse: true });
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'light', surface: 'phone' });
+      expect(readAppliedAppearance()).toEqual({ theme: 'cobalt', mode: 'system', surface: 'hybrid' });
+
+      // Rotate to landscape touch phone (844x390, coarse) -> remains "phone".
+      env.update({ width: 844, height: 390, coarse: true });
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'light', surface: 'phone' });
+
+      // System color scheme flips to dark while on phone -> mode updates, surface stays "phone".
+      env.update({ dark: true });
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'dark', surface: 'phone' });
+
+      // Short desktop window (1024x420, fine pointer) -> NOT phone, restores saved "hybrid".
+      env.update({ width: 1024, height: 420, coarse: false });
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'dark', surface: 'hybrid' });
+
+      // Tablet portrait (768x1024, coarse) -> NOT phone, stays "hybrid".
+      env.update({ width: 768, height: 1024, coarse: true });
+      expect(env.dataset).toEqual({ theme: 'cobalt', mode: 'dark', surface: 'hybrid' });
+    } finally {
+      detach();
+    }
+
+    expect(env.mediaListenerCount(schemeQuery)).toBe(0);
+    expect(env.mediaListenerCount(PHONE_MEDIA_QUERY)).toBe(0);
+    expect(env.storageListenerCount()).toBe(0);
+  });
+
+  it.each(['hybrid', 'flat'] as const)(
+    'preserves saved %s surface when changing theme and color mode on a phone (both pre-load and after preferences load)',
+    async (savedSurface) => {
+      const env = createAppearanceBrowserEnv({
+        width: 390,
+        height: 844,
+        coarse: true,
+        dark: false,
+        stored: JSON.stringify({ theme: 'graphite', mode: 'system', surface: savedSurface }),
+      });
+
+      const detach = attachAppearanceListeners();
+      try {
+        expect(env.dataset).toEqual({ theme: 'graphite', mode: 'light', surface: 'phone' });
+
+        const queryClient = createTestQueryClient();
+        const userID = `phone-user-${savedSurface}`;
+        const requests: Array<{ ifMatch?: string; body: Partial<Appearance> }> = [];
+        let rev = 1;
+        let serverPrefs = makePreferences({
+          theme: 'graphite',
+          mode: 'system',
+          surface: savedSurface,
+          etag: '"preferences-1"',
+        });
+
+        const patchPreferences = vi.fn(async (input: { ifMatch?: string; body: Partial<Appearance> }) => {
+          requests.push(input);
+          rev += 1;
+          serverPrefs = makePreferences({
+            ...serverPrefs,
+            ...input.body,
+            etag: `"preferences-${rev}"`,
+          });
+          return okResult(serverPrefs);
+        });
+
+        const caller = createCaller(queryClient, userID, {
+          patchPreferences,
+          apply: applyAppearance,
+          readApplied: readAppliedAppearance,
+        });
+
+        // Pick mode before preferencesQuery has populated cache (uses readAppliedAppearance fallback).
+        await caller.pick({ mode: 'dark' });
+        expect(requests[0]!.body).toEqual({ mode: 'dark' });
+        expect(env.dataset).toEqual({ theme: 'graphite', mode: 'dark', surface: 'phone' });
+        expect(JSON.parse(env.localStorage.getItem(appearanceKey)!)).toEqual({
+          theme: 'graphite',
+          mode: 'dark',
+          surface: savedSurface,
+        });
+        expect(readAppliedAppearance()).toEqual({
+          theme: 'graphite',
+          mode: 'dark',
+          surface: savedSurface,
+        });
+
+        // Pick theme after preferencesQuery cache is populated.
+        await caller.pick({ theme: 'nordic' });
+        expect(requests[1]!.body).toEqual({ theme: 'nordic' });
+        expect(env.dataset).toEqual({ theme: 'nordic', mode: 'dark', surface: 'phone' });
+        expect(JSON.parse(env.localStorage.getItem(appearanceKey)!)).toEqual({
+          theme: 'nordic',
+          mode: 'dark',
+          surface: savedSurface,
+        });
+
+        // Leaving phone viewport immediately applies the untouched saved Surface style.
+        env.update({ width: 1280, height: 800, coarse: false });
+        expect(env.dataset).toEqual({ theme: 'nordic', mode: 'dark', surface: savedSurface });
+      } finally {
+        detach();
+      }
+    },
+  );
 });
