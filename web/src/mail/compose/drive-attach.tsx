@@ -5,6 +5,7 @@ import { value } from '../../account/controls';
 import { apiClient } from '../../api/client';
 import { APIError, requireData } from '../../api/result';
 import { LazyBoundary, lazyComponent } from '../../components/ui/lazy-boundary';
+import '../../components/ui/dialog.css';
 import type { Item } from '../../drive/listing';
 import {
   EMPTY_CUSTOM_EXPIRY,

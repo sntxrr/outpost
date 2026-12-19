@@ -10,6 +10,8 @@ import {
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { ConfirmDialog } from './confirm-dialog';
 import { DatePicker } from './date-picker';
+import { Dialog } from './dialog';
+import './dialog.css';
 import { EmptyState } from './empty-state';
 import { IconButton, IconToolbar } from './icon-button';
 import { KeyChips } from './key-chips';
@@ -22,6 +24,7 @@ import { TimeCombobox } from './time-combobox';
 import { showToast } from './toast';
 import { clockTimeToMinutes } from '../../lib/clock-time';
 import type { TimeFormat } from '../../lib/date-time';
+import { PHONE_OVERLAY_CLASSES, useOverlayHistory } from '../../lib/overlay-history';
 import { PillarBar, PillarSelectionBar, PillarViewSwitcher } from '../../shell/pillar-frame';
 
 const groups: SectionGroup[] = [
@@ -132,15 +135,106 @@ function PopoverDemo() {
 
 function SheetDemo() {
   const [open, setOpen] = useState(false);
+  const [pageOpen, setPageOpen] = useState(false);
+  const [nativeOpen, setNativeOpen] = useState(false);
+  const [nestedOpen, setNestedOpen] = useState(false);
+  const [nestedNote, setNestedNote] = useState('');
+  const nativeDialogRef = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = nativeDialogRef.current;
+    if (!dialog) return;
+    if (nativeOpen && !dialog.open) {
+      dialog.showModal();
+    } else if (!nativeOpen && dialog.open) {
+      dialog.close();
+    }
+  }, [nativeOpen]);
+
+  useOverlayHistory({
+    open: nativeOpen,
+    onClose: () => {
+      setNestedOpen(false);
+      setNativeOpen(false);
+    },
+    nativeDialog: true,
+  });
+
   return (
-    <div>
-      <button type="button" className="secondary-button" onClick={() => setOpen(true)}>Edit details</button>
+    <div className="grid gap-4">
+      <div className="account-actions">
+        <button type="button" className="secondary-button" onClick={() => setOpen(true)}>Edit details</button>
+        <button type="button" className="secondary-button" onClick={() => setPageOpen(true)}>Open full-screen page</button>
+        <button type="button" className="secondary-button" onClick={() => setNativeOpen(true)}>Open modal dialog</button>
+      </div>
       {open && (
-        <Sheet title="Edit details" testID="kit-sheet" close={() => setOpen(false)}
-          footer={<button type="button" className="primary-button" onClick={() => setOpen(false)}>Done</button>}>
+        <Sheet
+          title="Edit details"
+          testID="kit-sheet"
+          close={() => setOpen(false)}
+          footer={(
+            <>
+              <button type="button" className="secondary-button" onClick={() => setOpen(false)}>Cancel</button>
+              <button type="button" className="primary-button" onClick={() => setOpen(false)}>Done</button>
+            </>
+          )}
+        >
           <label className="account-field">Name<input defaultValue="Example" /></label>
           <label className="account-field">Notes<textarea rows={4} /></label>
         </Sheet>
+      )}
+      {pageOpen && (
+        <Dialog
+          title="Full-screen page"
+          testID="kit-phone-page"
+          variant="account"
+          phoneForm="page"
+          primaryAction={<button type="button" className="primary-button" onClick={() => setPageOpen(false)}>Save</button>}
+          close={() => setPageOpen(false)}
+        >
+          <label className="account-field">Title<input defaultValue="Draft" /></label>
+          <label className="account-field">Body<textarea rows={4} /></label>
+        </Dialog>
+      )}
+      {nativeOpen && (
+        <dialog
+          ref={nativeDialogRef}
+          className={`dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
+          data-testid="kit-native-modal"
+          aria-label="Native modal"
+          onCancel={(event) => {
+            event.preventDefault();
+            setNestedOpen(false);
+            setNativeOpen(false);
+          }}
+        >
+          <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
+          <header className="dialog-heading">
+            <h2>Native modal</h2>
+            <button type="button" className="secondary-button" onClick={() => { setNestedOpen(false); setNativeOpen(false); }}>
+              Close
+            </button>
+          </header>
+          <div className="account-dialog-content">
+            <button type="button" className="secondary-button" onClick={() => setNestedOpen(true)}>
+              Open nested sheet
+            </button>
+            {nestedNote && <p data-testid="kit-nested-note">Saved: {nestedNote}</p>}
+          </div>
+          {nestedOpen && (
+            <Sheet
+              title="Nested sheet"
+              testID="kit-nested-sheet"
+              close={() => setNestedOpen(false)}
+              footer={<button type="button" className="primary-button" onClick={() => setNestedOpen(false)}>Apply</button>}
+            >
+              <label className="account-field">
+                Nested note
+                <input value={nestedNote} onChange={(event) => setNestedNote(event.target.value)} />
+              </label>
+            </Sheet>
+          )}
+        </dialog>
       )}
     </div>
   );

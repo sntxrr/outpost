@@ -30,6 +30,7 @@ import { showToast } from '../components/ui/toast';
 import { validateContactSearch } from '../contacts/search-query';
 import { validateDriveSearch } from '../drive/search-query';
 import { bindDateTimePreferencesQueryClient } from '../lib/date-time';
+import { bindOverlayRouter, type OverlayRouterBinding } from '../lib/overlay-history';
 import { extractRawMailtoParam, MAILTO_HANDLER_PATH, parseMailto } from '../mail/mailto';
 import { validateMailSearch, type MailPhoneScreen } from '../mail/search-query';
 import { validateNoteSearch } from '../notes/search-query';
@@ -1019,6 +1020,8 @@ export const router = createRouter({
   defaultPendingMs: 150,
   defaultPreload: 'intent',
 });
+
+bindOverlayRouter(router as unknown as OverlayRouterBinding);
 
 let activeSpeculativePreloads = 0;
 const basePreloadRoute = router.preloadRoute.bind(router);

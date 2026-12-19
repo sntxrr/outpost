@@ -301,3 +301,193 @@ test('date & time kit: DatePicker, TimeCombobox, pickDate, pickTime, Light/Dark 
   expect(surfaceStyles.flat.timeRadius).not.toBe(surfaceStyles.inset.timeRadius);
   expect(surfaceStyles.flat.dateRadius).not.toBe(surfaceStyles.inset.dateRadius);
 });
+
+test('phone overlays: Back closes sheet and page without leaving screen, dirty sheet survives outside tap and swipe, and nested sheet promotes to native dialog top layer', async ({ browser, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+
+  const phoneContext = await newTestContext(browser, {
+    baseURL: origin,
+    serviceWorkers: 'block',
+    viewport: phone,
+    hasTouch: true,
+  });
+  try {
+    await post(phoneContext, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const page = await phoneContext.newPage();
+
+    // Visit /ui-kit first so there is a real previous route in history, then navigate to /ui-kit/sheet.
+    await page.goto('/ui-kit');
+    await expect(page.getByRole('heading', { name: 'Interface kit' })).toBeVisible();
+    await page.getByRole('navigation', { name: 'Interface kit sections' }).getByRole('link', { name: 'Sheet' }).click();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+    // Place a spacer above and below the demo content so the "Edit details" button
+    // stays inside the viewport while scrolled down, letting us verify opening and
+    // Back-closing an overlay does not jump scroll position.
+    await page.evaluate(() => {
+      const section = document.querySelector('.section-layout-content');
+      if (!section) return;
+      const topSpacer = document.createElement('div');
+      topSpacer.style.height = '320px';
+      topSpacer.dataset.testScrollSpacer = 'top';
+      const bottomSpacer = document.createElement('div');
+      bottomSpacer.style.height = '900px';
+      bottomSpacer.dataset.testScrollSpacer = 'bottom';
+      section.prepend(topSpacer);
+      section.append(bottomSpacer);
+      window.scrollTo(0, 320);
+    });
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(200);
+    const scrollBefore = await page.evaluate(() => window.scrollY);
+
+    // 1. Phone bottom sheet: full width, bottom-anchored, grab handle, Back closes without leaving /ui-kit/sheet.
+    const openSheet = page.getByRole('button', { name: 'Edit details' });
+    await openSheet.click();
+    const sheet = page.getByTestId('kit-sheet');
+    await expect(sheet).toBeVisible();
+    await expect(page.getByTestId('kit-sheet-handle')).toBeVisible();
+    await expect.poll(async () => {
+      const box = await sheet.boundingBox();
+      return Boolean(
+        box &&
+        Math.round(box.x) === 0 &&
+        Math.round(box.width) === phone.width &&
+        Math.abs(Math.round(box.y + box.height) - phone.height) <= 2,
+      );
+    }).toBe(true);
+
+    await page.goBack();
+    await expect(sheet).toBeHidden();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+    expect(Math.abs((await page.evaluate(() => window.scrollY)) - scrollBefore)).toBeLessThanOrEqual(2);
+
+    // 2. Clean sheet closes on outside backdrop tap and on downward swipe.
+    await openSheet.click();
+    await expect(sheet).toBeVisible();
+    await page.mouse.click(phone.width / 2, 24);
+    await expect(sheet).toBeHidden();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+
+    await openSheet.click();
+    await expect(sheet).toBeVisible();
+    // Drive a real touch swipe downward on the sheet heading (verifying touch-action: none works on real touch input).
+    const cdp = await phoneContext.newCDPSession(page);
+    const headingBox = (await sheet.locator('.dialog-heading').boundingBox())!;
+    const swipeX = Math.round(headingBox.x + headingBox.width / 2);
+    const swipeStartY = Math.round(headingBox.y + headingBox.height / 2);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: swipeX, y: swipeStartY }],
+    });
+    for (let step = 1; step <= 8; step += 1) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: swipeX, y: swipeStartY + step * 24 }],
+      });
+    }
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: [],
+    });
+    await expect(sheet).toBeHidden();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+
+    // 3. Dirty guard: typing into the sheet blocks outside backdrop tap and downward swipe,
+    // while explicit Cancel still closes it cleanly.
+    await openSheet.click();
+    await expect(sheet).toBeVisible();
+    const notesField = sheet.getByLabel('Notes');
+    await notesField.fill('Unsaved phone draft');
+    await expect(notesField).toHaveValue('Unsaved phone draft');
+
+    // Stray outside tap does NOT close the dirty sheet.
+    await page.mouse.click(phone.width / 2, 24);
+    await expect(sheet).toBeVisible();
+    await expect(notesField).toHaveValue('Unsaved phone draft');
+
+    // Real touch downward swipe from the sheet heading does NOT close the dirty sheet.
+    const dirtyHeading = (await sheet.locator('.dialog-heading').boundingBox())!;
+    const dirtySwipeX = Math.round(dirtyHeading.x + dirtyHeading.width / 2);
+    const dirtySwipeY = Math.round(dirtyHeading.y + dirtyHeading.height / 2);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: dirtySwipeX, y: dirtySwipeY }],
+    });
+    for (let step = 1; step <= 10; step += 1) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: dirtySwipeX, y: dirtySwipeY + step * 24 }],
+      });
+    }
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: [],
+    });
+    await expect(sheet).toBeVisible();
+    await expect(notesField).toHaveValue('Unsaved phone draft');
+
+    // Explicit Cancel closes the dirty sheet and cleans up its history entry.
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    await expect(sheet).toBeHidden();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+
+    // 4. Phone full-screen page: fills viewport with back arrow, title, primary action, and Back closes it.
+    await page.getByRole('button', { name: 'Open full-screen page' }).click();
+    const phonePage = page.getByTestId('kit-phone-page');
+    await expect(phonePage).toBeVisible();
+    await expect(phonePage.getByRole('button', { name: 'Back' })).toBeVisible();
+    await expect(phonePage.getByRole('button', { name: 'Save' })).toBeVisible();
+    await expect.poll(async () => {
+      const box = await phonePage.boundingBox();
+      const styles = await phonePage.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return { radius: s.borderTopLeftRadius, shadow: s.boxShadow };
+      });
+      return Boolean(
+        box &&
+        Math.round(box.x) === 0 &&
+        Math.round(box.y) === 0 &&
+        Math.round(box.width) === phone.width &&
+        Math.round(box.height) === phone.height &&
+        styles.radius === '0px' &&
+        styles.shadow === 'none',
+      );
+    }).toBe(true);
+
+    await page.goBack();
+    await expect(phonePage).toBeHidden();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+
+    // 5. Phone sheet opened inside an open native modal <dialog> promotes to the
+    // dialog's top layer (interactive focus/typing) and stacked Back pops LIFO.
+    await page.getByRole('button', { name: 'Open modal dialog' }).click();
+    const nativeModal = page.getByTestId('kit-native-modal');
+    await expect(nativeModal).toBeVisible();
+    await nativeModal.getByRole('button', { name: 'Open nested sheet' }).click();
+    const nestedSheet = page.getByTestId('kit-nested-sheet');
+    await expect(nestedSheet).toBeVisible();
+
+    const nestedInput = nestedSheet.getByLabel('Nested note');
+    await nestedInput.click();
+    await nestedInput.fill('Top-layer works');
+    await expect(nestedInput).toHaveValue('Top-layer works');
+
+    // First Back closes the nested sheet while keeping the native modal open.
+    await page.goBack();
+    await expect(nestedSheet).toBeHidden();
+    await expect(nativeModal).toBeVisible();
+    await expect(nativeModal.getByTestId('kit-nested-note')).toHaveText('Saved: Top-layer works');
+
+    // Second Back closes the native modal while staying on /ui-kit/sheet.
+    await page.goBack();
+    await expect(nativeModal).toBeHidden();
+    await expect(page).toHaveURL(/\/ui-kit\/sheet$/);
+
+    // Third Back returns cleanly to /ui-kit (proving no stale overlay entries were left behind).
+    await page.goBack();
+    await expect(page).toHaveURL(/\/ui-kit$/);
+  } finally {
+    await phoneContext.close();
+  }
+});
