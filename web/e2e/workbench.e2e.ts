@@ -951,6 +951,53 @@ test.describe('Workbench cross-pillar Task hosts on phones (< 768px)', () => {
   });
 });
 
+test.describe('Workbench landscape touch phone guard (844×390)', () => {
+  test.use({ viewport: { width: 844, height: 390 }, hasTouch: true });
+
+  test('never renders Workbench toggle or drawer on landscape touch phones and routes quick-add to phone capture', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const meRes = await context.request.get(origin + '/api/v1/me');
+    await expect(meRes).toBeOK();
+    const me = (await meRes.json()) as { id: string };
+
+    // Pre-seed pinned-open Workbench storage as if the user had Workbench docked on desktop.
+    await page.addInitScript((userID: string) => {
+      localStorage.setItem(`outpost:workbench-pinned:${userID}`, '1');
+      localStorage.setItem(`outpost:workbench-pinned-open:${userID}`, '1');
+    }, me.id);
+
+    await page.goto('/calendar');
+    await expect(page.getByRole('button', { name: 'Today', exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+    // Workbench toggle is hidden and drawer never renders, even with persisted pinned-open state.
+    await expect(page.getByTestId('workbench-toggle')).toBeHidden();
+    await expect(page.getByTestId('workbench-drawer')).toHaveCount(0);
+    expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--workbench-offset').trim())).toBe('');
+    expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--workbench-docked-offset').trim())).toBe('');
+
+    // Keyboard toggle shortcut is a no-op on landscape touch phones.
+    await page.keyboard.press('Control+BracketRight');
+    await expect(page.getByTestId('workbench-drawer')).toHaveCount(0);
+
+    // + New -> New task routes to phone quick-add instead of desktop Workbench drawer.
+    await page.getByTestId('header-new-chevron').tap();
+    const createMenu = page.getByTestId('header-new-menu');
+    await expect(createMenu).toBeVisible();
+    await expect(createMenu).toHaveAttribute('data-phone-form', 'sheet');
+    await createMenu.getByRole('menuitem', { name: 'New task', exact: true }).tap();
+    const phoneQuickAdd = page.getByTestId('task-phone-quick-add');
+    await expect(phoneQuickAdd).toBeVisible();
+    await expect(page.getByTestId('workbench-drawer')).toHaveCount(0);
+    await phoneQuickAdd.getByRole('button', { name: 'Close', exact: true }).tap();
+    await expect(phoneQuickAdd).not.toBeVisible();
+  });
+});
+
 test('Workbench Scratchpad uses private on-disk storage, exposes rich-text toolbar, flushes on close, and syncs same-tab and cross-tab with Notes -> Scratchpad without 412 conflicts', async ({
   page,
   context,

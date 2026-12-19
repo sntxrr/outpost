@@ -272,68 +272,70 @@
     cursor: default;
   }
 
-  /* Phone (< 768px): collapse to a Search icon button that opens a full-width search bar. */
-  @media (width < 768px) {
-    .header-search {
-      width: auto;
-    }
+  /* Phone: collapse to a Search icon button that opens a full-width search bar. */
+  :root[data-surface="phone"] .header-search {
+    width: auto;
+  }
 
-    .header-search-phone-trigger {
-      @apply inline-grid shrink-0 cursor-pointer place-items-center rounded-md;
-      min-inline-size: var(--workspace-header-control-size);
-      min-block-size: var(--workspace-header-control-size);
-      color: var(--text-secondary);
-    }
+  :root[data-surface="phone"] .header-search-phone-trigger {
+    @apply inline-grid shrink-0 cursor-pointer place-items-center rounded-md;
+    min-inline-size: var(--workspace-header-control-size);
+    min-block-size: var(--workspace-header-control-size);
+    color: var(--text-secondary);
+  }
 
-    .header-search-phone-trigger:hover {
-      background: var(--bg-hover);
-      color: var(--text-primary);
-    }
+  :root[data-surface="phone"] .header-search-phone-trigger:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 
-    .header-search:not([data-phone-open="true"]) .header-search-field {
-      display: none;
-    }
+  :root[data-surface="phone"] .header-search:not([data-phone-open="true"]) .header-search-field {
+    display: none;
+  }
 
-    .header-search[data-phone-open="true"] {
-      position: fixed;
-      inset-block-start: 0;
-      inset-inline: 0;
-      min-block-size: var(--workspace-header-size);
-      z-index: 29;
-      display: flex;
-      align-items: center;
-      gap: 0.375rem;
-      padding-block: 0.25rem;
-      padding-inline: 0.5rem;
-      background: var(--bg-rail);
-      border-block-end: 1px solid var(--border-hairline);
-    }
+  :root[data-surface="phone"] .header-search[data-phone-open="true"] {
+    position: fixed;
+    inset-block-start: 0;
+    inset-inline: 0;
+    min-block-size: var(--workspace-header-size);
+    z-index: 29;
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding-block: 0.25rem;
+    padding-inline: 0.5rem;
+    background: var(--bg-rail);
+    border-block-end: 1px solid var(--border-hairline);
+  }
 
-    .header-search[data-phone-open="true"] .header-search-phone-trigger {
-      display: none;
-    }
+  :root[data-surface="phone"] .header-search[data-phone-open="true"] .header-search-phone-trigger {
+    display: none;
+  }
 
-    .header-search[data-phone-open="true"] .header-search-close {
-      @apply inline-grid shrink-0 cursor-pointer place-items-center rounded-md;
-      min-inline-size: var(--workspace-header-control-size);
-      min-block-size: var(--workspace-header-control-size);
-      color: var(--text-secondary);
-    }
+  :root[data-surface="phone"] .header-search[data-phone-open="true"] .header-search-close {
+    @apply inline-grid shrink-0 cursor-pointer place-items-center rounded-md;
+    min-inline-size: var(--workspace-header-control-size);
+    min-block-size: var(--workspace-header-control-size);
+    color: var(--text-secondary);
+  }
 
-    .header-search[data-phone-open="true"] .header-search-close:hover {
-      background: var(--bg-hover);
-      color: var(--text-primary);
-    }
+  :root[data-surface="phone"] .header-search[data-phone-open="true"] .header-search-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 
-    .header-search[data-phone-open="true"] .header-search-field {
-      display: flex;
-      flex: 1 1 auto;
-      min-inline-size: 0;
-    }
+  :root[data-surface="phone"] .header-search[data-phone-open="true"] .header-search-field {
+    display: flex;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
 
-    .header-search-popup {
-      inline-size: calc(100vw - 1rem);
-      max-inline-size: calc(100vw - 1rem);
-    }
+  :root[data-surface="phone"] .header-search-popup {
+    inline-size: calc(100vw - 1rem);
+    max-inline-size: calc(100vw - 1rem);
+  }
+
+  :root[data-surface="phone"] .header-search-item {
+    min-block-size: var(--phone-row-min-height);
   }
 }

@@ -24,8 +24,8 @@
     box-shadow: 0 0 0 2px var(--bg-rail), 0 0 0 3.5px var(--accent-text);
   }
 
-  /* Wide enough for an item's name and its shortcut on one line. */
-  .menu-popup:has(> .menu-account) { inline-size: 16rem; max-inline-size: calc(100vw - 1rem); }
+  /* Wide enough for an item's name and its shortcut on one line (tablet/desktop only). */
+  .menu-popup:not(.phone-overlay-sheet):has(> .menu-account) { inline-size: 16rem; max-inline-size: calc(100vw - 1rem); }
   /* An item's shortcut sits at its far end, and its name stays on one line. */
   .menu-item:has(> .key-chips) { white-space: nowrap; }
   .menu-item > .key-chips { margin-inline-start: auto; padding-inline-start: 1rem; }
@@ -60,6 +60,10 @@
   .user-menu-appearance-option[data-highlighted]:not([data-checked]) {
     background: var(--selection-bg);
     color: var(--text-primary);
+  }
+
+  :root[data-surface="phone"] .user-menu-appearance-option {
+    min-block-size: var(--phone-row-min-height);
   }
 
   @media (forced-colors: active) {

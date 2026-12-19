@@ -30,15 +30,6 @@
     user-select: none;
   }
 
-  /* The switcher's tight look comes from the overlay properties (styles.css).
-     This keeps a phone as it was until the phone look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .pillar-switcher {
-      border-radius: 0.5rem;
-      border-color: var(--border-strong);
-    }
-  }
-
   .pillar-switcher-list {
     display: grid;
     grid-template-columns: repeat(6, minmax(4.75rem, 5.5rem));

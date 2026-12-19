@@ -377,6 +377,87 @@ test.describe('Universal Create (Split + New)', () => {
     });
   });
 
+  test.describe('phone bottom sheets and Back history (390×800)', () => {
+    test.use({ viewport: { width: 390, height: 800 }, hasTouch: true });
+
+    test('opens + New, User menu, and Notifications as full-width bottom sheets and closes overlays cleanly on Back', async ({ page, context, origin }) => {
+      await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+
+      const expectBottomSheet = async (locator: Locator) => {
+        await expect.poll(async () => {
+          const box = await locator.boundingBox();
+          return Boolean(
+            box &&
+            Math.round(box.x) === 0 &&
+            Math.round(box.width) === 390 &&
+            Math.abs(Math.round(box.y + box.height) - 800) <= 2,
+          );
+        }).toBe(true);
+      };
+
+      // Visit /contacts first, then navigate to /calendar so there is a real previous route in history.
+      await page.goto('/contacts');
+      await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+      await page.getByTestId('nav-calendar').click();
+      await expect(page).toHaveURL(/\/calendar$/);
+      await expect(page.getByRole('button', { name: 'Today', exact: true })).toBeVisible();
+      await expect.poll(() => page.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+      // 1. + New opens as a full-width, bottom-anchored phone bottom sheet and closes on Back.
+      await page.getByTestId('header-new-chevron').tap();
+      const createSheet = page.getByTestId('header-new-menu');
+      await expect(createSheet).toBeVisible();
+      await expect(createSheet).toHaveAttribute('data-phone-form', 'sheet');
+      await expect(page.getByTestId('header-new-menu-handle')).toBeVisible();
+      await expectBottomSheet(createSheet);
+      const firstCreateItem = createSheet.getByRole('menuitem').first();
+      expect((await firstCreateItem.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+      await page.goBack();
+      await expect(createSheet).toBeHidden();
+      await expect(page).toHaveURL(/\/calendar$/);
+
+      // Explicit Cancel button also closes the + New sheet cleanly.
+      await page.getByTestId('header-new-chevron').tap();
+      await expect(createSheet).toBeVisible();
+      await createSheet.getByRole('button', { name: 'Cancel', exact: true }).tap();
+      await expect(createSheet).toBeHidden();
+
+      // 2. User menu opens as a full-width bottom sheet and closes on Back.
+      await page.getByTestId('profile-menu').tap();
+      const userMenu = page.getByRole('menu', { name: 'User menu', exact: true });
+      await expect(userMenu).toBeVisible();
+      await expect(userMenu).toHaveAttribute('data-phone-form', 'sheet');
+      await expectBottomSheet(userMenu);
+      await page.goBack();
+      await expect(userMenu).toBeHidden();
+      await expect(page).toHaveURL(/\/calendar$/);
+
+      // 3. Notifications opens as a full-width bottom sheet and closes on Back.
+      await page.getByTestId('notification-bell').tap();
+      const notifications = page.getByTestId('notifications-popover');
+      await expect(notifications).toBeVisible();
+      await expect(notifications).toHaveAttribute('data-phone-form', 'sheet');
+      await expect(page.getByTestId('notifications-popover-handle')).toBeVisible();
+      await expectBottomSheet(notifications);
+      await page.goBack();
+      await expect(notifications).toBeHidden();
+      await expect(page).toHaveURL(/\/calendar$/);
+
+      // 4. Phone header search overlay closes cleanly on Back without leaving /calendar.
+      await page.getByTestId('header-search-trigger').tap();
+      await expect(page.getByTestId('header-search')).toHaveAttribute('data-phone-open', 'true');
+      await expect(page.getByTestId('header-search-input')).toBeVisible();
+      await page.goBack();
+      await expect(page.getByTestId('header-search')).not.toHaveAttribute('data-phone-open', 'true');
+      await expect(page).toHaveURL(/\/calendar$/);
+
+      // One more Back returns cleanly to /contacts (no stale overlay history entries left behind).
+      await page.goBack();
+      await expect(page).toHaveURL(/\/contacts$/);
+    });
+  });
+
   test('supports position-0 create: autocomplete matching Split + New and pre-fills across Pillars without auto-sending, auto-inviting, or auto-uploading', async ({ page, context, origin, fakeMail }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });

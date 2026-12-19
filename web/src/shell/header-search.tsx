@@ -3,8 +3,8 @@
  *
  * Thin React + Base UI view over the plain-TypeScript `SearchController` and
  * the five uniform Pillar search adapters (`pillarSearchAdapters`):
- * - Desktop (>= 768px): persistent search bar in the Workspace Header.
- * - Phone (< 768px): collapses to a Search icon button opening a full-width
+ * - Tablet & desktop: persistent search bar in the Workspace Header.
+ * - Phone: collapses to a Search icon button opening a full-width
  *   48px search bar over the header.
  * - Typing opens a floating dropdown with one-click Pillar scope chips and an
  *   explicit "See all in [Pillar]" default Enter row (index 0).
@@ -45,6 +45,8 @@ import { sharedTagsQuery } from '../api/tags';
 import { HighlightedTextView } from '../components/ui/highlighted-text';
 import { TagPillList } from '../components/ui/tag-pill-list';
 import { getBrowserTimeZone, resolveTimeZone } from '../lib/date-time';
+import { useOverlayHistory } from '../lib/overlay-history';
+import { isPhoneViewport, subscribePhoneViewport } from '../lib/phone';
 import { useMailAccounts } from '../mail/accounts-query';
 import { mailViewIcon, useMailViews } from '../mail/views-query';
 import { settingsControls, settingsSearchText, settingsSection, settingsSections } from '../settings/sections';
@@ -107,10 +109,6 @@ const PILLAR_APP_PREFIXES: Record<string, readonly string[]> = {
   '/drive': ['drive'],
   '/notes': ['notes'],
 };
-
-function isPhoneViewport(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia('(width < 768px)').matches;
-}
 
 function useAdapterExternalTick(adapters: readonly AnyPillarSearchAdapter[]): number {
   const versionRef = useRef(0);
@@ -255,16 +253,20 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
     });
   }), [controller]);
 
-  // Close phone overlay if viewport grows back to desktop.
+  // Close phone overlay if viewport leaves the phone condition (resize or rotation).
   useEffect(() => {
-    if (!state.phoneOpen || typeof window === 'undefined') return;
-    const media = window.matchMedia('(width < 768px)');
-    const onChange = (event: MediaQueryListEvent) => {
-      if (!event.matches) controller.handleDesktopViewport();
-    };
-    media.addEventListener('change', onChange);
-    return () => media.removeEventListener('change', onChange);
+    if (!state.phoneOpen) return;
+    return subscribePhoneViewport(() => {
+      if (!isPhoneViewport()) controller.handleDesktopViewport();
+    });
   }, [controller, state.phoneOpen]);
+
+  // Wire transient phone search overlay into router-safe Back history; URL-backed
+  // live refinement (`inLiveRefinement`) uses the route's own Back navigation.
+  useOverlayHistory({
+    open: state.phoneOpen && !state.inLiveRefinement,
+    onClose: () => controller.closePhoneSearch(),
+  });
 
   const { open, phoneOpen, search, filterPills, parsed, activeTagQuery, operatorSuggestions, bareOperatorOnly, seeAllPillar, inLiveRefinement, searching, ready, placeholder } = state;
   const { term, commandsOnly, createMode, typedPillar, effectiveScope, scopeSource, q } = parsed;

@@ -139,6 +139,7 @@ export const SHELL_ALLOWED_SRC_IMPORTS = new Set([
   'src/drive/uploads.tsx',
   'src/lib/date-time.ts',
   'src/lib/overlay-history.ts',
+  'src/lib/phone.ts',
   'src/lib/tags.ts',
   'src/mail/accounts-query.ts',
   'src/mail/compose/store.ts',
