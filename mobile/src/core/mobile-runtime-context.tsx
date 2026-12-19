@@ -5,8 +5,12 @@ import type {
   OutpostAuthStore,
   PreFirstPaintAppearanceStore,
 } from '../auth';
-import type { PendingChangesEngine, PendingChangesRegistry } from '../queue';
-import type { MobileStorage } from '../storage';
+import type {
+  PendingChangesEngine,
+  PendingChangesRegistry,
+  WaitingMailReminderController,
+} from '../queue';
+import type { DurableMailStagingStore, MobileStorage } from '../storage';
 import type { MobileSyncEngine } from '../sync';
 
 export interface MobileUserProfile {
@@ -26,9 +30,11 @@ export interface MobileRuntimeContextValue {
   readonly authStore: OutpostAuthStore | null;
   readonly signOutController: AuthSignOutController | null;
   readonly storage: MobileStorage | null;
+  readonly mailStagingStore?: DurableMailStagingStore | null;
   readonly syncEngine: MobileSyncEngine | null;
   readonly queueEngine: PendingChangesEngine | null;
   readonly queueRegistry: PendingChangesRegistry | null;
+  readonly waitingMailReminder?: WaitingMailReminderController | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;
   readonly userProfile: MobileUserProfile | null;
   readonly refreshUserProfile: () => Promise<boolean>;
