@@ -8,7 +8,7 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { Forward, Mail, Reply, ReplyAll, SquarePen } from 'lucide-react-native';
+import { Mail, SquarePen } from 'lucide-react-native';
 import React, {
   useCallback,
   useContext,
@@ -20,12 +20,12 @@ import React, {
 import {
   Linking,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 
+import { calendarDateTimePrefsFromServer } from '@/calendar-primitives';
 import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
@@ -36,6 +36,7 @@ import {
   AppDrawerToggleButton,
   openComposer,
   resolveAppDrawerMode,
+  subscribeOverlayOpenInApp,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
@@ -58,6 +59,10 @@ import {
 } from '../settings/mail-settings-service';
 import { EmailDrawerContent } from './EmailDrawerContent';
 import { EmailListPane } from './EmailListPane';
+import {
+  EmailThreadView,
+  registerEmailOverlayDetailRenderers,
+} from './EmailThreadView';
 import { useMailPreferences } from './mail-preferences';
 import {
   applyMailViewManualOverride,
@@ -68,10 +73,10 @@ import {
   executeMailTriageAction,
   extractWaitingToSendItems,
   fetchMailListPage,
-  formatEmailTimestamp,
   lookupMailSenderPhotosBatch,
   MAIL_QUERY_KEYS,
   renameCustomMailFolder,
+  resolveFolderRole,
   selectionTitle,
   serializeMailSelection,
   type EmailListItem,
@@ -136,139 +141,6 @@ interface OptimisticRowPatch {
   readonly isRead?: boolean;
   readonly isPinned?: boolean;
   readonly isFlagged?: boolean;
-}
-
-function EmailDetailPreview({
-  item,
-  now,
-}: {
-  readonly item: EmailListItem;
-  readonly now?: Date;
-}) {
-  const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-  const senderName = item.from?.name?.trim() || item.from?.address || '(Unknown sender)';
-  const senderAddress = item.from?.address ?? '';
-
-  return (
-    <ScrollView
-      testID="email-detail-preview"
-      contentContainerStyle={[styles.detailScroll, { padding: spacing.lg }]}
-    >
-      <Text
-        testID="email-detail-subject"
-        style={[typography.heading, { color: colors.textPrimary }]}
-      >
-        {item.subject}
-      </Text>
-      <View style={styles.detailMetaRow}>
-        <View style={styles.detailSenderCol}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            {senderName}
-          </Text>
-          {senderAddress && senderAddress !== senderName ? (
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {senderAddress}
-            </Text>
-          ) : null}
-        </View>
-        <Text style={[typography.monoSmall, { color: colors.textMuted }]}>
-          {formatEmailTimestamp(item.sortAt || item.receivedAt, now)}
-        </Text>
-      </View>
-
-      <Text
-        style={[
-          typography.body,
-          styles.detailSnippet,
-          { color: colors.textSecondary },
-        ]}
-      >
-        {item.snippet || 'No message preview available.'}
-      </Text>
-
-      <View style={styles.detailActionsRow}>
-        <Pressable
-          testID="email-detail-reply"
-          onPress={() =>
-            openComposer({
-              mode: 'reply',
-              accountId: item.accountId,
-              messageId: item.latestMessageId,
-              threadId: item.threadId,
-              to: senderAddress ? [{ email: senderAddress, name: item.from?.name }] : undefined,
-              subject: item.subject.startsWith('Re:') ? item.subject : `Re: ${item.subject}`,
-              source: 'email',
-            })
-          }
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.detailActionBtn,
-            {
-              borderColor: colors.borderHairline,
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-            },
-          ]}
-        >
-          <Reply size={15} color={colors.accentText} strokeWidth={1.9} />
-          <Text style={[typography.caption, { color: colors.textPrimary }]}>Reply</Text>
-        </Pressable>
-
-        <Pressable
-          testID="email-detail-reply-all"
-          onPress={() =>
-            openComposer({
-              mode: 'reply_all',
-              accountId: item.accountId,
-              messageId: item.latestMessageId,
-              threadId: item.threadId,
-              subject: item.subject.startsWith('Re:') ? item.subject : `Re: ${item.subject}`,
-              source: 'email',
-            })
-          }
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.detailActionBtn,
-            {
-              borderColor: colors.borderHairline,
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-            },
-          ]}
-        >
-          <ReplyAll size={15} color={colors.accentText} strokeWidth={1.9} />
-          <Text style={[typography.caption, { color: colors.textPrimary }]}>Reply all</Text>
-        </Pressable>
-
-        <Pressable
-          testID="email-detail-forward"
-          onPress={() =>
-            openComposer({
-              mode: 'forward',
-              accountId: item.accountId,
-              messageId: item.latestMessageId,
-              threadId: item.threadId,
-              subject: item.subject.startsWith('Fwd:') ? item.subject : `Fwd: ${item.subject}`,
-              source: 'email',
-            })
-          }
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.detailActionBtn,
-            {
-              borderColor: colors.borderHairline,
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-            },
-          ]}
-        >
-          <Forward size={15} color={colors.accentText} strokeWidth={1.9} />
-          <Text style={[typography.caption, { color: colors.textPrimary }]}>Forward</Text>
-        </Pressable>
-      </View>
-    </ScrollView>
-  );
 }
 
 function EmailScreenInner({
@@ -338,6 +210,27 @@ function EmailScreenInner({
     setScopedSelectedIds({ scopeKey: '', ids: new Set() });
   }, []);
   useShellRouteReselect('email', handleReselect);
+
+  // Register unified EmailThreadView with #1085 OverlayDetailHost for in-app mail links
+  useEffect(() => {
+    const unregisterOverlay = registerEmailOverlayDetailRenderers({
+      apiClient,
+      queueEngine,
+      cacheStore,
+      instanceUrl,
+      isOffline,
+    });
+    const unsubscribeOpenInApp = subscribeOverlayOpenInApp((target) => {
+      if (target.kind === 'email-thread' || target.kind === 'email-message') {
+        setSelectedItemId(target.id);
+        setDetailOpen(true);
+      }
+    });
+    return () => {
+      unregisterOverlay();
+      unsubscribeOpenInApp();
+    };
+  }, [apiClient, cacheStore, instanceUrl, isOffline, queueEngine]);
 
   // Subscribe to PendingChangesEngine for local "Waiting to send" items
   const subscribeQueue = useCallback(
@@ -878,16 +771,10 @@ function EmailScreenInner({
     ],
   );
 
-  const handleSelectItem = useCallback(
-    (item: EmailListItem) => {
-      setSelectedItemId(item.id);
-      setDetailOpen(true);
-      if (!item.isRead && syncedPrefs.markReadDelay !== 'manual') {
-        void applyTriageToItems([item], 'mark_read');
-      }
-    },
-    [applyTriageToItems, syncedPrefs.markReadDelay],
-  );
+  const handleSelectItem = useCallback((item: EmailListItem) => {
+    setSelectedItemId(item.id);
+    setDetailOpen(true);
+  }, []);
 
   const handleToggleCheck = useCallback(
     (item: EmailListItem) => {
@@ -1170,10 +1057,51 @@ function EmailScreenInner({
     </View>
   );
 
+  const activeFolderRole = useMemo(
+    () => resolveFolderRole(activeSelection, folders),
+    [activeSelection, folders],
+  );
+  const dateTimePrefs = useMemo(
+    () => (prefsQuery.data ? calendarDateTimePrefsFromServer(prefsQuery.data) : undefined),
+    [prefsQuery.data],
+  );
+
   const detailPane = selectedItem
     ? renderDetailPane
       ? renderDetailPane(selectedItem)
-      : <EmailDetailPreview item={selectedItem} now={now} />
+      : (
+          <EmailThreadView
+            mode={selectedItem.mode}
+            threadId={selectedItem.threadId}
+            messageId={selectedItem.latestMessageId}
+            item={selectedItem}
+            folderRole={activeFolderRole}
+            accounts={accounts}
+            folders={folders}
+            views={views}
+            mailInviteCalendarId={prefsQuery.data?.mail_invite_calendar_id ?? null}
+            calendarDefaultId={prefsQuery.data?.calendar_default_id ?? null}
+            dateTimePrefs={dateTimePrefs}
+            markReadDelay={syncedPrefs.markReadDelay}
+            registerPhoneBottomBar={detailOpen && layout.windowWidth < 768}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            isOffline={isOffline}
+            onTriageAction={(actionKind, extra) => {
+              const target =
+                extra?.messageIds && extra.messageIds.length > 0
+                  ? { ...selectedItem, messageIds: extra.messageIds }
+                  : selectedItem;
+              return applyTriageToItems([target], actionKind, extra);
+            }}
+            onApplyViewOverride={(viewId, action, msgIds) =>
+              handleApplyViewOverride(viewId, action, msgIds)
+            }
+            now={now}
+          />
+        )
     : emptyDetail;
 
   return (
@@ -1260,35 +1188,5 @@ const styles = StyleSheet.create({
   },
   emptyCopy: {
     textAlign: 'center',
-  },
-  detailScroll: {
-    gap: 12,
-  },
-  detailMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  detailSenderCol: {
-    flex: 1,
-    minWidth: 0,
-  },
-  detailSnippet: {
-    lineHeight: 22,
-  },
-  detailActionsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 8,
-  },
-  detailActionBtn: {
-    minHeight: 38,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
   },
 });

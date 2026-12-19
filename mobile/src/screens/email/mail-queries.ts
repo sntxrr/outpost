@@ -29,18 +29,29 @@ import {
 } from '../settings/mail-settings-service';
 
 export type MailAccountResource = components['schemas']['MailAccountResource'];
+export type MailActiveFollowUp = components['schemas']['MailActiveFollowUp'];
 export type MailAddress = components['schemas']['MailAddress'];
+export type MailAttachmentMeta = components['schemas']['MailAttachmentMeta'];
+export type MailConversation = components['schemas']['MailConversation'];
+export type MailConversationMessage = components['schemas']['MailConversationMessage'];
 export type MailConversationSummary = components['schemas']['MailConversationSummary'];
 export type MailDraftsViewItem = components['schemas']['MailDraftsViewItem'];
 export type MailDraftsViewPage = components['schemas']['MailDraftsViewPage'];
 export type MailFolderResource = components['schemas']['MailFolderResource'];
+export type MailFolderSuggestionsResponse = components['schemas']['MailFolderSuggestionsResponse'];
 export type MailFollowUpCounts = components['schemas']['MailFollowUpCounts'];
 export type MailFollowUpListResponse = components['schemas']['MailFollowUpListResponse'];
 export type MailFollowUpResource = components['schemas']['MailFollowUpResource'];
+export type MailInvitation = components['schemas']['MailInvitation'];
+export type MailMessageDetail = components['schemas']['MailMessageDetail'];
 export type MailMessageSummary = components['schemas']['MailMessageSummary'];
+export type MailMessageUnsubscribe = components['schemas']['MailMessageUnsubscribe'];
 export type MailOutboxResource = components['schemas']['MailOutboxResource'];
 export type MailScheduledPage = components['schemas']['MailScheduledPage'];
 export type MailSnoozeCounts = components['schemas']['MailSnoozeCounts'];
+export type MailUnsubscribeResource = components['schemas']['MailUnsubscribeResource'];
+export type MailVIPListResponse = components['schemas']['MailVIPListResponse'];
+export type MailVIPResource = components['schemas']['MailVIPResource'];
 export type MailViewResource = components['schemas']['MailViewResource'];
 export type SenderPhoto = components['schemas']['SenderPhoto'];
 
@@ -179,7 +190,15 @@ export const MAIL_QUERY_KEYS = {
   scheduled: ['mail', 'scheduled'] as const,
   outbox: ['mail', 'outbox'] as const,
   remoteImageSenders: ['mail', 'remote-image-senders'] as const,
+  vips: ['mail', 'vips'] as const,
   senderPhotos: (key: string) => ['mail', 'sender-photos', key] as const,
+  conversation: (threadId: string) => ['mail', 'conversation', threadId] as const,
+  message: (messageId: string) => ['mail', 'message', messageId] as const,
+  messageHtml: (messageId: string, loadRemote: boolean) =>
+    ['mail', 'message-html', messageId, loadRemote ? 'remote' : 'blocked'] as const,
+  invitation: (messageId: string) => ['mail', 'invitation', messageId] as const,
+  linkedTasks: (key: string) => ['mail', 'linked-tasks', key] as const,
+  folderSuggestions: (key: string) => ['mail', 'folder-suggestions', key] as const,
   list: (
     selectionKey: string,
     grouping: boolean,

@@ -1,8 +1,33 @@
+export {
+  AttachmentBar,
+  formatAttachmentSize,
+  type AttachmentBarProps,
+} from './AttachmentBar';
 export { EmailBulkBar, type EmailBulkBarProps } from './EmailBulkBar';
 export { EmailDrawerContent, type EmailDrawerContentProps } from './EmailDrawerContent';
 export { EmailListPane, type EmailListPaneProps } from './EmailListPane';
 export { EmailRow, type EmailRowProps } from './EmailRow';
 export { EmailScreen, type EmailScreenProps } from './EmailScreen';
+export {
+  EmailThreadView,
+  SHORT_PAUSE_READ_DELAY_MS,
+  registerEmailOverlayDetailRenderers,
+  type EmailThreadViewProps,
+  type RegisterEmailOverlayDetailOptions,
+} from './EmailThreadView';
+export {
+  InviteCard,
+  deriveInviteCardState,
+  type InviteAnswer,
+  type InviteCardProps,
+  type InviteCardState,
+} from './InviteCard';
+export {
+  MessageReaderCard,
+  resetSessionDismissedUnsubscribes,
+  type MessageReaderCardProps,
+} from './MessageReaderCard';
+export { PersonActionSheet, type PersonActionSheetProps } from './PersonActionSheet';
 export {
   DEFAULT_MAIL_PREFERENCES,
   MAIL_DISPLAY_PREFERENCES_FILENAME,
