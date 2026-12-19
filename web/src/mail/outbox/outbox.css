@@ -43,6 +43,16 @@
     border-radius: 0.25rem;
   }
 
+  :root[data-surface="phone"] .outbox-row {
+    padding-inline: var(--phone-gutter);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .outbox-approval-card {
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
+  }
+
   .outbox-approval-header { @apply flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1; }
 
   .outbox-approval-badge {

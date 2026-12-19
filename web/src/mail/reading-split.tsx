@@ -1,17 +1,17 @@
 import {
   useLayoutEffect,
   useRef,
-  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import type { components } from '../api/schema';
 import { SplitPane } from '../components/ui/split-pane';
+import { PHONE_MEDIA_QUERY, isPhoneViewport, useIsPhone } from '../lib/phone';
 import './reading-split.css';
 
 export type MailLayout = components['schemas']['Preferences']['mail_layout'];
 
-/** Below this viewport width the list and the reader stack, whatever the layout. */
-export const STACKED_QUERY = '(width < 768px)';
+/** On a phone viewport the list and the reader stack, whatever the layout. */
+export const STACKED_QUERY = PHONE_MEDIA_QUERY;
 
 const limits = {
   right_split: { listMin: 16, readerMin: 22, defaultSize: '20rem' },
@@ -25,19 +25,12 @@ function isSplit(layout: MailLayout): layout is SplitLayout {
 }
 
 export function isStackedViewport(): boolean {
-  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(STACKED_QUERY).matches;
+  return isPhoneViewport();
 }
 
-function subscribeStacked(onChange: () => void) {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
-  const media = window.matchMedia(STACKED_QUERY);
-  media.addEventListener('change', onChange);
-  return () => media.removeEventListener('change', onChange);
-}
-
-/** True below 768 px, where Mail shows one screen at a time. */
+/** True on a phone viewport, where Mail shows one screen at a time. */
 export function useStackedViewport(): boolean {
-  return useSyncExternalStore(subscribeStacked, isStackedViewport, () => false);
+  return useIsPhone();
 }
 
 /**
@@ -47,7 +40,7 @@ export function useStackedViewport(): boolean {
  *   can drag, or focus and move with the arrow keys. Sizes are remembered per
  *   layout in this browser.
  * - `list` shows one pane at a time: the list, then the reader once `reading`
- *   is true. Below 768 px every layout behaves this way.
+ *   is true. On a phone viewport every layout behaves this way.
  *
  * Mount anything that belongs beside the list (a conversation view, a docked
  * reply composer) inside `reader`; it fills the pane and gets the pane's height

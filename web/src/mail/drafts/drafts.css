@@ -101,4 +101,13 @@
   .drafts-bulk-discard[data-danger="true"] {
     color: var(--status-err);
   }
+
+  :root[data-surface="phone"] .drafts-row-button {
+    padding-inline: var(--phone-gutter);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .drafts-bulk-bar {
+    padding-inline: var(--phone-gutter);
+  }
 }

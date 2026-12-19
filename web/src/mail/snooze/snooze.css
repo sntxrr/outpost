@@ -63,20 +63,61 @@
     overscroll-behavior: contain;
   }
 
-  /* The dialog's tight look comes from the overlay properties (styles.css).
-     This keeps a phone as it was until the phone look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .mail-snooze-dialog {
-      border-radius: 0.25rem;
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sheet);
-    }
-  }
-
   .mail-snooze-dialog::backdrop {
-    background: rgb(0 0 0 / 0.4);
+    background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .mail-snooze-dialog.phone-overlay-sheet {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    overflow: hidden;
+  }
+
+  :root[data-surface="phone"] .mail-snooze-dialog.phone-overlay-sheet:not(.mail-snooze-sheet) {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
+    overflow-y: auto;
+  }
+
+  :root[data-surface="phone"] .mail-snooze-sheet-body {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 0.25rem 0.5rem;
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .mail-snooze-sheet-footer {
+    flex-shrink: 0;
+    padding-block: 0.5rem max(0.75rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-snooze-sheet-cancel {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .mail-snooze-item {
+    min-block-size: var(--phone-row-min-height);
+    align-items: center;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
   }
 
   .mail-snooze-dialog form {

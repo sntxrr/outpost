@@ -12,6 +12,7 @@ import {
   useDeleteMailVIP,
   useMailVIPs,
 } from './vips-api';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from './use-phone-native-dialog';
 import './vips-dialog.css';
 
 /**
@@ -29,7 +30,6 @@ export function ManageVIPsDialog({
 }) {
   const titleID = useId();
   const listID = useId();
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [query, setQuery] = useState('');
@@ -42,10 +42,16 @@ export function ManageVIPsDialog({
   const createVIP = useCreateMailVIP(userID);
   const deleteVIP = useDeleteMailVIP(userID);
 
+  const modal = usePhoneNativeDialog({
+    open: true,
+    onClose,
+    dirty: query.trim().length > 0,
+  });
+
   useEffect(() => {
-    const dialog = dialogRef.current;
+    const dialog = modal.dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
-  }, []);
+  }, [modal.dialogRef]);
 
   const items = useMemo(() => vipsQuery.data?.items ?? [], [vipsQuery.data]);
   const vipEmailSet = useMemo(() => buildVIPEmailSet(vipsQuery.data), [vipsQuery.data]);
@@ -159,19 +165,18 @@ export function ManageVIPsDialog({
 
   return (
     <dialog
-      ref={dialogRef}
-      className="modal-dialog mail-vips-dialog"
+      {...modal.dialogProps}
+      className={`modal-dialog mail-vips-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       aria-labelledby={titleID}
       data-testid="mail-vips-dialog"
-      closedby="any"
-      onClose={onClose}
     >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-vips-dialog-handle" />
       <div className="mail-vips-head">
         <h2 id={titleID}>
           <Crown size={18} strokeWidth={1.75} className="mail-vips-head-icon" aria-hidden="true" />
           Manage VIPs
         </h2>
-        <IconButton icon={X} label="Close" onClick={() => dialogRef.current?.close()} />
+        <IconButton icon={X} label="Close" onClick={modal.closeDialog} />
       </div>
 
       <p className="mail-vips-help">
@@ -319,7 +324,7 @@ export function ManageVIPsDialog({
       </div>
 
       <div className="mail-vips-foot">
-        <button type="button" className="secondary-button" onClick={() => dialogRef.current?.close()}>
+        <button type="button" className="secondary-button" onClick={modal.closeDialog}>
           Done
         </button>
       </div>

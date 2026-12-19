@@ -26,9 +26,62 @@
   }
 
   .mail-folder-dialog::backdrop {
-    background: rgb(0 0 0 / 0.5);
+    background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .mail-folder-dialog.phone-overlay-sheet {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0 var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    overflow: hidden;
+  }
+
+  :root[data-surface="phone"] .mail-folder-dialog.phone-overlay-sheet[open] {
+    gap: 0.625rem;
+  }
+
+  :root[data-surface="phone"] .mail-folder-dialog.phone-overlay-sheet .mail-move-picker-input,
+  :root[data-surface="phone"] .mail-folder-dialog.phone-overlay-sheet .mail-folder-dialog-field input {
+    min-block-size: var(--phone-row-min-height);
+    font-size: max(1rem, 1em);
+  }
+
+  :root[data-surface="phone"] .mail-move-picker-list {
+    min-block-size: 0;
+    flex: 1 1 auto;
+    max-block-size: none;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .mail-move-picker-list [role="option"] {
+    min-block-size: var(--phone-row-min-height);
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .mail-folder-sheet-footer {
+    flex-shrink: 0;
+    padding-block-start: 0.5rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-folder-sheet-cancel {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
   }
 
   .mail-folder-dialog h1 {
