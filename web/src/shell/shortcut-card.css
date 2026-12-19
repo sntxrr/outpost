@@ -3,7 +3,7 @@
 /*
  * Non-modal contextual `?` shortcut card, anchored top-right under the
  * Workspace Header User menu so the workspace stays visible and live shortcuts
- * run directly. On phones (< 768px) it floats full-width below the header.
+ * run directly. On phones it floats full-width below the header.
  */
 @layer components.shell {
   .shortcut-card {
@@ -127,22 +127,20 @@
     text-decoration: underline;
   }
 
-  @media (width < 768px) {
-    .shortcut-card {
-      inset-inline: 0.75rem;
-      inset-block-start: calc(var(--workspace-header-size, 3.5rem) + 0.5rem);
-      inline-size: auto;
-      max-block-size: calc(100dvh - var(--workspace-header-size, 3.5rem) - var(--tab-bar-size, 4.25rem) - 1rem);
-    }
+  :root[data-surface="phone"] .shortcut-card {
+    inset-inline: 0.75rem;
+    inset-block-start: calc(var(--workspace-header-size, 3.5rem) + 0.5rem);
+    inline-size: auto;
+    max-block-size: calc(100dvh - var(--workspace-header-size, 3.5rem) - var(--tab-bar-size, 4.25rem) - 1rem);
+  }
 
-    .shortcut-card-body,
-    .shortcut-card[data-has-pillar="false"] .shortcut-card-shared {
-      grid-template-columns: minmax(0, 1fr);
-    }
+  :root[data-surface="phone"] .shortcut-card-body,
+  :root[data-surface="phone"] .shortcut-card[data-has-pillar="false"] .shortcut-card-shared {
+    grid-template-columns: minmax(0, 1fr);
+  }
 
-    .shortcut-card-hint {
-      display: none;
-    }
+  :root[data-surface="phone"] .shortcut-card-hint {
+    display: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

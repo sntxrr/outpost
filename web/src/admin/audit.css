@@ -162,4 +162,30 @@
       @apply mt-1.5;
     }
   }
+
+  /* Phone look (#1002): edge-to-edge hairline-divided audit rows and 44px touch targets. */
+  :root[data-surface="phone"] .admin-audit {
+    max-inline-size: none;
+    gap: 1.25rem;
+  }
+
+  :root[data-surface="phone"] .admin-audit-entry > summary {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-audit-record {
+    padding-inline: 1.75rem 0;
+  }
+
+  :root[data-surface="phone"] .admin-audit-empty {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] :is(.admin-audit-clear, .admin-audit-export .secondary-button) {
+    min-block-size: var(--phone-row-min-height);
+  }
 }

@@ -46,35 +46,11 @@
     pointer-events: auto;
   }
 
-  /* The floating table toolbar's tight look comes from the overlay properties (styles.css).
-     These keep a phone as it was until the phone look (#1002) replaces them. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    .outpost-cm-styled .cm-table-controls {
-      border-radius: 0.4375rem;
-      background: var(--bg-subtle);
-      box-shadow: none;
-    }
-
-    :root[data-surface="inset"] .outpost-cm-styled .cm-table-controls {
-      border-radius: 0.5rem;
-      background: var(--bg-elevated);
-      box-shadow: var(--shadow-sheet);
-      border-color: var(--border-hairline);
-    }
-
-    :root[data-surface="hybrid"] .outpost-cm-styled .cm-table-controls {
-      border-radius: 0.4375rem;
-      background: var(--bg-subtle);
-      box-shadow: none;
-      border-color: var(--border-hairline);
-    }
-
-    :root[data-surface="flat"] .outpost-cm-styled .cm-table-controls {
-      border-radius: 0;
-      background: var(--bg-canvas);
-      box-shadow: none;
-      border-color: var(--border-strong);
-    }
+  :root[data-surface="phone"] .outpost-cm-styled .cm-table-controls {
+    border-radius: 0.4375rem;
+    background: var(--bg-subtle);
+    border-color: var(--border-hairline);
+    box-shadow: none;
   }
 
   .outpost-cm-styled .cm-table-controls-group {
@@ -186,6 +162,14 @@
     background: transparent;
     box-shadow: none;
     border-color: var(--border-strong);
+  }
+
+  /* Phone look (#1002): embedded tables keep a 1px hairline border and no shadow. */
+  :root[data-surface="phone"] .outpost-cm-styled .cm-table-editor-scroll {
+    border-radius: 0.5rem;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
   }
 
   .outpost-cm-styled .cm-table-editor-table {

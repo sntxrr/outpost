@@ -361,10 +361,13 @@ export function TaskTagActionDialog({
   const popupVisible = open && options.length > 0;
   const activeOption = popupVisible ? options[Math.min(activeIndex, options.length - 1)] : undefined;
 
+  const isDirty = pending || addTags.length > 0 || removeTags.length > 0 || query.trim().length > 0;
+
   return (
     <Dialog
       title={title}
       testID="tasks-tag-action-dialog"
+      dirty={isDirty}
       close={() => {
         if (!pending) onClose();
       }}

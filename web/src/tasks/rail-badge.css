@@ -43,25 +43,35 @@
     box-shadow: 0 0 0 2px var(--bg-rail);
   }
 
-  @media (width < 768px) {
-    .rail .rail-pillars .tasks-rail-slot {
-      position: absolute;
-      inset-block-start: 0.125rem;
-      inset-inline: calc(50% + 0.75rem) auto;
-      margin-inline-start: 0;
+  :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-slot {
+    position: absolute;
+    inset-block-start: 0.125rem;
+    inset-inline: calc(50% + 0.75rem) auto;
+    margin-inline-start: 0;
+  }
+
+  :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-slot:has(.tasks-rail-dot) {
+    inset-block-start: 0.25rem;
+    inset-inline: calc(50% + 0.5rem) auto;
+  }
+
+  :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-count {
+    @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
+    block-size: 1rem;
+    background: var(--accent);
+    color: var(--accent-fg);
+    box-shadow: 0 0 0 2px var(--bg-rail);
+  }
+
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-slot {
+      inset-block-start: 0.2rem;
+      inset-inline: auto 0.2rem;
     }
 
-    .rail .rail-pillars .tasks-rail-slot:has(.tasks-rail-dot) {
+    :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-slot:has(.tasks-rail-dot) {
       inset-block-start: 0.25rem;
-      inset-inline: calc(50% + 0.5rem) auto;
-    }
-
-    .rail .rail-pillars .tasks-rail-count {
-      @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
-      block-size: 1rem;
-      background: var(--accent);
-      color: var(--accent-fg);
-      box-shadow: 0 0 0 2px var(--bg-rail);
+      inset-inline: auto 0.25rem;
     }
   }
 }

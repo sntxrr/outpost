@@ -39,18 +39,6 @@
     .ui-icon-toolbar[data-labels="auto"]:not(:has(> :nth-child(9))) .ui-icon-button-label { display: inline; }
   }
 
-  [data-base-ui-portal][popover] {
-    position: fixed;
-    inset: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    inline-size: 0;
-    block-size: 0;
-    overflow: visible;
-    background: transparent;
-    color: inherit;
-  }
   .ui-tooltip-positioner { z-index: 70; }
   .ui-tooltip {
     @apply flex items-center gap-2 rounded-md px-2 py-1 text-xs font-medium;

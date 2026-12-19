@@ -3,40 +3,39 @@
 @layer components.tasks {
   /* ------------------------------------------------------------ Board & columns */
   /* Viewport-bound Board layout (#842): lock the workspace to remaining viewport
-     height while Board view is active so `.tasks-column-cards` is the sole
-     vertical scroll container with zero `document.documentElement` overflow
-     (keeping List/Today/Upcoming/Archive/Trash on their single document scroll). */
-  .workspace:has([data-pillar="tasks"] .tasks-board) {
+     height while Board view is active on tablet/desktop so `.tasks-column-cards`
+     is the sole vertical scroll container with zero `document.documentElement`
+     overflow (keeping List/Today/Upcoming/Archive/Trash on their single document
+     scroll). */
+  :root:not([data-surface="phone"]) .workspace:has([data-pillar="tasks"] .tasks-board) {
     block-size: 100dvh;
     grid-template-rows: auto minmax(0, 1fr);
   }
 
-  .workspace:has([data-pillar="tasks"] .tasks-board) .workspace-main {
+  :root:not([data-surface="phone"]) .workspace:has([data-pillar="tasks"] .tasks-board) .workspace-main {
     min-block-size: 0;
   }
 
-  .workspace:has([data-pillar="tasks"] .tasks-board) .workspace-main > .shell-notice {
+  :root:not([data-surface="phone"]) .workspace:has([data-pillar="tasks"] .tasks-board) .workspace-main > .shell-notice {
     flex-shrink: 0;
   }
 
-  [data-pillar="tasks"]:has(.tasks-board),
-  [data-pillar="tasks"]:has(.tasks-board) > .pillar-panes {
+  :root:not([data-surface="phone"]) [data-pillar="tasks"]:has(.tasks-board),
+  :root:not([data-surface="phone"]) [data-pillar="tasks"]:has(.tasks-board) > .pillar-panes {
     min-block-size: 0;
   }
 
-  [data-pillar="tasks"]:has(.tasks-board) > .pillar-panes {
+  :root:not([data-surface="phone"]) [data-pillar="tasks"]:has(.tasks-board) > .pillar-panes {
     grid-template-rows: minmax(0, 1fr);
   }
 
-  [data-pillar="tasks"]:has(.tasks-board) .pillar-sidebar {
+  :root:not([data-surface="phone"]) [data-pillar="tasks"]:has(.tasks-board) .pillar-sidebar {
     min-block-size: 0;
     max-block-size: 100%;
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] [data-pillar="tasks"]:has(.tasks-board) .pillar-sidebar {
-      max-block-size: calc(100% - 1.5rem);
-    }
+  :root[data-surface="inset"] [data-pillar="tasks"]:has(.tasks-board) .pillar-sidebar {
+    max-block-size: calc(100% - 1.5rem);
   }
 
   .tasks-surface:has(.tasks-board) {
@@ -465,84 +464,154 @@
      sheet and drops Task Card shadows while keeping their border.
      Flat Architectural runs hairline-split columns edge to edge on the flush
      work area and gives Task Cards the tight 0.25rem corner.
-     Phones (width < 768px, or coarse touch screens under 500px tall) stay
-     unchanged until #1002. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-board {
-      align-items: stretch;
-      gap: 0;
-      padding: 0;
-    }
+     Phones (`data-surface="phone"`) use the single flat edge-to-edge phone look below. */
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-board {
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column {
-      border-radius: 0;
-      background: transparent;
-      border: 0;
-      border-inline-end: 1px solid var(--border-hairline);
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column {
+    border-radius: 0;
+    background: transparent;
+    border: 0;
+    border-inline-end: 1px solid var(--border-hairline);
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column[data-col-drop-edge="left"]::before {
-      inset-inline-start: -1px;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column[data-col-drop-edge="left"]::before {
+    inset-inline-start: -1px;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column:first-child[data-col-drop-edge="left"]::before {
-      inset-inline-start: 0;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column:first-child[data-col-drop-edge="left"]::before {
+    inset-inline-start: 0;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column[data-col-drop-edge="right"]::before {
-      inset-inline-end: -1px;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column[data-col-drop-edge="right"]::before {
+    inset-inline-end: -1px;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column-cards {
-      flex: 1 1 auto;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-column-cards {
+    flex: 1 1 auto;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-add-column {
-      align-self: flex-start;
-      margin: 0.35rem 0.5rem;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-add-column {
+    align-self: flex-start;
+    margin: 0.35rem 0.5rem;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-new-column {
-      border-radius: 0;
-      background: transparent;
-      border: 0;
-      border-inline-end: 1px solid var(--border-hairline);
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .tasks-new-column {
+    border-radius: 0;
+    background: transparent;
+    border: 0;
+    border-inline-end: 1px solid var(--border-hairline);
+  }
 
-    /* Task Cards are objects: they keep a border in every style, drop their
-       card shadow in the two flat styles, and take the tight corner in Flat
-       Architectural. Blocked cards keep their waiting fill and sunken inner
-       shadow; dragged cards still dim via [data-dragging]. */
-    .task-card {
-      border: 1px solid var(--border-hairline);
-      transition: box-shadow 120ms, border-color 120ms;
-    }
+  /* Task Cards are objects on tablet/desktop: they keep a border in every style,
+     drop their card shadow in the two flat styles, and take the tight corner in
+     Flat Architectural. Blocked cards keep their waiting fill and sunken inner
+     shadow; dragged cards still dim via [data-dragging]. */
+  :root:not([data-surface="phone"]) .task-card {
+    border: 1px solid var(--border-hairline);
+    transition: box-shadow 120ms, border-color 120ms;
+  }
 
-    .task-card:hover:not([data-blocked], [data-armed]) {
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sheet);
-    }
+  :root:not([data-surface="phone"]) .task-card:hover:not([data-blocked], [data-armed]) {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sheet);
+  }
 
-    .task-card[data-blocked] {
-      box-shadow: inset 0 1px 2px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
-    }
+  :root:not([data-surface="phone"]) .task-card[data-blocked] {
+    box-shadow: inset 0 1px 2px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
+  }
 
-    .task-card[data-blocked]:hover {
-      border-color: var(--border-strong);
-      box-shadow: inset 0 1px 2px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
-    }
+  :root:not([data-surface="phone"]) .task-card[data-blocked]:hover {
+    border-color: var(--border-strong);
+    box-shadow: inset 0 1px 2px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.42));
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .task-card:not([data-blocked], [data-armed]) {
-      box-shadow: none;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .task-card:not([data-blocked], [data-armed]) {
+    box-shadow: none;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .task-card[data-armed] {
-      box-shadow: 0 0 0 2px var(--accent);
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .task-card[data-armed] {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
 
-    :root[data-surface="flat"] .task-card {
-      border-radius: 0.25rem;
-    }
+  :root[data-surface="flat"] .task-card {
+    border-radius: 0.25rem;
+  }
+
+  /* ------------------------------------------------------------ Phone flat Board & Task Cards (#1059)
+     TasksPage currently defaults `board` to `list` on phone; these flat phone rules stay in place
+     as the phone surface contract / defense-in-depth if Board or TaskCard is rendered on phone. */
+  :root[data-surface="phone"] .tasks-surface:has(.tasks-board) {
+    overflow: visible;
+  }
+
+  :root[data-surface="phone"] .tasks-surface:has(.tasks-board) > [data-outpost-context-menu] {
+    inline-size: 100%;
+  }
+
+  :root[data-surface="phone"] .tasks-board {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    inline-size: 100%;
+    block-size: auto;
+  }
+
+  :root[data-surface="phone"] .tasks-column {
+    inline-size: 100%;
+    max-block-size: none;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    border: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .tasks-column-header {
+    min-block-size: var(--phone-row-min-height);
+    padding: 0.5rem var(--phone-gutter);
+    border-block-end: 1px solid var(--border-hairline);
+    cursor: default;
+  }
+
+  :root[data-surface="phone"] .tasks-column-cards {
+    gap: 0;
+    padding: 0;
+    overflow: visible;
+    min-block-size: 0;
+  }
+
+  :root[data-surface="phone"] .task-card {
+    min-block-size: var(--phone-row-min-height);
+    padding: 0.625rem var(--phone-gutter);
+    border-radius: 0;
+    border: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .task-card:hover {
+    box-shadow: none;
+    background: var(--bg-hover);
+  }
+
+  :root[data-surface="phone"] .task-card[data-blocked] {
+    background: var(--waiting-surface);
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .task-card-title {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .task-card-meta {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
   }
 
   /* ------------------------------------------------------------ Board motion & forced-colors overrides */

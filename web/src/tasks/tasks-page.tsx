@@ -1,8 +1,9 @@
 import { Outlet, useParams } from '@tanstack/react-router';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MenuItem, MenuSeparator } from '../components/ui/menu';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
-import { useMediaQuery } from '../notes/use-media-query';
+import { useOverlayHistory } from '../lib/overlay-history';
+import { useIsPhone } from '../lib/phone';
 import { pillars } from '../shell/pillars';
 import { PillarLayout } from '../shell/pillar-frame';
 import { useTaskColumns } from './api/columns';
@@ -66,11 +67,44 @@ export function TasksPage({
   extensions?: TasksPageExtensionSlots;
 }) {
   const { taskRef: routeTaskRef } = useParams({ strict: false });
-  const isPhone = useMediaQuery('(max-width: 767px)');
+  const isPhone = useIsPhone();
+  const [phoneNavOpen, setPhoneNavOpen] = useState(false);
+  const phoneScrollYRef = useRef<number | null>(null);
   const view: TasksView = search.view ?? 'board';
   const effectiveView: TasksView = isPhone && view === 'board' ? 'list' : view;
   const { timezone, weekStart, timeFormat } = useTasksCalendarPrefs(userID);
   const today = useLocalToday(userID, timezone);
+
+  useEffect(() => {
+    if (!isPhone) {
+      phoneScrollYRef.current = null;
+      setPhoneNavOpen(false);
+    }
+  }, [isPhone]);
+
+  useLayoutEffect(() => {
+    if (!isPhone) return;
+    if (phoneNavOpen) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return;
+    }
+    if (phoneScrollYRef.current !== null) {
+      const targetY = phoneScrollYRef.current;
+      phoneScrollYRef.current = null;
+      window.scrollTo({ top: targetY, behavior: 'instant' });
+    }
+  }, [isPhone, phoneNavOpen]);
+
+  const handleOpenPhoneNav = useCallback(() => {
+    phoneScrollYRef.current = window.scrollY;
+    setPhoneNavOpen(true);
+  }, []);
+
+  useOverlayHistory({
+    open: isPhone && phoneNavOpen,
+    onClose: () => setPhoneNavOpen(false),
+    phoneOnly: true,
+  });
 
   const isArchiveOrTrash = effectiveView === 'archive' || effectiveView === 'trash';
   const activeTags = useMemo(
@@ -255,6 +289,7 @@ export function TasksPage({
 
   const overlayPaused =
     dialogOpen ||
+    phoneNavOpen ||
     Boolean(deletingColumn) ||
     Boolean(snoozeDialog) ||
     Boolean(tagDialog) ||
@@ -333,6 +368,28 @@ export function TasksPage({
     [extensions, mutations.handleArchiveAllDone, mutations.pending.archiveColumnDone, tasks],
   );
 
+  const handleNavigateView = useCallback(
+    (patch: TasksSearch) => {
+      go(patch);
+      if (isPhone) {
+        phoneScrollYRef.current = 0;
+        setPhoneNavOpen(false);
+      }
+    },
+    [go, isPhone],
+  );
+
+  const handleSidebarToggleTag = useCallback(
+    (tagPath: string) => {
+      handleToggleSidebarTag(tagPath);
+      if (isPhone) {
+        phoneScrollYRef.current = 0;
+        setPhoneNavOpen(false);
+      }
+    },
+    [handleToggleSidebarTag, isPhone],
+  );
+
   const sidebar = (
     <TasksSidebar
       view={view}
@@ -342,9 +399,10 @@ export function TasksPage({
       taskTagsError={taskTagsQuery.isError}
       onRetryTaskTags={() => void taskTagsQuery.refetch()}
       activeTags={activeTags}
+      defaultTagsOpen={isPhone}
       sidebarTagsSlot={extensions?.sidebarTagsSlot}
-      onNavigateView={go}
-      onToggleTag={handleToggleSidebarTag}
+      onNavigateView={handleNavigateView}
+      onToggleTag={handleSidebarToggleTag}
     />
   );
 
@@ -402,16 +460,26 @@ export function TasksPage({
   return (
     <PillarLayout
       pillar={tasksPillar()}
-      sidebar={sidebar}
-      sidebarFooter={settingsFooter}
+      sidebar={isPhone ? undefined : sidebar}
+      sidebarFooter={isPhone ? undefined : settingsFooter}
       bar={bar}
       selectionBar={selectionBar}
+      hideTopBar={isPhone}
     >
       <TasksSurface
         userID={userID}
         surfaceRef={surfaceRef}
+        view={view}
         effectiveView={effectiveView}
         isPhone={isPhone}
+        phoneNavOpen={isPhone && phoneNavOpen}
+        phoneNavContent={isPhone ? sidebar : undefined}
+        phoneNavFooter={isPhone ? settingsFooter : undefined}
+        activeTags={activeTags}
+        toolbarSlot={extensions?.toolbarSlot}
+        onOpenPhoneNav={handleOpenPhoneNav}
+        onClosePhoneNav={() => setPhoneNavOpen(false)}
+        onRemoveTagFilter={handleRemoveTagFilter}
         dialogOpen={dialogOpen}
         columns={columns}
         columnsLoading={columnsLoading}
@@ -483,6 +551,7 @@ export function TasksPage({
         userID={userID}
         taskRef={routeTaskRef ?? null}
         draftColumnID={effectiveDraftColumnID}
+        routeBacked={Boolean(routeTaskRef)}
         view={effectiveView}
         listDoneOpen={listDoneOpen}
         today={today}

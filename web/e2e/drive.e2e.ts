@@ -565,6 +565,29 @@ test.describe('Drive', () => {
       await expect(page.getByRole('group', { name: 'Selection actions' })).toHaveCount(0);
       await expect(report2Row).not.toHaveAttribute('data-selected');
 
+      // Wait for touch-fling scroll inertia from the vertical drag to settle before sampling Report 2's coordinates.
+      await page.evaluate(
+        () => new Promise<void>((resolve) => {
+          let last = document.scrollingElement!.scrollTop;
+          let stableFrames = 0;
+          const step = () => {
+            const now = document.scrollingElement!.scrollTop;
+            if (Math.abs(now - last) < 0.5) {
+              stableFrames += 1;
+              if (stableFrames >= 3) {
+                resolve();
+                return;
+              }
+            } else {
+              last = now;
+              stableFrames = 0;
+            }
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        }),
+      );
+
       // A long-press enters multi-select mode without opening the item; tapping another row toggles it.
       const freshBox = (await report2.boundingBox())!;
       const freshPoint = { x: freshBox.x + freshBox.width / 2, y: freshBox.y + freshBox.height / 2 };
@@ -643,6 +666,179 @@ test.describe('Drive', () => {
       await expect(page.getByRole('menuitemradio', { name: 'Size', exact: true })).toBeChecked();
       await page.getByRole('menuitem', { name: 'Select all', exact: true }).tap();
       await expect(page.getByText(/^\d+ selected$/)).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    });
+
+    test('renders flat list & details, bottom-sheet row menu & Move pickers that close on Back, and hairline shadowless grid tiles', async ({ page, context, origin }) => {
+      await page.setViewportSize({ width: 390, height: 800 });
+      await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+      await page.goto('/drive');
+      await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+
+      // Navigate into Files -> Reports so Back can be distinguished from leaving the folder.
+      await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).tap();
+      const files = page.getByRole('table', { name: 'Files list', exact: true });
+      await expect(files).toBeVisible();
+      await files.getByRole('link', { name: 'Reports', exact: true }).tap();
+      const reports = page.getByRole('table', { name: 'Reports list', exact: true });
+      await expect(reports.getByRole('link', { name: 'Summary.txt', exact: true })).toBeVisible();
+
+      const expectBottomSheet = async (locator: Locator) => {
+        await expect(locator).toBeVisible();
+        await expect(locator).toHaveAttribute('data-phone-form', 'sheet');
+        await expect
+          .poll(async () => {
+            const box = await locator.boundingBox();
+            if (!box) return null;
+            return {
+              x: Math.round(box.x),
+              width: Math.round(box.width),
+              bottom: Math.round(box.y + box.height),
+            };
+          })
+          .toEqual({ x: 0, width: 390, bottom: 800 });
+      };
+
+      // Flat edge-to-edge list layout with 16px side gutter, >= 44px rows, and hairline dividers.
+      const listGeometry = await page.evaluate(() => {
+        const surface = document.querySelector<HTMLElement>('[data-pillar="drive"] .work-surface')!;
+        const scroll = document.querySelector<HTMLElement>('.drive-table-scroll')!;
+        const row = document.querySelector<HTMLElement>('.drive-table tbody tr')!;
+        const cell = row.querySelector<HTMLElement>('.drive-compact-cell')!;
+        const surfaceStyle = getComputedStyle(surface);
+        const scrollStyle = getComputedStyle(scroll);
+        const cellStyle = getComputedStyle(cell);
+        return {
+          surfaceLeft: Math.round(surface.getBoundingClientRect().left),
+          surfaceWidth: Math.round(surface.getBoundingClientRect().width),
+          surfaceRadius: surfaceStyle.borderTopLeftRadius,
+          surfaceShadow: surfaceStyle.boxShadow,
+          scrollLeft: Math.round(scroll.getBoundingClientRect().left),
+          scrollWidth: Math.round(scroll.getBoundingClientRect().width),
+          scrollRadius: scrollStyle.borderTopLeftRadius,
+          scrollShadow: scrollStyle.boxShadow,
+          rowHeight: Math.round(row.getBoundingClientRect().height),
+          cellBorderBottom: cellStyle.borderBottomWidth,
+        };
+      });
+      expect(listGeometry).toEqual({
+        surfaceLeft: 0,
+        surfaceWidth: 390,
+        surfaceRadius: '0px',
+        surfaceShadow: 'none',
+        scrollLeft: 0,
+        scrollWidth: 390,
+        scrollRadius: '0px',
+        scrollShadow: 'none',
+        rowHeight: expect.any(Number),
+        cellBorderBottom: '1px',
+      });
+      expect(listGeometry.rowHeight).toBeGreaterThanOrEqual(44);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+
+      // Row menu opens as a full-width bottom sheet and Back closes ONLY the menu.
+      await reports.getByRole('button', { name: 'Actions for Summary.txt', exact: true }).tap();
+      const rowMenu = page.getByRole('menu', { name: 'Actions for Summary.txt' });
+      await expectBottomSheet(rowMenu);
+      await expect(rowMenu.getByTestId('drive-row-menu-handle')).toBeVisible();
+      await page.goBack();
+      await expect(rowMenu).toHaveCount(0);
+      await expect(reports).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Reports', level: 2 })).toBeVisible();
+
+      // Move to… from the row menu opens the Move picker as a full-width bottom sheet; Back closes ONLY the picker.
+      await reports.getByRole('button', { name: 'Actions for Summary.txt', exact: true }).tap();
+      await expectBottomSheet(rowMenu);
+      await rowMenu.getByRole('menuitem', { name: 'Move to…', exact: true }).tap();
+      const moveDialog = page.getByTestId('drive-destination');
+      await expectBottomSheet(moveDialog);
+      await expect(moveDialog.getByTestId('drive-destination-handle')).toBeVisible();
+      await page.goBack();
+      await expect(moveDialog).toHaveCount(0);
+      await expect(reports).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Reports', level: 2 })).toBeVisible();
+
+      // Type-to-filter Move picker (`v`) also opens as a bottom sheet, filtering does not trap outside-tap dismiss, and Back closes it cleanly.
+      await reports.getByRole('button', { name: 'Actions for Summary.txt', exact: true }).tap();
+      await rowMenu.getByRole('menuitem', { name: 'Select', exact: true }).tap();
+      await expect(page.getByText('1 selected', { exact: true })).toBeVisible();
+      await page.keyboard.press('v');
+      const filterPicker = page.getByTestId('drive-move-picker');
+      await expectBottomSheet(filterPicker);
+      await expect(filterPicker.getByTestId('drive-move-picker-handle')).toBeVisible();
+      const filterInput = filterPicker.getByRole('combobox', { name: 'Filter folders' });
+      await filterInput.fill('Files');
+      await expect(filterInput).toHaveValue('Files');
+      await page.mouse.click(195, 24);
+      await expect(filterPicker).toHaveCount(0);
+      await page.keyboard.press('v');
+      await expectBottomSheet(filterPicker);
+      await page.goBack();
+      await expect(filterPicker).toHaveCount(0);
+      await expect(reports).toBeVisible();
+      await page.getByRole('button', { name: 'Done', exact: true }).tap();
+
+      // Folder options menu opens as a bottom sheet and closes on Back; Details panel renders flat edge-to-edge.
+      await page.getByRole('button', { name: 'Folder options', exact: true }).tap();
+      const folderMenu = page.getByRole('menu', { name: 'Folder options' });
+      await expectBottomSheet(folderMenu);
+      await page.goBack();
+      await expect(folderMenu).toHaveCount(0);
+      await expect(reports).toBeVisible();
+
+      await page.getByRole('button', { name: 'Folder options', exact: true }).tap();
+      await folderMenu.getByRole('menuitem', { name: 'Details', exact: true }).tap();
+      const details = page.getByRole('complementary', { name: 'Details' });
+      await expect(details).toBeVisible();
+      const detailsStyles = await details.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return {
+          left: Math.round(rect.left),
+          width: Math.round(rect.width),
+          radius: cs.borderTopLeftRadius,
+          shadow: cs.boxShadow,
+          borderTopWidth: cs.borderTopWidth,
+          paddingLeft: cs.paddingLeft,
+          paddingRight: cs.paddingRight,
+        };
+      });
+      expect(detailsStyles).toEqual({
+        left: 0,
+        width: 390,
+        radius: '0px',
+        shadow: 'none',
+        borderTopWidth: '1px',
+        paddingLeft: '16px',
+        paddingRight: '16px',
+      });
+      await details.getByRole('button', { name: 'Close Details', exact: true }).tap();
+      await expect(details).toHaveCount(0);
+
+      // Grid view tiles keep a 1px hairline border and no box shadow (#1002 exception).
+      await page.getByRole('button', { name: 'Folder options', exact: true }).tap();
+      await folderMenu.getByRole('menuitemradio', { name: 'Grid', exact: true }).first().tap();
+      const grid = page.getByRole('list', { name: 'Reports grid' });
+      await expect(grid).toBeVisible();
+      const tileStyles = await grid.locator('.drive-card').first().evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          borderTopWidth: cs.borderTopWidth,
+          borderRightWidth: cs.borderRightWidth,
+          borderBottomWidth: cs.borderBottomWidth,
+          borderLeftWidth: cs.borderLeftWidth,
+          borderTopStyle: cs.borderTopStyle,
+          boxShadow: cs.boxShadow,
+        };
+      });
+      expect(tileStyles).toEqual({
+        borderTopWidth: '1px',
+        borderRightWidth: '1px',
+        borderBottomWidth: '1px',
+        borderLeftWidth: '1px',
+        borderTopStyle: 'solid',
+        boxShadow: 'none',
+      });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     });
   });

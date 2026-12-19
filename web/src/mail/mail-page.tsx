@@ -7,6 +7,7 @@ import { requireData } from '../api/result';
 import { useSelectionController } from '../components/selection';
 import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
+import { useIsPhone } from '../lib/phone';
 import { PillarBar, PillarBarLead, PillarLayout } from '../shell/pillar-frame';
 import { pillars } from '../shell/pillars';
 import { useAddToTasksController } from '../tasks/add-to-tasks';
@@ -26,7 +27,7 @@ import type { ListRow } from './mail-list-rows';
 import { MailReadingPane } from './mail-reading-pane';
 import { MailSidebar } from './mail-sidebar';
 import { useMailDensity, useMailLayout } from './reading-layout';
-import { MailReadingSplit, useStackedViewport } from './reading-split';
+import { MailReadingSplit } from './reading-split';
 import type { MailRuleInitialDraft } from './rule-dialog';
 import { buildMailRuleDraftFromMessage, type CreateRuleFromMessageRequest } from './rule-prefill';
 import type { MailRuleRunPreview } from './rule-run-dialog';
@@ -103,8 +104,8 @@ export function MailPage({
   const viewCacheKey = `${userID}:${historyKey}`;
   const restored = getSavedMailView(viewCacheKey);
 
-  // Below 768px Mail shows one screen at a time: mailboxes, list, message.
-  const phone = useStackedViewport();
+  // On a phone viewport Mail shows one screen at a time: mailboxes, list, message.
+  const phone = useIsPhone();
   // null until the User picks a view in this session, so fresh arrivals open
   // on the configured startup inbox while returning within the session keeps
   // what the User picked.

@@ -121,4 +121,10 @@
   .mail-remote-search-problem {
     color: var(--text-primary);
   }
+
+  :root[data-surface="phone"] .mail-search-chips,
+  :root[data-surface="phone"] .mail-search-count,
+  :root[data-surface="phone"] .mail-remote-search {
+    padding-inline: var(--phone-gutter);
+  }
 }

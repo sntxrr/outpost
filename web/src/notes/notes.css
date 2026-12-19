@@ -1,22 +1,20 @@
 @reference "../styles.css";
 
 @layer components.notes {
-  /* Three panes: folders (the pillar sidebar) | note list | editor. From
-     768px up the shared panes bar layout locks the workspace to 100dvh so each
-     pane scrolls by itself and all three headers align on one ~44px row. */
-  @media (width >= 768px) {
-    [data-pillar="notes"] .pillar-panes {
-      grid-template-columns: 14rem minmax(0, 1fr);
-    }
+  /* Three panes: folders (the pillar sidebar) | note list | editor. On tablet
+     and desktop the shared panes bar layout locks the workspace to 100dvh so
+     each pane scrolls by itself and all three headers align on one ~44px row. */
+  :root:not([data-surface="phone"]) [data-pillar="notes"] .pillar-panes {
+    grid-template-columns: 14rem minmax(0, 1fr);
+  }
 
-    [data-pillar="notes"] .pillar-panes[data-sidebar="closed"] {
-      grid-template-columns: minmax(0, 1fr);
-    }
+  :root:not([data-surface="phone"]) [data-pillar="notes"] .pillar-panes[data-sidebar="closed"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
 
-    .notes-list-nav {
-      overflow-y: auto;
-      overscroll-behavior: contain;
-    }
+  :root:not([data-surface="phone"]) .notes-list-nav {
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   /* The list and editor share the SplitPane grid (components/ui/split-pane.css). */
@@ -59,88 +57,87 @@
   }
 
   /* A phone shows one screen at a time: the folders, the list, or the note. */
-  @media (width < 768px) {
-    .notes-workspace[data-phone-screen="note"] > .split-pane-primary,
-    .notes-workspace:not([data-phone-screen="note"]) > .split-pane-secondary {
-      display: none;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] > .split-pane-primary,
+  :root[data-surface="phone"] .notes-workspace:not([data-phone-screen="note"]) > .split-pane-secondary {
+    display: none;
+  }
 
-    /* A note gets the whole screen: no tab bar, no Workspace Header. */
-    :root:has(.notes-workspace[data-phone-screen="note"]) :is(.workspace-header, .rail-pillars) {
-      display: none;
-    }
+  /* A note gets the whole screen: no tab bar / side strip, no Workspace Header. */
+  :root[data-surface="phone"]:has(.notes-workspace[data-phone-screen="note"]) :is(.workspace-header, .rail, .rail-pillars) {
+    display: none;
+  }
 
-    /* The page scrolls the note, and the header stays at the top of what is
-       visible, keyboard open or not. */
-    .notes-workspace[data-phone-screen="note"] .notes-editor-surface {
-      overflow: visible;
-      border-inline-start: 0;
-    }
+  /* The page scrolls the note, and the header stays at the top of what is
+     visible, keyboard open or not. */
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-editor-surface {
+    overflow: visible;
+    border-inline-start: 0;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-editor-header {
-      position: sticky;
-      inset-block-start: 0;
-      z-index: 2;
-      display: grid;
-      block-size: auto;
-      /* Back and the note's controls on top, formatting below, so touch
-         targets stay roomy and Back keeps its label. */
-      grid-template-columns: minmax(0, 1fr) auto;
-      grid-template-areas: "back controls" "format format" "status status";
-      align-items: center;
-      gap: 0 0.25rem;
-      padding: 0.25rem 0.75rem 0.375rem;
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-editor-header {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    display: grid;
+    block-size: auto;
+    /* Back and the note's controls on top, formatting below, so touch
+       targets stay roomy and Back keeps its label. */
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "back controls" "format format" "status status";
+    align-items: center;
+    gap: 0 0.25rem;
+    padding: 0.25rem var(--phone-gutter) 0.375rem;
+    background: var(--bg-canvas);
+    border-block-end: 1px solid var(--border-hairline);
+  }
 
-    .notes-workspace[data-phone-screen="note"] :is(.notes-editor-meta, .notes-editor-controls) {
-      display: contents;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] :is(.notes-editor-meta, .notes-editor-controls) {
+    display: contents;
+  }
 
-    /* Move… is in the note's ⋯ menu. */
-    .notes-workspace[data-phone-screen="note"] .notes-folder-chip {
-      display: none;
-    }
+  /* Move… is in the note's ⋯ menu. */
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-folder-chip {
+    display: none;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-editor-header > .notes-editor-meta > .notes-phone-back {
-      grid-area: back;
-      justify-self: start;
-      max-inline-size: 100%;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-editor-header > .notes-editor-meta > .notes-phone-back {
+    grid-area: back;
+    justify-self: start;
+    max-inline-size: 100%;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-toolbar { grid-area: controls; }
-    .notes-workspace[data-phone-screen="note"] .notes-format-slot { grid-area: format; }
-    .notes-workspace[data-phone-screen="note"] .notes-save-status { grid-area: status; }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-toolbar { grid-area: controls; }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-format-slot { grid-area: format; }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-save-status { grid-area: status; }
 
-    /* One row on a phone: Styled/Raw and Delete are in the note's ⋯ menu, and
-       the save status shows only when something needs attention. */
-    .notes-workspace[data-phone-screen="note"] :is(.notes-mode-group, .notes-delete-button) {
-      display: none;
-    }
+  /* One row on a phone: Styled/Raw and Delete are in the note's ⋯ menu, and
+     the save status shows only when something needs attention. */
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] :is(.notes-mode-group, .notes-delete-button) {
+    display: none;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-save-status:not([data-alert]) {
-      position: absolute;
-      inline-size: 1px;
-      block-size: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-save-status:not([data-alert]) {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-format-slot {
-      min-inline-size: 0;
-      overflow-x: auto;
-      scrollbar-width: none;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-format-slot {
+    min-inline-size: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-editor-host {
-      min-block-size: 50dvh;
-      max-block-size: none;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-editor-host {
+    min-block-size: 50dvh;
+    max-block-size: none;
+  }
 
-    .notes-workspace[data-phone-screen="note"] .notes-editor-host :is(.cm-editor, .cm-scroller) {
-      height: auto;
-    }
+  :root[data-surface="phone"] .notes-workspace[data-phone-screen="note"] .notes-editor-host :is(.cm-editor, .cm-scroller) {
+    height: auto;
   }
 
   .notes-folders-pane {
@@ -198,22 +195,26 @@
     color: var(--text-muted);
   }
 
-  /* With a mouse, a folder's ⋯ waits for hover or focus and then covers the
-     count. Touch and phones keep it visible, and every row keeps room for it. */
-  @media (hover: hover) and (width >= 768px) {
-    .notes-tree-row:not(:hover, :focus-within, [data-menu-target]) .notes-folder-menu:not([data-popup-open]) {
+  /* With a mouse on tablet/desktop, a folder's ⋯ waits for hover or focus and
+     then covers the count. Touch and phones keep it visible, and every row keeps room for it. */
+  @media (hover: hover) {
+    :root:not([data-surface="phone"]) .notes-tree-row:not(:hover, :focus-within, [data-menu-target]) .notes-folder-menu:not([data-popup-open]) {
       opacity: 0;
     }
 
-    .notes-tree-row[data-menu]:is(:hover, :focus-within, [data-menu-target], :has([data-popup-open])) .notes-count {
+    :root:not([data-surface="phone"]) .notes-tree-row[data-menu]:is(:hover, :focus-within, [data-menu-target], :has([data-popup-open])) .notes-count {
       visibility: hidden;
     }
   }
 
-  @media (hover: none), (width < 768px) {
+  @media (hover: none) {
     .notes-tree-row .notes-folder-button {
       padding-inline-end: 1.875rem;
     }
+  }
+
+  :root[data-surface="phone"] .notes-tree-row .notes-folder-button {
+    padding-inline-end: 1.875rem;
   }
 
   .notes-rename-folder {
@@ -476,7 +477,7 @@
     @apply grid min-h-0 flex-1 content-start px-2 pb-3;
   }
 
-  .notes-folder-picker {
+  :root:not([data-surface="phone"]) .notes-folder-picker {
     inline-size: min(18rem, calc(100vw - 2rem));
     max-block-size: min(32rem, calc(100dvh - 8rem));
     overflow-y: auto;
@@ -582,16 +583,20 @@
     mask-image: var(--notes-row-fade);
   }
 
-  @media (hover: none), (width < 768px) {
+  @media (hover: none) {
     .notes-list-row :is(.notes-list-title, .notes-list-meta, .notes-list-folder) {
       mask-image: var(--notes-row-fade);
     }
   }
 
+  :root[data-surface="phone"] .notes-list-row :is(.notes-list-title, .notes-list-meta, .notes-list-folder) {
+    mask-image: var(--notes-row-fade);
+  }
+
   /* At rest on a wide screen a pinned row shows only its pin, at the row's
      end, so the text runs up to it. */
-  @media (hover: hover) and (width >= 768px) {
-    .notes-list-row[data-pinned]:not(:hover, :focus-within, [data-menu-target], :has(.notes-row-menu[data-popup-open]))
+  @media (hover: hover) {
+    :root:not([data-surface="phone"]) .notes-list-row[data-pinned]:not(:hover, :focus-within, [data-menu-target], :has(.notes-row-menu[data-popup-open]))
       :is(.notes-list-title, .notes-list-meta, .notes-list-folder) {
       --notes-row-fade: linear-gradient(to left, transparent 1.25rem, #000 2.5rem);
     }
@@ -680,18 +685,18 @@
     color: var(--accent-text);
   }
 
-  /* With a mouse, an unpinned row's pin and every row's ⋯ wait for hover or
-     focus. Touch screens and phones keep them visible. */
-  @media (hover: hover) and (width >= 768px) {
-    .notes-pin[aria-pressed="false"],
-    .notes-row-menu {
+  /* With a mouse on tablet/desktop, an unpinned row's pin and every row's ⋯
+     wait for hover or focus. Touch screens and phones keep them visible. */
+  @media (hover: hover) {
+    :root:not([data-surface="phone"]) .notes-pin[aria-pressed="false"],
+    :root:not([data-surface="phone"]) .notes-row-menu {
       opacity: 0;
       transition: opacity 120ms ease;
     }
 
-    .notes-list-row:hover :is(.notes-pin, .notes-row-menu),
-    .notes-list-row:focus-within :is(.notes-pin, .notes-row-menu),
-    .notes-row-menu[data-popup-open] {
+    :root:not([data-surface="phone"]) .notes-list-row:hover :is(.notes-pin, .notes-row-menu),
+    :root:not([data-surface="phone"]) .notes-list-row:focus-within :is(.notes-pin, .notes-row-menu),
+    :root:not([data-surface="phone"]) .notes-row-menu[data-popup-open] {
       opacity: 1;
     }
   }
@@ -837,7 +842,7 @@
     display: contents;
   }
 
-  .notes-info-popover {
+  :root:not([data-surface="phone"]) .notes-info-popover {
     @apply grid gap-1 p-2;
     inline-size: min(24rem, calc(100vw - 2rem));
     max-block-size: min(32rem, 70dvh);
@@ -955,15 +960,13 @@
     max-inline-size: calc(70ch + 2.5rem);
   }
 
-  @media (width >= 768px) {
-    .notes-editor-column[data-editor-width="wide"] {
-      max-inline-size: calc(96ch + 2.5rem);
-    }
+  :root:not([data-surface="phone"]) .notes-editor-column[data-editor-width="wide"] {
+    max-inline-size: calc(96ch + 2.5rem);
+  }
 
-    .notes-editor-column[data-editor-width="full"] {
-      max-inline-size: 100%;
-      padding-inline: clamp(1.25rem, 2vw, 2.5rem);
-    }
+  :root:not([data-surface="phone"]) .notes-editor-column[data-editor-width="full"] {
+    max-inline-size: 100%;
+    padding-inline: clamp(1.25rem, 2vw, 2.5rem);
   }
 
   .notes-title-form {
@@ -1552,24 +1555,10 @@
     block-size: 0.5rem;
   }
 
-  /* The floating edit button's tight look comes from the overlay properties (styles.css).
-     These keep a phone as it was until the phone look (#1002) replaces them. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    .notes-editor-host .cm-note-wikilink-edit {
-      box-shadow: var(--shadow-sheet);
-    }
-
-    :root[data-surface="hybrid"] .notes-editor-host .cm-note-wikilink-edit {
-      background: var(--bg-subtle);
-      box-shadow: none;
-    }
-
-    :root[data-surface="flat"] .notes-editor-host .cm-note-wikilink-edit {
-      border-radius: 0;
-      background: var(--bg-canvas);
-      border-color: var(--border-strong);
-      box-shadow: none;
-    }
+  :root[data-surface="phone"] .notes-editor-host .cm-note-wikilink-edit {
+    border-color: var(--border-hairline);
+    background: var(--bg-subtle);
+    box-shadow: none;
   }
 
   .notes-editor-host .cm-note-wikilink:is(:hover, :focus-within) .cm-note-wikilink-edit {
@@ -1788,49 +1777,277 @@
     color: var(--text-secondary);
   }
 
-  /* Native modal discard-confirmation dialog */
-  dialog.notes-confirm-dialog[open] {
-    margin: auto;
-    padding: 0;
-    inline-size: min(28rem, calc(100% - 2rem));
-    border-radius: var(--overlay-radius, 0.75rem);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    border: 1px solid var(--overlay-border);
-    box-shadow: var(--overlay-shadow);
+  /* Phone look (#1002): flat edge-to-edge folders, list, editor, scratchpad,
+     search results, and recently deleted with 16px side gutter, 44px minimum
+     row height, and hairline dividers while preserving Compact / Comfortable
+     list density. */
+  :root[data-surface="phone"] .notes-phone-folders,
+  :root[data-surface="phone"] .notes-list-pane,
+  :root[data-surface="phone"] .notes-editor-surface,
+  :root[data-surface="phone"] .notes-empty-surface {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: var(--bg-canvas);
   }
 
-  dialog.notes-confirm-dialog:modal {
-    overscroll-behavior: contain;
+  :root[data-surface="phone"] .notes-phone-folders {
+    gap: 0;
+    padding-block-end: 1rem;
   }
 
-  dialog.notes-confirm-dialog::backdrop {
-    background: var(--overlay-scrim);
-    overflow: hidden;
-    overscroll-behavior: contain;
+  :root[data-surface="phone"] .notes-phone-folders > .notes-folders-pane {
+    gap: 0;
+    padding-inline: 0;
   }
 
-  .notes-confirm-content {
-    @apply grid gap-3 p-5;
+  :root[data-surface="phone"] .notes-phone-folders .notes-pane-heading {
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.75rem 0.375rem;
+    border-block-end: 1px solid var(--border-hairline);
   }
 
-  .notes-confirm-content h1 {
-    @apply text-base font-semibold tracking-tight;
+  :root[data-surface="phone"] .notes-phone-folders :is(.notes-pane-note, .drive-tree-status) {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem;
   }
 
-  .notes-confirm-content p {
-    @apply text-sm;
-    color: var(--text-secondary);
+  :root[data-surface="phone"] .notes-phone-folders .notes-tree {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-branch {
+    margin-inline-start: 0;
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-tree-row {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-branch .notes-tree-row {
+    padding-inline-start: calc(var(--phone-gutter) + 1rem);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-branch .notes-branch .notes-tree-row {
+    padding-inline-start: calc(var(--phone-gutter) + 2rem);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-folder-button {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-folder-top {
+    padding-inline-start: 0;
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-folder-menu {
+    inset-inline-end: calc(var(--phone-gutter) - 0.5rem);
+    min-inline-size: var(--phone-row-min-height);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-tree-row[data-menu] .notes-folder-button {
+    padding-inline-end: calc(var(--phone-row-min-height) + 0.25rem);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-new-folder,
+  :root[data-surface="phone"] .notes-phone-folders .notes-new-folder-form {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-tag-browser {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .notes-phone-folders .notes-deleted-folder {
+    margin-block-start: 0;
+    padding-block-start: 0;
+    border-block-start: 0;
+  }
+
+  :root[data-surface="phone"] .notes-phone-settings-footer {
+    margin-inline: 0;
+    padding-inline: var(--phone-gutter);
+    padding-block-start: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .notes-list-pane {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .notes-list-header {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .notes-list-nav {
+    padding-inline: 0;
+    padding-block-end: 1rem;
+  }
+
+  :root[data-surface="phone"] .notes-list-status {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .notes-list-groups {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .notes-list-group-heading {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.625rem 0.25rem;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .notes-list-row {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .notes-list-row + .notes-list-row::before {
+    display: none;
+  }
+
+  :root[data-surface="phone"] .notes-list-link {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.625rem;
+  }
+
+  :root[data-surface="phone"] .notes-list-groups[data-layout="comfortable"] .notes-list-link {
+    gap: 0.25rem;
+    padding-block: 0.875rem;
+  }
+
+  :root[data-surface="phone"] .notes-list-title {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .notes-list-meta,
+  :root[data-surface="phone"] .notes-list-folder {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+
+  :root[data-surface="phone"] .notes-list-row .notes-pin {
+    inset-block-start: 0.25rem;
+    inset-inline-end: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .notes-list-row .notes-row-menu {
+    inset-block-start: 0.25rem;
+    inset-inline-end: 3.25rem;
+  }
+
+  :root[data-surface="phone"] .notes-list-row :is(.notes-list-title, .notes-list-meta, .notes-list-folder) {
+    --notes-row-fade: linear-gradient(to left, transparent 5.25rem, #000 6.75rem);
+  }
+
+  :root[data-surface="phone"] .notes-bulk-bar {
+    margin-inline: 0;
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    border-inline: 0;
+    border-block-start: 0;
+  }
+
+  :root[data-surface="phone"] .notes-list-pane > .drive-error {
+    margin-inline: 0;
+    max-inline-size: none;
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .notes-deleted-hint {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.625rem;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .notes-deleted-row {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.625rem;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .notes-search-results {
+    gap: 0;
+    padding-inline: 0;
+    overflow-y: visible;
+  }
+
+  :root[data-surface="phone"] .notes-search-bar,
+  :root[data-surface="phone"] .notes-search-scope {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .notes-search-hit {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.625rem;
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .notes-search-hit + .notes-search-hit::before {
+    display: none;
+  }
+
+  :root[data-surface="phone"] .notes-editor-column {
+    max-inline-size: 100%;
+    padding-inline: var(--phone-gutter);
+    padding-block: 1rem 1.5rem;
+  }
+
+  :root[data-surface="phone"] :is(.notes-conflict-banner, .notes-error-banner, .notes-editor-message) {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .notes-menu-heading {
+    padding-inline: 0.5rem;
+    padding-block: 0.25rem 0.625rem;
+    font-size: var(--phone-row-secondary-size);
+  }
+
+  :root[data-surface="phone"] .notes-move-tree .notes-tree-row,
+  :root[data-surface="phone"] .notes-move-tree .notes-folder-button {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .notes-move-actions {
+    flex-wrap: wrap;
+  }
+
+  :root[data-surface="phone"] .notes-move-actions .notes-move-other {
+    inline-size: 100%;
+    margin-inline-end: 0;
+    min-block-size: var(--phone-row-min-height);
+    text-align: start;
+  }
+
+  :root[data-surface="phone"] :is(.notes-properties > summary, .notes-outline > summary, .notes-outline-list button) {
+    min-block-size: var(--phone-row-min-height);
   }
 
   @media (forced-colors: active) {
     .notes-mode-button[aria-pressed="true"] {
       border-color: Highlight;
       color: Highlight;
-    }
-
-    dialog.notes-confirm-dialog[open] {
-      border: 1px solid CanvasText;
     }
   }
 }
@@ -1850,13 +2067,9 @@
   box-shadow: var(--overlay-shadow);
 }
 
-/* The tooltip's look comes from the overlay properties (styles.css).
-   This keeps a phone as it was until the phone look (#1002) replaces it. */
-@media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-  .notes-editor-host .cm-editor .cm-tooltip {
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sheet);
-  }
+:root[data-surface="phone"] .notes-editor-host .cm-editor .cm-tooltip {
+  border-color: var(--border-hairline);
+  box-shadow: none;
 }
 
 .notes-editor-host .cm-editor .cm-tooltip-autocomplete ul {
@@ -1962,4 +2175,18 @@
 
 .cm-note-file-edit {
   font-size: 0.8em;
+}
+
+/* Phone look (#1002): embedded attachment chips and images keep a 1px hairline border and no shadow. */
+:root[data-surface="phone"] .cm-note-attachment:has(> a) {
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  box-shadow: none;
+}
+
+:root[data-surface="phone"] .cm-note-attachment-source img {
+  border: 1px solid var(--border-hairline);
+  box-shadow: none;
 }

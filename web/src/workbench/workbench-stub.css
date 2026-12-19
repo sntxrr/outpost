@@ -57,11 +57,8 @@
     pointer-events: none;
   }
 
-  @media (width < 768px) {
-    .workbench-toggle,
-    .workspace-header-slot:has(.workbench-toggle) {
-      display: none;
-    }
+  :root[data-surface="phone"] :is(.workbench-toggle, .workspace-header-slot:has(.workbench-toggle)) {
+    display: none;
   }
 
   @media (forced-colors: active) {

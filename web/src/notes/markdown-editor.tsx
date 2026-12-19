@@ -32,6 +32,7 @@ import { emojiShortcodeExtension } from '../components/emoji/codemirror-emoji';
 import { IconButton } from '../components/ui/icon-button';
 import { Popover } from '../components/ui/popover';
 import { useDriveUploads } from '../drive/uploads';
+import { useIsPhone } from '../lib/phone';
 import { readRecentItems } from '../shell/recent-items';
 import { searchWorkspaceLinks } from '../tasks/api/links';
 import { canCompleteInMarkdown } from './attachment-actions';
@@ -1537,11 +1538,12 @@ function NoteMarkdownEditor({
     }
   }
 
+  const isPhone = useIsPhone();
   const [infoOpen, setInfoOpen] = useState(false);
   return (
     <div className="notes-document-editing">
       {infoSlot && createPortal(
-        <Popover label="Note info" side="bottom" align="end" open={infoOpen} onOpenChange={setInfoOpen} className="notes-info-popover" testID="note-info"
+        <Popover label="Note info" title={isPhone ? 'Note info' : undefined} side="bottom" align="end" open={infoOpen} onOpenChange={setInfoOpen} className="notes-info-popover" testID="note-info"
           trigger={<IconButton icon={Info} label="Note info" />}>
           <Suspense fallback={<p className="notes-properties" role="status">Loading properties…</p>}>
             <NoteProperties userID={userID} inNotesTree={note.in_note_folder} yaml={yaml} hasFrontmatter={Boolean(frontmatter) || incomplete} incomplete={incomplete}

@@ -304,16 +304,21 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
     }
     expect(desktopStageRadii.size, 'inset, hybrid, and flat pairing stage styles are visually distinct').toBe(3);
 
-    // Verify single phone look on narrow viewport: hairline dividers (no card) identical across all 3 saved Surface styles.
+    // Verify single phone look on narrow viewport: data-surface="phone" and hairline dividers (no card) identical across all 3 saved Surface styles.
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
     for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      await page.evaluate((s) => { document.documentElement.dataset.surface = s; }, surface);
+      await page.evaluate((s) => {
+        localStorage.setItem('outpost.appearance', JSON.stringify({ theme: 'graphite', mode: 'light', surface: s }));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'outpost.appearance' }));
+      }, surface);
+      await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
       await expect(qrSvg).toBeVisible();
       const stageStyle = await dialog.locator('.mobile-pairing-stage').evaluate((el) => {
         const cs = getComputedStyle(el);
         return { radius: cs.borderRadius, bg: cs.backgroundColor, borderLeft: cs.borderLeftWidth };
       });
-      expect(stageStyle, `phone look ignores data-surface=${surface}`).toEqual({
+      expect(stageStyle, `phone look ignores saved surface=${surface}`).toEqual({
         radius: '0px',
         bg: 'rgba(0, 0, 0, 0)',
         borderLeft: '0px',
@@ -321,6 +326,7 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
     }
     await page.setViewportSize({ width: 1280, height: 860 });
+    await expect(page.locator('html')).not.toHaveAttribute('data-surface', 'phone');
 
     // 2. Regenerate replaces the QR code and invalidates the previous unused code server-side.
     const secondPairingPromise = page.waitForResponse(

@@ -1269,6 +1269,14 @@ test.describe('on a phone', () => {
     const height = (await column.boundingBox())!.height;
     await page.locator('.calendar-time-scroll').evaluate((element, top) => { element.scrollTop = top; }, (minutes - 60) * height / 1440);
     await expect.poll(async () => (await column.boundingBox())!.y + minutes * height / 1440).toBeLessThan(600);
+    // Wait for any scroll-driven phone header transition to finish before measuring column y.
+    await page.evaluate(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      const header = document.querySelector<HTMLElement>('.workspace-header');
+      if (header) {
+        await Promise.all(header.getAnimations().map((animation) => animation.finished.catch(() => {})));
+      }
+    });
     const box = (await column.boundingBox())!;
     return { x: box.x + box.width / 2, y: box.y + minutes * box.height / 1440 + 4 };
   }
@@ -1476,6 +1484,304 @@ test.describe('on a phone', () => {
     await back.move(200);
     await back.up();
     await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-01-05');
+  });
+
+  test('flattens Calendar containers on upright and landscape phones', async ({ page, context, origin }) => {
+    await seedStandups(context, origin);
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.goto('/calendar?view=agenda&date=2027-01-04');
+    await expect(page.locator('.calendar-agenda .calendar-event').first()).toBeVisible();
+
+    // Upright phone: data-surface="phone", 16px side gutter, no card shadow/margin/radius, >=44px rows.
+    const workspaceMetrics = await page.evaluate(() => {
+      const ws = document.querySelector<HTMLElement>('.calendar-workspace');
+      const row = document.querySelector<HTMLElement>('.agenda-events li');
+      const wsStyle = ws ? getComputedStyle(ws) : null;
+      return {
+        surface: document.documentElement.dataset.surface,
+        boxShadow: wsStyle?.boxShadow,
+        borderRadius: wsStyle?.borderRadius,
+        marginLeft: wsStyle?.marginLeft,
+        marginRight: wsStyle?.marginRight,
+        paddingLeft: wsStyle?.paddingLeft,
+        paddingRight: wsStyle?.paddingRight,
+        rowHeight: row?.getBoundingClientRect().height ?? 0,
+      };
+    });
+    expect(workspaceMetrics.surface).toBe('phone');
+    expect(workspaceMetrics.boxShadow).toBe('none');
+    expect(workspaceMetrics.borderRadius).toBe('0px');
+    expect(workspaceMetrics.marginLeft).toBe('0px');
+    expect(workspaceMetrics.marginRight).toBe('0px');
+    expect(workspaceMetrics.paddingLeft).toBe('16px');
+    expect(workspaceMetrics.paddingRight).toBe('16px');
+    expect(workspaceMetrics.rowHeight).toBeGreaterThanOrEqual(44);
+
+    // Landscape touch phone (844x390): stays on data-surface="phone" with flat layout and zero overflow.
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto('/calendar?view=month&date=2027-01-05');
+    await expect(page.locator('.calendar-month-grid')).toBeVisible();
+    const landscapeMetrics = await page.evaluate(() => {
+      const monthGrid = document.querySelector<HTMLElement>('.calendar-month-grid');
+      const ws = document.querySelector<HTMLElement>('.calendar-workspace');
+      return {
+        surface: document.documentElement.dataset.surface,
+        scrollWidth: document.documentElement.scrollWidth,
+        monthRadius: monthGrid ? getComputedStyle(monthGrid).borderRadius : '',
+        wsShadow: ws ? getComputedStyle(ws).boxShadow : '',
+      };
+    });
+    expect(landscapeMetrics.surface).toBe('phone');
+    expect(landscapeMetrics.scrollWidth).toBeLessThanOrEqual(844);
+    expect(landscapeMetrics.monthRadius).toBe('0px');
+    expect(landscapeMetrics.wsShadow).toBe('none');
+    await expect(page.getByRole('button', { name: 'View: Month', exact: true })).toBeVisible();
+  });
+
+  test('protects typed quick-create sheet from outside tap and auto-saves More options on Back', async ({ page, context, origin }) => {
+    await seedStandups(context, origin);
+    await page.setViewportSize({ width: 390, height: 800 });
+
+    // Start on /mail first so we can prove no stale overlay history entry remains after Back closes Calendar overlays.
+    await page.goto('/mail');
+    await expect(page).toHaveURL(/\/mail/);
+    await page.goto('/calendar?view=agenda&date=2027-01-04');
+    await expect(page.locator('.calendar-agenda .calendar-event').first()).toBeVisible();
+
+    let createRequests = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().endsWith('/api/v1/calendar/events')) {
+        createRequests += 1;
+      }
+    });
+
+    await page.getByRole('button', { name: 'New event', exact: true }).click();
+    const quick = page.getByTestId('calendar-quick-create');
+    await expect(quick).toBeVisible();
+    await expect(quick).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(page.getByTestId('calendar-quick-create-handle')).toBeVisible();
+    const quickBox = (await quick.boundingBox())!;
+    expect(Math.round(quickBox.x)).toBe(0);
+    expect(Math.round(quickBox.width)).toBe(390);
+    expect(Math.round(quickBox.y + quickBox.height)).toBe(800);
+
+    // Clean outside tap closes the sheet.
+    await page.mouse.click(195, Math.max(20, Math.floor(quickBox.y / 2)));
+    await expect(quick).toHaveCount(0);
+
+    // Re-open, type a title, and tap outside on the dimmed backdrop -> dirty guard keeps it open.
+    await page.getByRole('button', { name: 'New event', exact: true }).click();
+    await expect(quick).toBeVisible();
+    await quick.getByLabel('Event title').fill('Unsaved dentist');
+    const dirtyQuickBox = (await quick.boundingBox())!;
+    await page.mouse.click(195, Math.max(20, Math.floor(dirtyQuickBox.y / 2)));
+    await expect(quick).toBeVisible();
+    await expect(quick.getByLabel('Event title')).toHaveValue('Unsaved dentist');
+
+    // Explicit Cancel closes cleanly without saving.
+    await quick.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(quick).toHaveCount(0);
+    expect(createRequests).toBe(0);
+
+    // Re-open, type into it, and press browser Back -> closes without leaving /calendar or saving.
+    await page.getByRole('button', { name: 'New event', exact: true }).click();
+    await expect(quick).toBeVisible();
+    await quick.getByLabel('Event title').fill('Discard via back');
+    await page.goBack();
+    await expect(quick).toHaveCount(0);
+    await expect(page).toHaveURL(/\/calendar/);
+    expect(createRequests).toBe(0);
+
+    // Re-open, type a title, expand "More options", and press Back -> auto-saves the user-typed event.
+    await page.getByRole('button', { name: 'New event', exact: true }).click();
+    await expect(quick).toBeVisible();
+    await quick.getByLabel('Event title').fill('Dentist checkup');
+    await quick.getByRole('button', { name: 'More options', exact: true }).click();
+    const fullCreate = page.getByRole('dialog', { name: 'Event options' });
+    await expect(fullCreate).toBeVisible();
+    await expect(fullCreate).toHaveAttribute('data-phone-form', 'page');
+
+    const [createRes] = await Promise.all([
+      page.waitForResponse((res) => res.request().method() === 'POST' && res.url().endsWith('/api/v1/calendar/events')),
+      fullCreate.getByTestId('calendar-event-back').click(),
+    ]);
+    expect(createRes.ok()).toBe(true);
+    await expect(fullCreate).toHaveCount(0);
+    expect(createRequests).toBe(1);
+    await expect(page.locator('.calendar-agenda .calendar-event', { hasText: 'Dentist checkup' }).first()).toBeVisible();
+
+    // Confirm zero stale overlay history entries: one Back press now returns to /mail.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/mail/);
+  });
+
+  test('auto-saves and validates the full-screen phone event editor on browser Back, top-bar Back, and Escape cancel', async ({ page, context, origin }) => {
+    await seedStandups(context, origin);
+    await page.setViewportSize({ width: 390, height: 800 });
+
+    await page.goto('/mail');
+    await expect(page).toHaveURL(/\/mail/);
+    await page.goto('/calendar?view=agenda&date=2027-01-04');
+    await expect(page.locator('.calendar-agenda .calendar-event').first()).toBeVisible();
+
+    let patchRequests = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'PATCH' && req.url().includes('/api/v1/calendar/events/')) {
+        patchRequests += 1;
+      }
+    });
+    const waitForPatchResponse = () =>
+      page.waitForResponse((res) => res.request().method() === 'PATCH' && res.url().includes('/api/v1/calendar/events/'));
+
+    const openFullEditorForStandup = async (titlePattern: string) => {
+      await page.locator('.calendar-agenda .calendar-event', { hasText: titlePattern }).first().click();
+      const detailsSheet = page.getByTestId('calendar-event-popover');
+      await expect(detailsSheet).toBeVisible();
+      await detailsSheet.getByRole('button', { name: 'Edit event', exact: true }).click();
+      await expect(detailsSheet.getByRole('button', { name: 'More options', exact: true })).toBeVisible();
+      await detailsSheet.getByRole('button', { name: 'More options', exact: true }).click();
+      const editor = page.getByRole('dialog', { name: 'Edit event' });
+      await expect(editor).toBeVisible();
+      return editor;
+    };
+
+    // 1) Full-screen geometry and top bar, phone<->desktop resize stays visible without firing Back, then clean browser Back skips PATCH.
+    const cleanEditor = await openFullEditorForStandup('Team standup');
+    await expect(cleanEditor).toHaveAttribute('data-phone-form', 'page');
+    await expect(cleanEditor.getByTestId('calendar-event-back')).toBeVisible();
+    await expect(cleanEditor.getByTestId('calendar-event-save')).toBeVisible();
+    const editorBox = (await cleanEditor.boundingBox())!;
+    expect(Math.round(editorBox.x)).toBe(0);
+    expect(Math.round(editorBox.y)).toBe(0);
+    expect(Math.round(editorBox.width)).toBe(390);
+    expect(Math.round(editorBox.height)).toBe(800);
+
+    await page.setViewportSize({ width: 1280, height: 850 });
+    await expect(cleanEditor).toBeVisible();
+    await expect(cleanEditor).not.toHaveAttribute('data-phone-form', 'page');
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(cleanEditor).toBeVisible();
+    await expect(cleanEditor).toHaveAttribute('data-phone-form', 'page');
+    expect(patchRequests).toBe(0);
+
+    await page.goBack();
+    await expect(cleanEditor).toHaveCount(0);
+    await expect(page).toHaveURL(/\/calendar/);
+    expect(patchRequests).toBe(0);
+
+    // 2) Clear required title -> browser Back keeps editor open with validation feedback and re-arms Back; valid title auto-saves on next Back.
+    const editPage = await openFullEditorForStandup('Team standup');
+    await editPage.getByLabel('Event title').fill('');
+    await page.goBack();
+    await expect(editPage).toBeVisible();
+    await expect(editPage.getByTestId('calendar-event-title-error')).toHaveText('Enter an event title.');
+    await expect(editPage.getByLabel('Event title')).toBeFocused();
+    expect(patchRequests).toBe(0);
+
+    await editPage.getByLabel('Event title').fill('Morning standup');
+    const [browserBackPatch] = await Promise.all([waitForPatchResponse(), page.goBack()]);
+    expect(browserBackPatch.ok()).toBe(true);
+    await expect(editPage).toHaveCount(0);
+    await expect(page).toHaveURL(/\/calendar/);
+    expect(patchRequests).toBe(1);
+    await expect(page.locator('.calendar-agenda .calendar-event', { hasText: 'Morning standup' }).first()).toBeVisible();
+
+    // 3) Top-bar Back arrow with invalid End before Start stays open with timing error, and auto-saves once fixed.
+    const timingEditor = await openFullEditorForStandup('Morning standup');
+    const endTime = timingEditor.getByTestId('calendar-event-end-time');
+    await endTime.click();
+    await endTime.fill('8:30 AM');
+    await endTime.press('Enter');
+    await timingEditor.getByTestId('calendar-event-back').click();
+    await expect(timingEditor).toBeVisible();
+    await expect(timingEditor.getByTestId('calendar-event-timing-error')).toHaveText('End must be after start.');
+    expect(patchRequests).toBe(1);
+
+    await endTime.click();
+    await endTime.fill('9:30 AM');
+    await endTime.press('Enter');
+    const [topBarBackPatch] = await Promise.all([
+      waitForPatchResponse(),
+      timingEditor.getByTestId('calendar-event-back').click(),
+    ]);
+    expect(topBarBackPatch.ok()).toBe(true);
+    await expect(timingEditor).toHaveCount(0);
+    expect(patchRequests).toBe(2);
+
+    // 4) Native dialog cancel path (Escape / Android Back): invalid draft stays open even on repeated Escape, valid draft auto-saves.
+    const cancelEditor = await openFullEditorForStandup('Morning standup');
+    await cancelEditor.getByLabel('Event title').fill('');
+    await page.keyboard.press('Escape');
+    await expect(cancelEditor).toBeVisible();
+    await expect(cancelEditor.getByTestId('calendar-event-title-error')).toHaveText('Enter an event title.');
+    await page.keyboard.press('Escape');
+    await expect(cancelEditor).toBeVisible();
+    expect(patchRequests).toBe(2);
+
+    await cancelEditor.getByLabel('Event title').fill('Evening standup');
+    const [escapePatch] = await Promise.all([waitForPatchResponse(), page.keyboard.press('Escape')]);
+    expect(escapePatch.ok()).toBe(true);
+    await expect(cancelEditor).toHaveCount(0);
+    expect(patchRequests).toBe(3);
+    await expect(page.locator('.calendar-agenda .calendar-event', { hasText: 'Evening standup' }).first()).toBeVisible();
+
+    // Confirm zero stale overlay history entries: one Back press now returns to /mail.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/mail/);
+  });
+
+  test('handles Back history and dirty guard on phone confirmation and Import sheets', async ({ page, context, origin }) => {
+    await seedStandups(context, origin);
+    await page.setViewportSize({ width: 390, height: 800 });
+
+    await page.goto('/calendar?view=agenda&date=2027-01-04');
+    await expect(page.locator('.calendar-agenda .calendar-event').first()).toBeVisible();
+
+    // 1) Confirmation sheet (Duplicate event): renders as a phone bottom sheet with grab handle and closes on browser Back.
+    await page.locator('.calendar-agenda .calendar-event', { hasText: 'Team standup' }).first().click();
+    const detailsSheet = page.getByTestId('calendar-event-popover');
+    await expect(detailsSheet).toBeVisible();
+    await detailsSheet.getByRole('button', { name: 'More event actions', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Duplicate event', exact: true }).click();
+    const duplicateSheet = page.getByRole('dialog', { name: 'Duplicate event' });
+    await expect(duplicateSheet).toBeVisible();
+    await expect(duplicateSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(duplicateSheet.getByTestId('calendar-event-sheet-handle')).toBeVisible();
+
+    await page.goBack();
+    await expect(duplicateSheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/calendar/);
+
+    // 2) Import calendar events sheet on /settings/calendar: clean Back closes it, typed input blocks outside tap, Back still closes cleanly.
+    await page.goto('/settings/calendar');
+    const importTrigger = page.getByRole('button', { name: 'Import events', exact: true });
+    await expect(importTrigger).toBeVisible();
+    await importTrigger.click();
+    const importSheet = page.getByRole('dialog', { name: 'Import calendar events' });
+    await expect(importSheet).toBeVisible();
+    await expect(importSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(importSheet.getByTestId('calendar-import-dialog-handle')).toBeVisible();
+
+    await page.goBack();
+    await expect(importSheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/settings\/calendar/);
+
+    await importTrigger.click();
+    await expect(importSheet).toBeVisible();
+    await importSheet.getByLabel('Destination calendar').selectOption('new');
+    await importSheet.getByLabel('New calendar name').fill('Imported Trips');
+    const importBox = (await importSheet.boundingBox())!;
+    await page.mouse.click(195, Math.max(20, Math.floor(importBox.y / 2)));
+    await expect(importSheet).toBeVisible();
+    await expect(importSheet.getByLabel('New calendar name')).toHaveValue('Imported Trips');
+
+    await page.goBack();
+    await expect(importSheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/settings\/calendar/);
+
+    // Zero stale overlay history entries: one Back press returns to /calendar.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/calendar/);
   });
 });
 

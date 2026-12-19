@@ -45,6 +45,7 @@ export interface TaskDialogBodyProps {
   flushRef: MutableRefObject<() => void>;
   stepFocusRef: MutableRefObject<'prev' | 'next' | null>;
   onNavigateTask: (nextRef: string) => void;
+  onBack: () => void;
   onClose: (overrideTask?: Task | null) => void;
   onToggleDone: (task: Task, nextDone: boolean) => void;
   slots?: TaskDialogSlots;
@@ -66,6 +67,7 @@ export function TaskDialogBody({
   flushRef,
   stepFocusRef,
   onNavigateTask,
+  onBack,
   onClose,
   onToggleDone,
   slots,
@@ -165,6 +167,7 @@ export function TaskDialogBody({
         dialogActionExtensions={actions.dialogActionExtensions}
         onSettleTitleAndFlush={autosave.settleTitleAndFlush}
         onNavigateTask={onNavigateTask}
+        onBack={onBack}
         onClose={() => onClose()}
         onToggleCurrentDone={actions.handleToggleCurrentDone}
         onColumnChange={actions.handleColumnChange}

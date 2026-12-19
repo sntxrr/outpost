@@ -8,13 +8,14 @@
  *   in stable Navigation Rail order.
  * - Outside a Pillar (User Settings, Admin): single + New menu button listing
  *   all five Pillars' primary create actions.
- * - On phones (< 768px): text label hides so the button collapses to +.
+ * - On phones: text label hides so the button collapses to +, and the menu
+ *   opens as a full-width bottom sheet via the shared `Menu` primitive.
  */
-import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { ChevronDown, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Tip } from '../components/ui/icon-button';
 import { KeyChips } from '../components/ui/key-chips';
+import { Menu, MenuItem, MenuSeparator, MenuTrigger } from '../components/ui/menu';
 import { shortcutBinding } from '../shortcuts/registry';
 import { shellNavigationProps } from './chrome';
 import {
@@ -77,12 +78,17 @@ export function HeaderNew({ path, shortcuts }: HeaderSlotProps) {
     return primaryState?.hint ? `${base} (${primaryState.hint})` : base;
   }, [primary, primaryState?.hint]);
 
+  const menuPopupProps = useMemo(
+    () => ({ ...shellNavigationProps, 'data-testid': 'header-new-menu', 'data-header-new-menu': '' }),
+    [],
+  );
+
   const renderMenuItem = (action: CreateActionDefinition, showCreateShortcut: boolean) => {
     const Icon = createActionIcons[action.id];
     const itemState = availability[action.id];
     const hintID = itemState?.hint ? `header-new-hint-${action.id}` : undefined;
     return (
-      <BaseMenu.Item
+      <MenuItem
         key={action.id}
         className="menu-item header-new-menu-item"
         data-testid={`header-new-item-${action.id}`}
@@ -103,47 +109,48 @@ export function HeaderNew({ path, shortcuts }: HeaderSlotProps) {
             <KeyChips binding={createShortcut} />
           </span>
         )}
-      </BaseMenu.Item>
+      </MenuItem>
     );
   };
 
-  const menuPopup = (
-    <BaseMenu.Portal>
-      <BaseMenu.Positioner side="bottom" align="end" sideOffset={6} className="menu-positioner">
-        <BaseMenu.Popup
-          className="menu-popup header-new-menu"
-          aria-label="Create new"
-          data-testid="header-new-menu"
-          {...shellNavigationProps}
-          finalFocus={finalFocus}
-        >
-          {sections.active.map((action, index) => renderMenuItem(action, index === 0))}
-          {sections.active.length > 0 && sections.other.length > 0 && (
-            <BaseMenu.Separator className="menu-separator" data-testid="header-new-separator" />
-          )}
-          {sections.other.map((action) => renderMenuItem(action, false))}
-        </BaseMenu.Popup>
-      </BaseMenu.Positioner>
-    </BaseMenu.Portal>
+  const menuContent = (
+    <>
+      {sections.active.map((action, index) => renderMenuItem(action, index === 0))}
+      {sections.active.length > 0 && sections.other.length > 0 && (
+        <MenuSeparator className="menu-separator" data-testid="header-new-separator" />
+      )}
+      {sections.other.map((action) => renderMenuItem(action, false))}
+    </>
   );
 
   if (!primary) {
     return (
-      <BaseMenu.Root open={menuOpen} onOpenChange={setMenuOpen}>
-        <Tip side="bottom" label="Create menu" shortcut={menuShortcut} disabled={menuOpen}>
-          <BaseMenu.Trigger
-            className="header-new-single"
-            aria-label="New"
-            data-testid="header-new-chevron"
-            data-shell-create-trigger="menu"
-          >
-            <Plus size={15} strokeWidth={1.75} aria-hidden="true" />
-            <span className="header-new-label">New</span>
-            <ChevronDown size={14} strokeWidth={1.75} className="header-new-chevron-icon" aria-hidden="true" />
-          </BaseMenu.Trigger>
-        </Tip>
-        {menuPopup}
-      </BaseMenu.Root>
+      <Menu
+        open={menuOpen}
+        onOpenChange={setMenuOpen}
+        side="bottom"
+        align="end"
+        sideOffset={6}
+        label="Create new"
+        finalFocus={finalFocus}
+        popupProps={menuPopupProps}
+        trigger={
+          <Tip side="bottom" label="Create menu" shortcut={menuShortcut} disabled={menuOpen}>
+            <MenuTrigger
+              className="header-new-single"
+              aria-label="New"
+              data-testid="header-new-chevron"
+              data-shell-create-trigger="menu"
+            >
+              <Plus size={15} strokeWidth={1.75} aria-hidden="true" />
+              <span className="header-new-label">New</span>
+              <ChevronDown size={14} strokeWidth={1.75} className="header-new-chevron-icon" aria-hidden="true" />
+            </MenuTrigger>
+          </Tip>
+        }
+      >
+        {menuContent}
+      </Menu>
     );
   }
 
@@ -165,19 +172,30 @@ export function HeaderNew({ path, shortcuts }: HeaderSlotProps) {
           <span className="header-new-label">{primaryLabel}</span>
         </button>
       </Tip>
-      <BaseMenu.Root open={menuOpen} onOpenChange={setMenuOpen}>
-        <Tip side="bottom" label="Create menu" shortcut={menuShortcut} disabled={menuOpen}>
-          <BaseMenu.Trigger
-            className="header-new-chevron"
-            aria-label="New"
-            data-testid="header-new-chevron"
-            data-shell-create-trigger="menu"
-          >
-            <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-          </BaseMenu.Trigger>
-        </Tip>
-        {menuPopup}
-      </BaseMenu.Root>
+      <Menu
+        open={menuOpen}
+        onOpenChange={setMenuOpen}
+        side="bottom"
+        align="end"
+        sideOffset={6}
+        label="Create new"
+        finalFocus={finalFocus}
+        popupProps={menuPopupProps}
+        trigger={
+          <Tip side="bottom" label="Create menu" shortcut={menuShortcut} disabled={menuOpen}>
+            <MenuTrigger
+              className="header-new-chevron"
+              aria-label="New"
+              data-testid="header-new-chevron"
+              data-shell-create-trigger="menu"
+            >
+              <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+            </MenuTrigger>
+          </Tip>
+        }
+      >
+        {menuContent}
+      </Menu>
     </div>
   );
 }

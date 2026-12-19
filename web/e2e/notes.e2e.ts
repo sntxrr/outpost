@@ -1402,7 +1402,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(overwrite).toBeEnabled();
     await page.unroute(noteEndpoint, editBeforeSave);
     await overwrite.click();
-    const confirmation = page.getByRole('dialog', { name: 'Overwrite the version in storage?' });
+    const confirmation = page.getByRole('alertdialog', { name: 'Overwrite the version in storage?' });
     await expect(confirmation.getByRole('button', { name: 'Cancel' })).toBeFocused();
     await writeFile(disk, 'third version\n');
     const staleOverwrite = page.waitForResponse((response) => response.url().endsWith('/notes/' + note.id) &&
@@ -2537,5 +2537,296 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(restoreAlpha).toBeVisible();
     await expect(page.getByRole('alertdialog')).toHaveCount(0);
     await expect(toast).toHaveCount(0);
+  });
+
+  test('phone look renders flat edge-to-edge folders, list, and editor, preserves Compact/Comfortable density, and keeps embedded objects hairline-bordered without shadows', async ({ browser, context, origin, dataDir }) => {
+    const field = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes', 'Field');
+    await mkdir(field, { recursive: true });
+    await writeFile(join(field, 'packing-list.txt'), 'Tent, sleeping bag, stove.\n');
+    await writeFile(
+      join(field, 'Trail Guide.md'),
+      [
+        '# Trail Guide',
+        '',
+        'A long enough preview paragraph covering trailhead logistics, water filters, ridge camp timing, and summit route checkpoints.',
+        '',
+        'Checklist: [packing-list.txt](packing-list.txt) and [Trail prep](outpost-item://task/T-01).',
+        '',
+      ].join('\n'),
+    );
+    await writeFile(join(field, 'Gear Notes.md'), '# Gear Notes\n\nStove fuel and headlamp batteries.\n');
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+
+    const phoneContext = await newTestContext(browser, {
+      baseURL: origin,
+      serviceWorkers: 'block',
+      viewport: { width: 390, height: 800 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      await post(phoneContext, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+      const phonePage = await phoneContext.newPage();
+      await phonePage.goto('/notes');
+      await expect.poll(() => phonePage.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+      // 1. Folders screen runs edge to edge with 16px side gutter, >= 44px rows, hairline dividers, and no overflow.
+      await phonePage.getByRole('button', { name: 'Folders', exact: true }).click();
+      const foldersNav = phonePage.getByRole('navigation', { name: 'Note Folders' });
+      const allNotesRow = foldersNav.locator('.notes-tree-row', { hasText: 'All notes' }).first();
+      await expect(allNotesRow).toBeVisible();
+      const folderMetrics = await allNotesRow.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return {
+          left: Math.round(rect.left),
+          width: Math.round(rect.width),
+          height: rect.height,
+          paddingLeft: cs.paddingLeft,
+          paddingRight: cs.paddingRight,
+          borderRadius: cs.borderTopLeftRadius,
+          borderBottomWidth: cs.borderBottomWidth,
+          boxShadow: cs.boxShadow,
+        };
+      });
+      expect(folderMetrics.left).toBe(0);
+      expect(folderMetrics.width).toBe(390);
+      expect(folderMetrics.height).toBeGreaterThanOrEqual(44);
+      expect(folderMetrics.paddingLeft).toBe('16px');
+      expect(folderMetrics.paddingRight).toBe('16px');
+      expect(folderMetrics.borderRadius).toBe('0px');
+      expect(folderMetrics.borderBottomWidth).toBe('1px');
+      expect(folderMetrics.boxShadow).toBe('none');
+      // Nested folders also span full width (edge-to-edge hairlines) with inner indentation.
+      const fieldRow = foldersNav.locator('.notes-tree-row', { hasText: 'Field' }).first();
+      const nestedMetrics = await fieldRow.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return { left: Math.round(rect.left), width: Math.round(rect.width), height: rect.height };
+      });
+      expect(nestedMetrics.left).toBe(0);
+      expect(nestedMetrics.width).toBe(390);
+      expect(nestedMetrics.height).toBeGreaterThanOrEqual(44);
+      expect(await phonePage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+      // 2. Note list runs edge to edge in Compact density and preserves Comfortable density via the bottom-sheet View options menu.
+      await foldersNav.getByRole('button', { name: 'Field', exact: true }).click();
+      const list = phonePage.getByTestId('notes-list');
+      await expect(list).toHaveAttribute('data-layout', 'compact');
+      const trailRow = list.locator('.notes-list-row', { hasText: 'Trail Guide' });
+      const trailLink = trailRow.locator('.notes-list-link');
+      await expect(trailLink).toBeVisible();
+
+      const compactMetrics = await trailRow.evaluate((row) => {
+        const link = row.querySelector('.notes-list-link')!;
+        const rowCS = getComputedStyle(row);
+        const linkCS = getComputedStyle(link);
+        const rect = row.getBoundingClientRect();
+        return {
+          left: Math.round(rect.left),
+          width: Math.round(rect.width),
+          height: rect.height,
+          rowRadius: rowCS.borderTopLeftRadius,
+          rowShadow: rowCS.boxShadow,
+          rowBorderBottom: rowCS.borderBottomWidth,
+          linkPaddingLeft: linkCS.paddingLeft,
+          linkPaddingRight: linkCS.paddingRight,
+          linkRadius: linkCS.borderTopLeftRadius,
+        };
+      });
+      expect(compactMetrics.left).toBe(0);
+      expect(compactMetrics.width).toBe(390);
+      expect(compactMetrics.height).toBeGreaterThanOrEqual(44);
+      expect(compactMetrics.rowRadius).toBe('0px');
+      expect(compactMetrics.rowShadow).toBe('none');
+      expect(compactMetrics.rowBorderBottom).toBe('1px');
+      expect(compactMetrics.linkPaddingLeft).toBe('16px');
+      expect(compactMetrics.linkPaddingRight).toBe('16px');
+      expect(compactMetrics.linkRadius).toBe('0px');
+
+      await phonePage.getByTestId('notes-view-menu').click();
+      const viewMenu = phonePage.getByRole('menu', { name: 'View options' });
+      await expect(viewMenu).toBeVisible();
+      await expect(viewMenu).toHaveAttribute('data-phone-form', 'sheet');
+      await expect(viewMenu.locator('.phone-sheet-handle')).toBeVisible();
+      await expect.poll(async () => {
+        const box = await viewMenu.boundingBox();
+        return box ? { x: Math.round(box.x), width: Math.round(box.width), bottom: Math.round(box.y + box.height) } : null;
+      }).toEqual({ x: 0, width: 390, bottom: 800 });
+
+      await viewMenu.getByRole('menuitemradio', { name: 'Comfortable' }).click();
+      await expect(list).toHaveAttribute('data-layout', 'comfortable');
+      await expect.poll(async () => (await trailRow.boundingBox())!.height).toBeGreaterThan(compactMetrics.height);
+
+      // Density preference persists across reload on phone.
+      await phonePage.reload();
+      await expect(phonePage.getByTestId('notes-list')).toHaveAttribute('data-layout', 'comfortable');
+      expect(await phonePage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+      // 3. Editor pane runs edge to edge with 16px side gutter, and embedded objects keep a 1px hairline border with no shadow.
+      await phonePage.getByTestId('notes-list').getByRole('link', { name: /^Trail Guide/ }).click();
+      const editorPane = phonePage.getByTestId('note-editor-pane');
+      await expect(editorPane).toBeVisible();
+      await expect(editorPane.locator('.cm-styled-item-link-trigger')).toBeVisible();
+      await expect(editorPane.locator('.cm-note-attachment a', { hasText: 'packing-list.txt' })).toBeVisible();
+
+      const editorMetrics = await editorPane.evaluate((pane) => {
+        const paneCS = getComputedStyle(pane);
+        const rect = pane.getBoundingClientRect();
+        const col = pane.querySelector('.notes-editor-column')!;
+        const colCS = getComputedStyle(col);
+        return {
+          left: Math.round(rect.left),
+          width: Math.round(rect.width),
+          marginLeft: paneCS.marginLeft,
+          borderRadius: paneCS.borderTopLeftRadius,
+          boxShadow: paneCS.boxShadow,
+          colPaddingLeft: colCS.paddingLeft,
+          colPaddingRight: colCS.paddingRight,
+        };
+      });
+      expect(editorMetrics.left).toBe(0);
+      expect(editorMetrics.width).toBe(390);
+      expect(editorMetrics.marginLeft).toBe('0px');
+      expect(editorMetrics.borderRadius).toBe('0px');
+      expect(editorMetrics.boxShadow).toBe('none');
+      expect(editorMetrics.colPaddingLeft).toBe('16px');
+      expect(editorMetrics.colPaddingRight).toBe('16px');
+
+      for (const selector of ['.cm-note-attachment', '.cm-styled-item-link-trigger']) {
+        const chipStyles = await editorPane.locator(selector).first().evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return { borderTopWidth: cs.borderTopWidth, boxShadow: cs.boxShadow };
+        });
+        expect(chipStyles.borderTopWidth).toBe('1px');
+        expect(chipStyles.boxShadow).toBe('none');
+      }
+      expect(await phonePage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    } finally {
+      await phoneContext.close();
+    }
+  });
+
+  test('on a phone, Notes menus and Move picker open as bottom sheets and close cleanly on Back without interfering with editor dirty blockers', async ({ browser, context, origin, dataDir }) => {
+    const notesRoot = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+    await mkdir(join(notesRoot, 'Alpha'), { recursive: true });
+    await mkdir(join(notesRoot, 'Beta'), { recursive: true });
+    await writeFile(join(notesRoot, 'Alpha', 'Field Notes.md'), '# Field Notes\n\nInitial body.\n');
+    await writeFile(join(notesRoot, 'Beta', 'Archive.md'), '# Archive\n');
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+
+    const phoneContext = await newTestContext(browser, {
+      baseURL: origin,
+      serviceWorkers: 'block',
+      viewport: { width: 390, height: 800 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      await post(phoneContext, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+      const phonePage = await phoneContext.newPage();
+
+      async function expectBottomSheet(locator: ReturnType<typeof phonePage.locator>) {
+        await expect(locator).toBeVisible();
+        await expect(locator).toHaveAttribute('data-phone-form', 'sheet');
+        await expect.poll(async () => {
+          const box = await locator.boundingBox();
+          return box ? { x: Math.round(box.x), width: Math.round(box.width), bottom: Math.round(box.y + box.height) } : null;
+        }).toEqual({ x: 0, width: 390, bottom: 800 });
+      }
+
+      await phonePage.goto('/notes?in=all');
+      await expect.poll(() => phonePage.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+      // List row ⋯ menu opens as a bottom sheet and Back closes only the menu.
+      const list = phonePage.getByRole('navigation', { name: 'Notes list' });
+      await list.getByRole('button', { name: 'Actions for Field Notes', exact: true }).click();
+      const rowMenu = phonePage.getByRole('menu', { name: 'Actions for Field Notes' });
+      await expectBottomSheet(rowMenu);
+      await expect(rowMenu.locator('.phone-sheet-handle')).toBeVisible();
+      await phonePage.goBack();
+      await expect(rowMenu).toHaveCount(0);
+      await expect(list).toBeVisible();
+
+      // Open the note and simulate a failing save so the editor's useBlocker dirty guard is armed.
+      await list.getByRole('link', { name: /^Field Notes/ }).click();
+      const editorPane = phonePage.getByTestId('note-editor-pane');
+      const editor = editorPane.locator('.cm-content');
+      await expect(editor).toContainText('Initial body.');
+      const noteURL = phonePage.url();
+
+      let failSave = true;
+      await phonePage.route('**/api/v1/notes/*', async (route) => {
+        if (failSave && route.request().method() === 'PUT') {
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/problem+json',
+            body: JSON.stringify({ title: 'Storage unavailable', detail: 'Disk temporarily unavailable.' }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await editor.click();
+      await phonePage.keyboard.press('ControlOrMeta+End');
+      await phonePage.keyboard.insertText('\nUnsaved phone note edit.');
+      await expect(editorPane.getByRole('button', { name: 'Retry save' })).toBeVisible();
+
+      // 1. Editor ⋯ menu opens as a bottom sheet; Back closes ONLY the menu without triggering leave-unsaved-dialog.
+      await editorPane.getByRole('button', { name: 'Actions for Field Notes', exact: true }).click();
+      const editorMenu = phonePage.getByRole('menu', { name: 'Actions for Field Notes' });
+      await expectBottomSheet(editorMenu);
+      await expect(editorMenu.locator('.phone-sheet-handle')).toBeVisible();
+      await phonePage.goBack();
+      await expect(editorMenu).toHaveCount(0);
+      await expect(phonePage.getByTestId('leave-unsaved-dialog')).toHaveCount(0);
+      expect(phonePage.url()).toBe(noteURL);
+      await expect(editor).toContainText('Unsaved phone note edit.');
+
+      // 2. Move picker opened from editor ⋯ menu renders as a bottom sheet; Back closes ONLY Move without triggering leave-unsaved-dialog.
+      await editorPane.getByRole('button', { name: 'Actions for Field Notes', exact: true }).click();
+      await phonePage.getByRole('menu', { name: 'Actions for Field Notes' }).getByRole('menuitem', { name: 'Move…' }).click();
+      const moveSheet = phonePage.getByTestId('note-move-dialog');
+      await expectBottomSheet(moveSheet);
+      await expect(moveSheet.getByTestId('note-move-dialog-handle')).toBeVisible();
+      await phonePage.goBack();
+      await expect(moveSheet).toHaveCount(0);
+      await expect(phonePage.getByTestId('leave-unsaved-dialog')).toHaveCount(0);
+      expect(phonePage.url()).toBe(noteURL);
+      await expect(editor).toContainText('Unsaved phone note edit.');
+
+      // 3. Note info popover renders as a bottom sheet; Back closes ONLY Note info without triggering leave-unsaved-dialog.
+      await editorPane.getByRole('button', { name: 'Note info' }).click();
+      const infoSheet = phonePage.getByTestId('note-info');
+      await expectBottomSheet(infoSheet);
+      await expect(infoSheet.getByTestId('note-info-handle')).toBeVisible();
+      await phonePage.goBack();
+      await expect(infoSheet).toHaveCount(0);
+      await expect(phonePage.getByTestId('leave-unsaved-dialog')).toHaveCount(0);
+      expect(phonePage.url()).toBe(noteURL);
+      await expect(editor).toContainText('Unsaved phone note edit.');
+
+      // 4. Next Back attempts to leave the dirty note -> useBlocker fires and shows leave-unsaved-dialog as a bottom sheet.
+      await phonePage.goBack();
+      const leaveDialog = phonePage.getByTestId('leave-unsaved-dialog');
+      await expectBottomSheet(leaveDialog);
+      await expect(leaveDialog.getByTestId('leave-unsaved-dialog-handle')).toBeVisible();
+      await leaveDialog.getByRole('button', { name: 'Stay on note' }).click();
+      await expect(leaveDialog).toHaveCount(0);
+      expect(phonePage.url()).toBe(noteURL);
+      await expect(editor).toContainText('Unsaved phone note edit.');
+
+      // 5. Once storage recovers, Retry save succeeds and Back returns cleanly to the Notes list.
+      failSave = false;
+      await editorPane.getByRole('button', { name: 'Retry save' }).click();
+      await expect(editorPane.getByRole('button', { name: 'Retry save' })).toHaveCount(0);
+      await phonePage.goBack();
+      await expect(list).toBeVisible();
+      await expect(editorPane).toBeHidden();
+    } finally {
+      await phoneContext.close();
+    }
   });
 });

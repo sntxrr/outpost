@@ -151,4 +151,17 @@
       justify-content: flex-start;
     }
   }
+
+  :root[data-surface="phone"] .follow-ups-group-header {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .follow-up-row {
+    padding-inline: var(--phone-gutter);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .follow-up-row[data-status="due"] {
+    padding-inline-start: calc(var(--phone-gutter) - 3px);
+  }
 }

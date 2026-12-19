@@ -12,7 +12,9 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { addDays, addMonths } from '../lib/civil-date';
+import { MenuItem, MenuSeparator } from '../components/ui/menu';
 import { MiniMonth } from '../components/ui/mini-month';
+import { useOverlayPortalTopLayer } from '../components/ui/overlay-top-layer';
 import { TimeCombobox } from '../components/ui/time-combobox';
 import {
   formatWeekdayDate,
@@ -23,6 +25,7 @@ import {
   type TimeFormat,
   type WeekStart,
 } from '../lib/date-time';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { formatTaskTime, hhmmToMinutes, minutesToHHMM, normalizeTaskClockTime } from './api/format';
 import type { Task } from './api/types';
 import './dialog/dialog.css';
@@ -235,8 +238,15 @@ export function TaskSnoozeSubmenu({
     [dateFormat, task.due_date, task.due_time, timeFormat, timezone, today],
   );
 
+  const [submenuOpen, setSubmenuOpen] = useState(false);
+  const { portalRef, portalContainer: resolvedContainer, inTopLayer } = useOverlayPortalTopLayer({
+    open: submenuOpen,
+    resolveAnchor: () => portalContainer,
+    anchorKey: portalContainer,
+  });
+
   return (
-    <BaseMenu.SubmenuRoot>
+    <BaseMenu.SubmenuRoot open={submenuOpen} onOpenChange={setSubmenuOpen}>
       <BaseMenu.SubmenuTrigger
         className="menu-item tasks-submenu-trigger"
         data-testid="tasks-snooze-submenu-trigger"
@@ -244,15 +254,21 @@ export function TaskSnoozeSubmenu({
         <span>Snooze</span>
         <ChevronRight size={14} aria-hidden="true" />
       </BaseMenu.SubmenuTrigger>
-      <BaseMenu.Portal container={portalContainer ?? undefined}>
-        <BaseMenu.Positioner side="right" align="start" sideOffset={4} className="menu-positioner">
+      <BaseMenu.Portal ref={portalRef} container={resolvedContainer ?? portalContainer ?? undefined}>
+        <BaseMenu.Positioner
+          side="right"
+          align="start"
+          sideOffset={4}
+          positionMethod={inTopLayer ? 'fixed' : undefined}
+          className="menu-positioner"
+        >
           <BaseMenu.Popup
             className="menu-popup tasks-snooze-submenu"
             aria-label="Snooze until"
             data-testid="tasks-snooze-submenu"
           >
             {presets.map((preset) => (
-              <BaseMenu.Item
+              <MenuItem
                 key={preset.id}
                 className="menu-item tasks-snooze-menu-item"
                 disabled={preset.disabled || !preset.dueDate}
@@ -265,17 +281,17 @@ export function TaskSnoozeSubmenu({
               >
                 <span>{preset.label}</span>
                 <span className="tasks-snooze-hint">{preset.hint}</span>
-              </BaseMenu.Item>
+              </MenuItem>
             ))}
-            <BaseMenu.Separator className="menu-separator" />
-            <BaseMenu.Item
+            <MenuSeparator className="menu-separator" />
+            <MenuItem
               className="menu-item"
               data-testid="tasks-snooze-pick-date"
               onClick={onPickDate}
             >
               <CalendarClock size={14} aria-hidden="true" />
               <span>Pick a date…</span>
-            </BaseMenu.Item>
+            </MenuItem>
           </BaseMenu.Popup>
         </BaseMenu.Positioner>
       </BaseMenu.Portal>
@@ -315,23 +331,37 @@ export function TaskSnoozeDialog({
   const timeFieldID = useId();
   const timeLabelID = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const pressedOutsideRef = useRef(false);
 
+  const initialDate = useRef(task.due_date || addDays(today, 1));
+  const initialTime = useRef(task.due_time ?? '');
   const [mode, setMode] = useState<'presets' | 'custom'>(initialMode);
-  const [pickedDate, setPickedDate] = useState<string>(() => task.due_date || addDays(today, 1));
-  const [pickedTime, setPickedTime] = useState<string>(() => task.due_time ?? '');
+  const [pickedDate, setPickedDate] = useState<string>(() => initialDate.current);
+  const [pickedTime, setPickedTime] = useState<string>(() => initialTime.current);
   const [timeValid, setTimeValid] = useState(true);
   const pickedTimeRef = useRef(pickedTime);
   pickedTimeRef.current = pickedTime;
   const timeValidRef = useRef(timeValid);
   timeValidRef.current = timeValid;
 
-  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
-    dialogRef.current = node;
-    setDialogEl(node);
-  }, []);
+  const closedRef = useRef(false);
+  const closeOnce = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    onClose();
+  }, [onClose]);
+
+  const customDirty =
+    mode === 'custom' && (pickedDate !== initialDate.current || pickedTime !== initialTime.current);
+
+  const modal = usePhoneNativeDialog({
+    open: true,
+    dialogRef,
+    busy: pending,
+    dirty: customDirty ? true : undefined,
+    desktopLightDismiss: true,
+    onClose: closeOnce,
+  });
 
   const { dateFormat } = useSyncExternalStore(
     subscribeDateTimePreferences,
@@ -394,39 +424,18 @@ export function TaskSnoozeDialog({
     onClose();
   };
 
-  const isOutside = (event: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const rect = dialog.getBoundingClientRect();
-    return (
-      event.clientX < rect.left ||
-      event.clientX > rect.right ||
-      event.clientY < rect.top ||
-      event.clientY > rect.bottom
-    );
-  };
-
   return (
     <dialog
-      ref={setDialogNode}
-      className="task-snooze-dialog"
+      {...modal.dialogProps}
+      className={`task-snooze-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       data-testid="task-snooze-dialog"
       aria-labelledby={titleID}
-      onCancel={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }}
-      onPointerDown={(event) => {
-        pressedOutsideRef.current =
-          event.target === event.currentTarget && isOutside(event, event.currentTarget);
-      }}
-      onPointerUp={(event) => {
-        const wasOutside = pressedOutsideRef.current;
-        pressedOutsideRef.current = false;
-        if (wasOutside && event.target === event.currentTarget && isOutside(event, event.currentTarget)) {
-          onClose();
-        }
-      }}
     >
+      <div
+        className={PHONE_OVERLAY_CLASSES.handle}
+        aria-hidden="true"
+        data-testid="task-snooze-dialog-handle"
+      />
       <div className="task-snooze-dialog-inner">
         <header className="task-snooze-dialog-header">
           <h2 id={titleID}>
@@ -514,7 +523,7 @@ export function TaskSnoozeDialog({
                   allowClear
                   clearLabel="Clear time"
                   size="compact"
-                  portalContainer={dialogEl}
+                  portalContainer={modal.dialogEl}
                   testID="task-snooze-custom-time"
                   onValidityChange={(valid) => {
                     timeValidRef.current = valid;

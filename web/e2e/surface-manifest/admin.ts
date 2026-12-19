@@ -6,8 +6,12 @@ const row = (route: string, selector: string, record?: Pick<SurfaceRow, 'seed' |
 });
 
 export const adminRows: SurfaceRow[] = [
-  // The list route shows Users & invites beside the list.
-  row('/admin', '.admin-users-table-wrap'),
+  // The list route shows Users & invites beside the list on desktop, and the section list on phone.
+  {
+    ...row('/admin', '.admin-users-table-wrap'),
+    phoneFrame: { selector: '[data-testid="admin-layout"] > .section-layout-nav' },
+    phoneContainer: { selector: '[data-testid="admin-layout"] .section-layout-group' },
+  },
   row('/admin/users', '.admin-users-table-wrap'),
   // The User opens in a sheet over the list.
   row('/admin/users/$userId', '.admin-users-table-wrap', { seed: 'adminUser', ready: '[data-testid="admin-user-sheet"]' }),

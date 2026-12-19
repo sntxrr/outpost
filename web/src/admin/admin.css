@@ -172,98 +172,222 @@
   /* The Surface style, on tablet and desktop. Inset & Cards draws each Admin
      group as a card on the chrome. Inset & Flat and Flat Architectural drop
      the card boxes and divide adjacent groups with hairlines on the canvas
-     sheet (section-layout.css). Phones keep the base look and skip this. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+     sheet (section-layout.css). Phones always use data-surface="phone". */
+  :root:not([data-surface="phone"]) :is(
     .admin-settings-page,
     .admin-content:has(> .admin-setting-rows),
-    .admin-connected {
-      gap: 1.25rem;
-    }
+    .admin-connected
+  ) {
+    gap: 1.25rem;
+  }
 
-    :root[data-surface="inset"] :is(
-      .admin-system-panel,
-      .admin-jobs-panel,
-      .admin-logs-panel,
-      .admin-audit-panel,
-      .admin-backups-panel,
-      .admin-ai-card,
-      .admin-setting-rows
-    ) {
-      @apply rounded-xl p-5;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border-hairline);
-    }
+  :root[data-surface="inset"] :is(
+    .admin-system-panel,
+    .admin-jobs-panel,
+    .admin-logs-panel,
+    .admin-audit-panel,
+    .admin-backups-panel,
+    .admin-ai-card,
+    .admin-setting-rows
+  ) {
+    @apply rounded-xl p-5;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
 
-    :root[data-surface="inset"] .admin-setting-badge {
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="inset"] .admin-setting-badge {
+    background: var(--bg-canvas);
+  }
 
-    :root[data-surface="inset"] .admin-users-table-wrap {
-      border-radius: 0.75rem;
-      overflow: clip;
-    }
+  :root[data-surface="inset"] .admin-users-table-wrap {
+    border-radius: 0.75rem;
+    overflow: clip;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
-      .admin-system-panel + .admin-system-panel,
-      .admin-jobs-panel + .admin-jobs-panel,
-      .admin-backups-panel + .admin-backups-panel,
-      .admin-ai-card + .admin-ai-card,
-      .admin-setting-rows + .admin-setting-rows,
-      .admin-setting-rows + .admin-setup,
-      .admin-setup + .admin-setting-rows,
-      .admin-setup + .admin-connected-advanced
-    ) {
-      padding-block-start: 1.25rem;
-      border-block-start: 1px solid var(--border-hairline);
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+    .admin-system-panel + .admin-system-panel,
+    .admin-jobs-panel + .admin-jobs-panel,
+    .admin-backups-panel + .admin-backups-panel,
+    .admin-ai-card + .admin-ai-card,
+    .admin-setting-rows + .admin-setting-rows,
+    .admin-setting-rows + .admin-setup,
+    .admin-setup + .admin-setting-rows,
+    .admin-setup + .admin-connected-advanced
+  ) {
+    padding-block-start: 1.25rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
-      .admin-setup-intro,
-      .admin-status-card,
-      .admin-connected-provider
-    ) {
-      padding: 0;
-      padding-block-start: 1rem;
-      border: 0;
-      border-block-start: 1px solid var(--border-hairline);
-      border-radius: 0;
-      background: transparent;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+    .admin-setup-intro,
+    .admin-status-card,
+    .admin-connected-provider
+  ) {
+    padding: 0;
+    padding-block-start: 1rem;
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .admin-users-table-wrap {
-      border: 0;
-      border-block: 1px solid var(--border-hairline);
-      border-radius: 0;
-      background: transparent;
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .admin-users-table-wrap {
+    border: 0;
+    border-block: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+  }
 
-    :root[data-surface="hybrid"] :is(
-      .admin-system-card,
-      .admin-system-chart-card,
-      .admin-system-users-link,
-      .admin-jobs-queue-card
-    ) {
-      background: var(--bg-subtle);
-    }
+  :root[data-surface="hybrid"] :is(
+    .admin-system-card,
+    .admin-system-chart-card,
+    .admin-system-users-link,
+    .admin-jobs-queue-card
+  ) {
+    background: var(--bg-subtle);
+  }
 
-    :root[data-surface="flat"] :is(
-      .admin-system-card,
-      .admin-system-chart-card,
-      .admin-system-users-link,
-      .admin-jobs-queue-card
-    ) {
-      border-radius: 0.25rem;
-      background: transparent;
-    }
+  :root[data-surface="flat"] :is(
+    .admin-system-card,
+    .admin-system-chart-card,
+    .admin-system-users-link,
+    .admin-jobs-queue-card
+  ) {
+    border-radius: 0.25rem;
+    background: transparent;
+  }
 
-    :root[data-surface="flat"] :is(
-      .admin-jobs-table-wrap,
-      .admin-backups-table-wrap,
-      .admin-audit-list,
-      .admin-logs-viewport
-    ) {
-      border-radius: 0.25rem;
-    }
+  :root[data-surface="flat"] :is(
+    .admin-jobs-table-wrap,
+    .admin-backups-table-wrap,
+    .admin-audit-list,
+    .admin-logs-viewport
+  ) {
+    border-radius: 0.25rem;
+  }
+
+  /* Phone look (#1002): flat full-width Admin sections split by hairlines with
+     16px side gutter and 44px minimum touch rows; zero nested cards. */
+  :root[data-surface="phone"] .admin-content[data-width="narrow"] {
+    max-inline-size: none;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-settings-page,
+    .admin-content:has(> .admin-setting-rows),
+    .admin-connected
+  ) {
+    gap: 1.25rem;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-system-panel,
+    .admin-jobs-panel,
+    .admin-logs-panel,
+    .admin-audit-panel,
+    .admin-backups-panel,
+    .admin-ai-card,
+    .admin-setting-rows
+  ) {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-system-panel + .admin-system-panel,
+    .admin-jobs-panel + .admin-jobs-panel,
+    .admin-backups-panel + .admin-backups-panel,
+    .admin-ai-card + .admin-ai-card,
+    .admin-setting-rows + .admin-setting-rows,
+    .admin-setting-rows + .admin-setup,
+    .admin-setup + .admin-setting-rows,
+    .admin-setup + .admin-connected-advanced
+  ) {
+    padding-block-start: 1.25rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-setup-intro,
+    .admin-status-card,
+    .admin-connected-provider
+  ) {
+    padding: 0;
+    padding-block-start: 1rem;
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-users-table-wrap,
+    .admin-jobs-table-wrap,
+    .admin-backups-table-wrap,
+    .admin-audit-list
+  ) {
+    border: 0;
+    border-block: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-system-card,
+    .admin-system-chart-card,
+    .admin-system-users-link,
+    .admin-jobs-queue-card
+  ) {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-logs-viewport {
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-setting-row {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .admin-setting-row > dt {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+
+  :root[data-surface="phone"] .admin-setting-value {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-instant select,
+    .admin-quiet-button,
+    .admin-setting-action > button,
+    .admin-setting-action > a.secondary-button
+  ) {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .admin-setting-details > summary {
+    display: flex;
+    align-items: center;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .account-dialog-content .admin-setting-form-actions {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    margin-block-end: calc(-1 * max(1rem, env(safe-area-inset-bottom)));
+    inset-block-end: calc(-1 * max(1rem, env(safe-area-inset-bottom)));
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(0.75rem, env(safe-area-inset-bottom));
   }
 }
 

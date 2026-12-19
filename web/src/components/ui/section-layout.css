@@ -31,39 +31,34 @@
   .section-layout-link-text { @apply grid min-w-0 flex-1 py-1; }
   .section-layout-link-text small { @apply truncate text-xs font-normal; color: var(--text-muted); }
   .section-layout-chevron { display: none; color: var(--text-muted); }
-  .section-layout-content { @apply grid min-w-0 content-start gap-4 p-4; }
-  @media (width >= 768px) {
-    .section-layout-content { @apply p-6; }
-  }
+  .section-layout-content { @apply grid min-w-0 content-start gap-4 p-6; }
   .section-layout-back { display: none; }
 
   /* The Surface style, on tablet and desktop. Inset & Cards leaves the content
      on the chrome, where each group is a card. Inset & Flat puts it in a
      rounded sheet inset from the chrome. Flat Architectural runs the sheet
      edge to edge. Phones have one look and skip this. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .section-layout-nav {
-      margin-block: 0.75rem;
-      margin-inline: 0.75rem 0;
-      border-radius: 0.625rem;
-      border-inline-end: 0;
-      background: var(--bg-canvas);
-      box-shadow: var(--shadow-sheet);
-    }
-    :root[data-surface="inset"] .section-layout:not([data-fit-viewport="true"]) > .section-layout-nav > .section-layout-nav-list {
-      inset-block-start: calc(var(--workspace-sticky-top) + 1.5rem);
-      max-block-size: calc(100dvh - var(--workspace-sticky-top) - 3rem);
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .section-layout-content {
-      background: var(--bg-canvas);
-    }
-    :root[data-surface="hybrid"] .section-layout-content {
-      margin: 0.75rem;
-      border-radius: 0.625rem;
-      box-shadow: var(--shadow-sheet);
-    }
+  :root[data-surface="inset"] .section-layout-nav {
+    margin-block: 0.75rem;
+    margin-inline: 0.75rem 0;
+    border-radius: 0.625rem;
+    border-inline-end: 0;
+    background: var(--bg-canvas);
+    box-shadow: var(--shadow-sheet);
   }
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+  :root[data-surface="inset"] .section-layout:not([data-fit-viewport="true"]) > .section-layout-nav > .section-layout-nav-list {
+    inset-block-start: calc(var(--workspace-sticky-top) + 1.5rem);
+    max-block-size: calc(100dvh - var(--workspace-sticky-top) - 3rem);
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .section-layout-content {
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="hybrid"] .section-layout-content {
+    margin: 0.75rem;
+    border-radius: 0.625rem;
+    box-shadow: var(--shadow-sheet);
+  }
+  @media (forced-colors: active) {
     :root[data-surface="inset"] .section-layout-nav,
     :root[data-surface="hybrid"] .section-layout-content {
       border: 1px solid CanvasText;
@@ -104,22 +99,84 @@
     flex-shrink: 0;
   }
 
-  @media (width < 768px) {
-    .workspace:has(.section-layout[data-fit-viewport="true"]) {
-      grid-template-rows: auto minmax(0, 1fr) auto;
+  /* Phone look (#1002): full-width drill-down layout on --bg-canvas with 16px
+     side gutter and 44px minimum section rows on both upright and sideways phones. */
+  :root[data-surface="phone"] .workspace:has(.section-layout[data-fit-viewport="true"]) {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .workspace:has(.section-layout[data-fit-viewport="true"]) {
+      grid-template-rows: auto minmax(0, 1fr);
     }
-    .section-layout { grid-template-columns: minmax(0, 1fr); }
-    .section-layout[data-view="list"] .section-layout-content,
-    .section-layout[data-view="section"] .section-layout-nav { display: none; }
-    .section-layout-nav { border-inline-end: 0; background: transparent; }
-    .section-layout-nav-list { position: static; max-block-size: none; overflow: visible; }
-    .section-layout-link { min-block-size: 3rem; }
-    .section-layout-chevron { display: block; }
-    .section-layout-link[data-fallback] { background: none; color: var(--text-secondary); }
-    .section-layout-back {
-      @apply -ms-1 inline-flex min-h-10 items-center gap-1 justify-self-start rounded-md pe-2 font-medium;
-      color: var(--accent-text);
-    }
+  }
+  :root[data-surface="phone"] .section-layout {
+    grid-template-columns: minmax(0, 1fr);
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="phone"] .section-layout[data-view="list"] .section-layout-content,
+  :root[data-surface="phone"] .section-layout[data-view="section"] .section-layout-nav {
+    display: none;
+  }
+  :root[data-surface="phone"] .section-layout-nav {
+    margin: 0;
+    padding: 0;
+    border-inline-end: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .section-layout-nav-list {
+    position: static;
+    gap: 0;
+    max-block-size: none;
+    overflow: visible;
+  }
+  :root[data-surface="phone"] .section-layout-group {
+    padding-block-start: 0.75rem;
+  }
+  :root[data-surface="phone"] .section-layout-group + .section-layout-group {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .section-layout-group ul {
+    gap: 0;
+  }
+  :root[data-surface="phone"] .section-layout-group-label {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.25rem 0.375rem;
+  }
+  :root[data-surface="phone"] .section-layout-group li + li {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .section-layout-link {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem;
+    border-radius: 0;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+  :root[data-surface="phone"] .section-layout-link-text small {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+  :root[data-surface="phone"] .section-layout-chevron {
+    display: block;
+  }
+  :root[data-surface="phone"] .section-layout-link[data-fallback] {
+    background: none;
+    color: var(--text-secondary);
+  }
+  :root[data-surface="phone"] .section-layout-content {
+    margin: 0;
+    padding: 0.75rem var(--phone-gutter) 1.5rem;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .section-layout-back {
+    @apply -ms-1 inline-flex items-center gap-1 justify-self-start rounded-md pe-2 font-medium;
+    min-block-size: var(--phone-row-min-height);
+    color: var(--accent-text);
   }
 
   @media (forced-colors: active) {

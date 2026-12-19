@@ -82,7 +82,7 @@
   }
 
   /* The details: every address, the full date and the account. */
-  .mail-details-popover {
+  :root:not([data-surface="phone"]) .mail-details-popover {
     max-inline-size: min(28rem, calc(100vw - 1rem));
   }
 

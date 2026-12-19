@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   captureOverlayOpener,
+  hasFocusMovedOutsideOverlay,
   releaseOverlayMenuTarget,
   rememberOverlayMenuTarget,
   resolveOverlayFinalFocus,
@@ -290,5 +291,22 @@ describe('overlay focus restoration', () => {
     expect(resolveOverlayFinalFocus(captured, false, 'keyboard', asDoc(doc))).toBe(false);
     expect(resolveOverlayFinalFocus(captured, () => false, 'keyboard', asDoc(doc))).toBe(false);
     expect(resolveOverlayFinalFocus(captured, { current: asEl(staleExplicit) }, 'keyboard', asDoc(doc))).toBe(opener);
+  });
+
+  it('detects when focus has already moved outside a closing overlay popup', () => {
+    const doc = new MockDoc();
+    const main = new MockEl({ id: 'workspace-main', tag: 'main', tabIndex: -1, parent: doc.body, doc });
+    const otherButton = new MockEl({ tag: 'button', parent: main, doc });
+    const popup = new MockEl({ role: 'menu', className: 'menu-popup', parent: doc.body, doc });
+    const menuItem = new MockEl({ role: 'menuitem', parent: popup, doc });
+
+    doc.activeElement = menuItem;
+    expect(hasFocusMovedOutsideOverlay(asEl(popup), asDoc(doc))).toBe(false);
+
+    doc.activeElement = doc.body;
+    expect(hasFocusMovedOutsideOverlay(asEl(popup), asDoc(doc))).toBe(false);
+
+    doc.activeElement = otherButton;
+    expect(hasFocusMovedOutsideOverlay(asEl(popup), asDoc(doc))).toBe(true);
   });
 });

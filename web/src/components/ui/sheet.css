@@ -29,23 +29,55 @@
     padding-block-end: max(0.75rem, env(safe-area-inset-bottom));
   }
 
-  @media (width < 768px) {
-    .dialog.sheet, .dialog.sheet:is([data-width="narrow"], [data-width="wide"]) {
-      inset: auto 0 0 0;
-      inline-size: 100%;
-      block-size: auto;
-      max-block-size: calc(100dvh - 2.5rem);
-      border-radius: 0.75rem 0.75rem 0 0;
-      border-inline-end: 1px solid var(--overlay-border);
-      border-block-end: 0;
-    }
-    .dialog.sheet[data-size="full"] { block-size: 100dvh; max-block-size: none; border-radius: 0; }
-    .dialog.sheet[data-starting-style], .dialog.sheet[data-ending-style] { translate: 0 2rem; }
-    .sheet-body { padding-block-end: max(1rem, env(safe-area-inset-bottom)); }
-    .sheet-footer + .sheet-body, .sheet-body:has(+ .sheet-footer) { padding-block-end: 1rem; }
+  :root[data-surface="phone"] .dialog.sheet,
+  :root[data-surface="phone"] .dialog.sheet:is([data-width="narrow"], [data-width="wide"]) {
+    inset: auto 0 0 0;
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border-inline: 0;
+    border-block-end: 0;
+  }
+  :root[data-surface="phone"] .dialog.sheet[data-dragging="true"] {
+    transition: none;
+  }
+  :root[data-surface="phone"] .dialog.sheet:is([data-size="full"], [data-phone-form="page"]) {
+    inset: 0;
+    translate: none;
+    block-size: 100dvh;
+    max-block-size: 100dvh;
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .dialog.sheet[data-phone-form="page"] > .dialog-heading[data-actions] > h2 {
+    text-align: start;
+  }
+  :root[data-surface="phone"] .dialog.sheet:is([data-starting-style], [data-ending-style]) {
+    translate: 0 2rem;
+  }
+  :root[data-surface="phone"] .dialog.sheet:is([data-size="full"], [data-phone-form="page"]):is([data-starting-style], [data-ending-style]) {
+    translate: none;
+  }
+  :root[data-surface="phone"] .sheet-body {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+  :root[data-surface="phone"] .sheet-footer {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .sheet-footer + .sheet-body,
+  :root[data-surface="phone"] .sheet-body:has(+ .sheet-footer) {
+    padding-block-end: 1rem;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .dialog.sheet, .sheet-backdrop { transition: none; }
+    :root[data-surface="phone"] .dialog.sheet { translate: none; }
   }
 }

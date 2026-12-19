@@ -20,26 +20,24 @@
   }
 
   /* Keep Inset, Hybrid, and Flat Surface styles visually distinct on tablet/desktop standalone consent. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="hybrid"] .standalone-panel:has(.oauth-consent) {
-      border: 1px solid var(--border-hairline);
-    }
+  :root[data-surface="hybrid"] .standalone-panel:has(.oauth-consent) {
+    border: 1px solid var(--border-hairline);
+  }
 
-    :root[data-surface="flat"] .standalone-panel:has(.oauth-consent) {
-      border: 1px solid var(--border-hairline);
-      box-shadow: none;
-      border-radius: 0.5rem;
-    }
+  :root[data-surface="flat"] .standalone-panel:has(.oauth-consent) {
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
+    border-radius: 0.5rem;
+  }
 
-    :root[data-surface="flat"] .oauth-mobile-card {
-      border-radius: 0.375rem;
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="flat"] .oauth-mobile-card {
+    border-radius: 0.375rem;
+    background: var(--bg-canvas);
+  }
 
-    :root[data-surface="flat"] .oauth-mobile-device-icon {
-      border-radius: 0.25rem;
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="flat"] .oauth-mobile-device-icon {
+    border-radius: 0.25rem;
+    background: var(--bg-canvas);
   }
 
   .oauth-consent {
@@ -378,48 +376,68 @@
     color: var(--text-secondary);
   }
 
-  /* Single phone look for mobile consent: edge to edge, hairline dividers, tight padding, no sheet shadows. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    .standalone:has(.oauth-consent-mobile) {
-      align-items: start;
-      padding: 0;
-      background: var(--bg-canvas);
-    }
-
-    .standalone-panel:has(.oauth-consent-mobile) {
-      max-inline-size: 100%;
-      border-radius: 0;
-      border: 0;
-      box-shadow: none;
-      padding: 1.25rem 1rem;
-    }
-
-    .oauth-mobile-card {
-      border-radius: 0;
-      border-inline: 0;
-      background: transparent;
-      padding-inline: 0;
-    }
+  /* Phone look (#1002): drop outer and inner card framing on upright and sideways phones. */
+  :root[data-surface="phone"] .standalone:has(.oauth-consent) {
+    place-items: start stretch;
+    padding: 0;
+    background: var(--bg-canvas);
   }
 
-  @media (width < 480px) {
-    .standalone:has(.oauth-consent:not(.oauth-consent-mobile)) {
-      padding: 0.75rem;
-    }
+  :root[data-surface="phone"] .standalone-panel:has(.oauth-consent),
+  :root[data-surface="phone"] .standalone-panel[data-wide]:has(.oauth-consent-wide) {
+    max-inline-size: none;
+    margin: 0;
+    padding-block: 1.5rem max(1.5rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
 
-    .standalone-panel:has(.oauth-consent:not(.oauth-consent-mobile)) {
-      padding: 1.125rem;
-    }
+  :root[data-surface="phone"] .standalone-panel:has(.oauth-consent) > .brand-mark {
+    justify-self: start;
+  }
 
-    .oauth-consent-actions {
-      flex-direction: column-reverse;
-      align-items: stretch;
-    }
+  :root[data-surface="phone"] .oauth-identity-card,
+  :root[data-surface="phone"] .oauth-mobile-card,
+  :root[data-surface="phone"] .oauth-identity-selector {
+    border-inline: 0;
+    border-radius: 0;
+    padding-inline: 0;
+    padding-block: 0.75rem;
+    background: var(--bg-canvas);
+  }
 
-    .oauth-consent-actions .primary-button,
-    .oauth-consent-actions .secondary-button {
-      inline-size: 100%;
-    }
+  :root[data-surface="phone"] .oauth-scope-list {
+    border-inline: 0;
+    border-radius: 0;
+    padding-inline: 1.25rem 0;
+    padding-block: 0.75rem;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .oauth-notice,
+  :root[data-surface="phone"] .oauth-refusal-card {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .oauth-identity-option {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .oauth-consent-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  :root[data-surface="phone"] .oauth-consent-actions .primary-button,
+  :root[data-surface="phone"] .oauth-consent-actions .secondary-button {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
   }
 
   @media (pointer: coarse) {
@@ -438,6 +456,15 @@
     .oauth-refusal-card,
     .oauth-badge {
       border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .oauth-identity-card,
+    :root[data-surface="phone"] .oauth-mobile-card,
+    :root[data-surface="phone"] .oauth-notice,
+    :root[data-surface="phone"] .oauth-scope-list,
+    :root[data-surface="phone"] .oauth-identity-selector,
+    :root[data-surface="phone"] .oauth-refusal-card {
+      border-inline: 0;
     }
   }
 }

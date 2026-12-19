@@ -4,8 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
 import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, regularUser, setPreferences, test, type FakeMailServer } from './instance';
 import {
-  surfaceRowProblems, surfaceStyles, surfaceWalks,
-  type LandmarkReadings, type SurfaceRow, type SurfaceSeed, type SurfaceStyle,
+  phoneLandmarksForRow, phoneRowProblems, surfaceRowProblems, surfaceStyles, surfaceWalks,
+  type LandmarkReadings, type PhoneLandmarkReading, type PhoneLandmarkReadings, type SurfaceRow, type SurfaceSeed, type SurfaceStyle,
 } from './surface-manifest';
 
 test.use({ preSeedAdmin: true });
@@ -136,6 +136,90 @@ async function walkSurfaceRows(page: Page, rows: SurfaceRow[], ids: Partial<Reco
   expect(problems).toEqual([]);
 }
 
+/** Reads the computed style snapshot for one visible landmark selector on phone. */
+async function readPhoneLandmark(page: Page, selector: string): Promise<PhoneLandmarkReading> {
+  await expect(page.locator(selector).first(), `${selector} on ${new URL(page.url()).pathname}`).toBeVisible();
+  return page.evaluate((wanted) => {
+    const style = getComputedStyle(document.querySelector(wanted)!);
+    const sides = ['top', 'right', 'bottom', 'left'].map((side) => {
+      const width = style.getPropertyValue(`border-${side}-width`);
+      const line = style.getPropertyValue(`border-${side}-style`);
+      const drawn = parseFloat(width) > 0 && line !== 'none' && line !== 'hidden';
+      return drawn ? [width, line, style.getPropertyValue(`border-${side}-color`)].join(' ') : 'none';
+    });
+    return {
+      margin: style.margin,
+      radius: style.borderRadius,
+      shadow: style.boxShadow,
+      border: sides,
+      background: style.backgroundColor,
+      image: style.backgroundImage,
+    };
+  }, selector);
+}
+
+/**
+ * Saves each of the three desktop Surface styles via API, reloads, confirms
+ * `data-surface="phone"`, and walks every row in the group to assert identical
+ * computed landmark styles across all three saved styles and phone-look
+ * invariants (no card shadow, no inset margin, no frame radius).
+ */
+async function walkPhoneSurfaceParity(
+  page: Page,
+  context: BrowserContext,
+  origin: string,
+  rows: SurfaceRow[],
+  ids: Partial<Record<SurfaceSeed, string>>,
+) {
+  await turnMotionOff(page);
+  const resolvedPath = (row: SurfaceRow) => {
+    const path = row.route.replace(/\$\w+/, () => {
+      const id = row.seed && ids[row.seed];
+      if (!id) throw new Error(`${row.route} takes an ID but no record was seeded for it`);
+      return id;
+    });
+    return path + (row.search ? '?' + row.search : '');
+  };
+
+  const collected = new Map<string, { frame: Partial<PhoneLandmarkReadings>; container: Partial<PhoneLandmarkReadings> }>();
+  for (const row of rows) {
+    const key = row.route + (row.search ? '?' + row.search : '');
+    collected.set(key, { frame: {}, container: {} });
+  }
+
+  const html = page.locator('html');
+  for (const style of surfaceStyles) {
+    await setPreferences(context, origin, { surface: style });
+    if (page.url() !== 'about:blank') {
+      await page.reload();
+      await expect(html).toHaveAttribute('data-surface', 'phone');
+    }
+    for (const row of rows) {
+      const key = row.route + (row.search ? '?' + row.search : '');
+      const landmarks = phoneLandmarksForRow(row);
+      await page.goto(resolvedPath(row));
+      if (row.ready) await expect(page.locator(row.ready).first(), `${row.ready} on ${row.route}`).toBeVisible();
+      await expect(html, `${key} under saved ${style}`).toHaveAttribute('data-surface', 'phone');
+      const entry = collected.get(key)!;
+      entry.frame[style] = await readPhoneLandmark(page, landmarks.frame.selector);
+      entry.container[style] = await readPhoneLandmark(page, landmarks.container.selector);
+    }
+  }
+
+  const problems: string[] = [];
+  for (const row of rows) {
+    const key = row.route + (row.search ? '?' + row.search : '');
+    const entry = collected.get(key)!;
+    problems.push(
+      ...phoneRowProblems(row, {
+        frame: entry.frame as PhoneLandmarkReadings,
+        container: entry.container as PhoneLandmarkReadings,
+      }),
+    );
+  }
+  expect(problems).toEqual([]);
+}
+
 test.describe('Settings at desktop size', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
@@ -191,22 +275,30 @@ test.describe('Settings at desktop size', () => {
       await expect(page.getByRole('heading', { level: 1, name: heading, exact: true })).toBeVisible();
     }
 
-    // Connected apps renders cleanly across desktop/phone viewports, Light/Dark modes, and all three Surface styles.
+    // Connected apps renders cleanly across desktop (all 3 Surface styles) and phone (single phone look), in Light/Dark modes.
     await page.goto('/settings/connected-apps');
     await expect(page.getByRole('region', { name: 'App passwords' })).toBeVisible();
-    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }] as const) {
-      await page.setViewportSize(viewport);
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-        for (const mode of ['light', 'dark'] as const) {
-          await page.evaluate(([s, m]) => {
-            document.documentElement.dataset.surface = s;
-            document.documentElement.dataset.mode = m;
-          }, [surface, mode] as const);
-          await expect(page.getByRole('region', { name: 'App passwords' })).toBeVisible();
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-          expect(overflow, `${viewport.width}px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
-        }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate(([s, m]) => {
+          document.documentElement.dataset.surface = s;
+          document.documentElement.dataset.mode = m;
+        }, [surface, mode] as const);
+        await expect(page.getByRole('region', { name: 'App passwords' })).toBeVisible();
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        expect(overflow, `1440px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
       }
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((m) => {
+        document.documentElement.dataset.mode = m;
+      }, mode);
+      await expect(page.getByRole('region', { name: 'App passwords' })).toBeVisible();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `390px phone/${mode} overflow`).toBeLessThanOrEqual(1);
     }
   });
 
@@ -1492,26 +1584,238 @@ test.describe('Settings at desktop size', () => {
     expect((await patchShow).status()).toBe(200);
     await expect(mailViewsSection.getByRole('switch', { name: 'Newsletters' })).toBeChecked();
 
-    // Verify #mail-views renders cleanly across desktop/phone, Light/Dark modes, and all 3 Surface styles.
-    for (const viewport of [
-      { width: 1440, height: 900 },
-      { width: 390, height: 844 },
-    ] as const) {
-      await page.setViewportSize(viewport);
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-        for (const mode of ['light', 'dark'] as const) {
-          await page.evaluate(
-            ([s, m]) => {
-              document.documentElement.dataset.surface = s;
-              document.documentElement.dataset.mode = m;
-            },
-            [surface, mode] as const,
-          );
-          await expect(mailViewsSection).toBeVisible();
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-          expect(overflow, `mail-views ${viewport.width}px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
-        }
+    // Verify #mail-views renders cleanly across desktop (all 3 Surface styles) and phone (single phone look), in Light/Dark modes.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate(
+          ([s, m]) => {
+            document.documentElement.dataset.surface = s;
+            document.documentElement.dataset.mode = m;
+          },
+          [surface, mode] as const,
+        );
+        await expect(mailViewsSection).toBeVisible();
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        expect(overflow, `mail-views 1440px ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
       }
     }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((m) => {
+        document.documentElement.dataset.mode = m;
+      }, mode);
+      await expect(mailViewsSection).toBeVisible();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `mail-views 390px phone/${mode} overflow`).toBeLessThanOrEqual(1);
+    }
+  });
+});
+
+test.describe('Settings at phone size', () => {
+  test.use({ viewport: { width: 390, height: 800 }, hasTouch: true });
+
+  test('renders flat full-width sections with hairline dividers, fixes Settings -> Mail Startup inbox overflow at 390px, and opens native Settings prompts as bottom sheets', async ({
+    page,
+    context,
+    origin,
+    fakeMail,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const longEmail = 'operations-notifications-archive@enterprise-subdomain.example.test';
+    await fakeMail.addAccount(longEmail, 'long-pw', ['INBOX']);
+    const account = await connectLocalBridgeMailAccount(context, origin, fakeMail, {
+      name: 'Enterprise Architecture & Operations Mailbox',
+      email: longEmail,
+      username: longEmail,
+      password: 'long-pw',
+    });
+
+    await page.goto('/settings');
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+
+    // Drill-down navigation: list comes first with 44px+ rows and content stays hidden.
+    const nav = sections(page);
+    const mailLink = nav.getByRole('link', { name: 'Mail', exact: true });
+    await expect(mailLink).toBeVisible();
+    await expect(page.getByTestId('profile-settings')).toBeHidden();
+    const linkBox = (await mailLink.boundingBox())!;
+    expect(linkBox.height).toBeGreaterThanOrEqual(44);
+
+    await mailLink.tap();
+    await expect(page).toHaveURL(origin + '/settings/mail');
+    await expect(nav).toBeHidden();
+    await expect(page.getByTestId('section-back')).toHaveText('User Settings');
+
+    // Flat full-width layout with 16px side gutter, hairline dividers, and no cards or nested card frames.
+    const startupSelect = page.getByTestId('mail-startup-inbox-select');
+    await expect(startupSelect).toBeVisible();
+    await expect(startupSelect.locator('option')).toContainText([
+      `Enterprise Architecture & Operations Mailbox (${longEmail})`,
+    ]);
+
+    const metrics = await page.evaluate(() => {
+      const content = document.querySelector<HTMLElement>('[data-testid="settings-layout"] > .section-layout-content')!;
+      const readingGroup = document.querySelector<HTMLElement>('[data-testid="mail-reading-sending"]')!;
+      const accountCard = document.querySelector<HTMLElement>('.mail-account-card')!;
+      const disclosure = document.querySelector<HTMLElement>('.mail-settings-disclosure')!;
+      const select = document.querySelector<HTMLElement>('[data-testid="mail-startup-inbox-select"]')!;
+      const cStyle = getComputedStyle(content);
+      const gStyle = getComputedStyle(readingGroup);
+      const aStyle = getComputedStyle(accountCard);
+      const dStyle = getComputedStyle(disclosure);
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        selectRight: Math.round(select.getBoundingClientRect().right),
+        contentMargin: cStyle.margin,
+        contentRadius: cStyle.borderTopLeftRadius,
+        contentShadow: cStyle.boxShadow,
+        contentPadLeft: cStyle.paddingLeft,
+        contentPadRight: cStyle.paddingRight,
+        groupRadius: gStyle.borderTopLeftRadius,
+        groupShadow: gStyle.boxShadow,
+        groupBg: gStyle.backgroundColor,
+        groupBorderTopWidth: gStyle.borderTopWidth,
+        cardRadius: aStyle.borderTopLeftRadius,
+        cardShadow: aStyle.boxShadow,
+        disclosureRadius: dStyle.borderTopLeftRadius,
+        disclosureShadow: dStyle.boxShadow,
+      };
+    });
+
+    expect(metrics.scrollWidth, 'Settings -> Mail must not overflow 390px horizontally').toBeLessThanOrEqual(metrics.innerWidth);
+    expect(metrics.selectRight).toBeLessThanOrEqual(metrics.innerWidth);
+    expect(metrics.contentMargin).toBe('0px');
+    expect(metrics.contentRadius).toBe('0px');
+    expect(metrics.contentShadow).toBe('none');
+    expect(metrics.contentPadLeft).toBe('16px');
+    expect(metrics.contentPadRight).toBe('16px');
+    expect(metrics.groupRadius).toBe('0px');
+    expect(metrics.groupShadow).toBe('none');
+    expect(metrics.groupBg).toBe('rgba(0, 0, 0, 0)');
+    expect(metrics.groupBorderTopWidth).toBe('1px');
+    expect(metrics.cardRadius).toBe('0px');
+    expect(metrics.cardShadow).toBe('none');
+    expect(metrics.disclosureRadius).toBe('0px');
+    expect(metrics.disclosureShadow).toBe('none');
+
+    // Sideways touch phone (844x390) keeps data-surface="phone", drill-down nav, and zero horizontal overflow.
+    await page.setViewportSize({ width: 844, height: 390 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await expect(nav).toBeHidden();
+    await expect(page.getByTestId('section-back')).toBeVisible();
+    const landscapeOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(landscapeOverflow).toBeLessThanOrEqual(0);
+
+    // Return upright and verify Settings native <dialog> prompt opens as a bottom sheet and closes on Back.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.goto(`/settings/mail/${account.id}`);
+    const removeButton = page.getByRole('button', { name: 'Remove account' });
+    await expect(removeButton).toBeVisible();
+    await removeButton.tap();
+
+    const removeDialog = page.getByTestId(`mail-remove-${account.id}`);
+    await expect(removeDialog).toBeVisible();
+    const sheetGeometry = await removeDialog.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        width: Math.round(rect.width),
+        bottom: Math.round(rect.bottom),
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        hasHandle: Boolean(el.querySelector('.phone-sheet-handle')),
+      };
+    });
+    expect(sheetGeometry.width).toBe(sheetGeometry.innerWidth);
+    expect(Math.abs(sheetGeometry.bottom - sheetGeometry.innerHeight)).toBeLessThanOrEqual(2);
+    expect(sheetGeometry.hasHandle).toBe(true);
+
+    await page.goBack();
+    await expect(removeDialog).toBeHidden();
+    await expect(page).toHaveURL(origin + `/settings/mail/${account.id}`);
+  });
+
+  test('Surface picker shows phone helper note on phone, saves Surface preference while keeping phone look, and hides note on desktop', async ({
+    page,
+    context,
+    origin,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await page.goto('/settings/profile');
+
+    const html = page.locator('html');
+    const surfaceFieldset = page.getByTestId('appearance-surface');
+    const phoneNote = page.getByTestId('appearance-surface-phone-note');
+
+    await expect(html).toHaveAttribute('data-surface', 'phone');
+    await expect(surfaceFieldset).toBeVisible();
+    await expect(phoneNote).toBeVisible();
+    await expect(phoneNote).toHaveText('Applies to web app viewed on tablet and desktop.');
+
+    // Choosing Flat Architectural on a phone saves the preference while keeping data-surface="phone".
+    const flatRadio = surfaceFieldset.getByRole('radio', { name: /Flat Architectural/ });
+    const saved = page.waitForResponse((response) =>
+      response.url().endsWith('/api/v1/me/preferences')
+      && response.request().method() === 'PATCH'
+      && response.ok(),
+    );
+    await flatRadio.click();
+    await saved;
+    await expect(flatRadio).toBeChecked();
+    await expect(html).toHaveAttribute('data-surface', 'phone');
+
+    // Reloading on phone keeps Flat Architectural selected, note visible, and data-surface="phone".
+    await page.reload();
+    await expect(html).toHaveAttribute('data-surface', 'phone');
+    await expect(surfaceFieldset.getByRole('radio', { name: /Flat Architectural/ })).toBeChecked();
+    await expect(phoneNote).toBeVisible();
+
+    // Moving to desktop applies the saved Surface preference and hides the phone helper note.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(html).toHaveAttribute('data-surface', 'flat');
+    await expect(phoneNote).toHaveCount(0);
+    await expect(surfaceFieldset.getByRole('radio', { name: /Flat Architectural/ })).toBeChecked();
+  });
+
+  test('every App ignores saved Surface style and obeys phone-look invariants upright (390×800)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.apps, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.apps, ids);
+  });
+
+  test('every User Settings section ignores saved Surface style and obeys phone-look invariants upright (390×800)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.settings, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.settings, ids);
+  });
+
+  test('every Admin page ignores saved Surface style and obeys phone-look invariants upright (390×800)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.admin, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.admin, ids);
+  });
+});
+
+test.describe('Phone Surface parity sideways (844×390 touch)', () => {
+  test.use({ viewport: { width: 844, height: 390 }, hasTouch: true });
+
+  test('every App ignores saved Surface style and obeys phone-look invariants sideways (844×390)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.apps, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.apps, ids);
+  });
+
+  test('every User Settings section ignores saved Surface style and obeys phone-look invariants sideways (844×390)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.settings, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.settings, ids);
+  });
+
+  test('every Admin page ignores saved Surface style and obeys phone-look invariants sideways (844×390)', async ({ page, context, origin, fakeMail, dataDir }) => {
+    await post(context, origin, '/auth/setup', admin);
+    const ids = await seedSurfaceRecords(surfaceWalks.admin, { context, origin, fakeMail, dataDir });
+    await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.admin, ids);
   });
 });

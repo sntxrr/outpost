@@ -196,6 +196,136 @@ export function isContactDraftDirty(
   return Object.keys(buildContactChanges(original, fields)).length > 0;
 }
 
+export interface ContactDraftValidationError {
+  message: string;
+  /** `'first_name'` when no name/nickname/organization is set, or the invalid detail row key. */
+  field: 'first_name' | number;
+}
+
+const personalNameKeys = ['name_prefix', 'first_name', 'middle_name', 'last_name', 'name_suffix'] as const;
+
+export interface ContactDateValidationOptions {
+  /** Rejects yearless `--MMDD` dates (matches Go `extendedDate`: vCard 3.0, `X-ANNIVERSARY`, `X-ABDATE`). */
+  extendedDate?: boolean;
+  /** Allows free-text date values (matches Go vCard 4.0 `VALUE=text`). */
+  textValue?: boolean;
+}
+
+/**
+ * Validates a vCard date value matching `internal/contacts/card.go` `detailValue`:
+ * accepts `YYYY-MM-DD`, `YYYYMMDD`, or `--MMDD` (unless `extendedDate`), with no
+ * surrounding whitespace or mixed separators, plus non-empty free text when
+ * `textValue` is true.
+ */
+export function isValidContactDateValue(
+  raw: string,
+  options: ContactDateValidationOptions = {},
+): boolean {
+  if (options.textValue) {
+    return raw.length > 0;
+  }
+  const full = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw) ?? /^(\d{4})(\d{2})(\d{2})$/.exec(raw);
+  if (full) {
+    const year = Number(full[1]);
+    const month = Number(full[2]);
+    const day = Number(full[3]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return (
+      !Number.isNaN(date.getTime()) &&
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
+    );
+  }
+  if (!options.extendedDate) {
+    const yearless = /^--(\d{2})(\d{2})$/.exec(raw);
+    if (yearless) {
+      const month = Number(yearless[1]);
+      const day = Number(yearless[2]);
+      // Leap year 2000 validates month/day without a year (matching Go time.Parse("--0102", ...)).
+      const date = new Date(Date.UTC(2000, month - 1, day));
+      return (
+        !Number.isNaN(date.getTime()) &&
+        date.getUTCFullYear() === 2000 &&
+        date.getUTCMonth() === month - 1 &&
+        date.getUTCDate() === day
+      );
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates a Contact draft before submitting or auto-saving on phone Back.
+ * Mirrors backend `EditCard` / `Patch` rules so invalid drafts stay open with
+ * clear feedback instead of making a doomed request or losing unsaved edits.
+ */
+export function validateContactDraft(
+  original: Card | undefined,
+  fields: Pick<ContactDraftFields, 'names' | 'rows' | 'photo'>,
+  options?: { vcardVersion?: string },
+): ContactDraftValidationError | null {
+  const hasPersonalName = personalNameKeys.some((key) => fields.names[key].trim() !== '');
+  const hasOrg = fields.names.organization.trim() !== '';
+  const hasNickname = fields.rows.some(
+    (row) => !row.removed && row.kind === 'NICKNAME' && row.value.trim() !== '',
+  );
+
+  if (!hasPersonalName && !hasOrg && !hasNickname) {
+    const originalHadPersonalName = Boolean(original && personalNameKeys.some((key) => (original[key] ?? '').trim() !== ''));
+    const originalHadOrg = Boolean(original?.organization?.trim());
+    const originalHadNickname = Boolean(
+      original?.details?.some((detail) => detail.kind === 'NICKNAME' && detail.value.trim() !== ''),
+    );
+    const preservesImportedDisplayName = Boolean(
+      original?.display_name?.trim() && !originalHadPersonalName && !originalHadOrg && !originalHadNickname,
+    );
+    if (!preservesImportedDisplayName) {
+      return { message: 'Enter a name, nickname, or organization.', field: 'first_name' };
+    }
+  }
+
+  const originalDetails = original?.details ?? [];
+  const isVCard3 = options?.vcardVersion === '3.0';
+  for (const row of fields.rows) {
+    if (row.removed) continue;
+    if (row.kind !== 'BDAY' && row.kind !== 'ANNIVERSARY') continue;
+    if (row.value === '') continue;
+    const old = row.line >= 0 ? originalDetails.find((item) => item.line === row.line) : undefined;
+    if (old && old.value === row.value) continue;
+    const extendedDate = isVCard3 || Boolean(row.other_date);
+    // An existing non-empty date whose original value isn't a structured date came
+    // from a vCard 4.0 `VALUE=text` property; keep allowing free text on edits.
+    const textValue = Boolean(
+      !isVCard3 &&
+      old &&
+      old.value !== '' &&
+      !isValidContactDateValue(old.value, { extendedDate: Boolean(old.other_date) }),
+    );
+    if (!isValidContactDateValue(row.value, { extendedDate, textValue })) {
+      return { message: 'Enter a date as YYYY-MM-DD.', field: row.key };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Returns whether pressing Back on a phone Contact editor should auto-save
+ * instead of closing quietly. Clean forms close quietly, and pre-filled forms
+ * (such as `AddContactSheet` opened over Mail) only auto-save once edited or
+ * restored from a dirty draft.
+ */
+export function shouldAutoSaveContactOnBack(options: {
+  dirty: boolean;
+  userEdited: boolean;
+  hasInitialSeed: boolean;
+  restoredDirty: boolean;
+}): boolean {
+  if (!options.dirty) return false;
+  return options.userEdited || !options.hasInitialSeed || options.restoredDirty;
+}
+
 export function createContactDraftSession(
   input: Omit<ContactDraftSession, 'dirty'>,
 ): ContactDraftSession {

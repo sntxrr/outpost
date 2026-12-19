@@ -19,10 +19,8 @@
 
   /* Flat Architectural, tablet and desktop: the chip keeps its border and
      takes the tight corner. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="flat"] .compose-attachment {
-      border-radius: 0.25rem;
-    }
+  :root[data-surface="flat"] .compose-attachment {
+    border-radius: 0.25rem;
   }
 
   .compose-attachment > svg { flex-shrink: 0; color: var(--text-muted); }
@@ -113,22 +111,6 @@
   .compose-inline-image-bar[data-hidden-anchor] {
     visibility: hidden;
     pointer-events: none;
-  }
-
-  /* The bar's tight look comes from the overlay properties (styles.css).
-     These keep a phone as it was until the phone look (#1002) replaces them. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="hybrid"] .compose-inline-image-bar {
-      border-radius: 0.375rem;
-      box-shadow: var(--shadow-sheet);
-    }
-
-    :root[data-surface="flat"] .compose-inline-image-bar {
-      border-radius: 0.25rem;
-      background: var(--bg-chrome);
-      border-color: var(--border-strong);
-      box-shadow: 0 4px 16px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.45));
-    }
   }
 
   .compose-inline-image-bar-row {
@@ -338,4 +320,11 @@
 
   .compose-plain-warning p { @apply m-0 min-w-0 flex-1; }
   .compose-plain-warning .secondary-button { @apply min-h-8 py-1; }
+
+  :root[data-surface="phone"] .compose-attachments,
+  :root[data-surface="phone"] .compose-size-warning,
+  :root[data-surface="phone"] .compose-plain-body,
+  :root[data-surface="phone"] .compose-plain-warning {
+    padding-inline: var(--phone-gutter);
+  }
 }

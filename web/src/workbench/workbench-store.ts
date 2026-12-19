@@ -8,12 +8,13 @@
  */
 import { create } from 'zustand';
 import { readStoredSplitSize, writeStoredSplitSize } from '../components/ui/split-pane-math';
+import { isPhoneViewport, PHONE_MEDIA_QUERY } from '../lib/phone';
 import type { CreateActionSeed } from '../shell/create-actions';
 import type { TaskQuickAddPrefill } from '../tasks/quick-add';
 
 export type WorkbenchTab = 'tasks' | 'scratchpad';
 
-export const WORKBENCH_PHONE_MEDIA_QUERY = '(max-width: 767px)';
+export const WORKBENCH_PHONE_MEDIA_QUERY = PHONE_MEDIA_QUERY;
 export const WORKBENCH_DOCK_MIN_VIEWPORT = 1440;
 export const WORKBENCH_DEFAULT_WIDTH = 360;
 export const WORKBENCH_MIN_WIDTH = 300;
@@ -171,11 +172,6 @@ function currentViewportWidth(): number {
     return 1440;
   }
   return window.innerWidth;
-}
-
-function isPhoneViewport(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia(WORKBENCH_PHONE_MEDIA_QUERY).matches;
 }
 
 /**
@@ -492,7 +488,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
   };
 });
 
-/** Toggles Workbench open/closed on desktop (no-op on phone `<768px`). */
+/** Toggles Workbench open/closed on desktop (no-op on phones). */
 export function requestToggleWorkbench(): void {
   useWorkbenchStore.getState().toggle();
 }
@@ -505,7 +501,7 @@ export function openTaskDialog(taskRef: string): void {
 /**
  * Triggered by `+ New -> New task`, `create:task ...`, or cross-pillar
  * "Add to Tasks -> New task". Opens Workbench on the Tasks tab on desktop,
- * or opens the phone quick-add dialog on `<768px`.
+ * or opens the phone quick-add dialog on phones.
  */
 export function requestWorkbenchQuickAdd(seed?: CreateActionSeed | TaskQuickAddPrefill): void {
   useWorkbenchStore.getState().requestQuickAdd(seed);

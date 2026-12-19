@@ -33,21 +33,19 @@
     box-shadow: none;
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] {
-      inset-block: calc(var(--workspace-header-size) + 0.75rem) 0.75rem;
-      inset-inline-end: 0.75rem;
-      inline-size: calc(var(--workbench-width, 360px) - 0.75rem);
-      min-inline-size: calc(300px - 0.75rem);
-      max-inline-size: calc(min(560px, 50vw) - 0.75rem);
-      border-radius: 0.625rem;
-      border-inline-start: 0;
-      box-shadow: var(--shadow-sheet);
-    }
+  :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] {
+    inset-block: calc(var(--workspace-header-size) + 0.75rem) 0.75rem;
+    inset-inline-end: 0.75rem;
+    inline-size: calc(var(--workbench-width, 360px) - 0.75rem);
+    min-inline-size: calc(300px - 0.75rem);
+    max-inline-size: calc(min(560px, 50vw) - 0.75rem);
+    border-radius: 0.625rem;
+    border-inline-start: 0;
+    box-shadow: var(--shadow-sheet);
+  }
 
-    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] .workbench-header {
-      background: var(--bg-sidebar);
-    }
+  :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] .workbench-header {
+    background: var(--bg-sidebar);
   }
 
   .workbench-drawer[data-dragging="true"] {
@@ -297,10 +295,8 @@
     color: var(--text-muted);
   }
 
-  @media (width < 768px) {
-    .workbench-drawer {
-      display: none;
-    }
+  :root[data-surface="phone"] .workbench-drawer {
+    display: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -331,7 +327,7 @@
     }
   }
 
-  @media (forced-colors: active) and (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+  @media (forced-colors: active) {
     :root:is([data-surface="inset"], [data-surface="hybrid"]) .workbench-drawer[data-docked="true"] {
       border: 1px solid CanvasText;
       box-shadow: none;

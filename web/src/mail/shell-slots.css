@@ -68,34 +68,44 @@
     pointer-events: auto;
   }
 
-  /* Phone tab bar, in every app: the same pill beside the top of the centred
+  /* Phone app bar, in every app: the same pill beside the top of the centred
      icon (as specific as the rule above, so it wins), and the compose mount
      rides above the tab bar. */
-  @media (width < 768px) {
-    .rail .rail-pillars .mail-rail-slot {
-      position: absolute;
+  :root[data-surface="phone"] .rail .rail-pillars .mail-rail-slot {
+    position: absolute;
+    inset-block-start: 0.125rem;
+    inset-inline: calc(50% + 0.75rem) auto;
+    margin-inline-start: 0;
+  }
+
+  :root[data-surface="phone"] .rail .rail-pillars .mail-rail-slot:not(:has(.mail-rail-count)) {
+    inset-block-start: 0.25rem;
+    inset-inline: calc(50% + 0.5rem) auto;
+  }
+
+  :root[data-surface="phone"] .rail .rail-pillars .mail-rail-count {
+    @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
+    block-size: 1rem;
+    background: var(--accent);
+    color: var(--accent-fg);
+    box-shadow: 0 0 0 2px var(--bg-rail);
+  }
+
+  :root[data-surface="phone"] .mail-composer-mount {
+    inset-block-end: var(--tab-bar-size, 4.25rem);
+    inset-inline-end: 0.5rem;
+    max-inline-size: calc(100% - 1rem);
+  }
+
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .rail .rail-pillars .mail-rail-slot {
       inset-block-start: 0.125rem;
-      inset-inline: calc(50% + 0.75rem) auto;
-      margin-inline-start: 0;
+      inset-inline: auto 0.125rem;
     }
 
-    .rail .rail-pillars .mail-rail-slot:not(:has(.mail-rail-count)) {
+    :root[data-surface="phone"] .rail .rail-pillars .mail-rail-slot:not(:has(.mail-rail-count)) {
       inset-block-start: 0.25rem;
-      inset-inline: calc(50% + 0.5rem) auto;
-    }
-
-    .rail .rail-pillars .mail-rail-count {
-      @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
-      block-size: 1rem;
-      background: var(--accent);
-      color: var(--accent-fg);
-      box-shadow: 0 0 0 2px var(--bg-rail);
-    }
-
-    .mail-composer-mount {
-      inset-block-end: var(--tab-bar-size, 4.25rem);
-      inset-inline-end: 0.5rem;
-      max-inline-size: calc(100% - 1rem);
+      inset-inline: auto 0.25rem;
     }
   }
 }

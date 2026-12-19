@@ -4,7 +4,9 @@ import { useCallback, useEffect, useId, useState } from 'react';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
+import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
+import { useIsPhone } from '../lib/phone';
 import { ContactForm } from './contact-form';
 import './contacts.css';
 import { displayName } from './contact-list';
@@ -80,22 +82,45 @@ export function AddContactSheet({ userID, name, address, close }: {
   });
   const noBooks = !query.isPending && !query.hasNextPage && books.length === 0;
   const onDirty = useCallback(() => undefined, []);
+  const phone = useIsPhone();
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   return (
-    <ContactForm asSheet etag="" changed={false} initial={initial} onDirty={onDirty}
-      pending={save.isPending || !book} photos={!!book?.photos_writable} cancel={() => { if (!save.isPending) close(); }}
-      save={(body, key) => { if (book) save.mutate({ body, key, book: book.id }); }}
-      extra={<div className="contact-add-book">
-        {books.length > 1 && <>
-          <label htmlFor={bookField}>Address Book</label>
-          <select id={bookField} value={book?.id ?? ''} onChange={(event) => setBookID(event.target.value)}>
-            {books.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-          </select>
-        </>}
-        {books.length === 1 && <p>Saves to {book?.name}</p>}
-        {noBooks && <p role="alert">No Address Book can take new Contacts. Create one in Contacts first.</p>}
-        {query.isError && <p role="alert">Could not load your Address Books.</p>}
-        {save.error && <p role="alert">{save.error.message}</p>}
-      </div>} />
+    <>
+      <ContactForm asSheet etag="" changed={false} initial={initial} onDirty={onDirty}
+        pending={save.isPending} saveDisabled={!book} saveError={save.error}
+        onClearSaveError={save.error ? () => save.reset() : undefined}
+        photos={!!book?.photos_writable}
+        cancel={() => {
+          if (save.isPending) return;
+          if (phone) setConfirmDiscard(true);
+          else close();
+        }}
+        dismiss={() => { if (!save.isPending) close(); }}
+        save={(body, key) => { if (book) save.mutate({ body, key, book: book.id }); }}
+        extra={<div className="contact-add-book">
+          {books.length > 1 && <>
+            <label htmlFor={bookField}>Address Book</label>
+            <select id={bookField} value={book?.id ?? ''} onChange={(event) => setBookID(event.target.value)}>
+              {books.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          </>}
+          {books.length === 1 && <p>Saves to {book?.name}</p>}
+          {noBooks && <p role="alert">No Address Book can take new Contacts. Create one in Contacts first.</p>}
+          {query.isError && <p role="alert">Could not load your Address Books.</p>}
+        </div>} />
+      {confirmDiscard && (
+        <ConfirmDialog
+          title="Discard your changes?"
+          message="The changes to this contact are not saved."
+          confirmLabel="Discard changes"
+          cancelLabel="Keep editing"
+          destructive
+          testID="discard-contact"
+          onConfirm={() => { setConfirmDiscard(false); close(); }}
+          close={() => setConfirmDiscard(false)}
+        />
+      )}
+    </>
   );
 }

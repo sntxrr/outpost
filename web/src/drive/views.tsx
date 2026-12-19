@@ -1,4 +1,3 @@
-import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowDownUp, Check, Info, LayoutGrid, List, X } from 'lucide-react';
 import { useEffect, useRef, useSyncExternalStore, type ReactNode, type Ref } from 'react';
@@ -6,7 +5,16 @@ import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import { IconButton } from '../components/ui/icon-button';
 import { RelativeTime } from '../components/ui/relative-time';
-import { Menu, MenuTrigger } from '../components/ui/menu';
+import {
+  Menu,
+  MenuCheckboxIndicator,
+  MenuCheckboxItem,
+  MenuRadioGroup,
+  MenuRadioIndicator,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+} from '../components/ui/menu';
 import {
   formatDateTime,
   getDateTimePreferences,
@@ -72,7 +80,7 @@ type DriveViewProps = {
 
 export function DriveViewMenu(props: DriveViewProps) {
   return (
-    <Menu side="bottom" trigger={<MenuTrigger render={<IconButton icon={props.layout === 'grid' ? LayoutGrid : List} label="View" />} />}>
+    <Menu side="bottom" label="View options" trigger={<MenuTrigger render={<IconButton icon={props.layout === 'grid' ? LayoutGrid : List} label="View" />} />}>
       <DriveViewChoices {...props} />
     </Menu>
   );
@@ -84,23 +92,23 @@ export function DriveViewChoices({
 }: DriveViewProps) {
   return <>
     {folderLayout !== undefined && (
-      <BaseMenu.RadioGroup value={folderLayout} onValueChange={(value) => setFolderLayout(value as FolderLayout)} aria-label="This folder">
+      <MenuRadioGroup value={folderLayout} onValueChange={(value) => setFolderLayout(value as FolderLayout)} aria-label="This folder">
         <div aria-hidden="true" className="drive-menu-label">This folder</div>
         <LayoutChoice disabled={disabled} value="default">Default ({effectiveLayout === 'grid' ? 'Grid' : 'List'})</LayoutChoice>
         <LayoutChoice disabled={disabled} value="list">List</LayoutChoice>
         <LayoutChoice disabled={disabled} value="grid">Grid</LayoutChoice>
-      </BaseMenu.RadioGroup>
+      </MenuRadioGroup>
     )}
-    <BaseMenu.RadioGroup value={fallback} onValueChange={(value) => setFallback(value as Layout)} aria-label="Default for other folders">
+    <MenuRadioGroup value={fallback} onValueChange={(value) => setFallback(value as Layout)} aria-label="Default for other folders">
       <div aria-hidden="true" className="drive-menu-label">Default for other folders</div>
       <LayoutChoice disabled={disabled} value="list">List</LayoutChoice>
       <LayoutChoice disabled={disabled} value="grid">Grid</LayoutChoice>
-    </BaseMenu.RadioGroup>
-    <BaseMenu.Separator className="drive-menu-separator" />
-    <BaseMenu.CheckboxItem className="menu-item drive-menu-choice" checked={showHidden} disabled={disabled} closeOnClick onCheckedChange={setHidden}>
-      <span className="drive-menu-indicator"><BaseMenu.CheckboxItemIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></BaseMenu.CheckboxItemIndicator></span>
+    </MenuRadioGroup>
+    <MenuSeparator className="drive-menu-separator" />
+    <MenuCheckboxItem className="menu-item drive-menu-choice" checked={showHidden} disabled={disabled} closeOnClick onCheckedChange={setHidden}>
+      <span className="drive-menu-indicator"><MenuCheckboxIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuCheckboxIndicator></span>
       Show hidden files
-    </BaseMenu.CheckboxItem>
+    </MenuCheckboxItem>
   </>;
 }
 
@@ -115,7 +123,7 @@ type DriveSortProps = { sort: DriveSort; order: DriveOrder; setSort: (sort: Driv
 /** The sort control for grid view; list view sorts from its column headers. */
 export function DriveSortMenu(props: DriveSortProps) {
   return (
-    <Menu side="bottom" trigger={<MenuTrigger render={<IconButton icon={ArrowDownUp} label="Sort" />} />}>
+    <Menu side="bottom" label="Sort options" trigger={<MenuTrigger render={<IconButton icon={ArrowDownUp} label="Sort" />} />}>
       <DriveSortChoices {...props} />
     </Menu>
   );
@@ -124,25 +132,25 @@ export function DriveSortMenu(props: DriveSortProps) {
 /** The Sort menu's choices, for a menu of their own or the phone header's one menu. */
 export function DriveSortChoices({ sort, order, setSort }: DriveSortProps) {
   return <>
-    <BaseMenu.RadioGroup value={sort} onValueChange={(value) => setSort(value as DriveSort, defaultOrder(value as DriveSort))} aria-label="Sort by">
+    <MenuRadioGroup value={sort} onValueChange={(value) => setSort(value as DriveSort, defaultOrder(value as DriveSort))} aria-label="Sort by">
       <div aria-hidden="true" className="drive-menu-label">Sort by</div>
       {(Object.keys(sortLabels) as DriveSort[]).map((value) => (
         <Choice key={value} value={value}>{sortLabels[value]}</Choice>
       ))}
-    </BaseMenu.RadioGroup>
-    <BaseMenu.Separator className="drive-menu-separator" />
-    <BaseMenu.RadioGroup value={order} onValueChange={(value) => setSort(sort, value as DriveOrder)} aria-label="Order">
+    </MenuRadioGroup>
+    <MenuSeparator className="drive-menu-separator" />
+    <MenuRadioGroup value={order} onValueChange={(value) => setSort(sort, value as DriveOrder)} aria-label="Order">
       <Choice value="asc">Ascending</Choice>
       <Choice value="desc">Descending</Choice>
-    </BaseMenu.RadioGroup>
+    </MenuRadioGroup>
   </>;
 }
 
 function Choice({ value, children }: { value: string; children: ReactNode }) {
-  return <BaseMenu.RadioItem value={value} className="menu-item drive-menu-choice" closeOnClick>
-    <span className="drive-menu-indicator"><BaseMenu.RadioItemIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></BaseMenu.RadioItemIndicator></span>
+  return <MenuRadioItem value={value} className="menu-item drive-menu-choice" closeOnClick>
+    <span className="drive-menu-indicator"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>
     {children}
-  </BaseMenu.RadioItem>;
+  </MenuRadioItem>;
 }
 
 export function DetailsButton({ detailsID, detailsOpen, toggleDetails, detailsButton, shortcut = 'i' }: {
@@ -153,10 +161,10 @@ export function DetailsButton({ detailsID, detailsOpen, toggleDetails, detailsBu
 }
 
 function LayoutChoice({ value, disabled, children }: { value: FolderLayout; disabled: boolean; children: ReactNode }) {
-  return <BaseMenu.RadioItem value={value} className="menu-item drive-menu-choice" disabled={disabled} closeOnClick>
-    <span className="drive-menu-indicator"><BaseMenu.RadioItemIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></BaseMenu.RadioItemIndicator></span>
+  return <MenuRadioItem value={value} className="menu-item drive-menu-choice" disabled={disabled} closeOnClick>
+    <span className="drive-menu-indicator"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>
     {children}
-  </BaseMenu.RadioItem>;
+  </MenuRadioItem>;
 }
 
 /*

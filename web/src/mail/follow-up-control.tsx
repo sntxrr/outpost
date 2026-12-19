@@ -14,6 +14,7 @@ import {
 import { IconButton } from '../components/ui/icon-button';
 import { showToast } from '../components/ui/toast';
 import { useDateTimePreferences } from '../lib/date-time';
+import { useIsPhone } from '../lib/phone';
 import { useMailMessage } from './api';
 import {
   useCancelMailFollowUp,
@@ -30,6 +31,7 @@ import {
   wallClockParts,
   type FollowUpPreset,
 } from './follow-ups-times';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 const FollowUpCustomForm = lazy(() =>
   import('./follow-up-custom-form').then((mod) => ({ default: mod.FollowUpCustomForm })),
@@ -56,10 +58,12 @@ function useFollowUpMenuState({
 }) {
   const menuID = useId();
   const triggerID = useId();
+  const isPhone = useIsPhone();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
+  const [phoneMenuOpen, setPhoneMenuOpen] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
   const [presets, setPresets] = useState<FollowUpPreset[]>(() => followUpPresets(new Date()));
   const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
   const [customDate, setCustomDate] = useState('');
@@ -71,12 +75,47 @@ function useFollowUpMenuState({
   const customTimeValidRef = useRef(true);
   const enterOnOpen = useRef(false);
 
-  const items = useCallback(
-    () => Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []),
-    [],
-  );
+  const phoneMenuModal = usePhoneNativeDialog({
+    open: phoneMenuOpen,
+    dirty: false,
+    onClose: () => {
+      setPhoneMenuOpen(false);
+      setExpanded(false);
+      triggerRef.current?.focus();
+    },
+  });
+
+  const customModal = usePhoneNativeDialog({
+    open: customOpen,
+    desktopLightDismiss: false,
+    onClose: () => {
+      setCustomOpen(false);
+      triggerRef.current?.focus();
+    },
+  });
+
+  const items = useCallback(() => {
+    const host = isPhone ? phoneMenuModal.dialogRef.current : menuRef.current;
+    return Array.from(host?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  }, [isPhone, phoneMenuModal.dialogRef]);
+
+  const openPhoneMenu = useCallback(() => {
+    setPresets(followUpPresets(new Date()));
+    setPhoneMenuOpen(true);
+    setExpanded(true);
+    const dialog = phoneMenuModal.dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }, [phoneMenuModal.dialogRef]);
 
   const open = useCallback(() => {
+    if (isPhone) {
+      if (phoneMenuModal.dialogRef.current?.open) {
+        items()[0]?.focus();
+        return;
+      }
+      openPhoneMenu();
+      return;
+    }
     const menu = menuRef.current;
     if (!menu || menu.matches(':popover-open')) {
       items()[0]?.focus();
@@ -84,12 +123,15 @@ function useFollowUpMenuState({
     }
     enterOnOpen.current = true;
     triggerRef.current?.click();
-  }, [items]);
+  }, [isPhone, items, openPhoneMenu, phoneMenuModal.dialogRef]);
 
   const close = useCallback(() => {
+    if (phoneMenuModal.dialogRef.current?.open) {
+      phoneMenuModal.closeDialog();
+    }
     const menu = menuRef.current;
     if (menu?.matches(':popover-open')) menu.hidePopover();
-  }, []);
+  }, [phoneMenuModal]);
 
   const choose = useCallback(
     (remindAt: Date) => {
@@ -112,8 +154,9 @@ function useFollowUpMenuState({
     setCustomTime(initial.time);
     setCustomError('');
     setCustomSession((n) => n + 1);
-    dialogRef.current?.showModal();
-  }, [close, currentRemindAt, zone]);
+    setCustomOpen(true);
+    customModal.dialogRef.current?.showModal();
+  }, [close, currentRemindAt, customModal.dialogRef, zone]);
 
   const submitCustom = useCallback(() => {
     if (!customTimeValidRef.current) return;
@@ -126,9 +169,9 @@ function useFollowUpMenuState({
       setCustomError('Pick a follow-up time in the future.');
       return;
     }
-    dialogRef.current?.close();
+    customModal.closeDialog();
     onSelectTime(remindAt);
-  }, [onSelectTime, zone]);
+  }, [customModal, onSelectTime, zone]);
 
   const onMenuKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
@@ -152,9 +195,11 @@ function useFollowUpMenuState({
   return {
     menuID,
     triggerID,
+    isPhone,
     triggerRef,
     menuRef,
-    dialogRef,
+    phoneMenuModal,
+    customModal,
     expanded,
     presets,
     customToday,
@@ -163,6 +208,7 @@ function useFollowUpMenuState({
     customError,
     customSession,
     open,
+    openPhoneMenu,
     close,
     choose,
     openCustom,
@@ -221,6 +267,36 @@ export function FollowUpRescheduleMenu({
   const dateTimePrefs = useDateTimePreferences(userID);
   const menu = useFollowUpMenuState({ zone, currentRemindAt, onSelectTime });
 
+  const menuItemsContent = (
+    <div role="menu" aria-labelledby={menu.triggerID} onKeyDown={menu.onMenuKeyDown}>
+      <p className="mail-follow-up-heading">Reschedule follow-up…</p>
+      {menu.presets.map((preset) => (
+        <button
+          key={preset.id}
+          type="button"
+          role="menuitem"
+          className="mail-follow-up-item"
+          onClick={() => menu.choose(preset.remindAt)}
+          onPointerMove={(event) => event.currentTarget.focus()}
+        >
+          <span>{preset.label}</span>
+          <small>{formatFollowUpTime(preset.remindAt, zone, dateTimePrefs)}</small>
+        </button>
+      ))}
+      <button
+        type="button"
+        role="menuitem"
+        className="mail-follow-up-item"
+        onClick={menu.openCustom}
+        onPointerMove={(event) => event.currentTarget.focus()}
+      >
+        <span>
+          <CalendarClock size={14} aria-hidden="true" /> Pick date &amp; time…
+        </span>
+      </button>
+    </div>
+  );
+
   return (
     <>
       <button
@@ -231,8 +307,18 @@ export function FollowUpRescheduleMenu({
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={menu.expanded}
-        popoverTarget={menu.menuID}
+        popoverTarget={menu.isPhone ? undefined : menu.menuID}
         data-testid={testID}
+        onClick={(event) => {
+          if (disabled) {
+            event.preventDefault();
+            return;
+          }
+          if (menu.isPhone) {
+            event.preventDefault();
+            menu.openPhoneMenu();
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown') {
             event.preventDefault();
@@ -243,53 +329,48 @@ export function FollowUpRescheduleMenu({
         <CalendarClock size={14} aria-hidden="true" />
         <span>{label}</span>
       </button>
-      <div
-        ref={menu.menuRef}
-        id={menu.menuID}
-        popover="auto"
-        className="mail-follow-up-menu"
-        data-testid="mail-follow-up-menu"
-        onBeforeToggle={(event) => menu.onBeforeToggle(event.newState)}
-        onToggle={(event) => menu.onToggle(event.newState)}
-      >
-        <div role="menu" aria-labelledby={menu.triggerID} onKeyDown={menu.onMenuKeyDown}>
-          <p className="mail-follow-up-heading">Reschedule follow-up…</p>
-          {menu.presets.map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              role="menuitem"
-              className="mail-follow-up-item"
-              onClick={() => menu.choose(preset.remindAt)}
-              onPointerMove={(event) => event.currentTarget.focus()}
-            >
-              <span>{preset.label}</span>
-              <small>{formatFollowUpTime(preset.remindAt, zone, dateTimePrefs)}</small>
-            </button>
-          ))}
-          <button
-            type="button"
-            role="menuitem"
-            className="mail-follow-up-item"
-            onClick={menu.openCustom}
-            onPointerMove={(event) => event.currentTarget.focus()}
-          >
-            <span>
-              <CalendarClock size={14} aria-hidden="true" /> Pick date &amp; time…
-            </span>
-          </button>
+      {!menu.isPhone && (
+        <div
+          ref={menu.menuRef}
+          id={menu.menuID}
+          popover="auto"
+          className="mail-follow-up-menu"
+          data-testid="mail-follow-up-menu"
+          onBeforeToggle={(event) => menu.onBeforeToggle(event.newState)}
+          onToggle={(event) => menu.onToggle(event.newState)}
+        >
+          {menuItemsContent}
         </div>
-      </div>
+      )}
+      {menu.isPhone && (
+        <dialog
+          {...menu.phoneMenuModal.dialogProps}
+          className={`mail-follow-up-dialog mail-follow-up-sheet ${PHONE_OVERLAY_CLASSES.sheet}`}
+          aria-label="Reschedule follow-up"
+          data-testid="mail-follow-up-menu"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') event.stopPropagation();
+          }}
+        >
+          <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
+          <div className="mail-follow-up-sheet-body">{menuItemsContent}</div>
+          <div className="mail-follow-up-sheet-footer">
+            <button type="button" className="secondary-button mail-follow-up-sheet-cancel" onClick={menu.close}>
+              Cancel
+            </button>
+          </div>
+        </dialog>
+      )}
       <dialog
-        ref={menu.dialogRef}
-        className="mail-follow-up-dialog"
+        {...menu.customModal.dialogProps}
+        className={`mail-follow-up-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
         aria-labelledby={`${menu.menuID}-custom`}
         data-testid="mail-follow-up-custom-dialog"
         onKeyDown={(event) => {
           if (event.key === 'Escape') event.stopPropagation();
         }}
-        onClose={() => menu.triggerRef.current?.focus()}
       >
+        <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
         {menu.customSession > 0 && (
           <Suspense fallback={null}>
             <FollowUpCustomForm
@@ -308,7 +389,7 @@ export function FollowUpRescheduleMenu({
               onTimeChange={menu.onTimeChange}
               onTimeValidityChange={menu.onTimeValidityChange}
               onSubmit={menu.submitCustom}
-              onCancel={() => menu.dialogRef.current?.close()}
+              onCancel={menu.customModal.closeDialog}
             />
           </Suspense>
         )}
@@ -415,6 +496,76 @@ export const MailFollowUpControl = forwardRef<FollowUpControlHandle, MailFollowU
       ? formatFollowUpTime(new Date(followUp.remind_at), zone, dateTimePrefs)
       : '';
 
+    const menuItemsContent = (
+      <div role="menu" aria-labelledby={menu.triggerID} onKeyDown={menu.onMenuKeyDown}>
+        {followUp ? (
+          <>
+            <p className="mail-follow-up-heading">
+              {followUp.status === 'due'
+                ? `Follow-up due · ${activeTimeLabel}`
+                : `Follow up · ${activeTimeLabel}`}
+            </p>
+            <p className="mail-follow-up-subheading">Reschedule</p>
+          </>
+        ) : (
+          <p className="mail-follow-up-heading">Follow up if no reply…</p>
+        )}
+        {menu.presets.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            role="menuitem"
+            className="mail-follow-up-item"
+            onClick={() => menu.choose(preset.remindAt)}
+            onPointerMove={(event) => event.currentTarget.focus()}
+          >
+            <span>{preset.label}</span>
+            <small>{formatFollowUpTime(preset.remindAt, zone, dateTimePrefs)}</small>
+          </button>
+        ))}
+        <button
+          type="button"
+          role="menuitem"
+          className="mail-follow-up-item"
+          onClick={menu.openCustom}
+          onPointerMove={(event) => event.currentTarget.focus()}
+        >
+          <span>
+            <CalendarClock size={14} aria-hidden="true" /> Pick date &amp; time…
+          </span>
+        </button>
+        {followUp && (
+          <>
+            <hr className="mail-follow-up-divider" />
+            <button
+              type="button"
+              role="menuitem"
+              className="mail-follow-up-item"
+              data-testid="mail-follow-up-mark-done"
+              onClick={handleMarkDone}
+              onPointerMove={(event) => event.currentTarget.focus()}
+            >
+              <span>
+                <Check size={14} aria-hidden="true" /> Mark done
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="mail-follow-up-item mail-follow-up-item-danger"
+              data-testid="mail-follow-up-cancel"
+              onClick={handleCancel}
+              onPointerMove={(event) => event.currentTarget.focus()}
+            >
+              <span>
+                <X size={14} aria-hidden="true" /> Cancel
+              </span>
+            </button>
+          </>
+        )}
+      </div>
+    );
+
     return (
       <>
         {followUp ? (
@@ -429,14 +580,21 @@ export const MailFollowUpControl = forwardRef<FollowUpControlHandle, MailFollowU
             aria-haspopup="menu"
             aria-expanded={menu.expanded}
             aria-disabled={busy || undefined}
-            popoverTarget={menu.menuID}
+            popoverTarget={menu.isPhone ? undefined : menu.menuID}
             title={
               followUp.status === 'due'
                 ? `Follow-up due (${activeTimeLabel})`
                 : `Follow up if no reply by ${activeTimeLabel}`
             }
             onClick={(event) => {
-              if (busy) event.preventDefault();
+              if (busy) {
+                event.preventDefault();
+                return;
+              }
+              if (menu.isPhone) {
+                event.preventDefault();
+                menu.openPhoneMenu();
+              }
             }}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
@@ -458,10 +616,17 @@ export const MailFollowUpControl = forwardRef<FollowUpControlHandle, MailFollowU
             aria-haspopup="menu"
             aria-expanded={menu.expanded}
             aria-disabled={busy || undefined}
-            popoverTarget={menu.menuID}
+            popoverTarget={menu.isPhone ? undefined : menu.menuID}
             data-testid="mail-follow-up-trigger"
             onClick={(event) => {
-              if (busy) event.preventDefault();
+              if (busy) {
+                event.preventDefault();
+                return;
+              }
+              if (menu.isPhone) {
+                event.preventDefault();
+                menu.openPhoneMenu();
+              }
             }}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
@@ -472,94 +637,50 @@ export const MailFollowUpControl = forwardRef<FollowUpControlHandle, MailFollowU
           />
         )}
 
-        <div
-          ref={menu.menuRef}
-          id={menu.menuID}
-          popover="auto"
-          className="mail-follow-up-menu"
-          data-testid="mail-follow-up-menu"
-          onBeforeToggle={(event) => menu.onBeforeToggle(event.newState)}
-          onToggle={(event) => menu.onToggle(event.newState)}
-        >
-          <div role="menu" aria-labelledby={menu.triggerID} onKeyDown={menu.onMenuKeyDown}>
-            {followUp ? (
-              <>
-                <p className="mail-follow-up-heading">
-                  {followUp.status === 'due'
-                    ? `Follow-up due · ${activeTimeLabel}`
-                    : `Follow up · ${activeTimeLabel}`}
-                </p>
-                <p className="mail-follow-up-subheading">Reschedule</p>
-              </>
-            ) : (
-              <p className="mail-follow-up-heading">Follow up if no reply…</p>
-            )}
-            {menu.presets.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                role="menuitem"
-                className="mail-follow-up-item"
-                onClick={() => menu.choose(preset.remindAt)}
-                onPointerMove={(event) => event.currentTarget.focus()}
-              >
-                <span>{preset.label}</span>
-                <small>{formatFollowUpTime(preset.remindAt, zone, dateTimePrefs)}</small>
-              </button>
-            ))}
-            <button
-              type="button"
-              role="menuitem"
-              className="mail-follow-up-item"
-              onClick={menu.openCustom}
-              onPointerMove={(event) => event.currentTarget.focus()}
-            >
-              <span>
-                <CalendarClock size={14} aria-hidden="true" /> Pick date &amp; time…
-              </span>
-            </button>
-            {followUp && (
-              <>
-                <hr className="mail-follow-up-divider" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="mail-follow-up-item"
-                  data-testid="mail-follow-up-mark-done"
-                  onClick={handleMarkDone}
-                  onPointerMove={(event) => event.currentTarget.focus()}
-                >
-                  <span>
-                    <Check size={14} aria-hidden="true" /> Mark done
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="mail-follow-up-item mail-follow-up-item-danger"
-                  data-testid="mail-follow-up-cancel"
-                  onClick={handleCancel}
-                  onPointerMove={(event) => event.currentTarget.focus()}
-                >
-                  <span>
-                    <X size={14} aria-hidden="true" /> Cancel
-                  </span>
-                </button>
-              </>
-            )}
+        {!menu.isPhone && (
+          <div
+            ref={menu.menuRef}
+            id={menu.menuID}
+            popover="auto"
+            className="mail-follow-up-menu"
+            data-testid="mail-follow-up-menu"
+            onBeforeToggle={(event) => menu.onBeforeToggle(event.newState)}
+            onToggle={(event) => menu.onToggle(event.newState)}
+          >
+            {menuItemsContent}
           </div>
-        </div>
+        )}
+
+        {menu.isPhone && (
+          <dialog
+            {...menu.phoneMenuModal.dialogProps}
+            className={`mail-follow-up-dialog mail-follow-up-sheet ${PHONE_OVERLAY_CLASSES.sheet}`}
+            aria-label="Follow up if no reply"
+            data-testid="mail-follow-up-menu"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') event.stopPropagation();
+            }}
+          >
+            <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
+            <div className="mail-follow-up-sheet-body">{menuItemsContent}</div>
+            <div className="mail-follow-up-sheet-footer">
+              <button type="button" className="secondary-button mail-follow-up-sheet-cancel" onClick={menu.close}>
+                Cancel
+              </button>
+            </div>
+          </dialog>
+        )}
 
         <dialog
-          ref={menu.dialogRef}
-          className="mail-follow-up-dialog"
+          {...menu.customModal.dialogProps}
+          className={`mail-follow-up-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
           aria-labelledby={`${menu.menuID}-custom`}
           data-testid="mail-follow-up-custom-dialog"
           onKeyDown={(event) => {
             if (event.key === 'Escape') event.stopPropagation();
           }}
-          onClose={() => menu.triggerRef.current?.focus()}
         >
+          <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
           {menu.customSession > 0 && (
             <Suspense fallback={null}>
               <FollowUpCustomForm
@@ -578,7 +699,7 @@ export const MailFollowUpControl = forwardRef<FollowUpControlHandle, MailFollowU
                 onTimeChange={menu.onTimeChange}
                 onTimeValidityChange={menu.onTimeValidityChange}
                 onSubmit={menu.submitCustom}
-                onCancel={() => menu.dialogRef.current?.close()}
+                onCancel={menu.customModal.closeDialog}
               />
             </Suspense>
           )}
@@ -609,7 +730,6 @@ export function FollowUpPickerDialog({
 }) {
   const titleID = useId();
   const dateTimePrefs = useDateTimePreferences(userID);
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const messageQuery = useMailMessage(userID, messageID);
   const activeFollowUp = messageQuery.data?.follow_up ?? initialFollowUp ?? null;
   const createFollowUp = useCreateMailFollowUp(userID);
@@ -633,13 +753,21 @@ export function FollowUpPickerDialog({
   const customTimeRef = useRef(initialCustom.time);
   const customTimeValidRef = useRef(true);
 
+  const modal = usePhoneNativeDialog({
+    open: true,
+    dirty: showCustom ? undefined : false,
+    busy,
+    desktopLightDismiss: false,
+    onClose,
+  });
+
   useEffect(() => {
-    const dialog = dialogRef.current;
+    const dialog = modal.dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
-  }, []);
+  }, [modal.dialogRef]);
 
   const choose = (remindAt: Date) => {
-    dialogRef.current?.close();
+    modal.closeDialog();
     if (activeFollowUp) {
       void rescheduleFollowUp
         .mutateAsync({ followUpID: activeFollowUp.id, remindAt })
@@ -669,7 +797,7 @@ export function FollowUpPickerDialog({
 
   const handleMarkDone = () => {
     if (!activeFollowUp) return;
-    dialogRef.current?.close();
+    modal.closeDialog();
     void completeFollowUp
       .mutateAsync(activeFollowUp.id)
       .then(() => {
@@ -682,7 +810,7 @@ export function FollowUpPickerDialog({
 
   const handleCancel = () => {
     if (!activeFollowUp) return;
-    dialogRef.current?.close();
+    modal.closeDialog();
     void cancelFollowUp
       .mutateAsync(activeFollowUp.id)
       .then(() => {
@@ -713,8 +841,8 @@ export function FollowUpPickerDialog({
 
   return (
     <dialog
-      ref={dialogRef}
-      className="mail-follow-up-dialog"
+      {...modal.dialogProps}
+      className={`mail-follow-up-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       aria-labelledby={titleID}
       data-testid="mail-follow-up-dialog"
       onKeyDown={(event) => {
@@ -722,10 +850,10 @@ export function FollowUpPickerDialog({
       }}
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        if (!busy) modal.closeDialog();
       }}
-      onClose={onClose}
     >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
       {showCustom ? (
         <Suspense fallback={null}>
           <FollowUpCustomForm
@@ -754,7 +882,7 @@ export function FollowUpPickerDialog({
               if (!valid) setCustomError('');
             }}
             onSubmit={submitCustom}
-            onCancel={onClose}
+            onCancel={modal.closeDialog}
           />
         </Suspense>
       ) : (
@@ -828,7 +956,7 @@ export function FollowUpPickerDialog({
             </>
           )}
           <div className="mail-follow-up-dialog-actions mail-follow-up-dialog-actions-spaced">
-            <button type="button" className="secondary-button" onClick={onClose}>
+            <button type="button" className="secondary-button" onClick={modal.closeDialog}>
               Close
             </button>
           </div>

@@ -27,8 +27,8 @@ function timeRemaining(expires: Date) {
   return dayFormat.format(Math.ceil(remaining / day));
 }
 
-export function DriveTrash({ userID, title, readOnly = false }: {
-  userID: string; title: RefObject<HTMLHeadingElement | null>; readOnly?: boolean;
+export function DriveTrash({ userID, title, readOnly = false, compact = false }: {
+  userID: string; title: RefObject<HTMLHeadingElement | null>; readOnly?: boolean; compact?: boolean;
 }) {
   const dateTimePrefs = useDateTimePreferences(userID);
   const queryClient = useQueryClient();
@@ -119,30 +119,64 @@ export function DriveTrash({ userID, title, readOnly = false }: {
       {query.isSuccess && items.length === 0 && !query.hasNextPage && <p>Trash is empty.</p>}
       {items.length > 0 && (
         <div className="drive-table-scroll" tabIndex={0} role="region" aria-label="Trashed items">
-          <table className="drive-table drive-trash-table" aria-label="Trashed items">
-            <thead>
-              <tr><th scope="col">Original path</th><th scope="col">Size</th><th scope="col">Time remaining</th><th scope="col">Actions</th></tr>
-            </thead>
-            <tbody>
-              {items.map((item) => {
-                const Icon = item.kind === 'folder' ? Folder : File;
-                const expires = new Date(item.expires_at);
-                return (
-                  <tr key={item.id}>
-                    <th scope="row"><span className="drive-item-name"><Icon size={16} aria-label={item.kind} /><bdi>{item.original_path}</bdi></span></th>
-                    <td>{formatSize(item.size_bytes)}</td>
-                    <td><time dateTime={item.expires_at} title={formatDateTime(item.expires_at, dateTimePrefs, { style: 'medium' }) || item.expires_at}>{timeRemaining(expires)}</time></td>
-                    <td><div className="drive-trash-actions">
-                      <button type="button" className="secondary-button" disabled={busy}
-                        onClick={() => void restore(item)}>Restore</button>
-                      <button type="button" className="secondary-button" disabled={busy}
-                        onClick={() => setPurgeAction({ kind: 'item', item })}>Delete permanently</button>
-                    </div></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          {compact ? (
+            <table className="drive-table drive-trash-table" data-compact="" aria-label="Trashed items">
+              <thead className="drive-compact-head">
+                <tr><th scope="col">Trashed item</th></tr>
+              </thead>
+              <tbody>
+                {items.map((item) => {
+                  const Icon = item.kind === 'folder' ? Folder : File;
+                  const expires = new Date(item.expires_at);
+                  return (
+                    <tr key={item.id}>
+                      <td className="drive-trash-compact-cell">
+                        <span className="drive-item-name">
+                          <Icon size={16} aria-label={item.kind} />
+                          <bdi>{item.original_path}</bdi>
+                        </span>
+                        <span className="drive-row-meta">
+                          {formatSize(item.size_bytes)} ·{' '}
+                          <time dateTime={item.expires_at} title={formatDateTime(item.expires_at, dateTimePrefs, { style: 'medium' }) || item.expires_at}>{timeRemaining(expires)}</time>
+                        </span>
+                        <div className="drive-trash-actions">
+                          <button type="button" className="secondary-button" disabled={busy}
+                            onClick={() => void restore(item)}>Restore</button>
+                          <button type="button" className="secondary-button" disabled={busy}
+                            onClick={() => setPurgeAction({ kind: 'item', item })}>Delete permanently</button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <table className="drive-table drive-trash-table" aria-label="Trashed items">
+              <thead>
+                <tr><th scope="col">Original path</th><th scope="col">Size</th><th scope="col">Time remaining</th><th scope="col">Actions</th></tr>
+              </thead>
+              <tbody>
+                {items.map((item) => {
+                  const Icon = item.kind === 'folder' ? Folder : File;
+                  const expires = new Date(item.expires_at);
+                  return (
+                    <tr key={item.id}>
+                      <th scope="row"><span className="drive-item-name"><Icon size={16} aria-label={item.kind} /><bdi>{item.original_path}</bdi></span></th>
+                      <td>{formatSize(item.size_bytes)}</td>
+                      <td><time dateTime={item.expires_at} title={formatDateTime(item.expires_at, dateTimePrefs, { style: 'medium' }) || item.expires_at}>{timeRemaining(expires)}</time></td>
+                      <td><div className="drive-trash-actions">
+                        <button type="button" className="secondary-button" disabled={busy}
+                          onClick={() => void restore(item)}>Restore</button>
+                        <button type="button" className="secondary-button" disabled={busy}
+                          onClick={() => setPurgeAction({ kind: 'item', item })}>Delete permanently</button>
+                      </div></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       )}
       {query.data && (
@@ -187,7 +221,12 @@ function TrashConfirmation({ action, close, purge, refresh, finalFocus }: {
 
   return (
     <Dialog title={label + '?'} testID="drive-trash-confirm" variant="account" initialFocus={cancel}
-      finalFocus={finalFocus} close={() => { if (!pending) close(); }}>
+      finalFocus={finalFocus}
+      dirty={pending}
+      close={() => {
+        if (pending) return false;
+        close();
+      }}>
       <p>{action.kind === 'all' ? 'Permanently delete everything in Trash?' : <>Permanently delete <bdi>{action.item.original_path}</bdi>?</>}
         {' '}This cannot be undone.</p>
       {error && <p className="drive-error" role="alert">{error}</p>}

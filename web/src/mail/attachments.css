@@ -39,10 +39,15 @@
 
   /* Flat Architectural, tablet and desktop: the chip keeps its border and
      takes the tight corner. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="flat"] .mail-attachment-row {
-      border-radius: 0.25rem;
-    }
+  :root[data-surface="flat"] .mail-attachment-row {
+    border-radius: 0.25rem;
+  }
+
+  /* Phone look (#1002): embedded attachment rows keep a crisp hairline border and no shadow. */
+  :root[data-surface="phone"] .mail-attachment-row {
+    min-block-size: var(--phone-row-min-height);
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
   }
 
   .mail-attachment-icon {

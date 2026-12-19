@@ -172,6 +172,7 @@ export function DeleteColumnDialog({
     <Dialog
       title={`Delete “${column.name}”?`}
       testID="tasks-delete-column-dialog"
+      dirty={pending ? true : undefined}
       close={() => {
         if (!pending) close();
       }}

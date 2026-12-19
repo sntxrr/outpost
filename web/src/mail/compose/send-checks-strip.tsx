@@ -1,6 +1,11 @@
 import { BookUser, Clock, TriangleAlert, X } from 'lucide-react';
-import { useId, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useCallback, useId, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useSheetSwipeDismiss } from '../../components/ui/overlay-dirty-guard';
+import '../../components/ui/dialog.css';
+import '../../components/ui/menu.css';
 import { useDateTimePreferences } from '../../lib/date-time';
+import { PHONE_OVERLAY_CLASSES, useOverlayHistory } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import { formatScheduledTime } from '../time-presets';
 import type { RecipientSuggestion } from './recipient-suggestions';
 import type { SendCheck } from './send-checks';
@@ -14,19 +19,39 @@ interface MissingRecipientPickerProps {
 }
 
 function MissingRecipientPicker({ candidateName, matches, disabled, onPick }: MissingRecipientPickerProps) {
+  const isPhone = useIsPhone();
   const menuID = useId();
   const headingID = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const [menuEl, setMenuEl] = useState<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState(false);
+
+  const setCombinedMenuRef = useCallback((node: HTMLDivElement | null) => {
+    menuRef.current = node;
+    setMenuEl(node);
+  }, []);
 
   const items = () =>
     Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
 
-  const close = () => {
+  const close = useCallback(() => {
     const menu = menuRef.current;
     if (menu?.matches(':popover-open')) menu.hidePopover();
-  };
+  }, []);
+
+  useOverlayHistory({
+    open: isPhone && expanded,
+    onClose: close,
+    phoneOnly: true,
+  });
+
+  useSheetSwipeDismiss({
+    enabled: isPhone && expanded,
+    dirty: false,
+    popupEl: menuEl,
+    onDismiss: close,
+  });
 
   const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
@@ -66,10 +91,11 @@ function MissingRecipientPicker({ candidateName, matches, disabled, onPick }: Mi
         Add {candidateName}…
       </button>
       <div
-        ref={menuRef}
+        ref={setCombinedMenuRef}
         id={menuID}
         popover="auto"
-        className="compose-send-check-picker"
+        className={isPhone ? `compose-send-check-picker ${PHONE_OVERLAY_CLASSES.sheet}` : 'compose-send-check-picker'}
+        data-phone-form={isPhone ? 'sheet' : undefined}
         onToggle={(event) => {
           const opened = event.newState === 'open';
           setExpanded(opened);
@@ -78,10 +104,11 @@ function MissingRecipientPicker({ candidateName, matches, disabled, onPick }: Mi
           }
         }}
       >
+        {isPhone && <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />}
         <p id={headingID} className="compose-send-check-picker-heading">
           Add {candidateName} to Cc
         </p>
-        <div role="menu" aria-labelledby={headingID} onKeyDown={onMenuKeyDown}>
+        <div role="menu" aria-labelledby={headingID} className="compose-send-check-picker-list" onKeyDown={onMenuKeyDown}>
           {matches.map((item) => {
             const Icon = item.source === 'contact' ? BookUser : Clock;
             return (
@@ -107,6 +134,13 @@ function MissingRecipientPicker({ candidateName, matches, disabled, onPick }: Mi
             );
           })}
         </div>
+        {isPhone && (
+          <div className="menu-sheet-footer" role="presentation">
+            <button type="button" className="secondary-button menu-sheet-cancel" onClick={close}>
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
     </>
   );

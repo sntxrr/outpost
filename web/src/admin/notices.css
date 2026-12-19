@@ -53,14 +53,12 @@
     color: var(--text-primary);
     overflow-wrap: anywhere;
   }
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="hybrid"] .insecure-http-notice {
-      background: color-mix(in oklab, var(--status-warn) 9%, var(--bg-canvas));
-    }
-    :root[data-surface="flat"] .insecure-http-notice {
-      background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
-      border-inline-start-width: 2px;
-    }
+  :root[data-surface="hybrid"] .insecure-http-notice {
+    background: color-mix(in oklab, var(--status-warn) 9%, var(--bg-canvas));
+  }
+  :root[data-surface="flat"] .insecure-http-notice {
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+    border-inline-start-width: 2px;
   }
 
   /* General Instance HTTPS and reverse-proxy diagnostic warning (Admin General & Overview). */
@@ -111,29 +109,39 @@
     overflow-wrap: anywhere;
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .admin-https-diagnostic {
-      @apply rounded-xl px-4 py-3.5;
-      background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-subtle));
-      border: 1px solid color-mix(in oklab, var(--status-warn) 38%, var(--border-hairline));
-      border-inline-start: 3px solid var(--status-warn);
-    }
-    :root[data-surface="inset"] .admin-https-diagnostic code {
-      background: var(--bg-canvas);
-    }
-    :root[data-surface="hybrid"] .admin-https-diagnostic {
-      @apply rounded-lg px-4 py-3;
-      background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
-      border: 1px solid color-mix(in oklab, var(--status-warn) 32%, var(--border-hairline));
-      border-inline-start: 3px solid var(--status-warn);
-    }
-    :root[data-surface="flat"] .admin-https-diagnostic {
-      @apply px-3.5 py-3;
-      border-radius: 0.25rem;
-      background: transparent;
-      border: 1px solid var(--border-hairline);
-      border-inline-start: 2px solid var(--status-warn);
-    }
+  :root[data-surface="inset"] .admin-https-diagnostic {
+    @apply rounded-xl px-4 py-3.5;
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-subtle));
+    border: 1px solid color-mix(in oklab, var(--status-warn) 38%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+  }
+  :root[data-surface="inset"] .admin-https-diagnostic code {
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="hybrid"] .admin-https-diagnostic {
+    @apply rounded-lg px-4 py-3;
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+    border: 1px solid color-mix(in oklab, var(--status-warn) 32%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+  }
+  :root[data-surface="flat"] .admin-https-diagnostic {
+    @apply px-3.5 py-3;
+    border-radius: 0.25rem;
+    background: transparent;
+    border: 1px solid var(--border-hairline);
+    border-inline-start: 2px solid var(--status-warn);
+  }
+
+  /* Phone look (#1002): full-width flat diagnostic band with 16px side gutter. */
+  :root[data-surface="phone"] .admin-https-diagnostic {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline-end: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .key-notice-copy {
+    min-block-size: var(--phone-row-min-height);
   }
 
   @media (forced-colors: active) {

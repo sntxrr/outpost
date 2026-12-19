@@ -31,16 +31,20 @@
   .header-notifications-dot[data-tone="warn"] { background: var(--status-warn); }
   .header-notifications-dot[data-tone="error"] { background: var(--status-err); }
 
-  /* Popover layout: compact, readable, and safe on narrow phone screens. */
-  .popover.notifications-popover {
-    @apply gap-0 p-0;
-    inline-size: min(23rem, calc(100vw - 1rem));
-    max-inline-size: calc(100vw - 1rem);
+  /* Popover layout on tablet/desktop; phones render via the shared bottom sheet. */
+  .popover.notifications-popover:not([data-phone-form="sheet"]) {
+    --popover-gap: 0;
+    --popover-padding: 0;
+    --popover-width: min(23rem, calc(100vw - 1rem));
+    --popover-max-width: calc(100vw - 1rem);
   }
 
   .notifications-header {
     @apply flex items-center justify-between gap-2 px-3 py-2;
     border-block-end: 1px solid var(--border-hairline);
+  }
+  .notifications-header-actions {
+    @apply flex items-center gap-1;
   }
   .notifications-title { @apply text-sm font-semibold; color: var(--text-primary); }
   .notifications-clear {
@@ -120,6 +124,33 @@
   .notifications-footer {
     @apply flex items-center justify-end px-3 py-1.5;
     border-block-start: 1px solid var(--border-hairline);
+  }
+
+  /* Inside the shared phone bottom sheet, `.popover-sheet-body` owns outer gutters and scrolling. */
+  :root[data-surface="phone"] .notifications-header {
+    padding-inline: 0;
+    padding-block: 0 0.5rem;
+  }
+
+  :root[data-surface="phone"] .notifications-body {
+    max-block-size: none;
+    overflow: visible;
+    padding: 0;
+  }
+
+  :root[data-surface="phone"] .notifications-item {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+  }
+
+  :root[data-surface="phone"] .notifications-clear {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .notifications-footer {
+    padding-inline: 0;
+    padding-block: 0.5rem 0;
   }
 
   @media (pointer: coarse) {

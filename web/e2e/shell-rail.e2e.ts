@@ -1,4 +1,4 @@
-import { admin, connectLocalBridgeMailAccount, expect, post, setPreferences, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, newTestContext, post, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -273,5 +273,82 @@ test('Navigation Rail and Workspace Header stay mounted while a delayed Pillar c
   } finally {
     releaseChunk();
     await page.unroute(/\/assets\/agenda-[^/]+\.js$/);
+  }
+});
+
+test('sideways touch phone moves Navigation Rail to a slim icon-only left strip with no bottom app bar', async ({ browser, origin }) => {
+  const landscapeContext = await newTestContext(browser, {
+    baseURL: origin,
+    serviceWorkers: 'block',
+    viewport: { width: 844, height: 390 },
+    hasTouch: true,
+  });
+  try {
+    await post(landscapeContext, origin, '/auth/setup', admin);
+    const page = await landscapeContext.newPage();
+    await page.goto('/calendar');
+    await expect(page.getByRole('button', { name: 'Today', exact: true })).toBeVisible();
+
+    const html = page.locator('html');
+    const rail = page.getByTestId('navigation-rail');
+    const nav = page.getByRole('navigation', { name: 'Workspace navigation' });
+
+    const assertSidewaysLeftStrip = async (viewportHeight: number) => {
+      await expect(html).toHaveAttribute('data-surface', 'phone');
+      await expect(rail).toHaveAttribute('data-expanded', 'false');
+      await expect(page.getByTestId('rail-toggle')).toBeHidden();
+      await expect(nav.getByRole('link')).toHaveCount(6);
+      await expect(nav.locator('.rail-label').first()).toBeHidden();
+
+      const railBox = (await rail.boundingBox())!;
+      const navBox = (await nav.boundingBox())!;
+      const mainBox = (await page.locator('#workspace-main').boundingBox())!;
+
+      // Slim strip anchored at the left edge, beside main, NOT a bottom bar.
+      expect(railBox.x).toBe(0);
+      expect(railBox.width).toBeGreaterThanOrEqual(44);
+      expect(railBox.width).toBeLessThanOrEqual(60);
+      expect(navBox.x).toBeLessThan(60);
+      expect(navBox.width).toBeLessThanOrEqual(60);
+      expect(mainBox.x).toBeGreaterThanOrEqual(Math.floor(railBox.width));
+      expect(mainBox.y + mainBox.height).toBeGreaterThanOrEqual(viewportHeight - 2);
+
+      // Links stack vertically down the left strip (ascending y, same x).
+      const linkBoxes = await nav.getByRole('link').evaluateAll((links) =>
+        links.map((el) => {
+          const rect = el.getBoundingClientRect();
+          return { x: Math.round(rect.x), y: Math.round(rect.y), height: Math.round(rect.height) };
+        }),
+      );
+      expect(linkBoxes).toHaveLength(6);
+      for (let i = 1; i < linkBoxes.length; i += 1) {
+        expect(linkBoxes[i]!.x).toBe(linkBoxes[0]!.x);
+        expect(linkBoxes[i]!.y).toBeGreaterThan(linkBoxes[i - 1]!.y);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+    };
+
+    // 844x390 landscape touch phone.
+    await assertSidewaysLeftStrip(390);
+
+    // Navigation works directly from the slim left strip.
+    await page.getByTestId('nav-contacts').click();
+    await expect(page).toHaveURL(/\/contacts/);
+    await expect(page.getByRole('region', { name: 'Contact list' })).toBeVisible();
+
+    // 667x375 narrow landscape phone uses the exact same slim left strip.
+    await page.setViewportSize({ width: 667, height: 375 });
+    await assertSidewaysLeftStrip(375);
+
+    // Rotating back to upright phone restores the bottom app bar with visible labels.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(html).toHaveAttribute('data-surface', 'phone');
+    await expect(nav.locator('.rail-label').first()).toBeVisible();
+    const bottomBarBox = (await nav.boundingBox())!;
+    expect(bottomBarBox.x).toBe(0);
+    expect(bottomBarBox.width).toBe(390);
+    expect(Math.round(bottomBarBox.y + bottomBarBox.height)).toBe(800);
+  } finally {
+    await landscapeContext.close();
   }
 });

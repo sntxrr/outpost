@@ -76,7 +76,7 @@
   }
 
   /* ------------------------------------------------------------ Add to existing task picker dialog */
-  .add-to-task-dialog {
+  :root:not([data-surface="phone"]) .add-to-task-dialog {
     margin: auto;
     padding: 0;
     inline-size: min(29rem, calc(100vw - 2rem));
@@ -90,11 +90,16 @@
     overflow: hidden;
   }
 
+  .add-to-task-dialog {
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
   .add-to-task-dialog:modal {
     overscroll-behavior: contain;
   }
 
-  .add-to-task-dialog::backdrop {
+  :root:not([data-surface="phone"]) .add-to-task-dialog::backdrop {
     background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
@@ -103,6 +108,19 @@
   .add-to-task-dialog[open] {
     display: flex;
     flex-direction: column;
+  }
+
+  :root[data-surface="phone"] .add-to-task-dialog-head {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .add-to-task-dialog-body {
+    padding: 0.75rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] .add-to-task-option {
+    min-block-size: var(--phone-row-min-height);
+    font-size: var(--phone-row-title-size);
   }
 
   .add-to-task-dialog-head {

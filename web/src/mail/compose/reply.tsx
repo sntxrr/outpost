@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { preferencesQuery } from '../../api/queries';
 import { useDateTimePreferences } from '../../lib/date-time';
+import { isPhoneViewport, useIsPhone } from '../../lib/phone';
 import { useMailAccounts } from '../accounts-query';
 import { configuredShortcuts, type ShortcutActionId } from '../../shortcuts/registry';
 import { useShortcuts } from '../../shortcuts/use-shortcuts';
@@ -55,7 +56,7 @@ export async function openReply(
       id: '', sourcePartID: file.part_id, filename: file.filename, contentType: file.content_type, sizeBytes: file.size_bytes,
     })),
     reply: { messageID: seed.source_message_id, kind, threadID },
-  }, stillHere() ? 'inline' : 'docked');
+  }, !isPhoneViewport() && stillHere() ? 'inline' : 'docked');
 }
 
 // The message Reply answers: the newest one that is not an unsent draft.
@@ -166,6 +167,7 @@ export function useInlineReplyFor(threadID: string) {
 // answers. A reply docked when the User left comes back here, with what was
 // typed meanwhile.
 export function InlineReply({ userID, threadID }: { userID: string; threadID: string }) {
+  const isPhone = useIsPhone();
   const undock = useCompose((s) => s.undock);
   const session = useCompose((s) => s.session);
   const view = useCompose((s) => s.view);
@@ -174,6 +176,7 @@ export function InlineReply({ userID, threadID }: { userID: string; threadID: st
     mountedKeyRef.current = key;
   }, []);
   useEffect(() => {
+    if (isPhone) return undefined;
     // Children's effects run before their parent's, so this slot counts as a
     // host itself before asking for the reply back.
     const release = registerInlineHost(threadID);
@@ -194,11 +197,11 @@ export function InlineReply({ userID, threadID }: { userID: string; threadID: st
         }
       });
     };
-  }, [threadID, undock]);
+  }, [isPhone, threadID, undock]);
   useEffect(() => {
-    if (view !== 'minimized') undock(threadID);
-  }, [threadID, undock, view]);
-  if (session?.placement !== 'inline' || session.seed.reply?.threadID !== threadID) return null;
+    if (!isPhone && view !== 'minimized') undock(threadID);
+  }, [isPhone, threadID, undock, view]);
+  if (isPhone || session?.placement !== 'inline' || session.seed.reply?.threadID !== threadID) return null;
   return (
     <LazyBoundary
       label="Email composer"

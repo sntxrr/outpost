@@ -342,10 +342,8 @@
     overflow: clip;
   }
 
-  @media (width >= 768px) {
-    :root[data-surface="inset"] .mail-surface:has(> .split-pane) {
-      overflow: visible;
-    }
+  :root[data-surface="inset"] .mail-surface:has(> .split-pane) {
+    overflow: visible;
   }
 
   /* The list and reading panes sit in MailReadingSplit (reading-split.css). */
@@ -895,9 +893,42 @@
   }
 
   .mail-source-dialog::backdrop {
-    background: rgb(0 0 0 / 0.5);
+    background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .mail-source-dialog.phone-overlay-sheet {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    overflow: hidden;
+  }
+
+  :root[data-surface="phone"] .mail-source-dialog.phone-overlay-sheet .mail-source-dialog-header {
+    padding-inline: var(--phone-gutter);
+    padding-block-start: 0.25rem;
+  }
+
+  :root[data-surface="phone"] .mail-source-dialog.phone-overlay-sheet .mail-source-tabs {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .mail-source-dialog.phone-overlay-sheet .mail-source-dialog-body {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
   }
 
   .mail-source-dialog-frame {
@@ -1019,175 +1050,240 @@
     white-space: nowrap;
   }
 
-  @media (width >= 768px) {
-    .mail-list-header:has(> .pillar-bar-lead) {
-      padding-inline-start: 0.5rem;
-    }
+  :root:not([data-surface="phone"]) .mail-list-header:has(> .pillar-bar-lead) {
+    padding-inline-start: 0.5rem;
   }
 
-  /* Stacked List -> Message flow below 768px. */
-  @media (width < 768px) {
-    /* One screen at a time: the mailboxes, the list, or a message. */
-    [data-pillar="mail"] .pillar-sidebar-bar :is(.pillar-sidebar-toggle, .heading-divider),
-    .mail-reader-toolbar-empty,
-    .mail-empty-bar {
-      display: none;
-    }
+  /* Phone look (#1002): one screen at a time (mailboxes, list, or message),
+     edge-to-edge rows and reader with 16px side gutter, 44px minimum row height,
+     and hairline dividers in place of cards. */
+  :root[data-surface="phone"] [data-pillar="mail"] .pillar-sidebar-bar :is(.pillar-sidebar-toggle, .heading-divider),
+  :root[data-surface="phone"] .mail-reader-toolbar-empty,
+  :root[data-surface="phone"] .mail-empty-bar {
+    display: none;
+  }
 
-    [data-pillar="mail"] .pillar-panes,
-    [data-pillar="mail"] .pillar-panes[data-sidebar] {
-      grid-template-rows: minmax(0, 1fr);
-    }
+  :root[data-surface="phone"] [data-pillar="mail"] .pillar-panes,
+  :root[data-surface="phone"] [data-pillar="mail"] .pillar-panes[data-sidebar] {
+    grid-template-rows: minmax(0, 1fr);
+  }
 
-    [data-pillar="mail"] .pillar-sidebar {
-      border-block-end: 0;
-    }
+  :root[data-surface="phone"] [data-pillar="mail"] .pillar-sidebar {
+    border-block-end: 0;
+  }
 
-    [data-pillar="mail"]:has(.mail-surface:not([data-mail-screen="mailboxes"])) .pillar-sidebar,
-    .mail-surface[data-mail-screen="mailboxes"] {
-      display: none;
-    }
+  :root[data-surface="phone"] [data-pillar="mail"] .pillar-sidebar-body {
+    padding-inline: var(--phone-gutter);
+  }
 
-    /* A message gets the whole screen: no tab bar, no Workspace Header. */
-    :root:has(.mail-surface[data-mail-screen="message"]) :is(.workspace-header, .rail-pillars) {
-      display: none;
-    }
+  :root[data-surface="phone"] .mail-nav-item,
+  :root[data-surface="phone"] .mail-folder-row .mail-nav-item,
+  :root[data-surface="phone"] .mail-account-toggle,
+  :root[data-surface="phone"] .mail-folder-new {
+    min-block-size: var(--phone-row-min-height);
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
 
-    /* Lock the phone message screen to the viewport so .mail-reader-body owns
-       vertical scrolling with zero document overflow while the back row and
-       bottom bar stay pinned at 1x. Matches the 3-row phone .workspace grid in
-       styles.css (@media width < 768px). */
-    .workspace:has(.mail-surface[data-mail-screen="message"]) {
-      block-size: 100dvh;
-      grid-template-rows: auto minmax(0, 1fr) auto;
-    }
+  :root[data-surface="phone"] [data-pillar="mail"]:has(.mail-surface:not([data-mail-screen="mailboxes"])) .pillar-sidebar,
+  :root[data-surface="phone"] .mail-surface[data-mail-screen="mailboxes"] {
+    display: none;
+  }
 
-    .workspace:has(.mail-surface[data-mail-screen="message"]) .workspace-main,
-    .workspace:has(.mail-surface[data-mail-screen="message"]) .pillar-frame[data-bar-layout="panes"] {
-      min-block-size: 0;
-    }
+  /* A message gets the whole screen: no app bar (bottom or sideways), no Workspace Header. */
+  :root[data-surface="phone"]:has(.mail-surface[data-mail-screen="message"]) :is(.workspace-header, .rail, .rail-pillars) {
+    display: none;
+  }
 
-    /* The action bar meets the bottom edge, where the tab bar was. */
-    .mail-surface[data-mail-screen="message"] {
-      margin-block-end: 0;
-      border-end-start-radius: 0;
-      border-end-end-radius: 0;
-    }
+  /* Lock the phone message screen to the viewport so .mail-reader-body owns
+     vertical scrolling with zero document overflow while the back row and
+     bottom bar stay pinned at 1x, both upright and sideways. */
+  :root[data-surface="phone"] .workspace:has(.mail-surface[data-mail-screen="message"]) {
+    block-size: 100dvh;
+    grid-template: "main" minmax(0, 1fr) / minmax(0, 1fr);
+  }
 
-    /* The back arrow on its own row at the top, the actions along the
-       bottom where a thumb reaches them, the message between. */
-    .mail-reader-toolbar {
-      display: contents;
-      block-size: auto;
-      min-block-size: 0;
-      border-block-end: 0;
-    }
+  :root[data-surface="phone"] .workspace:has(.mail-surface[data-mail-screen="message"]) .workspace-main,
+  :root[data-surface="phone"] .workspace:has(.mail-surface[data-mail-screen="message"]) .pillar-frame[data-bar-layout="panes"] {
+    min-block-size: 0;
+  }
 
-    .mail-back-button {
-      display: inline-flex;
-      flex: none;
-      order: -1;
-      align-self: flex-start;
-      justify-content: center;
-      min-inline-size: 2.75rem;
-      min-block-size: 2.75rem;
-      margin: 0.25rem 0.5rem 0;
-      border: 0;
-      background: transparent;
-      /* "‹ Inbox": the list's name beside the arrow. */
-      @apply gap-0.5 text-base;
-      max-inline-size: 60%;
-      color: var(--accent-text);
-    }
+  /* The action bar meets the bottom edge, where the tab bar was. */
+  :root[data-surface="phone"] .mail-surface[data-mail-screen="message"] {
+    margin-block-end: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
 
-    .mail-back-button > span {
-      @apply min-w-0 truncate;
-    }
+  /* The back arrow on its own row at the top, the actions along the
+     bottom where a thumb reaches them, the message between. */
+  :root[data-surface="phone"] .mail-reader-toolbar {
+    display: contents;
+    block-size: auto;
+    min-block-size: 0;
+    border-block-end: 0;
+  }
 
-    .mail-back-prefix {
-      @apply sr-only;
-    }
+  :root[data-surface="phone"] .mail-back-button {
+    display: inline-flex;
+    flex: none;
+    order: -1;
+    align-self: flex-start;
+    justify-content: center;
+    min-inline-size: var(--phone-row-min-height);
+    min-block-size: var(--phone-row-min-height);
+    margin: 0.25rem calc(var(--phone-gutter) - 0.5rem) 0;
+    border: 0;
+    background: transparent;
+    /* "‹ Inbox": the list's name beside the arrow. */
+    @apply gap-0.5 text-base;
+    max-inline-size: 60%;
+    color: var(--accent-text);
+  }
 
-    /* The bottom bar has Reply, and Reply all and Forward under More. */
-    :is(.mail-sender-bar, .mail-conversation > li:first-child) .mail-message-reply {
-      display: none;
-    }
+  :root[data-surface="phone"] .mail-back-button > span {
+    @apply min-w-0 truncate;
+  }
 
-    .mail-back-button > svg {
-      inline-size: 1.25rem;
-      block-size: 1.25rem;
-    }
+  :root[data-surface="phone"] .mail-back-prefix {
+    @apply sr-only;
+  }
 
-    .mail-reader-body {
-      @apply gap-2.5 px-3 pt-1.5 pb-4;
-    }
+  /* The bottom bar has Reply, and Reply all and Forward under More. */
+  :root[data-surface="phone"] :is(.mail-sender-bar, .mail-conversation > li:first-child) .mail-message-reply {
+    display: none;
+  }
 
-    /* The list header: Mailboxes, the folder's name, then Search, Filter,
-       Sync and Compose. Search opens over the row, with Unread beside it. */
-    .mail-list-header {
-      @apply gap-1 px-1.5;
-    }
+  :root[data-surface="phone"] .mail-back-button > svg {
+    inline-size: 1.25rem;
+    block-size: 1.25rem;
+  }
 
-    .mail-mailboxes-button {
-      display: inline-flex;
-    }
+  /* Edge-to-edge reader body: hairline dividers run full width while text and
+     embedded cards align cleanly to the 16px --phone-gutter. */
+  :root[data-surface="phone"] .mail-reader-body {
+    gap: 0.75rem;
+    padding-inline: 0;
+    padding-block: 0.25rem 1rem;
+  }
 
-    .mail-list-header .mail-list-title {
-      @apply min-w-0 flex-1;
-      padding-inline-start: 0;
-    }
+  :root[data-surface="phone"] .mail-reader-body:has(> .mail-conversation) {
+    gap: 0;
+  }
 
-    .mail-list-heading {
-      @apply text-base;
-    }
+  :root[data-surface="phone"] .mail-message-header {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem 0.75rem;
+  }
 
-    /* No room for the count beside Mailboxes and the buttons. */
-    .mail-list-header .mail-list-count {
-      display: none;
-    }
+  :root[data-surface="phone"] .mail-reader-body > :is(.mail-message-prose, .mail-html-body, .mail-attachments) {
+    padding-inline: var(--phone-gutter);
+  }
 
-    .mail-list-header .mail-layout-picker,
-    .mail-list-header[data-selecting] .mail-mailboxes-button {
-      display: none;
-    }
+  :root[data-surface="phone"] .mail-reader-body > .mail-unsubscribed-banner {
+    margin-inline: var(--phone-gutter);
+  }
 
-    /* A row follows the finger as it is swiped left; behind it, Archive. */
-    .mail-message-list > li.mail-row-item {
-      position: relative;
-      touch-action: pan-y;
-      -webkit-touch-callout: none;
-      user-select: none;
-    }
+  :root[data-surface="phone"] .mail-attachment-chip {
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
+  }
 
-    .mail-row-item[data-swipe] {
-      overflow: clip;
-      background: var(--accent);
-    }
+  /* Edge-to-edge message list rows with 16px gutter and 44px minimum height,
+     preserving Compact vs Comfortable density. */
+  :root[data-surface="phone"] .mail-message-row {
+    padding-inline: var(--phone-gutter);
+    min-block-size: var(--phone-row-min-height);
+  }
 
-    .mail-row-item[data-swipe]::after {
-      content: "Archive";
-      position: absolute;
-      inset-block: 0;
-      inset-inline-end: 0;
-      display: grid;
-      place-items: center;
-      padding-inline: 1.25rem;
-      color: var(--accent-fg);
-      font-size: 0.875rem;
-      font-weight: 600;
-      opacity: 0.6;
-    }
+  :root[data-surface="phone"] .mail-row-sender,
+  :root[data-surface="phone"] .mail-row-subject {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
 
-    .mail-row-item[data-swipe="armed"]::after {
-      opacity: 1;
-    }
+  :root[data-surface="phone"] .mail-row-snippet,
+  :root[data-surface="phone"] .mail-row-meta {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
 
-    .mail-row-item[data-swipe] > * {
-      position: relative;
-      z-index: 1;
-      background: var(--bg-canvas);
-      transform: translateX(var(--mail-swipe, 0));
-    }
+  :root[data-surface="phone"] .mail-group-toggle {
+    padding-inline: var(--phone-gutter);
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .mail-sync-banner,
+  :root[data-surface="phone"] .mail-empty-folder-bar {
+    padding-inline: var(--phone-gutter);
+  }
+
+  /* The list header: Mailboxes, the folder's name, then Filter, Density,
+     Sync and Compose. */
+  :root[data-surface="phone"] .mail-list-header {
+    gap: 0.25rem;
+    padding-inline: calc(var(--phone-gutter) - 0.5rem) var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .mail-mailboxes-button {
+    display: inline-flex;
+  }
+
+  :root[data-surface="phone"] .mail-list-header .mail-list-title {
+    @apply min-w-0 flex-1;
+    padding-inline-start: 0;
+  }
+
+  :root[data-surface="phone"] .mail-list-heading {
+    @apply text-base;
+  }
+
+  /* No room for the count beside Mailboxes and the buttons. */
+  :root[data-surface="phone"] .mail-list-header .mail-list-count {
+    display: none;
+  }
+
+  :root[data-surface="phone"] .mail-list-header .mail-layout-picker,
+  :root[data-surface="phone"] .mail-list-header[data-selecting] .mail-mailboxes-button {
+    display: none;
+  }
+
+  /* A row follows the finger as it is swiped left; behind it, Archive. */
+  :root[data-surface="phone"] .mail-message-list > li.mail-row-item {
+    position: relative;
+    touch-action: pan-y;
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
+
+  :root[data-surface="phone"] .mail-row-item[data-swipe] {
+    overflow: clip;
+    background: var(--accent);
+  }
+
+  :root[data-surface="phone"] .mail-row-item[data-swipe]::after {
+    content: "Archive";
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    display: grid;
+    place-items: center;
+    padding-inline: 1.25rem;
+    color: var(--accent-fg);
+    font-size: 0.875rem;
+    font-weight: 600;
+    opacity: 0.6;
+  }
+
+  :root[data-surface="phone"] .mail-row-item[data-swipe="armed"]::after {
+    opacity: 1;
+  }
+
+  :root[data-surface="phone"] .mail-row-item[data-swipe] > * {
+    position: relative;
+    z-index: 1;
+    background: var(--bg-canvas);
+    transform: translateX(var(--mail-swipe, 0));
   }
 
   /* Follow-ups App Drawer due indicator (honors Workspace badge_mode). */
@@ -1264,16 +1360,6 @@
     box-shadow: var(--overlay-shadow);
   }
 
-  /* The menu's tight look comes from the overlay properties (styles.css).
-     This keeps a phone as it was until the phone look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .mail-follow-up-menu {
-      border-radius: 0.25rem;
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sheet);
-    }
-  }
-
   @supports (position-area: block-end) {
     .mail-follow-up-menu {
       position-area: block-end span-inline-end;
@@ -1345,20 +1431,61 @@
     overscroll-behavior: contain;
   }
 
-  /* The dialog's tight look comes from the overlay properties (styles.css).
-     This keeps a phone as it was until the phone look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .mail-follow-up-dialog {
-      border-radius: 0.25rem;
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow-sheet);
-    }
-  }
-
   .mail-follow-up-dialog::backdrop {
     background: var(--overlay-scrim);
     overflow: hidden;
     overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .mail-follow-up-dialog.phone-overlay-sheet {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0;
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    overflow: hidden;
+  }
+
+  :root[data-surface="phone"] .mail-follow-up-dialog.phone-overlay-sheet:not(.mail-follow-up-sheet) {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
+    overflow-y: auto;
+  }
+
+  :root[data-surface="phone"] .mail-follow-up-sheet-body {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 0.25rem 0.5rem;
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .mail-follow-up-sheet-footer {
+    flex-shrink: 0;
+    padding-block: 0.5rem max(0.75rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-follow-up-sheet-cancel {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .mail-follow-up-item {
+    min-block-size: var(--phone-row-min-height);
+    align-items: center;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
   }
 
   .mail-follow-up-dialog form {

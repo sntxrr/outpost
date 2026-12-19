@@ -3,28 +3,24 @@
 @layer components.drive {
   .drive-actions small { color: var(--text-secondary); }
 
-  @media (width >= 768px) {
-    [data-pillar="drive"] .pillar-bar-top {
-      position: sticky;
-      inset-block-start: var(--workspace-sticky-top);
-      z-index: 4;
-      background: var(--bg-chrome);
-    }
-    [data-pillar="drive"] .pillar-bar-top[data-selecting="true"] {
-      background: var(--bg-subtle);
-    }
-    [data-pillar="drive"] .pillar-sidebar {
-      position: sticky;
-      inset-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size));
-      max-block-size: calc(100dvh - var(--workspace-sticky-top) - var(--pillar-bar-size) - var(--upload-tray-offset));
-    }
+  :root:not([data-surface="phone"]) [data-pillar="drive"] .pillar-bar-top {
+    position: sticky;
+    inset-block-start: var(--workspace-sticky-top);
+    z-index: 4;
+    background: var(--bg-chrome);
+  }
+  :root:not([data-surface="phone"]) [data-pillar="drive"] .pillar-bar-top[data-selecting="true"] {
+    background: var(--bg-subtle);
+  }
+  :root:not([data-surface="phone"]) [data-pillar="drive"] .pillar-sidebar {
+    position: sticky;
+    inset-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size));
+    max-block-size: calc(100dvh - var(--workspace-sticky-top) - var(--pillar-bar-size) - var(--upload-tray-offset));
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] [data-pillar="drive"] .pillar-sidebar {
-      inset-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size) + 0.75rem);
-      max-block-size: calc(100dvh - var(--workspace-sticky-top) - var(--pillar-bar-size) - var(--upload-tray-offset) - 1.5rem);
-    }
+  :root[data-surface="inset"] [data-pillar="drive"] .pillar-sidebar {
+    inset-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size) + 0.75rem);
+    max-block-size: calc(100dvh - var(--workspace-sticky-top) - var(--pillar-bar-size) - var(--upload-tray-offset) - 1.5rem);
   }
 
   /* Embedded Markdown editor (#835): bound the frame to the remaining viewport
@@ -48,10 +44,8 @@
     min-block-size: 0;
     max-block-size: 100%;
   }
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] [data-pillar="drive"]:has(.notes-editor-surface) .pillar-sidebar {
-      max-block-size: calc(100% - 1.5rem);
-    }
+  :root[data-surface="inset"] [data-pillar="drive"]:has(.notes-editor-surface) .pillar-sidebar {
+    max-block-size: calc(100% - 1.5rem);
   }
   [data-pillar="drive"] .notes-editor-surface {
     --notes-editor-min-block-size: 0;
@@ -445,12 +439,8 @@
     overflow-y: auto;
     overscroll-behavior: contain;
   }
-  /* Tag suggestions read the overlay properties (styles.css) on tablet and desktop.
-     This keeps a phone's stronger border as it was until the phone look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    .drive-tag-suggest-list {
-      border-color: var(--border-strong);
-    }
+  :root[data-surface="phone"] .drive-tag-suggest-list {
+    border-color: var(--border-strong);
   }
   .drive-tag-suggest-list-inline {
     position: static;
@@ -773,173 +763,378 @@
      - Inset & Flat: flat hairline-split containers inside the same inset sheet.
      - Flat Architectural: edge-to-edge work area (.work-surface in styles.css) with flat hairline-split
        containers and tight 0.25rem corners on Grid tiles (which keep their border in every style). */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .drive-table-scroll {
-      border-radius: 0.625rem;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-elevated);
-    }
-    :root[data-surface="inset"] .drive-table tbody tr:last-child :is(th, td) {
-      border-block-end: 0;
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-table-scroll {
-      border-block-start: 1px solid var(--border-hairline);
-      border-radius: 0;
-      background: transparent;
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-table thead th {
-      background: transparent;
-      color: var(--text-secondary);
-    }
+  :root[data-surface="inset"] .drive-table-scroll {
+    border-radius: 0.625rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-elevated);
+  }
+  :root[data-surface="inset"] .drive-table tbody tr:last-child :is(th, td) {
+    border-block-end: 0;
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-table-scroll {
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-table thead th {
+    background: transparent;
+    color: var(--text-secondary);
+  }
 
-    :root[data-surface="inset"] [data-pillar="drive"] .pillar-bar-top :is(.drive-toolbar-end:not(:empty), .drive-selection) {
-      border-radius: 0.5rem;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-elevated);
-      padding: 0.125rem;
-    }
-    :root[data-surface="flat"] [data-pillar="drive"] .pillar-bar-top:not([data-selecting="true"]) {
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="inset"] [data-pillar="drive"] .pillar-bar-top :is(.drive-toolbar-end:not(:empty), .drive-selection) {
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-elevated);
+    padding: 0.125rem;
+  }
+  :root[data-surface="flat"] [data-pillar="drive"] .pillar-bar-top:not([data-selecting="true"]) {
+    background: var(--bg-canvas);
+  }
 
-    :root[data-surface="inset"] .drive-search-toolbar {
-      border-radius: 0.625rem;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-subtle);
-      padding: 0.5rem 0.75rem;
-    }
-    :root[data-surface="inset"] .drive-search-toolbar :is(.drive-chip:not([aria-pressed="true"]):not(:hover), .drive-sort select) {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-hairline);
-    }
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-search-toolbar {
-      border-block-start: 1px solid var(--border-hairline);
-      padding-block-start: 0.75rem;
-    }
+  :root[data-surface="inset"] .drive-search-toolbar {
+    border-radius: 0.625rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+    padding: 0.5rem 0.75rem;
+  }
+  :root[data-surface="inset"] .drive-search-toolbar :is(.drive-chip:not([aria-pressed="true"]):not(:hover), .drive-sort select) {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-search-toolbar {
+    border-block-start: 1px solid var(--border-hairline);
+    padding-block-start: 0.75rem;
+  }
 
-    :root[data-surface="inset"] .drive-details {
-      border-radius: 0.625rem;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-subtle);
-    }
+  :root[data-surface="inset"] .drive-details {
+    border-radius: 0.625rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+  }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-details {
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+    padding-block: 0.75rem 0;
+    padding-inline: 0;
+  }
+  @container (min-width: 48rem) {
     :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-details {
-      border: 0;
-      border-block-start: 1px solid var(--border-hairline);
-      border-radius: 0;
-      background: transparent;
-      padding-block: 0.75rem 0;
-      padding-inline: 0;
+      border-block-start: 0;
+      border-inline-start: 1px solid var(--border-hairline);
+      padding-block: 0;
+      padding-inline: 1rem 0;
     }
-    @container (min-width: 48rem) {
-      :root:is([data-surface="hybrid"], [data-surface="flat"]) .drive-details {
-        border-block-start: 0;
-        border-inline-start: 1px solid var(--border-hairline);
-        padding-block: 0;
-        padding-inline: 1rem 0;
-      }
-    }
+  }
 
-    :root[data-surface="flat"] .drive-card {
-      border-radius: 0.25rem;
-    }
-    :root[data-surface="flat"] .drive-card .drive-thumbnail {
-      border-radius: 0.1875rem;
-    }
+  :root[data-surface="flat"] .drive-card {
+    border-radius: 0.25rem;
+  }
+  :root[data-surface="flat"] .drive-card .drive-thumbnail {
+    border-radius: 0.1875rem;
   }
 }
 
-/* Phone (#436): Drive opens on the files. One header row (back or the Drive
-   views, the place's name, search, add and one menu), then full-width rows of
-   icon, name on one line and its size or date under it. The views and storage
-   live in a sheet. Long-press or the row menu enters touch multi-select mode. */
+/* Phone look (#1002, #1065): Drive opens on the files with a flat edge-to-edge
+   layout, 16px side gutter, 44px minimum row height, and hairline dividers.
+   Grid file tiles keep a 1px hairline border and no shadow. */
 @layer components.drive {
   .drive-status-row:not(:has(.drive-readonly, .drive-watch-alert:not(:empty))) { display: none; }
 
-  @media (width < 768px) {
-    .workspace:has([data-pillar="drive"] .notes-editor-surface) {
-      grid-template-rows: auto minmax(0, 1fr) auto;
+  :root[data-surface="phone"] .workspace:has([data-pillar="drive"] .notes-editor-surface) {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .workspace:has([data-pillar="drive"] .notes-editor-surface) {
+      grid-template-rows: auto minmax(0, 1fr);
     }
-    [data-pillar="drive"] .pillar-bar-top {
-      padding-inline: 0.5rem;
-    }
-    [data-pillar="drive"] .pillar-bar-top > .pillar-bar-lead {
-      display: none;
-    }
-    [data-pillar="drive"] .work-surface {
-      margin: 0;
-      border-radius: 0;
-      box-shadow: none;
-    }
-    .drive-browser { gap: 0.5rem; padding: 0.25rem 0.5rem 0.75rem; }
-    .drive-phone-header {
-      display: flex;
-      align-items: center;
-      gap: 0.125rem;
-      flex: 1;
-      min-inline-size: 0;
-    }
-    .drive-phone-header h2 {
-      flex: 1;
-      min-inline-size: 0;
-      padding-inline: 0.25rem;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-size: 1rem;
-      font-weight: 600;
-    }
-    .drive-phone-back { color: var(--text-primary); }
+  }
+  /* Embedded Markdown editor's .notes-editor-surface has overflow: hidden so
+     CodeMirror owns scrolling; keep its header flush at the top instead of
+     offsetting by --workspace-sticky-top inside that scrollport. */
+  :root[data-surface="phone"] [data-pillar="drive"] .notes-editor-header {
+    position: static;
+    inset-block-start: auto;
+  }
 
-    .drive-table[data-compact] { table-layout: fixed; }
-    /* The column headers stay for the column widths only; sorting is in the header menu. */
-    .drive-compact-head tr { visibility: collapse; }
-    .drive-table[data-compact] :is(th, td) { border-block-end: 1px solid var(--border-hairline); }
-    .drive-table[data-compact] :is(th, td):last-child { inline-size: 2.75rem; padding: 0; }
-    .drive-table[data-compact] .drive-compact-cell {
-      position: relative;
-      padding: 0.5rem 0.25rem 0.5rem 3rem;
-    }
-    .drive-compact-cell .drive-item-name {
-      display: flex;
-      min-inline-size: 0;
-      min-block-size: 1.5rem;
-      font-size: 0.9375rem;
-      font-weight: 500;
-    }
-    /* A long name is cut in the middle: the head shrinks behind an ellipsis, the extension stays. */
-    .drive-compact-cell .drive-name {
-      display: flex;
-      min-inline-size: 0;
-      /* pre, not nowrap: the two parts are flex items, which would drop a
-         space at either side of the cut ("Budget2027.xlsx"). */
-      white-space: pre;
-    }
-    .drive-compact-cell .drive-name-head {
-      min-inline-size: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .drive-compact-cell .drive-search-hit-name { flex-wrap: nowrap; min-inline-size: 0; }
-    .drive-compact-cell .drive-search-hit-name .drive-item-name { flex: 0 1 auto; }
-    /* The icon spans both lines, centred on the row. */
-    .drive-compact-cell .drive-item-name > svg {
-      position: absolute;
-      inset-inline-start: 0.625rem;
-      inset-block-start: 50%;
-      translate: 0 -50%;
-      inline-size: 1.75rem;
-      block-size: 1.75rem;
-    }
-    .drive-row-meta {
-      display: block;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-size: 0.75rem;
-      color: var(--text-secondary);
-      font-variant-numeric: tabular-nums;
-    }
-    /* The list ends above the tab bar and the Activity strip, so the last row can scroll clear of both. */
-    .drive-entries { padding-block-end: 0.5rem; }
+  :root[data-surface="phone"] [data-pillar="drive"] .pillar-bar-top {
+    padding-inline: calc(var(--phone-gutter) - 0.5rem) calc(var(--phone-gutter) - 0.375rem);
+  }
+  :root[data-surface="phone"] [data-pillar="drive"] .pillar-bar-top > .pillar-bar-lead {
+    display: none;
+  }
+  :root[data-surface="phone"] [data-pillar="drive"] .drive-selection {
+    min-inline-size: 0;
+    flex: 1;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  :root[data-surface="phone"] [data-pillar="drive"] .drive-selection::-webkit-scrollbar {
+    display: none;
+  }
+  :root[data-surface="phone"] [data-pillar="drive"] .work-surface {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .drive-browser {
+    gap: 0.5rem;
+    padding: 0 0 0.75rem;
+  }
+  :root[data-surface="phone"] .drive-browser > :is(p, .drive-status-row, .drive-actions, .drive-back, .secondary-button, .list-end, .share-list-section, .share-notice, .drive-error, .inline-error),
+  :root[data-surface="phone"] .drive-entries > :is(p, .list-end),
+  :root[data-surface="phone"] .drive-search-results > :is(p, .drive-search-error, .list-end) {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .drive-browser > :first-child:is(p, .drive-status-row, .drive-actions) {
+    padding-block-start: 0.5rem;
+  }
+  :root[data-surface="phone"] .drive-entries {
+    gap: 0.5rem;
+    padding-block-end: 0.5rem;
+  }
+  :root[data-surface="phone"] .drive-content {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .drive-phone-header {
+    display: flex;
+    align-items: center;
+    gap: 0.125rem;
+    flex: 1;
+    min-inline-size: 0;
+  }
+  :root[data-surface="phone"] .drive-phone-header h2 {
+    flex: 1;
+    min-inline-size: 0;
+    padding-inline: 0.25rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  :root[data-surface="phone"] .drive-phone-back { color: var(--text-primary); }
+
+  /* Flat edge-to-edge list & search tables on phone. */
+  :root[data-surface="phone"] .drive-table-scroll {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .drive-table[data-compact] {
+    table-layout: fixed;
+  }
+  /* The column headers stay for the column widths only; sorting is in the header menu. */
+  :root[data-surface="phone"] .drive-compact-head tr { visibility: collapse; }
+  :root[data-surface="phone"] .drive-table[data-compact] :is(th, td) {
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .drive-table[data-compact]:not(.drive-trash-table) :is(th, td):last-child {
+    inline-size: calc(2.75rem + var(--phone-gutter) - 0.5rem);
+    padding: 0 calc(var(--phone-gutter) - 0.5rem) 0 0;
+  }
+  :root[data-surface="phone"] .drive-table[data-compact] .drive-compact-cell {
+    position: relative;
+    min-block-size: var(--phone-row-min-height);
+    padding: 0.5rem 0.25rem 0.5rem calc(var(--phone-gutter) + 2.5rem);
+  }
+  :root[data-surface="phone"] .drive-compact-cell .drive-item-name {
+    display: flex;
+    min-inline-size: 0;
+    min-block-size: 1.5rem;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+    font-weight: 500;
+  }
+  /* A long name is cut in the middle: the head shrinks behind an ellipsis, the extension stays. */
+  :root[data-surface="phone"] .drive-compact-cell .drive-name {
+    display: flex;
+    min-inline-size: 0;
+    /* pre, not nowrap: the two parts are flex items, which would drop a
+       space at either side of the cut ("Budget2027.xlsx"). */
+    white-space: pre;
+  }
+  :root[data-surface="phone"] .drive-compact-cell .drive-name-head {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root[data-surface="phone"] .drive-compact-cell .drive-search-hit-name { flex-wrap: nowrap; min-inline-size: 0; }
+  :root[data-surface="phone"] .drive-compact-cell .drive-search-hit-name .drive-item-name { flex: 0 1 auto; }
+  /* The icon spans both lines, centred on the row at the 16px side gutter. */
+  :root[data-surface="phone"] .drive-compact-cell .drive-item-name > svg {
+    position: absolute;
+    inset-inline-start: var(--phone-gutter);
+    inset-block-start: 50%;
+    translate: 0 -50%;
+    inline-size: 1.75rem;
+    block-size: 1.75rem;
+  }
+  :root[data-surface="phone"] .drive-row-meta {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Flat edge-to-edge Trash rows on phone. */
+  :root[data-surface="phone"] .drive-trash-table[data-compact] .drive-trash-compact-cell {
+    display: grid;
+    gap: 0.375rem;
+    min-block-size: var(--phone-row-min-height);
+    padding: 0.625rem var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .drive-trash-table[data-compact] .drive-item-name {
+    display: flex;
+    min-inline-size: 0;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+    font-weight: 500;
+  }
+  :root[data-surface="phone"] .drive-trash-table[data-compact] .drive-trash-actions {
+    padding-block-start: 0.125rem;
+  }
+
+  /* Grid file tiles keep a 1px hairline border and no shadow (#1002 exception). */
+  :root[data-surface="phone"] .drive-grid {
+    padding-inline: var(--phone-gutter);
+    padding-block-start: 0.5rem;
+    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr));
+  }
+  :root[data-surface="phone"] .drive-card {
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
+    background: var(--bg-subtle);
+  }
+
+  /* Flat edge-to-edge Details inspector on phone. */
+  :root[data-surface="phone"] .drive-details {
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0.75rem var(--phone-gutter);
+  }
+
+  /* Flat search toolbar & chips on phone. */
+  :root[data-surface="phone"] .drive-search-results {
+    gap: 0.5rem;
+  }
+  :root[data-surface="phone"] .drive-active-tags,
+  :root[data-surface="phone"] .drive-search-toolbar,
+  :root[data-surface="phone"] .drive-search-chips {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .drive-search-toolbar {
+    padding-block: 0.5rem 0.25rem;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  /* Flat Drive views & folder tree inside the Drive views sheet on phone. */
+  :root[data-surface="phone"] .drive-views-sheet {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    gap: 0;
+  }
+  :root[data-surface="phone"] .drive-views-sheet .sidebar-settings-footer {
+    padding-inline: var(--phone-gutter);
+    padding-block-start: 0.5rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .drive-sidebar,
+  :root[data-surface="phone"] .drive-views,
+  :root[data-surface="phone"] .drive-tree-body,
+  :root[data-surface="phone"] .drive-tree-list {
+    gap: 0;
+  }
+  :root[data-surface="phone"] .drive-tree-link {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+  :root[data-surface="phone"] .drive-folder-tree {
+    border-block-start: 0;
+    padding-block-start: 0.5rem;
+    gap: 0;
+  }
+  :root[data-surface="phone"] .drive-tree-section-head {
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .drive-tree-section-toggle {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    font-size: var(--phone-row-secondary-size);
+  }
+  :root[data-surface="phone"] .drive-tree-row {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: calc(var(--phone-gutter) - 0.5rem) var(--phone-gutter);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .drive-tree-folder {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    padding-inline: 0.25rem 0;
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+  :root[data-surface="phone"] .drive-tree-disclosure,
+  :root[data-surface="phone"] .drive-tree-spacer {
+    min-block-size: var(--phone-row-min-height);
+    min-inline-size: 2.25rem;
+  }
+  :root[data-surface="phone"] .drive-tree-status {
+    padding: 0.5rem var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .drive-tag-browser {
+    border-block-start: 0;
+    padding: 0.5rem var(--phone-gutter);
+  }
+
+  /* Bottom-sheet folder pickers and tag dialog touch sizing on phone. */
+  :root[data-surface="phone"] .drive-picker-folder,
+  :root[data-surface="phone"] .drive-picker-item {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+  :root[data-surface="phone"] .drive-move-filter-input {
+    min-block-size: var(--phone-row-min-height);
+    font-size: 1rem;
+  }
+  :root[data-surface="phone"] .drive-move-filter-option {
+    min-block-size: var(--phone-row-min-height);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+  :root[data-surface="phone"] .drive-move-filter-path {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+  :root[data-surface="phone"] .drive-tag-dialog-form {
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.75rem var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
   }
 }

@@ -56,6 +56,20 @@
     background: var(--bg-chrome);
   }
 
+  :root[data-surface="phone"] .compose-invite-strip {
+    margin: 0;
+    border-radius: 0;
+    background: var(--bg-subtle);
+  }
+
+  :root[data-surface="phone"] .compose-invite-header {
+    padding-inline: var(--phone-gutter) calc(var(--phone-gutter) - 0.5rem);
+  }
+
+  :root[data-surface="phone"] .compose-invite-body {
+    padding-inline: var(--phone-gutter);
+  }
+
   .compose-invite-header {
     @apply flex shrink-0 items-center gap-1 ps-3 pe-1 py-1;
   }

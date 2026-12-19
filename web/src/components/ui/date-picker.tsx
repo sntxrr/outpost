@@ -17,6 +17,7 @@ import {
   type WeekStart,
 } from '../../lib/date-time';
 import { MiniMonth } from './mini-month';
+import './menu.css';
 import { Popover } from './popover';
 import './date-picker.css';
 

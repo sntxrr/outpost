@@ -20,19 +20,16 @@
     z-index: 10;
   }
 
-  @media (width >= 768px) {
-    :root:has(.compose-sheet:popover-open:not([data-view="minimized"], [data-view="expanded"])) .task-reminder-tray {
-      --reminder-end: calc(min(36rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 1rem);
-    }
+  :root:not([data-surface="phone"]):has(.compose-sheet:popover-open:not([data-view="minimized"], [data-view="expanded"])) .task-reminder-tray {
+    --reminder-end: calc(min(36rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 1rem);
   }
 
-  @media (width < 768px) {
-    .task-reminder-tray {
-      --reminder-bottom: calc(4.5rem + env(safe-area-inset-bottom));
-    }
-    :root:has(.upload-tray) .task-reminder-tray {
-      --reminder-bottom: calc(7.25rem + env(safe-area-inset-bottom));
-    }
+  :root[data-surface="phone"] .task-reminder-tray {
+    --reminder-bottom: calc(var(--tab-bar-size, 0px) + 1rem);
+  }
+
+  :root[data-surface="phone"]:has(.upload-tray) .task-reminder-tray {
+    --reminder-bottom: calc(var(--tab-bar-size, 0px) + 3.75rem);
   }
 
   .task-reminder-toast {

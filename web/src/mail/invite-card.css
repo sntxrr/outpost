@@ -24,6 +24,14 @@
     background: var(--bg-chrome);
   }
 
+  /* Phone look (#1002): embedded Invite Card keeps a crisp hairline border and no shadow. */
+  :root[data-surface="phone"] .mail-invite-card {
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.5rem;
+    background: var(--bg-subtle);
+    box-shadow: none;
+  }
+
   .mail-invite-header {
     @apply flex items-start gap-2.5;
     color: var(--accent);

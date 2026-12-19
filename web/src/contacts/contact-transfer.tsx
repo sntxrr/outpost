@@ -5,6 +5,7 @@ import { newIdempotencyKey } from '../api/idempotency';
 import { checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { showToast } from '../components/ui/toast';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 type AddressBook = components['schemas']['AddressBook'];
 type ImportSource = components['schemas']['ContactImportSource'];
@@ -45,7 +46,6 @@ export function ContactImport({ handle, userID, books, activeBook, imported }: {
   activeBook: string;
   imported: (bookID: string) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
   const [isOpen, setIsOpen] = useState(false);
   const [target, setTarget] = useState(newBook);
@@ -112,12 +112,24 @@ export function ContactImport({ handle, userID, books, activeBook, imported }: {
     setPolicy('skip');
   }
 
+  function onClose() {
+    setIsOpen(false);
+    if (succeeded && start.data) imported(start.data.address_book_id);
+    if (succeeded || failed) resetPreview();
+  }
+
+  const modal = usePhoneNativeDialog({
+    open: isOpen,
+    busy: start.isPending,
+    onClose,
+  });
+
   function open() {
     if (!jobID) {
       setTarget(books.some(({ id }) => id === activeBook) ? activeBook : books[0]?.id ?? newBook);
       resetPreview();
     }
-    dialog.current?.showModal();
+    modal.dialogRef.current?.showModal();
     setIsOpen(true);
   }
 
@@ -129,80 +141,82 @@ export function ContactImport({ handle, userID, books, activeBook, imported }: {
     else preview.mutate(new FormData(event.currentTarget));
   }
 
-  function onClose() {
-    setIsOpen(false);
-    if (succeeded && start.data) imported(start.data.address_book_id);
-    if (succeeded || failed) resetPreview();
-  }
-
   return <>
-    <dialog className="contact-vcard-dialog contact-import-dialog" ref={dialog} aria-labelledby={title}
-      onCancel={(event) => { if (start.isPending) event.preventDefault(); }} onClose={onClose}>
-      <div className="contact-vcard-heading">
-        <h2 id={title}>Import vCard</h2>
-        <button type="button" disabled={start.isPending} onClick={() => dialog.current?.close()}>Close</button>
-      </div>
-      {isOpen && !jobID && <form onSubmit={submit}>
-        <fieldset disabled={pending}>
-          <label>
-            vCard file
-            <input name="vcard" type="file" accept=".vcf,.vcard,text/vcard" required onChange={resetPreview} />
-          </label>
-          <label>
-            Import into Address Book
-            <select value={target} onChange={(event) => { setTarget(event.target.value); resetPreview(); }}>
-              {books.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-              <option value={newBook}>Create a new Address Book</option>
-            </select>
-          </label>
-          {target === newBook && <label>
-            New Address Book name
-            <input name="bookName" required maxLength={128} onChange={resetPreview} />
-          </label>}
-          {report && <section aria-label="Import preview">
-            <p role="status">{[
-              count(report.contacts, 'Contact'),
-              count(report.groups, 'Group'),
-              report.malformed + ' malformed',
-              count(report.collisions, 'UID collision'),
-            ].join(' · ')}</p>
-            {warningsByEntry.length > 0 && <ul className="contact-import-warnings">
-              {warningsByEntry.map(({ entry, name, warnings }) =>
-                <li key={entry}><strong>Entry {entry}{name && ' · ' + name}</strong>
-                  <ul>{warnings?.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-                </li>)}
-            </ul>}
+    <dialog
+      className={`contact-vcard-dialog contact-import-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
+      aria-labelledby={title}
+      {...modal.dialogProps}
+    >
+      {modal.isPhone && (
+        <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="contact-import-dialog-handle" />
+      )}
+      <div className="contact-native-sheet-body">
+        <div className="contact-vcard-heading">
+          <h2 id={title}>Import vCard</h2>
+          <button type="button" disabled={start.isPending} onClick={modal.closeDialog}>Close</button>
+        </div>
+        {isOpen && !jobID && <form onSubmit={submit}>
+          <fieldset disabled={pending}>
             <label>
-              Duplicate policy
-              <select value={policy} onChange={(event) => { setPolicy(event.target.value as Policy); submitKey.current = undefined; start.reset(); }}>
-                <option value="skip">Skip existing</option>
-                <option value="update">Update existing</option>
-                <option value="duplicate">Import as duplicates (new UIDs)</option>
+              vCard file
+              <input name="vcard" type="file" accept=".vcf,.vcard,text/vcard" required onChange={resetPreview} />
+            </label>
+            <label>
+              Import into Address Book
+              <select value={target} onChange={(event) => { setTarget(event.target.value); resetPreview(); }}>
+                {books.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                <option value={newBook}>Create a new Address Book</option>
               </select>
             </label>
-          </section>}
-          <button type="submit" disabled={!!report && report.contacts + report.groups === 0}>
-            {report ? 'Import cards' : 'Preview import'}
-          </button>
-        </fieldset>
-      </form>}
-      {error && <p role="alert">{error.message}</p>}
-      {pending && <p role="status">{start.isPending ? 'Starting import…' : 'Preparing preview…'}</p>}
-      {jobID && <section aria-label="Import progress">
-        {!succeeded && !failed && <>
-          <p role="status">{applying ? `Saving the import from ${count(progress?.total ?? 0, 'entry', 'entries')}…`
-            : job.data?.status === 'running' ? 'Reading vCards…' : 'Waiting for import…'}</p>
-          <progress aria-label="vCard import stages" max={2} value={applying ? 1 : undefined} />
-        </>}
-        {succeeded && <p role="status">
-          {progress
-            ? `${importSummary(progress)} · ${progress.created} new · ${progress.updated} updated · ${progress.malformed} unreadable`
-            : 'Import complete.'}
-        </p>}
-        {!!progress?.type_conflicts && <p>{count(progress.type_conflicts, 'UID matched a different card type', 'UIDs matched a different card type')}.</p>}
-        {failed && <p role="alert">{job.data?.last_error ?? 'The import did not complete.'}</p>}
-        {(succeeded || failed) && <button type="button" onClick={() => dialog.current?.close()}>Done</button>}
-      </section>}
+            {target === newBook && <label>
+              New Address Book name
+              <input name="bookName" required maxLength={128} onChange={resetPreview} />
+            </label>}
+            {report && <section aria-label="Import preview">
+              <p role="status">{[
+                count(report.contacts, 'Contact'),
+                count(report.groups, 'Group'),
+                report.malformed + ' malformed',
+                count(report.collisions, 'UID collision'),
+              ].join(' · ')}</p>
+              {warningsByEntry.length > 0 && <ul className="contact-import-warnings">
+                {warningsByEntry.map(({ entry, name, warnings }) =>
+                  <li key={entry}><strong>Entry {entry}{name && ' · ' + name}</strong>
+                    <ul>{warnings?.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+                  </li>)}
+              </ul>}
+              <label>
+                Duplicate policy
+                <select value={policy} onChange={(event) => { setPolicy(event.target.value as Policy); submitKey.current = undefined; start.reset(); }}>
+                  <option value="skip">Skip existing</option>
+                  <option value="update">Update existing</option>
+                  <option value="duplicate">Import as duplicates (new UIDs)</option>
+                </select>
+              </label>
+            </section>}
+            <button type="submit" disabled={!!report && report.contacts + report.groups === 0}>
+              {report ? 'Import cards' : 'Preview import'}
+            </button>
+          </fieldset>
+        </form>}
+        {error && <p role="alert">{error.message}</p>}
+        {pending && <p role="status">{start.isPending ? 'Starting import…' : 'Preparing preview…'}</p>}
+        {jobID && <section aria-label="Import progress">
+          {!succeeded && !failed && <>
+            <p role="status">{applying ? `Saving the import from ${count(progress?.total ?? 0, 'entry', 'entries')}…`
+              : job.data?.status === 'running' ? 'Reading vCards…' : 'Waiting for import…'}</p>
+            <progress aria-label="vCard import stages" max={2} value={applying ? 1 : undefined} />
+          </>}
+          {succeeded && <p role="status">
+            {progress
+              ? `${importSummary(progress)} · ${progress.created} new · ${progress.updated} updated · ${progress.malformed} unreadable`
+              : 'Import complete.'}
+          </p>}
+          {!!progress?.type_conflicts && <p>{count(progress.type_conflicts, 'UID matched a different card type', 'UIDs matched a different card type')}.</p>}
+          {failed && <p role="alert">{job.data?.last_error ?? 'The import did not complete.'}</p>}
+          {(succeeded || failed) && <button type="button" onClick={modal.closeDialog}>Done</button>}
+        </section>}
+      </div>
     </dialog>
   </>;
 }

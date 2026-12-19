@@ -210,6 +210,27 @@ export function resolveOverlayFinalFocus(
 }
 
 /**
+ * Returns true when focus has already moved to another surviving element outside
+ * the closing overlay popup (for example, when a phone bottom sheet finishes its
+ * closing animation after the user has already tapped another control or opened
+ * a new menu/dialog).
+ */
+export function hasFocusMovedOutsideOverlay(
+  popup: HTMLElement | null,
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
+): boolean {
+  if (!doc) return false;
+  const active = doc.activeElement;
+  return (
+    isHTMLElement(active) &&
+    active.isConnected &&
+    active !== doc.body &&
+    active !== doc.documentElement &&
+    (!popup || !popup.contains(active))
+  );
+}
+
+/**
  * Captures the element that opened a conditionally mounted Dialog, Sheet, or
  * ConfirmDialog before React commits (and before `autoFocus` moves focus), then
  * resolves a surviving focus target at close time so focus never drops to
@@ -226,18 +247,8 @@ export function useOverlayFinalFocus(finalFocus?: OverlayFinalFocus) {
 
   const resolvedFinalFocus = useCallback((closeType: string): boolean | HTMLElement | null => {
     const explicit = finalFocusRef.current;
-    if (explicit === undefined && typeof document !== 'undefined') {
-      const active = document.activeElement;
-      const popup = popupRef.current;
-      const focusLeftOverlay =
-        isHTMLElement(active) &&
-        active.isConnected &&
-        active !== document.body &&
-        active !== document.documentElement &&
-        (!popup || !popup.contains(active));
-      if (focusLeftOverlay) {
-        return false;
-      }
+    if (explicit === undefined && hasFocusMovedOutsideOverlay(popupRef.current)) {
+      return false;
     }
     return resolveOverlayFinalFocus(capturedRef.current!, explicit, closeType);
   }, []);

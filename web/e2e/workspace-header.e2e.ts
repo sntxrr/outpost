@@ -1,4 +1,4 @@
-import { admin, expect, newTestContext, openUserMenu, post, regularUser, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, hoursAgo, newTestContext, openUserMenu, post, regularUser, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -114,9 +114,10 @@ test.describe('with Drive available', () => {
     await expect(menu.getByTestId('admin-nav').locator('kbd')).toHaveText(adminKeys);
     expect((await menu.getByRole('menuitem', { name: 'User Settings' }).boundingBox())!.height)
       .toBe((await menu.getByRole('menuitem', { name: 'Sign out' }).boundingBox())!.height);
-    // It drops down from the avatar, inside the window.
+    // It drops down from the avatar, inside the window, and keeps its 16rem desktop width.
     const triggerBox = (await trigger.boundingBox())!;
     const popup = (await menu.boundingBox())!;
+    expect(popup.width).toBeGreaterThanOrEqual(250);
     expect(popup.y).toBeGreaterThanOrEqual(triggerBox.y + triggerBox.height);
     expect(popup.x + popup.width).toBeLessThanOrEqual(1440);
 
@@ -200,6 +201,121 @@ test('on a phone the header fits the screen above the page, with the Pillars alo
   expect(groupBox.x).toBeGreaterThanOrEqual(popup.x);
   expect(groupBox.x + groupBox.width).toBeLessThanOrEqual(popup.x + popup.width + 1);
   await expect(menu.getByRole('menuitem', { name: 'Sign out' })).toBeVisible();
+});
+
+test('on a phone the header and inline notice hide on downward scroll and reveal on upward scroll while the app bar stays pinned', async ({ browser, origin, fakeMail }) => {
+  const phoneContext = await newTestContext(browser, {
+    baseURL: origin,
+    serviceWorkers: 'block',
+    viewport: { width: 390, height: 800 },
+    hasTouch: true,
+  });
+  try {
+    await post(phoneContext, origin, '/auth/setup', admin);
+    await setPreferences(phoneContext, origin, { mail_conversation_grouping: false });
+    for (let i = 0; i < 24; i += 1) {
+      const n = String(i + 1).padStart(2, '0');
+      await fakeMail.deliverMessage({
+        from: 'Rowan Park <rowan@grove.example>',
+        to: [fakeMail.username],
+        subject: `Scroll check ${n}`,
+        body: `Message body ${n}.`,
+        headers: { 'Message-ID': `<header-scroll-${n}@grove.example>` },
+        date: hoursAgo(i + 1),
+      });
+    }
+    await connectLocalBridgeMailAccount(phoneContext, origin, fakeMail, { name: 'Personal' });
+
+    const page = await phoneContext.newPage();
+    await page.goto('/mail');
+
+    const header = page.getByTestId('workspace-header');
+    const notice = page.getByTestId('master-key-notice');
+    const pillarBar = page.locator('.mail-list-header');
+    const tabBar = page.getByRole('navigation', { name: 'Workspace navigation' });
+
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await expect(header).toBeVisible();
+    await expect(notice).toBeVisible();
+    await expect(pillarBar).toBeVisible();
+    await expect(tabBar).toBeVisible();
+    await expect(page.getByTestId('mail-list-pane').locator('.mail-message-row')).toHaveCount(24);
+
+    // At the top: header at y=0, sticky-top = 56px, inline notice below header, bottom bar anchored at bottom.
+    const stickyTopPx = () => page.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:fixed;top:var(--workspace-sticky-top);visibility:hidden;';
+      document.body.append(probe);
+      const top = parseFloat(getComputedStyle(probe).top);
+      probe.remove();
+      return Math.round(top);
+    });
+    expect(await stickyTopPx()).toBe(56);
+    expect((await header.boundingBox())!).toMatchObject({ x: 0, y: 0, width: 390, height: 56 });
+    const initialTabBox = (await tabBar.boundingBox())!;
+    expect(Math.round(initialTabBox.y + initialTabBox.height)).toBe(800);
+
+    // Scroll down past header + notice: header hides, notice scrolls away, sticky-top drops to 0, PillarBar pins at y=0.
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)).toBeGreaterThan(300);
+    await page.evaluate(() => window.scrollTo(0, 420));
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(220);
+    await expect(header).toHaveAttribute('data-phone-hidden', 'true');
+    await expect.poll(stickyTopPx).toBe(0);
+    await expect.poll(async () => {
+      const box = await header.boundingBox();
+      return box ? Math.round(box.y + box.height) : 999;
+    }).toBeLessThanOrEqual(0);
+    const noticeHiddenBox = (await notice.boundingBox())!;
+    expect(noticeHiddenBox.y + noticeHiddenBox.height).toBeLessThanOrEqual(0);
+    await expect.poll(async () => {
+      const box = await pillarBar.boundingBox();
+      return box ? Math.round(box.y) : 999;
+    }).toBe(0);
+    const scrolledTabBox = (await tabBar.boundingBox())!;
+    expect(Math.round(scrolledTabBox.y + scrolledTabBox.height)).toBe(800);
+
+    // Scroll back up partway down the list: header reveals at y=0, sticky-top returns to 56px,
+    // PillarBar shifts under the header, and the inline notice stays scrolled away.
+    await page.evaluate(() => window.scrollBy(0, -140));
+    await expect(header).not.toHaveAttribute('data-phone-hidden', 'true');
+    await expect.poll(stickyTopPx).toBe(56);
+    await expect.poll(async () => {
+      const box = await header.boundingBox();
+      return box ? Math.round(box.y) : 999;
+    }).toBe(0);
+    await expect.poll(async () => {
+      const box = await pillarBar.boundingBox();
+      return box ? Math.round(box.y) : 999;
+    }).toBe(56);
+    const noticeAfterReveal = (await notice.boundingBox())!;
+    expect(noticeAfterReveal.y + noticeAfterReveal.height).toBeLessThanOrEqual(0);
+
+    // Opening a header menu locks the header open so scrolling does not hide it.
+    const menu = await openUserMenu(page);
+    await expect(menu).toBeVisible();
+    await page.evaluate(() => window.scrollBy(0, 120));
+    await expect(header).not.toHaveAttribute('data-phone-hidden', 'true');
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(header.getByRole('button', { name: 'User menu', exact: true })).toHaveAttribute('aria-expanded', 'false');
+
+    // Reduced motion disables slide transitions while preserving instant hide/reveal and usable pinned PillarBar.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect(header).toHaveCSS('transition-duration', '0s');
+    await expect(pillarBar).toHaveCSS('transition-duration', '0s');
+    await page.evaluate(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      window.scrollBy(0, 160);
+    });
+    await expect(header).toHaveAttribute('data-phone-hidden', 'true');
+    await expect.poll(async () => Math.round((await pillarBar.boundingBox())!.y)).toBe(0);
+
+    // The pinned PillarBar stays clickable while the header is hidden.
+    await pillarBar.getByRole('button', { name: 'Mailboxes' }).click();
+    await expect(page.getByTestId('pillar-sidebar')).toBeVisible();
+  } finally {
+    await phoneContext.close();
+  }
 });
 
 test('User menu switches Light, Dark, and System appearance with keyboard nav, pre-load fallback, reload persistence, and cross-tab sync', async ({ page, context, origin }) => {

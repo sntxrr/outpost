@@ -20,6 +20,8 @@ import {
 } from './snooze-times';
 import { IconButton } from '../../components/ui/icon-button';
 import { useDateTimePreferences } from '../../lib/date-time';
+import { useIsPhone } from '../../lib/phone';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../../components/ui/use-phone-native-dialog';
 import './snooze.css';
 
 const SnoozeCustomForm = lazy(() =>
@@ -57,11 +59,13 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
 ) {
   const menuID = useId();
   const triggerID = useId();
+  const isPhone = useIsPhone();
   const dateTimePrefs = useDateTimePreferences();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
+  const [phoneMenuOpen, setPhoneMenuOpen] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
   // Worked out when the menu opens, so the times shown are current.
   const [presets, setPresets] = useState<SnoozePreset[]>(() => snoozePresets(new Date(), zone));
   const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
@@ -74,9 +78,47 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
   const customTimeValidRef = useRef(true);
   const enterOnOpen = useRef(false);
 
-  const items = () => Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  const phoneMenuModal = usePhoneNativeDialog({
+    open: phoneMenuOpen,
+    dirty: false,
+    onClose: () => {
+      setPhoneMenuOpen(false);
+      setExpanded(false);
+      triggerRef.current?.focus();
+    },
+  });
+
+  const customModal = usePhoneNativeDialog({
+    open: customOpen,
+    desktopLightDismiss: false,
+    onClose: () => {
+      setCustomOpen(false);
+      triggerRef.current?.focus();
+    },
+  });
+
+  const items = () => {
+    const host = isPhone ? phoneMenuModal.dialogRef.current : menuRef.current;
+    return Array.from(host?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  };
+
+  const openPhoneMenu = useCallback(() => {
+    setPresets(snoozePresets(new Date(), zone));
+    setPhoneMenuOpen(true);
+    setExpanded(true);
+    const dialog = phoneMenuModal.dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }, [phoneMenuModal.dialogRef, zone]);
 
   const open = useCallback(() => {
+    if (isPhone) {
+      if (phoneMenuModal.dialogRef.current?.open) {
+        items()[0]?.focus();
+        return;
+      }
+      openPhoneMenu();
+      return;
+    }
     const menu = menuRef.current;
     if (!menu || menu.matches(':popover-open')) {
       items()[0]?.focus();
@@ -84,10 +126,13 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
     }
     enterOnOpen.current = true;
     triggerRef.current?.click();
-  }, []);
+  }, [isPhone, openPhoneMenu, phoneMenuModal.dialogRef]);
   useImperativeHandle(ref, () => ({ open }), [open]);
 
   const close = () => {
+    if (phoneMenuModal.dialogRef.current?.open) {
+      phoneMenuModal.closeDialog();
+    }
     const menu = menuRef.current;
     if (menu?.matches(':popover-open')) menu.hidePopover();
   };
@@ -111,7 +156,8 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
     setCustomTime(initial.time);
     setCustomError('');
     setCustomSession((n) => n + 1);
-    dialogRef.current?.showModal();
+    setCustomOpen(true);
+    customModal.dialogRef.current?.showModal();
   };
 
   const submitCustom = () => {
@@ -125,7 +171,7 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
       setCustomError('Pick a time in the future.');
       return;
     }
-    dialogRef.current?.close();
+    customModal.closeDialog();
     onSnooze(wakeAt);
   };
 
@@ -144,6 +190,58 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
     }
   };
 
+  const menuItemsContent = (
+    <div role="menu" aria-labelledby={triggerID} onKeyDown={onMenuKeyDown}>
+      {snoozedUntil ? (
+        <p className="mail-snooze-current">Snoozed until {formatWakeAt(new Date(snoozedUntil), zone, dateTimePrefs)}</p>
+      ) : (
+        <p className="mail-snooze-current">Snooze until…</p>
+      )}
+      {presets.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          role="menuitem"
+          className="mail-snooze-item"
+          disabled={!p.wakeAt}
+          onClick={() => p.wakeAt && choose(p.wakeAt)}
+          onPointerMove={(event) => event.currentTarget.focus()}
+        >
+          <span>{p.label}</span>
+          <small>{p.wakeAt ? formatWakeAt(p.wakeAt, zone, dateTimePrefs) : p.note}</small>
+        </button>
+      ))}
+      <button
+        type="button"
+        role="menuitem"
+        className="mail-snooze-item"
+        onClick={openCustom}
+        onPointerMove={(event) => event.currentTarget.focus()}
+      >
+        <span>
+          <CalendarClock size={14} aria-hidden="true" /> Pick a date and time…
+        </span>
+      </button>
+      {canUnsnooze && onUnsnooze ? (
+        <button
+          type="button"
+          role="menuitem"
+          className="mail-snooze-item"
+          onClick={() => {
+            close();
+            triggerRef.current?.focus();
+            onUnsnooze();
+          }}
+          onPointerMove={(event) => event.currentTarget.focus()}
+        >
+          <span>
+            <AlarmClockOff size={14} aria-hidden="true" /> Unsnooze now
+          </span>
+        </button>
+      ) : null}
+    </div>
+  );
+
   return (
     <>
       <IconButton
@@ -155,9 +253,16 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
         aria-haspopup="menu"
         aria-expanded={expanded}
         aria-disabled={pending || undefined}
-        popoverTarget={menuID}
+        popoverTarget={isPhone ? undefined : menuID}
         onClick={(event) => {
-          if (pending) event.preventDefault();
+          if (pending) {
+            event.preventDefault();
+            return;
+          }
+          if (isPhone) {
+            event.preventDefault();
+            openPhoneMenu();
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown') {
@@ -167,80 +272,53 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
         }}
         data-testid={`mail-snooze-${variant}`}
       />
-      <div
-        ref={menuRef}
-        id={menuID}
-        popover="auto"
-        className="mail-snooze-menu"
-        onBeforeToggle={(event) => {
-          if (event.newState === 'open') setPresets(snoozePresets(new Date(), zone));
-        }}
-        onToggle={(event) => {
-          const opened = event.newState === 'open';
-          setExpanded(opened);
-          if (opened && enterOnOpen.current) items()[0]?.focus();
-          enterOnOpen.current = false;
-        }}
-      >
-        <div role="menu" aria-labelledby={triggerID} onKeyDown={onMenuKeyDown}>
-          {snoozedUntil ? (
-            <p className="mail-snooze-current">Snoozed until {formatWakeAt(new Date(snoozedUntil), zone, dateTimePrefs)}</p>
-          ) : (
-            <p className="mail-snooze-current">Snooze until…</p>
-          )}
-          {presets.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              role="menuitem"
-              className="mail-snooze-item"
-              disabled={!p.wakeAt}
-              onClick={() => p.wakeAt && choose(p.wakeAt)}
-              onPointerMove={(event) => event.currentTarget.focus()}
-            >
-              <span>{p.label}</span>
-              <small>{p.wakeAt ? formatWakeAt(p.wakeAt, zone, dateTimePrefs) : p.note}</small>
-            </button>
-          ))}
-          <button
-            type="button"
-            role="menuitem"
-            className="mail-snooze-item"
-            onClick={openCustom}
-            onPointerMove={(event) => event.currentTarget.focus()}
-          >
-            <span>
-              <CalendarClock size={14} aria-hidden="true" /> Pick a date and time…
-            </span>
-          </button>
-          {canUnsnooze && onUnsnooze ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="mail-snooze-item"
-              onClick={() => {
-                close();
-                triggerRef.current?.focus();
-                onUnsnooze();
-              }}
-              onPointerMove={(event) => event.currentTarget.focus()}
-            >
-              <span>
-                <AlarmClockOff size={14} aria-hidden="true" /> Unsnooze now
-              </span>
-            </button>
-          ) : null}
+      {!isPhone && (
+        <div
+          ref={menuRef}
+          id={menuID}
+          popover="auto"
+          className="mail-snooze-menu"
+          onBeforeToggle={(event) => {
+            if (event.newState === 'open') setPresets(snoozePresets(new Date(), zone));
+          }}
+          onToggle={(event) => {
+            const opened = event.newState === 'open';
+            setExpanded(opened);
+            if (opened && enterOnOpen.current) items()[0]?.focus();
+            enterOnOpen.current = false;
+          }}
+        >
+          {menuItemsContent}
         </div>
-      </div>
+      )}
+      {isPhone && (
+        <dialog
+          {...phoneMenuModal.dialogProps}
+          className={`mail-snooze-dialog mail-snooze-sheet ${PHONE_OVERLAY_CLASSES.sheet}`}
+          aria-label="Snooze"
+          data-testid="mail-snooze-sheet"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') event.stopPropagation();
+          }}
+        >
+          <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-snooze-sheet-handle" />
+          <div className="mail-snooze-sheet-body">{menuItemsContent}</div>
+          <div className="mail-snooze-sheet-footer">
+            <button type="button" className="secondary-button mail-snooze-sheet-cancel" onClick={close}>
+              Cancel
+            </button>
+          </div>
+        </dialog>
+      )}
       <dialog
-        ref={dialogRef}
-        className="mail-snooze-dialog"
+        {...customModal.dialogProps}
+        className={`mail-snooze-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
         aria-labelledby={`${menuID}-custom`}
         onKeyDown={(event) => {
           if (event.key === 'Escape') event.stopPropagation();
         }}
-        onClose={() => triggerRef.current?.focus()}
       >
+        <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
         {customSession > 0 && (
           <Suspense fallback={null}>
             <SnoozeCustomForm
@@ -267,7 +345,7 @@ export const SnoozeMenu = forwardRef<SnoozeMenuHandle, SnoozeMenuProps>(function
                 if (!valid) setCustomError('');
               }}
               onSubmit={submitCustom}
-              onCancel={() => dialogRef.current?.close()}
+              onCancel={customModal.closeDialog}
             />
           </Suspense>
         )}
@@ -297,7 +375,6 @@ export function SnoozePickerDialog({
 }) {
   const titleID = useId();
   const dateTimePrefs = useDateTimePreferences();
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const [presets] = useState<SnoozePreset[]>(() => snoozePresets(new Date(), zone));
   const [showCustom, setShowCustom] = useState(false);
   const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
@@ -313,13 +390,20 @@ export function SnoozePickerDialog({
   const customTimeRef = useRef(initialCustom.time);
   const customTimeValidRef = useRef(true);
 
+  const modal = usePhoneNativeDialog({
+    open: true,
+    dirty: showCustom ? undefined : false,
+    desktopLightDismiss: false,
+    onClose,
+  });
+
   useEffect(() => {
-    const dialog = dialogRef.current;
+    const dialog = modal.dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
-  }, []);
+  }, [modal.dialogRef]);
 
   const choose = (wakeAt: Date) => {
-    dialogRef.current?.close();
+    modal.closeDialog();
     onSnooze(wakeAt);
   };
 
@@ -339,8 +423,8 @@ export function SnoozePickerDialog({
 
   return (
     <dialog
-      ref={dialogRef}
-      className="mail-snooze-dialog"
+      {...modal.dialogProps}
+      className={`mail-snooze-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       aria-labelledby={titleID}
       data-testid="mail-snooze-dialog"
       onKeyDown={(event) => {
@@ -348,10 +432,10 @@ export function SnoozePickerDialog({
       }}
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        modal.closeDialog();
       }}
-      onClose={onClose}
     >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-snooze-dialog-handle" />
       {showCustom ? (
         <Suspense fallback={null}>
           <SnoozeCustomForm
@@ -377,7 +461,7 @@ export function SnoozePickerDialog({
               if (!valid) setCustomError('');
             }}
             onSubmit={submitCustom}
-            onCancel={onClose}
+            onCancel={modal.closeDialog}
           />
         </Suspense>
       ) : (
@@ -423,7 +507,7 @@ export function SnoozePickerDialog({
               type="button"
               className="mail-snooze-item"
               onClick={() => {
-                dialogRef.current?.close();
+                modal.closeDialog();
                 onUnsnooze();
               }}
             >
@@ -433,7 +517,7 @@ export function SnoozePickerDialog({
             </button>
           )}
           <div className="mail-snooze-dialog-actions pt-2">
-            <button type="button" className="secondary-button" onClick={onClose}>
+            <button type="button" className="secondary-button" onClick={modal.closeDialog}>
               Cancel
             </button>
           </div>

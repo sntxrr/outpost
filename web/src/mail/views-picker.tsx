@@ -1,11 +1,12 @@
 import { useQueries } from '@tanstack/react-query';
 import { Check, Minus, X } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import { IconButton } from '../components/ui/icon-button';
 import { mailConversationKey, mailMessageKey } from './api';
 import { rowNoun, type ListRow } from './mail-list-rows';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import {
   isMailViewOverrideTarget,
   mailViewIcon,
@@ -70,12 +71,12 @@ export function resolveMembershipStates(
 }
 
 function useModal(onClose: () => void) {
-  const ref = useRef<HTMLDialogElement>(null);
+  const modal = usePhoneNativeDialog({ open: true, onClose, dirty: false, desktopLightDismiss: true });
   useEffect(() => {
-    const dialog = ref.current;
+    const dialog = modal.dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
-  }, []);
-  return { ref, onClose, closedby: 'any' } as const;
+  }, [modal.dialogRef]);
+  return modal;
 }
 
 /**
@@ -176,7 +177,7 @@ export function MailViewsPickerDialog({
   }, [activeView, listID]);
 
   function applyExplicit(view: MailViewResource, action: MailViewOverrideAction) {
-    modal.ref.current?.close();
+    modal.closeDialog();
     onApply(view, action);
   }
 
@@ -212,14 +213,15 @@ export function MailViewsPickerDialog({
 
   return (
     <dialog
-      {...modal}
-      className="mail-folder-dialog mail-views-picker"
+      {...modal.dialogProps}
+      className={`mail-folder-dialog mail-views-picker ${PHONE_OVERLAY_CLASSES.sheet}`}
       aria-labelledby={titleID}
       data-testid="mail-views-picker"
     >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-views-picker-handle" />
       <div className="mail-views-picker-head">
         <h1 id={titleID}>{heading}</h1>
-        <IconButton icon={X} label="Close" onClick={() => modal.ref.current?.close()} />
+        <IconButton icon={X} label="Close" onClick={modal.closeDialog} />
       </div>
       <div className="mail-views-picker-search">
         <input
@@ -231,6 +233,7 @@ export function MailViewsPickerDialog({
           aria-activedescendant={activeView ? `${listID}-${activeView.id}` : undefined}
           aria-label="Filter mail views"
           placeholder="Filter views…"
+          data-dirty-ignore=""
           autoFocus
           value={query}
           onChange={(e) => {

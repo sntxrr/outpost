@@ -47,6 +47,7 @@ export function TasksSidebar({
   taskTagsError,
   onRetryTaskTags,
   activeTags,
+  defaultTagsOpen = false,
   sidebarTagsSlot,
   onNavigateView,
   onToggleTag,
@@ -58,6 +59,7 @@ export function TasksSidebar({
   taskTagsError?: boolean;
   onRetryTaskTags?: () => void;
   activeTags: readonly string[];
+  defaultTagsOpen?: boolean;
   sidebarTagsSlot?: ReactNode;
   onNavigateView: (patch: TasksSearch) => void;
   onToggleTag: (path: string) => void;
@@ -107,6 +109,7 @@ export function TasksSidebar({
           pillsTestID="tasks-tag-pills"
           pillTestIDPrefix="tasks-side-tag-"
           groupLabel="Filter tasks by tag"
+          defaultOpen={defaultTagsOpen}
           tags={taskTags}
           selected={activeTags}
           isLoading={taskTagsLoading}

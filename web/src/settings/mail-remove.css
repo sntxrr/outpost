@@ -62,4 +62,27 @@
   .mail-remove-confirm:disabled {
     opacity: 0.6;
   }
+
+  :root[data-surface="phone"] .mail-remove {
+    max-inline-size: none;
+  }
+
+  :root[data-surface="phone"] dialog.mail-remove-dialog.phone-overlay-sheet:modal {
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0 var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+    inline-size: 100%;
+    max-inline-size: 100%;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border-inline: 0;
+    border-block-end: 0;
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
+  :root[data-surface="phone"] dialog.mail-remove-dialog.phone-overlay-sheet h1 {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+    padding-block-start: 0.25rem;
+  }
 }

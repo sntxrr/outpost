@@ -393,17 +393,30 @@ test('first-party outpost-mobile consent shows device name, Allow, Cancel (acces
   expect(desktopPanelStyles.size, 'inset, hybrid, and flat desktop consent panels are visually distinct').toBe(3);
 
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
   for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-    await page.evaluate((s) => { document.documentElement.dataset.surface = s; }, surface);
+    await page.evaluate((s) => {
+      localStorage.setItem('outpost.appearance', JSON.stringify({ theme: 'graphite', mode: 'light', surface: s }));
+      window.dispatchEvent(new StorageEvent('storage', { key: 'outpost.appearance' }));
+    }, surface);
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
     await expect(consentCard).toBeVisible();
-    const phoneCard = await page.locator('.oauth-mobile-card').evaluate((el) => {
-      const cs = getComputedStyle(el);
-      return { radius: cs.borderRadius, bg: cs.backgroundColor, borderLeft: cs.borderLeftWidth };
+    const phoneCard = await page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+      const card = document.querySelector<HTMLElement>('.oauth-mobile-card')!;
+      const cs = getComputedStyle(card);
+      return {
+        radius: cs.borderRadius,
+        matchesCanvas: cs.backgroundColor === getComputedStyle(panel).backgroundColor,
+        borderLeft: cs.borderLeftWidth,
+        borderRight: cs.borderRightWidth,
+      };
     });
-    expect(phoneCard, `phone consent card ignores data-surface=${surface}`).toEqual({
+    expect(phoneCard, `phone consent card ignores saved surface=${surface}`).toEqual({
       radius: '0px',
-      bg: 'rgba(0, 0, 0, 0)',
+      matchesCanvas: true,
       borderLeft: '0px',
+      borderRight: '0px',
     });
     expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   }
@@ -854,19 +867,73 @@ test('unauthenticated consent redirects to login and phone viewport renders with
     token_endpoint_auth_method: 'none',
   });
 
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(authorizeURL(origin, {
-    clientID: dcr.client_id,
-    redirectURI: `${LOOPBACK_CALLBACK_ORIGIN}/resp/callback`,
-    scope: 'mcp',
-    state: 'responsive-check',
-  }));
-  await expect(page.getByTestId('oauth-consent-mcp')).toBeVisible();
-  await expect(page.getByTestId('oauth-consent-allow')).toBeVisible();
-  const overflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  expect(overflow).toBeLessThanOrEqual(1);
+  const phoneViewports = [
+    { viewport: { width: 390, height: 800 }, hasTouch: true },
+    { viewport: { width: 844, height: 390 }, hasTouch: true },
+  ];
+  const storageState = await context.storageState();
+
+  for (const options of phoneViewports) {
+    const phoneContext = await newTestContext(browser, {
+      baseURL: origin,
+      serviceWorkers: 'block',
+      storageState,
+      ...options,
+    });
+    try {
+      const phonePage = await phoneContext.newPage();
+      const phoneErrors = trackPageErrors(phonePage);
+      await phonePage.goto(authorizeURL(origin, {
+        clientID: dcr.client_id,
+        redirectURI: `${LOOPBACK_CALLBACK_ORIGIN}/resp/callback`,
+        scope: 'mcp',
+        state: `responsive-check-${options.viewport.width}`,
+      }));
+      await expect(phonePage.getByTestId('oauth-consent-mcp')).toBeVisible();
+      await expect(phonePage.getByTestId('oauth-consent-allow')).toBeVisible();
+      await expect(phonePage.locator('html')).toHaveAttribute('data-surface', 'phone');
+
+      const metrics = await phonePage.evaluate(() => {
+        const shell = document.querySelector<HTMLElement>('.standalone')!;
+        const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+        const allow = document.querySelector<HTMLElement>('[data-testid="oauth-consent-allow"]')!;
+        const shellStyle = getComputedStyle(shell);
+        const panelStyle = getComputedStyle(panel);
+        const panelBox = panel.getBoundingClientRect();
+        const allowBox = allow.getBoundingClientRect();
+        return {
+          innerWidth: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          shellPadding: [shellStyle.paddingTop, shellStyle.paddingRight, shellStyle.paddingBottom, shellStyle.paddingLeft],
+          panelShadow: panelStyle.boxShadow,
+          panelBorders: [panelStyle.borderTopWidth, panelStyle.borderRightWidth, panelStyle.borderBottomWidth, panelStyle.borderLeftWidth],
+          panelRadius: panelStyle.borderRadius,
+          panelPaddingLeft: panelStyle.paddingLeft,
+          panelPaddingRight: panelStyle.paddingRight,
+          panelLeft: panelBox.left,
+          panelWidth: panelBox.width,
+          allowWidth: allowBox.width,
+          allowHeight: allowBox.height,
+        };
+      });
+      expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
+      expect(metrics.shellPadding).toEqual(['0px', '0px', '0px', '0px']);
+      expect(metrics.panelShadow).toBe('none');
+      expect(metrics.panelBorders).toEqual(['0px', '0px', '0px', '0px']);
+      expect(metrics.panelRadius).toBe('0px');
+      expect(metrics.panelPaddingLeft).toBe('16px');
+      expect(metrics.panelPaddingRight).toBe('16px');
+      expect(Math.abs(metrics.panelLeft)).toBeLessThanOrEqual(1);
+      expect(Math.abs(metrics.panelWidth - metrics.innerWidth)).toBeLessThanOrEqual(1);
+      expect(Math.abs(metrics.allowWidth - (metrics.innerWidth - 32))).toBeLessThanOrEqual(1);
+      expect(metrics.allowHeight).toBeGreaterThanOrEqual(44);
+
+      expect(phoneErrors.consoleErrors).toEqual([]);
+      expect(phoneErrors.pageErrors).toEqual([]);
+    } finally {
+      await phoneContext.close();
+    }
+  }
 
   expect(errors.consoleErrors).toEqual([]);
   expect(errors.pageErrors).toEqual([]);

@@ -171,7 +171,7 @@
   }
 
   .admin-jobs-toolbar > search {
-    flex: 1 1 20rem;
+    flex: 1 1 min(20rem, 100%);
     min-inline-size: 0;
   }
 
@@ -315,12 +315,51 @@
     .admin-jobs-table tbody td[data-empty] {
       display: none;
     }
+
+    :root[data-surface="phone"] .admin-jobs-table tbody tr {
+      padding-inline: 0;
+    }
   }
 
-  @media (width < 768px) {
-    .admin-jobs-filters .account-field,
-    .admin-jobs-reindex-form .account-field {
-      max-inline-size: none;
-    }
+  /* Phone look (#1002): flat queue rows, full-width filter fields, and
+     44px touch targets. */
+  :root[data-surface="phone"] .admin-jobs {
+    max-inline-size: none;
+    gap: 1.25rem;
+  }
+
+  :root[data-surface="phone"] .admin-jobs-queues {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-jobs-queue-card {
+    padding: 0.75rem 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-jobs-queue-card + .admin-jobs-queue-card {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-jobs-count {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .admin-jobs-filters .account-field,
+  :root[data-surface="phone"] .admin-jobs-reindex-form .account-field {
+    max-inline-size: none;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-jobs-bulk-actions > button,
+    .admin-jobs-reindex-button,
+    .admin-jobs-row-actions > button
+  ) {
+    min-block-size: var(--phone-row-min-height);
   }
 }

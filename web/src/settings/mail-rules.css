@@ -165,6 +165,32 @@
     @apply flex shrink-0 flex-wrap items-center gap-2;
   }
 
+  :root[data-surface="phone"] .mail-rules-list {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-rule-item {
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .mail-rule-item + .mail-rule-item {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-rule-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  :root[data-surface="phone"] .mail-rule-controls {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .mail-rule-item {
       transition: none;
@@ -176,6 +202,10 @@
     .mail-rule-badge,
     .mail-rule-warning {
       border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .mail-rule-item {
+      border-inline: 0;
     }
 
     .mail-rule-warning {

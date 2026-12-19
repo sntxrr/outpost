@@ -1,20 +1,76 @@
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useRouter } from '@tanstack/react-router';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Standalone } from '../../account/standalone';
 import { preferencesQuery } from '../../api/queries';
 import { APIError } from '../../api/result';
 import { applyAppearance } from '../../appearance/use-appearance';
+import { readOverlayHistoryStack } from '../../lib/overlay-history';
+import { isPhoneViewport, useIsPhone } from '../../lib/phone';
 import { useMailAccounts } from '../accounts-query';
 import { useMailIdentities } from '../identities';
-import { ComposeSheet } from './compose-sheet';
+import { ComposeSheet, showDraftSavedToast } from './compose-sheet';
 import { getDraft } from './drafts';
 import { seedFromDraft, type ComposeSession } from './store';
 import './compose.css';
 
-// A draft popped out of the docked sheet into its own browser window.
-// Sending, closing or discarding closes the window.
+let cancelPendingSavedDraftToast: (() => void) | null = null;
+
+function scheduleDraftSavedToastWhenHostMounts(
+  draftID: string,
+  history: { subscribe: (cb: () => void) => () => void },
+) {
+  cancelPendingSavedDraftToast?.();
+  cancelPendingSavedDraftToast = null;
+  if (typeof document === 'undefined') return;
+  if (document.querySelector('[data-testid="toast-viewport"]')) {
+    showDraftSavedToast(draftID);
+    return;
+  }
+  let settled = false;
+  let unsubHistory: (() => void) | null = null;
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    observer.disconnect();
+    unsubHistory?.();
+    unsubHistory = null;
+    if (cancelPendingSavedDraftToast === cleanup) {
+      cancelPendingSavedDraftToast = null;
+    }
+  };
+  const observer = new MutationObserver(() => {
+    if (document.querySelector('[data-testid="toast-viewport"]')) {
+      cleanup();
+      showDraftSavedToast(draftID);
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  unsubHistory = history.subscribe(() => {
+    if (document.querySelector('[data-testid="toast-viewport"]')) {
+      cleanup();
+      showDraftSavedToast(draftID);
+      return;
+    }
+    cleanup();
+  });
+  cancelPendingSavedDraftToast = cleanup;
+}
+
+// A draft popped out of the docked sheet into its own browser window (desktop)
+// or visited directly at /compose/$draftId (including full-screen on phone).
 export function ComposeWindow({ userID, draftID }: { userID: string; draftID: string }) {
+  const router = useRouter();
+  const navigate = useNavigate();
+  const isPhone = useIsPhone();
+  const [isPopoutWindow] = useState(() => typeof window !== 'undefined' && Boolean(window.opener));
   const [finished, setFinished] = useState(false);
+  const [leavingToMail, setLeavingToMail] = useState(false);
+  const pendingPopUnsubRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    pendingPopUnsubRef.current?.();
+    pendingPopUnsubRef.current = null;
+  }, []);
   const [isNewSession] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('new') !== '1') return false;
@@ -58,6 +114,9 @@ export function ComposeWindow({ userID, draftID }: { userID: string; draftID: st
     [data],
   );
 
+  if (leavingToMail) {
+    return null;
+  }
   if (finished) {
     return <Standalone title="This message is closed">You can close this window.</Standalone>;
   }
@@ -69,10 +128,44 @@ export function ComposeWindow({ userID, draftID }: { userID: string; draftID: st
   if (!session || waitingForIdentities) return <Standalone title="Opening draft…" loading />;
 
   return (
-    <ComposeSheet userID={userID} session={session} mode="window" isNewSession={isNewSession}
-      onDone={() => {
+    <ComposeSheet
+      userID={userID}
+      session={session}
+      mode="window"
+      isNewSession={isNewSession}
+      isPopoutWindow={isPopoutWindow}
+      onDone={(result) => {
+        if (!isPopoutWindow && (isPhone || isPhoneViewport())) {
+          const savedDraftID = result?.savedDraftID ?? null;
+          const goToMail = () => {
+            void navigate({ to: '/mail', replace: true }).then(() => {
+              if (savedDraftID) scheduleDraftSavedToastWhenHostMounts(savedDraftID, router.history);
+            });
+          };
+          // Unmount ComposeSheet first so its useOverlayHistory cleanup cancels
+          // any pending rAF re-arm and pops any live overlay entry back to the
+          // base /compose/$draftId entry; then replace /compose/$draftId itself
+          // with /mail so pressing Back again never loops back into Compose.
+          const hasOverlayOnTop = readOverlayHistoryStack(router.history.location.state).length > 0;
+          setLeavingToMail(true);
+          if (!hasOverlayOnTop) {
+            goToMail();
+            return;
+          }
+          pendingPopUnsubRef.current?.();
+          const unsub = router.history.subscribe(({ location }) => {
+            if (readOverlayHistoryStack(location.state).length === 0) {
+              unsub();
+              if (pendingPopUnsubRef.current === unsub) pendingPopUnsubRef.current = null;
+              goToMail();
+            }
+          });
+          pendingPopUnsubRef.current = unsub;
+          return;
+        }
         setFinished(true);
         window.close();
-      }} />
+      }}
+    />
   );
 }
