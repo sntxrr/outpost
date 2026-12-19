@@ -3,7 +3,9 @@
 @layer components.ui {
   .menu-positioner { z-index: 30; } /* above a Popover, so a menu opens over the panel it came from */
   .menu-popup {
-    @apply grid w-56 gap-1 p-1.5;
+    @apply grid gap-1 p-1.5;
+    inline-size: var(--menu-popup-width, 14rem);
+    max-inline-size: calc(100vw - 1rem);
     border-radius: var(--overlay-radius, 0.5rem);
     background: var(--bg-elevated);
     box-shadow: var(--overlay-shadow);

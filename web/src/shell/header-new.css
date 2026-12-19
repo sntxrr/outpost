@@ -72,8 +72,7 @@
 
   /* Menu popup sizing on tablet/desktop; phones use the shared bottom sheet width. */
   .menu-popup[data-header-new-menu]:not(.phone-overlay-sheet) {
-    inline-size: 16rem;
-    max-inline-size: calc(100vw - 1rem);
+    --menu-popup-width: 16rem;
   }
 
   .header-new-menu-item {

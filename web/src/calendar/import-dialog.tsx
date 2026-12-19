@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useId, useRef, useState, type FormEvent, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
-import { PHONE_OVERLAY_CLASSES } from '../lib/overlay-history';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import type { CalendarResource } from './dates';
-import { useCalendarPhoneNativeOverlay } from './use-phone-native-sheet';
 
 const newCalendar = 'new';
 const maxFileSize = 5 * 1024 * 1024;
@@ -26,8 +25,6 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
 }) {
   const client = useQueryClient();
   const dialog = useRef<HTMLDialogElement | null>(null);
-  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
-  const pressedOutsideRef = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const heading = useId();
   const [target, setTarget] = useState<string>();
@@ -38,10 +35,6 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
   const busy = useRef(false);
   const [error, setError] = useState('');
   const [jobID, setJobID] = useState<string>();
-  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
-    dialog.current = node;
-    setDialogEl(node);
-  }, []);
   const job = useQuery({
     queryKey: ['jobs', userID, jobID],
     enabled: !!jobID,
@@ -72,10 +65,7 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
     setError('');
   }
 
-  function close() {
-    if (busy.current) return;
-    // Close before React removes the dialog so Chromium restores invoker focus.
-    dialog.current?.close();
+  function resetClosedState() {
     if (!jobID || finished) {
       setJobID(undefined);
       setTarget(undefined);
@@ -87,27 +77,20 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
 
   const sheetDirty = finished
     ? false
-    : (pending || Boolean(preview) || Boolean(jobID) || name.trim() !== '' ? true : undefined);
+    : (Boolean(preview) || Boolean(jobID) || name.trim() !== '' ? true : undefined);
 
-  const { isPhone, canBackdropDismiss } = useCalendarPhoneNativeOverlay({
+  const modal = usePhoneNativeDialog({
     open,
-    dialogEl,
-    isSheet: true,
+    dialogRef: dialog,
+    busy: pending,
     dirty: sheetDirty,
-    onBack: () => {
-      if (busy.current) return false;
-      close();
-    },
+    onClose: resetClosedState,
   });
+  const { isPhone } = modal;
 
-  function isOutsideDialog(event: PointerEvent<HTMLDialogElement>, element: HTMLDialogElement) {
-    const rect = element.getBoundingClientRect();
-    return (
-      event.clientX < rect.left ||
-      event.clientX > rect.right ||
-      event.clientY < rect.top ||
-      event.clientY > rect.bottom
-    );
+  function close() {
+    if (busy.current) return;
+    modal.closeDialog();
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -171,35 +154,9 @@ export function CalendarImportDialog({ open, userID, calendars, onClose, retryKe
 
   return (
     <dialog
-      ref={setDialogNode}
+      {...modal.dialogProps}
       className={`calendar-event-dialog calendar-event-dialog-full ${PHONE_OVERLAY_CLASSES.sheet}`}
-      data-phone-form={isPhone ? 'sheet' : undefined}
       aria-labelledby={heading}
-      onCancel={(event) => { event.preventDefault(); close(); }}
-      onClose={(event) => {
-        if (event.target !== event.currentTarget) return;
-        if (busy.current && !event.currentTarget.open) {
-          event.currentTarget.showModal();
-        }
-      }}
-      onPointerDown={(event) => {
-        pressedOutsideRef.current =
-          canBackdropDismiss &&
-          event.target === event.currentTarget &&
-          isOutsideDialog(event, event.currentTarget);
-      }}
-      onPointerUp={(event) => {
-        const wasOutside = pressedOutsideRef.current;
-        pressedOutsideRef.current = false;
-        if (
-          canBackdropDismiss &&
-          wasOutside &&
-          event.target === event.currentTarget &&
-          isOutsideDialog(event, event.currentTarget)
-        ) {
-          close();
-        }
-      }}
     >
       {isPhone && (
         <div

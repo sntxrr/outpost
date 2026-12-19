@@ -12,7 +12,7 @@ import {
   useDeleteMailVIP,
   useMailVIPs,
 } from './vips-api';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './vips-dialog.css';
 
 /**
@@ -46,6 +46,7 @@ export function ManageVIPsDialog({
     open: true,
     onClose,
     dirty: query.trim().length > 0,
+    desktopLightDismiss: true,
   });
 
   useEffect(() => {

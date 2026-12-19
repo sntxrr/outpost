@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema';
 import { Dialog } from '../components/ui/dialog';
-import { PHONE_OVERLAY_CLASSES, useContactsNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 export type AddressBook = components['schemas']['AddressBook'];
 export type BulkAction = components['schemas']['BulkContactsInputBody']['action'];
@@ -28,7 +28,7 @@ export function BulkContactDialog({ action, count, bookName, synced, destination
   const destination = destinations.find(({ id }) => id === bookID);
   const move = action !== 'delete';
   const verb = action === 'copy' ? 'Copy' : 'Move';
-  const modal = useContactsNativeDialog({
+  const modal = usePhoneNativeDialog({
     open: true,
     onClose: close,
     dirty: move ? Boolean(bookID) : false,

@@ -21,7 +21,7 @@ import {
 import { IconButton } from '../../components/ui/icon-button';
 import { useDateTimePreferences } from '../../lib/date-time';
 import { useIsPhone } from '../../lib/phone';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../../components/ui/use-phone-native-dialog';
 import './snooze.css';
 
 const SnoozeCustomForm = lazy(() =>

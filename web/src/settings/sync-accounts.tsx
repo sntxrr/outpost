@@ -10,7 +10,7 @@ import type { components } from '../api/schema';
 import { IconButton } from '../components/ui/icon-button';
 import { Menu, MenuItem, MenuTrigger } from '../components/ui/menu';
 import { SwitchRow } from '../components/ui/switch-row';
-import { useSettingsNativeSheet } from './native-sheet';
+import { usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import '../calendar/calendar.css';
 import './settings.css';
 
@@ -627,13 +627,11 @@ function ConflictDrawer({ connection, userID, close }: { connection: Connection;
       return items;
     },
   });
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open: true,
     dialogRef: dialog,
     busy: bulk.pending,
-    onDismiss: () => {
-      if (!bulk.pending) dialog.current?.close();
-    },
+    onClose: close,
   });
   useEffect(() => {
     const element = dialog.current;
@@ -642,9 +640,7 @@ function ConflictDrawer({ connection, userID, close }: { connection: Connection;
   }, []);
   const items = conflicts.data ?? [];
   const last = items.at(-1);
-  return <dialog ref={sheet.ref} className={sheet.sheetClass ? `calendar-event-dialog sync-conflict-drawer sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog sync-conflict-drawer'} aria-labelledby={titleID}
-    onPointerDown={sheet.onPointerDown} onPointerUp={sheet.onPointerUp}
-    onCancel={(event) => { if (bulk.pending) event.preventDefault(); }} onClose={close}>
+  return <dialog {...sheet.dialogProps} className={sheet.sheetClass ? `calendar-event-dialog sync-conflict-drawer sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog sync-conflict-drawer'} aria-labelledby={titleID}>
     {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
     <h2 id={titleID}>Conflicts in {connection.name}</h2>
     <p>The provider's version is showing in Outpost. Your edit is saved here until you choose what to keep.</p>
@@ -673,7 +669,7 @@ function ConflictDrawer({ connection, userID, close }: { connection: Connection;
     </div>}
     <ActionError error={bulk.error} />
     <div className="calendar-event-actions">
-      <button className="secondary-button" type="button" autoFocus disabled={bulk.pending} onClick={() => dialog.current?.close()}>Close</button>
+      <button className="secondary-button" type="button" autoFocus disabled={bulk.pending} onClick={sheet.closeDialog}>Close</button>
       {items.length > 1 && !confirming && <button className="secondary-button" type="button" onClick={() => setConfirming(true)}>
         Keep remote for all
       </button>}
@@ -888,22 +884,18 @@ function UnfollowDialog({ collection, userID, close }: { collection: Collection;
     staleTime: 0,
     queryFn: async ({ signal }) => requireData(await apiClient.GET(path, { params, signal })),
   });
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open: true,
     dialogRef: dialog,
     busy: action.pending,
-    onDismiss: () => {
-      if (!action.pending) dialog.current?.close();
-    },
+    onClose: close,
   });
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     return () => { element?.close(); };
   }, []);
-  return <dialog ref={sheet.ref} className={sheet.sheetClass ? `calendar-event-dialog sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog'} aria-labelledby={titleID}
-    onPointerDown={sheet.onPointerDown} onPointerUp={sheet.onPointerUp}
-    onCancel={(event) => { if (action.pending) event.preventDefault(); }} onClose={close}>
+  return <dialog {...sheet.dialogProps} className={sheet.sheetClass ? `calendar-event-dialog sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog'} aria-labelledby={titleID}>
     {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
     <h2 id={titleID}>{collection.available ? 'Stop following' : 'Remove'} {collection.name}?</h2>
     {count.isPending && <p role="status">Counting {items}…</p>}
@@ -921,7 +913,7 @@ function UnfollowDialog({ collection, userID, close }: { collection: Collection;
           throw error;
         }
         await refreshSynced(client, userID);
-        dialog.current?.close();
+        sheet.closeDialog();
       }))}>
       {count.data && <fieldset disabled={action.pending || count.isFetching}>
         <legend>{book ? plural(count.data.contacts, 'contact') : plural(count.data.events, 'event')} affected</legend>
@@ -932,7 +924,7 @@ function UnfollowDialog({ collection, userID, close }: { collection: Collection;
       <p>The provider keeps its copy either way.</p>
       <ActionError error={action.error} />
       <div className="calendar-event-actions">
-        <button className="secondary-button" type="button" autoFocus disabled={action.pending} onClick={() => dialog.current?.close()}>Cancel</button>
+        <button className="secondary-button" type="button" autoFocus disabled={action.pending} onClick={sheet.closeDialog}>Cancel</button>
         <button className="primary-button" type="submit" disabled={action.pending || count.isFetching || !count.data}>
           {collection.available ? 'Stop following' : 'Remove'}
         </button>

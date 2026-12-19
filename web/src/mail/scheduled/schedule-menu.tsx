@@ -19,7 +19,7 @@ import {
   wallClockParts,
   type TimePreset,
 } from '../time-presets';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../../components/ui/use-phone-native-dialog';
 import './scheduled.css';
 
 export interface FollowUpCustomPromptOptions {

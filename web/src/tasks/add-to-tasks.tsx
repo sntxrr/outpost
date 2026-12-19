@@ -5,7 +5,7 @@ import { create } from 'zustand';
 import { IconButton } from '../components/ui/icon-button';
 import { Menu, MenuItem, MenuTrigger } from '../components/ui/menu';
 import { showToast } from '../components/ui/toast';
-import { PHONE_OVERLAY_CLASSES } from '../lib/overlay-history';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { useRecentItems, type RecentItem } from '../shell/recent-items';
 import { requestWorkbenchQuickAdd, useWorkbenchStore } from '../workbench/workbench-store';
 import { formatDueDate, formatTaskTime, isTaskEffectivelyDone } from './api/format';
@@ -21,7 +21,6 @@ import {
 import type { Task, TaskLinkInput, TaskLinkKind, TaskSearchHit } from './api/types';
 import { TaskLinkIcon } from './link-picker';
 import type { TaskQuickAddPrefill } from './quick-add';
-import { usePhoneNativeSheet } from './use-phone-native-sheet';
 import './add-to-tasks.css';
 
 export type CrossPillarLinkKind = Exclude<TaskLinkKind, 'task'>;
@@ -293,18 +292,11 @@ export function AddToExistingTaskDialog({
 }: AddToExistingTaskDialogProps) {
   const queryClient = useQueryClient();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const pressedOutsideRef = useRef(false);
   const wasOpenRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const headingID = useId();
   const listboxID = useId();
-
-  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
-    dialogRef.current = node;
-    setDialogEl(node);
-  }, []);
 
   const { timezone, timeFormat } = useTasksCalendarPrefs(userID);
   const today = useLocalToday(userID, timezone);
@@ -315,10 +307,11 @@ export function AddToExistingTaskDialog({
   const [activeIndex, setActiveIndex] = useState(0);
   const [linkingID, setLinkingID] = useState<string | null>(null);
 
-  const { isPhone, canBackdropDismiss } = usePhoneNativeSheet({
+  const modal = usePhoneNativeDialog({
     open,
-    dialogEl,
-    dirty: Boolean(linkingID) ? true : undefined,
+    dialogRef,
+    busy: Boolean(linkingID),
+    desktopLightDismiss: true,
     onClose,
   });
 
@@ -539,45 +532,14 @@ export function AddToExistingTaskDialog({
 
   const activeCandidate = flatOptions[Math.min(activeIndex, Math.max(0, flatOptions.length - 1))];
 
-  const isOutside = (event: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const r = dialog.getBoundingClientRect();
-    return event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
-  };
-
   let optionCursor = 0;
 
   return (
     <dialog
-      ref={setDialogNode}
+      {...modal.dialogProps}
       className={`add-to-task-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
-      data-phone-form={isPhone ? 'sheet' : undefined}
       data-testid="add-to-task-dialog"
       aria-labelledby={headingID}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClose={(event) => {
-        if (event.target !== event.currentTarget) return;
-        if (open) onClose();
-      }}
-      onPointerDown={(event) => {
-        pressedOutsideRef.current =
-          canBackdropDismiss &&
-          event.target === event.currentTarget &&
-          isOutside(event, event.currentTarget);
-      }}
-      onPointerUp={(event) => {
-        if (
-          canBackdropDismiss &&
-          pressedOutsideRef.current &&
-          event.target === event.currentTarget &&
-          isOutside(event, event.currentTarget)
-        ) {
-          onClose();
-        }
-        pressedOutsideRef.current = false;
-      }}
     >
       {open && effectiveTarget && (
         <>

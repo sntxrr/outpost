@@ -6,7 +6,7 @@ import { requireData } from '../api/result';
 import { IconButton } from '../components/ui/icon-button';
 import { mailConversationKey, mailMessageKey } from './api';
 import { rowNoun, type ListRow } from './mail-list-rows';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import {
   isMailViewOverrideTarget,
   mailViewIcon,
@@ -71,7 +71,7 @@ export function resolveMembershipStates(
 }
 
 function useModal(onClose: () => void) {
-  const modal = usePhoneNativeDialog({ open: true, onClose, dirty: false });
+  const modal = usePhoneNativeDialog({ open: true, onClose, dirty: false, desktopLightDismiss: true });
   useEffect(() => {
     const dialog = modal.dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();

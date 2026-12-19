@@ -3,7 +3,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
-import { PHONE_OVERLAY_CLASSES, useContactsNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 export type MergeChoice = components['schemas']['MergeContactSelection'] & { name: string };
 
@@ -36,7 +36,7 @@ export function ContactMergeDialog({ choices, userID, synced, close, confirm }: 
   });
   const stale = (preview.isSuccess && preview.data.etag !== selected?.if_match) ||
     (preview.error instanceof APIError && preview.error.status === 404);
-  const modal = useContactsNativeDialog({
+  const modal = usePhoneNativeDialog({
     open: true,
     onClose: () => close(stale),
     dirty: Boolean(survivorID),

@@ -3,10 +3,12 @@
 @layer components.ui {
   .popover-positioner { z-index: 25; }
   .popover {
-    @apply grid gap-2 p-3;
+    @apply grid;
+    gap: var(--popover-gap, 0.5rem);
+    padding: var(--popover-padding, 0.75rem);
     border-radius: var(--overlay-radius, 0.5rem);
-    inline-size: max-content;
-    max-inline-size: min(22rem, calc(100vw - 1rem));
+    inline-size: var(--popover-width, max-content);
+    max-inline-size: var(--popover-max-width, min(22rem, calc(100vw - 1rem)));
     max-block-size: var(--available-height);
     overflow-y: auto;
     background: var(--bg-elevated);

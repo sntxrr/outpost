@@ -31,7 +31,7 @@ import {
   wallClockParts,
   type FollowUpPreset,
 } from './follow-ups-times';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 const FollowUpCustomForm = lazy(() =>
   import('./follow-up-custom-form').then((mod) => ({ default: mod.FollowUpCustomForm })),

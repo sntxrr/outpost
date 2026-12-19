@@ -74,6 +74,8 @@ test.describe('Universal Create (Split + New)', () => {
     // Mail + New chevron menu offers Meeting invite right below Compose and opens Compose with invite strip active.
     await chevron.click();
     await expect(menu).toBeVisible();
+    const menuBox = (await menu.boundingBox())!;
+    expect(menuBox.width).toBeGreaterThanOrEqual(250);
     expect(await menu.getByRole('menuitem').evaluateAll((items) =>
       items.map((el) => el.getAttribute('aria-label') ?? el.textContent?.trim() ?? ''),
     )).toEqual([

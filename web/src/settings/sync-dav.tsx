@@ -25,7 +25,7 @@ import {
   useOAuthReturn,
 } from './sync-accounts';
 import { syncConnectionsKey, syncConnectionStatus } from './sync-queries';
-import { useSettingsNativeSheet } from './native-sheet';
+import { usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import '../calendar/calendar.css';
 import './settings.css';
 import './sync-dav.css';
@@ -448,22 +448,18 @@ function DisconnectDialog({ connection, userID, close, disconnected }: {
     staleTime: 0,
     queryFn: async ({ signal }) => requireData(await apiClient.GET(disconnectPath, { params, signal })),
   });
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open: true,
     dialogRef: dialog,
     busy: action.pending,
-    onDismiss: () => {
-      if (!action.pending) dialog.current?.close();
-    },
+    onClose: close,
   });
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     return () => { element?.close(); };
   }, []);
-  return <dialog ref={sheet.ref} className={sheet.sheetClass ? `calendar-event-dialog sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog'} aria-labelledby={titleID}
-    onPointerDown={sheet.onPointerDown} onPointerUp={sheet.onPointerUp}
-    onCancel={(event) => { if (action.pending) event.preventDefault(); }} onClose={close}>
+  return <dialog {...sheet.dialogProps} className={sheet.sheetClass ? `calendar-event-dialog sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog'} aria-labelledby={titleID}>
     {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
     <h2 id={titleID}>Disconnect {connection.name}?</h2>
     {count.isPending && <p role="status">Counting affected items…</p>}
@@ -482,7 +478,7 @@ function DisconnectDialog({ connection, userID, close, disconnected }: {
           throw error;
         }
         await refreshSynced(client, userID);
-        dialog.current?.close();
+        sheet.closeDialog();
         const affected = affectedItems(events, contacts, follows);
         disconnected(`Disconnected ${connection.name}. ` +
           (keep ? `Kept ${affected} as ${local}.` : `Removed the synced copies of ${affected}.`));
@@ -500,7 +496,7 @@ function DisconnectDialog({ connection, userID, close, disconnected }: {
       <ActionError error={action.error} />
       {action.pending && <p role="status">Disconnecting…</p>}
       <div className="calendar-event-actions">
-        <button className="secondary-button" type="button" autoFocus disabled={action.pending} onClick={() => dialog.current?.close()}>Cancel</button>
+        <button className="secondary-button" type="button" autoFocus disabled={action.pending} onClick={sheet.closeDialog}>Cancel</button>
         <button className="primary-button" type="submit" disabled={action.pending || !count.data}>Disconnect</button>
       </div>
     </form>

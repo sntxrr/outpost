@@ -15,8 +15,8 @@ import type { Item } from '../../drive/listing';
 import type { ShareLink } from '../../drive/shares';
 import { formatSize } from '../../drive/format-size';
 import { useDateTimePreferences } from '../../lib/date-time';
-import { useOverlayHistory } from '../../lib/overlay-history';
-import { useIsPhone } from '../../lib/phone';
+import { PHONE_OVERLAY_CLASSES, useOverlayHistory } from '../../lib/overlay-history';
+import { isPhoneViewport, useIsPhone } from '../../lib/phone';
 import { useMailAccounts } from '../accounts-query';
 import { useMailSignatures, type MailSignature } from '../api';
 import { formatFollowUpTime } from '../follow-ups-times';
@@ -140,7 +140,10 @@ function readPendingRecipients(container: HTMLElement | null): Partial<Record<'t
 
 // Opens the docked composer pre-filled from a parsed RFC 6068 mailto: URI.
 export function openMailtoCompose(parsed: ParsedMailto): Promise<boolean> {
-  return openCompose({ ...composeSeedFromMailto(parsed), persistOnClose: true });
+  return openCompose({
+    ...composeSeedFromMailto(parsed),
+    ...(isPhoneViewport() ? { persistOnClose: true } : {}),
+  });
 }
 
 function initialFields(session: ComposeSession): ComposeFields {
@@ -1296,6 +1299,7 @@ export function ComposeSheet({
         const effectiveFields = mergePendingRecipients(initialLatest, pendingBefore);
         const isReplyOrForward = session.seed.reply !== undefined || effectiveFields.source !== null;
         const forceSave = shouldForceSaveDraftOnClose({
+          isPhone,
           isReopenedDraft,
           isReplyOrForward,
           persistOnClose: session.seed.persistOnClose,
@@ -1755,7 +1759,7 @@ export function ComposeSheet({
   );
 
   const header = isPhone ? (
-    <header className="compose-header phone-page-bar">
+    <header className={`compose-header ${PHONE_OVERLAY_CLASSES.pageBar}`}>
       <button
         type="button"
         className="icon-button phone-page-back"

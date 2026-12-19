@@ -27,7 +27,7 @@ import { apiClient } from '../api/client';
 import { newIdempotencyKey } from '../api/idempotency';
 import { APIError, checkResponse, requireData } from '../api/result';
 import { showToast } from '../components/ui/toast';
-import { useSettingsNativeSheet } from '../settings/native-sheet';
+import { usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import {
   applyAIStatusEventToResource,
   BARE_METAL_INSTALL_DOCS_URL,
@@ -132,18 +132,18 @@ export function NativeModalDialog({
 }) {
   const titleID = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const mountedRef = useRef(false);
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open: true,
     dialogRef,
-    onDismiss: close,
+    onClose: () => {
+      if (dialogRef.current) dialogRef.current.returnValue = '';
+      close();
+    },
   });
 
   useEffect(() => {
-    mountedRef.current = true;
     const el = dialogRef.current;
     if (el) {
-      el.setAttribute('closedby', 'closerequest');
       if (initialFocusRef?.current) {
         initialFocusRef.current.setAttribute('autofocus', '');
       }
@@ -152,7 +152,6 @@ export function NativeModalDialog({
       }
     }
     return () => {
-      mountedRef.current = false;
       if (el && el.open && typeof el.close === 'function') {
         el.close();
       }
@@ -161,17 +160,10 @@ export function NativeModalDialog({
 
   return (
     <dialog
-      ref={sheet.ref}
       className={sheet.sheetClass ? `admin-ai-dialog ${sheet.sheetClass}` : 'admin-ai-dialog'}
       aria-labelledby={titleID}
       data-testid={testID}
-      onPointerDown={sheet.onPointerDown}
-      onPointerUp={sheet.onPointerUp}
-      onClose={(event) => {
-        event.currentTarget.returnValue = '';
-        if (!mountedRef.current || event.currentTarget.open) return;
-        close();
-      }}
+      {...sheet.dialogProps}
     >
       {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" data-testid={`${testID}-handle`} />}
       <div className="admin-ai-dialog-head">

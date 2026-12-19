@@ -25,7 +25,7 @@
   }
 
   /* Wide enough for an item's name and its shortcut on one line (tablet/desktop only). */
-  .menu-popup:not(.phone-overlay-sheet):has(> .menu-account) { inline-size: 16rem; max-inline-size: calc(100vw - 1rem); }
+  .menu-popup:not(.phone-overlay-sheet):has(> .menu-account) { --menu-popup-width: 16rem; }
   /* An item's shortcut sits at its far end, and its name stays on one line. */
   .menu-item:has(> .key-chips) { white-space: nowrap; }
   .menu-item > .key-chips { margin-inline-start: auto; padding-inline-start: 1rem; }

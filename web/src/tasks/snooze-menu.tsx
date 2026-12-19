@@ -25,10 +25,9 @@ import {
   type TimeFormat,
   type WeekStart,
 } from '../lib/date-time';
-import { PHONE_OVERLAY_CLASSES } from '../lib/overlay-history';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { formatTaskTime, hhmmToMinutes, minutesToHHMM, normalizeTaskClockTime } from './api/format';
 import type { Task } from './api/types';
-import { usePhoneNativeSheet } from './use-phone-native-sheet';
 import './dialog/dialog.css';
 import './tasks.css';
 
@@ -332,9 +331,7 @@ export function TaskSnoozeDialog({
   const timeFieldID = useId();
   const timeLabelID = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const pressedOutsideRef = useRef(false);
 
   const initialDate = useRef(task.due_date || addDays(today, 1));
   const initialTime = useRef(task.due_time ?? '');
@@ -347,11 +344,6 @@ export function TaskSnoozeDialog({
   const timeValidRef = useRef(timeValid);
   timeValidRef.current = timeValid;
 
-  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
-    dialogRef.current = node;
-    setDialogEl(node);
-  }, []);
-
   const closedRef = useRef(false);
   const closeOnce = useCallback(() => {
     if (closedRef.current) return;
@@ -362,10 +354,12 @@ export function TaskSnoozeDialog({
   const customDirty =
     mode === 'custom' && (pickedDate !== initialDate.current || pickedTime !== initialTime.current);
 
-  const { isPhone, canBackdropDismiss } = usePhoneNativeSheet({
+  const modal = usePhoneNativeDialog({
     open: true,
-    dialogEl,
-    dirty: pending || customDirty ? true : undefined,
+    dialogRef,
+    busy: pending,
+    dirty: customDirty ? true : undefined,
+    desktopLightDismiss: true,
     onClose: closeOnce,
   });
 
@@ -430,51 +424,12 @@ export function TaskSnoozeDialog({
     onClose();
   };
 
-  const isOutside = (event: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const rect = dialog.getBoundingClientRect();
-    return (
-      event.clientX < rect.left ||
-      event.clientX > rect.right ||
-      event.clientY < rect.top ||
-      event.clientY > rect.bottom
-    );
-  };
-
   return (
     <dialog
-      ref={setDialogNode}
+      {...modal.dialogProps}
       className={`task-snooze-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
-      data-phone-form={isPhone ? 'sheet' : undefined}
       data-testid="task-snooze-dialog"
       aria-labelledby={titleID}
-      onCancel={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        closeOnce();
-      }}
-      onClose={(event) => {
-        if (event.target !== event.currentTarget) return;
-        event.stopPropagation();
-        closeOnce();
-      }}
-      onPointerDown={(event) => {
-        pressedOutsideRef.current =
-          canBackdropDismiss &&
-          event.target === event.currentTarget &&
-          isOutside(event, event.currentTarget);
-      }}
-      onPointerUp={(event) => {
-        const wasOutside = pressedOutsideRef.current;
-        pressedOutsideRef.current = false;
-        if (
-          canBackdropDismiss &&
-          wasOutside &&
-          event.target === event.currentTarget &&
-          isOutside(event, event.currentTarget)
-        ) {
-          closeOnce();
-        }
-      }}
     >
       <div
         className={PHONE_OVERLAY_CLASSES.handle}
@@ -568,7 +523,7 @@ export function TaskSnoozeDialog({
                   allowClear
                   clearLabel="Clear time"
                   size="compact"
-                  portalContainer={dialogEl}
+                  portalContainer={modal.dialogEl}
                   testID="task-snooze-custom-time"
                   onValidityChange={(valid) => {
                     timeValidRef.current = valid;

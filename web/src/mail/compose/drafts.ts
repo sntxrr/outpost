@@ -222,26 +222,28 @@ export function mergePendingRecipients(
 }
 
 /**
- * Whether closing Compose should force-save a draft even when its snapshot
- * still matches `openedWith`. Only external hand-offs that opt in via
- * `persistOnClose` (e.g. `mailto:`) force-save before extra edits; untouched
- * in-app prefilled drafts (such as Contacts "Email") and untouched replies
- * close cleanly without creating junk drafts.
+ * Whether closing Compose on phone should force-save a draft even when its
+ * snapshot still matches `openedWith`. Only external hand-offs that opt in via
+ * `persistOnClose` (e.g. `mailto:` on phone) force-save before extra edits;
+ * desktop closes, untouched in-app prefilled drafts (such as Contacts "Email"),
+ * and untouched replies close cleanly without creating junk drafts.
  */
 export function shouldForceSaveDraftOnClose({
+  isPhone,
   isReopenedDraft,
   isReplyOrForward,
   persistOnClose = false,
   fields,
   signature,
 }: {
+  isPhone: boolean;
   isReopenedDraft: boolean;
   isReplyOrForward: boolean;
   persistOnClose?: boolean;
   fields: ComposeFields;
   signature?: SignatureContent;
 }): boolean {
-  if (!persistOnClose || isReopenedDraft || isReplyOrForward) return false;
+  if (!isPhone || !persistOnClose || isReopenedDraft || isReplyOrForward) return false;
   return !isBlank(fields, signature);
 }
 

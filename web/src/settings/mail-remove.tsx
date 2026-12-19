@@ -5,7 +5,7 @@ import { ActionError, useAction } from '../account/controls';
 import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
 import type { MailAccount } from '../mail/api';
-import { useSettingsNativeSheet } from './native-sheet';
+import { usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './mail-remove.css';
 
 /**
@@ -25,12 +25,13 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
   const action = useAction();
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open,
     dialogRef: dialog,
     busy: action.pending,
-    onDismiss: () => {
-      if (!action.pending) dialog.current?.close();
+    onClose: () => {
+      setOpen(false);
+      client.removeQueries({ queryKey: previewKey, exact: true });
     },
   });
   const pop3 = account.protocol === 'pop3';
@@ -69,20 +70,11 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
         Remove account
       </button>
       <dialog
-        ref={sheet.ref}
         className={sheet.sheetClass ? `mail-remove-dialog ${sheet.sheetClass}` : 'mail-remove-dialog'}
         aria-labelledby={headingID}
         aria-describedby={descriptionID}
         data-testid={`mail-remove-${account.id}`}
-        onPointerDown={sheet.onPointerDown}
-        onPointerUp={sheet.onPointerUp}
-        onClose={() => {
-          setOpen(false);
-          client.removeQueries({ queryKey: previewKey, exact: true });
-        }}
-        onCancel={(event) => {
-          if (action.pending) event.preventDefault();
-        }}
+        {...sheet.dialogProps}
       >
         {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
         <h1 id={headingID}>Remove {account.name}?</h1>
@@ -127,9 +119,7 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
               checkResponse(
                 await apiClient.DELETE('/api/v1/mail/accounts/{id}', { params: { path: { id: account.id } } }),
               );
-              setOpen(false);
-              client.removeQueries({ queryKey: previewKey, exact: true });
-              dialog.current?.close();
+              sheet.closeDialog();
               onRemoved(account);
               await client.invalidateQueries({ queryKey: ['mail', userID] });
             });
@@ -145,7 +135,7 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
               ref={cancel}
               className="secondary-button"
               disabled={action.pending}
-              onClick={() => dialog.current?.close()}
+              onClick={sheet.closeDialog}
             >
               Cancel
             </button>

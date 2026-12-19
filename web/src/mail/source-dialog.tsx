@@ -1,7 +1,7 @@
 import { Check, Copy, X } from 'lucide-react';
 import { useEffect, useId, useState } from 'react';
 import { useMailMessageSource } from './api';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 interface MailSourceDialogProps {
   userID: string;
@@ -21,6 +21,7 @@ export function MailSourceDialog({ userID, messageID, subject, open, onClose }: 
   const modal = usePhoneNativeDialog({
     open,
     dirty: false,
+    desktopLightDismiss: true,
     onClose: () => {
       if (modal.dialogRef.current) {
         modal.dialogRef.current.returnValue = '';

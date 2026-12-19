@@ -5,7 +5,7 @@ import { newIdempotencyKey } from '../api/idempotency';
 import { checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { showToast } from '../components/ui/toast';
-import { PHONE_OVERLAY_CLASSES, useContactsNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 type AddressBook = components['schemas']['AddressBook'];
 type ImportSource = components['schemas']['ContactImportSource'];
@@ -118,7 +118,7 @@ export function ContactImport({ handle, userID, books, activeBook, imported }: {
     if (succeeded || failed) resetPreview();
   }
 
-  const modal = useContactsNativeDialog({
+  const modal = usePhoneNativeDialog({
     open: isOpen,
     busy: start.isPending,
     onClose,

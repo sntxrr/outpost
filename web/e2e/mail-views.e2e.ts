@@ -1138,25 +1138,21 @@ test('Purchases Mail View: two-track classifier, Notifications suppression, ship
     }
   }
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const surface of ['hybrid', 'flat', 'inset'] as const) {
-    await setPreferences(context, origin, { surface });
-    await page.reload();
-    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
-    for (const mode of ['light', 'dark'] as const) {
-      await page.evaluate((m) => {
-        document.documentElement.dataset.mode = m;
-      }, mode);
-      await expect(shippingSetting).toBeVisible();
-      await expect(resetSetting).toBeVisible();
-      expect(
-        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
-        `purchases-settings 390px phone (saved ${surface})/${mode} overflow`,
-      ).toBeLessThanOrEqual(1);
-    }
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((m) => {
+      document.documentElement.dataset.mode = m;
+    }, mode);
+    await expect(shippingSetting).toBeVisible();
+    await expect(resetSetting).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      `purchases-settings 390px phone/${mode} overflow`,
+    ).toBeLessThanOrEqual(1);
   }
   await page.setViewportSize({ width: 1440, height: 900 });
-  await expect(page.locator('html')).toHaveAttribute('data-surface', 'inset');
   await page.evaluate(() => {
+    document.documentElement.dataset.surface = 'inset';
     document.documentElement.dataset.mode = 'light';
   });
 

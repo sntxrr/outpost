@@ -7,7 +7,7 @@ import { APIError, requireData } from '../api/result';
 import { SwitchRow } from '../components/ui/switch-row';
 import type { MailAccount } from '../mail/api';
 import { mailAccountsKey } from '../mail/accounts-query';
-import { useSettingsNativeSheet } from './native-sheet';
+import { usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './mail-search-all.css';
 
 export type MailSearchArchive = NonNullable<MailAccount['search_archive']>;
@@ -243,17 +243,21 @@ export function MailSearchAll({ userID, account }: { userID: string; account: Ma
     });
   }
 
-  function closeDialog() {
-    if (action.pending) return;
-    dialog.current?.close();
-  }
-
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open: confirmOpen,
     dialogRef: dialog,
     busy: action.pending,
-    onDismiss: closeDialog,
+    onClose: () => {
+      if (dialog.current) dialog.current.returnValue = '';
+      setConfirmOpen(false);
+      action.clearError();
+    },
   });
+
+  function closeDialog() {
+    if (action.pending) return;
+    sheet.closeDialog();
+  }
 
   return (
     <div className="mail-search-all" data-testid={`mail-search-all-${account.id}`}>
@@ -310,21 +314,11 @@ export function MailSearchAll({ userID, account }: { userID: string; account: Ma
       {!confirmOpen && <ActionError error={action.error} />}
 
       <dialog
-        ref={sheet.ref}
         className={sheet.sheetClass ? `mail-search-all-dialog ${sheet.sheetClass}` : 'mail-search-all-dialog'}
         aria-labelledby={dialogHeadingID}
         aria-describedby={dialogDescID}
         data-testid={`mail-search-all-confirm-${account.id}`}
-        onPointerDown={sheet.onPointerDown}
-        onPointerUp={sheet.onPointerUp}
-        onClose={() => {
-          if (dialog.current) dialog.current.returnValue = '';
-          setConfirmOpen(false);
-          action.clearError();
-        }}
-        onCancel={(event) => {
-          if (action.pending) event.preventDefault();
-        }}
+        {...sheet.dialogProps}
       >
         {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
         <h1 id={dialogHeadingID}>Turn off Make all mail searchable?</h1>
@@ -345,7 +339,7 @@ export function MailSearchAll({ userID, account }: { userID: string; account: Ma
             void action.run(async () => {
               await patchSearchAllMail(false);
               if (dialog.current) dialog.current.returnValue = 'turn-off';
-              dialog.current?.close();
+              sheet.closeDialog();
               setSaves((count) => count + 1);
               await client.invalidateQueries({ queryKey: mailAccountsKey(userID) });
             });

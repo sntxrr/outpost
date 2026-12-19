@@ -19,7 +19,7 @@ import {
   useMailFolderSuggestions,
   type MovePickerOption,
 } from './move-suggestions-api';
-import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './folder-manage.css';
 
 export { folderIsProtected, MAIL_ROWS_DRAG_TYPE, type FolderDialogState };
@@ -30,6 +30,7 @@ function useModal(onClose: () => void, options?: { dirty?: boolean; busy?: boole
     onClose,
     dirty: options?.dirty,
     busy: options?.busy,
+    desktopLightDismiss: true,
   });
   useEffect(() => {
     const dialog = modal.dialogRef.current;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ArrowLeft, Ellipsis, Link2, Mail, MapPin, Pencil, Trash2, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
@@ -14,10 +14,9 @@ import { Popover } from '../components/ui/popover';
 import { Sheet } from '../components/ui/sheet';
 import { TimeCombobox } from '../components/ui/time-combobox';
 import { clockTimeToMinutes } from '../lib/clock-time';
-import { PHONE_OVERLAY_CLASSES } from '../lib/overlay-history';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { useIsPhone } from '../lib/phone';
 import { createPhoneCreateBaseline, resolveEventDialogBackAction } from './event-back-action';
-import { useCalendarPhoneNativeOverlay } from './use-phone-native-sheet';
 import { QuickEventForm, type CreateDraft } from './quick-create';
 import { wallTime } from './quick-time';
 import { calendarColor } from './schedule';
@@ -393,21 +392,10 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const formId = `${id}-form`;
   const titleErrorId = `${id}-title-error`;
   const dialog = useRef<HTMLDialogElement | null>(null);
-  const [dialogEl, setDialogEl] = useState<HTMLDialogElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
-  const pressedOutsideRef = useRef(false);
   const keepModalOpenRef = useRef(false);
   const cancelHandledRef = useRef(false);
   const programmaticCloseCountRef = useRef(0);
-  const setDialogNode = useCallback((node: HTMLDialogElement | null) => {
-    dialog.current = node;
-    setDialogEl(node);
-    if (!node) {
-      programmaticCloseCountRef.current = 0;
-      keepModalOpenRef.current = false;
-      cancelHandledRef.current = false;
-    }
-  }, []);
   const heading = useRef<HTMLHeadingElement>(null);
   const titleInput = useRef<HTMLInputElement>(null);
   const calendarInput = useRef<HTMLSelectElement>(null);
@@ -1245,11 +1233,14 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     }
   }
 
-  const { canBackdropDismiss } = useCalendarPhoneNativeOverlay({
+  const phoneOverlay = usePhoneNativeDialog({
     open: !inPopover,
-    dialogEl,
-    isSheet: !draftEditor,
-    dirty: pending || mode === 'invite' ? true : undefined,
+    dialogRef: dialog,
+    phoneForm: draftEditor ? 'page' : 'sheet',
+    busy: pending,
+    dirty: mode === 'invite' ? true : undefined,
+    autoCloseOnDismiss: false,
+    onClose: dismiss,
     onBack: handlePhoneBack,
     onSwipeDismiss: () => {
       if (pending) return false;
@@ -1257,15 +1248,17 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     },
   });
 
-  function isOutsideDialog(pointerEvent: PointerEvent<HTMLDialogElement>, element: HTMLDialogElement) {
-    const rect = element.getBoundingClientRect();
-    return (
-      pointerEvent.clientX < rect.left ||
-      pointerEvent.clientX > rect.right ||
-      pointerEvent.clientY < rect.top ||
-      pointerEvent.clientY > rect.bottom
-    );
-  }
+  const setDialogNode = useCallback(
+    (node: HTMLDialogElement | null) => {
+      phoneOverlay.setDialogRef(node);
+      if (!node) {
+        programmaticCloseCountRef.current = 0;
+        keepModalOpenRef.current = false;
+        cancelHandledRef.current = false;
+      }
+    },
+    [phoneOverlay.setDialogRef],
+  );
   const join = actionRules?.meetingLink;
   const urlHref = safeHttpURL(shown?.url);
   const showUrl = Boolean(shown?.url) && (!join || urlHref !== join.href);
@@ -1636,24 +1629,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
           }
         }
       }}
-      onPointerDown={(pointerEvent) => {
-        pressedOutsideRef.current =
-          canBackdropDismiss &&
-          pointerEvent.target === pointerEvent.currentTarget &&
-          isOutsideDialog(pointerEvent, pointerEvent.currentTarget);
-      }}
-      onPointerUp={(pointerEvent) => {
-        const wasOutside = pressedOutsideRef.current;
-        pressedOutsideRef.current = false;
-        if (
-          canBackdropDismiss &&
-          wasOutside &&
-          pointerEvent.target === pointerEvent.currentTarget &&
-          isOutsideDialog(pointerEvent, pointerEvent.currentTarget)
-        ) {
-          dismiss();
-        }
-      }}
+      onPointerDown={phoneOverlay.dialogProps.onPointerDown}
+      onPointerUp={phoneOverlay.dialogProps.onPointerUp}
       onKeyDown={draftEditor && !isPhone ? (keyEvent) => {
         if (keyEvent.key === 'Escape' && !keyEvent.defaultPrevented && !keyEvent.nativeEvent.isComposing) {
           keyEvent.preventDefault();

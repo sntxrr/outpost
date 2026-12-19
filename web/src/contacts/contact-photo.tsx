@@ -1,6 +1,6 @@
 import { UserRound } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { PHONE_OVERLAY_CLASSES, useContactsNativeDialog } from './use-phone-native-dialog';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './contacts.css';
 
 const cropSize = 384;
@@ -125,7 +125,7 @@ export function PhotoCrop({ file, size = cropSize, onUse, onClose, onError }: {
   const [vertical, setVertical] = useState(50);
   // Keep the same square in the preview and the saved image.
   const side = image ? Math.min(image.width, image.height) / zoom : 0;
-  const modal = useContactsNativeDialog({
+  const modal = usePhoneNativeDialog({
     open: true,
     onClose,
     dirty: zoom !== 1 || horizontal !== 50 || vertical !== 50,

@@ -585,23 +585,35 @@ describe('calendar_invite draft serialization and restoration', () => {
     expect(merged.bcc).toEqual(['bcc@example.com']);
   });
 
-  it('decides force-save on Back only for explicit persistOnClose drafts (mailto:), keeping untouched Contacts-prefilled and reply drafts quiet', () => {
+  it('decides force-save on phone Back only for explicit persistOnClose drafts (mailto:), keeping desktop, untouched Contacts-prefilled, and reply drafts quiet', () => {
     expect(shouldForceSaveDraftOnClose({
+      isPhone: true,
       isReopenedDraft: false,
       isReplyOrForward: false,
       persistOnClose: true,
       fields: emptyFields(),
     })).toBe(false);
 
+    // Desktop closes never force-save untouched mailto: drafts.
+    expect(shouldForceSaveDraftOnClose({
+      isPhone: false,
+      isReopenedDraft: false,
+      isReplyOrForward: false,
+      persistOnClose: true,
+      fields: emptyFields({ to: ['alex@example.com'], subject: 'Hello' }),
+    })).toBe(false);
+
     // Untouched Contacts "Email" prefilled draft (persistOnClose omitted/false) must NOT force-save.
     expect(shouldForceSaveDraftOnClose({
+      isPhone: true,
       isReopenedDraft: false,
       isReplyOrForward: false,
       fields: emptyFields({ to: ['alex@example.com'] }),
     })).toBe(false);
 
-    // Mailto-prefilled new draft (persistOnClose: true) is non-blank even before extra edits, so Back saves it.
+    // Mailto-prefilled new draft (persistOnClose: true) is non-blank even before extra edits, so phone Back saves it.
     expect(shouldForceSaveDraftOnClose({
+      isPhone: true,
       isReopenedDraft: false,
       isReplyOrForward: false,
       persistOnClose: true,
@@ -610,6 +622,7 @@ describe('calendar_invite draft serialization and restoration', () => {
 
     // Untouched reply must not force-save; edited replies already differ from openedWith.
     expect(shouldForceSaveDraftOnClose({
+      isPhone: true,
       isReopenedDraft: false,
       isReplyOrForward: true,
       persistOnClose: true,
@@ -623,6 +636,7 @@ describe('calendar_invite draft serialization and restoration', () => {
 
     // Reopened drafts already have a server ref so force-save is unnecessary.
     expect(shouldForceSaveDraftOnClose({
+      isPhone: true,
       isReopenedDraft: true,
       isReplyOrForward: false,
       persistOnClose: true,

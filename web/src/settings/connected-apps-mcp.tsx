@@ -33,7 +33,7 @@ import {
   resolveMCPEndpointURL,
   type MCPQuickSetupClientID,
 } from '../mcp/setup-snippets';
-import { useSettingsNativeSheet } from './native-sheet';
+import { usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { userMCPKey } from '../mcp/query-keys';
 import { securityActivityKey } from './activity';
 import './connected-apps.css';
@@ -190,25 +190,23 @@ function MCPNativeDialog({
 }) {
   const titleID = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const mountedRef = useRef(false);
-  const sheet = useSettingsNativeSheet({
+  const sheet = usePhoneNativeDialog({
     open: true,
     dialogRef,
     busy,
-    onDismiss: () => {
-      if (!busy) close();
+    onClose: () => {
+      if (dialogRef.current) dialogRef.current.returnValue = '';
+      close();
     },
   });
 
   useEffect(() => {
-    mountedRef.current = true;
     const returnFocusTo =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
     const el = dialogRef.current;
     if (el) {
-      el.setAttribute('closedby', 'closerequest');
       const focusTarget =
         initialFocusRef?.current
         ?? el.querySelector<HTMLElement>(
@@ -222,7 +220,6 @@ function MCPNativeDialog({
       }
     }
     return () => {
-      mountedRef.current = false;
       if (el && el.open && typeof el.close === 'function') {
         el.close();
       }
@@ -234,27 +231,11 @@ function MCPNativeDialog({
 
   return (
     <dialog
-      ref={sheet.ref}
       className={sheet.sheetClass ? `mcp-modal-dialog ${sheet.sheetClass}` : 'mcp-modal-dialog'}
       data-size={size === 'wide' ? 'wide' : undefined}
       aria-labelledby={titleID}
       data-testid={testID}
-      onPointerDown={sheet.onPointerDown}
-      onPointerUp={sheet.onPointerUp}
-      onCancel={(event) => {
-        if (busy) event.preventDefault();
-      }}
-      onClose={(event) => {
-        event.currentTarget.returnValue = '';
-        if (!mountedRef.current || event.currentTarget.open) return;
-        if (busy) {
-          if (typeof event.currentTarget.showModal === 'function') {
-            event.currentTarget.showModal();
-          }
-          return;
-        }
-        close();
-      }}
+      {...sheet.dialogProps}
     >
       {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
       <div className="mcp-modal-head">

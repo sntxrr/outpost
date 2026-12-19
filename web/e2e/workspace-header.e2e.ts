@@ -114,9 +114,10 @@ test.describe('with Drive available', () => {
     await expect(menu.getByTestId('admin-nav').locator('kbd')).toHaveText(adminKeys);
     expect((await menu.getByRole('menuitem', { name: 'User Settings' }).boundingBox())!.height)
       .toBe((await menu.getByRole('menuitem', { name: 'Sign out' }).boundingBox())!.height);
-    // It drops down from the avatar, inside the window.
+    // It drops down from the avatar, inside the window, and keeps its 16rem desktop width.
     const triggerBox = (await trigger.boundingBox())!;
     const popup = (await menu.boundingBox())!;
+    expect(popup.width).toBeGreaterThanOrEqual(250);
     expect(popup.y).toBeGreaterThanOrEqual(triggerBox.y + triggerBox.height);
     expect(popup.x + popup.width).toBeLessThanOrEqual(1440);
 
