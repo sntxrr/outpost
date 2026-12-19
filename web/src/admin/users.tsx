@@ -656,7 +656,7 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
   };
 
   return (
-    <Sheet title={name} testID="admin-user-sheet" size="full" finalFocus={() => false} close={close}>
+    <Sheet title={name} testID="admin-user-sheet" size="full" history={false} finalFocus={() => false} close={close}>
       <div className="admin-user-sheet">
         <div className="admin-user-summary">
           <span className="admin-users-avatar" data-size="large" aria-hidden="true">{initialsOf(name)}</span>
