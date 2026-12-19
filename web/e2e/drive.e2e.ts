@@ -565,6 +565,29 @@ test.describe('Drive', () => {
       await expect(page.getByRole('group', { name: 'Selection actions' })).toHaveCount(0);
       await expect(report2Row).not.toHaveAttribute('data-selected');
 
+      // Wait for touch-fling scroll inertia from the vertical drag to settle before sampling Report 2's coordinates.
+      await page.evaluate(
+        () => new Promise<void>((resolve) => {
+          let last = document.scrollingElement!.scrollTop;
+          let stableFrames = 0;
+          const step = () => {
+            const now = document.scrollingElement!.scrollTop;
+            if (Math.abs(now - last) < 0.5) {
+              stableFrames += 1;
+              if (stableFrames >= 3) {
+                resolve();
+                return;
+              }
+            } else {
+              last = now;
+              stableFrames = 0;
+            }
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        }),
+      );
+
       // A long-press enters multi-select mode without opening the item; tapping another row toggles it.
       const freshBox = (await report2.boundingBox())!;
       const freshPoint = { x: freshBox.x + freshBox.width / 2, y: freshBox.y + freshBox.height / 2 };

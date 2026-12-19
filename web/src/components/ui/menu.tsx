@@ -2,6 +2,7 @@ import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { useCallback, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import './dialog.css';
 import './menu.css';
+import { hasFocusMovedOutsideOverlay } from './overlay-focus';
 import { stripFloatingPositionerProps, usePhoneOverlay } from './overlay-top-layer';
 
 export { stripFloatingPositionerProps };
@@ -109,6 +110,34 @@ export function Menu({
     anchorKey: anchor,
   });
 
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const setCombinedPopupRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popupRef.current = node;
+      setPopupEl(node);
+    },
+    [setPopupEl],
+  );
+  const finalFocusRef = useRef(finalFocus);
+  finalFocusRef.current = finalFocus;
+  const resolvedFinalFocus = useCallback(
+    (closeType: Parameters<Extract<NonNullable<ComponentProps<typeof BaseMenu.Popup>['finalFocus']>, (...args: never[]) => unknown>>[0]) => {
+      // If a closing phone sheet's exit transition finishes after focus has
+      // already moved to another control or newly opened menu/dialog, do not
+      // yank focus back to the old trigger.
+      if (hasFocusMovedOutsideOverlay(popupRef.current)) {
+        return false;
+      }
+      const explicit = finalFocusRef.current;
+      if (typeof explicit === 'function') return explicit(closeType);
+      if (explicit && typeof explicit === 'object' && 'current' in explicit) {
+        return explicit.current ?? false;
+      }
+      return explicit ?? true;
+    },
+    [],
+  );
+
   const testID = popupProps?.['data-testid'];
 
   return (
@@ -137,11 +166,11 @@ export function Menu({
           render={isPhone ? (p) => <div {...stripFloatingPositionerProps(p, isOpen)} /> : undefined}
         >
           <BaseMenu.Popup
-            ref={setPopupEl}
+            ref={setCombinedPopupRef}
             className={isPhone ? 'menu-popup phone-overlay-sheet' : 'menu-popup'}
             data-phone-form={isPhone ? 'sheet' : undefined}
             aria-label={label}
-            finalFocus={finalFocus}
+            finalFocus={resolvedFinalFocus}
             onKeyDown={onPopupKeyDown}
             {...popupProps}
           >

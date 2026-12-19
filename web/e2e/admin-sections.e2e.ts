@@ -86,6 +86,7 @@ test.describe('Admin at phone size', () => {
     await post(context, origin, '/auth/setup', admin);
 
     const assertFlatNoCard = async (selector: string, label: string) => {
+      await expect(page.locator(selector).first(), `${label} (${selector}) should be visible`).toBeVisible();
       const results = await page.locator(selector).evaluateAll((els) =>
         els.map((el) => {
           const style = getComputedStyle(el);

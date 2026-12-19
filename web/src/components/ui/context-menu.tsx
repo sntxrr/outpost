@@ -12,7 +12,7 @@ import {
 import './dialog.css';
 import { MenuItem, MenuSeparator, PhoneMenuSheetBody } from './menu';
 import './menu.css';
-import { releaseOverlayMenuTarget, rememberOverlayMenuTarget } from './overlay-focus';
+import { hasFocusMovedOutsideOverlay, releaseOverlayMenuTarget, rememberOverlayMenuTarget } from './overlay-focus';
 import { stripFloatingPositionerProps, usePhoneOverlay } from './overlay-top-layer';
 
 export {
@@ -234,6 +234,15 @@ export function ContextMenu<TTarget>({
     anchorKey: activeState?.element ?? triggerEl,
   });
 
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const setCombinedPopupRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popupRef.current = node;
+      setPopupEl(node);
+    },
+    [setPopupEl],
+  );
+
   useEffect(() => () => {
     clearMarkedElement();
     releaseOverlayMenuTarget(menuReturnTargetRef.current);
@@ -415,11 +424,12 @@ export function ContextMenu<TTarget>({
           }
         >
           <BaseContextMenu.Popup
-            ref={setPopupEl}
+            ref={setCombinedPopupRef}
             className={isPhone ? `${basePopupClass} phone-overlay-sheet` : basePopupClass}
             data-phone-form={isPhone ? 'sheet' : undefined}
             aria-label={popupLabel}
             finalFocus={() => {
+              if (hasFocusMovedOutsideOverlay(popupRef.current)) return false;
               const state = lastOpenStateRef.current;
               if (finalFocus) return finalFocus(state);
               if (focusSelector && state) {

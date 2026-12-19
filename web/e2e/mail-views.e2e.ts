@@ -410,7 +410,15 @@ test('Mail Views support All Mail filter chips, density, account color bars, and
 
   // Archive it again: it stays out of Newsletters after a fresh load, and out of All Inboxes.
   await craftRow.click();
-  await readerBar.getByRole('button', { name: 'Archive', exact: true }).click();
+  await Promise.all([
+    page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST'
+        && new URL(res.url()).pathname === '/api/v1/mail/messages/actions'
+        && res.ok(),
+    ),
+    readerBar.getByRole('button', { name: 'Archive', exact: true }).click(),
+  ]);
   await expect(craftRow).toHaveCount(0);
   await page.reload();
   await viewsSection.locator('[data-mail-view="newsletters"]').click();

@@ -179,6 +179,8 @@ export function createOverlayHistoryManager(router: OverlayRouterBinding): Overl
 
   const liveStack: LiveOverlayEntry[] = [];
   let internalHistoryOp = false;
+  /** Number of programmatic `rawBack`/`rawGo` calls still awaiting browser `popstate`. */
+  let inFlightInternalBacks = 0;
   /** Number of contiguous overlay entries currently stacked above the base route entry. */
   let sessionOverlayDepth = 0;
   let pendingPopCount = 0;
@@ -214,6 +216,9 @@ export function createOverlayHistoryManager(router: OverlayRouterBinding): Overl
   const flushPendingPops = () => {
     pendingPopScheduled = false;
     if (destroyed || pendingPopCount <= 0) return;
+    // Wait for any already-dispatched browser back()/go() to settle before
+    // issuing another step so concurrent popstates never race new overlays.
+    if (inFlightInternalBacks > 0) return;
     const steps = pendingPopCount;
     pendingPopCount = 0;
 
@@ -228,9 +233,29 @@ export function createOverlayHistoryManager(router: OverlayRouterBinding): Overl
       liveStack.length === 0
         ? Math.max(sessionOverlayDepth, currentIds.length)
         : Math.max(0, currentIds.length - liveStack.length);
-    const excess = Math.min(steps, maxSteps);
-    if (excess <= 0) return;
+    const currentIndex =
+      typeof history.location.state?.__TSR_index === 'number'
+        ? history.location.state.__TSR_index
+        : undefined;
+    const excess = Math.min(
+      steps,
+      maxSteps,
+      currentIndex !== undefined ? Math.max(0, currentIndex) : maxSteps,
+    );
+    if (excess <= 0) {
+      if (liveStack.length === 0 && currentIds.length > 0 && currentIndex === 0) {
+        sessionOverlayDepth = 0;
+        runInternal(() => {
+          rawReplace(history.location.href, stripInternalState(history.location.state), {
+            ignoreBlocker: true,
+          });
+          history.flush?.();
+        });
+      }
+      return;
+    }
 
+    inFlightInternalBacks += 1;
     runInternal(() => {
       if (excess === 1) {
         rawBack({ ignoreBlocker: true });
@@ -372,6 +397,7 @@ export function createOverlayHistoryManager(router: OverlayRouterBinding): Overl
 
     if (internalHistoryOp) {
       if (action.type === 'BACK' || action.type === 'GO') {
+        inFlightInternalBacks = Math.max(0, inFlightInternalBacks - 1);
         if (activeIds.size === 0) {
           sessionOverlayDepth = 0;
         } else if (prevIndex !== undefined && nextIndex !== undefined && nextIndex < prevIndex) {
@@ -404,6 +430,47 @@ export function createOverlayHistoryManager(router: OverlayRouterBinding): Overl
       if (activeIds.size === 0) {
         replaceableOverlayEntry = false;
         sessionOverlayDepth = 0;
+      }
+      return;
+    }
+
+    // Async browser settlement of our own programmatic `rawBack`/`rawGo`:
+    // never treat it as a user Back press, and restore any overlay that opened
+    // while the browser back navigation was in flight.
+    if ((action.type === 'BACK' || action.type === 'GO') && inFlightInternalBacks > 0) {
+      inFlightInternalBacks -= 1;
+      if (activeIds.size === 0) {
+        sessionOverlayDepth = 0;
+        replaceableOverlayEntry = false;
+      } else if (prevIndex !== undefined && nextIndex !== undefined && nextIndex < prevIndex) {
+        sessionOverlayDepth = Math.max(activeIds.size, sessionOverlayDepth - (prevIndex - nextIndex));
+      }
+
+      if (liveStack.length > 0 && liveStack.every((entry) => entry.href === location.href)) {
+        const desiredIds = liveStack.map((entry) => entry.id);
+        const matchesLive =
+          activeIds.size === desiredIds.length && desiredIds.every((id) => activeIds.has(id));
+        if (!matchesLive) {
+          const nextState = withOverlayStack(location.state, desiredIds);
+          if (activeIds.size > 0) {
+            sessionOverlayDepth = Math.max(sessionOverlayDepth, desiredIds.length);
+            runInternal(() => {
+              rawReplace(location.href, nextState, { ignoreBlocker: true });
+              history.flush?.();
+            });
+          } else {
+            sessionOverlayDepth += 1;
+            runInternal(() => {
+              rawPush(location.href, nextState, { ignoreBlocker: true });
+              history.flush?.();
+            });
+          }
+        }
+      } else if (liveStack.length === 0 && activeIds.size > 0) {
+        pendingPopCount = Math.max(pendingPopCount, sessionOverlayDepth > 0 ? sessionOverlayDepth : activeIds.size);
+        schedulePendingPop();
+      } else if (pendingPopCount > 0) {
+        schedulePendingPop();
       }
       return;
     }
@@ -558,6 +625,7 @@ export function createOverlayHistoryManager(router: OverlayRouterBinding): Overl
     unsubscribe();
     detachLiveOverlays();
     sessionOverlayDepth = 0;
+    inFlightInternalBacks = 0;
     pendingPopCount = 0;
     replaceableOverlayEntry = false;
     navigationReplacingOverlay = false;

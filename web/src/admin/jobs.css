@@ -171,7 +171,7 @@
   }
 
   .admin-jobs-toolbar > search {
-    flex: 1 1 20rem;
+    flex: 1 1 min(20rem, 100%);
     min-inline-size: 0;
   }
 

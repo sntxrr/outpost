@@ -511,6 +511,8 @@ test('clears active search and resets header search bar when clicking Inbox, ano
   await accountNav.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(listPane.getByRole('button', { name: /Workshop lunch/ })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  await expect(search).toBeHidden();
   await searchIn(page, 'mail', 'permit');
   await expect(page).toHaveURL((url) => url.searchParams.get('q') === 'permit');
   await expect(results.getByRole('button', { name: /Quarterly permit renewal/ })).toBeVisible();

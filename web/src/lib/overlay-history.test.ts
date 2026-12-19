@@ -540,6 +540,45 @@ describe('overlay-history', () => {
       expect(asyncHistory.location.href).toBe('/ui-kit/sheet');
       expect(asyncHistory.location.state.__TSR_index).toBe(1);
       expect(readOverlayHistoryStack(asyncHistory.location.state)).toEqual([]);
+
+      // Case 3: A new overlay opens while a prior programmatic close()'s async
+      // browser back() is still in flight; the delayed popstate must NOT close
+      // the new overlay, and subsequent Back + reopen stay clean.
+      const closeE = vi.fn();
+      const closeF = vi.fn();
+      const closeG = vi.fn();
+      const handleE = manager.push(closeE);
+      handleE.close();
+      // Let flushPendingPops() queue rawBack(), but do NOT settle its popstate yet.
+      await flushMicrotasks();
+
+      const handleF = manager.push(closeF);
+      // Delayed popstate from handleE.close() now arrives while handleF is open.
+      await flushAsyncPops();
+      expect(closeE).not.toHaveBeenCalled();
+      expect(closeF).not.toHaveBeenCalled();
+      expect(manager.depth).toBe(1);
+      expect(readOverlayHistoryStack(asyncHistory.location.state)).toEqual([handleF.id]);
+      expect(asyncHistory.location.state.__TSR_index).toBe(2);
+
+      // User Back closes handleF cleanly and returns to base index 1.
+      asyncHistory.back();
+      await flushAsyncPops();
+      expect(closeF).toHaveBeenCalledTimes(1);
+      expect(manager.depth).toBe(0);
+      expect(asyncHistory.location.state.__TSR_index).toBe(1);
+      expect(readOverlayHistoryStack(asyncHistory.location.state)).toEqual([]);
+
+      // Reopening a fresh overlay (e.g. Folder options menu) stays open.
+      const handleG = manager.push(closeG);
+      await flushAsyncPops();
+      expect(closeG).not.toHaveBeenCalled();
+      expect(manager.depth).toBe(1);
+      expect(readOverlayHistoryStack(asyncHistory.location.state)).toEqual([handleG.id]);
+      handleG.close();
+      await flushAsyncPops();
+      expect(manager.depth).toBe(0);
+      expect(asyncHistory.location.state.__TSR_index).toBe(1);
     } finally {
       manager.destroy();
     }

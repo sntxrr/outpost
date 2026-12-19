@@ -133,6 +133,7 @@ test('Jobs screen shows live queue counts, retries a failed job via keyboard, of
 
   // Narrow viewport (< 768px) stays free of horizontal overflow.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
   await expect(jobs.getByRole('heading', { name: 'Background jobs' })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
@@ -213,6 +214,7 @@ test('Rebuild search queues a maintenance job for the chosen app, updates live, 
 
   // Verify narrow screen has no horizontal overflow with the Search controls.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
   await expect(reindexPanel.getByRole('button', { name: 'Rebuild search' })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
@@ -288,6 +290,7 @@ test('Clear and Clear all failed update every open Admin page live, block retry,
 
   // Check narrow screen with Clear all failed + per-row Clear/Retry buttons visible.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
   await expect(list1.getByRole('button', { name: 'Clear all failed' })).toBeVisible();
   const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(narrowOverflow).toBeLessThanOrEqual(1);
@@ -424,6 +427,7 @@ test('Export failed jobs downloads every uncleared failed job as JSON or CSV wit
 
   // 3. Narrow screen stays free of horizontal overflow with Export failed + Clear all failed.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
   await expect(exportTrigger).toBeVisible();
   await expect(list.getByRole('button', { name: 'Clear all failed' })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
