@@ -1,8 +1,9 @@
 import { CalendarClock, Check, ChevronDown, Clock, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { DatePicker } from '../../components/ui/date-picker';
 import { TimeCombobox } from '../../components/ui/time-combobox';
 import { useDateTimePreferences } from '../../lib/date-time';
+import { useIsPhone } from '../../lib/phone';
 import type { MailFollowUpSpec } from '../compose/drafts';
 import {
   customFollowUpDateTime,
@@ -18,6 +19,7 @@ import {
   wallClockParts,
   type TimePreset,
 } from '../time-presets';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../use-phone-native-dialog';
 import './scheduled.css';
 
 export interface FollowUpCustomPromptOptions {
@@ -62,12 +64,14 @@ export function ScheduleMenu({
 }: ScheduleMenuProps) {
   const menuID = useId();
   const triggerID = useId();
+  const isPhone = useIsPhone();
   const dateTimePrefs = useDateTimePreferences();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const followUpDialogRef = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
+  const [phoneMenuOpen, setPhoneMenuOpen] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [fuCustomOpen, setFuCustomOpen] = useState(false);
   const [presets, setPresets] = useState<TimePreset[]>(() => timePresets(new Date(), zone));
   const [fuPresets, setFuPresets] = useState<FollowUpPreset[]>(() => followUpPresets(new Date()));
   const [customToday, setCustomToday] = useState(() => wallClockParts(new Date(), zone).date);
@@ -94,15 +98,91 @@ export function ScheduleMenu({
   const fuConfirmCallbackRef = useRef<((spec: MailFollowUpSpec | null) => void) | null>(null);
   const fuSubmittedRef = useRef(false);
 
-  const items = () =>
-    Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  const isSplit = variant === 'split';
+  const dialogTitle = isSplit ? 'Schedule send' : 'Reschedule send';
+  const submitLabel = isSplit ? 'Schedule send' : 'Reschedule';
+
+  const phoneMenuModal = usePhoneNativeDialog({
+    open: phoneMenuOpen,
+    dirty: false,
+    onClose: () => {
+      setPhoneMenuOpen(false);
+      setExpanded(false);
+      triggerRef.current?.focus();
+    },
+  });
+
+  const customModal = usePhoneNativeDialog({
+    open: customOpen,
+    desktopLightDismiss: false,
+    onClose: () => {
+      setCustomOpen(false);
+      const submitted = submittedCustomRef.current;
+      submittedCustomRef.current = false;
+      if (!submitted || !isSplit) {
+        triggerRef.current?.focus();
+        return;
+      }
+      // If submitCustom triggered a hard validation error (leaving the composer
+      // open without pausing on Send checks), restore focus to the schedule trigger
+      // instead of letting dialog.close() drop focus on document.body.
+      queueMicrotask(() => {
+        if (
+          triggerRef.current?.isConnected &&
+          (!document.activeElement || document.activeElement === document.body)
+        ) {
+          triggerRef.current.focus();
+        }
+      });
+    },
+  });
+
+  const followUpModal = usePhoneNativeDialog({
+    open: fuCustomOpen,
+    desktopLightDismiss: false,
+    onClose: () => {
+      setFuCustomOpen(false);
+      const submitted = fuSubmittedRef.current;
+      fuSubmittedRef.current = false;
+      fuConfirmCallbackRef.current = null;
+      if (!submitted) {
+        triggerRef.current?.focus();
+      }
+    },
+  });
+
+  const items = () => {
+    const host = isPhone ? phoneMenuModal.dialogRef.current : menuRef.current;
+    return Array.from(host?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  };
+
+  const openPhoneMenu = useCallback(() => {
+    const now = new Date();
+    setPresets(timePresets(now, zone));
+    setFuPresets(followUpPresets(now));
+    setPhoneMenuOpen(true);
+    setExpanded(true);
+    const dialog = phoneMenuModal.dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }, [phoneMenuModal.dialogRef, zone]);
 
   const close = () => {
+    if (phoneMenuModal.dialogRef.current?.open) {
+      phoneMenuModal.closeDialog();
+    }
     const menu = menuRef.current;
     if (menu?.matches(':popover-open')) menu.hidePopover();
   };
 
   const openFromKeyboard = () => {
+    if (isPhone) {
+      if (phoneMenuModal.dialogRef.current?.open) {
+        items()[0]?.focus();
+        return;
+      }
+      openPhoneMenu();
+      return;
+    }
     const menu = menuRef.current;
     if (!menu || menu.matches(':popover-open')) {
       items()[0]?.focus();
@@ -140,7 +220,8 @@ export function ScheduleMenu({
     setFuCustomMinAfter(options?.minAfter ?? null);
     fuConfirmCallbackRef.current = options?.onConfirm ?? null;
     setFuCustomSession((n) => n + 1);
-    followUpDialogRef.current?.showModal();
+    setFuCustomOpen(true);
+    followUpModal.dialogRef.current?.showModal();
   };
 
   useEffect(() => {
@@ -182,7 +263,7 @@ export function ScheduleMenu({
     const callback = fuConfirmCallbackRef.current;
     fuConfirmCallbackRef.current = null;
     fuSubmittedRef.current = true;
-    followUpDialogRef.current?.close();
+    followUpModal.closeDialog();
     if (callback) {
       callback(spec);
     } else {
@@ -194,7 +275,7 @@ export function ScheduleMenu({
     const callback = fuConfirmCallbackRef.current;
     fuConfirmCallbackRef.current = null;
     fuSubmittedRef.current = true;
-    followUpDialogRef.current?.close();
+    followUpModal.closeDialog();
     if (callback) {
       callback(null);
     } else {
@@ -215,7 +296,8 @@ export function ScheduleMenu({
     setCustomTime(initial.time);
     setCustomError('');
     setCustomSession((n) => n + 1);
-    dialogRef.current?.showModal();
+    setCustomOpen(true);
+    customModal.dialogRef.current?.showModal();
   };
 
   const submitCustom = () => {
@@ -230,7 +312,7 @@ export function ScheduleMenu({
       return;
     }
     submittedCustomRef.current = true;
-    dialogRef.current?.close();
+    customModal.closeDialog();
     onSchedule(deliverAt);
   };
 
@@ -257,9 +339,92 @@ export function ScheduleMenu({
     }
   };
 
-  const isSplit = variant === 'split';
-  const dialogTitle = isSplit ? 'Schedule send' : 'Reschedule send';
-  const submitLabel = isSplit ? 'Schedule send' : 'Reschedule';
+  const menuItemsContent = (
+    <div role="menu" aria-labelledby={triggerID} onKeyDown={onMenuKeyDown}>
+      <p className="mail-schedule-heading">
+        {currentDeliverAt
+          ? `Scheduled for ${formatScheduledTime(new Date(currentDeliverAt), zone, dateTimePrefs)}`
+          : 'Schedule send…'}
+      </p>
+      {presets.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          role="menuitem"
+          className="mail-schedule-item"
+          disabled={!p.at}
+          onClick={() => p.at && choose(p.at)}
+          onPointerMove={(event) => event.currentTarget.focus()}
+        >
+          <span>{p.label}</span>
+          <small>{p.at ? formatScheduledTime(p.at, zone, dateTimePrefs) : p.note}</small>
+        </button>
+      ))}
+      <button
+        type="button"
+        role="menuitem"
+        className="mail-schedule-item"
+        onClick={openCustom}
+        onPointerMove={(event) => event.currentTarget.focus()}
+      >
+        <span>
+          <CalendarClock size={14} aria-hidden="true" /> Pick a date and time…
+        </span>
+      </button>
+      {isSplit && onFollowUpChange && (
+        <>
+          <hr aria-hidden="true" className="mail-schedule-sep" />
+          <p className="mail-schedule-heading">Follow up if no reply…</p>
+          {fuPresets.map((p) => {
+            const active = followUp?.preset === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                role="menuitem"
+                className={`mail-schedule-item${active ? ' mail-schedule-item-active' : ''}`}
+                data-testid={`compose-follow-up-preset-${p.id}`}
+                onClick={() => chooseFollowUp({ preset: p.id })}
+                onPointerMove={(event) => event.currentTarget.focus()}
+              >
+                <span>
+                  {active ? <Check size={14} aria-hidden="true" /> : <Clock size={14} aria-hidden="true" />}
+                  {p.label}
+                </span>
+                <small>{formatFollowUpTime(p.remindAt, zone, dateTimePrefs)}</small>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            role="menuitem"
+            className={`mail-schedule-item${followUp?.remind_at ? ' mail-schedule-item-active' : ''}`}
+            data-testid="compose-follow-up-custom"
+            onClick={() => openFollowUpCustom()}
+            onPointerMove={(event) => event.currentTarget.focus()}
+          >
+            <span>
+              <Clock size={14} aria-hidden="true" /> Pick date &amp; time…
+            </span>
+          </button>
+          {followUp && (
+            <button
+              type="button"
+              role="menuitem"
+              className="mail-schedule-item mail-schedule-item-danger"
+              data-testid="compose-follow-up-clear"
+              onClick={() => chooseFollowUp(null)}
+              onPointerMove={(event) => event.currentTarget.focus()}
+            >
+              <span>
+                <X size={14} aria-hidden="true" /> Remove follow-up
+              </span>
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
 
   return (
     <>
@@ -273,12 +438,19 @@ export function ScheduleMenu({
         aria-haspopup="menu"
         aria-expanded={expanded}
         disabled={disabled}
-        popoverTarget={menuID}
+        popoverTarget={isPhone ? undefined : menuID}
         onClick={(event) => {
-          if (disabled) event.preventDefault();
+          if (disabled) {
+            event.preventDefault();
+            return;
+          }
+          if (isPhone) {
+            event.preventDefault();
+            openPhoneMenu();
+          }
         }}
         onKeyDown={(event) => {
-          if (event.key === 'Escape' && menuRef.current?.matches(':popover-open')) {
+          if (event.key === 'Escape' && (menuRef.current?.matches(':popover-open') || phoneMenuModal.dialogRef.current?.open)) {
             event.preventDefault();
             event.stopPropagation();
             close();
@@ -300,138 +472,58 @@ export function ScheduleMenu({
           </>
         )}
       </button>
-      <div
-        ref={menuRef}
-        id={menuID}
-        popover="auto"
-        className="mail-schedule-menu"
-        data-placement={isSplit ? 'above' : undefined}
-        onBeforeToggle={(event) => {
-          if (event.newState === 'open') {
-            const now = new Date();
-            setPresets(timePresets(now, zone));
-            setFuPresets(followUpPresets(now));
-          }
-        }}
-        onToggle={(event) => {
-          const opened = event.newState === 'open';
-          setExpanded(opened);
-          if (opened && enterOnOpen.current) items()[0]?.focus();
-          enterOnOpen.current = false;
-        }}
-      >
-        <div role="menu" aria-labelledby={triggerID} onKeyDown={onMenuKeyDown}>
-          <p className="mail-schedule-heading">
-            {currentDeliverAt
-              ? `Scheduled for ${formatScheduledTime(new Date(currentDeliverAt), zone, dateTimePrefs)}`
-              : 'Schedule send…'}
-          </p>
-          {presets.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              role="menuitem"
-              className="mail-schedule-item"
-              disabled={!p.at}
-              onClick={() => p.at && choose(p.at)}
-              onPointerMove={(event) => event.currentTarget.focus()}
-            >
-              <span>{p.label}</span>
-              <small>{p.at ? formatScheduledTime(p.at, zone, dateTimePrefs) : p.note}</small>
-            </button>
-          ))}
-          <button
-            type="button"
-            role="menuitem"
-            className="mail-schedule-item"
-            onClick={openCustom}
-            onPointerMove={(event) => event.currentTarget.focus()}
-          >
-            <span>
-              <CalendarClock size={14} aria-hidden="true" /> Pick a date and time…
-            </span>
-          </button>
-          {isSplit && onFollowUpChange && (
-            <>
-              <hr aria-hidden="true" className="mail-schedule-sep" />
-              <p className="mail-schedule-heading">Follow up if no reply…</p>
-              {fuPresets.map((p) => {
-                const active = followUp?.preset === p.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="menuitem"
-                    className={`mail-schedule-item${active ? ' mail-schedule-item-active' : ''}`}
-                    data-testid={`compose-follow-up-preset-${p.id}`}
-                    onClick={() => chooseFollowUp({ preset: p.id })}
-                    onPointerMove={(event) => event.currentTarget.focus()}
-                  >
-                    <span>
-                      {active ? <Check size={14} aria-hidden="true" /> : <Clock size={14} aria-hidden="true" />}
-                      {p.label}
-                    </span>
-                    <small>{formatFollowUpTime(p.remindAt, zone, dateTimePrefs)}</small>
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                role="menuitem"
-                className={`mail-schedule-item${followUp?.remind_at ? ' mail-schedule-item-active' : ''}`}
-                data-testid="compose-follow-up-custom"
-                onClick={() => openFollowUpCustom()}
-                onPointerMove={(event) => event.currentTarget.focus()}
-              >
-                <span>
-                  <Clock size={14} aria-hidden="true" /> Pick date &amp; time…
-                </span>
-              </button>
-              {followUp && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="mail-schedule-item mail-schedule-item-danger"
-                  data-testid="compose-follow-up-clear"
-                  onClick={() => chooseFollowUp(null)}
-                  onPointerMove={(event) => event.currentTarget.focus()}
-                >
-                  <span>
-                    <X size={14} aria-hidden="true" /> Remove follow-up
-                  </span>
-                </button>
-              )}
-            </>
-          )}
+      {!isPhone && (
+        <div
+          ref={menuRef}
+          id={menuID}
+          popover="auto"
+          className="mail-schedule-menu"
+          data-placement={isSplit ? 'above' : undefined}
+          onBeforeToggle={(event) => {
+            if (event.newState === 'open') {
+              const now = new Date();
+              setPresets(timePresets(now, zone));
+              setFuPresets(followUpPresets(now));
+            }
+          }}
+          onToggle={(event) => {
+            const opened = event.newState === 'open';
+            setExpanded(opened);
+            if (opened && enterOnOpen.current) items()[0]?.focus();
+            enterOnOpen.current = false;
+          }}
+        >
+          {menuItemsContent}
         </div>
-      </div>
+      )}
+      {isPhone && (
+        <dialog
+          {...phoneMenuModal.dialogProps}
+          className={`mail-schedule-dialog mail-schedule-sheet ${PHONE_OVERLAY_CLASSES.sheet}`}
+          aria-label={dialogTitle}
+          data-testid="mail-schedule-sheet"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') event.stopPropagation();
+          }}
+        >
+          <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-schedule-sheet-handle" />
+          <div className="mail-schedule-sheet-body">{menuItemsContent}</div>
+          <div className="mail-schedule-sheet-footer">
+            <button type="button" className="secondary-button mail-schedule-sheet-cancel" onClick={close}>
+              Cancel
+            </button>
+          </div>
+        </dialog>
+      )}
       <dialog
-        ref={dialogRef}
-        className="mail-schedule-dialog"
+        {...customModal.dialogProps}
+        className={`mail-schedule-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
         aria-labelledby={`${menuID}-custom`}
         onKeyDown={(event) => {
           if (event.key === 'Escape') event.stopPropagation();
         }}
-        onClose={() => {
-          const submitted = submittedCustomRef.current;
-          submittedCustomRef.current = false;
-          if (!submitted || !isSplit) {
-            triggerRef.current?.focus();
-            return;
-          }
-          // If submitCustom triggered a hard validation error (leaving the composer
-          // open without pausing on Send checks), restore focus to the schedule trigger
-          // instead of letting dialog.close() drop focus on document.body.
-          queueMicrotask(() => {
-            if (
-              triggerRef.current?.isConnected &&
-              (!document.activeElement || document.activeElement === document.body)
-            ) {
-              triggerRef.current.focus();
-            }
-          });
-        }}
       >
+        <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
         <form
           key={customSession}
           method="dialog"
@@ -497,7 +589,7 @@ export function ScheduleMenu({
             {customError}
           </p>
           <div className="mail-schedule-dialog-actions">
-            <button type="button" className="secondary-button" onClick={() => dialogRef.current?.close()}>
+            <button type="button" className="secondary-button" onClick={customModal.closeDialog}>
               Cancel
             </button>
             <button type="submit" className="primary-button">
@@ -508,22 +600,15 @@ export function ScheduleMenu({
       </dialog>
       {isSplit && onFollowUpChange && (
         <dialog
-          ref={followUpDialogRef}
-          className="mail-schedule-dialog"
+          {...followUpModal.dialogProps}
+          className={`mail-schedule-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
           data-testid="compose-follow-up-dialog"
           aria-labelledby={`${menuID}-fu-custom`}
           onKeyDown={(event) => {
             if (event.key === 'Escape') event.stopPropagation();
           }}
-          onClose={() => {
-            const submitted = fuSubmittedRef.current;
-            fuSubmittedRef.current = false;
-            fuConfirmCallbackRef.current = null;
-            if (!submitted) {
-              triggerRef.current?.focus();
-            }
-          }}
         >
+          <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" />
           <form
             key={fuCustomSession}
             method="dialog"
@@ -604,7 +689,7 @@ export function ScheduleMenu({
                   Clear follow-up
                 </button>
               )}
-              <button type="button" className="secondary-button" onClick={() => followUpDialogRef.current?.close()}>
+              <button type="button" className="secondary-button" onClick={followUpModal.closeDialog}>
                 Cancel
               </button>
               <button type="submit" className="primary-button" data-testid="compose-follow-up-submit">

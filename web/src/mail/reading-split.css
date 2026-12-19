@@ -57,12 +57,10 @@
     color: var(--status-err);
   }
 
-  /* Below 768px the list and the message stack, whatever the layout. */
-  @media (width < 768px) {
-    .mail-split[data-reading="true"] .mail-split-list,
-    .mail-split[data-reading="false"] .mail-split-reader,
-    .mail-layout-picker {
-      display: none;
-    }
+  /* On a phone viewport the list and the message stack, whatever the layout. */
+  :root[data-surface="phone"] .mail-split[data-reading="true"] .mail-split-list,
+  :root[data-surface="phone"] .mail-split[data-reading="false"] .mail-split-reader,
+  :root[data-surface="phone"] .mail-layout-picker {
+    display: none;
   }
 }

@@ -191,20 +191,61 @@
     border-color: var(--border-strong);
   }
 
-  /* The dialog and suggestions list take their tight look from the overlay
-     properties (styles.css). This keeps a phone as it was until the phone
-     look (#1002) replaces it. */
-  @media (width < 768px), ((pointer: coarse) and (height < 500px)) {
-    :root[data-surface="flat"] .mail-vips-dialog[open],
-    :root[data-surface="flat"] .mail-vips-suggestions {
-      border-radius: 0.25rem;
-      border-color: var(--border-strong);
-    }
-  }
-
   :root[data-surface="hybrid"] .mail-vip-row,
   :root[data-surface="hybrid"] .mail-vips-empty {
     background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] dialog.mail-vips-dialog.phone-overlay-sheet {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    padding: 0 var(--phone-gutter) max(1rem, env(safe-area-inset-bottom));
+    translate: 0 var(--sheet-drag-y, 0px);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: auto;
+    max-block-size: calc(100dvh - 2.5rem);
+    border-radius: 0.875rem 0.875rem 0 0;
+    border: 1px solid var(--overlay-border);
+    border-inline: 0;
+    border-block-end: 0;
+    background: var(--bg-elevated);
+    box-shadow: var(--overlay-shadow);
+    overflow: hidden;
+  }
+
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet[open] {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+  }
+
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vips-list-wrap {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overscroll-behavior: contain;
+  }
+
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vips-input,
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vips-suggestion,
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vip-row {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vips-input {
+    font-size: max(1rem, 1em);
+  }
+
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vips-foot {
+    flex-shrink: 0;
+    padding-block-start: 0.5rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-vips-dialog.phone-overlay-sheet .mail-vips-foot > button {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
   }
 
   @media (width < 480px) {

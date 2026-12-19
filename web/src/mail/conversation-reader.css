@@ -79,23 +79,87 @@
 
   /* Flat Architectural, tablet and desktop: a message is an object, so it
      keeps its border and takes the tight corner. The header's corner is the
-     message's less its 1px border. Phones keep the rules above. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="flat"] .mail-conversation-message,
-    :root[data-surface="flat"] .mail-conversation-message[data-sent="true"] {
-      border-radius: 0.25rem;
-    }
+     message's less its 1px border. */
+  :root[data-surface="flat"] .mail-conversation-message,
+  :root[data-surface="flat"] .mail-conversation-message[data-sent="true"] {
+    border-radius: 0.25rem;
+  }
 
-    :root[data-surface="flat"] .mail-conversation-message:not([open]) > summary,
-    :root[data-surface="flat"] .mail-conversation-message[data-sent="true"]:not([open]) > summary {
-      border-radius: 0.1875rem;
-    }
+  :root[data-surface="flat"] .mail-conversation-message:not([open]) > summary,
+  :root[data-surface="flat"] .mail-conversation-message[data-sent="true"]:not([open]) > summary {
+    border-radius: 0.1875rem;
+  }
 
-    :root[data-surface="flat"] .mail-conversation-message[open] > summary,
-    :root[data-surface="flat"] .mail-conversation-message[data-sent="true"][open] > summary {
-      border-start-start-radius: 0.1875rem;
-      border-start-end-radius: 0.1875rem;
-    }
+  :root[data-surface="flat"] .mail-conversation-message[open] > summary,
+  :root[data-surface="flat"] .mail-conversation-message[data-sent="true"][open] > summary {
+    border-start-start-radius: 0.1875rem;
+    border-start-end-radius: 0.1875rem;
+  }
+
+  /* Phone look (#1002): conversation messages run edge to edge with hairline
+     dividers, 16px side gutter, and zero card margins, shadows, or rounded frames. */
+  :root[data-surface="phone"] .mail-conversation-header {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.5rem 0.75rem;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .mail-conversation {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message {
+    margin: 0;
+    border: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message[data-sent="true"] {
+    margin: 0;
+    border: 0;
+    border-inline-start: 3px solid var(--accent);
+    border-block-end: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: color-mix(in oklab, var(--accent) 4%, var(--bg-canvas));
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message > summary {
+    border-radius: 0;
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: var(--phone-gutter);
+    padding-block: 0.625rem;
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message[data-sent="true"] > summary {
+    padding-inline-start: calc(var(--phone-gutter) - 3px);
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message[open] > summary {
+    border-radius: 0;
+    padding-block-end: 0.25rem;
+  }
+
+  :root[data-surface="phone"] .mail-conversation-content {
+    padding-inline: var(--phone-gutter);
+    padding-block: 0 0.875rem;
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message[data-sent="true"] .mail-conversation-content {
+    padding-inline-start: calc(var(--phone-gutter) - 3px);
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message[open] .mail-message-card-head {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: calc(var(--phone-gutter) + 2.625rem) var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .mail-conversation-message[data-sent="true"][open] .mail-message-card-head {
+    margin-inline-start: calc((var(--phone-gutter) - 3px) * -1);
+    padding-inline-start: calc(var(--phone-gutter) - 3px + 2.625rem);
   }
 
   .mail-conversation-message > summary {
