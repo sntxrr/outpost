@@ -592,4 +592,59 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
     await store.clear();
     expect(await store.read()).toBeNull();
   });
+
+  it('cancels pending local notifications and unregisters background tasks on sign-out wipe (#1089)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeRecord(),
+        initialInstallMarker: true,
+      });
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      const authStore = createAuthStore({
+        bridge,
+        fetchImpl: jest.fn(async () => new Response(null, { status: 200 })) as unknown as typeof fetch,
+      });
+      await authStore.initialize();
+
+      const steps: string[] = [];
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        stopEngines: async () => {
+          steps.push('stopEngines');
+        },
+        unregisterBackgroundTasks: async () => {
+          steps.push('unregisterBackgroundTasks');
+        },
+        cancelPendingNotifications: async () => {
+          steps.push('cancelPendingNotifications');
+        },
+      });
+
+      const controller = createAuthSignOutController({
+        store: authStore,
+        wipeCoordinator: coordinator,
+        markerStore,
+      });
+
+      const outcome = await controller.signOut();
+      expect(outcome).toEqual({ action: 'wiped', reason: 'user_sign_out', wiped: true });
+      expect(steps).toEqual([
+        'stopEngines',
+        'unregisterBackgroundTasks',
+        'cancelPendingNotifications',
+      ]);
+
+      unregister();
+    } finally {
+      await temp.cleanup();
+    }
+  });
 });
