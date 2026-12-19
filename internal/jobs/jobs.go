@@ -49,6 +49,9 @@ const (
 	DefaultBaseBackoff            = 5 * time.Second
 	DefaultMaxBackoff             = 1 * time.Hour
 	DefaultMaxAttempts            = 5
+
+	// notifyReadTimeout bounds the SQLite read made while holding notifyMu.
+	notifyReadTimeout = 5 * time.Second
 )
 
 var (
@@ -257,6 +260,12 @@ type Manager struct {
 	runningCancelFlags map[string]*runningCancelFlag
 	started            bool
 	pools              map[Pool]*poolState
+
+	// notifyMu orders job update callbacks. Each delivery reads the stored row
+	// while holding it so a late notification (for example a queued event whose
+	// AfterCommit ran after a worker already failed or finished the job) never
+	// delivers older state than one already sent.
+	notifyMu sync.Mutex
 
 	stopClaimCh chan struct{}
 	execCtx     context.Context
@@ -624,8 +633,8 @@ func (m *Manager) EnqueueTx(ctx context.Context, q *sqlcgen.Queries, in EnqueueI
 		return Job{}, err
 	}
 	db.AfterCommit(ctx, func() {
-		m.wakePool(pool)
 		m.notifyUpdated(j)
+		m.wakePool(pool)
 	})
 	return j, nil
 }
@@ -743,7 +752,7 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 		case sem <- struct{}{}:
 		}
 
-		claimed, cancelFlag, ok, err := m.claimNextJob(context.Background(), ps.pool)
+		claimed, cancelFlag, ok, recovered, err := m.claimNextJob(context.Background(), ps.pool)
 		if err != nil {
 			<-sem
 			m.logger.Error("job claim failed", "pool", ps.pool, "error", err)
@@ -771,9 +780,13 @@ func (m *Manager) runPoolDispatcher(ps *poolState) {
 			continue
 		}
 
-		// No job claimable right now; release slot and sleep until next scheduled
-		// run_at, next lease_expires_at, or a wake signal.
+		// No job claimable right now; release slot. If expired leases were just
+		// requeued and announced, loop immediately to claim them rather than
+		// sleeping.
 		<-sem
+		if recovered {
+			continue
+		}
 
 		nextAt, hasNext, err := m.nextWakeTime(context.Background(), ps.pool)
 		if err != nil {
@@ -836,12 +849,12 @@ func (m *Manager) waitErrorBackoff(ps *poolState, slotFreedCh <-chan struct{}) b
 	}
 }
 
-func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCancelFlag, bool, error) {
+func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCancelFlag, bool, bool, error) {
 	now := m.clock.Now().UTC()
 	nowStr := db.FormatTime(now)
 	leaseToken, err := id.New(id.PrefixJob)
 	if err != nil {
-		return Job{}, nil, false, fmt.Errorf("jobs: generate lease token: %w", err)
+		return Job{}, nil, false, false, fmt.Errorf("jobs: generate lease token: %w", err)
 	}
 	leaseOwner := fmt.Sprintf("%s:%s:%s", m.ownerPrefix, pool, leaseToken)
 	leaseExpStr := db.FormatTime(now.Add(m.leaseDuration))
@@ -931,6 +944,12 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 				expiredRequeued = append(expiredRequeued, j)
 			}
 		}
+		// Commit lease-expiry requeues before claiming so subscribers observe
+		// the stored queued transition before the next dispatcher iteration
+		// claims the job as running.
+		if len(expiredRequeued) > 0 {
+			return nil
+		}
 
 		// 2. Find oldest due queued job in this pool.
 		candidate, err := q.FindNextClaimableJob(ctx, sqlcgen.FindNextClaimableJobParams{
@@ -971,7 +990,7 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 		if cancelFlag != nil {
 			m.unregisterRunningCancelFlag(claimed.ID, claimed.LeaseOwner)
 		}
-		return Job{}, nil, false, err
+		return Job{}, nil, false, false, err
 	}
 
 	for _, j := range expiredCancelled {
@@ -985,7 +1004,7 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 	for _, j := range expiredRequeued {
 		m.notifyUpdated(j)
 	}
-	return claimed, cancelFlag, found, nil
+	return claimed, cancelFlag, found, len(expiredRequeued) > 0, nil
 }
 
 func (m *Manager) nextWakeTime(ctx context.Context, pool Pool) (time.Time, bool, error) {
@@ -1542,16 +1561,38 @@ func (m *Manager) computeBackoff(attempt int64) time.Duration {
 	return jittered
 }
 
+func (m *Manager) currentJobForNotify(job Job) (Job, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), notifyReadTimeout)
+	defer cancel()
+	current, err := m.GetJob(ctx, job.ID)
+	if err != nil {
+		if !errors.Is(err, ErrJobNotFound) {
+			m.logger.Warn("job update not delivered: reading stored job failed", "job_id", job.ID, "error", err)
+		}
+		return Job{}, false
+	}
+	return current, true
+}
+
 func (m *Manager) notifyUpdated(job Job) {
 	m.mu.RLock()
 	wsFn := m.onJobUpdated
 	adminFn := m.onAdminJobUpdated
 	m.mu.RUnlock()
-	if job.WorkspaceID != "" && wsFn != nil {
-		wsFn(job)
+	if (job.WorkspaceID == "" || wsFn == nil) && adminFn == nil {
+		return
+	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	current, ok := m.currentJobForNotify(job)
+	if !ok {
+		return
+	}
+	if current.WorkspaceID != "" && wsFn != nil {
+		wsFn(current)
 	}
 	if adminFn != nil {
-		adminFn(job)
+		adminFn(current)
 	}
 }
 
@@ -1559,18 +1600,28 @@ func (m *Manager) notifyAdminUpdated(job Job) {
 	m.mu.RLock()
 	adminFn := m.onAdminJobUpdated
 	m.mu.RUnlock()
-	if adminFn != nil {
-		adminFn(job)
+	if adminFn == nil {
+		return
 	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	current, ok := m.currentJobForNotify(job)
+	if !ok {
+		return
+	}
+	adminFn(current)
 }
 
 func (m *Manager) notifyAdminJobsCleared(sample Job, count int64, clearedAt time.Time) {
 	m.mu.RLock()
 	fn := m.onAdminJobsCleared
 	m.mu.RUnlock()
-	if fn != nil {
-		fn(sample, count, clearedAt)
+	if fn == nil {
+		return
 	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	fn(sample, count, clearedAt)
 }
 
 func (m *Manager) notifyProgress(job Job) {
@@ -1580,9 +1631,16 @@ func (m *Manager) notifyProgress(job Job) {
 	m.mu.RLock()
 	wsFn := m.onJobUpdated
 	m.mu.RUnlock()
-	if wsFn != nil {
-		wsFn(job)
+	if wsFn == nil {
+		return
 	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	current, ok := m.currentJobForNotify(job)
+	if !ok || current.WorkspaceID == "" {
+		return
+	}
+	wsFn(current)
 }
 
 func jobFromRow(r sqlcgen.Job) (Job, error) {
@@ -1680,8 +1738,8 @@ func (m *Manager) RequeueDriveS3Job(ctx context.Context, job Job) error {
 	}
 	job.Status, job.LastError, job.ClearedAt, job.RunAt, job.UpdatedAt = StatusQueued, nil, nil, now, now
 	job.MaxAttempts = job.Attempts + DefaultMaxAttempts
-	m.wakePool(job.Pool)
 	m.notifyUpdated(job)
+	m.wakePool(job.Pool)
 	return nil
 }
 
@@ -1824,8 +1882,8 @@ func (m *Manager) afterCommitNotify(ctx context.Context, rows []sqlcgen.Job) {
 	}
 	db.AfterCommit(ctx, func() {
 		for _, j := range jobs {
-			m.wakePool(j.Pool)
 			m.notifyUpdated(j)
+			m.wakePool(j.Pool)
 		}
 	})
 }

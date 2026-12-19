@@ -408,8 +408,8 @@ func (m *Manager) RetryJobTx(ctx context.Context, q *sqlcgen.Queries, jobID stri
 		return Job{}, err
 	}
 	db.AfterCommit(ctx, func() {
-		m.wakePool(retried.Pool)
 		m.notifyUpdated(retried)
+		m.wakePool(retried.Pool)
 	})
 	return retried, nil
 }
@@ -545,8 +545,8 @@ func (m *Manager) CancelJobTx(ctx context.Context, q *sqlcgen.Queries, jobID str
 			return Job{}, "", err
 		}
 		db.AfterCommit(ctx, func() {
-			m.markRunningCancelRequested(updated.ID)
 			m.notifyUpdated(updated)
+			m.markRunningCancelRequested(updated.ID)
 		})
 		return updated, prevStatus, nil
 
