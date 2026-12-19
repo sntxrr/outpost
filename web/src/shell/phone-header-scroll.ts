@@ -193,6 +193,14 @@ export function usePhoneHeaderScroll(
 
     const header = headerRef.current;
     const main = mainRef.current;
+    // Programmatic mount scrolls (e.g. Calendar scrolling to the opening hour or
+    // Mail restoring list scroll) must not hide the Workspace Header before the
+    // user actually interacts with the page.
+    let innerUserIntent = false;
+
+    const markInnerUserIntent = () => {
+      innerUserIntent = true;
+    };
 
     const applySample = (target: EventTarget, sample: ScrollSample) => {
       const prevTracker = trackersRef.current.get(target) ?? createScrollTracker(0, sample.maxScroll);
@@ -233,12 +241,18 @@ export function usePhoneHeaderScroll(
       if (target.scrollHeight <= target.clientHeight + 2) return;
       if (target.closest(OVERLAY_ANCESTOR_SELECTOR)) return;
 
+      const maxScroll = Math.max(0, target.scrollHeight - target.clientHeight);
+      if (!innerUserIntent) {
+        trackersRef.current.set(target, createScrollTracker(target.scrollTop, maxScroll));
+        return;
+      }
+
       const headerEl = headerRef.current;
       const mainEl = mainRef.current;
       const source: PhoneScrollSource = window.scrollY > 0 ? 'document' : 'inner';
       applySample(target, {
         rawScrollTop: target.scrollTop,
-        maxScroll: Math.max(0, target.scrollHeight - target.clientHeight),
+        maxScroll,
         source,
         minHideTop: measureTopChromeHeight(headerEl, mainEl, source === 'document'),
         locked: isHeaderInteractionLocked(headerEl),
@@ -250,6 +264,10 @@ export function usePhoneHeaderScroll(
     };
 
     window.addEventListener('scroll', onDocumentScroll, { passive: true });
+    main?.addEventListener('wheel', markInnerUserIntent, { capture: true, passive: true });
+    main?.addEventListener('touchstart', markInnerUserIntent, { capture: true, passive: true });
+    main?.addEventListener('pointerdown', markInnerUserIntent, { capture: true, passive: true });
+    main?.addEventListener('keydown', markInnerUserIntent, { capture: true, passive: true });
     main?.addEventListener('scroll', onInnerScroll, { capture: true, passive: true });
     header?.addEventListener('focusin', onHeaderFocusIn);
 
@@ -267,6 +285,10 @@ export function usePhoneHeaderScroll(
 
     return () => {
       window.removeEventListener('scroll', onDocumentScroll);
+      main?.removeEventListener('wheel', markInnerUserIntent, { capture: true });
+      main?.removeEventListener('touchstart', markInnerUserIntent, { capture: true });
+      main?.removeEventListener('pointerdown', markInnerUserIntent, { capture: true });
+      main?.removeEventListener('keydown', markInnerUserIntent, { capture: true });
       main?.removeEventListener('scroll', onInnerScroll, { capture: true });
       header?.removeEventListener('focusin', onHeaderFocusIn);
       observer?.disconnect();

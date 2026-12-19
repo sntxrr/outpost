@@ -268,7 +268,7 @@ test.describe('Mail settings at phone size', () => {
 
     // The account opens on its own page with a way back.
     await page.setViewportSize({ width: 390, height: 844 });
-    await dialog.getByRole('button', { name: 'Close' }).tap();
+    await dialog.getByLabel('Back', { exact: true }).tap();
     await card.getByRole('link', { name: /^Personal/ }).tap();
     await expect(page.getByRole('article', { name: 'Personal' })).toBeVisible();
     await page.getByTestId('mail-account-back').tap();
