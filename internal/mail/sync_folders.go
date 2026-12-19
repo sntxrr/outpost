@@ -689,7 +689,7 @@ func (run *accountSyncRun) condStoreDelta(local map[imap.UID]sqlcgen.ListMailMes
 		for _, uid := range search.AllUIDs() {
 			server[uid] = true
 		}
-		msgs, err := run.client.Fetch(allUIDSet(), &imap.FetchOptions{UID: true, Flags: true, ChangedSince: since}).Collect()
+		msgs, err := collectFetchSafe(run.client, run.client.Fetch(allUIDSet(), &imap.FetchOptions{UID: true, Flags: true, ChangedSince: since}))
 		if err != nil {
 			return delta, fmt.Errorf("fetch changed since %d: %w", since, err)
 		}
@@ -713,7 +713,7 @@ func (run *accountSyncRun) plainDelta(local map[imap.UID]sqlcgen.ListMailMessage
 	server := map[imap.UID]bool{}
 	if numMessages > 0 {
 		_ = run.conn.SetDeadline(time.Now().Add(defaultIMAPBatchTimeout))
-		msgs, err := run.client.Fetch(allUIDSet(), &imap.FetchOptions{UID: true, Flags: true}).Collect()
+		msgs, err := collectFetchSafe(run.client, run.client.Fetch(allUIDSet(), &imap.FetchOptions{UID: true, Flags: true}))
 		if err != nil {
 			return delta, fmt.Errorf("fetch flags: %w", err)
 		}

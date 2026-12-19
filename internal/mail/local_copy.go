@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -387,13 +386,12 @@ func (s *Service) fetchBodies(client *imapclient.Client, uids []imap.UID, store 
 				if data.Literal == nil {
 					continue
 				}
-				b, err := io.ReadAll(io.LimitReader(data.Literal, maxBlobDecompressedBytes+1))
+				b, oversized, err := readCappedFetchLiteral(data.Literal, maxBlobDecompressedBytes)
 				if err != nil {
-					_ = cmd.Close()
+					_ = client.Close()
 					return stored, fmt.Errorf("read fetched message body: %w", err)
 				}
-				if len(b) > maxBlobDecompressedBytes {
-					_, _ = io.Copy(io.Discard, data.Literal)
+				if oversized {
 					continue
 				}
 				raw, ok = b, true

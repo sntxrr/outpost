@@ -476,7 +476,7 @@ func fetchModSeqs(c *imapclient.Client, uids []imap.UID) (map[imap.UID]uint64, e
 	}
 	var set imap.UIDSet
 	set.AddNum(uids...)
-	msgs, err := c.Fetch(set, &imap.FetchOptions{UID: true, ModSeq: true}).Collect()
+	msgs, err := collectFetchSafe(c, c.Fetch(set, &imap.FetchOptions{UID: true, ModSeq: true}))
 	if err != nil {
 		return nil, fmt.Errorf("imap fetch modseq: %w", err)
 	}
@@ -1874,7 +1874,7 @@ func (s *Service) storeAccountFlags(ctx context.Context, sess *triageSession, fo
 func fetchFlags(c *imapclient.Client, uid imap.UID, modseq bool) ([]imap.Flag, uint64, bool, error) {
 	var set imap.UIDSet
 	set.AddNum(uid)
-	msgs, err := c.Fetch(set, &imap.FetchOptions{UID: true, Flags: true, ModSeq: modseq}).Collect()
+	msgs, err := collectFetchSafe(c, c.Fetch(set, &imap.FetchOptions{UID: true, Flags: true, ModSeq: modseq}))
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("imap fetch flags uid %d: %w", uid, err)
 	}

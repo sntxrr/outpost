@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"bufio"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -301,4 +302,150 @@ func TestParseModifiedUIDAndStoreFetch(t *testing.T) {
 	if !split.hasFlags || split.modSeq != 15 || !slices.Contains(split.flags, imap.FlagSeen) {
 		t.Fatalf("parseStoreFetch split = %+v, want hasFlags=true modSeq=15 with \\Seen", split)
 	}
+}
+
+// TestIMAPWireMidLiteralDropNoRace verifies that a server dropping TCP mid-literal:
+//   - causes imapWire.Read to return io.ErrUnexpectedEOF rather than a clean io.EOF,
+//   - never races between go-imap's Client.read() and collectFetchSafe /
+//     readCappedFetchLiteral on go-imap's internal bufio.Reader or imapWire.
+func TestIMAPWireMidLiteralDropNoRace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("imapWire returns ErrUnexpectedEOF on truncated literal", func(t *testing.T) {
+		t.Parallel()
+		server, clientEnd := net.Pipe()
+		defer func() { _ = clientEnd.Close() }()
+		go func() {
+			_, _ = server.Write([]byte("* 1 FETCH (UID 20 BODY[1] {600}\r\n" + strings.Repeat("x", 350)))
+			_ = server.Close()
+		}()
+		wire := newIMAPWire(clientEnd, nil, "")
+		_, err := io.ReadAll(wire)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("io.ReadAll(wire) err = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	startDropServer := func(t *testing.T, payload string) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = io.WriteString(conn, "* OK [CAPABILITY IMAP4rev1] Ready\r\n")
+					sc := bufio.NewScanner(conn)
+					for sc.Scan() {
+						parts := strings.SplitN(sc.Text(), " ", 3)
+						if len(parts) < 2 {
+							continue
+						}
+						tag := parts[0]
+						if strings.EqualFold(parts[1], "UID") {
+							_, _ = io.WriteString(conn, payload)
+							return
+						}
+						_, _ = io.WriteString(conn, tag+" OK\r\n")
+					}
+				}(c)
+			}
+		}()
+		return ln.Addr().String()
+	}
+
+	t.Run("collectFetchSafe handles truncated literal without race", func(t *testing.T) {
+		t.Parallel()
+		addr := startDropServer(t, "* 1 FETCH (UID 20 BODY[1] {600}\r\n"+strings.Repeat("x", 350))
+		for i := 0; i < 25; i++ {
+			raw, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("dial %d: %v", i, err)
+			}
+			_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+			wire := newIMAPWire(raw, nil, "")
+			client := imapclient.New(wire, nil)
+			if err := client.WaitGreeting(); err != nil {
+				_ = client.Close()
+				t.Fatalf("greeting %d: %v", i, err)
+			}
+			_, err = collectFetchSafe(client, client.Fetch(allUIDSet(), &imap.FetchOptions{UID: true, Flags: true}))
+			_ = client.Close()
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("iter %d: collectFetchSafe err = %v, want io.ErrUnexpectedEOF", i, err)
+			}
+		}
+	})
+
+	t.Run("readCappedFetchLiteral handles truncated under-cap and oversized drain without race", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			capSize int64
+			payload string
+		}{
+			{
+				name:    "under_cap_truncated",
+				capSize: 1024,
+				payload: "* 1 FETCH (UID 20 BODY[1] {600}\r\n" + strings.Repeat("x", 350),
+			},
+			{
+				name:    "oversized_drain_truncated",
+				capSize: 100,
+				payload: "* 1 FETCH (UID 20 BODY[1] {600}\r\n" + strings.Repeat("x", 350),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				addr := startDropServer(t, tc.payload)
+				for i := 0; i < 15; i++ {
+					raw, err := net.Dial("tcp", addr)
+					if err != nil {
+						t.Fatalf("dial %d: %v", i, err)
+					}
+					_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+					wire := newIMAPWire(raw, nil, "")
+					client := imapclient.New(wire, nil)
+					if err := client.WaitGreeting(); err != nil {
+						_ = client.Close()
+						t.Fatalf("greeting %d: %v", i, err)
+					}
+					cmd := client.Fetch(allUIDSet(), &imap.FetchOptions{
+						UID:         true,
+						BodySection: []*imap.FetchItemBodySection{{Part: []int{1}, Peek: true}},
+					})
+					msg := cmd.Next()
+					if msg == nil {
+						_ = client.Close()
+						t.Fatalf("iter %d: expected message", i)
+					}
+					var gotErr error
+					for {
+						item := msg.Next()
+						if item == nil {
+							break
+						}
+						if body, ok := item.(imapclient.FetchItemDataBodySection); ok {
+							_, _, gotErr = readCappedFetchLiteral(body.Literal, tc.capSize)
+							if gotErr != nil {
+								_ = client.Close()
+								break
+							}
+						}
+					}
+					_ = client.Close()
+					if !errors.Is(gotErr, io.ErrUnexpectedEOF) {
+						t.Fatalf("iter %d: readCappedFetchLiteral err = %v, want io.ErrUnexpectedEOF", i, gotErr)
+					}
+				}
+			})
+		}
+	})
 }

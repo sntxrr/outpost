@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"slices"
 	"strings"
@@ -803,14 +802,12 @@ func (s *Service) fetchMessageBatch(
 				m.bodyStruct = data.BodyStructure
 			case imapclient.FetchItemDataBodySection:
 				if data.Literal != nil {
-					b, err := io.ReadAll(io.LimitReader(data.Literal, maxMIMEPartBytes+1))
+					b, oversized, err := readCappedFetchLiteral(data.Literal, maxMIMEPartBytes)
 					if err != nil {
-						_ = fetchCmd.Close()
+						_ = client.Close()
 						return nil, fmt.Errorf("read fetched message header uid %d: %w", m.uid, err)
 					}
-					// Drain anything past the cap so the IMAP stream stays framed.
-					_, _ = io.Copy(io.Discard, data.Literal)
-					if len(b) <= maxMIMEPartBytes {
+					if !oversized {
 						m.header = b
 					}
 				}
