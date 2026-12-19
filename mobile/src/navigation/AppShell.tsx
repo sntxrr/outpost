@@ -17,6 +17,9 @@ export interface ShellContextValue {
   readonly activeRoute: ShellRouteId;
   readonly workbenchOpen: boolean;
   readonly canShowWorkbench: boolean;
+  /** Increments whenever the user taps the currently active route again (pop-to-root signal). */
+  readonly reselectCount: number;
+  readonly reselectRoute: ShellRouteId | null;
   readonly setWorkbenchOpen: (open: boolean) => void;
   readonly toggleWorkbench: () => void;
   readonly navigateTo: (route: ShellRouteId) => void;
@@ -43,6 +46,11 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
 
   const [workbenchRequested, setWorkbenchRequested] = useState(false);
   const [longPressedItem, setLongPressedItem] = useState<LongPressNavItem | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [reselectState, setReselectState] = useState<{
+    readonly count: number;
+    readonly route: ShellRouteId | null;
+  }>({ count: 0, route: null });
 
   const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
 
@@ -53,9 +61,13 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
   const handleNavigate = useCallback(
     (route: ShellRouteId) => {
       setLongPressedItem(null);
+      setIsScrubbing(false);
+      if (route === activeRoute) {
+        setReselectState((prev) => ({ count: prev.count + 1, route }));
+      }
       onNavigate(route);
     },
-    [onNavigate],
+    [activeRoute, onNavigate],
   );
 
   const handleSelectApp = useCallback(
@@ -69,13 +81,26 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
     handleNavigate('settings');
   }, [handleNavigate]);
 
+  const handleScrubPreview = useCallback(
+    (item: LongPressNavItem | null, options?: { readonly scrubbing: boolean }) => {
+      setLongPressedItem(item);
+      setIsScrubbing(Boolean(item && options?.scrubbing));
+      if (item) {
+        void Haptics.selectionAsync().catch(() => undefined);
+      }
+    },
+    [],
+  );
+
   const handleLongPressItem = useCallback((item: LongPressNavItem) => {
     setLongPressedItem(item);
+    setIsScrubbing(false);
     void Haptics.selectionAsync().catch(() => undefined);
   }, []);
 
   const dismissLongPress = useCallback(() => {
     setLongPressedItem(null);
+    setIsScrubbing(false);
   }, []);
 
   const contextValue = useMemo<ShellContextValue>(
@@ -83,11 +108,21 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
       activeRoute,
       workbenchOpen,
       canShowWorkbench: layout.canShowWorkbench,
+      reselectCount: reselectState.count,
+      reselectRoute: reselectState.route,
       setWorkbenchOpen: setWorkbenchRequested,
       toggleWorkbench,
       navigateTo: handleNavigate,
     }),
-    [activeRoute, workbenchOpen, layout.canShowWorkbench, toggleWorkbench, handleNavigate],
+    [
+      activeRoute,
+      workbenchOpen,
+      layout.canShowWorkbench,
+      reselectState.count,
+      reselectState.route,
+      toggleWorkbench,
+      handleNavigate,
+    ],
   );
 
   const isSidewaysPhone = layout.navigationMode === 'sideways-strip';
@@ -137,6 +172,7 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
               onSelectSettings={handleSelectSettings}
               onToggleWorkbench={toggleWorkbench}
               onLongPressItem={handleLongPressItem}
+              onScrubPreview={handleScrubPreview}
             />
             {contentColumn}
           </View>
@@ -146,7 +182,7 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
               activeRoute={activeRoute}
               isCompactLandscape={layout.isCompactLandscape}
               onSelectApp={handleSelectApp}
-              onLongPressItem={handleLongPressItem}
+              onScrubPreview={handleScrubPreview}
             />
             {contentColumn}
           </View>
@@ -157,7 +193,7 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
               activeRoute={activeRoute}
               isNarrowPhone={layout.isNarrowPhone}
               onSelectApp={handleSelectApp}
-              onLongPressItem={handleLongPressItem}
+              onScrubPreview={handleScrubPreview}
             />
           </View>
         )}
@@ -165,6 +201,7 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
         <NavLabelOverlay
           item={longPressedItem}
           navigationMode={layout.navigationMode}
+          isScrubbing={isScrubbing}
           onDismiss={dismissLongPress}
         />
       </View>
@@ -178,6 +215,11 @@ export function useShell(): ShellContextValue {
     throw new Error('useShell must be used within an AppShell');
   }
   return ctx;
+}
+
+/** Optional variant for screens that may also be rendered standalone in tests. */
+export function useOptionalShell(): ShellContextValue | null {
+  return useContext(ShellContext);
 }
 
 const styles = StyleSheet.create({

@@ -3,16 +3,21 @@ import {
   Bold,
   ChevronDown,
   Code,
+  Ellipsis,
+  FileCode2,
   Heading2,
   Italic,
   Link2,
   List,
+  ListOrdered,
   ListTodo,
+  Minus,
   Quote,
+  Strikethrough,
   type LucideIcon,
 } from 'lucide-react-native';
-import React from 'react';
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import React, { useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import {
   KeyboardStickyView,
   useKeyboardState,
@@ -86,6 +91,33 @@ export const FORMATTING_CONTROLS: readonly FormattingControlDefinition[] = [
   },
 ] as const;
 
+export const MORE_FORMATTING_CONTROLS: readonly FormattingControlDefinition[] = [
+  {
+    action: 'numberedList',
+    label: 'Numbered',
+    hint: 'Toggles a numbered list prefix on selected lines',
+    icon: ListOrdered,
+  },
+  {
+    action: 'strikethrough',
+    label: 'Strike',
+    hint: 'Wraps selected text in strikethrough Markdown markers',
+    icon: Strikethrough,
+  },
+  {
+    action: 'codeBlock',
+    label: 'Code block',
+    hint: 'Wraps selected text in a fenced code block',
+    icon: FileCode2,
+  },
+  {
+    action: 'divider',
+    label: 'Divider',
+    hint: 'Inserts a Markdown horizontal rule',
+    icon: Minus,
+  },
+] as const;
+
 export const FORMATTING_BAR_HEIGHT = 44;
 export const FORMATTING_BAR_COMPACT_HEIGHT = 40;
 
@@ -112,7 +144,8 @@ export function FormattingBar({
   const insets = useSafeAreaInsets();
   const keyboardVisible = useKeyboardState((state) => state.isVisible);
   const { theme } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics } = theme;
+  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  const [moreOpen, setMoreOpen] = useState(false);
 
   const isCompact = layout.isCompactLandscape;
   const barHeight = isCompact
@@ -134,9 +167,12 @@ export function FormattingBar({
       ? 0
       : insets.bottom;
 
-  const handleFormatPress = (action: MarkdownFormatAction) => {
+  const handleFormatPress = (action: MarkdownFormatAction, closeMore = false) => {
     void Haptics.selectionAsync().catch(() => undefined);
     onApplyFormat(action);
+    if (closeMore) {
+      setMoreOpen(false);
+    }
   };
 
   return (
@@ -145,6 +181,58 @@ export function FormattingBar({
       offset={{ closed: 0, opened: openedOffset }}
       style={styles.stickyHost}
     >
+      {moreOpen ? (
+        <View
+          testID="notes-formatting-more-menu"
+          accessibilityRole="menu"
+          accessibilityLabel="More Markdown formatting controls"
+          style={[
+            styles.moreTray,
+            {
+              backgroundColor: colors.bgElevated,
+              borderTopColor: colors.borderHairline,
+            },
+          ]}
+        >
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="always"
+            contentContainerStyle={[
+              styles.actionsTrack,
+              { paddingHorizontal: spacing.sm, gap: spacing.xs },
+            ]}
+          >
+            {MORE_FORMATTING_CONTROLS.map((control) => {
+              const Icon = control.icon;
+              return (
+                <Pressable
+                  key={control.action}
+                  testID={`format-btn-${control.action}`}
+                  onPress={() => handleFormatPress(control.action, true)}
+                  accessibilityRole="button"
+                  accessibilityLabel={control.label}
+                  accessibilityHint={control.hint}
+                  style={({ pressed }) => [
+                    styles.moreChip,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.borderHairline,
+                      backgroundColor: pressed ? colors.selectionBg : colors.bgSubtle,
+                    },
+                  ]}
+                >
+                  <Icon size={15} color={colors.textPrimary} strokeWidth={1.9} />
+                  <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                    {control.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+
       <View
         testID={testID}
         accessibilityRole="toolbar"
@@ -208,7 +296,31 @@ export function FormattingBar({
 
           <HairlineDivider orientation="vertical" style={styles.dismissDivider} />
 
-          <View style={[styles.dismissSlot, { paddingHorizontal: spacing.xs }]}>
+          <View style={[styles.pinnedRightSlot, { paddingHorizontal: spacing.xs }]}>
+            <Pressable
+              testID="format-btn-more"
+              onPress={() => setMoreOpen((prev) => !prev)}
+              accessibilityRole="button"
+              accessibilityLabel="More formatting tools"
+              accessibilityState={{ expanded: moreOpen }}
+              style={({ pressed }) => [
+                styles.actionButton,
+                {
+                  minWidth: buttonSize + 2,
+                  minHeight: buttonSize,
+                  borderRadius: radii.sm,
+                  backgroundColor:
+                    moreOpen || pressed ? colors.selectionBg : 'transparent',
+                },
+              ]}
+            >
+              <Ellipsis
+                size={iconSize}
+                color={moreOpen ? colors.accentText : colors.textPrimary}
+                strokeWidth={1.9}
+              />
+            </Pressable>
+
             <Pressable
               testID="format-btn-dismiss-keyboard"
               onPress={onDismissKeyboard}
@@ -218,7 +330,7 @@ export function FormattingBar({
               style={({ pressed }) => [
                 styles.actionButton,
                 {
-                  minWidth: buttonSize + 4,
+                  minWidth: buttonSize + 2,
                   minHeight: buttonSize,
                   borderRadius: radii.sm,
                   backgroundColor: pressed ? colors.bgHover : 'transparent',
@@ -249,6 +361,18 @@ const styles = StyleSheet.create({
   bar: {
     borderTopWidth: 1,
   },
+  moreTray: {
+    borderTopWidth: 1,
+    paddingVertical: 4,
+  },
+  moreChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderWidth: 1,
+  },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -266,8 +390,9 @@ const styles = StyleSheet.create({
   dismissDivider: {
     marginVertical: 8,
   },
-  dismissSlot: {
+  pinnedRightSlot: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 2,
   },
 });

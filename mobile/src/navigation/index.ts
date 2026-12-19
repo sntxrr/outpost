@@ -8,7 +8,13 @@ export {
   type ShellRouteDefinition,
   type ShellRouteId,
 } from './apps';
-export { AppShell, useShell, type AppShellProps, type ShellContextValue } from './AppShell';
+export {
+  AppShell,
+  useOptionalShell,
+  useShell,
+  type AppShellProps,
+  type ShellContextValue,
+} from './AppShell';
 export { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
 export {
   NavLabelOverlay,

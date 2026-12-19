@@ -51,17 +51,19 @@ describe('TasksScreen prototype', () => {
     const checkbox = screen.getByTestId(`task-checkbox-${firstTask.id}`);
     expect(checkbox.props.accessibilityState).toEqual({ checked: false });
 
-    // Complete task -> checkbox becomes checked.
+    // Complete task -> checkbox becomes checked and Undo toast appears.
     await fireEvent.press(checkbox);
     expect(
       screen.getByTestId(`task-checkbox-${firstTask.id}`).props.accessibilityState,
     ).toEqual({ checked: true });
+    expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
 
-    // Uncheck -> restores to non-done state.
-    await fireEvent.press(screen.getByTestId(`task-checkbox-${firstTask.id}`));
+    // Tap Undo -> restores to non-done state and dismisses toast.
+    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
     expect(
       screen.getByTestId(`task-checkbox-${firstTask.id}`).props.accessibilityState,
     ).toEqual({ checked: false });
+    expect(screen.queryByTestId('tasks-undo-banner')).toBeNull();
 
     // Tap task row -> opens single-pane detail view and toggles remaining subtask (2/3 -> 3/3).
     await fireEvent.press(screen.getByTestId(`task-list-row-${firstTask.id}`));
@@ -156,65 +158,35 @@ describe('TasksScreen prototype', () => {
     expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
   });
 
-  it('renders distinct Board treatments across Inset & Cards, Inset & Flat, and Flat Architectural', async () => {
+  it('renders unified Flat Architectural Board treatment on tablets regardless of saved desktop Surface style', async () => {
     const firstTaskId = syntheticTasks[0]!.id;
 
-    // Inset & Cards: rounded column cards + 8pt elevated cards
-    const insetView = await renderTasks(
-      { width: 1024, height: 768 },
-      { paletteId: 'graphite', mode: 'light', surface: 'inset' },
-    );
-    await fireEvent.press(screen.getByTestId('tasks-switch-board'));
-    const insetColStyle = StyleSheet.flatten(
-      screen.getByTestId('tasks-board-column-todo').props.style,
-    );
-    const insetCardStyle = StyleSheet.flatten(
-      screen.getByTestId(`tasks-board-card-${firstTaskId}`).props.style,
-    );
-    expect(insetColStyle.borderRadius).toBe(10);
-    expect(insetCardStyle.borderRadius).toBe(8);
-    expect(insetCardStyle.shadowOpacity).toBeGreaterThan(0);
-    await insetView.unmount();
-
-    // Inset & Flat (hybrid): elevated WorkSurface sheet + flush hairline columns + flat bordered 8pt cards
-    const hybridView = await renderTasks(
-      { width: 1024, height: 768 },
-      { paletteId: 'catppuccin', mode: 'dark', surface: 'hybrid' },
-    );
-    await fireEvent.press(screen.getByTestId('tasks-switch-board'));
-    const hybridSurfaceStyle = StyleSheet.flatten(
-      screen.getByTestId('tasks-board-surface').props.style,
-    );
-    const hybridColStyle = StyleSheet.flatten(
-      screen.getByTestId('tasks-board-column-todo').props.style,
-    );
-    const hybridCardStyle = StyleSheet.flatten(
-      screen.getByTestId(`tasks-board-card-${firstTaskId}`).props.style,
-    );
-    expect(hybridSurfaceStyle.margin).toBe(12);
-    expect(hybridSurfaceStyle.borderRadius).toBe(10);
-    expect(hybridColStyle.borderRadius).toBe(0);
-    expect(hybridColStyle.borderRightWidth).toBe(1);
-    expect(hybridCardStyle.borderRadius).toBe(8);
-    expect(hybridCardStyle.shadowOpacity).toBeUndefined();
-    await hybridView.unmount();
-
-    // Flat Architectural: full-bleed WorkSurface + hairline columns + tight 4pt card corners
-    const flatView = await renderTasks(
-      { width: 1024, height: 768 },
-      { paletteId: 'nordic', mode: 'dark', surface: 'flat' },
-    );
-    await fireEvent.press(screen.getByTestId('tasks-switch-board'));
-    const flatSurfaceStyle = StyleSheet.flatten(
-      screen.getByTestId('tasks-board-surface').props.style,
-    );
-    const flatCardStyle = StyleSheet.flatten(
-      screen.getByTestId(`tasks-board-card-${firstTaskId}`).props.style,
-    );
-    expect(flatSurfaceStyle.margin).toBe(0);
-    expect(flatSurfaceStyle.borderRadius).toBe(0);
-    expect(flatCardStyle.borderRadius).toBe(4);
-    expect(flatCardStyle.shadowOpacity).toBeUndefined();
-    await flatView.unmount();
+    for (const [paletteId, mode, surface] of [
+      ['graphite', 'light', 'inset'],
+      ['catppuccin', 'dark', 'hybrid'],
+      ['nordic', 'dark', 'flat'],
+    ] as const) {
+      const view = await renderTasks(
+        { width: 1024, height: 768 },
+        { paletteId, mode, surface },
+      );
+      await fireEvent.press(screen.getByTestId('tasks-switch-board'));
+      const surfaceStyle = StyleSheet.flatten(
+        screen.getByTestId('tasks-board-surface').props.style,
+      );
+      const colStyle = StyleSheet.flatten(
+        screen.getByTestId('tasks-board-column-todo').props.style,
+      );
+      const cardStyle = StyleSheet.flatten(
+        screen.getByTestId(`tasks-board-card-${firstTaskId}`).props.style,
+      );
+      expect(surfaceStyle.margin).toBe(0);
+      expect(surfaceStyle.borderRadius).toBe(0);
+      expect(colStyle.borderRadius).toBe(0);
+      expect(colStyle.borderRightWidth).toBe(1);
+      expect(cardStyle.borderRadius).toBe(4);
+      expect(cardStyle.shadowOpacity).toBeUndefined();
+      await view.unmount();
+    }
   });
 });

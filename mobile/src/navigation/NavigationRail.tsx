@@ -7,6 +7,7 @@ import { useTheme } from '../theme';
 import { OUTPOST_APPS, SETTINGS_ROUTE, type AppId, type ShellRouteId } from './apps';
 import type { LongPressNavItem } from './NavLabelOverlay';
 import { OutpostMark } from './OutpostMark';
+import { useNavScrub } from './useNavScrub';
 
 export interface NavigationRailProps {
   readonly activeRoute: ShellRouteId;
@@ -16,12 +17,16 @@ export interface NavigationRailProps {
   readonly onSelectSettings: () => void;
   readonly onToggleWorkbench: () => void;
   readonly onLongPressItem: (item: LongPressNavItem) => void;
+  readonly onScrubPreview: (
+    item: LongPressNavItem | null,
+    options?: { readonly scrubbing: boolean },
+  ) => void;
 }
 
 /**
  * Tablet presentation of Outpost's unified six-App navigator (from 600pt width).
- * Anchors Outpost's fire-lookout tower mark at top, the 6 Apps in the primary column,
- * and Workbench (from 768pt) + Settings in the footer.
+ * Anchors Outpost's fire-lookout tower mark at top, the 6 Apps in the primary column
+ * (with hold-and-scrub switching), and Workbench (from 768pt) + Settings in the footer.
  */
 export function NavigationRail({
   activeRoute,
@@ -31,6 +36,7 @@ export function NavigationRail({
   onSelectSettings,
   onToggleWorkbench,
   onLongPressItem,
+  onScrubPreview,
 }: NavigationRailProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
@@ -38,6 +44,22 @@ export function NavigationRail({
   const SettingsIcon = SETTINGS_ROUTE.icon;
   const settingsSelected = activeRoute === 'settings';
   const WorkbenchIcon = workbenchOpen ? PanelRightClose : PanelRight;
+
+  const {
+    setContainerNode,
+    hoveredAppId,
+    panHandlers,
+    handleContainerLayout,
+    handleItemPressIn,
+    handleItemLongPress,
+    handleItemPressOut,
+  } = useNavScrub({
+    apps: OUTPOST_APPS,
+    axis: 'vertical',
+    allowImmediateSlide: false,
+    onSelectApp,
+    onScrubPreview,
+  });
 
   return (
     <View
@@ -64,60 +86,74 @@ export function NavigationRail({
         contentContainerStyle={styles.appList}
         showsVerticalScrollIndicator={false}
       >
-        {OUTPOST_APPS.map((app) => {
-          const selected = activeRoute === app.id;
-          const Icon = app.icon;
-          const tint = selected ? colors.accentText : colors.textSecondary;
+        <View
+          ref={setContainerNode}
+          onLayout={handleContainerLayout}
+          style={styles.appList}
+          {...panHandlers}
+        >
+          {OUTPOST_APPS.map((app) => {
+            const selected = activeRoute === app.id;
+            const hovered = hoveredAppId === app.id;
+            const highlighted = hovered || (hoveredAppId === null && selected);
+            const Icon = app.icon;
+            const tint = highlighted ? colors.accentText : colors.textSecondary;
 
-          return (
-            <Pressable
-              key={app.id}
-              testID={`nav-rail-${app.id}`}
-              onPress={() => onSelectApp(app.id)}
-              onLongPress={() => onLongPressItem({ label: app.label, icon: app.icon })}
-              accessibilityRole="tab"
-              accessibilityLabel={app.label}
-              accessibilityHint={`Opens ${app.label}. Long press to preview label.`}
-              accessibilityState={{ selected }}
-              style={({ pressed }) => [
-                styles.railItem,
-                {
-                  borderRadius: radii.md,
-                  backgroundColor: selected
-                    ? colors.selectionBg
-                    : pressed
-                      ? colors.bgHover
-                      : 'transparent',
-                },
-              ]}
-            >
-              {selected ? (
-                <View
-                  pointerEvents="none"
-                  style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
-                />
-              ) : null}
-              <Icon size={20} color={tint} strokeWidth={selected ? 2.15 : 1.75} />
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="clip"
-                adjustsFontSizeToFit
-                minimumFontScale={0.85}
-                style={[
-                  styles.label,
+            return (
+              <Pressable
+                key={app.id}
+                testID={`nav-rail-${app.id}`}
+                delayLongPress={240}
+                onPressIn={handleItemPressIn}
+                onPress={() => onSelectApp(app.id)}
+                onLongPress={() => handleItemLongPress(app)}
+                onPressOut={handleItemPressOut}
+                accessibilityRole="tab"
+                accessibilityLabel={app.label}
+                accessibilityHint={`Opens ${app.label}. Hold and scrub up or down to switch Apps.`}
+                accessibilityState={{ selected }}
+                style={({ pressed }) => [
+                  styles.railItem,
                   {
-                    color: tint,
-                    fontFamily: selected
-                      ? fontFamilies.sans.semibold
-                      : fontFamilies.sans.medium,
+                    borderRadius: radii.md,
+                    backgroundColor: hovered
+                      ? colors.accentSoft
+                      : selected
+                        ? colors.selectionBg
+                        : pressed
+                          ? colors.bgHover
+                          : 'transparent',
                   },
                 ]}
               >
-                {app.label}
-              </Text>
-            </Pressable>
-          );
-        })}
+                {highlighted ? (
+                  <View
+                    pointerEvents="none"
+                    style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
+                  />
+                ) : null}
+                <Icon size={20} color={tint} strokeWidth={highlighted ? 2.15 : 1.75} />
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.85}
+                  style={[
+                    styles.label,
+                    {
+                      color: tint,
+                      fontFamily: highlighted
+                        ? fontFamilies.sans.semibold
+                        : fontFamilies.sans.medium,
+                    },
+                  ]}
+                >
+                  {app.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
       </ScrollView>
 
       <View style={[styles.footer, { borderTopColor: colors.borderHairline }]}>

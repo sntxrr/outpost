@@ -5,33 +5,56 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme';
 import { OUTPOST_APPS, type AppId, type ShellRouteId } from './apps';
 import type { LongPressNavItem } from './NavLabelOverlay';
+import { useNavScrub } from './useNavScrub';
 
 export interface BottomTabBarProps {
   readonly activeRoute: ShellRouteId;
   readonly isNarrowPhone: boolean;
   readonly onSelectApp: (appId: AppId) => void;
-  readonly onLongPressItem: (item: LongPressNavItem) => void;
+  readonly onScrubPreview: (
+    item: LongPressNavItem | null,
+    options?: { readonly scrubbing: boolean },
+  ) => void;
 }
 
 /**
  * Upright phone presentation of Outpost's unified six-App navigator.
  * Engineered so all 6 Apps fit and remain comfortably tappable (>= 48pt height)
- * down to 320–375pt screen width.
+ * down to 320–375pt screen width, with scrub-to-switch across tabs.
  */
 export function BottomTabBar({
   activeRoute,
   isNarrowPhone,
   onSelectApp,
-  onLongPressItem,
+  onScrubPreview,
 }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { colors, spacing, radii, fontFamilies } = theme;
 
+  const {
+    setContainerNode,
+    hoveredAppId,
+    panHandlers,
+    handleContainerLayout,
+    handleItemPressIn,
+    handleItemLongPress,
+    handleItemPressOut,
+  } = useNavScrub({
+    apps: OUTPOST_APPS,
+    axis: 'horizontal',
+    allowImmediateSlide: true,
+    onSelectApp,
+    onScrubPreview,
+  });
+
   return (
     <View
+      ref={setContainerNode}
       testID="shell-bottom-tab-bar"
       accessibilityRole="tablist"
+      onLayout={handleContainerLayout}
+      {...panHandlers}
       style={[
         styles.bar,
         {
@@ -44,32 +67,39 @@ export function BottomTabBar({
     >
       {OUTPOST_APPS.map((app) => {
         const selected = activeRoute === app.id;
+        const hovered = hoveredAppId === app.id;
+        const highlighted = hovered || (hoveredAppId === null && selected);
         const Icon = app.icon;
-        const tint = selected ? colors.accentText : colors.textSecondary;
+        const tint = highlighted ? colors.accentText : colors.textSecondary;
 
         return (
           <Pressable
             key={app.id}
             testID={`nav-tab-${app.id}`}
+            delayLongPress={240}
+            onPressIn={handleItemPressIn}
             onPress={() => onSelectApp(app.id)}
-            onLongPress={() => onLongPressItem({ label: app.label, icon: app.icon })}
+            onLongPress={() => handleItemLongPress(app)}
+            onPressOut={handleItemPressOut}
             accessibilityRole="tab"
             accessibilityLabel={app.label}
-            accessibilityHint={`Opens ${app.label}. Long press to preview label.`}
+            accessibilityHint={`Opens ${app.label}. Hold and scrub left or right to switch Apps.`}
             accessibilityState={{ selected }}
             style={({ pressed }) => [
               styles.tabItem,
               {
                 borderRadius: radii.sm,
-                backgroundColor: selected
-                  ? colors.selectionBg
-                  : pressed
-                    ? colors.bgHover
-                    : 'transparent',
+                backgroundColor: hovered
+                  ? colors.accentSoft
+                  : selected
+                    ? colors.selectionBg
+                    : pressed
+                      ? colors.bgHover
+                      : 'transparent',
               },
             ]}
           >
-            {selected ? (
+            {highlighted ? (
               <View
                 pointerEvents="none"
                 style={[styles.activeTopIndicator, { backgroundColor: colors.accentText }]}
@@ -78,7 +108,7 @@ export function BottomTabBar({
             <Icon
               size={isNarrowPhone ? 19 : 20}
               color={tint}
-              strokeWidth={selected ? 2.15 : 1.75}
+              strokeWidth={highlighted ? 2.15 : 1.75}
             />
             <Text
               numberOfLines={1}
@@ -90,7 +120,7 @@ export function BottomTabBar({
                 styles.label,
                 {
                   color: tint,
-                  fontFamily: selected
+                  fontFamily: highlighted
                     ? fontFamilies.sans.semibold
                     : fontFamilies.sans.medium,
                   fontSize: isNarrowPhone ? 9.5 : 10.5,

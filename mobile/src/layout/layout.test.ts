@@ -14,7 +14,7 @@ interface LayoutTableCase {
     readonly isTablet: boolean;
     readonly presentation: LayoutPresentation;
     readonly navigationMode: NavigationMode;
-    readonly effectiveSurface: 'phone' | null;
+    readonly effectiveSurface: 'phone' | 'flat';
     readonly paneCount: 1 | 2;
     readonly canShowWorkbench: boolean;
     readonly canShowTasksBoard: boolean;
@@ -96,7 +96,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-one-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 1,
       canShowWorkbench: false,
       canShowTasksBoard: false,
@@ -112,7 +112,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-one-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 1,
       canShowWorkbench: false,
       canShowTasksBoard: false,
@@ -128,7 +128,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-one-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 1,
       canShowWorkbench: true,
       canShowTasksBoard: true,
@@ -144,7 +144,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-one-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 1,
       canShowWorkbench: true,
       canShowTasksBoard: true,
@@ -160,7 +160,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-two-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 2,
       canShowWorkbench: true,
       canShowTasksBoard: true,
@@ -176,7 +176,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-two-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 2,
       canShowWorkbench: true,
       canShowTasksBoard: true,
@@ -240,7 +240,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'phone-upright',
       navigationMode: 'bottom-tabs',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 1,
       canShowWorkbench: false,
       canShowTasksBoard: false,
@@ -256,7 +256,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'phone-upright',
       navigationMode: 'bottom-tabs',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 1,
       canShowWorkbench: false,
       canShowTasksBoard: false,
@@ -272,7 +272,7 @@ const LAYOUT_CASES: readonly LayoutTableCase[] = [
       isTablet: true,
       presentation: 'rail-two-pane',
       navigationMode: 'rail',
-      effectiveSurface: null,
+      effectiveSurface: 'flat',
       paneCount: 2,
       canShowWorkbench: true,
       canShowTasksBoard: true,
@@ -299,10 +299,10 @@ describe('computeLayout', () => {
     expect(resolveEffectiveSurface(phone, 'flat')).toBe('phone');
   });
 
-  it('honors saved Surface style on tablets', () => {
+  it('always resolves Flat Architectural on tablets regardless of saved Surface style', () => {
     const tablet = computeLayout({ windowWidth: 800, windowHeight: 1024, shortSide: 800 });
-    expect(resolveEffectiveSurface(tablet, 'inset')).toBe('inset');
-    expect(resolveEffectiveSurface(tablet, 'hybrid')).toBe('hybrid');
+    expect(resolveEffectiveSurface(tablet, 'inset')).toBe('flat');
+    expect(resolveEffectiveSurface(tablet, 'hybrid')).toBe('flat');
     expect(resolveEffectiveSurface(tablet, 'flat')).toBe('flat');
   });
 });

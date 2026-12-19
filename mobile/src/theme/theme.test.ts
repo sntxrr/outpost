@@ -51,38 +51,23 @@ describe('mobile theme token resolution', () => {
     }
   });
 
-  it('preserves distinct Surface style metrics on tablets', () => {
-    const inset = resolveTheme({
-      paletteId: 'cobalt',
-      mode: 'dark',
-      systemColorScheme: 'dark',
-      surface: 'inset',
-      isPhone: false,
-    });
-    const hybrid = resolveTheme({
-      paletteId: 'cobalt',
-      mode: 'dark',
-      systemColorScheme: 'dark',
-      surface: 'hybrid',
-      isPhone: false,
-    });
-    const flat = resolveTheme({
-      paletteId: 'cobalt',
-      mode: 'dark',
-      systemColorScheme: 'dark',
-      surface: 'flat',
-      isPhone: false,
-    });
+  it('unifies all tablets on Flat Architectural while preserving saved desktop Surface style', () => {
+    for (const saved of ['inset', 'hybrid', 'flat'] as const) {
+      const tabletTheme = resolveTheme({
+        paletteId: 'cobalt',
+        mode: 'dark',
+        systemColorScheme: 'dark',
+        surface: saved,
+        isPhone: false,
+      });
 
-    expect(inset.surfaceMetrics.itemUsesCard).toBe(true);
-    expect(inset.surfaceMetrics.workSurfaceUsesShadow).toBe(true);
-
-    expect(hybrid.surfaceMetrics.itemUsesCard).toBe(false);
-    expect(hybrid.surfaceMetrics.workSurfaceUsesShadow).toBe(true);
-    expect(hybrid.surfaceMetrics.usesHairlineDividers).toBe(true);
-
-    expect(flat.surfaceMetrics.workSurfaceMargin).toBe(0);
-    expect(flat.surfaceMetrics.workSurfaceUsesShadow).toBe(false);
-    expect(flat.surfaceMetrics.usesHairlineDividers).toBe(true);
+      expect(tabletTheme.savedSurface).toBe(saved);
+      expect(tabletTheme.effectiveSurface).toBe('flat');
+      expect(tabletTheme.surfaceMetrics.itemUsesCard).toBe(false);
+      expect(tabletTheme.surfaceMetrics.workSurfaceMargin).toBe(0);
+      expect(tabletTheme.surfaceMetrics.workSurfaceRadius).toBe(0);
+      expect(tabletTheme.surfaceMetrics.workSurfaceUsesShadow).toBe(false);
+      expect(tabletTheme.surfaceMetrics.usesHairlineDividers).toBe(true);
+    }
   });
 });

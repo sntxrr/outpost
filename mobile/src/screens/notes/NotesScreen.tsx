@@ -1,6 +1,7 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
+import { useOptionalShell } from '@/navigation';
 import { TwoPaneLayout } from '@/surfaces';
 import {
   syntheticNoteFolders,
@@ -19,6 +20,7 @@ import { ALL_FOLDERS_ID, NotesListPane } from './NotesListPane';
  * keyboard-attached Markdown formatting bar proof.
  */
 export function NotesScreen() {
+  const shell = useOptionalShell();
   const { theme } = useTheme();
   const { colors, spacing, typography } = theme;
 
@@ -31,6 +33,18 @@ export function NotesScreen() {
   );
   const [detailOpen, setDetailOpen] = useState(false);
   const draftCounterRef = useRef(1);
+
+  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
+  useEffect(() => {
+    if (
+      shell &&
+      shell.reselectRoute === 'notes' &&
+      shell.reselectCount !== lastReselectRef.current
+    ) {
+      lastReselectRef.current = shell.reselectCount;
+      setDetailOpen(false);
+    }
+  }, [shell]);
 
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};

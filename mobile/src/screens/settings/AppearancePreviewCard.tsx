@@ -2,22 +2,14 @@ import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { SurfaceCard } from '@/surfaces';
-import { SURFACE_STYLE_OPTIONS, useTheme } from '@/theme';
-
-function surfaceLabel(id: string): string {
-  if (id === 'phone') {
-    return 'Single Phone Look';
-  }
-  return SURFACE_STYLE_OPTIONS.find((opt) => opt.id === id)?.label ?? id;
-}
+import { useTheme } from '@/theme';
 
 /**
- * Live summary card showing the currently active Mode, Palette, and Surface
- * tokens so every change on Settings -> Appearance gives immediate confirmation.
+ * Live summary card showing the currently active Mode and Palette tokens
+ * so every change on Settings -> Appearance gives immediate confirmation.
  */
 export function AppearancePreviewCard() {
-  const { theme, mode, colorScheme, surface, effectiveSurface, isPhone } =
-    useTheme();
+  const { theme, mode, colorScheme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
   const modeLabel =
@@ -52,20 +44,6 @@ export function AppearancePreviewCard() {
               style={[typography.bodySemibold, { color: colors.textPrimary }]}
             >
               {modeLabel}
-            </Text>
-          </View>
-
-          <View style={styles.summaryCol}>
-            <Text style={[typography.micro, { color: colors.textMuted }]}>
-              SURFACE
-            </Text>
-            <Text
-              testID="appearance-summary-surface"
-              style={[typography.bodySemibold, { color: colors.textPrimary }]}
-            >
-              {isPhone
-                ? `${surfaceLabel(effectiveSurface)} (Tablet: ${surfaceLabel(surface)})`
-                : surfaceLabel(effectiveSurface)}
             </Text>
           </View>
         </View>

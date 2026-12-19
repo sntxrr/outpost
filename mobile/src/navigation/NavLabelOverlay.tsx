@@ -14,18 +14,23 @@ export interface LongPressNavItem {
 export interface NavLabelOverlayProps {
   readonly item: LongPressNavItem | null;
   readonly navigationMode?: NavigationMode;
+  readonly isScrubbing?: boolean;
   readonly onDismiss: () => void;
 }
 
 /**
- * Long-press label reveal for App navigation controls (ADR-0035, spec #1017 US 19):
+ * Long-press & scrub-to-switch label preview for App navigation controls
+ * (ADR-0035, spec #1017 US 19):
  * - On iOS: centered Large Content Viewer HUD card with enlarged icon + label.
  * - On Android and other platforms: tooltip pill anchored near the active navigator
  *   (above the bottom bar or beside the left sideways strip / Navigation Rail).
+ * - While actively scrubbing (`isScrubbing`), uses `pointerEvents="none"` so the
+ *   user's finger glides freely across tabs without the overlay stealing touches.
  */
 export function NavLabelOverlay({
   item,
   navigationMode = 'bottom-tabs',
+  isScrubbing = false,
   onDismiss,
 }: NavLabelOverlayProps) {
   const { theme } = useTheme();
@@ -47,6 +52,7 @@ export function NavLabelOverlay({
   return (
     <Pressable
       testID="nav-long-press-backdrop"
+      pointerEvents={isScrubbing ? 'none' : 'auto'}
       onPress={onDismiss}
       accessibilityRole="button"
       accessibilityLabel={`Dismiss ${item.label} label`}

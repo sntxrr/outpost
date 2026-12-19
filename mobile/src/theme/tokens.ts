@@ -85,8 +85,9 @@ export function resolveColorMode(
 export function resolveTheme(input: ThemeResolutionInput): ResolvedTheme {
   const colorMode = resolveColorMode(input.mode, input.systemColorScheme);
   const tokens = getPaletteTokens(input.paletteId, colorMode);
-  // ADR-0035: Phones always use the single phone look regardless of saved Surface style.
-  const effectiveSurface: EffectiveSurface = input.isPhone ? 'phone' : input.surface;
+  // Mobile unifies on Flat Architectural everywhere (single phone look on phones,
+  // full-bleed Flat Architectural on tablets) while preserving saved desktop Surface preference.
+  const effectiveSurface: EffectiveSurface = input.isPhone ? 'phone' : 'flat';
 
   return {
     paletteId: input.paletteId,

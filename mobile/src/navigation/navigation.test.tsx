@@ -169,10 +169,15 @@ describe('Unified six-App AppShell navigator', () => {
       const drawer = screen.getByTestId('workbench-drawer');
       expect(drawer).toBeTruthy();
       expect(StyleSheet.flatten(drawer.props.style).position).toBe('absolute');
-      expect(screen.getByTestId('workbench-scratchpad-input')).toBeTruthy();
+      expect(screen.getByTestId('workbench-micro-calendar')).toBeTruthy();
+      expect(screen.getByTestId('workbench-tasks-pane')).toBeTruthy();
       expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityState).toEqual({
         expanded: true,
       });
+
+      // Switch to Scratchpad tab inside Workbench.
+      await fireEvent.press(screen.getByTestId('workbench-tab-scratchpad'));
+      expect(screen.getByTestId('workbench-scratchpad-input')).toBeTruthy();
 
       await fireEvent.press(screen.getByTestId('workbench-close-button'));
       expect(screen.queryByTestId('workbench-drawer')).toBeNull();
@@ -203,13 +208,15 @@ describe('Unified six-App AppShell navigator', () => {
       expect(iosOverlay.props.accessibilityRole).toBe('alert');
       expect(screen.getByText('Contacts')).toBeTruthy();
 
-      await fireEvent.press(screen.getByTestId('nav-long-press-backdrop'));
+      // Releasing finger commits scrub target and dismisses HUD cleanly.
+      await fireEvent(screen.getByTestId('nav-strip-contacts'), 'pressOut');
       expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
+      expect(iosRender.onNavigate).toHaveBeenCalledWith('contacts');
       await iosRender.result.unmount();
 
       // Android tooltip pill on upright bottom tab bar
       Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
-      await renderShell(
+      const androidRender = await renderShell(
         { width: 360, height: 780, insets: { top: 24, right: 0, bottom: 16, left: 0 } },
         { activeRoute: 'email' },
       );
@@ -219,8 +226,9 @@ describe('Unified six-App AppShell navigator', () => {
       expect(androidOverlay.props.accessibilityRole).toBe('alert');
       expect(screen.getAllByText('Drive').length).toBeGreaterThanOrEqual(2);
 
-      await fireEvent.press(screen.getByTestId('nav-long-press-backdrop'));
+      await fireEvent(screen.getByTestId('nav-tab-drive'), 'pressOut');
       expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
+      expect(androidRender.onNavigate).toHaveBeenCalledWith('drive');
     } finally {
       Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS });
     }

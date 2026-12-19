@@ -128,20 +128,29 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     await fireEvent.changeText(bodyInput, 'Calm daily driver');
     await fireEvent(bodyInput, 'focus');
 
-    // FormattingBar mounts inside KeyboardStickyView with inset surface margin offset (12pt).
+    // FormattingBar mounts inside KeyboardStickyView with 0pt Flat Architectural margin offset.
     const stickyView = screen.getByTestId('notes-formatting-sticky-view');
-    expect(stickyView.props.offset).toEqual({ closed: 0, opened: 12 });
+    expect(stickyView.props.offset).toEqual({ closed: 0, opened: 0 });
     expect(screen.getByTestId('notes-formatting-bar')).toBeTruthy();
     expect(
       screen.getByTestId('notes-formatting-scroll').props.keyboardShouldPersistTaps,
     ).toBe('always');
 
-    // Verify every formatting control is present and accessible.
+    // Verify every primary formatting control is present and accessible.
     for (const control of FORMATTING_CONTROLS) {
       const btn = screen.getByTestId(`format-btn-${control.action}`);
       expect(btn.props.accessibilityRole).toBe('button');
       expect(btn.props.accessibilityLabel).toBe(control.label);
     }
+
+    // More (...) menu toggles secondary actions like strikethrough and numbered list.
+    expect(screen.queryByTestId('notes-formatting-more-menu')).toBeNull();
+    await fireEvent.press(screen.getByTestId('format-btn-more'));
+    expect(screen.getByTestId('notes-formatting-more-menu')).toBeTruthy();
+    expect(screen.getByTestId('format-btn-strikethrough')).toBeTruthy();
+    expect(screen.getByTestId('format-btn-numberedList')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('format-btn-more'));
+    expect(screen.queryByTestId('notes-formatting-more-menu')).toBeNull();
 
     // Select "daily" (index 5..10) and apply Bold.
     await fireEvent(bodyInput, 'selectionChange', {

@@ -73,7 +73,7 @@ export function ThemeProvider({
   children,
   initialPaletteId = 'graphite',
   initialMode = 'system',
-  initialSurface = 'inset',
+  initialSurface = 'flat',
 }: ThemeProviderProps) {
   const [paletteId, setPaletteId] = useState<PaletteId>(initialPaletteId);
   const [mode, setMode] = useState<ModePreference>(initialMode);
