@@ -1,9 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { fireEvent, render, screen, within } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { AppShell } from '@/navigation';
 import { syntheticMailThreads } from '@/synthetic';
-import { ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
+import { getPaletteTokens, ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
 
 import { EmailScreen } from './EmailScreen';
 
@@ -25,14 +27,22 @@ async function renderEmail(
   } = {},
 ) {
   mockWindow(viewport.width, viewport.height);
+  const initialMetrics = {
+    frame: { x: 0, y: 0, width: viewport.width, height: viewport.height },
+    insets: { top: 0, right: 0, bottom: 0, left: 0 },
+  };
   return render(
-    <ThemeProvider
-      initialPaletteId={options.paletteId ?? 'graphite'}
-      initialMode={options.mode ?? 'light'}
-      initialSurface={options.surface ?? 'inset'}
-    >
-      <EmailScreen />
-    </ThemeProvider>,
+    <SafeAreaProvider initialMetrics={initialMetrics}>
+      <ThemeProvider
+        initialPaletteId={options.paletteId ?? 'graphite'}
+        initialMode={options.mode ?? 'light'}
+        initialSurface={options.surface ?? 'inset'}
+      >
+        <AppShell activeRoute="email" onNavigate={jest.fn()}>
+          <EmailScreen />
+        </AppShell>
+      </ThemeProvider>
+    </SafeAreaProvider>,
   );
 }
 
@@ -41,15 +51,44 @@ describe('EmailScreen prototype', () => {
     jest.restoreAllMocks();
   });
 
-  it('renders synthetic threads on phone, drills into thread conversation, expands earlier messages, and navigates back', async () => {
+  it('renders synthetic threads on phone with ShellHeader mailbox picker, unified quick-filter band, and drill-in detail', async () => {
     await renderEmail({ width: 375, height: 667 });
 
-    // Initial filter counts reflect syntheticMailThreads (9 inbox, 3 unread, 3 starred, 1 draft, 0 archive).
-    expect(screen.getByTestId('email-filter-count-inbox').props.children).toBe(9);
+    // ShellHeader title slot hosts the active mailbox picker (`Inbox 9 ▾`) with >=44pt touch target.
+    const titleSlot = screen.getByTestId('shell-header-title-slot');
+    const mailboxPicker = within(titleSlot).getByTestId('email-mailbox-picker');
+    expect(StyleSheet.flatten(mailboxPicker.props.style).minHeight).toBeGreaterThanOrEqual(44);
+    expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(9);
+    expect(screen.queryByTestId('shell-header-title')).toBeNull();
+
+    // Unified chrome band on phone list view: ShellHeader omits hairline; quick-filter bar sits on bgChrome with tight padding.
+    const lightGraphite = getPaletteTokens('graphite', 'light').colors;
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(0);
+    const filterBarStyle = StyleSheet.flatten(
+      screen.getByTestId('email-filter-bar').props.style,
+    );
+    expect(filterBarStyle.backgroundColor).toBe(lightGraphite.bgChrome);
+    expect(filterBarStyle.borderBottomWidth).toBe(1);
+    expect(filterBarStyle.paddingTop).toBe(2);
+    expect(filterBarStyle.paddingBottom).toBe(6);
+
+    // Quick-filter strip shows Unread, Starred, Drafts (no redundant Inbox/Archive pills).
+    expect(screen.queryByTestId('email-filter-inbox')).toBeNull();
+    expect(screen.queryByTestId('email-filter-archive')).toBeNull();
     expect(screen.getByTestId('email-filter-count-unread').props.children).toBe(3);
     expect(screen.getByTestId('email-filter-count-starred').props.children).toBe(3);
     expect(screen.getByTestId('email-filter-count-drafts').props.children).toBe(1);
-    expect(screen.getByTestId('email-filter-count-archive').props.children).toBe(0);
+
+    // Opening the header mailbox picker exposes all 5 mailboxes with live counts (9, 3, 3, 1, 0).
+    await fireEvent.press(mailboxPicker);
+    expect(screen.getByTestId('email-mailbox-count-inbox').props.children).toBe(9);
+    expect(screen.getByTestId('email-mailbox-count-unread').props.children).toBe(3);
+    expect(screen.getByTestId('email-mailbox-count-starred').props.children).toBe(3);
+    expect(screen.getByTestId('email-mailbox-count-drafts').props.children).toBe(1);
+    expect(screen.getByTestId('email-mailbox-count-archive').props.children).toBe(0);
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker-backdrop'));
 
     const firstThread = syntheticMailThreads[0]!;
     expect(screen.getByTestId(`email-row-${firstThread.id}`)).toBeTruthy();
@@ -61,11 +100,14 @@ describe('EmailScreen prototype', () => {
     expect(screen.getByTestId('email-screen-list-pane')).toBeTruthy();
     expect(screen.queryByTestId('email-screen-detail-pane')).toBeNull();
 
-    // Tap first thread to open its conversation.
+    // Tap first thread to open its conversation -> ShellHeader restores its bottom hairline above Back bar.
     await fireEvent.press(screen.getByTestId(`email-row-${firstThread.id}`));
 
     expect(screen.queryByTestId('email-screen-list-pane')).toBeNull();
     expect(screen.getByTestId('email-screen-detail-pane')).toBeTruthy();
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
     expect(screen.getByTestId('email-thread-subject').props.children).toBe(
       firstThread.subject,
     );
@@ -97,6 +139,10 @@ describe('EmailScreen prototype', () => {
     expect(screen.getByTestId('email-screen-list-pane')).toBeTruthy();
     expect(screen.getByTestId('email-screen-detail-pane')).toBeTruthy();
     expect(screen.queryByLabelText('Back to inbox')).toBeNull();
+    // On 2-pane tablet, ShellHeader keeps its bottom hairline above the split panes.
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(1);
 
     const secondThread = syntheticMailThreads[1]!;
     await fireEvent.press(screen.getByTestId(`email-row-${secondThread.id}`));
@@ -136,24 +182,35 @@ describe('EmailScreen prototype', () => {
     await fireEvent.press(screen.getByTestId(`email-quick-read-${thirdThread.id}`));
     expect(screen.getByTestId('email-filter-count-unread').props.children).toBe(2);
 
-    // Filter to Starred -> shows 4 threads including thirdThread.
+    // Filter to Starred via quick filter chip -> shows 4 threads including thirdThread, updates header picker.
     await fireEvent.press(screen.getByTestId('email-filter-starred'));
     expect(screen.getByTestId(`email-row-${thirdThread.id}`)).toBeTruthy();
+    expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(4);
 
-    // Switch back to Inbox and archive thirdThread via quick action -> shows Undo banner.
-    await fireEvent.press(screen.getByTestId('email-filter-inbox'));
+    // Tapping active Starred quick filter chip toggles cleanly back to Inbox.
+    await fireEvent.press(screen.getByTestId('email-filter-starred'));
+    expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(9);
+
+    // Archive thirdThread via quick action -> shows Undo banner and updates mailbox counts.
     await fireEvent.press(screen.getByTestId(`email-quick-archive-${thirdThread.id}`));
 
     expect(screen.queryByTestId(`email-row-${thirdThread.id}`)).toBeNull();
-    expect(screen.getByTestId('email-filter-count-inbox').props.children).toBe(8);
-    expect(screen.getByTestId('email-filter-count-archive').props.children).toBe(1);
+    expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(8);
     expect(screen.getByTestId('email-undo-banner')).toBeTruthy();
 
-    // Tap Undo -> thread returns to Inbox and banner closes.
+    // Open header mailbox picker to confirm Archive count incremented to 1, then switch back.
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker'));
+    expect(screen.getByTestId('email-mailbox-count-inbox').props.children).toBe(8);
+    expect(screen.getByTestId('email-mailbox-count-archive').props.children).toBe(1);
+    await fireEvent.press(screen.getByTestId('email-mailbox-option-archive'));
+    expect(screen.getByTestId(`email-row-${thirdThread.id}`)).toBeTruthy();
+
+    // Switch back to Inbox via picker and tap Undo -> thread returns to Inbox and banner closes.
+    await fireEvent.press(screen.getByTestId('email-mailbox-picker'));
+    await fireEvent.press(screen.getByTestId('email-mailbox-option-inbox'));
     await fireEvent.press(screen.getByTestId('email-undo-button'));
     expect(screen.getByTestId(`email-row-${thirdThread.id}`)).toBeTruthy();
-    expect(screen.getByTestId('email-filter-count-inbox').props.children).toBe(9);
-    expect(screen.getByTestId('email-filter-count-archive').props.children).toBe(0);
+    expect(screen.getByTestId('email-mailbox-picker-count').props.children).toBe(9);
     expect(screen.queryByTestId('email-undo-banner')).toBeNull();
   });
 

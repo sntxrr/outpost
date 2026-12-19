@@ -1,9 +1,11 @@
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, within } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { AppShell } from '@/navigation';
 import { syntheticTasks } from '@/synthetic';
-import { ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
+import { getPaletteTokens, ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
 
 import { TasksScreen } from './TasksScreen';
 
@@ -25,14 +27,22 @@ async function renderTasks(
   } = {},
 ) {
   mockWindow(viewport.width, viewport.height);
+  const initialMetrics = {
+    frame: { x: 0, y: 0, width: viewport.width, height: viewport.height },
+    insets: { top: 0, right: 0, bottom: 0, left: 0 },
+  };
   return render(
-    <ThemeProvider
-      initialPaletteId={options.paletteId ?? 'graphite'}
-      initialMode={options.mode ?? 'light'}
-      initialSurface={options.surface ?? 'inset'}
-    >
-      <TasksScreen />
-    </ThemeProvider>,
+    <SafeAreaProvider initialMetrics={initialMetrics}>
+      <ThemeProvider
+        initialPaletteId={options.paletteId ?? 'graphite'}
+        initialMode={options.mode ?? 'light'}
+        initialSurface={options.surface ?? 'inset'}
+      >
+        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+          <TasksScreen />
+        </AppShell>
+      </ThemeProvider>
+    </SafeAreaProvider>,
   );
 }
 
@@ -91,6 +101,43 @@ describe('TasksScreen prototype', () => {
     expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
   });
 
+  it('folds the task list picker into ShellHeader and unifies the single status strip on phone', async () => {
+    await renderTasks({ width: 375, height: 667 });
+
+    // List picker lives inside ShellHeader's title slot (no duplicate list chips row).
+    const titleSlot = screen.getByTestId('shell-header-title-slot');
+    const picker = within(titleSlot).getByTestId('tasks-list-picker');
+    expect(StyleSheet.flatten(picker.props.style).minHeight).toBeGreaterThanOrEqual(44);
+    expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
+      syntheticTasks.length,
+    );
+    expect(screen.queryByTestId('tasks-list-chips-row')).toBeNull();
+
+    // Unified chrome band: ShellHeader suppresses bottom hairline, toolbar renders on bgChrome with tight padding.
+    const lightGraphite = getPaletteTokens('graphite', 'light').colors;
+    expect(
+      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+    ).toBe(0);
+    const toolbarStyle = StyleSheet.flatten(
+      screen.getByTestId('tasks-toolbar').props.style,
+    );
+    expect(toolbarStyle.backgroundColor).toBe(lightGraphite.bgChrome);
+    expect(toolbarStyle.borderBottomWidth).toBe(1);
+    expect(toolbarStyle.paddingTop).toBe(2);
+    expect(toolbarStyle.paddingBottom).toBe(6);
+
+    // Open list picker and switch to Personal -> filters visible tasks cleanly.
+    await fireEvent.press(picker);
+    await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
+    const personalTasks = syntheticTasks.filter((t) => t.list_id === 'lst_personal');
+    const nonPersonalTask = syntheticTasks.find((t) => t.list_id !== 'lst_personal')!;
+    expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
+      personalTasks.length,
+    );
+    expect(screen.getByTestId(`task-list-row-${personalTasks[0]!.id}`)).toBeTruthy();
+    expect(screen.queryByTestId(`task-list-row-${nonPersonalTask.id}`)).toBeNull();
+  });
+
   it('shows List / Board switcher on tablets >= 768pt, renders all Kanban columns, and moves tasks live', async () => {
     // Portrait tablet at 768pt threshold enables Board.
     const portraitView = await renderTasks({ width: 768, height: 1024 });
@@ -127,7 +174,8 @@ describe('TasksScreen prototype', () => {
     expect(screen.getByTestId('tasks-board-column-count-todo').props.children).toBe(5);
     expect(screen.getByTestId('tasks-board-column-count-done').props.children).toBe(5);
 
-    // Filtering by list narrows visible Board tasks accurately.
+    // Filtering by list via ShellHeader picker narrows visible Board tasks accurately.
+    await fireEvent.press(screen.getByTestId('tasks-list-picker'));
     await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
     const personalCount = syntheticTasks.filter(
       (t) => t.list_id === 'lst_personal',

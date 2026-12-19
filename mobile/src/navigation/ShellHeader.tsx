@@ -7,6 +7,7 @@ import type { ResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
 import { getShellRouteDefinition, type ShellRouteId } from './apps';
 import { OutpostMark } from './OutpostMark';
+import type { ShellHeaderSlotConfig } from './ShellHeaderSlot';
 
 export interface ShellHeaderProps {
   readonly activeRoute: ShellRouteId;
@@ -14,10 +15,15 @@ export interface ShellHeaderProps {
   readonly workbenchOpen: boolean;
   readonly onSelectSettings: () => void;
   readonly onToggleWorkbench: () => void;
+  /** Optional screen-owned title, right-side actions, and attached-strip flag. */
+  readonly slot?: ShellHeaderSlotConfig | null;
+  /** When true, an offline banner sits directly below ShellHeader so the bottom hairline stays visible. */
+  readonly hasOfflineIndicator?: boolean;
 }
 
 /**
- * Top App chrome bar displaying the active App title, Settings action on every size,
+ * Top App chrome bar displaying the active App title (or screen-owned picker),
+ * optional screen right-side actions, Settings action on every size,
  * and the Workbench toggle on tablets from 768pt.
  */
 export function ShellHeader({
@@ -26,17 +32,21 @@ export function ShellHeader({
   workbenchOpen,
   onSelectSettings,
   onToggleWorkbench,
+  slot = null,
+  hasOfflineIndicator = false,
 }: ShellHeaderProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { colors, chromeMetrics, radii, typography, surfaceMetrics } = theme;
 
   const routeDef = getShellRouteDefinition(activeRoute);
-  const headerHeight = layout.isCompactLandscape
+  const isCompactHeader = layout.isPhone || layout.isCompactLandscape;
+  const headerHeight = isCompactHeader
     ? chromeMetrics.compactHeaderHeight
     : chromeMetrics.headerHeight;
   const settingsActive = activeRoute === 'settings';
   const WorkbenchIcon = workbenchOpen ? PanelRightClose : PanelRight;
+  const omitBottomBorder = Boolean(slot?.hasAttachedStrip && !hasOfflineIndicator);
 
   return (
     <View
@@ -46,31 +56,44 @@ export function ShellHeader({
         {
           backgroundColor: colors.bgChrome,
           borderBottomColor: colors.borderHairline,
+          borderBottomWidth: omitBottomBorder ? 0 : chromeMetrics.hairlineWidth,
           paddingTop: insets.top,
           paddingLeft: surfaceMetrics.contentPaddingHorizontal,
           paddingRight: Math.max(insets.right, surfaceMetrics.contentPaddingHorizontal),
         },
       ]}
     >
-      <View style={[styles.row, { height: headerHeight }]}>
+      <View testID="shell-header-row" style={[styles.row, { height: headerHeight }]}>
         <View style={styles.titleCluster}>
           {layout.navigationMode !== 'rail' ? (
-            <OutpostMark size={layout.isCompactLandscape ? 18 : 20} testID="header-outpost-mark" />
+            <OutpostMark size={isCompactHeader ? 18 : 20} testID="header-outpost-mark" />
           ) : null}
-          <Text
-            testID="shell-header-title"
-            accessibilityRole="header"
-            numberOfLines={1}
-            style={[
-              layout.isCompactLandscape ? typography.heading : typography.title,
-              { color: colors.textPrimary },
-            ]}
-          >
-            {routeDef.label}
-          </Text>
+          {slot?.title ? (
+            <View testID="shell-header-title-slot" style={styles.titleSlot}>
+              {slot.title}
+            </View>
+          ) : (
+            <Text
+              testID="shell-header-title"
+              accessibilityRole="header"
+              numberOfLines={1}
+              style={[
+                layout.isCompactLandscape ? typography.heading : typography.title,
+                { color: colors.textPrimary },
+              ]}
+            >
+              {routeDef.label}
+            </Text>
+          )}
         </View>
 
         <View style={styles.actions}>
+          {slot?.rightActions ? (
+            <View testID="shell-header-right-actions" style={styles.screenActions}>
+              {slot.rightActions}
+            </View>
+          ) : null}
+
           {layout.canShowWorkbench ? (
             <Pressable
               testID="shell-workbench-toggle"
@@ -78,33 +101,38 @@ export function ShellHeader({
               accessibilityRole="button"
               accessibilityLabel="Workbench"
               accessibilityState={{ expanded: workbenchOpen }}
-              style={({ pressed }) => [
-                styles.actionButton,
-                styles.workbenchButton,
-                {
-                  borderRadius: radii.md,
-                  borderColor: workbenchOpen ? colors.selectionBorder : colors.borderHairline,
-                  backgroundColor: workbenchOpen
-                    ? colors.selectionBg
-                    : pressed
-                      ? colors.bgHover
-                      : colors.bgElevated,
-                },
-              ]}
+              style={styles.actionButton}
             >
-              <WorkbenchIcon
-                size={17}
-                color={workbenchOpen ? colors.accentText : colors.textSecondary}
-                strokeWidth={1.85}
-              />
-              <Text
-                style={[
-                  typography.caption,
-                  { color: workbenchOpen ? colors.accentText : colors.textPrimary },
-                ]}
-              >
-                Workbench
-              </Text>
+              {({ pressed }) => (
+                <View
+                  style={[
+                    styles.workbenchPill,
+                    {
+                      borderRadius: radii.md,
+                      borderColor: workbenchOpen ? colors.selectionBorder : colors.borderHairline,
+                      backgroundColor: workbenchOpen
+                        ? colors.selectionBg
+                        : pressed
+                          ? colors.bgHover
+                          : colors.bgElevated,
+                    },
+                  ]}
+                >
+                  <WorkbenchIcon
+                    size={17}
+                    color={workbenchOpen ? colors.accentText : colors.textSecondary}
+                    strokeWidth={1.85}
+                  />
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: workbenchOpen ? colors.accentText : colors.textPrimary },
+                    ]}
+                  >
+                    Workbench
+                  </Text>
+                </View>
+              )}
             </Pressable>
           ) : null}
 
@@ -147,7 +175,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
+    gap: 8,
   },
   titleCluster: {
     flexDirection: 'row',
@@ -156,21 +184,38 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
+  titleSlot: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
   actions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
+    flexShrink: 0,
+  },
+  screenActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   actionButton: {
-    minHeight: 40,
+    minHeight: 44,
+    minWidth: 44,
     alignItems: 'center',
     justifyContent: 'center',
     flexDirection: 'row',
   },
-  workbenchButton: {
+  workbenchPill: {
+    minHeight: 34,
     paddingHorizontal: 10,
     gap: 6,
     borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   iconOnlyButton: {
     width: 44,

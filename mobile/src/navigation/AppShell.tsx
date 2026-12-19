@@ -10,9 +10,20 @@ import type { AppId, ShellRouteId } from './apps';
 import { BottomTabBar } from './BottomTabBar';
 import { NavLabelOverlay, type LongPressNavItem } from './NavLabelOverlay';
 import { NavigationRail } from './NavigationRail';
-import { ShellHeader } from './ShellHeader';
+import { ShellHeader, type ShellHeaderProps } from './ShellHeader';
+import {
+  ShellHeaderSlotProvider,
+  useActiveShellHeaderSlot,
+} from './ShellHeaderSlot';
 import { SidewaysIconStrip } from './SidewaysIconStrip';
 import { WorkbenchDrawer } from './WorkbenchDrawer';
+
+function ConnectedShellHeader(
+  props: Omit<ShellHeaderProps, 'slot'>,
+) {
+  const activeSlot = useActiveShellHeaderSlot(props.activeRoute);
+  return <ShellHeader {...props} slot={activeSlot} />;
+}
 
 export interface ShellContextValue {
   readonly activeRoute: ShellRouteId;
@@ -140,12 +151,13 @@ export function AppShell({
 
   const contentColumn = (
     <View style={styles.mainColumn}>
-      <ShellHeader
+      <ConnectedShellHeader
         activeRoute={activeRoute}
         layout={layout}
         workbenchOpen={workbenchOpen}
         onSelectSettings={handleSelectSettings}
         onToggleWorkbench={toggleWorkbench}
+        hasOfflineIndicator={Boolean(resolvedOfflineIndicator)}
       />
       {resolvedOfflineIndicator ? (
         <View testID="shell-offline-indicator-slot" style={styles.offlineIndicatorSlot}>
@@ -174,53 +186,55 @@ export function AppShell({
 
   return (
     <ShellContext.Provider value={contextValue}>
-      <View
-        testID="outpost-app-shell"
-        style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
-      >
-        {layout.navigationMode === 'rail' ? (
-          <View style={styles.horizontalShell}>
-            <NavigationRail
-              activeRoute={activeRoute}
-              canShowWorkbench={layout.canShowWorkbench}
-              workbenchOpen={workbenchOpen}
-              onSelectApp={handleSelectApp}
-              onSelectSettings={handleSelectSettings}
-              onToggleWorkbench={toggleWorkbench}
-              onLongPressItem={handleLongPressItem}
-              onScrubPreview={handleScrubPreview}
-            />
-            {contentColumn}
-          </View>
-        ) : layout.navigationMode === 'sideways-strip' ? (
-          <View style={styles.horizontalShell}>
-            <SidewaysIconStrip
-              activeRoute={activeRoute}
-              isCompactLandscape={layout.isCompactLandscape}
-              onSelectApp={handleSelectApp}
-              onScrubPreview={handleScrubPreview}
-            />
-            {contentColumn}
-          </View>
-        ) : (
-          <View style={styles.verticalShell}>
-            {contentColumn}
-            <BottomTabBar
-              activeRoute={activeRoute}
-              isNarrowPhone={layout.isNarrowPhone}
-              onSelectApp={handleSelectApp}
-              onScrubPreview={handleScrubPreview}
-            />
-          </View>
-        )}
+      <ShellHeaderSlotProvider>
+        <View
+          testID="outpost-app-shell"
+          style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
+        >
+          {layout.navigationMode === 'rail' ? (
+            <View style={styles.horizontalShell}>
+              <NavigationRail
+                activeRoute={activeRoute}
+                canShowWorkbench={layout.canShowWorkbench}
+                workbenchOpen={workbenchOpen}
+                onSelectApp={handleSelectApp}
+                onSelectSettings={handleSelectSettings}
+                onToggleWorkbench={toggleWorkbench}
+                onLongPressItem={handleLongPressItem}
+                onScrubPreview={handleScrubPreview}
+              />
+              {contentColumn}
+            </View>
+          ) : layout.navigationMode === 'sideways-strip' ? (
+            <View style={styles.horizontalShell}>
+              <SidewaysIconStrip
+                activeRoute={activeRoute}
+                isCompactLandscape={layout.isCompactLandscape}
+                onSelectApp={handleSelectApp}
+                onScrubPreview={handleScrubPreview}
+              />
+              {contentColumn}
+            </View>
+          ) : (
+            <View style={styles.verticalShell}>
+              {contentColumn}
+              <BottomTabBar
+                activeRoute={activeRoute}
+                isNarrowPhone={layout.isNarrowPhone}
+                onSelectApp={handleSelectApp}
+                onScrubPreview={handleScrubPreview}
+              />
+            </View>
+          )}
 
-        <NavLabelOverlay
-          item={longPressedItem}
-          navigationMode={layout.navigationMode}
-          isScrubbing={isScrubbing}
-          onDismiss={dismissLongPress}
-        />
-      </View>
+          <NavLabelOverlay
+            item={longPressedItem}
+            navigationMode={layout.navigationMode}
+            isScrubbing={isScrubbing}
+            onDismiss={dismissLongPress}
+          />
+        </View>
+      </ShellHeaderSlotProvider>
     </ShellContext.Provider>
   );
 }
