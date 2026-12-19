@@ -10,18 +10,33 @@ export interface EmailFilterBarProps {
   readonly activeFilter: EmailMailboxFilter;
   readonly counts: Readonly<Record<EmailMailboxFilter, number>>;
   readonly showAvatars: boolean;
+  /**
+   * `'quick-filters'` renders Unread/Starred/Drafts + Avatars when ShellHeader owns
+   * the full mailbox picker; `'full'` renders all mailboxes as a standalone fallback.
+   */
+  readonly mode?: 'full' | 'quick-filters';
+  /** When true, sits directly below ShellHeader on bgChrome as one unified chrome band. */
+  readonly isAttachedToHeader?: boolean;
   readonly onToggleAvatars: () => void;
   readonly onSelectFilter: (filter: EmailMailboxFilter) => void;
 }
 
+const QUICK_FILTER_IDS: readonly EmailMailboxFilter[] = [
+  'unread',
+  'starred',
+  'drafts',
+];
+
 /**
- * Calm horizontal mailbox filter bar with live tabular counts and
+ * Calm horizontal email filter bar with live tabular counts and
  * an inline sender-avatar (contact tile) visibility toggle.
  */
 export function EmailFilterBar({
   activeFilter,
   counts,
   showAvatars,
+  mode = 'full',
+  isAttachedToHeader = false,
   onToggleAvatars,
   onSelectFilter,
 }: EmailFilterBarProps) {
@@ -29,6 +44,10 @@ export function EmailFilterBar({
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
 
   const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
+  const visibleOptions =
+    mode === 'quick-filters'
+      ? EMAIL_FILTER_OPTIONS.filter((opt) => QUICK_FILTER_IDS.includes(opt.id))
+      : EMAIL_FILTER_OPTIONS;
 
   return (
     <View
@@ -37,8 +56,13 @@ export function EmailFilterBar({
         styles.bar,
         {
           borderBottomColor: colors.borderHairline,
-          backgroundColor:
-            effectiveSurface === 'flat' ? colors.bgSidebar : colors.bgCanvas,
+          backgroundColor: isAttachedToHeader
+            ? colors.bgChrome
+            : effectiveSurface === 'flat'
+              ? colors.bgSidebar
+              : colors.bgCanvas,
+          paddingTop: isAttachedToHeader ? 2 : 6,
+          paddingBottom: 6,
         },
       ]}
     >
@@ -53,7 +77,7 @@ export function EmailFilterBar({
           },
         ]}
       >
-        {EMAIL_FILTER_OPTIONS.map((option) => {
+        {visibleOptions.map((option) => {
           const isActive = option.id === activeFilter;
           const count = counts[option.id];
 
@@ -149,7 +173,8 @@ export function EmailFilterBar({
 const styles = StyleSheet.create({
   bar: {
     borderBottomWidth: 1,
-    paddingVertical: 8,
+    paddingTop: 2,
+    paddingBottom: 6,
   },
   scrollContent: {
     flexDirection: 'row',

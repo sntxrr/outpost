@@ -15,6 +15,10 @@ export interface TasksToolbarProps {
   readonly statusFilter: TasksStatusFilter;
   readonly viewMode: TasksViewMode;
   readonly canShowBoard: boolean;
+  /** When true, the active list picker lives in ShellHeader so the duplicate list chips row is omitted. */
+  readonly hideListChips?: boolean;
+  /** When true, renders on bgChrome with tightened padding as one unified band below ShellHeader. */
+  readonly isAttachedToHeader?: boolean;
   readonly onSelectListFilter: (listId: string) => void;
   readonly onSelectStatusFilter: (filter: TasksStatusFilter) => void;
   readonly onSelectViewMode: (mode: TasksViewMode) => void;
@@ -39,6 +43,8 @@ export function TasksToolbar({
   statusFilter,
   viewMode,
   canShowBoard,
+  hideListChips = false,
+  isAttachedToHeader = false,
   onSelectListFilter,
   onSelectStatusFilter,
   onSelectViewMode,
@@ -52,10 +58,100 @@ export function TasksToolbar({
   const activeSegmentShadow =
     effectiveSurface === 'inset' ? shadowTokenToStyle(shadows.shadowSheet) : undefined;
 
-  const barBg =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
+  const barBg = isAttachedToHeader
+    ? colors.bgChrome
+    : effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
       ? colors.bgChrome
       : colors.bgCanvas;
+
+  const viewSwitcher = canShowBoard ? (
+    <View
+      testID="tasks-view-switcher"
+      accessibilityRole="tablist"
+      style={[
+        styles.switcher,
+        {
+          backgroundColor: colors.bgSubtle,
+          borderColor: colors.borderHairline,
+          borderRadius: switcherRadius,
+        },
+      ]}
+    >
+      <Pressable
+        testID="tasks-switch-list"
+        onPress={() => onSelectViewMode('list')}
+        accessibilityRole="tab"
+        accessibilityLabel="List view"
+        accessibilityState={{ selected: viewMode === 'list' }}
+        style={[
+          styles.switchSegment,
+          {
+            borderRadius: segmentRadius,
+            backgroundColor:
+              viewMode === 'list' ? colors.bgElevated : 'transparent',
+          },
+          viewMode === 'list' ? activeSegmentShadow : undefined,
+          viewMode === 'list' && effectiveSurface !== 'inset'
+            ? { borderWidth: 1, borderColor: colors.borderHairline }
+            : undefined,
+        ]}
+      >
+        <List
+          size={14}
+          color={viewMode === 'list' ? colors.textPrimary : colors.textSecondary}
+          strokeWidth={2}
+        />
+        <Text
+          style={[
+            typography.caption,
+            {
+              color:
+                viewMode === 'list' ? colors.textPrimary : colors.textSecondary,
+            },
+          ]}
+        >
+          List
+        </Text>
+      </Pressable>
+
+      <Pressable
+        testID="tasks-switch-board"
+        onPress={() => onSelectViewMode('board')}
+        accessibilityRole="tab"
+        accessibilityLabel="Board view"
+        accessibilityState={{ selected: viewMode === 'board' }}
+        style={[
+          styles.switchSegment,
+          {
+            borderRadius: segmentRadius,
+            backgroundColor:
+              viewMode === 'board' ? colors.bgElevated : 'transparent',
+          },
+          viewMode === 'board' ? activeSegmentShadow : undefined,
+          viewMode === 'board' && effectiveSurface !== 'inset'
+            ? { borderWidth: 1, borderColor: colors.borderHairline }
+            : undefined,
+        ]}
+      >
+        <Columns3
+          size={14}
+          color={viewMode === 'board' ? colors.textPrimary : colors.textSecondary}
+          strokeWidth={2}
+        />
+        <Text
+          style={[
+            typography.caption,
+            {
+              color:
+                viewMode === 'board' ? colors.textPrimary : colors.textSecondary,
+            },
+          ]}
+        >
+          Board
+        </Text>
+      </Pressable>
+    </View>
+  ) : null;
 
   return (
     <View
@@ -65,9 +161,128 @@ export function TasksToolbar({
         {
           backgroundColor: barBg,
           borderBottomColor: colors.borderHairline,
+          paddingTop: isAttachedToHeader ? 2 : 8,
+          paddingBottom: 6,
         },
       ]}
     >
+      {!hideListChips ? (
+        <View
+          testID="tasks-list-chips-row"
+          style={[
+            styles.primaryRow,
+            {
+              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              gap: spacing.sm,
+            },
+          ]}
+        >
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.chipsScroll}
+            contentContainerStyle={[styles.chipsRow, { gap: spacing.xs + 2 }]}
+          >
+            <Pressable
+              testID="tasks-list-filter-all"
+              onPress={() => onSelectListFilter('all')}
+              accessibilityRole="tab"
+              accessibilityLabel={`All Tasks, ${listCounts.all ?? 0}`}
+              accessibilityState={{ selected: listFilter === 'all' }}
+              style={({ pressed }) => [
+                styles.chip,
+                {
+                  borderRadius: chipRadius,
+                  borderColor:
+                    listFilter === 'all' ? colors.selectionBorder : colors.borderHairline,
+                  backgroundColor:
+                    listFilter === 'all'
+                      ? colors.selectionBg
+                      : pressed
+                        ? colors.bgHover
+                        : effectiveSurface === 'inset'
+                          ? colors.bgElevated
+                          : 'transparent',
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  typography.caption,
+                  {
+                    color: listFilter === 'all' ? colors.accentText : colors.textSecondary,
+                  },
+                ]}
+              >
+                All Tasks
+              </Text>
+              <Text
+                style={[
+                  typography.monoSmall,
+                  styles.tabular,
+                  {
+                    color: listFilter === 'all' ? colors.accentText : colors.textMuted,
+                  },
+                ]}
+              >
+                {listCounts.all ?? 0}
+              </Text>
+            </Pressable>
+
+            {lists.map((list) => {
+              const isActive = listFilter === list.id;
+              const count = listCounts[list.id] ?? 0;
+
+              return (
+                <Pressable
+                  key={list.id}
+                  testID={`tasks-list-filter-${list.id}`}
+                  onPress={() => onSelectListFilter(list.id)}
+                  accessibilityRole="tab"
+                  accessibilityLabel={`${list.name}, ${count}`}
+                  accessibilityState={{ selected: isActive }}
+                  style={({ pressed }) => [
+                    styles.chip,
+                    {
+                      borderRadius: chipRadius,
+                      borderColor: isActive ? colors.selectionBorder : colors.borderHairline,
+                      backgroundColor: isActive
+                        ? colors.selectionBg
+                        : pressed
+                          ? colors.bgHover
+                          : effectiveSurface === 'inset'
+                            ? colors.bgElevated
+                            : 'transparent',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: isActive ? colors.accentText : colors.textSecondary },
+                    ]}
+                  >
+                    {list.name}
+                  </Text>
+                  <Text
+                    style={[
+                      typography.monoSmall,
+                      styles.tabular,
+                      { color: isActive ? colors.accentText : colors.textMuted },
+                    ]}
+                  >
+                    {count}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          {viewSwitcher}
+        </View>
+      ) : null}
+
+      {/* Compact status/priority filter strip (shares row with List | Board on tablet when list picker is in ShellHeader) */}
       <View
         style={[
           styles.primaryRow,
@@ -81,241 +296,53 @@ export function TasksToolbar({
           horizontal
           showsHorizontalScrollIndicator={false}
           style={styles.chipsScroll}
-          contentContainerStyle={[styles.chipsRow, { gap: spacing.xs + 2 }]}
+          contentContainerStyle={[
+            styles.statusRow,
+            { gap: spacing.xs + 2 },
+          ]}
         >
-          <Pressable
-            testID="tasks-list-filter-all"
-            onPress={() => onSelectListFilter('all')}
-            accessibilityRole="tab"
-            accessibilityLabel={`All Tasks, ${listCounts.all ?? 0}`}
-            accessibilityState={{ selected: listFilter === 'all' }}
-            style={({ pressed }) => [
-              styles.chip,
-              {
-                borderRadius: chipRadius,
-                borderColor:
-                  listFilter === 'all' ? colors.selectionBorder : colors.borderHairline,
-                backgroundColor:
-                  listFilter === 'all'
-                    ? colors.selectionBg
-                    : pressed
-                      ? colors.bgHover
-                      : effectiveSurface === 'inset'
-                        ? colors.bgElevated
-                        : 'transparent',
-              },
-            ]}
-          >
-            <Text
-              style={[
-                typography.caption,
-                {
-                  color: listFilter === 'all' ? colors.accentText : colors.textSecondary,
-                },
-              ]}
-            >
-              All Tasks
-            </Text>
-            <Text
-              style={[
-                typography.monoSmall,
-                styles.tabular,
-                {
-                  color: listFilter === 'all' ? colors.accentText : colors.textMuted,
-                },
-              ]}
-            >
-              {listCounts.all ?? 0}
-            </Text>
-          </Pressable>
-
-          {lists.map((list) => {
-            const isActive = listFilter === list.id;
-            const count = listCounts[list.id] ?? 0;
-
+          {STATUS_OPTIONS.map((option) => {
+            const isActive = statusFilter === option.id;
             return (
               <Pressable
-                key={list.id}
-                testID={`tasks-list-filter-${list.id}`}
-                onPress={() => onSelectListFilter(list.id)}
-                accessibilityRole="tab"
-                accessibilityLabel={`${list.name}, ${count}`}
+                key={option.id}
+                testID={`tasks-status-filter-${option.id}`}
+                onPress={() => onSelectStatusFilter(option.id)}
+                accessibilityRole="button"
+                accessibilityLabel={`Filter: ${option.label}`}
                 accessibilityState={{ selected: isActive }}
                 style={({ pressed }) => [
-                  styles.chip,
+                  styles.statusChip,
                   {
                     borderRadius: chipRadius,
-                    borderColor: isActive ? colors.selectionBorder : colors.borderHairline,
+                    borderColor: isActive
+                      ? colors.selectionBorder
+                      : colors.borderHairline,
                     backgroundColor: isActive
                       ? colors.selectionBg
                       : pressed
                         ? colors.bgHover
-                        : effectiveSurface === 'inset'
-                          ? colors.bgElevated
-                          : 'transparent',
+                        : 'transparent',
                   },
                 ]}
               >
                 <Text
                   style={[
                     typography.caption,
-                    { color: isActive ? colors.accentText : colors.textSecondary },
+                    {
+                      color: isActive ? colors.accentText : colors.textSecondary,
+                    },
                   ]}
                 >
-                  {list.name}
-                </Text>
-                <Text
-                  style={[
-                    typography.monoSmall,
-                    styles.tabular,
-                    { color: isActive ? colors.accentText : colors.textMuted },
-                  ]}
-                >
-                  {count}
+                  {option.label}
                 </Text>
               </Pressable>
             );
           })}
         </ScrollView>
 
-        {canShowBoard ? (
-          <View
-            testID="tasks-view-switcher"
-            accessibilityRole="tablist"
-            style={[
-              styles.switcher,
-              {
-                backgroundColor: colors.bgSubtle,
-                borderColor: colors.borderHairline,
-                borderRadius: switcherRadius,
-              },
-            ]}
-          >
-            <Pressable
-              testID="tasks-switch-list"
-              onPress={() => onSelectViewMode('list')}
-              accessibilityRole="tab"
-              accessibilityLabel="List view"
-              accessibilityState={{ selected: viewMode === 'list' }}
-              style={[
-                styles.switchSegment,
-                {
-                  borderRadius: segmentRadius,
-                  backgroundColor:
-                    viewMode === 'list' ? colors.bgElevated : 'transparent',
-                },
-                viewMode === 'list' ? activeSegmentShadow : undefined,
-                viewMode === 'list' && effectiveSurface !== 'inset'
-                  ? { borderWidth: 1, borderColor: colors.borderHairline }
-                  : undefined,
-              ]}
-            >
-              <List
-                size={14}
-                color={viewMode === 'list' ? colors.textPrimary : colors.textSecondary}
-                strokeWidth={2}
-              />
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color:
-                      viewMode === 'list' ? colors.textPrimary : colors.textSecondary,
-                  },
-                ]}
-              >
-                List
-              </Text>
-            </Pressable>
-
-            <Pressable
-              testID="tasks-switch-board"
-              onPress={() => onSelectViewMode('board')}
-              accessibilityRole="tab"
-              accessibilityLabel="Board view"
-              accessibilityState={{ selected: viewMode === 'board' }}
-              style={[
-                styles.switchSegment,
-                {
-                  borderRadius: segmentRadius,
-                  backgroundColor:
-                    viewMode === 'board' ? colors.bgElevated : 'transparent',
-                },
-                viewMode === 'board' ? activeSegmentShadow : undefined,
-                viewMode === 'board' && effectiveSurface !== 'inset'
-                  ? { borderWidth: 1, borderColor: colors.borderHairline }
-                  : undefined,
-              ]}
-            >
-              <Columns3
-                size={14}
-                color={viewMode === 'board' ? colors.textPrimary : colors.textSecondary}
-                strokeWidth={2}
-              />
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color:
-                      viewMode === 'board' ? colors.textPrimary : colors.textSecondary,
-                  },
-                ]}
-              >
-                Board
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
+        {hideListChips ? viewSwitcher : null}
       </View>
-
-      {/* Secondary compact status/priority filter strip */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={[
-          styles.statusRow,
-          {
-            paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-            gap: spacing.xs + 2,
-          },
-        ]}
-      >
-        {STATUS_OPTIONS.map((option) => {
-          const isActive = statusFilter === option.id;
-          return (
-            <Pressable
-              key={option.id}
-              testID={`tasks-status-filter-${option.id}`}
-              onPress={() => onSelectStatusFilter(option.id)}
-              accessibilityRole="button"
-              accessibilityLabel={`Filter: ${option.label}`}
-              accessibilityState={{ selected: isActive }}
-              style={({ pressed }) => [
-                styles.statusChip,
-                {
-                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
-                  backgroundColor: isActive
-                    ? colors.accentSoft
-                    : pressed
-                      ? colors.bgHover
-                      : 'transparent',
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  typography.micro,
-                  {
-                    color: isActive ? colors.accentText : colors.textMuted,
-                  },
-                ]}
-              >
-                {option.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </ScrollView>
     </View>
   );
 }
@@ -372,7 +399,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   statusChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    minHeight: 30,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

@@ -29,5 +29,17 @@ export {
   type PlaceholderPreviewItem,
 } from './PlaceholderAppScreen';
 export { ShellHeader, type ShellHeaderProps } from './ShellHeader';
+export {
+  ShellHeaderPicker,
+  type ShellHeaderPickerOption,
+  type ShellHeaderPickerProps,
+} from './ShellHeaderPicker';
+export {
+  ShellHeaderSlotProvider,
+  useActiveShellHeaderSlot,
+  useShellHeaderSlot,
+  type ShellHeaderSlotConfig,
+  type ShellHeaderSlotProviderProps,
+} from './ShellHeaderSlot';
 export { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
 export { WorkbenchDrawer, type WorkbenchDrawerProps } from './WorkbenchDrawer';

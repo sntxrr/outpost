@@ -15,14 +15,18 @@ export interface NotesListPaneProps {
   readonly folders: readonly SyntheticNoteFolder[];
   readonly activeFolderId: string;
   readonly selectedNoteId: string | null;
+  /** When true, the folder strip sits directly below ShellHeader on bgChrome as one unified band. */
+  readonly isAttachedToHeader?: boolean;
+  /** Fallback sub-header used only when rendered standalone outside AppShell. */
+  readonly showFallbackHeaderBar?: boolean;
   readonly onSelectFolder: (folderId: string) => void;
   readonly onSelectNote: (noteId: string) => void;
-  readonly onCreateNote: () => void;
+  readonly onCreateNote?: () => void;
 }
 
 /**
- * Notes list pane with folder filter strip, "+ New Note" action, and
- * Surface-aware rows (cards on `inset`, hairline rows on `hybrid`/`flat`/`phone`).
+ * Notes list pane with unified folder filter strip and hairline rows.
+ * "+ New Note" lives in ShellHeader's right action slot inside AppShell.
  */
 export function NotesListPane({
   notes,
@@ -31,6 +35,8 @@ export function NotesListPane({
   folders,
   activeFolderId,
   selectedNoteId,
+  isAttachedToHeader = false,
+  showFallbackHeaderBar = false,
   onSelectFolder,
   onSelectNote,
   onCreateNote,
@@ -44,51 +50,58 @@ export function NotesListPane({
 
   return (
     <View testID="notes-list-pane" style={styles.container}>
-      <View
-        style={[
-          styles.headerBar,
-          {
-            paddingHorizontal: horizontalPadding,
-            paddingVertical: spacing.sm,
-            borderBottomColor: colors.borderHairline,
-          },
-        ]}
-      >
-        <View style={styles.headerMeta}>
-          <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-            {activeFolderId === ALL_FOLDERS_ID
-              ? 'All Notes'
-              : (folders.find((f) => f.id === activeFolderId)?.name ?? 'Notes')}
-          </Text>
-          <Text style={[typography.monoSmall, { color: colors.textMuted }]}>
-            {notes.length}
-          </Text>
-        </View>
-
-        <Pressable
-          testID="notes-new-button"
-          onPress={onCreateNote}
-          accessibilityRole="button"
-          accessibilityLabel="New note"
-          style={({ pressed }) => [
-            styles.newButton,
+      {showFallbackHeaderBar && onCreateNote ? (
+        <View
+          testID="notes-list-header-bar"
+          style={[
+            styles.headerBar,
             {
-              borderRadius: radii.md,
-              backgroundColor: pressed ? colors.accentHover : colors.accent,
+              paddingHorizontal: horizontalPadding,
+              paddingVertical: spacing.sm,
+              borderBottomColor: colors.borderHairline,
             },
           ]}
         >
-          <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
-          <Text style={[typography.caption, { color: colors.accentFg }]}>
-            New Note
-          </Text>
-        </Pressable>
-      </View>
+          <View style={styles.headerMeta}>
+            <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
+              {activeFolderId === ALL_FOLDERS_ID
+                ? 'All Notes'
+                : (folders.find((f) => f.id === activeFolderId)?.name ?? 'Notes')}
+            </Text>
+            <Text style={[typography.monoSmall, { color: colors.textMuted }]}>
+              {notes.length}
+            </Text>
+          </View>
+
+          <Pressable
+            testID="notes-new-button"
+            onPress={onCreateNote}
+            accessibilityRole="button"
+            accessibilityLabel="New note"
+            style={({ pressed }) => [
+              styles.newButton,
+              {
+                borderRadius: radii.md,
+                backgroundColor: pressed ? colors.accentHover : colors.accent,
+              },
+            ]}
+          >
+            <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
+            <Text style={[typography.caption, { color: colors.accentFg }]}>
+              New Note
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
 
       <View
+        testID="notes-folder-strip-bar"
         style={[
           styles.folderStripWrap,
-          { borderBottomColor: colors.borderHairline },
+          {
+            borderBottomColor: colors.borderHairline,
+            backgroundColor: isAttachedToHeader ? colors.bgChrome : colors.bgSidebar,
+          },
         ]}
       >
         <ScrollView
@@ -99,7 +112,8 @@ export function NotesListPane({
             styles.folderStrip,
             {
               paddingHorizontal: horizontalPadding,
-              paddingVertical: spacing.sm,
+              paddingTop: isAttachedToHeader ? 2 : 6,
+              paddingBottom: 6,
               gap: spacing.xs,
             },
           ]}
@@ -109,6 +123,7 @@ export function NotesListPane({
             label="All Notes"
             count={allNotesCount}
             selected={activeFolderId === ALL_FOLDERS_ID}
+            isOnChrome={isAttachedToHeader}
             onPress={() => onSelectFolder(ALL_FOLDERS_ID)}
           />
           {folders.map((folder) => (
@@ -118,6 +133,7 @@ export function NotesListPane({
               label={folder.name}
               count={folderCounts[folder.id] ?? 0}
               selected={activeFolderId === folder.id}
+              isOnChrome={isAttachedToHeader}
               onPress={() => onSelectFolder(folder.id)}
             />
           ))}
@@ -244,12 +260,21 @@ interface FolderChipProps {
   readonly label: string;
   readonly count: number;
   readonly selected: boolean;
+  readonly isOnChrome: boolean;
   readonly onPress: () => void;
 }
 
-function FolderChip({ id, label, count, selected, onPress }: FolderChipProps) {
-  const { theme } = useTheme();
+function FolderChip({
+  id,
+  label,
+  count,
+  selected,
+  isOnChrome,
+  onPress,
+}: FolderChipProps) {
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
 
   return (
     <Pressable
@@ -261,13 +286,15 @@ function FolderChip({ id, label, count, selected, onPress }: FolderChipProps) {
       style={({ pressed }) => [
         styles.folderChip,
         {
-          borderRadius: radii.pill,
+          borderRadius: chipRadius,
           borderColor: selected ? colors.selectionBorder : colors.borderHairline,
           backgroundColor: selected
             ? colors.selectionBg
             : pressed
               ? colors.bgHover
-              : colors.bgSubtle,
+              : isOnChrome
+                ? 'transparent'
+                : colors.bgSubtle,
         },
       ]}
     >
@@ -275,7 +302,7 @@ function FolderChip({ id, label, count, selected, onPress }: FolderChipProps) {
         numberOfLines={1}
         style={[
           typography.caption,
-          { color: selected ? colors.accentText : colors.textPrimary },
+          { color: selected ? colors.accentText : colors.textSecondary },
         ]}
       >
         {label}
@@ -283,6 +310,7 @@ function FolderChip({ id, label, count, selected, onPress }: FolderChipProps) {
       <Text
         style={[
           typography.monoSmall,
+          styles.tabular,
           { color: selected ? colors.accentText : colors.textMuted },
         ]}
       >
@@ -330,11 +358,14 @@ const styles = StyleSheet.create({
   folderChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
     borderWidth: 1,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     minHeight: 32,
+  },
+  tabular: {
+    fontVariant: ['tabular-nums'],
   },
   rowContent: {
     gap: 4,

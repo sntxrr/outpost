@@ -2,7 +2,14 @@ import { Inbox, Mail, Undo2, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { useOptionalShell } from '@/navigation';
+import { useResponsiveLayout } from '@/layout';
+import {
+  ShellHeaderPicker,
+  useOptionalShell,
+  useShellHeaderSlot,
+  type ShellHeaderPickerOption,
+  type ShellHeaderSlotConfig,
+} from '@/navigation';
 import { TwoPaneLayout } from '@/surfaces';
 import {
   syntheticMailThreads,
@@ -16,6 +23,7 @@ import { EmailFilterBar } from './EmailFilterBar';
 import { EmailThreadView } from './EmailThreadView';
 import { SwipeableEmailRow } from './SwipeableEmailRow';
 import {
+  EMAIL_FILTER_OPTIONS,
   getEmailFilterCounts,
   matchesEmailFilter,
   type ArchivedUndoState,
@@ -33,6 +41,7 @@ export interface EmailScreenProps {
  * - Responsive 2-pane reader on tablets (>= 800pt) and single-pane drill-in on phones
  */
 export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScreenProps) {
+  const layout = useResponsiveLayout();
   const shell = useOptionalShell();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
@@ -76,6 +85,7 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
     (nextFilter: EmailMailboxFilter) => {
       setFilter(nextFilter);
       setOpenSwipeId(null);
+      setDetailOpen(false);
       const nextVisible = threads.filter((t) => matchesEmailFilter(t, nextFilter));
       if (!nextVisible.some((t) => t.id === selectedId)) {
         setSelectedId(nextVisible[0]?.id ?? '');
@@ -83,6 +93,48 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
     },
     [selectedId, threads],
   );
+
+  const handleToggleQuickFilter = useCallback(
+    (quickFilter: EmailMailboxFilter) => {
+      handleSelectFilter(filter === quickFilter ? 'inbox' : quickFilter);
+    },
+    [filter, handleSelectFilter],
+  );
+
+  const mailboxOptions = useMemo<readonly ShellHeaderPickerOption<EmailMailboxFilter>[]>(
+    () =>
+      EMAIL_FILTER_OPTIONS.map((option) => ({
+        id: option.id,
+        label: option.label,
+        count: counts[option.id],
+        testID: `email-mailbox-option-${option.id}`,
+        countTestID: `email-mailbox-count-${option.id}`,
+      })),
+    [counts],
+  );
+
+  const hasAttachedStrip = layout.paneCount === 1 && !detailOpen;
+
+  const headerSlot = useMemo<ShellHeaderSlotConfig>(
+    () => ({
+      title: (
+        <ShellHeaderPicker
+          testID="email-mailbox-picker"
+          menuTitle="Mailboxes"
+          accessibilityPrefix="Mailbox"
+          selectedId={filter}
+          options={mailboxOptions}
+          showTriggerCount
+          triggerCountTestID="email-mailbox-picker-count"
+          onSelect={handleSelectFilter}
+        />
+      ),
+      hasAttachedStrip,
+    }),
+    [filter, handleSelectFilter, hasAttachedStrip, mailboxOptions],
+  );
+
+  const inShellHeader = useShellHeaderSlot('email', headerSlot);
 
   const handleSelectThread = useCallback((threadId: string) => {
     setSelectedId(threadId);
@@ -227,8 +279,10 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
         activeFilter={filter}
         counts={counts}
         showAvatars={showAvatars}
+        mode={inShellHeader ? 'quick-filters' : 'full'}
+        isAttachedToHeader={hasAttachedStrip && inShellHeader}
         onToggleAvatars={() => setShowAvatars((prev) => !prev)}
-        onSelectFilter={handleSelectFilter}
+        onSelectFilter={inShellHeader ? handleToggleQuickFilter : handleSelectFilter}
       />
 
       {visibleThreads.length === 0 ? (
