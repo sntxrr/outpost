@@ -1,0 +1,1870 @@
+import {
+  newIdempotencyKey,
+  recordQuerySeq,
+  type OutpostApiClient,
+  type components,
+} from '@outpost/api-client';
+import type { QueryClient } from '@tanstack/react-query';
+
+import { APP_DRAWER_EDGE_SWIPE_WIDTH } from '../../navigation/AppDrawer';
+import {
+  MAIL_PENDING_ACTIONS,
+  MAIL_QUEUE_ERROR_CODES,
+  MAIL_SEND_AUTO_REPLAY_WINDOW_MS,
+  enqueueMailSnooze,
+  enqueueMailTriageAction,
+  type MailDraftCreatePayload,
+  type MailDraftSendPayload,
+  type PendingChangesEngine,
+} from '../../queue';
+import {
+  upsertMailConversationsFromSummaries,
+  upsertMailMessagesFromSummaries,
+  type CacheStore,
+  type PendingChangeRecord,
+} from '../../storage';
+import {
+  BUILT_IN_MAIL_VIEWS,
+  type MailSwipeAction,
+} from '../settings/mail-settings-service';
+
+export type MailAccountResource = components['schemas']['MailAccountResource'];
+export type MailAddress = components['schemas']['MailAddress'];
+export type MailConversationSummary = components['schemas']['MailConversationSummary'];
+export type MailDraftsViewItem = components['schemas']['MailDraftsViewItem'];
+export type MailDraftsViewPage = components['schemas']['MailDraftsViewPage'];
+export type MailFolderResource = components['schemas']['MailFolderResource'];
+export type MailFollowUpCounts = components['schemas']['MailFollowUpCounts'];
+export type MailFollowUpListResponse = components['schemas']['MailFollowUpListResponse'];
+export type MailFollowUpResource = components['schemas']['MailFollowUpResource'];
+export type MailMessageSummary = components['schemas']['MailMessageSummary'];
+export type MailOutboxResource = components['schemas']['MailOutboxResource'];
+export type MailScheduledPage = components['schemas']['MailScheduledPage'];
+export type MailSnoozeCounts = components['schemas']['MailSnoozeCounts'];
+export type MailViewResource = components['schemas']['MailViewResource'];
+export type SenderPhoto = components['schemas']['SenderPhoto'];
+
+export type MailUnifiedViewId =
+  | 'all_inboxes'
+  | 'flagged'
+  | 'snoozed'
+  | 'drafts'
+  | 'sent'
+  | 'all_mail';
+
+export type MailBadgeMode = 'count' | 'dot' | 'off';
+export type MailListSort = 'default' | 'newest';
+export type MailWeekStart = 'sunday' | 'monday';
+
+export type MailSelection =
+  | { readonly kind: 'unified'; readonly id: MailUnifiedViewId }
+  | { readonly kind: 'follow_ups' }
+  | { readonly kind: 'scheduled' }
+  | { readonly kind: 'outbox' }
+  | { readonly kind: 'waiting_to_send' }
+  | { readonly kind: 'mail_view'; readonly id: string }
+  | { readonly kind: 'folder'; readonly id: string };
+
+export interface EmailListItem {
+  readonly id: string;
+  readonly mode: 'grouped' | 'flat';
+  readonly latestMessageId: string;
+  /** Explicit snapshotted `msg_...` IDs for offline-safe triage (never `conversation_ids`). */
+  readonly messageIds: readonly string[];
+  readonly threadId: string;
+  readonly accountId: string;
+  readonly folderId: string;
+  readonly from: MailAddress | null;
+  readonly participants: readonly MailAddress[];
+  readonly subject: string;
+  readonly snippet: string;
+  readonly sortAt: string;
+  readonly receivedAt: string;
+  readonly isRead: boolean;
+  readonly isFlagged: boolean;
+  readonly isPinned: boolean;
+  readonly hasAttachments: boolean;
+  readonly messageCount: number;
+  readonly unreadCount: number;
+  readonly hasDraft: boolean;
+  readonly draftId: string | null;
+  readonly draftSnippet: string | null;
+  readonly draftUpdatedAt: string | null;
+  readonly draftCount: number;
+  readonly snoozedUntil: string | null;
+  readonly canMoveToInbox: boolean;
+  /** Optional DMARC verification flag when known on the row. Defaults to true when server evaluated. */
+  readonly dmarcPassed?: boolean;
+}
+
+export interface EmailListSection {
+  readonly key: string;
+  readonly label: string;
+  readonly kind: 'pinned' | 'date';
+  readonly data: readonly EmailListItem[];
+  readonly totalCount: number;
+}
+
+export type MailTriageActionKind =
+  | 'archive'
+  | 'move_to_inbox'
+  | 'trash'
+  | 'delete'
+  | 'spam'
+  | 'not_spam'
+  | 'mark_read'
+  | 'mark_unread'
+  | 'pin'
+  | 'unpin'
+  | 'star'
+  | 'unstar'
+  | 'snooze'
+  | 'move';
+
+export interface ResolvedSwipeAction {
+  readonly actionKind: MailTriageActionKind;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly tone: 'accent' | 'neutral' | 'warn' | 'danger';
+  readonly onlineOnly: boolean;
+  readonly requiresPicker?: 'snooze' | 'move';
+}
+
+export type ResolvedRowAvatar =
+  | { readonly kind: 'contact'; readonly url: string; readonly contactId?: string }
+  | { readonly kind: 'bimi'; readonly url: string }
+  | {
+      readonly kind: 'initials';
+      readonly initials: string;
+      readonly backgroundColor: string;
+      readonly textColor: string;
+    };
+
+export interface MailFolderNode {
+  readonly folder: MailFolderResource;
+  readonly children: readonly MailFolderNode[];
+}
+
+export type DrawerBadge =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'dot'; readonly ariaLabel: string }
+  | { readonly kind: 'count'; readonly text: string; readonly ariaLabel: string };
+
+export interface WaitingToSendItemSummary {
+  readonly recordId: string;
+  readonly itemKey: string;
+  readonly action: string;
+  readonly localDraftId: string | null;
+  readonly serverDraftId: string | null;
+  readonly subject: string;
+  readonly recipientsLabel: string;
+  readonly status: PendingChangeRecord['status'];
+  readonly createdAt: string;
+  readonly lastError: string | null;
+  readonly lastErrorCode: string | null;
+  readonly isExpired24h: boolean;
+  readonly requiresForegroundCalendarConfirm: boolean;
+  readonly deliverAt: string | null;
+}
+
+export const MAIL_QUERY_KEYS = {
+  root: ['mail'] as const,
+  accounts: ['mail', 'accounts'] as const,
+  folders: ['mail', 'folders'] as const,
+  views: ['mail', 'views'] as const,
+  followUps: ['mail', 'follow-ups'] as const,
+  followUpCounts: ['mail', 'follow-ups', 'counts'] as const,
+  snoozeCounts: ['mail', 'snoozes', 'counts'] as const,
+  draftsView: ['mail', 'drafts', 'view'] as const,
+  scheduled: ['mail', 'scheduled'] as const,
+  outbox: ['mail', 'outbox'] as const,
+  remoteImageSenders: ['mail', 'remote-image-senders'] as const,
+  senderPhotos: (key: string) => ['mail', 'sender-photos', key] as const,
+  list: (
+    selectionKey: string,
+    grouping: boolean,
+    sort: MailListSort,
+  ) => ['mail', 'list', selectionKey, grouping ? 'grouped' : 'flat', sort] as const,
+};
+
+export const UNIFIED_VIEW_ITEMS: readonly {
+  readonly id: MailUnifiedViewId | 'follow_ups' | 'scheduled';
+  readonly label: string;
+}[] = [
+  { id: 'all_inboxes', label: 'All Inboxes' },
+  { id: 'flagged', label: 'Starred' },
+  { id: 'snoozed', label: 'Snoozed' },
+  { id: 'follow_ups', label: 'Follow-ups' },
+  { id: 'scheduled', label: 'Scheduled' },
+  { id: 'drafts', label: 'Drafts' },
+  { id: 'sent', label: 'Sent' },
+  { id: 'all_mail', label: 'All Mail' },
+] as const;
+
+const BUILT_IN_VIEW_ORDER: readonly string[] = BUILT_IN_MAIL_VIEWS.map((v) => v.id);
+
+const FOLDER_ROLE_ORDER = [
+  'inbox',
+  'snoozed',
+  'drafts',
+  'sent',
+  'archive',
+  'spam',
+  'trash',
+] as const;
+
+const FOLDER_ROLE_LABELS: Readonly<Record<string, string>> = {
+  inbox: 'Inbox',
+  snoozed: 'Snoozed',
+  drafts: 'Drafts',
+  sent: 'Sent',
+  archive: 'Archive',
+  spam: 'Spam',
+  trash: 'Trash',
+};
+
+const DAY_MS = 86_400_000;
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+export function serializeMailSelection(selection: MailSelection): string {
+  switch (selection.kind) {
+    case 'unified':
+      return `unified:${selection.id}`;
+    case 'mail_view':
+      return `mail_view:${selection.id}`;
+    case 'folder':
+      return `folder:${selection.id}`;
+    case 'follow_ups':
+    case 'scheduled':
+    case 'outbox':
+    case 'waiting_to_send':
+      return selection.kind;
+  }
+}
+
+export function selectionTitle(
+  selection: MailSelection,
+  folders: readonly MailFolderResource[],
+  views: readonly MailViewResource[],
+): string {
+  switch (selection.kind) {
+    case 'unified':
+      return UNIFIED_VIEW_ITEMS.find((v) => v.id === selection.id)?.label ?? 'Mail';
+    case 'follow_ups':
+      return 'Follow-ups';
+    case 'scheduled':
+      return 'Scheduled';
+    case 'outbox':
+      return 'Outbox';
+    case 'waiting_to_send':
+      return 'Waiting to send';
+    case 'mail_view':
+      return views.find((v) => v.id === selection.id)?.name ?? 'View';
+    case 'folder': {
+      const folder = folders.find((f) => f.id === selection.id);
+      return folder ? folderDisplayLabel(folder) : 'Folder';
+    }
+  }
+}
+
+export function isMultiAccountSelection(selection: MailSelection): boolean {
+  return selection.kind !== 'folder';
+}
+
+export function resolveFolderRole(
+  selection: MailSelection,
+  folders: readonly MailFolderResource[],
+): string | undefined {
+  if (selection.kind === 'folder') {
+    return folders.find((f) => f.id === selection.id)?.role || undefined;
+  }
+  if (selection.kind === 'unified') {
+    switch (selection.id) {
+      case 'all_inboxes':
+        return 'inbox';
+      case 'snoozed':
+        return 'snoozed';
+      case 'sent':
+        return 'sent';
+      case 'drafts':
+        return 'drafts';
+      default:
+        return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function defaultMailSelection(
+  accounts: readonly MailAccountResource[],
+  folders: readonly MailFolderResource[],
+  startupAccountId = '',
+): MailSelection {
+  const target = startupAccountId
+    ? accounts.find((a) => a.id === startupAccountId)
+    : accounts.length === 1
+      ? accounts[0]
+      : undefined;
+  if (target) {
+    const inbox = folders.find((f) => f.account_id === target.id && f.role === 'inbox');
+    if (inbox) {
+      return { kind: 'folder', id: inbox.id };
+    }
+  }
+  return { kind: 'unified', id: 'all_inboxes' };
+}
+
+export function allInboxesUnreadCount(
+  accounts: readonly MailAccountResource[],
+  folders: readonly MailFolderResource[],
+): number {
+  const included = new Set(
+    accounts.filter((a) => a.include_in_all_inboxes).map((a) => a.id),
+  );
+  return folders
+    .filter((f) => f.role === 'inbox' && included.has(f.account_id))
+    .reduce((sum, f) => sum + f.unread_count, 0);
+}
+
+export function isPinnedFirstSelection(
+  selection: MailSelection,
+  selectedFolderRole: string | undefined,
+  sort: MailListSort = 'default',
+): boolean {
+  if (sort === 'newest') {
+    return false;
+  }
+  if (selection.kind === 'folder') {
+    return selectedFolderRole === 'inbox';
+  }
+  if (selection.kind === 'unified') {
+    return selection.id === 'all_inboxes';
+  }
+  return false;
+}
+
+export function shouldGroupByDate(
+  selection: MailSelection,
+  selectedFolderRole: string | undefined,
+): boolean {
+  if (
+    selection.kind === 'scheduled' ||
+    selection.kind === 'follow_ups' ||
+    selection.kind === 'outbox' ||
+    selection.kind === 'waiting_to_send'
+  ) {
+    return false;
+  }
+  if (selection.kind === 'unified' && selection.id === 'drafts') {
+    return false;
+  }
+  if (selection.kind === 'folder' && selectedFolderRole === 'drafts') {
+    return false;
+  }
+  return true;
+}
+
+export function normalizeConversationSummary(
+  conv: MailConversationSummary,
+  folderId = '',
+): EmailListItem {
+  const primarySender = conv.from ?? conv.participants?.[0] ?? null;
+  const sortAt = conv.sort_at || conv.draft_updated_at || conv.latest_at;
+  return {
+    id: conv.id,
+    mode: 'grouped',
+    latestMessageId: conv.latest_message_id,
+    messageIds: conv.latest_message_id ? [conv.latest_message_id] : [],
+    threadId: conv.id,
+    accountId: conv.account_id,
+    folderId,
+    from: primarySender,
+    participants: conv.participants ?? (primarySender ? [primarySender] : []),
+    subject: conv.subject || '(No subject)',
+    snippet: conv.snippet ?? '',
+    sortAt,
+    receivedAt: conv.latest_at,
+    isRead: conv.is_read,
+    isFlagged: conv.is_flagged,
+    isPinned: conv.is_pinned,
+    hasAttachments: conv.has_attachments,
+    messageCount: conv.message_count,
+    unreadCount: conv.unread_count,
+    hasDraft: Boolean(conv.has_draft),
+    draftId: conv.draft_id ?? null,
+    draftSnippet: conv.draft_snippet ?? null,
+    draftUpdatedAt: conv.draft_updated_at ?? null,
+    draftCount: conv.draft_count ?? (conv.has_draft ? 1 : 0),
+    snoozedUntil: conv.snoozed_until ?? null,
+    canMoveToInbox: Boolean(conv.can_move_to_inbox),
+  };
+}
+
+export function normalizeMessageSummary(msg: MailMessageSummary): EmailListItem {
+  const sortAt = msg.sort_at || msg.draft_updated_at || msg.received_at;
+  return {
+    id: msg.id,
+    mode: 'flat',
+    latestMessageId: msg.id,
+    messageIds: [msg.id],
+    threadId: msg.thread_id,
+    accountId: msg.account_id,
+    folderId: msg.folder_id,
+    from: msg.from ?? null,
+    participants: msg.from ? [msg.from] : [],
+    subject: msg.subject || '(No subject)',
+    snippet: msg.snippet ?? '',
+    sortAt,
+    receivedAt: msg.received_at,
+    isRead: msg.is_read,
+    isFlagged: msg.is_flagged,
+    isPinned: msg.is_pinned,
+    hasAttachments: msg.has_attachments,
+    messageCount: 1,
+    unreadCount: msg.is_read ? 0 : 1,
+    hasDraft: Boolean(msg.has_draft || msg.is_draft),
+    draftId: msg.draft_id ?? null,
+    draftSnippet: msg.draft_snippet ?? null,
+    draftUpdatedAt: msg.draft_updated_at ?? null,
+    draftCount: msg.has_draft ? 1 : 0,
+    snoozedUntil: msg.snoozed_until ?? null,
+    canMoveToInbox: false,
+  };
+}
+
+interface CalendarDay {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly weekday: number;
+  readonly dayNum: number;
+}
+
+function calendarDayInTimeZone(date: Date, timeZone?: string): CalendarDay | null {
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      ...(timeZone ? { timeZone } : {}),
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const parts = formatter.formatToParts(date);
+    const year = Number(parts.find((p) => p.type === 'year')?.value);
+    const month = Number(parts.find((p) => p.type === 'month')?.value);
+    const day = Number(parts.find((p) => p.type === 'day')?.value);
+    if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+      return null;
+    }
+    const utc = new Date(Date.UTC(year, month - 1, day));
+    return {
+      year,
+      month,
+      day,
+      weekday: utc.getUTCDay(),
+      dayNum: Math.floor(utc.getTime() / DAY_MS),
+    };
+  } catch {
+    const year = date.getUTCFullYear();
+    const month = date.getUTCMonth() + 1;
+    const day = date.getUTCDate();
+    const utc = new Date(Date.UTC(year, month - 1, day));
+    return {
+      year,
+      month,
+      day,
+      weekday: utc.getUTCDay(),
+      dayNum: Math.floor(utc.getTime() / DAY_MS),
+    };
+  }
+}
+
+function weekStartOffset(weekday: number, weekStart: MailWeekStart): number {
+  return weekStart === 'monday' ? (weekday + 6) % 7 : weekday;
+}
+
+export interface GroupEmailListOptions {
+  readonly pinnedFirst: boolean;
+  readonly now?: Date;
+  readonly timeZone?: string;
+  readonly weekStart?: MailWeekStart;
+  readonly collapsedKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Groups email rows into an optional top Pinned section followed by collapsible
+ * chronological date buckets (`Today`, `Yesterday`, `This week`, `Last week`,
+ * `Earlier this month`, `Last month`, `<Month Year>`).
+ */
+export function groupEmailListItems(
+  items: readonly EmailListItem[],
+  options: GroupEmailListOptions,
+): EmailListSection[] {
+  if (items.length === 0) {
+    return [];
+  }
+  const now = options.now ?? new Date();
+  const weekStart: MailWeekStart = options.weekStart ?? 'sunday';
+  const today =
+    calendarDayInTimeZone(now, options.timeZone) ?? calendarDayInTimeZone(new Date(), 'UTC')!;
+  const thisWeekStart = today.dayNum - weekStartOffset(today.weekday, weekStart);
+  const lastWeekStart = thisWeekStart - 7;
+  const lastMonthYear = today.month === 1 ? today.year - 1 : today.year;
+  const lastMonth = today.month === 1 ? 12 : today.month - 1;
+
+  const pinnedRows: EmailListItem[] = [];
+  const buckets = new Map<string, { label: string; rows: EmailListItem[] }>();
+
+  for (const item of items) {
+    if (options.pinnedFirst && item.isPinned) {
+      pinnedRows.push(item);
+      continue;
+    }
+    const ts = item.sortAt || item.receivedAt;
+    const rowDay = calendarDayInTimeZone(new Date(ts), options.timeZone);
+    let key: string;
+    let label: string;
+    if (!rowDay) {
+      key = 'older';
+      label = 'Older';
+    } else if (rowDay.dayNum >= today.dayNum) {
+      key = 'today';
+      label = 'Today';
+    } else if (rowDay.dayNum === today.dayNum - 1) {
+      key = 'yesterday';
+      label = 'Yesterday';
+    } else if (rowDay.dayNum >= thisWeekStart) {
+      key = 'this_week';
+      label = 'This week';
+    } else if (rowDay.dayNum >= lastWeekStart) {
+      key = 'last_week';
+      label = 'Last week';
+    } else if (rowDay.year === today.year && rowDay.month === today.month) {
+      key = 'earlier_this_month';
+      label = 'Earlier this month';
+    } else if (rowDay.year === lastMonthYear && rowDay.month === lastMonth) {
+      key = 'last_month';
+      label = 'Last month';
+    } else {
+      const monthPadded = String(rowDay.month).padStart(2, '0');
+      key = `month:${rowDay.year}-${monthPadded}`;
+      const monthName = MONTH_NAMES[rowDay.month - 1] ?? monthPadded;
+      label = `${monthName} ${rowDay.year}`;
+    }
+
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.rows.push(item);
+    } else {
+      buckets.set(key, { label, rows: [item] });
+    }
+  }
+
+  const collapsed = options.collapsedKeys;
+  const sections: EmailListSection[] = [];
+  if (pinnedRows.length > 0) {
+    sections.push({
+      key: 'pinned',
+      label: 'Pinned',
+      kind: 'pinned',
+      data: collapsed?.has('pinned') ? [] : pinnedRows,
+      totalCount: pinnedRows.length,
+    });
+  }
+  for (const [key, entry] of buckets.entries()) {
+    sections.push({
+      key,
+      label: entry.label,
+      kind: 'date',
+      data: collapsed?.has(key) ? [] : entry.rows,
+      totalCount: entry.rows.length,
+    });
+  }
+  return sections;
+}
+
+export function formatEmailTimestamp(iso: string, now: Date = new Date()): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) {
+    return '';
+  }
+  const sameDay =
+    parsed.getFullYear() === now.getFullYear() &&
+    parsed.getMonth() === now.getMonth() &&
+    parsed.getDate() === now.getDate();
+  if (sameDay) {
+    try {
+      return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    } catch {
+      return `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`;
+    }
+  }
+  const sameYear = parsed.getFullYear() === now.getFullYear();
+  try {
+    return parsed.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      ...(sameYear ? {} : { year: 'numeric' }),
+    });
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+export function availableActionsForRole(
+  folderRole: string | undefined,
+): ReadonlySet<MailTriageActionKind> {
+  const marks: MailTriageActionKind[] = [
+    'mark_read',
+    'mark_unread',
+    'star',
+    'unstar',
+    'pin',
+    'unpin',
+    'move',
+  ];
+  switch (folderRole) {
+    case 'inbox':
+    case 'snoozed':
+      return new Set<MailTriageActionKind>([...marks, 'archive', 'trash', 'spam', 'snooze']);
+    case 'trash':
+      return new Set<MailTriageActionKind>([
+        ...marks,
+        'archive',
+        'move_to_inbox',
+        'spam',
+        'delete',
+      ]);
+    case 'spam':
+      return new Set<MailTriageActionKind>([...marks, 'not_spam', 'trash', 'delete']);
+    case 'archive':
+      return new Set<MailTriageActionKind>([...marks, 'move_to_inbox', 'trash', 'spam']);
+    case 'sent':
+    case 'drafts':
+      return new Set<MailTriageActionKind>([...marks, 'trash']);
+    default:
+      return new Set<MailTriageActionKind>([
+        ...marks,
+        'archive',
+        'move_to_inbox',
+        'trash',
+        'spam',
+        'snooze',
+      ]);
+  }
+}
+
+function makeResolvedAction(
+  actionKind: MailTriageActionKind,
+): ResolvedSwipeAction {
+  switch (actionKind) {
+    case 'archive':
+      return {
+        actionKind,
+        label: 'Archive',
+        shortLabel: 'Archive',
+        tone: 'warn',
+        onlineOnly: false,
+      };
+    case 'move_to_inbox':
+      return {
+        actionKind,
+        label: 'Move to Inbox',
+        shortLabel: 'Inbox',
+        tone: 'accent',
+        onlineOnly: false,
+      };
+    case 'not_spam':
+      return {
+        actionKind,
+        label: 'Not spam',
+        shortLabel: 'Not spam',
+        tone: 'accent',
+        onlineOnly: false,
+      };
+    case 'delete':
+      return {
+        actionKind,
+        label: 'Delete forever',
+        shortLabel: 'Delete',
+        tone: 'danger',
+        onlineOnly: true,
+      };
+    case 'trash':
+      return {
+        actionKind,
+        label: 'Trash',
+        shortLabel: 'Trash',
+        tone: 'danger',
+        onlineOnly: false,
+      };
+    case 'spam':
+      return {
+        actionKind,
+        label: 'Report spam',
+        shortLabel: 'Spam',
+        tone: 'danger',
+        onlineOnly: false,
+      };
+    case 'mark_read':
+      return {
+        actionKind,
+        label: 'Mark read',
+        shortLabel: 'Read',
+        tone: 'accent',
+        onlineOnly: false,
+      };
+    case 'mark_unread':
+      return {
+        actionKind,
+        label: 'Mark unread',
+        shortLabel: 'Unread',
+        tone: 'accent',
+        onlineOnly: false,
+      };
+    case 'pin':
+      return {
+        actionKind,
+        label: 'Pin',
+        shortLabel: 'Pin',
+        tone: 'accent',
+        onlineOnly: false,
+      };
+    case 'unpin':
+      return {
+        actionKind,
+        label: 'Unpin',
+        shortLabel: 'Unpin',
+        tone: 'neutral',
+        onlineOnly: false,
+      };
+    case 'star':
+      return {
+        actionKind,
+        label: 'Star',
+        shortLabel: 'Star',
+        tone: 'warn',
+        onlineOnly: false,
+      };
+    case 'unstar':
+      return {
+        actionKind,
+        label: 'Unstar',
+        shortLabel: 'Unstar',
+        tone: 'neutral',
+        onlineOnly: false,
+      };
+    case 'snooze':
+      return {
+        actionKind,
+        label: 'Snooze',
+        shortLabel: 'Snooze',
+        tone: 'accent',
+        onlineOnly: false,
+        requiresPicker: 'snooze',
+      };
+    case 'move':
+      return {
+        actionKind,
+        label: 'Move to folder',
+        shortLabel: 'Move',
+        tone: 'neutral',
+        onlineOnly: false,
+        requiresPicker: 'move',
+      };
+  }
+}
+
+/**
+ * Resolves a synced `MailSwipeAction` into a concrete contextual triage action:
+ * - `archive` adapts contextually to `move_to_inbox` in Archive, `not_spam` in Spam,
+ *   and online-only `delete` (Delete forever) in Trash.
+ * - `toggle_read`, `pin`, and `star` always resolve to explicit absolute states
+ *   (`mark_read`/`mark_unread`, `pin`/`unpin`, `star`/`unstar`).
+ */
+export function resolveConfiguredSwipeAction(
+  configured: MailSwipeAction,
+  item: Pick<EmailListItem, 'isRead' | 'isPinned' | 'isFlagged'>,
+  folderRole: string | undefined,
+): ResolvedSwipeAction | null {
+  switch (configured) {
+    case 'none':
+      return null;
+    case 'archive':
+      if (folderRole === 'archive') {
+        return makeResolvedAction('move_to_inbox');
+      }
+      if (folderRole === 'spam') {
+        return makeResolvedAction('not_spam');
+      }
+      if (folderRole === 'trash') {
+        return makeResolvedAction('delete');
+      }
+      if (folderRole === 'sent' || folderRole === 'drafts') {
+        return makeResolvedAction('trash');
+      }
+      return makeResolvedAction('archive');
+    case 'trash':
+      if (folderRole === 'trash') {
+        return makeResolvedAction('delete');
+      }
+      return makeResolvedAction('trash');
+    case 'toggle_read':
+      return makeResolvedAction(item.isRead ? 'mark_unread' : 'mark_read');
+    case 'snooze':
+      if (!availableActionsForRole(folderRole).has('snooze')) {
+        return makeResolvedAction(item.isRead ? 'mark_unread' : 'mark_read');
+      }
+      return makeResolvedAction('snooze');
+    case 'pin':
+      return makeResolvedAction(item.isPinned ? 'unpin' : 'pin');
+    case 'star':
+      return makeResolvedAction(item.isFlagged ? 'unstar' : 'star');
+    case 'move':
+      return makeResolvedAction('move');
+  }
+}
+
+/**
+ * Builds contextual secondary swipe reveal buttons shown alongside the primary
+ * swipe action on a short swipe. Strictly deduplicates against both `primary`
+ * and `oppositePrimary` and filters to actions valid for `folderRole`.
+ */
+export function resolveSecondarySwipeActions(
+  side: 'left' | 'right',
+  primary: ResolvedSwipeAction | null,
+  oppositePrimary: ResolvedSwipeAction | null,
+  item: Pick<EmailListItem, 'isRead' | 'isPinned' | 'isFlagged'>,
+  folderRole: string | undefined,
+  maxSecondary = 2,
+): readonly ResolvedSwipeAction[] {
+  if (!primary) {
+    return [];
+  }
+  const allowed = availableActionsForRole(folderRole);
+  const used = new Set<MailTriageActionKind>([primary.actionKind]);
+  if (oppositePrimary) {
+    used.add(oppositePrimary.actionKind);
+  }
+
+  const candidateOrder: MailTriageActionKind[] =
+    side === 'left'
+      ? [
+          folderRole === 'trash' ? 'move_to_inbox' : 'trash',
+          'snooze',
+          'move',
+          folderRole === 'spam' ? 'delete' : 'archive',
+          item.isFlagged ? 'unstar' : 'star',
+        ]
+      : [
+          item.isPinned ? 'unpin' : 'pin',
+          item.isFlagged ? 'unstar' : 'star',
+          item.isRead ? 'mark_unread' : 'mark_read',
+          'snooze',
+          'move',
+        ];
+
+  const out: ResolvedSwipeAction[] = [];
+  for (const candidate of candidateOrder) {
+    if (out.length >= maxSecondary) {
+      break;
+    }
+    if (used.has(candidate) || !allowed.has(candidate)) {
+      continue;
+    }
+    used.add(candidate);
+    out.push(makeResolvedAction(candidate));
+  }
+  return out;
+}
+
+export interface ShouldStartRowSwipeInput {
+  readonly startX: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly hasLeftAction: boolean;
+  readonly hasRightAction: boolean;
+  readonly edgeBezelWidth?: number;
+}
+
+/**
+ * Horizontal gesture gate for Email rows:
+ * - Reserves the outer ~20pt left bezel (`APP_DRAWER_EDGE_SWIPE_WIDTH`) for `AppDrawer`.
+ * - Requires clear horizontal dominance over vertical scroll.
+ */
+export function shouldStartRowSwipe({
+  startX,
+  dx,
+  dy,
+  hasLeftAction,
+  hasRightAction,
+  edgeBezelWidth = APP_DRAWER_EDGE_SWIPE_WIDTH,
+}: ShouldStartRowSwipeInput): boolean {
+  if (Math.abs(dx) < 10) {
+    return false;
+  }
+  if (Math.abs(dx) <= Math.abs(dy) * 1.4) {
+    return false;
+  }
+  if (dx > 0) {
+    // Swiping right: reserve outer left bezel for AppDrawer.
+    if (startX <= edgeBezelWidth) {
+      return false;
+    }
+    return hasRightAction;
+  }
+  return hasLeftAction;
+}
+
+export function normalizeSenderEmail(raw?: string | null): string {
+  return (raw ?? '').trim().toLowerCase();
+}
+
+export function senderInitials(addr?: MailAddress | null): string {
+  const name = addr?.name?.trim();
+  if (name) {
+    const cleaned = name.replace(/^[\s"'([{<]+|[\s"')\]}>]+$/g, '');
+    const words = cleaned
+      .split(/\s+/)
+      .map((w) => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ''))
+      .filter((w) => w.length > 0);
+    if (words.length >= 2) {
+      return `${words[0]![0] ?? ''}${words[words.length - 1]![0] ?? ''}`.toUpperCase();
+    }
+    if (words.length === 1) {
+      return (words[0]![0] ?? '?').toUpperCase();
+    }
+  }
+  const email = addr?.address?.trim();
+  if (email) {
+    const local = email.split('@')[0] ?? email;
+    const parts = local.split(/[._+-]+/).filter((w) => w.length > 0);
+    if (parts.length >= 2) {
+      return `${parts[0]![0] ?? ''}${parts[1]![0] ?? ''}`.toUpperCase();
+    }
+    const first = local.replace(/[^A-Za-z0-9]/g, '')[0];
+    if (first) {
+      return first.toUpperCase();
+    }
+  }
+  return '?';
+}
+
+export function senderAvatarHue(seed: string): number {
+  const key = seed.trim().toLowerCase();
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) | 0;
+  }
+  return (Math.abs(hash) % 12) * 30;
+}
+
+const AVATAR_SWATCHES_LIGHT = [
+  { bg: '#FDE8E8', fg: '#9B1C1C' },
+  { bg: '#FEECDC', fg: '#9A3412' },
+  { bg: '#FEF3C7', fg: '#92400E' },
+  { bg: '#ECFCCB', fg: '#3F6212' },
+  { bg: '#DCFCE7', fg: '#166534' },
+  { bg: '#CCFBF1', fg: '#115E59' },
+  { bg: '#E0F2FE', fg: '#075985' },
+  { bg: '#DBEAFE', fg: '#1E40AF' },
+  { bg: '#E0E7FF', fg: '#3730A3' },
+  { bg: '#EDE9FE', fg: '#5B21B6' },
+  { bg: '#FAE8FF', fg: '#86198F' },
+  { bg: '#FCE7F3', fg: '#9D174D' },
+] as const;
+
+const AVATAR_SWATCHES_DARK = [
+  { bg: '#451A1A', fg: '#FCA5A5' },
+  { bg: '#431407', fg: '#FDBA74' },
+  { bg: '#451A03', fg: '#FCD34D' },
+  { bg: '#1A2E05', fg: '#BEF264' },
+  { bg: '#052E16', fg: '#86EFAC' },
+  { bg: '#042F2E', fg: '#5EEAD4' },
+  { bg: '#082F49', fg: '#7DD3FC' },
+  { bg: '#172554', fg: '#93C5FD' },
+  { bg: '#1E1B4B', fg: '#A5B4FC' },
+  { bg: '#2E1065', fg: '#C4B5FD' },
+  { bg: '#4A044E', fg: '#F0ABFC' },
+  { bg: '#500724', fg: '#F9A8D4' },
+] as const;
+
+export function senderPhotoEmailKey(email: string): string {
+  return `email:${normalizeSenderEmail(email)}`;
+}
+
+export function senderPhotoMessageKey(messageId: string): string {
+  return `msg:${messageId.trim()}`;
+}
+
+export function indexSenderPhotos(items: readonly SenderPhoto[]): Map<string, SenderPhoto> {
+  const map = new Map<string, SenderPhoto>();
+  for (const item of items) {
+    if (item.source === 'contact' && item.email) {
+      map.set(senderPhotoEmailKey(item.email), item);
+    } else if (item.message_id) {
+      map.set(senderPhotoMessageKey(item.message_id), item);
+    } else if (item.email) {
+      map.set(senderPhotoEmailKey(item.email), item);
+    }
+  }
+  return map;
+}
+
+export interface ResolveRowAvatarInput {
+  readonly sender?: MailAddress | null;
+  readonly messageId?: string | null;
+  readonly photos?: ReadonlyMap<string, SenderPhoto>;
+  /** Optional Workspace remote-image sender allowlist (lowercased addresses). */
+  readonly remoteImageAllowlist?: ReadonlySet<string>;
+  /** Optional DMARC verification state; BIMI requires DMARC pass. */
+  readonly dmarcPassed?: boolean;
+  readonly instanceUrl?: string | null;
+  readonly isDark: boolean;
+}
+
+function resolvePhotoUrl(rawUrl: string, instanceUrl?: string | null): string {
+  if (/^https?:\/\//i.test(rawUrl) || /^data:/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const base = instanceUrl?.trim().replace(/\/+$/, '');
+  if (base) {
+    return `${base}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+  }
+  return rawUrl;
+}
+
+/**
+ * Resolves sender avatar strictly in Wave 1 priority order:
+ * 1. Outpost Contact photo (`source === 'contact'`)
+ * 2. Verified BIMI brand logo (`source === 'bimi'`) when DMARC passed AND
+ *    sender is on the Workspace remote-image allowlist
+ * 3. Deterministic colored initials
+ */
+export function resolveRowAvatar({
+  sender,
+  messageId,
+  photos,
+  remoteImageAllowlist,
+  dmarcPassed = true,
+  instanceUrl,
+  isDark,
+}: ResolveRowAvatarInput): ResolvedRowAvatar {
+  const normEmail = normalizeSenderEmail(sender?.address);
+
+  if (photos && photos.size > 0) {
+    if (normEmail) {
+      const contactMatch = photos.get(senderPhotoEmailKey(normEmail));
+      if (contactMatch?.source === 'contact' && contactMatch.photo_url) {
+        return {
+          kind: 'contact',
+          url: resolvePhotoUrl(contactMatch.photo_url, instanceUrl),
+          contactId: contactMatch.contact_id,
+        };
+      }
+    }
+
+    const msgMatch = messageId ? photos.get(senderPhotoMessageKey(messageId)) : undefined;
+    const bimiCandidate =
+      msgMatch?.source === 'bimi'
+        ? msgMatch
+        : normEmail
+          ? photos.get(senderPhotoEmailKey(normEmail))
+          : undefined;
+
+    if (bimiCandidate?.source === 'bimi' && bimiCandidate.photo_url && dmarcPassed) {
+      const allowlistChecked =
+        remoteImageAllowlist === undefined ||
+        (normEmail.length > 0 && remoteImageAllowlist.has(normEmail));
+      if (allowlistChecked) {
+        return {
+          kind: 'bimi',
+          url: resolvePhotoUrl(bimiCandidate.photo_url, instanceUrl),
+        };
+      }
+    }
+  }
+
+  const seed = sender?.address?.trim() || sender?.name?.trim() || 'mail';
+  const swatchIdx = Math.floor(senderAvatarHue(seed) / 30) % 12;
+  const palette = isDark ? AVATAR_SWATCHES_DARK : AVATAR_SWATCHES_LIGHT;
+  const swatch = palette[swatchIdx] ?? palette[0];
+
+  return {
+    kind: 'initials',
+    initials: senderInitials(sender),
+    backgroundColor: swatch.bg,
+    textColor: swatch.fg,
+  };
+}
+
+/**
+ * Orders Mail Views for the App Drawer:
+ * - Built-in views in fixed order: VIP -> Invites -> Notifications -> Newsletters -> Purchases,
+ *   filtering out any slug present in `hiddenViews` or marked `hidden: true`.
+ * - Followed by enabled Mail Rule-backed views in `position ASC` (preserving server order
+ *   when positions are omitted).
+ */
+export function orderMailViews(
+  views: readonly (MailViewResource & { readonly position?: number })[],
+  hiddenViews: readonly string[] = [],
+): MailViewResource[] {
+  const hiddenSet = new Set(hiddenViews.map((slug) => slug.trim().toLowerCase()));
+  const builtinById = new Map<string, MailViewResource>();
+  const ruleViews: (MailViewResource & { readonly position?: number; readonly idx: number })[] = [];
+
+  views.forEach((view, idx) => {
+    if (view.kind === 'builtin') {
+      if (!view.hidden && !hiddenSet.has(view.id.toLowerCase())) {
+        builtinById.set(view.id.toLowerCase(), view);
+      }
+    } else if (!view.hidden) {
+      ruleViews.push({ ...view, idx });
+    }
+  });
+
+  const orderedBuiltins: MailViewResource[] = [];
+  for (const slug of BUILT_IN_VIEW_ORDER) {
+    const found = builtinById.get(slug);
+    if (found) {
+      orderedBuiltins.push(found);
+    }
+  }
+
+  ruleViews.sort((a, b) => {
+    const posA = typeof a.position === 'number' ? a.position : Number.MAX_SAFE_INTEGER;
+    const posB = typeof b.position === 'number' ? b.position : Number.MAX_SAFE_INTEGER;
+    if (posA !== posB) {
+      return posA - posB;
+    }
+    return a.idx - b.idx;
+  });
+
+  return [...orderedBuiltins, ...ruleViews];
+}
+
+export function canOverrideMailView(
+  view: Pick<MailViewResource, 'id' | 'supports_overrides'>,
+): boolean {
+  return Boolean(view.supports_overrides) && view.id.toLowerCase() !== 'vip';
+}
+
+export function followUpDrawerBadge(
+  dueCount: number,
+  badgeMode: MailBadgeMode,
+): DrawerBadge {
+  if (dueCount <= 0 || badgeMode === 'off') {
+    return { kind: 'none' };
+  }
+  const ariaLabel = `${dueCount} due`;
+  if (badgeMode === 'dot') {
+    return { kind: 'dot', ariaLabel };
+  }
+  return {
+    kind: 'count',
+    text: dueCount > 99 ? '99+' : String(dueCount),
+    ariaLabel,
+  };
+}
+
+export function mailViewDrawerBadge(
+  view: Pick<MailViewResource, 'unread_conversations' | 'unread_messages'>,
+  grouping: boolean,
+  badgeMode: MailBadgeMode,
+): DrawerBadge {
+  const unread = grouping ? view.unread_conversations : view.unread_messages;
+  if (unread <= 0 || badgeMode === 'off') {
+    return { kind: 'none' };
+  }
+  const ariaLabel = `${unread} unread`;
+  if (badgeMode === 'dot') {
+    return { kind: 'dot', ariaLabel };
+  }
+  return {
+    kind: 'count',
+    text: unread > 99 ? '99+' : String(unread),
+    ariaLabel,
+  };
+}
+
+export function folderDisplayLabel(folder: Pick<MailFolderResource, 'role' | 'display_name'>): string {
+  return (folder.role && FOLDER_ROLE_LABELS[folder.role]) || folder.display_name;
+}
+
+export function isProtectedFolder(folder: Pick<MailFolderResource, 'role'>): boolean {
+  return Boolean(folder.role);
+}
+
+function folderRoleRank(role?: string): number {
+  const idx = FOLDER_ROLE_ORDER.indexOf((role ?? '') as (typeof FOLDER_ROLE_ORDER)[number]);
+  return idx < 0 ? FOLDER_ROLE_ORDER.length : idx;
+}
+
+export function buildMailFolderTree(folders: readonly MailFolderResource[]): MailFolderNode[] {
+  const mutableNodes = new Map<string, { folder: MailFolderResource; children: MailFolderNode[] }>();
+  for (const folder of folders) {
+    mutableNodes.set(folder.id, { folder, children: [] });
+  }
+  const roots: { folder: MailFolderResource; children: MailFolderNode[] }[] = [];
+  for (const node of mutableNodes.values()) {
+    const parent = node.folder.parent_id ? mutableNodes.get(node.folder.parent_id) : undefined;
+    if (node.folder.role || !parent) {
+      roots.push(node);
+    } else {
+      parent.children.push(node);
+    }
+  }
+
+  const byName = (a: MailFolderNode, b: MailFolderNode) =>
+    a.folder.display_name.localeCompare(b.folder.display_name, undefined, {
+      sensitivity: 'base',
+      numeric: true,
+    });
+
+  const prune = (list: readonly MailFolderNode[]): MailFolderNode[] =>
+    list
+      .map((n) => ({ folder: n.folder, children: prune(n.children).sort(byName) }))
+      .filter((n) => n.folder.selectable || n.children.length > 0);
+
+  return prune(roots).sort(
+    (a, b) => folderRoleRank(a.folder.role) - folderRoleRank(b.folder.role) || byName(a, b),
+  );
+}
+
+export function isWaitingToSendExpired24h(
+  record: Pick<PendingChangeRecord, 'createdAt' | 'lastErrorCode'>,
+  nowMs: number = Date.now(),
+): boolean {
+  if (record.lastErrorCode === MAIL_QUEUE_ERROR_CODES.SEND_EXPIRED_24H) {
+    return true;
+  }
+  const createdMs = Date.parse(record.createdAt);
+  if (!Number.isFinite(createdMs)) {
+    return false;
+  }
+  return nowMs - createdMs >= MAIL_SEND_AUTO_REPLAY_WINDOW_MS;
+}
+
+export function extractWaitingToSendItems(
+  items: readonly PendingChangeRecord[],
+  nowMs: number = Date.now(),
+): WaitingToSendItemSummary[] {
+  const draftCreateByLocalId = new Map<string, MailDraftCreatePayload>();
+  for (const item of items) {
+    if (item.action === MAIL_PENDING_ACTIONS.DRAFT_CREATE) {
+      const payload = item.payload as MailDraftCreatePayload | undefined;
+      if (payload?.localDraftId) {
+        draftCreateByLocalId.set(payload.localDraftId, payload);
+      }
+    }
+  }
+
+  const result: WaitingToSendItemSummary[] = [];
+  for (const item of items) {
+    if (item.action !== MAIL_PENDING_ACTIONS.DRAFT_SEND) {
+      continue;
+    }
+    const payload = (item.payload ?? {}) as MailDraftSendPayload;
+    const createPayload = payload.localDraftId
+      ? draftCreateByLocalId.get(payload.localDraftId)
+      : undefined;
+    const draft = payload.draftForStagedFlush ?? createPayload?.draft;
+    const subject =
+      draft?.subject?.trim() || item.displayLabel?.trim() || '(No subject)';
+    const toList = draft?.to ?? [];
+    const recipientsLabel =
+      toList.length > 0
+        ? toList.map((r) => r.name || r.address).join(', ')
+        : 'Draft recipients';
+    const expired =
+      !payload.manualReconfirmedAt && isWaitingToSendExpired24h(item, nowMs);
+    const requiresForegroundCalendarConfirm =
+      Boolean(payload.hasCalendarInvite) &&
+      !payload.foregroundSendConfirmed &&
+      (item.lastErrorCode ===
+        MAIL_QUEUE_ERROR_CODES.CALENDAR_INVITE_REQUIRES_FOREGROUND_CONFIRMATION ||
+        item.status === 'waiting_user');
+
+    result.push({
+      recordId: item.id,
+      itemKey: item.itemKey,
+      action: item.action,
+      localDraftId: payload.localDraftId ?? null,
+      serverDraftId: payload.serverDraftId ?? null,
+      subject,
+      recipientsLabel,
+      status: item.status,
+      createdAt: item.createdAt,
+      lastError: item.lastError,
+      lastErrorCode: item.lastErrorCode,
+      isExpired24h: expired,
+      requiresForegroundCalendarConfirm,
+      deliverAt: payload.deliverAt ?? null,
+    });
+  }
+  return result;
+}
+
+export type HydrateMailSearchInput =
+  | {
+      readonly mode: 'grouped';
+      readonly folderId: string;
+      readonly conversations: readonly MailConversationSummary[];
+    }
+  | {
+      readonly mode: 'flat';
+      readonly folderId: string;
+      readonly messages: readonly MailMessageSummary[];
+    };
+
+/**
+ * Hydrates fetched Mail list pages into `cache.db`'s on-device FTS5 search index (#1087).
+ */
+export async function hydrateMailListIntoSearchIndex(
+  cache: CacheStore | null | undefined,
+  input: HydrateMailSearchInput,
+): Promise<void> {
+  if (!cache) {
+    return;
+  }
+  if (input.mode === 'grouped') {
+    if (input.conversations.length === 0) {
+      return;
+    }
+    await upsertMailConversationsFromSummaries(cache, input.conversations, {
+      folderId: input.folderId,
+    });
+    return;
+  }
+  if (input.messages.length === 0) {
+    return;
+  }
+  await upsertMailMessagesFromSummaries(cache, input.messages);
+}
+
+export interface FetchMailListPageOptions {
+  readonly selection: MailSelection;
+  readonly grouping: boolean;
+  readonly sort?: MailListSort;
+  readonly cursor?: string;
+  readonly limit?: number;
+  readonly signal?: AbortSignal;
+  readonly cacheStore?: CacheStore | null;
+  readonly queryClient?: QueryClient;
+}
+
+export interface MailListPageResult {
+  readonly items: readonly EmailListItem[];
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
+  readonly totalCount: number;
+}
+
+export async function fetchMailListPage(
+  apiClient: OutpostApiClient,
+  options: FetchMailListPageOptions,
+): Promise<MailListPageResult> {
+  const { selection, grouping, sort = 'default', cursor, limit = 50, signal, cacheStore } = options;
+  const folderId = selection.kind === 'folder' ? selection.id : '';
+
+  if (selection.kind === 'mail_view') {
+    if (grouping) {
+      const res = await apiClient.GET('/api/v1/mail/views/{id}/conversations', {
+        params: {
+          path: { id: selection.id },
+          query: {
+            ...(cursor ? { cursor } : {}),
+            limit,
+          },
+        },
+        signal,
+      });
+      if (!res.response.ok || !res.data) {
+        throw new Error(`Could not load Mail View (${res.response.status}).`);
+      }
+      const raw = res.data.items ?? [];
+      await hydrateMailListIntoSearchIndex(cacheStore, {
+        mode: 'grouped',
+        folderId: '',
+        conversations: raw,
+      });
+      return {
+        items: raw.map((c) => normalizeConversationSummary(c)),
+        nextCursor: res.data.next_cursor ?? null,
+        hasMore: Boolean(res.data.has_more),
+        totalCount: raw.length,
+      };
+    }
+
+    const res = await apiClient.GET('/api/v1/mail/views/{id}/messages', {
+      params: {
+        path: { id: selection.id },
+        query: {
+          ...(cursor ? { cursor } : {}),
+          limit,
+        },
+      },
+      signal,
+    });
+    if (!res.response.ok || !res.data) {
+      throw new Error(`Could not load Mail View (${res.response.status}).`);
+    }
+    const raw = res.data.items ?? [];
+    await hydrateMailListIntoSearchIndex(cacheStore, {
+      mode: 'flat',
+      folderId: '',
+      messages: raw,
+    });
+    return {
+      items: raw.map((m) => normalizeMessageSummary(m)),
+      nextCursor: res.data.next_cursor ?? null,
+      hasMore: Boolean(res.data.has_more),
+      totalCount: raw.length,
+    };
+  }
+
+  const unifiedView =
+    selection.kind === 'unified' ? selection.id : undefined;
+
+  if (grouping) {
+    const res = await apiClient.GET('/api/v1/mail/conversations', {
+      params: {
+        query: {
+          ...(folderId ? { folder_id: folderId } : { view: unifiedView ?? 'all_inboxes' }),
+          ...(cursor ? { cursor } : {}),
+          limit,
+        },
+      },
+      signal,
+    });
+    if (!res.response.ok || !res.data) {
+      throw new Error(`Could not load conversations (${res.response.status}).`);
+    }
+    if (options.queryClient) {
+      recordQuerySeq(res.response, {
+        client: options.queryClient,
+        queryKey: MAIL_QUERY_KEYS.list(serializeMailSelection(selection), true, sort),
+      });
+    }
+    const raw = res.data.items ?? [];
+    await hydrateMailListIntoSearchIndex(cacheStore, {
+      mode: 'grouped',
+      folderId,
+      conversations: raw,
+    });
+    return {
+      items: raw.map((c) => normalizeConversationSummary(c, folderId)),
+      nextCursor: res.data.next_cursor ?? null,
+      hasMore: Boolean(res.data.has_more),
+      totalCount: raw.length,
+    };
+  }
+
+  const res = await apiClient.GET('/api/v1/mail/messages', {
+    params: {
+      query: {
+        ...(folderId ? { folder_id: folderId } : { view: unifiedView ?? 'all_inboxes' }),
+        sort,
+        ...(cursor ? { cursor } : {}),
+        limit,
+      },
+    },
+    signal,
+  });
+  if (!res.response.ok || !res.data) {
+    throw new Error(`Could not load messages (${res.response.status}).`);
+  }
+  if (options.queryClient) {
+    recordQuerySeq(res.response, {
+      client: options.queryClient,
+      queryKey: MAIL_QUERY_KEYS.list(serializeMailSelection(selection), false, sort),
+    });
+  }
+  const raw = res.data.items ?? [];
+  await hydrateMailListIntoSearchIndex(cacheStore, {
+    mode: 'flat',
+    folderId,
+    messages: raw,
+  });
+  return {
+    items: raw.map((m) => normalizeMessageSummary(m)),
+    nextCursor: res.data.next_cursor ?? null,
+    hasMore: Boolean(res.data.has_more),
+    totalCount: raw.length,
+  };
+}
+
+export interface ExecuteMailTriageInput {
+  readonly actionKind: MailTriageActionKind;
+  /** Explicit snapshotted `msg_...` IDs. Never `conversation_ids`. */
+  readonly messageIds: readonly string[];
+  readonly destinationFolderId?: string;
+  readonly wakeAt?: string;
+  readonly displayLabel?: string;
+  readonly isOffline?: boolean;
+  readonly queueEngine?: PendingChangesEngine | null;
+  readonly apiClient?: OutpostApiClient | null;
+}
+
+export type ExecuteMailTriageResult =
+  | { readonly status: 'queued'; readonly record: PendingChangeRecord }
+  | { readonly status: 'sent' }
+  | { readonly status: 'offline_blocked'; readonly message: string }
+  | { readonly status: 'error'; readonly message: string };
+
+/**
+ * Executes a Mail triage action using explicit snapshotted `message_ids` and
+ * absolute read/pin/star states.
+ * - Offline-safe actions enqueue into `#1088`'s `PendingChangesEngine` when
+ *   available (triggering an immediate flush when online).
+ * - `delete` (Delete forever) is strictly online-only and refuses offline.
+ */
+export async function executeMailTriageAction(
+  input: ExecuteMailTriageInput,
+): Promise<ExecuteMailTriageResult> {
+  const uniqueIds = Array.from(
+    new Set(input.messageIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+  );
+  if (uniqueIds.length === 0) {
+    return { status: 'error', message: 'No messages selected.' };
+  }
+
+  if (input.actionKind === 'delete') {
+    if (input.isOffline) {
+      return {
+        status: 'offline_blocked',
+        message: 'Delete forever is only available when online.',
+      };
+    }
+    if (!input.apiClient) {
+      return { status: 'error', message: 'Not connected to Instance.' };
+    }
+    const res = await input.apiClient.POST('/api/v1/mail/messages/actions', {
+      body: {
+        action: 'delete',
+        message_ids: uniqueIds,
+      },
+    });
+    if (!res.response.ok) {
+      return {
+        status: 'error',
+        message: `Could not delete permanently (${res.response.status}).`,
+      };
+    }
+    return { status: 'sent' };
+  }
+
+  if (input.actionKind === 'move_to_inbox' || input.actionKind === 'not_spam') {
+    if (input.isOffline) {
+      return {
+        status: 'offline_blocked',
+        message:
+          input.actionKind === 'not_spam'
+            ? 'Not spam requires a connection.'
+            : 'Move to Inbox requires a connection.',
+      };
+    }
+    if (!input.apiClient) {
+      return { status: 'error', message: 'Not connected to Instance.' };
+    }
+    const res = await input.apiClient.POST('/api/v1/mail/messages/actions', {
+      body: {
+        action: input.actionKind,
+        message_ids: uniqueIds,
+      },
+    });
+    if (!res.response.ok) {
+      return {
+        status: 'error',
+        message: `Could not update messages (${res.response.status}).`,
+      };
+    }
+    return { status: 'sent' };
+  }
+
+  if (input.queueEngine) {
+    if (input.actionKind === 'snooze') {
+      const wakeAt = input.wakeAt?.trim();
+      if (!wakeAt) {
+        return { status: 'error', message: 'Choose a time to snooze until.' };
+      }
+      const record = await enqueueMailSnooze(input.queueEngine, {
+        messageIds: uniqueIds,
+        wakeAt,
+        displayLabel: input.displayLabel ?? 'Snooze mail',
+      });
+      if (!input.isOffline) {
+        void input.queueEngine.flush({ ignoreBackoff: true }).catch(() => undefined);
+      }
+      return { status: 'queued', record };
+    }
+
+    const pendingActionMap: Record<
+      Exclude<MailTriageActionKind, 'delete' | 'move_to_inbox' | 'not_spam' | 'snooze'>,
+      | typeof MAIL_PENDING_ACTIONS.MARK_READ
+      | typeof MAIL_PENDING_ACTIONS.MARK_UNREAD
+      | typeof MAIL_PENDING_ACTIONS.PIN
+      | typeof MAIL_PENDING_ACTIONS.UNPIN
+      | typeof MAIL_PENDING_ACTIONS.STAR
+      | typeof MAIL_PENDING_ACTIONS.UNSTAR
+      | typeof MAIL_PENDING_ACTIONS.ARCHIVE
+      | typeof MAIL_PENDING_ACTIONS.MOVE
+      | typeof MAIL_PENDING_ACTIONS.TRASH
+      | typeof MAIL_PENDING_ACTIONS.MARK_SPAM
+    > = {
+      mark_read: MAIL_PENDING_ACTIONS.MARK_READ,
+      mark_unread: MAIL_PENDING_ACTIONS.MARK_UNREAD,
+      pin: MAIL_PENDING_ACTIONS.PIN,
+      unpin: MAIL_PENDING_ACTIONS.UNPIN,
+      star: MAIL_PENDING_ACTIONS.STAR,
+      unstar: MAIL_PENDING_ACTIONS.UNSTAR,
+      archive: MAIL_PENDING_ACTIONS.ARCHIVE,
+      move: MAIL_PENDING_ACTIONS.MOVE,
+      trash: MAIL_PENDING_ACTIONS.TRASH,
+      spam: MAIL_PENDING_ACTIONS.MARK_SPAM,
+    };
+
+    const record = await enqueueMailTriageAction(input.queueEngine, {
+      action: pendingActionMap[input.actionKind],
+      messageIds: uniqueIds,
+      destinationFolderId: input.destinationFolderId,
+      displayLabel: input.displayLabel ?? null,
+    });
+    if (!input.isOffline) {
+      void input.queueEngine.flush({ ignoreBackoff: true }).catch(() => undefined);
+    }
+    return { status: 'queued', record };
+  }
+
+  // Fallback direct API execution when no PendingChangesEngine is mounted.
+  if (!input.apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+  if (input.actionKind === 'snooze') {
+    const wakeAt = input.wakeAt?.trim();
+    if (!wakeAt) {
+      return { status: 'error', message: 'Choose a time to snooze until.' };
+    }
+    const res = await input.apiClient.POST('/api/v1/mail/snoozes', {
+      body: {
+        message_ids: uniqueIds,
+        wake_at: wakeAt,
+      },
+    });
+    if (!res.response.ok) {
+      return { status: 'error', message: `Could not snooze mail (${res.response.status}).` };
+    }
+    return { status: 'sent' };
+  }
+
+  const serverActionMap: Record<
+    Exclude<MailTriageActionKind, 'delete' | 'move_to_inbox' | 'not_spam' | 'snooze'>,
+    components['schemas']['MailMessageActionRequest']['action']
+  > = {
+    mark_read: 'mark_read',
+    mark_unread: 'mark_unread',
+    pin: 'pin',
+    unpin: 'unpin',
+    star: 'flag',
+    unstar: 'unflag',
+    archive: 'archive',
+    move: 'move',
+    trash: 'trash',
+    spam: 'spam',
+  };
+
+  const res = await input.apiClient.POST('/api/v1/mail/messages/actions', {
+    body: {
+      action: serverActionMap[input.actionKind],
+      message_ids: uniqueIds,
+      ...(input.actionKind === 'move' && input.destinationFolderId
+        ? { destination_folder_id: input.destinationFolderId }
+        : {}),
+    },
+  });
+  if (!res.response.ok) {
+    return { status: 'error', message: `Could not update messages (${res.response.status}).` };
+  }
+  return { status: 'sent' };
+}
+
+export async function createCustomMailFolder(
+  apiClient: OutpostApiClient,
+  input: {
+    readonly accountId: string;
+    readonly name: string;
+    readonly parentFolderId?: string;
+  },
+): Promise<MailFolderResource> {
+  const res = await apiClient.POST('/api/v1/mail/folders', {
+    params: {
+      header: { 'Idempotency-Key': newIdempotencyKey() },
+    },
+    body: {
+      account_id: input.accountId,
+      name: input.name.trim(),
+      ...(input.parentFolderId ? { parent_folder_id: input.parentFolderId } : {}),
+    },
+  });
+  if (!res.response.ok || !res.data) {
+    throw new Error(`Could not create folder (${res.response.status}).`);
+  }
+  return res.data;
+}
+
+export async function renameCustomMailFolder(
+  apiClient: OutpostApiClient,
+  folderId: string,
+  name: string,
+): Promise<MailFolderResource> {
+  const res = await apiClient.PATCH('/api/v1/mail/folders/{id}', {
+    params: { path: { id: folderId } },
+    body: { name: name.trim() },
+  });
+  if (!res.response.ok || !res.data) {
+    throw new Error(`Could not rename folder (${res.response.status}).`);
+  }
+  return res.data;
+}
+
+export async function deleteCustomMailFolder(
+  apiClient: OutpostApiClient,
+  folderId: string,
+): Promise<void> {
+  const res = await apiClient.DELETE('/api/v1/mail/folders/{id}', {
+    params: { path: { id: folderId } },
+  });
+  if (!res.response.ok) {
+    throw new Error(`Could not delete folder (${res.response.status}).`);
+  }
+}
+
+export async function emptyTrashOrSpamFolder(
+  apiClient: OutpostApiClient,
+  folderId: string,
+  isOffline: boolean,
+): Promise<void> {
+  if (isOffline) {
+    throw new Error('Emptying Trash or Spam is only available when online.');
+  }
+  const res = await apiClient.POST('/api/v1/mail/folders/{id}/empty', {
+    params: { path: { id: folderId } },
+  });
+  if (!res.response.ok) {
+    throw new Error(`Could not empty folder (${res.response.status}).`);
+  }
+}
+
+export async function applyMailViewManualOverride(
+  apiClient: OutpostApiClient,
+  input: {
+    readonly viewId: string;
+    readonly action: 'manual_add' | 'manual_remove' | 'clear';
+    readonly messageIds: readonly string[];
+  },
+): Promise<void> {
+  if (input.viewId.trim().toLowerCase() === 'vip') {
+    throw new Error('VIP membership is controlled per sender, not per message.');
+  }
+  const res = await apiClient.POST('/api/v1/mail/views/{id}/overrides', {
+    params: { path: { id: input.viewId } },
+    body: {
+      action: input.action,
+      message_ids: [...input.messageIds],
+    },
+  });
+  if (!res.response.ok) {
+    throw new Error(`Could not update Mail View (${res.response.status}).`);
+  }
+}
+
+export async function lookupMailSenderPhotosBatch(
+  apiClient: OutpostApiClient,
+  items: readonly Pick<EmailListItem, 'from' | 'latestMessageId'>[],
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, SenderPhoto>> {
+  const emails = new Set<string>();
+  const messageIds = new Set<string>();
+  for (const item of items) {
+    const email = normalizeSenderEmail(item.from?.address);
+    if (email) {
+      emails.add(email);
+    }
+    if (item.latestMessageId.startsWith('msg_')) {
+      messageIds.add(item.latestMessageId);
+    }
+  }
+  const addrList = [...emails].slice(0, 100);
+  const msgList = [...messageIds].slice(0, 100);
+  if (addrList.length === 0 && msgList.length === 0) {
+    return new Map();
+  }
+  const res = await apiClient.POST('/api/v1/mail/sender-photos', {
+    body: {
+      ...(addrList.length > 0 ? { addresses: addrList } : {}),
+      ...(msgList.length > 0 ? { message_ids: msgList } : {}),
+    },
+    signal,
+  });
+  if (!res.response.ok || !res.data) {
+    return new Map();
+  }
+  return indexSenderPhotos(res.data.items ?? []);
+}
+
+export interface SnoozePreset {
+  readonly id: string;
+  readonly label: string;
+  readonly subtitle: string;
+  readonly wakeAt: string;
+}
+
+export function buildSnoozePresets(now: Date = new Date()): readonly SnoozePreset[] {
+  const laterToday = new Date(now.getTime() + 3 * 60 * 60 * 1_000);
+  laterToday.setMinutes(0, 0, 0);
+
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  tomorrow.setHours(8, 0, 0, 0);
+
+  const nextWeek = new Date(now);
+  const daysUntilMon = ((8 - nextWeek.getDay()) % 7) || 7;
+  nextWeek.setDate(nextWeek.getDate() + daysUntilMon);
+  nextWeek.setHours(8, 0, 0, 0);
+
+  return [
+    {
+      id: 'later_today',
+      label: 'Later today',
+      subtitle: formatEmailTimestamp(laterToday.toISOString(), now),
+      wakeAt: laterToday.toISOString(),
+    },
+    {
+      id: 'tomorrow',
+      label: 'Tomorrow morning',
+      subtitle: '8:00 AM',
+      wakeAt: tomorrow.toISOString(),
+    },
+    {
+      id: 'next_week',
+      label: 'Next week',
+      subtitle: 'Mon 8:00 AM',
+      wakeAt: nextWeek.toISOString(),
+    },
+  ];
+}
