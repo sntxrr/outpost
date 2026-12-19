@@ -5,7 +5,7 @@ import { validEventDuration } from '../../calendar/event-timing';
 import { safeHttpURL } from '../../calendar/links';
 import { resolveDateTimePrefs } from '../../lib/date-time';
 import type { MailIdentity } from '../identities';
-import { addressOf } from './recipient-field';
+import { addressOf, splitRecipients } from './recipient-field';
 import { withoutSignatureHTML, withoutSignatureText, type SignatureContent } from './signature';
 
 export type MailDraft = components['schemas']['MailDraftResource'];
@@ -196,6 +196,69 @@ export function isDiscardableNewDraft({
   if (isReopenedDraft || isReplyOrForward) return false;
   if (hasUncommittedRecipients || hasUploads) return false;
   return isBlank(fields, signature);
+}
+
+/**
+ * Merges uncommitted recipient input text (e.g. typed into To/Cc/Bcc without
+ * pressing Enter before browser/Android Back fires) into a copy of `fields`.
+ * Returns the original `fields` object unchanged when nothing is pending.
+ */
+export function mergePendingRecipients(
+  fields: ComposeFields,
+  pending: Partial<Record<'to' | 'cc' | 'bcc', string>>,
+): ComposeFields {
+  const extraTo = pending.to ? splitRecipients(pending.to) : [];
+  const extraCc = pending.cc ? splitRecipients(pending.cc) : [];
+  const extraBcc = pending.bcc ? splitRecipients(pending.bcc) : [];
+  if (extraTo.length === 0 && extraCc.length === 0 && extraBcc.length === 0) {
+    return fields;
+  }
+  return {
+    ...fields,
+    ...(extraTo.length > 0 ? { to: [...fields.to, ...extraTo] } : {}),
+    ...(extraCc.length > 0 ? { cc: [...fields.cc, ...extraCc] } : {}),
+    ...(extraBcc.length > 0 ? { bcc: [...fields.bcc, ...extraBcc] } : {}),
+  };
+}
+
+/**
+ * Whether closing Compose should force-save a draft even when its snapshot
+ * still matches `openedWith`. Only external hand-offs that opt in via
+ * `persistOnClose` (e.g. `mailto:`) force-save before extra edits; untouched
+ * in-app prefilled drafts (such as Contacts "Email") and untouched replies
+ * close cleanly without creating junk drafts.
+ */
+export function shouldForceSaveDraftOnClose({
+  isReopenedDraft,
+  isReplyOrForward,
+  persistOnClose = false,
+  fields,
+  signature,
+}: {
+  isReopenedDraft: boolean;
+  isReplyOrForward: boolean;
+  persistOnClose?: boolean;
+  fields: ComposeFields;
+  signature?: SignatureContent;
+}): boolean {
+  if (!persistOnClose || isReopenedDraft || isReplyOrForward) return false;
+  return !isBlank(fields, signature);
+}
+
+/**
+ * Whether closing Compose on phone should display the `"Draft saved"` toast
+ * with an `Open` action button.
+ */
+export function shouldShowPhoneDraftSavedToast({
+  isPhone,
+  discarded,
+  savedDraftID,
+}: {
+  isPhone: boolean;
+  discarded: boolean;
+  savedDraftID: string | null | undefined;
+}): boolean {
+  return isPhone && !discarded && Boolean(savedDraftID);
 }
 
 const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;

@@ -1,6 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MailIdentity } from '../identities';
-import { cleanDraftCalendarInvite, draftBody, fieldsFromDraft, isBlank, isDiscardableNewDraft, type ComposeFields, type MailDraft } from './drafts';
+import {
+  cleanDraftCalendarInvite,
+  draftBody,
+  fieldsFromDraft,
+  isBlank,
+  isDiscardableNewDraft,
+  mergePendingRecipients,
+  shouldForceSaveDraftOnClose,
+  shouldShowPhoneDraftSavedToast,
+  type ComposeFields,
+  type MailDraft,
+} from './drafts';
 import { withoutSignatureHTML, type SignatureContent } from './signature';
 
 const VOID_TAGS = new Set(['BR', 'HR', 'IMG']);
@@ -551,5 +562,79 @@ describe('calendar_invite draft serialization and restoration', () => {
     expect(fieldsFromDraft(draftWithFollowUp).followUp).toEqual({
       remind_at: '2026-12-20T14:00:00Z',
     });
+  });
+
+  it('merges uncommitted recipient text into fields before Back auto-save without mutating original fields', () => {
+    const base = emptyFields({ to: ['existing@example.com'] });
+    expect(mergePendingRecipients(base, {})).toBe(base);
+    expect(mergePendingRecipients(base, { to: '   ', cc: '', bcc: '\t' })).toBe(base);
+
+    const merged = mergePendingRecipients(base, {
+      to: 'alex@example.com, "Doe, Jane" <jane@example.com>',
+      cc: 'cc@example.com',
+      bcc: 'bcc@example.com',
+    });
+    expect(merged).not.toBe(base);
+    expect(base.to).toEqual(['existing@example.com']);
+    expect(merged.to).toEqual([
+      'existing@example.com',
+      'alex@example.com',
+      '"Doe, Jane" <jane@example.com>',
+    ]);
+    expect(merged.cc).toEqual(['cc@example.com']);
+    expect(merged.bcc).toEqual(['bcc@example.com']);
+  });
+
+  it('decides force-save on Back only for explicit persistOnClose drafts (mailto:), keeping untouched Contacts-prefilled and reply drafts quiet', () => {
+    expect(shouldForceSaveDraftOnClose({
+      isReopenedDraft: false,
+      isReplyOrForward: false,
+      persistOnClose: true,
+      fields: emptyFields(),
+    })).toBe(false);
+
+    // Untouched Contacts "Email" prefilled draft (persistOnClose omitted/false) must NOT force-save.
+    expect(shouldForceSaveDraftOnClose({
+      isReopenedDraft: false,
+      isReplyOrForward: false,
+      fields: emptyFields({ to: ['alex@example.com'] }),
+    })).toBe(false);
+
+    // Mailto-prefilled new draft (persistOnClose: true) is non-blank even before extra edits, so Back saves it.
+    expect(shouldForceSaveDraftOnClose({
+      isReopenedDraft: false,
+      isReplyOrForward: false,
+      persistOnClose: true,
+      fields: emptyFields({ to: ['alex@example.com'], subject: 'Hello' }),
+    })).toBe(true);
+
+    // Untouched reply must not force-save; edited replies already differ from openedWith.
+    expect(shouldForceSaveDraftOnClose({
+      isReopenedDraft: false,
+      isReplyOrForward: true,
+      persistOnClose: true,
+      fields: emptyFields({
+        to: ['alex@example.com'],
+        subject: 'Re: Hello',
+        quoteHTML: '<blockquote>Earlier</blockquote>',
+        source: { messageID: 'msg_1', kind: 'reply' },
+      }),
+    })).toBe(false);
+
+    // Reopened drafts already have a server ref so force-save is unnecessary.
+    expect(shouldForceSaveDraftOnClose({
+      isReopenedDraft: true,
+      isReplyOrForward: false,
+      persistOnClose: true,
+      fields: emptyFields({ subject: 'Existing draft' }),
+    })).toBe(false);
+  });
+
+  it('shows the phone Draft saved toast only when a non-blank draft was saved on phone', () => {
+    expect(shouldShowPhoneDraftSavedToast({ isPhone: true, discarded: false, savedDraftID: 'drf_1' })).toBe(true);
+    expect(shouldShowPhoneDraftSavedToast({ isPhone: false, discarded: false, savedDraftID: 'drf_1' })).toBe(false);
+    expect(shouldShowPhoneDraftSavedToast({ isPhone: true, discarded: true, savedDraftID: 'drf_1' })).toBe(false);
+    expect(shouldShowPhoneDraftSavedToast({ isPhone: true, discarded: false, savedDraftID: null })).toBe(false);
+    expect(shouldShowPhoneDraftSavedToast({ isPhone: true, discarded: false, savedDraftID: '' })).toBe(false);
   });
 });

@@ -244,6 +244,7 @@ export function RecipientField({
             autoComplete="off"
             spellCheck={false}
             autoFocus={autoFocus}
+            data-recipient-field={label.toLowerCase()}
             role="combobox"
             aria-autocomplete="list"
             aria-expanded={open}
