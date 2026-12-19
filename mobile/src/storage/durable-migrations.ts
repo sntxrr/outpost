@@ -111,6 +111,54 @@ export const DURABLE_MIGRATIONS: readonly DurableMigration[] = [
         ON upload_jobs (status, created_at);
     `,
   },
+  {
+    version: 3,
+    name: '0003_wave1_mail_pending_staging',
+    sql: `
+      CREATE TABLE IF NOT EXISTS mail_pending_drafts (
+        local_draft_id TEXT PRIMARY KEY,
+        server_draft_id TEXT,
+        etag TEXT,
+        etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+        create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+        create_idempotency_key TEXT,
+        send_idempotency_key TEXT,
+        has_calendar_invite INTEGER NOT NULL DEFAULT 0 CHECK (has_calendar_invite IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_mail_pending_drafts_server_id
+        ON mail_pending_drafts (server_draft_id)
+        WHERE server_draft_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS mail_staged_attachments (
+        id TEXT PRIMARY KEY,
+        draft_local_key TEXT NOT NULL,
+        pending_change_id TEXT,
+        placeholder_id TEXT,
+        local_rel_path TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+        is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
+        width INTEGER,
+        height INTEGER,
+        server_draft_id TEXT,
+        server_attachment_id TEXT,
+        server_content_url TEXT,
+        status TEXT NOT NULL DEFAULT 'staged' CHECK (status IN ('staged', 'uploading', 'uploaded', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_mail_staged_attachments_draft
+        ON mail_staged_attachments (draft_local_key, created_at);
+
+      CREATE INDEX IF NOT EXISTS idx_mail_staged_attachments_pending
+        ON mail_staged_attachments (pending_change_id);
+    `,
+  },
 ] as const;
 
 export const CURRENT_DURABLE_SCHEMA_VERSION =

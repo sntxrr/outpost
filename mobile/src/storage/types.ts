@@ -74,4 +74,16 @@ export interface TextFileStore {
   deleteFile(filePath: string): Promise<void>;
 }
 
+/**
+ * Portable binary file store used by durable attachment / inline-image staging
+ * so unsent bytes live in the backup-excluded persistent tier across Expo/RN
+ * and Node.js integration tests without importing `node:fs` in mobile bundles.
+ */
+export interface BinaryFileStore {
+  readBytes(filePath: string): Promise<Uint8Array | null>;
+  writeBytes(filePath: string, bytes: Uint8Array): Promise<void>;
+  deleteFile(filePath: string): Promise<void>;
+  exists(filePath: string): Promise<boolean>;
+}
+
 export const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
