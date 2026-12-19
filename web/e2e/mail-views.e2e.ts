@@ -806,48 +806,53 @@ test('VIP Mail View: Manage VIPs autocomplete, live Contact expansion/trash/rest
   await expect(dialog.getByTestId('mail-vip-row')).toHaveCount(1);
   await expect(dialog.getByTestId('mail-vip-row')).toContainText('Ada Lovelace');
 
-  // Verify dialog renders cleanly across desktop/phone, Light/Dark, and all 3 Surface styles.
-  for (const viewport of [
-    { width: 1440, height: 900 },
-    { width: 390, height: 844 },
-  ] as const) {
-    await page.setViewportSize(viewport);
-    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      for (const mode of ['light', 'dark'] as const) {
-        await page.evaluate(
-          ([s, m]) => {
-            document.documentElement.dataset.surface = s;
-            document.documentElement.dataset.mode = m;
-          },
-          [surface, mode] as const,
-        );
-        await expect(dialog).toBeVisible();
-        const metrics = await dialog.evaluate((el) => {
-          const rect = el.getBoundingClientRect();
-          return {
-            left: rect.left,
-            right: rect.right,
-            viewportWidth: window.innerWidth,
-            scrollWidth: el.scrollWidth,
-            clientWidth: el.clientWidth,
-            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-          };
-        });
-        expect(metrics.left, `vip-dialog ${viewport.width}px ${surface}/${mode} left`).toBeGreaterThanOrEqual(-0.5);
-        expect(metrics.right, `vip-dialog ${viewport.width}px ${surface}/${mode} right`).toBeLessThanOrEqual(
-          metrics.viewportWidth + 0.5,
-        );
-        expect(
-          metrics.scrollWidth - metrics.clientWidth,
-          `vip-dialog ${viewport.width}px ${surface}/${mode} internal overflow`,
-        ).toBeLessThanOrEqual(1);
-        expect(metrics.docOverflow, `vip-dialog ${viewport.width}px ${surface}/${mode} doc overflow`).toBeLessThanOrEqual(
-          1,
-        );
-      }
+  // Verify dialog renders cleanly across desktop (all 3 Surface styles) and phone (single phone look), in Light/Dark modes.
+  const checkVipDialogLayout = async (label: string) => {
+    await expect(dialog).toBeVisible();
+    const metrics = await dialog.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        left: rect.left,
+        right: rect.right,
+        viewportWidth: window.innerWidth,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    expect(metrics.left, `vip-dialog ${label} left`).toBeGreaterThanOrEqual(-0.5);
+    expect(metrics.right, `vip-dialog ${label} right`).toBeLessThanOrEqual(metrics.viewportWidth + 0.5);
+    expect(metrics.scrollWidth - metrics.clientWidth, `vip-dialog ${label} internal overflow`).toBeLessThanOrEqual(1);
+    expect(metrics.docOverflow, `vip-dialog ${label} doc overflow`).toBeLessThanOrEqual(1);
+  };
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(
+        ([s, m]) => {
+          document.documentElement.dataset.surface = s;
+          document.documentElement.dataset.mode = m;
+        },
+        [surface, mode] as const,
+      );
+      await checkVipDialogLayout(`1440px ${surface}/${mode}`);
     }
   }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((m) => {
+      document.documentElement.dataset.mode = m;
+    }, mode);
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await checkVipDialogLayout(`390px phone/${mode}`);
+  }
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.surface = 'inset';
+    document.documentElement.dataset.mode = 'light';
+  });
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(dialog).toBeHidden();
 
@@ -1113,33 +1118,45 @@ test('Purchases Mail View: two-track classifier, Notifications suppression, ship
   await expect(shippingSetting).toBeVisible();
   await expect(resetSetting).toBeVisible();
 
-  // Check Settings controls fit cleanly across light/dark and all 3 Surface styles on desktop and phone.
-  for (const viewport of [
-    { width: 1440, height: 900 },
-    { width: 390, height: 844 },
-  ] as const) {
-    await page.setViewportSize(viewport);
-    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      for (const mode of ['light', 'dark'] as const) {
-        await page.evaluate(
-          ([s, m]) => {
-            document.documentElement.dataset.surface = s;
-            document.documentElement.dataset.mode = m;
-          },
-          [surface, mode] as const,
-        );
-        await expect(shippingSetting).toBeVisible();
-        await expect(resetSetting).toBeVisible();
-        expect(
-          await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
-          `purchases-settings ${viewport.width}px ${surface}/${mode} overflow`,
-        ).toBeLessThanOrEqual(1);
-      }
+  // Check Settings controls fit cleanly across desktop (all 3 Surface styles) and phone (single phone look), in Light/Dark modes.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(
+        ([s, m]) => {
+          document.documentElement.dataset.surface = s;
+          document.documentElement.dataset.mode = m;
+        },
+        [surface, mode] as const,
+      );
+      await expect(shippingSetting).toBeVisible();
+      await expect(resetSetting).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+        `purchases-settings 1440px ${surface}/${mode} overflow`,
+      ).toBeLessThanOrEqual(1);
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const surface of ['hybrid', 'flat', 'inset'] as const) {
+    await setPreferences(context, origin, { surface });
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((m) => {
+        document.documentElement.dataset.mode = m;
+      }, mode);
+      await expect(shippingSetting).toBeVisible();
+      await expect(resetSetting).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+        `purchases-settings 390px phone (saved ${surface})/${mode} overflow`,
+      ).toBeLessThanOrEqual(1);
     }
   }
   await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'inset');
   await page.evaluate(() => {
-    document.documentElement.dataset.surface = 'inset';
     document.documentElement.dataset.mode = 'light';
   });
 

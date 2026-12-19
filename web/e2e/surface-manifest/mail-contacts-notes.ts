@@ -20,5 +20,12 @@ export const mailContactsNotesRows: SurfaceRow[] = [
     container: { selector: '[data-testid="contacts-split"] > .split-pane-primary' },
   },
   { route: '/notes', ...notes },
-  { route: '/notes/$noteId', seed: 'note', ready: '[data-testid="note-title-input"]', ...notes },
+  {
+    route: '/notes/$noteId',
+    seed: 'note',
+    ready: '[data-testid="note-title-input"]',
+    ...notes,
+    // On phone, opening a note shows the editor pane alone and hides the list pane.
+    phoneContainer: { selector: '[data-testid="notes-split"] > .split-pane-secondary' },
+  },
 ];

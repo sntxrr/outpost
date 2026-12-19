@@ -6,5 +6,7 @@ export const calendarRows: SurfaceRow[] = [
     frame: { selector: '.work-surface.calendar-workspace' },
     // The grid of whichever view is open.
     container: { selector: '.calendar-time-scroll, .calendar-month-grid' },
+    // On phone, Calendar defaults to Agenda view (or its empty placeholder when no events exist).
+    phoneContainer: { selector: '.calendar-agenda, .calendar-empty, .calendar-time-scroll, .calendar-month-grid' },
   },
 ];

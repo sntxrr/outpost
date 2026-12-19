@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isZeroCssLength,
   manifestProblems,
+  phoneLandmarksForRow,
+  phoneRowProblems,
   surfaceExemptions,
   surfaceManifest,
   surfaceRowProblems,
   type LandmarkReadings,
+  type PhoneLandmarkReading,
+  type PhoneLandmarkReadings,
   type SurfaceRow,
 } from '../e2e/surface-manifest';
 import { adminSections } from './admin/sections';
@@ -94,6 +99,102 @@ describe('judging a Surface manifest row', () => {
     const frameBack: LandmarkReadings = { inset: 'edge', hybrid: 'sheet', flat: 'edge' };
     expect(surfaceRowProblems(row, { frame: frameBack, container: back })).toEqual([
       '/tasks: nothing differs between Inset & Cards and Flat Architectural',
+    ]);
+  });
+});
+
+describe('judging a Surface manifest row on phone', () => {
+  const flatPhone: PhoneLandmarkReading = {
+    margin: '0px',
+    radius: '0px',
+    shadow: 'none',
+    border: ['none', 'none', 'none', 'none'],
+    background: 'rgb(255, 255, 255)',
+    image: 'none',
+  };
+  const identical = (reading: PhoneLandmarkReading): PhoneLandmarkReadings => ({
+    inset: reading,
+    hybrid: { ...reading, border: [...reading.border] },
+    flat: { ...reading, border: [...reading.border] },
+  });
+  const row: SurfaceRow = {
+    route: '/settings/mail',
+    frame: { selector: '.section-layout-content' },
+    container: { selector: '.settings-group' },
+  };
+
+  it('recognizes zero CSS length shorthands', () => {
+    expect(isZeroCssLength('0px')).toBe(true);
+    expect(isZeroCssLength('0px 0px')).toBe(true);
+    expect(isZeroCssLength('0px 0px 0px 0px')).toBe(true);
+    expect(isZeroCssLength('0')).toBe(true);
+    expect(isZeroCssLength('12px')).toBe(false);
+    expect(isZeroCssLength('0px 12px')).toBe(false);
+    expect(isZeroCssLength('')).toBe(false);
+  });
+
+  it('resolves optional phone landmark overrides with fallback to desktop landmarks', () => {
+    expect(phoneLandmarksForRow(row)).toEqual({
+      frame: { selector: '.section-layout-content' },
+      container: { selector: '.settings-group' },
+    });
+    const overridden: SurfaceRow = {
+      ...row,
+      phoneFrame: { selector: '.section-layout-nav' },
+      phoneContainer: { selector: '.section-layout-group' },
+    };
+    expect(phoneLandmarksForRow(overridden)).toEqual({
+      frame: { selector: '.section-layout-nav' },
+      container: { selector: '.section-layout-group' },
+    });
+  });
+
+  it('passes when all three saved Surface styles match and obey phone-look invariants', () => {
+    expect(phoneRowProblems(row, {
+      frame: identical(flatPhone),
+      container: identical(flatPhone),
+    })).toEqual([]);
+  });
+
+  it('fails when saved hybrid or flat leaks a style difference onto phone', () => {
+    const driftingFrame: PhoneLandmarkReadings = {
+      inset: flatPhone,
+      hybrid: { ...flatPhone, margin: '12px' },
+      flat: { ...flatPhone, background: 'rgb(240, 240, 240)' },
+    };
+    const driftingContainer: PhoneLandmarkReadings = {
+      inset: flatPhone,
+      hybrid: flatPhone,
+      flat: { ...flatPhone, border: ['1px solid rgb(0, 0, 0)', 'none', 'none', 'none'] },
+    };
+    expect(phoneRowProblems(row, { frame: driftingFrame, container: driftingContainer })).toEqual([
+      '/settings/mail: phone frame .section-layout-content differs when saved Surface is hybrid',
+      '/settings/mail: phone frame .section-layout-content differs when saved Surface is flat',
+      '/settings/mail: phone container .settings-group differs when saved Surface is flat',
+    ]);
+  });
+
+  it('fails when phone landmarks violate phone-look invariants (inset margin, frame radius, card shadow, card radius)', () => {
+    const badFrame: PhoneLandmarkReading = {
+      ...flatPhone,
+      margin: '12px',
+      radius: '10px',
+      shadow: 'rgba(0, 0, 0, 0.08) 0px 1px 2px 0px',
+    };
+    const badContainer: PhoneLandmarkReading = {
+      ...flatPhone,
+      radius: '12px',
+      shadow: 'rgba(0, 0, 0, 0.08) 0px 1px 2px 0px',
+    };
+    expect(phoneRowProblems(row, {
+      frame: identical(badFrame),
+      container: identical(badContainer),
+    })).toEqual([
+      '/settings/mail: phone frame .section-layout-content has inset margin (12px)',
+      '/settings/mail: phone frame .section-layout-content has frame radius (10px)',
+      '/settings/mail: phone frame .section-layout-content has shadow (rgba(0, 0, 0, 0.08) 0px 1px 2px 0px)',
+      '/settings/mail: phone container .settings-group has card shadow (rgba(0, 0, 0, 0.08) 0px 1px 2px 0px)',
+      '/settings/mail: phone container .settings-group has card radius (12px)',
     ]);
   });
 });

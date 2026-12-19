@@ -36,9 +36,13 @@ _Avoid_: Pillar, tool, module
 The vertical bar on the left edge of the Workspace used to switch between Apps; can be collapsed to icons or pinned open with labels. Shown on desktop and on tablets; on upright phones the same Apps are switched from a bar along the bottom edge, and on sideways phones they move to a slim icon-only strip along the left edge clear of the camera cut-out.
 _Avoid_: Left bar, app bar, nav bar
 
+**Phone look**:
+The single edge-to-edge layout (`data-surface="phone"`) used across every web screen on a phone — any window under `768px` wide or coarse touch screen under `500px` tall (a phone held sideways) — regardless of the **User**'s saved **Surface style**. Replaces inset margins, shadows, and nested cards with `1px` hairlines, a `16px` side gutter, `44px` minimum row heights, full-screen editor pages, and bottom-sheet menus and prompts, keeping hairline borders only on Drive grid tiles and embedded message/note objects (see `docs/adr/0008-web-ui-shell-navigation-and-design-system.md`).
+_Avoid_: Mobile theme, compact surface, responsive fallback
+
 **Surface style**:
-The Workspace visual layout preset chosen in **User Settings → Appearance** for desktop and tablet: **Inset & Cards** (`inset`), **Inset & Flat** (`hybrid`), or **Flat Architectural** (`flat`). Phones always use the single phone look regardless of the saved Surface style.
-_Avoid_: Chrome mode, theme layout, card style
+The per-**User** visual framing choice for tablet and desktop screens — **Inset & Cards** (`inset`), **Inset & Flat** (`hybrid`), or **Flat Architectural** (`flat`) — set in **User Settings → Profile & Appearance**. Governs how App work areas, containers, section layouts, and overlays are framed across every signed-in screen in both light and dark modes; ignored on phones, which always use the single **Phone look** (see `docs/adr/0008-web-ui-shell-navigation-and-design-system.md`).
+_Avoid_: Chrome mode, theme layout, card style, layout theme, card mode, density
 
 **Workspace Header**:
 The persistent top bar across all Apps holding the **Unified Search** bar, Universal Create (`+ New`) menu, Workbench toggle (desktop and tablets), notification bell, and User menu (including the Light / Dark / System switcher).
@@ -63,10 +67,6 @@ _Avoid_: Global search, command palette, universal search, spotlight
 **User Settings**:
 The single Workspace-wide screen for managing a User's preferences across all Apps, separate from Admin settings.
 _Avoid_: Preferences menu, account settings
-
-**Surface style**:
-The per-**User** visual framing choice for tablet and desktop screens (`Inset & Cards`, `Inset & Flat`, or `Flat Architectural`), set in **User Settings** → Profile & Appearance. Governs how App work areas, containers, section layouts, and overlays are framed across every signed-in screen in both light and dark modes; ignored on phones, which share one phone look.
-_Avoid_: Layout theme, card mode, chrome style, density
 
 **Share Link**:
 A URL granting access to a specific Drive item or Note to someone outside the owner's Workspace.
