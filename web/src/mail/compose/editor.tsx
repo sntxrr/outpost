@@ -1,7 +1,7 @@
+import { ALLOWED_LINK_PATTERN, messageFormatting } from '@outpost/mail-composer-core';
 import { Placeholder } from '@tiptap/extensions';
 import { EditorContent, Extension, useEditor, useEditorState, type Editor } from '@tiptap/react';
 import { NodeSelection, TextSelection } from '@tiptap/pm/state';
-import StarterKit from '@tiptap/starter-kit';
 import {
   Bold,
   Check,
@@ -33,22 +33,8 @@ import { InlineImage, type InlineImageSizePreset } from './inline-image';
 import { InlineImageBar, selectedInlineImage, type InlineImageBarHandle } from './inline-image-bar';
 import { Signature } from './signature-node';
 
-const allowedLink = /^(?:https?:\/\/|mailto:)/iu;
-
-// The formatting a message can hold. Anything else in HTML handed to the
-// editor (scripts, images, styles) is dropped as it loads.
-export function messageFormatting() {
-  return StarterKit.configure({
-    heading: { levels: [1, 2, 3] },
-    link: {
-      openOnClick: false,
-      autolink: true,
-      defaultProtocol: 'https',
-      protocols: ['http', 'https', 'mailto'],
-      isAllowedUri: (url) => allowedLink.test(url),
-    },
-  });
-}
+export { messageFormatting };
+const allowedLink = ALLOWED_LINK_PATTERN;
 
 // Image files in a paste or drop. Anything else is left to the editor.
 function imageFiles(data: DataTransfer | null): File[] {

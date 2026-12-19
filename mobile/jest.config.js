@@ -14,11 +14,13 @@ module.exports = {
     '^@outpost/api-client$': '<rootDir>/../packages/api-client/src/index.ts',
     '^@outpost/api-client/(.*)$': '<rootDir>/../packages/api-client/src/$1',
     '^@outpost/design-tokens$': '<rootDir>/../packages/design-tokens/src/index.ts',
+    '^@outpost/mail-composer-core$': '<rootDir>/../packages/mail-composer-core/src/index.ts',
+    '^@outpost/mail-composer-core/(.*)$': '<rootDir>/../packages/mail-composer-core/src/$1',
     '^@/(.*)$': '<rootDir>/src/$1',
     '^lucide-react-native$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/lucide-react-native.js',
     '^lucide-react-native/icons/(.*)$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/icons/$1.js',
   },
   transformIgnorePatterns: [
-    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|lucide-react-native|react-native-keyboard-controller|openapi-fetch|eventsource-parser)',
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|lucide-react-native|react-native-keyboard-controller|openapi-fetch|eventsource-parser|@tiptap/.*|prosemirror-.*)',
   ],
 };
