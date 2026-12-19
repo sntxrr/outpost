@@ -128,7 +128,7 @@ export function stepPhoneHeaderScroll(
   };
 }
 
-const LOCKED_HEADER_SELECTOR = '[aria-expanded="true"], [data-popup-open], [data-phone-open="true"], [data-open="true"]';
+const LOCKED_HEADER_SELECTOR = '[aria-expanded="true"], [data-popup-open]:not([aria-expanded="false"]), [data-phone-open="true"], [data-open="true"]';
 const OVERLAY_ANCESTOR_SELECTOR = 'dialog, [role="dialog"], [role="alertdialog"], [role="menu"], .popover, .sheet, .dialog, .menu-popup';
 
 /** True while keyboard focus or an open menu/popover/search belongs to the header. */

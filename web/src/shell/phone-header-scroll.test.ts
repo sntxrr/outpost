@@ -147,7 +147,7 @@ describe('isHeaderInteractionLocked', () => {
     focusedInside = false;
     expect(isHeaderInteractionLocked(fakeHeader, fakeNode)).toBe(false);
 
-    for (const attr of ['aria-expanded="true"', 'data-popup-open', 'data-phone-open="true"', 'data-open="true"']) {
+    for (const attr of ['aria-expanded="true"', '[data-popup-open]:not([aria-expanded="false"])', 'data-phone-open="true"', 'data-open="true"']) {
       openSelectorMatch = attr;
       expect(isHeaderInteractionLocked(fakeHeader, null), attr).toBe(true);
     }

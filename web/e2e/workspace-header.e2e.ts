@@ -297,6 +297,7 @@ test('on a phone the header and inline notice hide on downward scroll and reveal
     await expect(header).not.toHaveAttribute('data-phone-hidden', 'true');
     await page.keyboard.press('Escape');
     await expect(menu).toHaveCount(0);
+    await expect(header.getByRole('button', { name: 'User menu', exact: true })).toHaveAttribute('aria-expanded', 'false');
 
     // Reduced motion disables slide transitions while preserving instant hide/reveal and usable pinned PillarBar.
     await page.emulateMedia({ reducedMotion: 'reduce' });
