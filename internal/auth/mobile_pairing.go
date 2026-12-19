@@ -76,6 +76,9 @@ type ExchangeMobilePairingInput struct {
 // session; OAuth Bearer tokens are rejected.
 func (s *Service) CreateMobilePairingCode(ctx context.Context, p *authctx.Principal, clientIP string) (MobilePairingCode, error) {
 	var out MobilePairingCode
+	// Use the canonical configured OUTPOST_PUBLIC_URL (matching /api/v1/meta
+	// and OAuth discovery); transport security is governed uniformly by
+	// OUTPOST_HTTPS_ENFORCEMENT and verified by the mobile client on scan.
 	var publicURL string
 	if cfg := s.cfgFn(); cfg != nil {
 		publicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
@@ -105,11 +108,8 @@ func (s *Service) CreateMobilePairingCode(ctx context.Context, p *authctx.Princi
 		if err != nil {
 			return err
 		}
-		if userRow.Status != "active" || userRow.WorkspaceID != p.WorkspaceID {
-			return authctx.ErrUnauthenticated
-		}
 
-		now := s.clock.Now().UTC()
+		now := s.clock.Now().UTC().Truncate(time.Microsecond)
 		nowStr := db.FormatTime(now)
 		expiresAt := now.Add(MobilePairingLifetime)
 

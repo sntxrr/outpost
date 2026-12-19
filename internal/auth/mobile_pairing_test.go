@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 )
 
 func TestMobilePairingInvalidatedByAuthGenerationAndSessionExpiry(t *testing.T) {
@@ -37,7 +38,7 @@ func TestMobilePairingInvalidatedByAuthGenerationAndSessionExpiry(t *testing.T) 
 	if err != nil {
 		t.Fatalf("CreateMobilePairingCode(2): %v", err)
 	}
-	pastStr := f.clk.Now().UTC().Add(-time.Second).Format("2006-01-02T15:04:05.000000Z")
+	pastStr := db.FormatTime(f.clk.Now().UTC().Add(-time.Second))
 	if _, err := f.store.Writer().ExecContext(ctx, `UPDATE sessions SET idle_expires_at = ? WHERE id = ?`, pastStr, f.adminSess.ID); err != nil {
 		t.Fatalf("expire creator session: %v", err)
 	}

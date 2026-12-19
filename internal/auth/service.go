@@ -193,30 +193,30 @@ type Options struct {
 	// Provisioners run in order for every new Workspace, whichever way its
 	// account is created: first-run setup, an Admin creating a User,
 	// registration, or a first single sign-on.
-	Provisioners           []WorkspaceProvisioner
-	Clock                  clock.Clock
-	Config                 func() *config.Config
-	ReloadConfig           func(ctx context.Context) error
-	ApplyConfig            func(*config.Config)
-	SettingsLock           OperationalSettingsLocker
-	Logger                 *slog.Logger
-	Argon2Params           Argon2Params
+	Provisioners                   []WorkspaceProvisioner
+	Clock                          clock.Clock
+	Config                         func() *config.Config
+	ReloadConfig                   func(ctx context.Context) error
+	ApplyConfig                    func(*config.Config)
+	SettingsLock                   OperationalSettingsLocker
+	Logger                         *slog.Logger
+	Argon2Params                   Argon2Params
 	RateLimit                      RateLimitConfig
 	PasswordResetRateLimit         PasswordResetRateLimitConfig
 	ResetRedeemRateLimit           IPRateLimitConfig
 	MobilePairingExchangeRateLimit IPRateLimitConfig
-	OnSessionRevoked       func(sessionID string)
-	OnWorkspaceRevoked     func(workspaceID string)
-	OnAdminRevoked         func(workspaceID string)
-	OnWorkspaceChange      func(wsync.Change)
-	OnMCPToolsChanged      func(credID string)
-	OnMCPCredentialRevoked func(credID string)
-	OnMCPWorkspaceDisabled func(workspaceID string)
-	OAuthPushRelay         OAuthPushRelayHook
-	OIDCHTTPClient         *http.Client
-	ProviderNetwork        outbound.Network
-	CIMDFetcher            *outbound.CIMDFetcher
-	CIMDFetchRateLimit     IPRateLimitConfig
+	OnSessionRevoked               func(sessionID string)
+	OnWorkspaceRevoked             func(workspaceID string)
+	OnAdminRevoked                 func(workspaceID string)
+	OnWorkspaceChange              func(wsync.Change)
+	OnMCPToolsChanged              func(credID string)
+	OnMCPCredentialRevoked         func(credID string)
+	OnMCPWorkspaceDisabled         func(workspaceID string)
+	OAuthPushRelay                 OAuthPushRelayHook
+	OIDCHTTPClient                 *http.Client
+	ProviderNetwork                outbound.Network
+	CIMDFetcher                    *outbound.CIMDFetcher
+	CIMDFetchRateLimit             IPRateLimitConfig
 }
 
 // User represents a public-safe view of an Outpost User.
@@ -249,29 +249,29 @@ type SecurityActivityItem struct {
 // Service owns built-in authentication, first-run setup, TOTP MFA, server-side
 // web sessions, step-up verification, and User security activity queries.
 type Service struct {
-	store                *db.Store
-	crypto               *crypto.Service
-	drive                WorkspaceStorageLifecycle
-	accountEmailQueue    atomic.Pointer[accountEmailQueueHolder]
-	oauthPushRelay       atomic.Pointer[oauthPushRelayHolder]
-	provisioners         []WorkspaceProvisioner
-	clock                clock.Clock
-	cfgFn                func() *config.Config
-	reloadConfig         func(ctx context.Context) error
-	applyConfig          func(*config.Config)
-	settingsLock         OperationalSettingsLocker
-	logger               *slog.Logger
-	argon2               Argon2Params
-	limiter              *LoginRateLimiter
-	resetRequestLimiter  *PasswordResetRateLimiter
-	resetRedeemLimiter   *IPRateLimiter
-	mobilePairingLimiter *IPRateLimiter
-	mcpAuthLimiter       *MCPAuthFailureRateLimiter
-	cimdFetchLimiter     *IPRateLimiter
-	dcrLimiter           *MCPDCRRateLimiter
-	cimdFetcher          *outbound.CIMDFetcher
-	mcpLastTouchMu       sync.Mutex
-	mcpLastTouch         map[string]time.Time
+	store                  *db.Store
+	crypto                 *crypto.Service
+	drive                  WorkspaceStorageLifecycle
+	accountEmailQueue      atomic.Pointer[accountEmailQueueHolder]
+	oauthPushRelay         atomic.Pointer[oauthPushRelayHolder]
+	provisioners           []WorkspaceProvisioner
+	clock                  clock.Clock
+	cfgFn                  func() *config.Config
+	reloadConfig           func(ctx context.Context) error
+	applyConfig            func(*config.Config)
+	settingsLock           OperationalSettingsLocker
+	logger                 *slog.Logger
+	argon2                 Argon2Params
+	limiter                *LoginRateLimiter
+	resetRequestLimiter    *PasswordResetRateLimiter
+	resetRedeemLimiter     *IPRateLimiter
+	mobilePairingLimiter   *IPRateLimiter
+	mcpAuthLimiter         *MCPAuthFailureRateLimiter
+	cimdFetchLimiter       *IPRateLimiter
+	dcrLimiter             *MCPDCRRateLimiter
+	cimdFetcher            *outbound.CIMDFetcher
+	mcpLastTouchMu         sync.Mutex
+	mcpLastTouch           map[string]time.Time
 	onSessionRevoked       func(sessionID string)
 	onWorkspaceRevoked     func(workspaceID string)
 	onAdminRevoked         func(workspaceID string)
@@ -280,8 +280,8 @@ type Service struct {
 	onMCPCredentialRevoked func(credID string)
 	onMCPWorkspaceDisabled func(workspaceID string)
 	oidcHTTPClient         *http.Client
-	masterKeyDownloadsMu sync.Mutex
-	masterKeyDownloads   map[string]time.Time
+	masterKeyDownloadsMu   sync.Mutex
+	masterKeyDownloads     map[string]time.Time
 
 	dummyHashOnce sync.Once
 	dummyHash     string
@@ -342,26 +342,26 @@ func NewService(opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		store:                opts.Store,
-		crypto:               opts.Crypto,
-		drive:                opts.Drive,
-		provisioners:         opts.Provisioners,
-		clock:                clk,
-		cfgFn:                cfgFn,
-		reloadConfig:         opts.ReloadConfig,
-		applyConfig:          opts.ApplyConfig,
-		settingsLock:         settingsLock,
-		logger:               logger,
-		argon2:               params,
-		limiter:              NewLoginRateLimiter(clk, opts.RateLimit),
-		resetRequestLimiter:  NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
-		resetRedeemLimiter:   NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
-		mobilePairingLimiter: NewIPRateLimiter(clk, mobilePairingLimitCfg),
-		mcpAuthLimiter:      NewMCPAuthFailureRateLimiter(clk),
-		cimdFetchLimiter:    NewIPRateLimiter(clk, cimdLimitCfg),
-		dcrLimiter:          NewMCPDCRRateLimiter(clk),
-		cimdFetcher:         cimdFetcher,
-		mcpLastTouch:        make(map[string]time.Time),
+		store:                  opts.Store,
+		crypto:                 opts.Crypto,
+		drive:                  opts.Drive,
+		provisioners:           opts.Provisioners,
+		clock:                  clk,
+		cfgFn:                  cfgFn,
+		reloadConfig:           opts.ReloadConfig,
+		applyConfig:            opts.ApplyConfig,
+		settingsLock:           settingsLock,
+		logger:                 logger,
+		argon2:                 params,
+		limiter:                NewLoginRateLimiter(clk, opts.RateLimit),
+		resetRequestLimiter:    NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
+		resetRedeemLimiter:     NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
+		mobilePairingLimiter:   NewIPRateLimiter(clk, mobilePairingLimitCfg),
+		mcpAuthLimiter:         NewMCPAuthFailureRateLimiter(clk),
+		cimdFetchLimiter:       NewIPRateLimiter(clk, cimdLimitCfg),
+		dcrLimiter:             NewMCPDCRRateLimiter(clk),
+		cimdFetcher:            cimdFetcher,
+		mcpLastTouch:           make(map[string]time.Time),
 		onSessionRevoked:       opts.OnSessionRevoked,
 		onWorkspaceRevoked:     opts.OnWorkspaceRevoked,
 		onAdminRevoked:         opts.OnAdminRevoked,

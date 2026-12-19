@@ -1,11 +1,14 @@
 package app_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -216,23 +219,29 @@ func TestMobilePairingCreateStepUpExpiryAndAudit(t *testing.T) {
 	}, nil, nil)
 	assertAccountStatus(t, bResp, bBody, http.StatusUnauthorized, "invalid_pairing_code")
 
-	// 7. PruneExpiredAuthState deletes expired pairing codes while leaving unexpired codes intact.
-	freshCode := createMobilePairingHTTP(t, ti, session, nil)
-	// Insert a backdated expired code by creating one, advancing past 2m? Better: freshCode is alive,
-	// expiredCode/boundaryCode are already expired in DB! Wait: freshCode creation deleted prior user codes.
-	// So test prune directly: advance 2m01s -> prune -> row count == 0.
-	ti.Clock.Advance(2*time.Minute + 1*time.Second)
+	// 7. PruneExpiredAuthState preserves unexpired pairing codes and deletes expired ones.
+	_ = createMobilePairingHTTP(t, ti, session, nil)
+	ti.Clock.Advance(1 * time.Minute)
 	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
-		t.Fatalf("PruneExpiredAuthState: %v", err)
+		t.Fatalf("PruneExpiredAuthState (unexpired): %v", err)
 	}
 	var remainingCodes int
 	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM mobile_pairing_codes`).Scan(&remainingCodes); err != nil {
-		t.Fatalf("count mobile_pairing_codes: %v", err)
+		t.Fatalf("count live mobile_pairing_codes: %v", err)
+	}
+	if remainingCodes != 1 {
+		t.Fatalf("live mobile_pairing_codes after prune = %d, want 1", remainingCodes)
+	}
+	ti.Clock.Advance(1*time.Minute + 1*time.Second)
+	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
+		t.Fatalf("PruneExpiredAuthState (expired): %v", err)
+	}
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM mobile_pairing_codes`).Scan(&remainingCodes); err != nil {
+		t.Fatalf("count expired mobile_pairing_codes: %v", err)
 	}
 	if remainingCodes != 0 {
 		t.Fatalf("remaining expired mobile_pairing_codes after prune = %d, want 0", remainingCodes)
 	}
-	_ = freshCode
 
 	// 8. Verify non-secret audit logs exist, have labels, and never leak secrets or device_name.
 	rows, err := ti.DB.Reader().QueryContext(t.Context(), `
@@ -275,27 +284,50 @@ func TestMobilePairingConcurrentDoubleRedemptionAllowsOneWinner(t *testing.T) {
 
 	created := createMobilePairingHTTP(t, ti, session, nil)
 
+	payloadBytes, err := json.Marshal(map[string]any{
+		"code":                     created.Code,
+		"device_name":              "Racer Phone",
+		"device_platform":          "ios",
+		"mobile_protocol_revision": version.MobileProtocolRevision,
+	})
+	if err != nil {
+		t.Fatalf("marshal exchange payload: %v", err)
+	}
+
 	const racers = 8
 	start := make(chan struct{})
 	var wg sync.WaitGroup
+	errs := make([]error, racers)
 	statuses := make([]int, racers)
 	familyIDs := make([]string, racers)
+	ctx := t.Context()
 
 	for i := range racers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			resp, body := exchangeMobilePairingHTTP(t, ti, map[string]any{
-				"code":                     created.Code,
-				"device_name":              "Racer Phone",
-				"device_platform":          "ios",
-				"mobile_protocol_revision": version.MobileProtocolRevision,
-			}, nil, nil)
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, ti.URL+mobilePairingExchangePath, bytes.NewReader(payloadBytes))
+			if rerr != nil {
+				errs[idx] = rerr
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, rerr := ti.Client.Do(req)
+			if rerr != nil {
+				errs[idx] = rerr
+				return
+			}
+			body, rerr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if rerr != nil {
+				errs[idx] = rerr
+				return
+			}
 			statuses[idx] = resp.StatusCode
 			if resp.StatusCode == http.StatusOK {
 				var tok auth.OAuthTokens
-				if err := json.Unmarshal(body, &tok); err == nil {
+				if uerr := json.Unmarshal(body, &tok); uerr == nil {
 					familyIDs[idx] = tok.FamilyID
 				}
 			}
@@ -308,6 +340,9 @@ func TestMobilePairingConcurrentDoubleRedemptionAllowsOneWinner(t *testing.T) {
 	rejections := 0
 	var winningFamily string
 	for i := range racers {
+		if errs[i] != nil {
+			t.Fatalf("racer %d request failed: %v", i, errs[i])
+		}
 		switch statuses[i] {
 		case http.StatusOK:
 			winners++
@@ -536,7 +571,7 @@ func TestMobilePairingCreatorBrowserLogoutInvalidatesUnusedCodeOnly(t *testing.T
 		"client_id":     {auth.ClientIDMobile},
 		"refresh_token": {phone1.RefreshToken},
 		"attempt_id":    {"att-post-logout-1"},
-	}, map[string]string{httpapi.HeaderMobileProtocolRevision: "1"})
+	}, map[string]string{httpapi.HeaderMobileProtocolRevision: strconv.Itoa(version.MobileProtocolRevision)})
 	if status != http.StatusOK || refreshed.Access == "" || refreshed.Refresh == "" || refreshed.FamilyID != phone1.FamilyID {
 		t.Fatalf("refresh after creator browser logout = (%d, %+v), want 200 on family %q", status, refreshed, phone1.FamilyID)
 	}
