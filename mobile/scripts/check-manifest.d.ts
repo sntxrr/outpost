@@ -1,3 +1,5 @@
+import type { AndroidManifest, InfoPlist } from '@expo/config-plugins';
+
 import type { AppVariant, IdentityManifest } from '../plugins';
 
 export interface CheckManifestResult {
@@ -10,6 +12,11 @@ export function validateManifestInvariants(
   options?: { readonly requireTeamId?: boolean },
 ): string[];
 
+export function validateAndroidManifestPermissions(
+  androidManifest: AndroidManifest,
+  variant: AppVariant,
+): string[];
+
 export function validateAndroidNetworkSecurityXml(xml: string, variant: AppVariant): string[];
 
 export function validateBackupExclusionXml(
@@ -18,6 +25,8 @@ export function validateBackupExclusionXml(
 ): string[];
 
 export function validateIosBackupExclusionSwift(swiftSource: string, appGroup: string): string[];
+
+export function validateIosWave1InfoPlist(infoPlist: InfoPlist, variant: AppVariant): string[];
 
 export function validateEvaluatedVariant(
   mobileRoot: string,
