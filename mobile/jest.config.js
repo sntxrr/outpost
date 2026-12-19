@@ -1,14 +1,24 @@
+const jestExpoPreset = require('jest-expo/jest-preset');
+
 /** @type {import('jest').Config} */
 module.exports = {
   preset: 'jest-expo',
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
+  modulePaths: ['<rootDir>/node_modules'],
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/tests/integration/'],
+  transform: {
+    ...jestExpoPreset.transform,
+    '\\.mjs$': jestExpoPreset.transform['\\.[jt]sx?$'],
+  },
   moduleNameMapper: {
+    '^@outpost/api-client$': '<rootDir>/../packages/api-client/src/index.ts',
+    '^@outpost/api-client/(.*)$': '<rootDir>/../packages/api-client/src/$1',
     '^@outpost/design-tokens$': '<rootDir>/../packages/design-tokens/src/index.ts',
     '^@/(.*)$': '<rootDir>/src/$1',
     '^lucide-react-native$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/lucide-react-native.js',
     '^lucide-react-native/icons/(.*)$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/icons/$1.js',
   },
   transformIgnorePatterns: [
-    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|lucide-react-native|react-native-keyboard-controller)',
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|lucide-react-native|react-native-keyboard-controller|openapi-fetch|eventsource-parser)',
   ],
 };

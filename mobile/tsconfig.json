@@ -3,9 +3,13 @@
   "compilerOptions": {
     "strict": true,
     "noUncheckedIndexedAccess": true,
-    "types": ["jest"],
+    "types": ["jest", "node"],
     "paths": {
+      "@outpost/api-client": ["../packages/api-client/src/index.ts"],
+      "@outpost/api-client/*": ["../packages/api-client/src/*"],
       "@outpost/design-tokens": ["../packages/design-tokens/src/index.ts"],
+      "@tanstack/react-query": ["./node_modules/@tanstack/react-query"],
+      "openapi-fetch": ["./node_modules/openapi-fetch"],
       "@/*": ["./src/*"]
     }
   },
@@ -14,10 +18,14 @@
     "app/**/*.tsx",
     "src/**/*.ts",
     "src/**/*.tsx",
+    "plugins/**/*.ts",
+    "scripts/**/*.ts",
+    "tests/**/*.ts",
     "__tests__/**/*.ts",
     "__tests__/**/*.tsx",
     "app.config.ts",
     "jest.setup.ts",
+    "../packages/api-client/src/**/*.ts",
     "../packages/design-tokens/src/**/*.ts",
     ".expo/types/**/*.ts",
     "expo-env.d.ts"

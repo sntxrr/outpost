@@ -3,6 +3,7 @@ import React, { createContext, useCallback, useContext, useMemo, useState } from
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useOfflineIndicatorSlot } from '../core';
 import { useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
@@ -30,6 +31,8 @@ const ShellContext = createContext<ShellContextValue | null>(null);
 export interface AppShellProps {
   readonly activeRoute: ShellRouteId;
   readonly onNavigate: (route: ShellRouteId) => void;
+  /** Optional override for the shared Instance-reachability offline-indicator slot. */
+  readonly offlineIndicator?: React.ReactNode;
   readonly children: React.ReactNode;
 }
 
@@ -39,10 +42,18 @@ export interface AppShellProps {
  * - Sideways phone (`sideways-strip`): left icon-only strip (safe-area cleared) + header + content.
  * - Tablet (`rail`, from 600pt): left Navigation Rail + header + content + Workbench drawer (>= 768pt).
  */
-export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
+export function AppShell({
+  activeRoute,
+  onNavigate,
+  offlineIndicator,
+  children,
+}: AppShellProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
+  const contextOfflineIndicator = useOfflineIndicatorSlot();
+  const resolvedOfflineIndicator =
+    offlineIndicator !== undefined ? offlineIndicator : contextOfflineIndicator;
 
   const [workbenchRequested, setWorkbenchRequested] = useState(false);
   const [longPressedItem, setLongPressedItem] = useState<LongPressNavItem | null>(null);
@@ -136,6 +147,11 @@ export function AppShell({ activeRoute, onNavigate, children }: AppShellProps) {
         onSelectSettings={handleSelectSettings}
         onToggleWorkbench={toggleWorkbench}
       />
+      {resolvedOfflineIndicator ? (
+        <View testID="shell-offline-indicator-slot" style={styles.offlineIndicatorSlot}>
+          {resolvedOfflineIndicator}
+        </View>
+      ) : null}
       <View style={styles.workspaceRow}>
         <View
           testID="shell-content-slot"
@@ -240,6 +256,9 @@ const styles = StyleSheet.create({
     minWidth: 0,
     minHeight: 0,
     flexDirection: 'column',
+  },
+  offlineIndicatorSlot: {
+    flexShrink: 0,
   },
   workspaceRow: {
     flex: 1,

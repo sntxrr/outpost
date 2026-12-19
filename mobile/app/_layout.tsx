@@ -7,7 +7,8 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { ThemeProvider, useOutpostFonts, useTheme } from '../src/theme';
+import { RootProviders } from '../src/core';
+import { useOutpostFonts, useTheme } from '../src/theme';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -46,9 +47,9 @@ export default function RootLayout() {
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
         <KeyboardProvider>
-          <ThemeProvider>
+          <RootProviders>
             <RootNavigator />
-          </ThemeProvider>
+          </RootProviders>
         </KeyboardProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
