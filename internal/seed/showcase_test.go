@@ -119,7 +119,7 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	if c.Calendars != 3 || c.CalendarEvents != 13 || c.CalendarFTS < 13 {
 		t.Errorf("unexpected calendar counts: calendars=%d events=%d fts=%d", c.Calendars, c.CalendarEvents, c.CalendarFTS)
 	}
-	if c.AddressBooks != 1 || c.Contacts != 9 || c.ContactGroups != 3 || c.ContactsFTS != 9 {
+	if c.AddressBooks != 3 || c.Contacts != 34 || c.ContactGroups != 5 || c.ContactsFTS != 34 {
 		t.Errorf("unexpected contact counts: books=%d contacts=%d groups=%d fts=%d", c.AddressBooks, c.Contacts, c.ContactGroups, c.ContactsFTS)
 	}
 	if c.Tasks != 13 || c.TasksFTSRows != 13 {
@@ -218,39 +218,145 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		t.Errorf("anchor week occurrences = %d, want 13", len(occ.Items))
 	}
 
-	// Verify Contacts groups and Elena Rostova's Dec 10 birthday + Sam Lin linked tasks.
+	// Verify multi-book Contacts: 3 Address Books with distinct colors (2 writable + 1 read-only),
+	// Contact Groups, >=30 contacts spanning A–Z and #, Elena Rostova's Dec 10 birthday, and Sam Lin linked tasks.
 	booksPage, err := inst.Contacts().ListAddressBooks(t.Context(), res.WorkspaceID, "", 10)
 	if err != nil {
 		t.Fatalf("ListAddressBooks: %v", err)
 	}
-	if len(booksPage.Items) != 1 {
-		t.Fatalf("ListAddressBooks count = %d, want 1", len(booksPage.Items))
+	if len(booksPage.Items) != 3 {
+		t.Fatalf("ListAddressBooks count = %d, want 3", len(booksPage.Items))
 	}
-	bookID := booksPage.Items[0].ID
-	groupsPage, err := inst.Contacts().ListContactGroups(t.Context(), res.WorkspaceID, bookID, "", 20)
+	bookBySlug := make(map[string]contacts.AddressBookView, len(booksPage.Items))
+	seenColors := make(map[string]string, len(booksPage.Items))
+	var writableBooks, readOnlyBooks int
+	for _, b := range booksPage.Items {
+		bookBySlug[b.Slug] = b
+		if b.Color == "" {
+			t.Errorf("Address Book %q (%s) has empty color", b.Name, b.Slug)
+		}
+		if prev, dup := seenColors[strings.ToLower(b.Color)]; dup {
+			t.Errorf("Address Book %q reuses color %s already used by %q", b.Name, b.Color, prev)
+		}
+		seenColors[strings.ToLower(b.Color)] = b.Name
+		if b.Writable {
+			writableBooks++
+		} else {
+			readOnlyBooks++
+		}
+	}
+	if writableBooks < 2 || readOnlyBooks < 1 {
+		t.Errorf("Address Book writability = writable:%d readOnly:%d, want >=2 writable and >=1 read-only (%+v)", writableBooks, readOnlyBooks, booksPage.Items)
+	}
+	primaryBook, ok := bookBySlug["contacts"]
+	if !ok || !primaryBook.Writable {
+		t.Fatalf("primary Contacts book missing or read-only: %+v", primaryBook)
+	}
+	studioBook, ok := bookBySlug["studio"]
+	if !ok || !studioBook.Writable {
+		t.Fatalf("Studio book missing or read-only: %+v", studioBook)
+	}
+	dirBook, ok := bookBySlug["oak-studio-directory"]
+	if !ok || dirBook.Writable {
+		t.Fatalf("Oak Studio Directory book missing or writable: %+v", dirBook)
+	}
+	if primaryBook.ContactCount != 9 || studioBook.ContactCount != 13 || dirBook.ContactCount != 12 {
+		t.Errorf("per-book contact counts = contacts:%d studio:%d dir:%d, want 9/13/12",
+			primaryBook.ContactCount, studioBook.ContactCount, dirBook.ContactCount)
+	}
+
+	// Verify the read-only fixture book refuses user-origin mutations at the service boundary.
+	dirContactsPage, err := inst.Contacts().ListContacts(t.Context(), res.WorkspaceID, contacts.ListContactsParams{
+		AddressBookID: dirBook.ID,
+		Limit:         1,
+	})
 	if err != nil {
-		t.Fatalf("ListContactGroups: %v", err)
+		t.Fatalf("ListContacts(dirBook): %v", err)
 	}
-	groupCounts := make(map[string]int64, len(groupsPage.Items))
-	for _, g := range groupsPage.Items {
-		if g.MemberCount != nil {
-			groupCounts[g.Name] = *g.MemberCount
+	if len(dirContactsPage.Items) == 0 {
+		t.Fatalf("read-only book %q has 0 contacts", dirBook.Name)
+	}
+	firstName := "Blocked"
+	if _, err := inst.Contacts().EditContact(t.Context(), &authctx.Principal{
+		UserID:      res.UserID,
+		WorkspaceID: res.WorkspaceID,
+	}, contacts.OriginUser(res.UserID), dirContactsPage.Items[0].ID, dirContactsPage.Items[0].ETag, contacts.Edit{FirstName: &firstName}); err == nil {
+		t.Errorf("EditContact on read-only book %q succeeded, want error", dirBook.Name)
+	}
+
+	// Verify Contact Groups across the seeded Address Books.
+	wantBookGroups := map[string]map[string]int64{
+		primaryBook.ID: {"Family": 2, "Friends": 3, "Work": 2},
+		studioBook.ID:  {"Vendors": 8},
+		dirBook.ID:     {"Team": 8},
+	}
+	for bID, wantGroups := range wantBookGroups {
+		groupsPage, err := inst.Contacts().ListContactGroups(t.Context(), res.WorkspaceID, bID, "", 20)
+		if err != nil {
+			t.Fatalf("ListContactGroups(%s): %v", bID, err)
+		}
+		groupCounts := make(map[string]int64, len(groupsPage.Items))
+		for _, g := range groupsPage.Items {
+			if g.MemberCount != nil {
+				groupCounts[g.Name] = *g.MemberCount
+			}
+		}
+		for name, want := range wantGroups {
+			if groupCounts[name] != want {
+				t.Errorf("Address Book %s Contact Group %q member count = %d, want %d (all: %+v)", bID, name, groupCounts[name], want, groupCounts)
+			}
 		}
 	}
-	for name, want := range map[string]int64{"Family": 2, "Friends": 3, "Work": 2} {
-		if groupCounts[name] != want {
-			t.Errorf("Contact Group %q member count = %d, want %d (all: %+v)", name, groupCounts[name], want, groupCounts)
+
+	// Verify unified "All Contacts" list and A–Z / # index across all Address Books.
+	allContactsPage, err := inst.Contacts().ListContacts(t.Context(), res.WorkspaceID, contacts.ListContactsParams{
+		Limit: 50,
+	})
+	if err != nil {
+		t.Fatalf("ListContacts(unified): %v", err)
+	}
+	if len(allContactsPage.Items) != 34 {
+		t.Fatalf("ListContacts(unified) count = %d, want 34", len(allContactsPage.Items))
+	}
+	seenBooksInUnified := make(map[string]int, 3)
+	for _, ct := range allContactsPage.Items {
+		if ct.AddressBookID == "" {
+			t.Errorf("unified Contact %q missing AddressBookID", ct.DisplayName)
+		}
+		seenBooksInUnified[ct.AddressBookID]++
+	}
+	if len(seenBooksInUnified) != 3 {
+		t.Errorf("unified Contact list spanned %d books, want 3: %+v", len(seenBooksInUnified), seenBooksInUnified)
+	}
+	unifiedIndex, err := inst.Contacts().GetContactsIndex(t.Context(), res.WorkspaceID, contacts.ContactsIndexParams{})
+	if err != nil {
+		t.Fatalf("GetContactsIndex(unified): %v", err)
+	}
+	if unifiedIndex.TotalCount != 34 {
+		t.Errorf("GetContactsIndex(unified) TotalCount = %d, want 34", unifiedIndex.TotalCount)
+	}
+	indexLetters := make(map[string]bool, len(unifiedIndex.Sections))
+	for _, sec := range unifiedIndex.Sections {
+		indexLetters[sec.Letter] = true
+	}
+	if !indexLetters["#"] {
+		t.Errorf("GetContactsIndex(unified) missing '#' section; sections=%+v", unifiedIndex.Sections)
+	}
+	for ch := 'A'; ch <= 'Z'; ch++ {
+		if !indexLetters[string(ch)] {
+			t.Errorf("GetContactsIndex(unified) missing %q section; sections=%+v", string(ch), unifiedIndex.Sections)
 		}
 	}
+
 	contactsPage, err := inst.Contacts().ListContacts(t.Context(), res.WorkspaceID, contacts.ListContactsParams{
-		AddressBookID: bookID,
+		AddressBookID: primaryBook.ID,
 		Limit:         20,
 	})
 	if err != nil {
-		t.Fatalf("ListContacts: %v", err)
+		t.Fatalf("ListContacts(primary): %v", err)
 	}
 	if len(contactsPage.Items) != 9 {
-		t.Fatalf("ListContacts count = %d, want 9", len(contactsPage.Items))
+		t.Fatalf("ListContacts(primary) count = %d, want 9", len(contactsPage.Items))
 	}
 	var samID, elenaID string
 	for _, ct := range contactsPage.Items {
@@ -514,6 +620,7 @@ func TestRunShowcaseDeterministic(t *testing.T) {
 type showcaseSnapshot struct {
 	mailThreads    []string
 	calendarEvents []string
+	addressBooks   []string
 	contactNames   []string
 	contactGroups  []string
 	taskSummaries  []string
@@ -526,6 +633,7 @@ type showcaseSnapshot struct {
 func (a showcaseSnapshot) equal(b showcaseSnapshot) bool {
 	if !slices.Equal(a.mailThreads, b.mailThreads) ||
 		!slices.Equal(a.calendarEvents, b.calendarEvents) ||
+		!slices.Equal(a.addressBooks, b.addressBooks) ||
 		!slices.Equal(a.contactNames, b.contactNames) ||
 		!slices.Equal(a.contactGroups, b.contactGroups) ||
 		!slices.Equal(a.taskSummaries, b.taskSummaries) ||
@@ -581,7 +689,22 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 	}
 	slices.Sort(snap.calendarEvents)
 
-	rows, err := inst.DB().Reader().QueryContext(ctx, `SELECT first_name || ' ' || last_name || '|' || organization FROM contacts WHERE workspace_id = ? ORDER BY first_name, last_name`, res.WorkspaceID)
+	booksPage, err := inst.Contacts().ListAddressBooks(ctx, res.WorkspaceID, "", 50)
+	if err != nil {
+		t.Fatalf("ListAddressBooks: %v", err)
+	}
+	for _, b := range booksPage.Items {
+		snap.addressBooks = append(snap.addressBooks, fmt.Sprintf("%s|%s|%s|writable=%v|count=%d",
+			b.Slug, b.Name, b.Color, b.Writable, b.ContactCount))
+	}
+	slices.Sort(snap.addressBooks)
+
+	rows, err := inst.DB().Reader().QueryContext(ctx, `
+		SELECT b.slug || '|' || c.first_name || ' ' || c.last_name || '|' || c.organization
+		FROM contacts c
+		JOIN address_books b ON b.id = c.address_book_id
+		WHERE c.workspace_id = ?
+		ORDER BY b.slug, c.first_name, c.last_name, c.organization`, res.WorkspaceID)
 	if err != nil {
 		t.Fatalf("query contacts: %v", err)
 	}
@@ -595,12 +718,13 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 	}
 
 	gRows, err := inst.DB().Reader().QueryContext(ctx, `
-		SELECT g.name || '|' || c.first_name || ' ' || c.last_name
+		SELECT b.slug || '|' || g.name || '|' || c.first_name || ' ' || c.last_name
 		FROM contact_groups g
+		JOIN address_books b ON b.id = g.address_book_id
 		JOIN contact_group_members m ON m.group_id = g.id
 		JOIN contacts c ON c.workspace_id = g.workspace_id AND c.address_book_id = g.address_book_id AND c.uid = m.member_uid
 		WHERE g.workspace_id = ?
-		ORDER BY g.name, c.first_name, c.last_name`, res.WorkspaceID)
+		ORDER BY b.slug, g.name, c.first_name, c.last_name`, res.WorkspaceID)
 	if err != nil {
 		t.Fatalf("query contact group members: %v", err)
 	}

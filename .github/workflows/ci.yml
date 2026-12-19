@@ -233,11 +233,14 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - run: npm --prefix mobile ci
       - run: make ci-mobile-checks
-      - name: Build Outpost server for mobile integration tests
-        run: go build -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
+      - name: Build Outpost server and fakemail for mobile integration tests
+        run: |
+          go build -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
+          go build -o "${RUNNER_TEMP}/outpost-fakemail" ./cmd/outpost-fakemail
       - name: Run mobile integration tests against live TLS Outpost
         env:
           OUTPOST_BIN: ${{ runner.temp }}/outpost
+          OUTPOST_FAKEMAIL_BIN: ${{ runner.temp }}/outpost-fakemail
         run: npm --prefix mobile run test:integration
 
   # Required check for contract checks, mobile checks, and browser scenarios;

@@ -198,14 +198,15 @@ func RunShowcase(ctx context.Context, opts ShowcaseOptions) (Result, error) {
 	progressf(opts.Progress, "seeded Calendar events (%dms)\n", durations["calendar"])
 	sampleMem()
 
-	// 3. Contacts (9 contacts + Family, Friends, Work groups + Elena's birthday).
+	// 3. Contacts (3 Address Books with distinct colors incl. a read-only directory book,
+	// 5 Contact Groups, 34 contacts spanning A–Z and #, and Elena's birthday).
 	t0 = time.Now()
 	contactRefs, err := seedShowcaseContacts(ctx, inst, user, opts.Anchor)
 	if err != nil {
 		return Result{}, fmt.Errorf("seed showcase: contacts: %w", err)
 	}
 	durations["contacts"] = time.Since(t0).Milliseconds()
-	progressf(opts.Progress, "seeded Contacts and Contact Groups (%dms)\n", durations["contacts"])
+	progressf(opts.Progress, "seeded multi-book Contacts and Contact Groups (%dms)\n", durations["contacts"])
 	sampleMem()
 
 	// 4. Mail (ephemeral fakemail -> Personal account -> sync -> pin Kyoto thread).
@@ -588,12 +589,15 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 
 	type contactSpec struct {
 		key   string
+		book  string // "contacts", "studio", or "directory"
 		group string
 		edit  contacts.Edit
 	}
 	specs := []contactSpec{
+		// Primary local Address Book ("Contacts", #3b82f6): 9 core Showcase contacts.
 		{
 			key:   "clara",
+			book:  "contacts",
 			group: "Friends",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Clara"),
@@ -608,6 +612,7 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 		},
 		{
 			key:   "david",
+			book:  "contacts",
 			group: "Friends",
 			edit: contacts.Edit{
 				FirstName:    strPtr("David"),
@@ -621,7 +626,8 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 			},
 		},
 		{
-			key: "priya",
+			key:  "priya",
+			book: "contacts",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Dr. Priya"),
 				LastName:     strPtr("Nair"),
@@ -635,6 +641,7 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 		},
 		{
 			key:   "elena",
+			book:  "contacts",
 			group: "Friends",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Elena"),
@@ -650,6 +657,7 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 		},
 		{
 			key:   "grace",
+			book:  "contacts",
 			group: "Family",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Grace"),
@@ -664,6 +672,7 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 		},
 		{
 			key:   "hannah",
+			book:  "contacts",
 			group: "Work",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Hannah"),
@@ -678,6 +687,7 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 		},
 		{
 			key:   "marcus",
+			book:  "contacts",
 			group: "Work",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Marcus"),
@@ -691,7 +701,8 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 			},
 		},
 		{
-			key: "owen",
+			key:  "owen",
+			book: "contacts",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Owen"),
 				LastName:     strPtr("Murphy"),
@@ -705,6 +716,7 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 		},
 		{
 			key:   "sam",
+			book:  "contacts",
 			group: "Family",
 			edit: contacts.Edit{
 				FirstName:    strPtr("Sam"),
@@ -730,39 +742,435 @@ func seedShowcaseContacts(ctx context.Context, inst *app.Instance, user seedUser
 				},
 			},
 		},
+
+		// Second local writable Address Book ("Studio", #10b981): 13 studio & vendor contacts.
+		{
+			key:   "amara",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Amara"),
+				LastName:     strPtr("Okafor"),
+				Organization: strPtr("Laurelhurst Lighting"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "amara@laurelhurstlighting.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0201"},
+					{Line: -1, Kind: "NOTE", Value: "Custom brass sconces and outdoor cedar shed fixtures."},
+				},
+			},
+		},
+		{
+			key:   "ben",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Ben"),
+				LastName:     strPtr("Alvarez"),
+				Organization: strPtr("Burnside Metalworks"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "ben@burnsidemetal.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0202"},
+					{Line: -1, Kind: "NOTE", Value: "Fabricates powder-coated shelving brackets and door pulls."},
+				},
+			},
+		},
+		{
+			key:   "fiona",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Fiona"),
+				LastName:     strPtr("Gallagher"),
+				Organization: strPtr("Burnside Books & Paper"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "fiona@burnsidepaper.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0203"},
+					{Line: -1, Kind: "NOTE", Value: "Archival cotton paper stock and sketchbook supplier."},
+				},
+			},
+		},
+		{
+			key:  "iris",
+			book: "studio",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Iris"),
+				LastName:     strPtr("Takahashi"),
+				Organization: strPtr("Kyoto Ceramics Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "iris@kyotoceramics.example"},
+					{Line: -1, Kind: "TEL", Label: "mobile", Value: "+81-75-555-0148"},
+					{Line: -1, Kind: "NOTE", Value: "Recommended Higashiyama pottery shops to visit in Kyoto."},
+				},
+			},
+		},
+		{
+			key:  "julian",
+			book: "studio",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Julian"),
+				LastName:     strPtr("Scott"),
+				Organization: strPtr("Willamette Bikes"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "julian@willamettebikes.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0205"},
+					{Line: -1, Kind: "NOTE", Value: "Gravel bike tune-ups and fender installation."},
+				},
+			},
+		},
+		{
+			key:   "kenji",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Kenji"),
+				LastName:     strPtr("Watanabe"),
+				Organization: strPtr("Machiya Guesthouse Kyoto"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "kenji@machiyakyoto.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "+81-75-555-0192"},
+					{Line: -1, Kind: "NOTE", Value: "Host for the Kyoto guesthouse; confirmed early luggage drop-off."},
+				},
+			},
+		},
+		{
+			key:   "liam",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Liam"),
+				LastName:     strPtr("O'Connor"),
+				Organization: strPtr("Pacific Millwork"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "liam@pacificmillwork.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0207"},
+					{Line: -1, Kind: "NOTE", Value: "Douglas fir window trim and custom studio cabinetry."},
+				},
+			},
+		},
+		{
+			key:  "nadia",
+			book: "studio",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Nadia"),
+				LastName:     strPtr("Benali"),
+				Organization: strPtr("Portland Art Museum"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "nadia@pam-exhibits.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0208"},
+					{Line: -1, Kind: "NOTE", Value: "Curatorial partner for the spring industrial design exhibition."},
+				},
+			},
+		},
+		{
+			key:   "quinn",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Quinn"),
+				LastName:     strPtr("Harper"),
+				Organization: strPtr("Columbia Print Shop"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "quinn@columbiaprint.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0209"},
+					{Line: -1, Kind: "NOTE", Value: "Large-format architectural plots and risograph proofs."},
+				},
+			},
+		},
+		{
+			key:   "rachel",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Rachel"),
+				LastName:     strPtr("Novak"),
+				Organization: strPtr("Riverbend Framing"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "rachel@riverbendframing.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0210"},
+					{Line: -1, Kind: "NOTE", Value: "White oak gallery frames and UV museum glass."},
+				},
+			},
+		},
+		{
+			key:  "tessa",
+			book: "studio",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Tessa"),
+				LastName:     strPtr("Lindqvist"),
+				Organization: strPtr("Laurelhurst Ceramics"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "tessa@laurelhurstceramics.example"},
+					{Line: -1, Kind: "TEL", Label: "mobile", Value: "(503) 555-0211"},
+					{Line: -1, Kind: "NOTE", Value: "Shared kiln studio down on SE 28th Ave."},
+				},
+			},
+		},
+		{
+			key:   "uma",
+			book:  "studio",
+			group: "Vendors",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Uma"),
+				LastName:     strPtr("Patel"),
+				Organization: strPtr("Cascade Acoustics"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "uma@cascadeacoustics.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0212"},
+					{Line: -1, Kind: "NOTE", Value: "Felt baffle panels for Studio A and Studio B."},
+				},
+			},
+		},
+		{
+			key:  "studio_security",
+			book: "studio",
+			edit: contacts.Edit{
+				Organization: strPtr("24/7 Studio Security"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "security@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0199"},
+					{Line: -1, Kind: "NOTE", Value: "After-hours badge access and loading dock desk."},
+				},
+			},
+		},
+
+		// Read-only synced-style fixture Address Book ("Oak Studio Directory", #8b5cf6): 12 directory contacts.
+		{
+			key:   "aaron",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Aaron"),
+				LastName:     strPtr("Kim"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "aaron@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0301"},
+					{Line: -1, Kind: "TITLE", Value: "Staff Architect"},
+				},
+			},
+		},
+		{
+			key:   "caleb",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Caleb"),
+				LastName:     strPtr("Nguyen"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "caleb@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0302"},
+					{Line: -1, Kind: "TITLE", Value: "IT & Operations"},
+				},
+			},
+		},
+		{
+			key:   "mateo",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Mateo"),
+				LastName:     strPtr("Vargas"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "mateo@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0303"},
+					{Line: -1, Kind: "TITLE", Value: "Project Engineer"},
+				},
+			},
+		},
+		{
+			key:   "noah",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Noah"),
+				LastName:     strPtr("Weber"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "noah@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0304"},
+					{Line: -1, Kind: "TITLE", Value: "CAD Lead"},
+				},
+			},
+		},
+		{
+			key:   "paula",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Paula"),
+				LastName:     strPtr("Silva"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "paula@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0305"},
+					{Line: -1, Kind: "TITLE", Value: "Finance Manager"},
+				},
+			},
+		},
+		{
+			key:   "victor",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Victor"),
+				LastName:     strPtr("Haddad"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "victor@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0306"},
+					{Line: -1, Kind: "TITLE", Value: "Workshop Manager"},
+				},
+			},
+		},
+		{
+			key:   "wendy",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Wendy"),
+				LastName:     strPtr("Brooks"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "wendy@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0307"},
+					{Line: -1, Kind: "TITLE", Value: "Textiles Lead"},
+				},
+			},
+		},
+		{
+			key:   "xavier",
+			book:  "directory",
+			group: "Team",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Xavier"),
+				LastName:     strPtr("Laurent"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "xavier@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0308"},
+					{Line: -1, Kind: "TITLE", Value: "Industrial Designer"},
+				},
+			},
+		},
+		{
+			key:  "yuna",
+			book: "directory",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Yuna"),
+				LastName:     strPtr("Sato"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "yuna@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0309"},
+					{Line: -1, Kind: "TITLE", Value: "Materials Researcher"},
+				},
+			},
+		},
+		{
+			key:  "zoe",
+			book: "directory",
+			edit: contacts.Edit{
+				FirstName:    strPtr("Zoe"),
+				LastName:     strPtr("Rivera"),
+				Organization: strPtr("Oak Studio"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "zoe@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 555-0310"},
+					{Line: -1, Kind: "TITLE", Value: "Client Coordinator"},
+				},
+			},
+		},
+		{
+			key:  "portland_311",
+			book: "directory",
+			edit: contacts.Edit{
+				Organization: strPtr("311 Portland City Info"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "311@portland.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "(503) 823-4000"},
+					{Line: -1, Kind: "NOTE", Value: "City of Portland permitting and non-emergency information line."},
+				},
+			},
+		},
+		{
+			key:  "kenta_sato",
+			book: "directory",
+			edit: contacts.Edit{
+				FirstName:    strPtr("佐藤"),
+				LastName:     strPtr("健太"),
+				Organization: strPtr("Oak Studio Tokyo"),
+				Details: []contacts.Detail{
+					{Line: -1, Kind: "EMAIL", Label: "work", Value: "kenta.sato@oakstudio.example"},
+					{Line: -1, Kind: "TEL", Label: "work", Value: "+81-3-5555-0180"},
+					{Line: -1, Kind: "NOTE", Value: "Tokyo studio liaison; coordinating Kyoto material samples."},
+				},
+			},
+		},
 	}
 
-	contactIDs := make(map[string]string, len(specs))
-	groupMemberUIDs := map[string][]string{
-		"Family":  nil,
-		"Friends": nil,
-		"Work":    nil,
+	type groupKey struct {
+		book string
+		name string
 	}
+	contactIDs := make(map[string]string, len(specs))
+	groupMemberUIDs := make(map[groupKey][]string, 5)
 
 	if err := inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		studioBook, err := contactsSvc.CreateAddressBookWithColorTx(ctx, q, origin, wsID, "", "Studio", "#10b981")
+		if err != nil {
+			return fmt.Errorf("create Studio address book: %w", err)
+		}
+		dirBook, err := contactsSvc.CreateAddressBookWithColorTx(ctx, q, origin, wsID, "", "Oak Studio Directory", "#8b5cf6")
+		if err != nil {
+			return fmt.Errorf("create Oak Studio Directory address book: %w", err)
+		}
+
+		bookIDs := map[string]string{
+			"contacts":  bookID,
+			"studio":    studioBook.ID,
+			"directory": dirBook.ID,
+		}
+
 		for _, spec := range specs {
-			row, err := contactsSvc.CreateContactTx(ctx, q, origin, wsID, bookID, spec.edit)
+			targetBookID := bookIDs[spec.book]
+			row, err := contactsSvc.CreateContactTx(ctx, q, origin, wsID, targetBookID, spec.edit)
 			if err != nil {
 				return fmt.Errorf("create contact %q: %w", spec.key, err)
 			}
 			contactIDs[spec.key] = row.ID
 			if spec.group != "" {
-				groupMemberUIDs[spec.group] = append(groupMemberUIDs[spec.group], row.Uid)
+				gk := groupKey{book: spec.book, name: spec.group}
+				groupMemberUIDs[gk] = append(groupMemberUIDs[gk], row.Uid)
 			}
 		}
 
-		for _, groupName := range []string{"Family", "Friends", "Work"} {
-			group, err := contactsSvc.CreateContactGroupTx(ctx, q, origin, wsID, bookID, contacts.GroupCreate{
-				Name: groupName,
+		groupOrder := []groupKey{
+			{book: "contacts", name: "Family"},
+			{book: "contacts", name: "Friends"},
+			{book: "contacts", name: "Work"},
+			{book: "studio", name: "Vendors"},
+			{book: "directory", name: "Team"},
+		}
+		for _, gk := range groupOrder {
+			targetBookID := bookIDs[gk.book]
+			group, err := contactsSvc.CreateContactGroupTx(ctx, q, origin, wsID, targetBookID, contacts.GroupCreate{
+				Name: gk.name,
 			})
 			if err != nil {
-				return fmt.Errorf("create contact group %q: %w", groupName, err)
+				return fmt.Errorf("create contact group %q (%s): %w", gk.name, gk.book, err)
 			}
-			members := groupMemberUIDs[groupName]
+			members := groupMemberUIDs[gk]
 			updatedCard := contacts.EditGroupCard(group.Card, nil, members, nil)
 			if _, err := contactsSvc.UpdateContactGroupTx(ctx, q, origin, group, group.Name, updatedCard, members, nil); err != nil {
-				return fmt.Errorf("populate contact group %q: %w", groupName, err)
+				return fmt.Errorf("populate contact group %q (%s): %w", gk.name, gk.book, err)
 			}
+		}
+
+		// Mark the directory book read-only to exercise synced-style read-only locks in review.
+		if err := contactsSvc.SetAddressBookReadOnlyTx(ctx, q, contacts.OriginProviderMirror(), wsID, dirBook.ID, true); err != nil {
+			return fmt.Errorf("mark Oak Studio Directory read-only: %w", err)
 		}
 		return nil
 	}); err != nil {
