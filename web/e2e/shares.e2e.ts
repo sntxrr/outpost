@@ -738,6 +738,115 @@ test.describe('Read-only Share Links', () => {
       await anon.close();
     }
   });
+
+  test('/s/:token renders full width with no card shadow/border and 16px side gutter on upright and sideways phone, while keeping the card on desktop', async ({ context, browser, origin, dataDir }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const root = join(dataDir, 'storage', 'users', 'drive-smoke');
+    await writeFile(
+      join(root, 'Notes', 'PhoneShare.md'),
+      '# Shared on phone\n\nA public read-only note with a long identifier `outpost_public_share_phone_layout_check_without_breaks`.',
+    );
+
+    const driveItems = (parent?: string) => listDriveItemsWhenReady(context, origin, parent);
+    const folder = (await driveItems()).find((item) => item.name === 'Notes')!;
+    await expect.poll(async () => (await driveItems(folder.id)).map(({ name }) => name)).toContain('PhoneShare.md');
+    const target = (await driveItems(folder.id)).find((item) => item.name === 'PhoneShare.md')!;
+    const share = await post<components['schemas']['ShareLink']>(context, origin, '/shares', { item_id: target.id });
+    const sharePath = new URL(share.url!).pathname;
+
+    const phoneViewports = [
+      { viewport: { width: 390, height: 800 }, hasTouch: true },
+      { viewport: { width: 844, height: 390 }, hasTouch: true },
+    ];
+
+    for (const options of phoneViewports) {
+      const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', ...options });
+      try {
+        const recipient = await anon.newPage();
+        await recipient.goto(sharePath);
+        await expect(recipient.getByTestId('public-share-view')).toBeVisible();
+        await expect(recipient.getByRole('heading', { name: 'Shared on phone', exact: true })).toBeVisible();
+        await expect(recipient.locator('html')).toHaveAttribute('data-surface', 'phone');
+
+        const metrics = await recipient.evaluate(() => {
+          const shell = document.querySelector<HTMLElement>('.standalone')!;
+          const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+          const preview = document.querySelector<HTMLElement>('.public-share-preview')!;
+          const download = document.querySelector<HTMLElement>('.share-download-button')!;
+          const shellStyle = getComputedStyle(shell);
+          const panelStyle = getComputedStyle(panel);
+          const previewStyle = getComputedStyle(preview);
+          const panelBox = panel.getBoundingClientRect();
+          const downloadBox = download.getBoundingClientRect();
+          return {
+            innerWidth: window.innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            shellPadding: [shellStyle.paddingTop, shellStyle.paddingRight, shellStyle.paddingBottom, shellStyle.paddingLeft],
+            shellBg: shellStyle.backgroundColor,
+            panelBg: panelStyle.backgroundColor,
+            panelShadow: panelStyle.boxShadow,
+            panelBorders: [panelStyle.borderTopWidth, panelStyle.borderRightWidth, panelStyle.borderBottomWidth, panelStyle.borderLeftWidth],
+            panelRadius: panelStyle.borderRadius,
+            panelPaddingLeft: panelStyle.paddingLeft,
+            panelPaddingRight: panelStyle.paddingRight,
+            panelLeft: panelBox.left,
+            panelWidth: panelBox.width,
+            previewBorderLeft: previewStyle.borderLeftWidth,
+            previewBorderRight: previewStyle.borderRightWidth,
+            previewRadius: previewStyle.borderRadius,
+            downloadWidth: downloadBox.width,
+            downloadHeight: downloadBox.height,
+          };
+        });
+
+        expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
+        expect(metrics.shellPadding).toEqual(['0px', '0px', '0px', '0px']);
+        expect(metrics.shellBg).toBe(metrics.panelBg);
+        expect(metrics.panelShadow).toBe('none');
+        expect(metrics.panelBorders).toEqual(['0px', '0px', '0px', '0px']);
+        expect(metrics.panelRadius).toBe('0px');
+        expect(metrics.panelPaddingLeft).toBe('16px');
+        expect(metrics.panelPaddingRight).toBe('16px');
+        expect(Math.abs(metrics.panelLeft)).toBeLessThanOrEqual(1);
+        expect(Math.abs(metrics.panelWidth - metrics.innerWidth)).toBeLessThanOrEqual(1);
+        expect(metrics.previewBorderLeft).toBe('0px');
+        expect(metrics.previewBorderRight).toBe('0px');
+        expect(metrics.previewRadius).toBe('0px');
+        expect(Math.abs(metrics.downloadWidth - (metrics.innerWidth - 32))).toBeLessThanOrEqual(1);
+        expect(metrics.downloadHeight).toBeGreaterThanOrEqual(44);
+      } finally {
+        await anon.close();
+      }
+    }
+
+    const desktopAnon = await newTestContext(browser, {
+      baseURL: origin,
+      serviceWorkers: 'block',
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const desktopRecipient = await desktopAnon.newPage();
+      await desktopRecipient.goto(sharePath);
+      await expect(desktopRecipient.getByTestId('public-share-view')).toBeVisible();
+      await expect(desktopRecipient.locator('html')).not.toHaveAttribute('data-surface', 'phone');
+      const desktopPanel = await desktopRecipient.evaluate(() => {
+        const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+        const style = getComputedStyle(panel);
+        const box = panel.getBoundingClientRect();
+        return {
+          shadow: style.boxShadow,
+          radius: style.borderRadius,
+          width: box.width,
+          innerWidth: window.innerWidth,
+        };
+      });
+      expect(desktopPanel.shadow).not.toBe('none');
+      expect(desktopPanel.radius).not.toBe('0px');
+      expect(desktopPanel.width).toBeLessThan(desktopPanel.innerWidth - 100);
+    } finally {
+      await desktopAnon.close();
+    }
+  });
 });
 
 test.describe('Share Link HTTPS refusal', () => {

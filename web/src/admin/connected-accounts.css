@@ -41,4 +41,35 @@
   .admin-connected-advanced[open] > summary { @apply mb-4; }
   .admin-connected-advanced .admin-setting-rows + .admin-setting-rows { @apply mt-6; }
   .admin-connected-advanced .admin-setting-value > span { overflow-wrap: anywhere; }
+
+  /* Phone look (#1002): flat hairline-divided provider sections without nested cards. */
+  :root[data-surface="phone"] .admin-connected-providers {
+    gap: 0;
+  }
+  :root[data-surface="phone"] .admin-connected-provider {
+    padding-block: 1rem;
+  }
+  :root[data-surface="phone"] .admin-connected-provider :is(.admin-setup-intro, .admin-status-card) {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-surface="phone"] .admin-connected-provider .admin-status-card + .admin-status-card {
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .admin-connected-permissions {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .admin-connected-add {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .admin-connected-advanced > summary {
+    display: flex;
+    align-items: center;
+    min-block-size: var(--phone-row-min-height);
+  }
 }

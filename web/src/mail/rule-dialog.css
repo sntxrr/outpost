@@ -1,9 +1,14 @@
 @reference "../styles.css";
 
 @layer components.mail {
-  .dialog[data-testid="mail-rule-dialog"] {
+  :root:not([data-surface="phone"]) .dialog[data-testid="mail-rule-dialog"] {
     inline-size: min(42rem, calc(100% - 2rem));
     max-block-size: 86dvh;
+  }
+
+  :root[data-surface="phone"] .mail-rule-dialog-form {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(1rem, env(safe-area-inset-bottom));
   }
 
   .mail-rule-dialog-form {

@@ -76,12 +76,10 @@
     --overlay-border: var(--border-hairline);
     --overlay-shadow: var(--shadow-overlay);
   }
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="flat"] {
-      --overlay-radius: 0.25rem;
-      --overlay-border: var(--border-strong);
-      --overlay-shadow: var(--shadow-sheet);
-    }
+  :root[data-surface="flat"] {
+    --overlay-radius: 0.25rem;
+    --overlay-border: var(--border-strong);
+    --overlay-shadow: var(--shadow-sheet);
   }
 }
 
@@ -91,8 +89,8 @@
     --workspace-header-size: 3.5rem;
     --workspace-header-control-size: max(2.25rem, var(--control-size));
     /* How much of the top of the window the header covers while the page
-       scrolls: what sticks below it starts here. Zero on a phone, where the
-       header scrolls away with the page. */
+       scrolls: what sticks below it starts here. Drops to zero on a phone while
+       the header is hidden on downward scroll, and returns when it reveals. */
     --workspace-sticky-top: var(--workspace-header-size);
     /* Shared compact control height (32px desktop; 44px on coarse touch pointers). */
     --control-size: 2rem;
@@ -100,6 +98,14 @@
     --pillar-bar-size: 2.75rem;
     /* Bottom room reserved for the Activity pill only while it is mounted. */
     --upload-tray-offset: 0px;
+    /* Shared phone spacing and typography scale (#1002): 16px side gutter,
+       44px minimum row height, and unified row title / secondary text scale. */
+    --phone-gutter: 1rem;
+    --phone-row-min-height: 2.75rem;
+    --phone-row-title-size: 0.9375rem;
+    --phone-row-title-line-height: 1.35;
+    --phone-row-secondary-size: 0.8125rem;
+    --phone-row-secondary-line-height: 1.35;
     /* Calm thin scrollbar thumb tokens derived from the active palette and light/dark mode. */
     --scrollbar-thumb: color-mix(in oklab, var(--text-muted) 50%, transparent);
     --scrollbar-thumb-hover: color-mix(in oklab, var(--text-muted) 72%, transparent);
@@ -171,8 +177,23 @@
     }
   }
 
-  @media (width < 768px) {
-    :root { --workspace-sticky-top: 0px; }
+  :root[data-surface="phone"] {
+    /* The bottom tab bar's height: its top border, padding and 3rem entries. */
+    --tab-bar-size: calc(3.375rem + 1px + max(0.375rem, env(safe-area-inset-bottom)));
+    scroll-padding-block-end: var(--tab-bar-size);
+  }
+  :root[data-surface="phone"]:has(.workspace-header[data-phone-hidden="true"]),
+  :root[data-surface="phone"]:not(:has(.workspace-header)) {
+    --workspace-sticky-top: 0px;
+  }
+  :root[data-surface="phone"]:has(.pillar-frame .pillar-bar:not([data-overlay="true"])) {
+    scroll-padding-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size));
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] {
+      /* Sideways phone replaces the bottom tab bar with a slim left icon strip. */
+      --tab-bar-size: 0px;
+    }
   }
 
   /* Touch hit targets follow the pointer capability, not screen width, so a
@@ -254,22 +275,28 @@
   /* Inset & Cards frames the App Drawer as an inset rounded card matching the
      working panes and docked Workbench; Inset & Flat and Flat Architectural
      keep it docked flush to the edge. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] .pillar-sidebar {
-      margin-block: 0.75rem;
-      margin-inline: 0.75rem 0;
-      border-radius: 0.625rem;
-      border-inline-end: 0;
-      background: var(--bg-canvas);
-      box-shadow: var(--shadow-sheet);
-      overflow: clip;
-    }
+  :root[data-surface="inset"] .pillar-sidebar {
+    margin-block: 0.75rem;
+    margin-inline: 0.75rem 0;
+    border-radius: 0.625rem;
+    border-inline-end: 0;
+    background: var(--bg-canvas);
+    box-shadow: var(--shadow-sheet);
+    overflow: clip;
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+  @media (forced-colors: active) {
     :root[data-surface="inset"] .pillar-sidebar {
       border: 1px solid CanvasText;
     }
+  }
+
+  :root[data-surface="phone"] .pillar-sidebar {
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
   }
 
   .section-link {
@@ -286,7 +313,7 @@
     flex: 1;
   }
 
-  :root[data-surface="flat"] .work-surface {
+  :root:is([data-surface="flat"], [data-surface="phone"]) .work-surface {
     margin: 0;
     border-radius: 0;
     box-shadow: none;
@@ -323,6 +350,17 @@
     color: var(--text-secondary);
   }
   :root[data-surface="flat"] .connection-notice:not(:empty) { margin-block-start: 0.5rem; }
+  :root[data-surface="phone"] .connection-notice:not(:empty) {
+    inline-size: 100%;
+    align-self: stretch;
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-block-end: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    box-shadow: none;
+  }
 
   .standalone {
     @apply grid place-items-center p-5;
@@ -342,63 +380,84 @@
   .standalone p { color: var(--text-secondary); }
   .standalone a { color: var(--accent-text); text-decoration: underline; }
 
-  .dialog-backdrop {
-    @apply fixed inset-0 z-20;
-    background: var(--overlay-scrim);
+  /* Phone look (#1002): standalone pages run full width on --bg-canvas with
+     the 16px side gutter and no floating card. Loading screens have no
+     .standalone-panel and stay a single centred line. */
+  :root[data-surface="phone"] .standalone:has(.standalone-panel) {
+    grid-template-columns: minmax(0, 1fr);
+    place-items: start stretch;
+    padding: 0;
+    background: var(--bg-canvas);
   }
-  .dialog {
-    @apply fixed start-1/2 z-30 flex w-[min(35rem,calc(100%-2rem))] -translate-x-1/2 flex-col;
-    inset-block-start: min(12dvh, 5rem);
-    max-block-size: 80dvh;
-    border-radius: var(--overlay-radius, 0.75rem);
-    background: var(--bg-elevated);
-    box-shadow: var(--overlay-shadow);
-    border: 1px solid var(--overlay-border);
+  :root[data-surface="phone"] .standalone-panel,
+  :root[data-surface="phone"] .standalone-panel[data-wide] {
+    grid-template-columns: minmax(0, 1fr);
+    min-inline-size: 0;
+    max-inline-size: none;
+    margin: 0;
+    padding-block: 1.5rem max(1.5rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
   }
-  .dialog-heading {
-    @apply flex min-h-12 shrink-0 items-center justify-between gap-3 px-3.5 font-semibold;
+  :root[data-surface="phone"] .standalone-panel > h1 {
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+  :root[data-surface="phone"] .standalone-panel .account-form {
+    max-inline-size: none;
+  }
+  :root[data-surface="phone"] .standalone-panel .account-field > :is(input, select, textarea) {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .standalone-panel :is(.primary-button, .provider-button) {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  [data-base-ui-portal][popover] {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    inline-size: 0;
+    block-size: 0;
+    overflow: visible;
+    background: transparent;
+    color: inherit;
+  }
+
+  :root[data-surface="phone"] .workspace {
+    grid-template: "header" auto "main" 1fr "pillars" auto / minmax(0, 1fr);
+  }
+  :root[data-surface="phone"] .workspace:has(.workspace-header[data-phone-hidden="true"][data-scroll-source="inner"]) .workspace-main > .shell-notice {
+    display: none;
+  }
+  :root[data-surface="phone"] .pillar-panes,
+  :root[data-surface="phone"] .pillar-panes[data-sidebar="closed"] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+  :root[data-surface="phone"] .pillar-panes[data-sidebar="closed"] {
+    grid-template-rows: 1fr;
+  }
+  :root[data-surface="phone"] .pillar-sidebar {
+    border-inline-end: 0;
     border-block-end: 1px solid var(--border-hairline);
   }
-  .dialog-heading h2 { @apply text-sm; }
-
-  .menu-positioner { z-index: 30; } /* above a Popover, so a menu opens over the panel it came from */
-  .menu-popup {
-    @apply grid w-56 gap-1 p-1.5;
-    border-radius: var(--overlay-radius, 0.5rem);
-    background: var(--bg-elevated);
-    box-shadow: var(--overlay-shadow);
-    border: 1px solid var(--overlay-border);
-  }
-  .menu-account {
-    @apply grid min-w-0 gap-0.5 px-2 py-1.5;
-    border-block-end: 1px solid var(--border-hairline);
-  }
-  .menu-account > * { @apply truncate; }
-  .menu-account span { @apply text-xs; color: var(--text-muted); }
-  .menu-item {
-    @apply flex cursor-pointer items-center gap-2 rounded-md px-2;
-    min-block-size: var(--control-size);
-  }
-  .menu-item[data-disabled] { cursor: default; opacity: .55; }
-  .menu-item[data-tone="danger"] { color: var(--status-err); }
-  .menu-check { display: inline-grid; place-items: center; inline-size: 1rem; flex: none; }
-  .menu-separator { block-size: 1px; margin-block: .25rem; background: var(--border-hairline); }
-  /* Focus sits on the menu while it opens; its items show where the keyboard is, so the box needs no ring. */
-  .menu-popup:focus-visible { outline: none; }
-  .menu-item[data-highlighted] { background: var(--selection-bg); outline: 1px solid var(--accent-text); outline-offset: -1px; }
-
-  @media (width < 768px) {
-    /* The bottom tab bar's height: its top border, padding and 3rem entries. */
-    :root { --tab-bar-size: calc(3.375rem + 1px + max(0.375rem, env(safe-area-inset-bottom))); }
-    .workspace { grid-template: "header" auto "main" 1fr "pillars" auto / minmax(0, 1fr); }
-    .pillar-panes, .pillar-panes[data-sidebar="closed"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
-    .pillar-panes[data-sidebar="closed"] { grid-template-rows: 1fr; }
-    .pillar-sidebar { border-inline-end: 0; border-block-end: 1px solid var(--border-hairline); }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .workspace {
+      grid-template: "header header" auto "rail main" minmax(0, 1fr) / auto minmax(0, 1fr);
+    }
   }
 
   @media (forced-colors: active) {
     .section-link { color: LinkText; }
-    .work-surface, .dialog, .menu-popup { border: 1px solid CanvasText; }
+    .work-surface { border: 1px solid CanvasText; }
+    :root[data-surface="phone"] .work-surface { border: 0; }
   }
 
   .muted, .account-field small { color: var(--text-secondary); }
@@ -457,8 +516,6 @@
   .config-lock { @apply block; color: var(--text-secondary); }
   .secret-result { @apply rounded-lg p-3; background: var(--accent-soft); }
   .copy-value :is(input, textarea), .shell-notice code { font-family: var(--font-mono); }
-  .dialog[data-variant="account"] { @apply max-w-lg; }
-  .account-dialog-content { @apply grid min-h-0 gap-3 overflow-y-auto p-4; overscroll-behavior: contain; }
   .shell-notice {
     @apply flex flex-wrap items-start gap-2 px-4 py-2.5;
     border-block-end: 1px solid var(--border-hairline);
@@ -467,18 +524,25 @@
   /* In the inset styles on tablet and desktop, a top-of-workspace notice sits
      as a rounded card on the chrome so its top edge and right gutter line up
      cleanly with the inset panes below it and docked Workbench beside it. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
-      margin: 0.75rem 0.75rem 0;
-      border: 1px solid var(--border-hairline);
-      border-radius: 0.625rem;
-      box-shadow: var(--shadow-sheet);
-    }
+  :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
+    margin: 0.75rem 0.75rem 0;
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.625rem;
+    box-shadow: var(--shadow-sheet);
   }
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) and (forced-colors: active) {
+  @media (forced-colors: active) {
     :root:is([data-surface="inset"], [data-surface="hybrid"]) .workspace-main > .shell-notice {
       border: 1px solid CanvasText;
     }
+  }
+  :root[data-surface="phone"] .shell-notice {
+    margin: 0;
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-block-start: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    border-radius: 0;
+    box-shadow: none;
   }
   .shell-notice > svg { color: var(--status-warn); flex: none; }
   .shell-notice > div { flex: 1 1 14rem; min-inline-size: 0; }

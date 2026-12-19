@@ -11,7 +11,7 @@ import {
   SquareCheckBig,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
 import type { Item as DriveItem } from '../drive/listing';
 import {
@@ -20,6 +20,7 @@ import {
   subscribeDateTimePreferences,
   type DateTimePrefsInput,
 } from '../lib/date-time';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { useRecentItems } from '../shell/recent-items';
 import { searchWorkspaceLinks } from './api/links';
 import type { TaskLink, TaskLinkKind } from './api/types';
@@ -277,6 +278,13 @@ function TaskLinkPicker({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const driveDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const driveModal = usePhoneNativeDialog({
+    open: driveOpen,
+    dialogRef: driveDialogRef,
+    desktopLightDismiss: true,
+    onClose: () => setDriveOpen(false),
+  });
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -616,23 +624,19 @@ function TaskLinkPicker({
       </div>
 
       <dialog
-        ref={driveDialogRef}
-        className="task-link-drive-dialog"
+        {...driveModal.dialogProps}
+        className={`task-link-drive-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
         data-testid="task-link-drive-dialog"
         aria-labelledby={driveHeadingID}
         onKeyDown={(event) => event.stopPropagation()}
-        onCancel={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          setDriveOpen(false);
-        }}
-        onClose={(event) => {
-          event.stopPropagation();
-          if (driveOpen) setDriveOpen(false);
-        }}
       >
         {driveOpen && (
           <>
+            <div
+              className={PHONE_OVERLAY_CLASSES.handle}
+              aria-hidden="true"
+              data-testid="task-link-drive-dialog-handle"
+            />
             <div className="task-link-drive-dialog-head">
               <h2 id={driveHeadingID}>Browse Drive</h2>
               <button

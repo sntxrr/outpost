@@ -1,10 +1,11 @@
-import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ListPlus, ListTodo, Plus, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { IconButton } from '../components/ui/icon-button';
+import { Menu, MenuItem, MenuTrigger } from '../components/ui/menu';
 import { showToast } from '../components/ui/toast';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import { useRecentItems, type RecentItem } from '../shell/recent-items';
 import { requestWorkbenchQuickAdd, useWorkbenchStore } from '../workbench/workbench-store';
 import { formatDueDate, formatTaskTime, isTaskEffectivelyDone } from './api/format';
@@ -292,7 +293,6 @@ export function AddToExistingTaskDialog({
   const queryClient = useQueryClient();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const pressedOutsideRef = useRef(false);
   const wasOpenRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const headingID = useId();
@@ -306,6 +306,14 @@ export function AddToExistingTaskDialog({
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [linkingID, setLinkingID] = useState<string | null>(null);
+
+  const modal = usePhoneNativeDialog({
+    open,
+    dialogRef,
+    busy: Boolean(linkingID),
+    desktopLightDismiss: true,
+    onClose,
+  });
 
   useEffect(() => {
     if (open) {
@@ -524,35 +532,22 @@ export function AddToExistingTaskDialog({
 
   const activeCandidate = flatOptions[Math.min(activeIndex, Math.max(0, flatOptions.length - 1))];
 
-  const isOutside = (event: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const r = dialog.getBoundingClientRect();
-    return event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
-  };
-
   let optionCursor = 0;
 
   return (
     <dialog
-      ref={dialogRef}
-      className="add-to-task-dialog"
+      {...modal.dialogProps}
+      className={`add-to-task-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       data-testid="add-to-task-dialog"
       aria-labelledby={headingID}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onPointerDown={(event) => {
-        pressedOutsideRef.current = event.target === event.currentTarget && isOutside(event, event.currentTarget);
-      }}
-      onPointerUp={(event) => {
-        if (pressedOutsideRef.current && event.target === event.currentTarget && isOutside(event, event.currentTarget)) {
-          onClose();
-        }
-        pressedOutsideRef.current = false;
-      }}
     >
       {open && effectiveTarget && (
         <>
+          <div
+            className={PHONE_OVERLAY_CLASSES.handle}
+            aria-hidden="true"
+            data-testid="add-to-task-dialog-handle"
+          />
           <header className="add-to-task-dialog-head">
             <div className="add-to-task-dialog-title-wrap">
               <h2 id={headingID}>Add to a task</h2>
@@ -836,7 +831,7 @@ export function AddToTasksMenu({
   disabled = false,
   className,
   testID = 'add-to-tasks-trigger',
-  portalContainer,
+  portalContainer: _portalContainer,
   extraQuickAdd,
   onBeforeNewTask,
   onBeforeExistingPicker,
@@ -899,31 +894,31 @@ export function AddToTasksMenu({
 
   return (
     <>
-      <BaseMenu.Root>
-        <BaseMenu.Trigger render={triggerElement} />
-        <BaseMenu.Portal container={portalContainer ?? undefined}>
-          <BaseMenu.Positioner side={side} sideOffset={8} align={align} className="menu-positioner">
-            <BaseMenu.Popup className="menu-popup" aria-label={label} data-testid="add-to-tasks-menu">
-              <BaseMenu.Item
-                className="menu-item"
-                data-testid="add-to-tasks-new"
-                onClick={() => startNewTask()}
-              >
-                <Plus size={15} strokeWidth={1.75} aria-hidden="true" />
-                New task
-              </BaseMenu.Item>
-              <BaseMenu.Item
-                className="menu-item"
-                data-testid="add-to-tasks-existing"
-                onClick={() => openExistingPicker(undefined, triggerRef.current)}
-              >
-                <ListPlus size={15} strokeWidth={1.75} aria-hidden="true" />
-                Add to a task…
-              </BaseMenu.Item>
-            </BaseMenu.Popup>
-          </BaseMenu.Positioner>
-        </BaseMenu.Portal>
-      </BaseMenu.Root>
+      <Menu
+        side={side}
+        sideOffset={8}
+        align={align}
+        label={label}
+        popupProps={{ 'data-testid': 'add-to-tasks-menu' }}
+        trigger={<MenuTrigger render={triggerElement} />}
+      >
+        <MenuItem
+          className="menu-item"
+          data-testid="add-to-tasks-new"
+          onClick={() => startNewTask()}
+        >
+          <Plus size={15} strokeWidth={1.75} aria-hidden="true" />
+          New task
+        </MenuItem>
+        <MenuItem
+          className="menu-item"
+          data-testid="add-to-tasks-existing"
+          onClick={() => openExistingPicker(undefined, triggerRef.current)}
+        >
+          <ListPlus size={15} strokeWidth={1.75} aria-hidden="true" />
+          Add to a task…
+        </MenuItem>
+      </Menu>
       {pickerDialog}
     </>
   );

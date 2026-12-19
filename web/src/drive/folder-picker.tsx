@@ -207,7 +207,11 @@ export function DriveFolderDialog({ userID, title, confirmLabel, testID = 'drive
 
   return (
     <Dialog title={title} testID={testID} variant="account" initialFocus={firstControl}
-      close={() => { if (!pending) close(); }}>
+      dirty={pending ? true : undefined}
+      close={() => {
+        if (pending) return false;
+        close();
+      }}>
       <DriveFolderPicker userID={userID} pending={pending} error={error} confirmLabel={confirmLabel}
         invalidMessage="Choose a folder." initialFolder={initialFolder} allowCreate canSelect={() => true}
         firstControl={firstControl} close={close} submit={run} />
@@ -445,13 +449,18 @@ export function DriveMoveFilterDialog({
 
   return (
     <Dialog title={title} testID="drive-move-picker" variant="account" initialFocus={inputRef}
-      close={() => { if (!pending) close(); }}>
+      dirty={pending}
+      close={() => {
+        if (pending) return false;
+        close();
+      }}>
       <div className="drive-move-filter">
         <label htmlFor={inputID} className="sr-only">Filter folders</label>
         <input
           ref={inputRef}
           id={inputID}
           type="text"
+          data-dirty-ignore=""
           className="drive-move-filter-input"
           role="combobox"
           aria-expanded="true"

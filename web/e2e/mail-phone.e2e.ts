@@ -372,3 +372,225 @@ test('a reply on a phone fits the screen: one scrolling format row and Plain tex
   expect(plainBox.x + plainBox.width).toBeLessThanOrEqual(sheetBox.x + sheetBox.width);
   expect(await plain.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 });
+
+test('flat reader runs edge to edge with 16px gutter, keeps embedded cards hairline-bordered without shadows, and preserves list density', async ({ page, context, origin, fakeMail }) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, { mail_mark_read_delay: 'manual', mail_conversation_grouping: true });
+
+  const ics = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN', 'METHOD:REQUEST',
+    'BEGIN:VEVENT',
+    'UID:phone-reader-invite@example.com',
+    'SEQUENCE:0',
+    'DTSTAMP:20291201T120000Z',
+    'DTSTART:20291210T160000Z',
+    'DTEND:20291210T170000Z',
+    'SUMMARY:Trailhead sync',
+    'LOCATION:North Ridge',
+    'ORGANIZER;CN=Ada Organizer:mailto:ada@example.com',
+    'ATTENDEE;CN=Ada Organizer;PARTSTAT=ACCEPTED:mailto:ada@example.com',
+    `ATTENDEE;CN=Alice;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${fakeMail.username}`,
+    'END:VEVENT', 'END:VCALENDAR', '',
+  ].join('\r\n');
+
+  await fakeMail.deliverMessage({
+    from: 'Ada Organizer <ada@example.com>',
+    to: [fakeMail.username],
+    subject: 'Trailhead sync',
+    body: 'Opening thread message before the invite.',
+    headers: { 'Message-ID': '<phone-thread-1@example.com>' },
+    date: hoursAgo(3),
+  });
+
+  const rawReplyWithInviteAndAttachment = [
+    'From: Ada Organizer <ada@example.com>',
+    `To: ${fakeMail.username}`,
+    'Subject: Re: Trailhead sync',
+    'Message-ID: <phone-thread-2@example.com>',
+    'In-Reply-To: <phone-thread-1@example.com>',
+    'References: <phone-thread-1@example.com>',
+    'Date: Sat, 01 Dec 2029 13:00:00 +0000',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="mix"',
+    '',
+    '--mix',
+    'Content-Type: multipart/alternative; boundary="alt"',
+    '',
+    '--alt',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'See attached route map and calendar invite.',
+    '--alt',
+    'Content-Type: text/calendar; charset=utf-8; method=REQUEST',
+    '',
+    ics,
+    '--alt--',
+    '--mix',
+    'Content-Type: text/plain; charset=utf-8; name="route.txt"',
+    'Content-Disposition: attachment; filename="route.txt"',
+    '',
+    'North Ridge to Summit loop.',
+    '--mix--',
+    '',
+  ].join('\r\n');
+
+  await fakeMail.deliverMessage({
+    subject: 'Re: Trailhead sync',
+    body: '',
+    raw: rawReplyWithInviteAndAttachment,
+  });
+
+  await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+  await page.goto('/mail');
+
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.surface)).toBe('phone');
+
+  const listPane = page.getByTestId('mail-list-pane');
+  const firstRow = listPane.locator('.mail-message-row').first();
+  await expect(firstRow).toBeVisible();
+
+  // Compact list rows run edge-to-edge with 16px side gutter and >= 44px height.
+  const compactMetrics = await firstRow.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return {
+      left: Math.round(rect.left),
+      width: Math.round(rect.width),
+      height: rect.height,
+      paddingLeft: cs.paddingLeft,
+      paddingRight: cs.paddingRight,
+    };
+  });
+  expect(compactMetrics.left).toBe(0);
+  expect(compactMetrics.width).toBe(390);
+  expect(compactMetrics.height).toBeGreaterThanOrEqual(44);
+  expect(compactMetrics.paddingLeft).toBe('16px');
+  expect(compactMetrics.paddingRight).toBe('16px');
+  await expect(firstRow.locator('.mail-row-avatar')).toHaveCount(0);
+
+  // Switching to Comfortable density via the bottom-sheet menu works on phone.
+  await listPane.getByTestId('mail-density-menu').click();
+  const densityMenu = page.getByRole('menu', { name: 'Row density' });
+  await expect(densityMenu).toBeVisible();
+  await expect(densityMenu).toHaveAttribute('data-phone-form', 'sheet');
+  await densityMenu.getByRole('menuitemradio', { name: 'Comfortable' }).click();
+  await expect(listPane.locator('.mail-message-list')).toHaveAttribute('data-density', 'comfortable');
+  await expect(firstRow.locator('.mail-row-avatar')).toBeVisible();
+
+  // Open the conversation and verify flat edge-to-edge message layout.
+  await firstRow.click();
+  const reading = page.getByTestId('mail-reading-pane');
+  const firstMessage = reading.locator('.mail-conversation-message').first();
+  await expect(firstMessage).toBeVisible();
+  await expect(reading.locator('.mail-invite-card')).toBeVisible();
+  await expect(reading.locator('.mail-attachment-row')).toBeVisible();
+
+  const messageStyles = await firstMessage.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const summary = el.querySelector(':scope > summary')!;
+    const summaryCS = getComputedStyle(summary);
+    const content = el.querySelector('.mail-conversation-content')!;
+    const contentCS = getComputedStyle(content);
+    return {
+      left: Math.round(rect.left),
+      width: Math.round(rect.width),
+      marginLeft: cs.marginLeft,
+      marginRight: cs.marginRight,
+      borderRadius: cs.borderTopLeftRadius,
+      boxShadow: cs.boxShadow,
+      borderBottomWidth: cs.borderBottomWidth,
+      summaryPaddingLeft: summaryCS.paddingLeft,
+      summaryPaddingRight: summaryCS.paddingRight,
+      contentPaddingLeft: contentCS.paddingLeft,
+      contentPaddingRight: contentCS.paddingRight,
+    };
+  });
+  expect(messageStyles.left).toBe(0);
+  expect(messageStyles.width).toBe(390);
+  expect(messageStyles.marginLeft).toBe('0px');
+  expect(messageStyles.marginRight).toBe('0px');
+  expect(messageStyles.borderRadius).toBe('0px');
+  expect(messageStyles.boxShadow).toBe('none');
+  expect(messageStyles.borderBottomWidth).toBe('1px');
+  expect(messageStyles.summaryPaddingLeft).toBe('16px');
+  expect(messageStyles.summaryPaddingRight).toBe('16px');
+  expect(messageStyles.contentPaddingLeft).toBe('16px');
+  expect(messageStyles.contentPaddingRight).toBe('16px');
+
+  // Embedded objects keep a crisp 1px hairline border and zero shadow.
+  for (const selector of ['.mail-invite-card', '.mail-attachment-row']) {
+    const cardStyles = await reading.locator(selector).first().evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        borderTopWidth: cs.borderTopWidth,
+        boxShadow: cs.boxShadow,
+      };
+    });
+    expect(cardStyles.borderTopWidth).toBe('1px');
+    expect(cardStyles.boxShadow).toBe('none');
+  }
+
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test('More actions, Move to folder, and Snooze open as phone bottom sheets and Back closes each sheet before leaving the message', async ({ page, context, origin, fakeMail }) => {
+  await openMail(page, context, origin, fakeMail, 3);
+  const listPane = page.getByTestId('mail-list-pane');
+  const reading = page.getByTestId('mail-reading-pane');
+
+  await listPane.locator('.mail-message-row', { hasText: 'Trail note 02' }).click();
+  const heading = reading.getByRole('heading', { name: 'Trail note 02', exact: true });
+  await expect(heading).toBeVisible();
+  const bar = reading.getByTestId('mail-thread-bar');
+
+  async function expectBottomSheet(locator: ReturnType<Page['locator']>) {
+    await expect(locator).toBeVisible();
+    await expect(locator).toHaveAttribute('data-phone-form', 'sheet');
+    await expect
+      .poll(async () => {
+        const box = await locator.boundingBox();
+        if (!box) return null;
+        return {
+          x: Math.round(box.x),
+          width: Math.round(box.width),
+          bottom: Math.round(box.y + box.height),
+        };
+      })
+      .toEqual({ x: 0, width: 390, bottom: 844 });
+  }
+
+  // 1) More actions opens as a bottom sheet; Back closes ONLY the menu, staying on the message.
+  await bar.getByRole('button', { name: 'More actions' }).click();
+  const moreMenu = page.getByRole('menu').filter({ visible: true });
+  await expectBottomSheet(moreMenu);
+  await expect(moreMenu.locator('.phone-sheet-handle')).toBeVisible();
+  await page.goBack();
+  await expect(moreMenu).toHaveCount(0);
+  await expect(heading).toBeVisible();
+
+  // 2) Move to folder opens as a bottom sheet; Back closes ONLY the picker, staying on the message.
+  await bar.getByRole('button', { name: 'More actions' }).click();
+  await page.getByRole('menu').filter({ visible: true }).getByRole('menuitem', { name: 'Move to folder', exact: true }).click();
+  const movePicker = page.getByTestId('mail-move-picker');
+  await expectBottomSheet(movePicker);
+  await expect(movePicker.getByTestId('mail-move-picker-handle')).toBeVisible();
+  await page.goBack();
+  await expect(movePicker).toHaveCount(0);
+  await expect(heading).toBeVisible();
+
+  // 3) Snooze opens as a bottom sheet; Back closes ONLY Snooze, staying on the message.
+  await bar.getByTestId('mail-snooze-toolbar').click();
+  const snoozeSheet = page.getByTestId('mail-snooze-sheet');
+  await expectBottomSheet(snoozeSheet);
+  await expect(snoozeSheet.getByTestId('mail-snooze-sheet-handle')).toBeVisible();
+  await expect(snoozeSheet.getByRole('menuitem', { name: /^Tomorrow/ })).toBeVisible();
+  await page.goBack();
+  await expect(snoozeSheet).toBeHidden();
+  await expect(heading).toBeVisible();
+
+  // 4) Next Back leaves the message and returns to the list.
+  await page.goBack();
+  await expect(listPane).toBeVisible();
+  await expect(reading).toBeHidden();
+});

@@ -1,6 +1,7 @@
 import { Check, Copy, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useMailMessageSource } from './api';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 
 interface MailSourceDialogProps {
   userID: string;
@@ -11,15 +12,26 @@ interface MailSourceDialogProps {
 }
 
 export function MailSourceDialog({ userID, messageID, subject, open, onClose }: MailSourceDialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const titleID = useId();
   const [tab, setTab] = useState<'headers' | 'raw'>('headers');
   const [copied, setCopied] = useState(false);
 
   const sourceQuery = useMailMessageSource(userID, messageID, open);
 
+  const modal = usePhoneNativeDialog({
+    open,
+    dirty: false,
+    desktopLightDismiss: true,
+    onClose: () => {
+      if (modal.dialogRef.current) {
+        modal.dialogRef.current.returnValue = '';
+      }
+      onClose();
+    },
+  });
+
   useEffect(() => {
-    const dialog = dialogRef.current;
+    const dialog = modal.dialogRef.current;
     if (!dialog) return;
     if (open) {
       if (!dialog.open) {
@@ -28,7 +40,7 @@ export function MailSourceDialog({ userID, messageID, subject, open, onClose }: 
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open]);
+  }, [modal.dialogRef, open]);
 
   useEffect(() => {
     setCopied(false);
@@ -49,18 +61,12 @@ export function MailSourceDialog({ userID, messageID, subject, open, onClose }: 
 
   return (
     <dialog
-      ref={dialogRef}
-      className="mail-source-dialog"
+      {...modal.dialogProps}
+      className={`mail-source-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       data-testid="mail-source-dialog"
       aria-labelledby={titleID}
-      closedby="any"
-      onClose={() => {
-        if (dialogRef.current) {
-          dialogRef.current.returnValue = '';
-        }
-        onClose();
-      }}
     >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-source-dialog-handle" />
       <div className="mail-source-dialog-frame">
         <header className="mail-source-dialog-header">
           <div className="mail-source-dialog-heading">

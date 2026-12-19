@@ -2,7 +2,16 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { bootstrapAppearance, resolveAppearance, themeIDs, themeNames } from './theme';
+import { PHONE_MEDIA_QUERY } from '../lib/phone';
+import {
+  appearanceKey,
+  bootstrapAppearance,
+  renderAppearanceBootstrapScript,
+  resolveAppearance,
+  schemeQuery,
+  themeIDs,
+  themeNames,
+} from './theme';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const palettesCSS = readFileSync(resolve(here, 'palettes.css'), 'utf8');
@@ -127,4 +136,63 @@ describe('appearance before mounting React', () => {
       expect(resolveAppearance(stored, false)).toEqual({ theme: 'graphite', mode: 'light', surface: 'inset' });
     },
   );
+
+  it.each(['inset', 'hybrid', 'flat'] as const)(
+    'writes data-surface="phone" on phone viewports while returning saved %s preference untouched',
+    (savedSurface) => {
+      const root = { dataset: {} as DOMStringMap };
+      const stored = JSON.stringify({ theme: 'cobalt', mode: 'dark', surface: savedSurface });
+      const returned = bootstrapAppearance(root, () => stored, false, themeIDs, true);
+
+      expect(root.dataset).toEqual({ theme: 'cobalt', mode: 'dark', surface: 'phone' });
+      expect(returned).toEqual({ theme: 'cobalt', mode: 'dark', surface: savedSurface });
+      expect(resolveAppearance(stored, false, true)).toEqual({ theme: 'cobalt', mode: 'dark', surface: 'phone' });
+      expect(resolveAppearance(stored, false, false)).toEqual({ theme: 'cobalt', mode: 'dark', surface: savedSurface });
+    },
+  );
+
+  it('normalizes a corrupted stored "phone" surface back to "inset" while still applying phone on phone viewports', () => {
+    const stored = JSON.stringify({ theme: 'nordic', mode: 'light', surface: 'phone' });
+    const desktopRoot = { dataset: {} as DOMStringMap };
+    expect(bootstrapAppearance(desktopRoot, () => stored, false, themeIDs, false))
+      .toEqual({ theme: 'nordic', mode: 'light', surface: 'inset' });
+    expect(desktopRoot.dataset).toEqual({ theme: 'nordic', mode: 'light', surface: 'inset' });
+
+    const phoneRoot = { dataset: {} as DOMStringMap };
+    expect(bootstrapAppearance(phoneRoot, () => stored, false, themeIDs, true))
+      .toEqual({ theme: 'nordic', mode: 'light', surface: 'inset' });
+    expect(phoneRoot.dataset).toEqual({ theme: 'nordic', mode: 'light', surface: 'phone' });
+  });
+
+  it('executes the real pre-paint bootstrap script with correct argument order across wide, narrow, and short-with-touch viewports', () => {
+    const script = renderAppearanceBootstrapScript(PHONE_MEDIA_QUERY);
+    const runPrePaint = (opts: { stored: string | null; dark: boolean; phone: boolean }) => {
+      const dataset: Record<string, string> = {};
+      const document = { documentElement: { dataset } };
+      const localStorage = {
+        getItem: (key: string) => (key === appearanceKey ? opts.stored : null),
+      };
+      const matchMedia = (query: string) => {
+        if (query === schemeQuery) return { matches: opts.dark };
+        if (query === PHONE_MEDIA_QUERY) return { matches: opts.phone };
+        throw new Error(`unexpected matchMedia query: ${query}`);
+      };
+      new Function('document', 'localStorage', 'matchMedia', script)(document, localStorage, matchMedia);
+      return dataset;
+    };
+
+    const stored = '{"theme":"evergreen","mode":"system","surface":"hybrid"}';
+    // Narrow or short-with-touch phone viewport: sets data-surface="phone" before paint.
+    expect(runPrePaint({ stored, dark: true, phone: true })).toEqual({
+      theme: 'evergreen',
+      mode: 'dark',
+      surface: 'phone',
+    });
+    // Wide or short-without-touch desktop viewport: applies saved Surface style.
+    expect(runPrePaint({ stored, dark: false, phone: false })).toEqual({
+      theme: 'evergreen',
+      mode: 'light',
+      surface: 'hybrid',
+    });
+  });
 });

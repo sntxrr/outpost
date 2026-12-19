@@ -283,7 +283,7 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
   test('shows draft indicator dots on the phone bottom tab bar and restores drafts on return', async ({ browser, context, origin }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const phoneContext = await newTestContext(browser, {
-      viewport: { width: 390, height: 844 },
+      viewport: { width: 1024, height: 844 },
       hasTouch: true,
       storageState: await context.storageState(),
     });
@@ -292,27 +292,35 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
       await page.goto(origin + '/calendar');
       await expect(page.getByTestId('header-new-primary')).toBeVisible();
 
-      // Start an unsaved Calendar quick-create draft on phone and switch Pillars directly via the bottom tab bar.
+      // Start an unsaved Calendar event draft and switch Pillars to Drive so the draft stays active in session state.
       await page.getByTestId('header-new-primary').click();
-      const quickSheet = page.getByTestId('calendar-quick-create');
-      await expect(quickSheet).toBeVisible();
-      await quickSheet.getByLabel('Event title').fill('Phone meetup');
+      const newEventDialog = page.getByRole('dialog', { name: 'New event' });
+      await expect(newEventDialog).toBeVisible();
+      await newEventDialog.getByLabel('Event title').fill('Phone meetup');
 
-      // The bottom tab bar shows the Calendar draft dot and stays clickable right from quick-create.
       const calendarDot = page.getByTestId('nav-calendar-draft-dot');
       await expect(calendarDot).toBeVisible();
       await page.getByTestId('nav-drive').click();
       await expect(page).toHaveURL(/\/drive/);
       await expect(calendarDot).toBeVisible();
 
-      // Returning via the bottom tab bar restores the quick-create draft; expanding to More options and cancelling clears the dot.
-      await page.getByTestId('nav-calendar').click();
-      const restoredQuick = page.getByTestId('calendar-quick-create');
+      // At phone size, the bottom tab bar shows the Calendar draft dot; tapping Calendar restores the draft full-screen.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+      await expect(calendarDot).toBeVisible();
+      await page.getByTestId('nav-calendar').tap();
+      await expect(page).toHaveURL(/\/calendar/);
+      const restoredQuick = page.getByRole('dialog', { name: 'New event' });
+      await expect(restoredQuick).toBeVisible();
+      await expect(restoredQuick).toHaveAttribute('data-phone-form', 'page');
       await expect(restoredQuick.getByLabel('Event title')).toHaveValue('Phone meetup');
-      await restoredQuick.getByRole('button', { name: 'More options', exact: true }).click();
+
+      // Expanding to More options keeps the preserved title on the full-screen phone page, and cancelling clears the dot.
+      await restoredQuick.getByRole('button', { name: 'More options', exact: true }).tap();
       const restored = page.getByRole('dialog', { name: 'Event options' });
+      await expect(restored).toHaveAttribute('data-phone-form', 'page');
       await expect(restored.getByLabel('Event title')).toHaveValue('Phone meetup');
-      await restored.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await restored.getByRole('button', { name: 'Cancel', exact: true }).tap();
       await expect(restored).toHaveCount(0);
       await expect(calendarDot).toHaveCount(0);
     } finally {
@@ -431,5 +439,43 @@ test.describe('Cross-Pillar draft preservation and Rail indicator dots', () => {
     await leaveDialog.getByRole('button', { name: 'Stay on note' }).click();
     await expect(titleInput).toHaveValue('Unsaved Renamed Title');
     await page.unroute('**/api/v1/notes/*');
+  });
+
+  test('restores a minimized desktop Compose session full-screen when shrinking to phone and auto-saves on Back', async ({ page, context, origin, fakeMail }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal', smtp_host: fakeMail.smtpHost, smtp_port: fakeMail.smtpPort });
+
+    await page.goto('/mail');
+    await expect(page.getByTestId('mail-list-pane')).toBeVisible();
+
+    await page.getByTestId('header-new-primary').click();
+    const compose = page.getByTestId('compose-sheet');
+    await expect(compose).toBeVisible();
+    await compose.getByLabel('Subject', { exact: true }).fill('Shrunk desktop draft');
+    await compose.getByRole('button', { name: 'Minimize', exact: true }).click();
+    await expect(compose.getByLabel('Subject', { exact: true })).toBeHidden();
+
+    // Shrink viewport to phone: Compose restores full-screen without trapping the minimized form.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await expect(compose.getByLabel('Subject', { exact: true })).toBeVisible();
+    await expect(compose.getByLabel('Subject', { exact: true })).toHaveValue('Shrunk desktop draft');
+    await expect(compose.getByRole('button', { name: 'Minimize' })).toHaveCount(0);
+    await expect(compose.getByRole('button', { name: 'Expand' })).toHaveCount(0);
+    await expect(compose.getByRole('button', { name: 'Pop out' })).toHaveCount(0);
+    const box = (await compose.boundingBox())!;
+    expect(Math.round(box.width)).toBe(390);
+    expect(Math.round(box.height)).toBe(800);
+
+    // Back auto-saves and offers Open in the Draft saved toast.
+    await page.goBack();
+    await expect(compose).toHaveCount(0);
+    await expect(page).toHaveURL(/\/mail/);
+    const toast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(toast).toBeVisible();
+    await toast.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect(compose).toBeVisible();
+    await expect(compose.getByLabel('Subject', { exact: true })).toHaveValue('Shrunk desktop draft');
   });
 });

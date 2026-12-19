@@ -1,6 +1,7 @@
-import { useNavigate } from '@tanstack/react-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate, useRouter } from '@tanstack/react-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelectionController } from '../components/selection';
+import { readOverlayHistoryStack } from '../lib/overlay-history';
 import { toggleTagSelection } from '../lib/tags';
 import { isTaskEffectivelyDone } from './api/format';
 import type { Task, TaskColumn } from './api/types';
@@ -41,8 +42,18 @@ export function useTasksSelection({
   onClearDraftColumn: () => void;
 }) {
   const navigate = useNavigate();
+  const router = useRouter();
+  const openedFromListRef = useRef(false);
+  const closingRouteRef = useRef(false);
   const [listDoneOpen, setListDoneOpen] = useState(false);
   const [listPrefs, setListPrefs] = useState<ListPrefs>(() => loadListPrefs(userID));
+
+  useEffect(() => {
+    closingRouteRef.current = false;
+    if (!routeTaskRef) {
+      openedFromListRef.current = false;
+    }
+  }, [routeTaskRef]);
 
   useEffect(() => {
     setListPrefs(loadListPrefs(userID));
@@ -130,6 +141,9 @@ export function useTasksSelection({
   const openTask = useCallback(
     (taskOrRef: Task | string) => {
       const ref = typeof taskOrRef === 'string' ? taskOrRef : taskOrRef.ref;
+      if (!routeTaskRef) {
+        openedFromListRef.current = true;
+      }
       onClearDraftColumn();
       void navigate({
         to: '/tasks/$taskRef',
@@ -186,20 +200,31 @@ export function useTasksSelection({
         selection.clear();
       }
       if (routeTaskRef) {
-        void navigate({
-          to: '/tasks',
-          search: {
-            ...(search.view ? { view: search.view } : {}),
-            ...(search.tags && search.tags.length > 0 ? { tags: search.tags } : {}),
-          },
-          replace: true,
-        });
+        if (closingRouteRef.current) return;
+        const shouldStepBack =
+          isPhone &&
+          openedFromListRef.current &&
+          readOverlayHistoryStack(router.history.location.state).length === 0;
+        openedFromListRef.current = false;
+        if (shouldStepBack) {
+          closingRouteRef.current = true;
+          router.history.back();
+        } else {
+          void navigate({
+            to: '/tasks',
+            search: {
+              ...(search.view ? { view: search.view } : {}),
+              ...(search.tags && search.tags.length > 0 ? { tags: search.tags } : {}),
+            },
+            replace: true,
+          });
+        }
       }
       if (selectTarget) {
         focusTaskElement(selectTarget);
       }
     },
-    [activeID, navigate, onClearDraftColumn, routeTaskRef, search.tags, search.view, selection, visibleTasks],
+    [activeID, isPhone, navigate, onClearDraftColumn, routeTaskRef, router, search.tags, search.view, selection, visibleTasks],
   );
 
   return {

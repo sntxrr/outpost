@@ -11,6 +11,7 @@ import { AlertTriangle, Check, ChevronLeft, Copy, FilePlus2, NotebookPen, Rotate
 import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { preferencesQuery } from '../api/queries';
 import { APIError } from '../api/result';
+import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { Tip } from '../components/ui/icon-button';
 import { useDriveUploads } from '../drive/uploads';
 import { PillarBar } from '../shell/pillar-frame';
@@ -40,10 +41,7 @@ export function NotesScratchpadPane({ userID, back, onFilterTag }: NotesScratchp
     state: 'idle',
     message: '',
   });
-  const confirmationRef = useRef<HTMLDialogElement | null>(null);
-  const cancelConfirmationRef = useRef<HTMLButtonElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const confirmationTitleID = useId();
 
   const { promoting, promoteError, clearPromoteError, saveAsNote } = useSaveScratchpadAsNote(userID, session, {
     canWrite,
@@ -85,19 +83,17 @@ export function NotesScratchpadPane({ userID, back, onFilterTag }: NotesScratchp
   function confirmResolution(action: NonNullable<typeof confirmation>) {
     setConfirmError('');
     setConfirmation(action);
-    confirmationRef.current?.showModal();
-    cancelConfirmationRef.current?.focus();
   }
 
   async function resolveConfirmation() {
     if (!confirmation || session.pending()) return;
     if (confirmation.kind === 'overwrite') {
       await session.overwrite(confirmation.etag);
-      confirmationRef.current?.close();
+      setConfirmation(null);
       return;
     }
     try {
-      if (await session.reloadLatest()) confirmationRef.current?.close();
+      if (await session.reloadLatest()) setConfirmation(null);
     } catch (error) {
       setConfirmError(error instanceof APIError ? error.message : 'Could not load the latest Scratchpad.');
     }
@@ -299,29 +295,28 @@ export function NotesScratchpadPane({ userID, back, onFilterTag }: NotesScratchp
         </Suspense>
       </div>
 
-      <dialog
-        ref={confirmationRef}
-        className="notes-confirm-dialog"
-        aria-labelledby={confirmationTitleID}
-        data-testid={overwriting ? 'overwrite-scratchpad-dialog' : 'reload-scratchpad-dialog'}
-        onCancel={(event) => { if (session.pending()) event.preventDefault(); }}
-      >
-        <div className="notes-confirm-content">
-          <h1 id={confirmationTitleID}>{overwriting ? 'Overwrite the saved Scratchpad?' : 'Reload latest Scratchpad?'}</h1>
-          <p>{overwriting
-            ? 'Your draft will replace the saved Scratchpad shown in the comparison.'
-            : 'Reloading will discard your unsaved Scratchpad edits.'}</p>
-          {confirmError && <p className="inline-error" role="alert">{confirmError}</p>}
-          <div className="account-actions">
-            <button ref={cancelConfirmationRef} type="button" className="secondary-button" disabled={working}
-              onClick={() => confirmationRef.current?.close()}>Cancel</button>
-            <button type="button" className="primary-button" disabled={working}
-              onClick={() => void resolveConfirmation()}>
-              {overwriting ? 'Overwrite Scratchpad' : 'Discard and reload'}
-            </button>
-          </div>
-        </div>
-      </dialog>
+      {confirmation && (
+        <ConfirmDialog
+          title={overwriting ? 'Overwrite the saved Scratchpad?' : 'Reload latest Scratchpad?'}
+          message={
+            overwriting
+              ? 'Your draft will replace the saved Scratchpad shown in the comparison.'
+              : 'Reloading will discard your unsaved Scratchpad edits.'
+          }
+          confirmLabel={overwriting ? 'Overwrite Scratchpad' : 'Discard and reload'}
+          destructive
+          pending={working}
+          error={confirmError || undefined}
+          testID={overwriting ? 'overwrite-scratchpad-dialog' : 'reload-scratchpad-dialog'}
+          onConfirm={() => { void resolveConfirmation(); }}
+          close={() => {
+            if (!working) {
+              setConfirmError('');
+              setConfirmation(null);
+            }
+          }}
+        />
+      )}
     </section>
   );
 }

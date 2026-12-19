@@ -70,7 +70,8 @@ export function NoteTemplateDialog({ action, userID, folderID, close }: {
   const creating = action.kind === 'create';
   return (
     <Dialog title={creating ? 'New from Template' : 'Insert Template'} testID="note-template-dialog" variant="account"
-      close={() => { if (!apply.isPending) close(); }}>
+      dirty={apply.isPending ? true : undefined}
+      close={() => { if (apply.isPending) return false; close(); }}>
       <form className="account-form" onSubmit={(event) => { event.preventDefault(); if (templateID && !apply.isPending) apply.mutate(); }}>
         {creating && <label className="account-field">Note title
           <input value={title} onChange={(event) => setTitle(event.currentTarget.value)} disabled={apply.isPending} autoComplete="off" />

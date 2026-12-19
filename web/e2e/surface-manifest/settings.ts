@@ -5,8 +5,12 @@ const container = { selector: '.settings-group' };
 const row = (route: string, seed?: SurfaceRow['seed']): SurfaceRow => ({ route, seed, frame, container });
 
 export const settingsRows: SurfaceRow[] = [
-  // The list route shows Profile & Appearance beside the list.
-  row('/settings'),
+  // The list route shows Profile & Appearance beside the list on desktop, and the section list on phone.
+  {
+    ...row('/settings'),
+    phoneFrame: { selector: '[data-testid="settings-layout"] > .section-layout-nav' },
+    phoneContainer: { selector: '[data-testid="settings-layout"] .section-layout-group' },
+  },
   row('/settings/profile'),
   row('/settings/security'),
   row('/settings/security/activity'),

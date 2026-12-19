@@ -31,4 +31,26 @@
   .signature-editor-content { min-block-size: 4.5rem; }
   .mail-identity-actions { @apply flex flex-wrap items-center gap-2; }
   .mail-identity-remove { margin-inline-start: auto; }
+
+  :root[data-surface="phone"] .mail-identities-list {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-identity {
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-surface="phone"] .mail-identity + .mail-identity {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .mail-identity-row {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .mail-identities-note {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+  }
 }

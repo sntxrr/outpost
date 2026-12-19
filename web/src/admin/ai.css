@@ -402,18 +402,23 @@
     border-block-start: 1px solid var(--border-hairline);
   }
 
-  /* Native <dialog> modals following modern-web-guidance. */
+  /* Native <dialog> modals following modern-web-guidance. Desktop box sizing is
+     gated with :not([data-surface="phone"]) so components/ui/dialog.css owns
+     the phone bottom-sheet geometry. */
   dialog.admin-ai-dialog {
+    color: var(--text-primary);
+    overflow: clip;
+  }
+
+  :root:not([data-surface="phone"]) dialog.admin-ai-dialog {
     margin: auto;
     padding: 0;
     inline-size: min(32rem, calc(100% - 2rem));
     max-block-size: 85dvh;
     border-radius: var(--overlay-radius, 0.75rem);
     background: var(--bg-elevated);
-    color: var(--text-primary);
     border: 1px solid var(--overlay-border);
     box-shadow: var(--overlay-shadow);
-    overflow: clip;
   }
 
   dialog.admin-ai-dialog[open] {
@@ -652,37 +657,197 @@
 
   /* Inner AI surface contrast on tablet and desktop. Outer .admin-ai-card and
      shared .admin-setup-intro / .admin-status-card treatments come from admin.css. */
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="inset"] :is(.admin-mcp-setup-intro, .admin-mcp-body .admin-status-card) {
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="inset"] :is(.admin-mcp-setup-intro, .admin-mcp-body .admin-status-card) {
+    background: var(--bg-canvas);
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
-      .admin-ai-status,
-      .admin-ai-catalog-item,
-      .admin-ai-installed-item,
-      .admin-mcp-lock-banner,
-      .admin-mcp-advanced
-    ) {
-      background: var(--bg-subtle);
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+    .admin-ai-status,
+    .admin-ai-catalog-item,
+    .admin-ai-installed-item,
+    .admin-mcp-lock-banner,
+    .admin-mcp-advanced
+  ) {
+    background: var(--bg-subtle);
+  }
 
-    :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
-      .admin-ai-progress-block,
-      .admin-mcp-allowlist-item
-    ) {
-      background: var(--bg-canvas);
-    }
+  :root:is([data-surface="hybrid"], [data-surface="flat"]) :is(
+    .admin-ai-progress-block,
+    .admin-mcp-allowlist-item
+  ) {
+    background: var(--bg-canvas);
+  }
 
-    :root[data-surface="flat"] :is(
-      .admin-ai-status,
-      .admin-ai-catalog-item,
-      .admin-ai-installed-item,
-      .admin-mcp-lock-banner,
-      .admin-mcp-advanced
-    ) {
-      border-radius: 0.25rem;
-    }
+  :root[data-surface="flat"] :is(
+    .admin-ai-status,
+    .admin-ai-catalog-item,
+    .admin-ai-installed-item,
+    .admin-mcp-lock-banner,
+    .admin-mcp-advanced
+  ) {
+    border-radius: 0.25rem;
+  }
+
+  /* Phone look (#1002): flatten AI/MCP status, mode options, model catalogs,
+     allowlists, and native bottom-sheet modals to full-width hairline rows. */
+  :root[data-surface="phone"] .admin-ai {
+    gap: 1.25rem;
+  }
+
+  :root[data-surface="phone"] .admin-ai-status {
+    padding: 0.875rem 0;
+    border: 0;
+    border-block: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-ai-progress-block {
+    padding: 0.75rem 0;
+    border: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-ai-notice {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-ai-mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-ai-mode-option {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-ai-mode-option + .admin-ai-mode-option {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-ai-mode-option:has(input:checked) {
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-ai-catalog {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-ai-catalog-item {
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-ai-catalog-item + .admin-ai-catalog-item {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-ai-installed {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-ai-installed-item {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-ai-installed-item + .admin-ai-installed-item {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-ai-installed-item:has(input:checked) {
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] :is(
+    .admin-ai-empty-models,
+    .admin-mcp-lock-banner,
+    .admin-mcp-allowlist-empty
+  ) {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-mcp-advanced {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-mcp-advanced > summary {
+    display: flex;
+    align-items: center;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .admin-mcp-allowlist-items {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-mcp-allowlist-item {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-mcp-allowlist-item + .admin-mcp-allowlist-item {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-mcp-allowlist-add input {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .admin-ai-dialog-head {
+    padding-inline: var(--phone-gutter);
+    touch-action: none;
+  }
+
+  :root[data-surface="phone"] .admin-ai-dialog-head h2 {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .admin-ai-dialog-body {
+    padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .admin-ai-dialog-stats {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-ai-dialog-actions {
+    padding-inline: var(--phone-gutter);
+    padding-block-end: max(0.75rem, env(safe-area-inset-bottom));
   }
 
   @media (forced-colors: active) {
@@ -693,6 +858,21 @@
     .admin-mcp-advanced,
     .admin-mcp-allowlist-item {
       border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] dialog.admin-ai-dialog.phone-overlay-sheet {
+      border-inline: 0;
+      border-block-end: 0;
+    }
+
+    :root[data-surface="phone"] :is(
+      .admin-ai-status,
+      .admin-ai-catalog-item,
+      .admin-ai-installed-item,
+      .admin-mcp-advanced,
+      .admin-mcp-allowlist-item
+    ) {
+      border-inline: 0;
     }
   }
 }

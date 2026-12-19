@@ -1,6 +1,8 @@
-import { Menu as BaseMenu } from '@base-ui/react/menu';
-import { ChevronDown, ChevronRight, ChevronUp, MoreHorizontal, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, ChevronUp, MoreHorizontal, X } from 'lucide-react';
 import { useLayoutEffect, useRef, type MutableRefObject } from 'react';
+import { Menu, MenuTrigger } from '../../components/ui/menu';
+import { PHONE_OVERLAY_CLASSES } from '../../lib/overlay-history';
+import { useIsPhone } from '../../lib/phone';
 import type { Task, TaskActionExtensions, TaskColumn, TaskDialogSlots } from '../api/types';
 import { TaskActionMenuContent } from '../context-menu';
 import { eventDeletedBannerText } from '../follow';
@@ -23,6 +25,7 @@ export function TaskDialogHeader({
   dialogActionExtensions,
   onSettleTitleAndFlush,
   onNavigateTask,
+  onBack,
   onClose,
   onToggleCurrentDone,
   onColumnChange,
@@ -45,6 +48,7 @@ export function TaskDialogHeader({
   dialogActionExtensions: TaskActionExtensions;
   onSettleTitleAndFlush: () => void;
   onNavigateTask: (nextRef: string) => void;
+  onBack: () => void;
   onClose: () => void;
   onToggleCurrentDone: (task: Task, nextDone: boolean) => void;
   onColumnChange: (nextColumnID: string) => void;
@@ -52,6 +56,7 @@ export function TaskDialogHeader({
   onMakeTask: () => void;
   onDelete: () => void;
 }) {
+  const isPhone = useIsPhone();
   const prevBtnRef = useRef<HTMLButtonElement | null>(null);
   const nextBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -68,6 +73,101 @@ export function TaskDialogHeader({
       fallback.focus();
     }
   }, [stepFocusRef]);
+
+  const actionsMenu = (
+    <Menu
+      open={menuOpen}
+      onOpenChange={(open) => {
+        if (open) onSettleTitleAndFlush();
+        setMenuOpen(open);
+      }}
+      side="bottom"
+      align="end"
+      sideOffset={4}
+      label={`Actions for ${task.ref}`}
+      popupProps={{ 'data-testid': 'task-dialog-actions-menu' }}
+      trigger={
+        <MenuTrigger
+          className="icon-button"
+          aria-label="Task actions"
+          data-testid="task-dialog-menu"
+        >
+          <MoreHorizontal size={16} aria-hidden="true" />
+        </MenuTrigger>
+      }
+    >
+      {menuOpen && (
+        <TaskActionMenuContent
+          task={task}
+          targets={[task]}
+          columns={columns}
+          inDialog
+          portalContainer={dialogEl}
+          onToggleDone={onToggleCurrentDone}
+          onMoveToColumn={(_targets, col) => onColumnChange(col.id)}
+          onSetPriority={(_targets, priority) => onSetPriority(priority)}
+          onMakeTask={onMakeTask}
+          onDelete={onDelete}
+          menuItems={slots?.menuItems}
+          extensions={dialogActionExtensions}
+        />
+      )}
+    </Menu>
+  );
+
+  if (isPhone) {
+    return (
+      <>
+        <header className={`task-dialog-header ${PHONE_OVERLAY_CLASSES.pageBar}`}>
+          <button
+            type="button"
+            className="icon-button phone-page-back"
+            aria-label="Back"
+            data-testid="task-dialog-close"
+            onClick={onBack}
+          >
+            <ArrowLeft size={18} aria-hidden="true" />
+          </button>
+          <div className="task-dialog-phone-heading" data-testid="task-dialog-crumbs">
+            <h2 className="task-dialog-phone-title">{title.trim() || task.title || task.ref}</h2>
+            <span className="task-dialog-phone-sub">
+              <span className="task-dialog-column">{column?.name ?? 'Inbox'}</span>
+              <span aria-hidden="true"> · </span>
+              <span className="task-dialog-crumb-current" data-testid="task-dialog-ref">
+                {task.ref}
+              </span>
+            </span>
+          </div>
+          <div className="task-dialog-phone-actions">
+            {actionsMenu}
+            <button
+              type="button"
+              className="primary-button task-dialog-phone-primary"
+              data-testid="task-dialog-primary-action"
+              onClick={onClose}
+            >
+              Done
+            </button>
+          </div>
+        </header>
+        {task.parent_id && (
+          <div className="task-dialog-phone-parent-bar">
+            <button
+              type="button"
+              className="task-dialog-crumb-parent"
+              data-testid="task-dialog-parent-crumb"
+              onClick={() => {
+                onSettleTitleAndFlush();
+                onNavigateTask(parentTask?.ref ?? task.parent_id!);
+              }}
+            >
+              ↑ {parentTask ? `${parentTask.ref} ${parentTask.title}` : task.parent_title ?? 'Parent task'}
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
 
   return (
     <header className="task-dialog-header">
@@ -128,41 +228,7 @@ export function TaskDialogHeader({
         >
           <ChevronDown size={16} aria-hidden="true" />
         </button>
-        <BaseMenu.Root
-          open={menuOpen}
-          onOpenChange={(open) => {
-            if (open) onSettleTitleAndFlush();
-            setMenuOpen(open);
-          }}
-        >
-          <BaseMenu.Trigger
-            className="icon-button"
-            aria-label="Task actions"
-            data-testid="task-dialog-menu"
-          >
-            <MoreHorizontal size={16} aria-hidden="true" />
-          </BaseMenu.Trigger>
-          <BaseMenu.Portal container={dialogEl ?? undefined}>
-            <BaseMenu.Positioner side="bottom" align="end" sideOffset={4} className="menu-positioner">
-              <BaseMenu.Popup className="menu-popup" aria-label={`Actions for ${task.ref}`}>
-                <TaskActionMenuContent
-                  task={task}
-                  targets={[task]}
-                  columns={columns}
-                  inDialog
-                  portalContainer={dialogEl}
-                  onToggleDone={onToggleCurrentDone}
-                  onMoveToColumn={(_targets, col) => onColumnChange(col.id)}
-                  onSetPriority={(_targets, priority) => onSetPriority(priority)}
-                  onMakeTask={onMakeTask}
-                  onDelete={onDelete}
-                  menuItems={slots?.menuItems}
-                  extensions={dialogActionExtensions}
-                />
-              </BaseMenu.Popup>
-            </BaseMenu.Positioner>
-          </BaseMenu.Portal>
-        </BaseMenu.Root>
+        {actionsMenu}
         <button
           type="button"
           className="icon-button"

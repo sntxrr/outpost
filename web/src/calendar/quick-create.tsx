@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
-import { X } from 'lucide-react';
 import { DatePicker } from '../components/ui/date-picker';
-import { IconButton } from '../components/ui/icon-button';
 import { Popover } from '../components/ui/popover';
+import { Sheet } from '../components/ui/sheet';
 import { TimeCombobox } from '../components/ui/time-combobox';
 import { clockTimeToMinutes, minutesToClockTime } from '../lib/clock-time';
-import { useNarrowScreen } from './narrow';
+import { useIsPhone } from '../lib/phone';
 import { formatDate, type CalendarResource, type TimeFormat } from './dates';
+import { isQuickCreateDirty } from './event-back-action';
 import { isShellNavigationEvent } from '../shell/chrome';
 import {
   applyQuickStartChange,
@@ -273,15 +273,13 @@ export function QuickCreate({ draft, calendars, format, pending, error, showDay 
 }) {
   const title = useRef<HTMLInputElement>(null);
   const validateRef = useRef<(() => boolean) | null>(null);
-  const headingId = useId();
-  // A saved draft hands focus to its new event; the page focuses it once it shows.
-  const saved = useRef(false);
-  const save = () => { saved.current = true; onSave(); };
-  const narrow = useNarrowScreen();
-
-  useLayoutEffect(() => {
-    if (narrow) title.current?.focus();
-  }, [narrow]);
+  const initialDraftRef = useRef<CreateDraft>(draft);
+  // A saved draft or "More options" hands focus elsewhere; the page/editor owns it.
+  const keepFocusElsewhere = useRef(false);
+  const save = () => { keepFocusElsewhere.current = true; onSave(); };
+  const openMore = () => { keepFocusElsewhere.current = true; onMore(); };
+  const isPhone = useIsPhone();
+  const dirty = pending || isQuickCreateDirty(draft, initialDraftRef.current);
 
   const resolveAnchor = useCallback(() => {
     const pad = 8;
@@ -312,46 +310,39 @@ export function QuickCreate({ draft, calendars, format, pending, error, showDay 
       if (validateRef.current && !validateRef.current()) return;
       save();
     } else {
-      saved.current = false;
+      keepFocusElsewhere.current = false;
       onCancel();
     }
   }
 
-  const form = <QuickEventForm label="New event" titleRef={title} validateRef={validateRef} onSubmit={save} pickDay={narrow || showDay}
-    {...{ draft, calendars, format, pending, error, onChange, onMore }} />;
-  if (narrow) return (
-    <div
-      className="calendar-event-dialog-backdrop"
-      onPointerDown={(event) => {
-        if (event.target === event.currentTarget) closed(false, 'outside-press', event.nativeEvent);
-      }}
+  function closePhoneSheet() {
+    if (pending) return false;
+    keepFocusElsewhere.current = false;
+    onCancel();
+  }
+
+  const form = <QuickEventForm label="New event" titleRef={title} validateRef={validateRef} onSubmit={save} pickDay={isPhone || showDay}
+    onCancel={isPhone ? () => { if (!pending) { keepFocusElsewhere.current = false; onCancel(); } } : undefined}
+    onMore={openMore}
+    {...{ draft, calendars, format, pending, error, onChange }} />;
+  if (isPhone) return (
+    <Sheet
+      title="New event"
+      testID="calendar-quick-create"
+      phoneForm="sheet"
+      dirty={dirty}
+      initialFocus={title}
+      finalFocus={() => !keepFocusElsewhere.current}
+      close={closePhoneSheet}
     >
-      <dialog
-        open
-        data-draft-editor="true"
-        data-testid="calendar-quick-create"
-        className="calendar-event-dialog calendar-quick-sheet"
-        aria-labelledby={headingId}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            closed(false, 'escape-key');
-          }
-        }}
-      >
-        <div className="calendar-quick-sheet-head">
-          <h2 id={headingId}>New event</h2>
-          <IconButton icon={X} label="Close" onClick={() => closed(false, 'close-press')} />
-        </div>
-        {form}
-      </dialog>
-    </div>
+      {form}
+    </Sheet>
   );
   return (
     <Popover label="New event" open
       anchor={resolveAnchor}
       side="right" align="start" sticky collisionAvoidance={{ side: 'flip', align: 'shift' }}
-      initialFocus={title} finalFocus={() => !saved.current} onOpenChange={closed} className="calendar-quick-create" testID="calendar-quick-create">
+      initialFocus={title} finalFocus={() => !keepFocusElsewhere.current} onOpenChange={closed} className="calendar-quick-create" testID="calendar-quick-create">
       {form}
     </Popover>
   );

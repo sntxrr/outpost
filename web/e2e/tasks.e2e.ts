@@ -618,3 +618,255 @@ test('Delete and Backspace move selected Tasks to Trash on Board and List with U
   await expect(page.getByTestId('confirm-dialog')).toHaveCount(0);
   expect(deleteCalls).toBe(0);
 });
+
+test('Phone look: bar navigation behind leading button, flat rows, full-screen Task page flush on Back, and bottom-sheet menus', async ({ browser, origin }) => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 800 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    const page = await context.newPage();
+    await post(context, origin, '/auth/setup', admin);
+
+    const t1 = (await post(context, origin, '/tasks', {
+      title: 'Prepare launch brief',
+      priority: 'high',
+      due_date: localISO(0),
+      tags: ['launch'],
+    })) as { id: string; ref: string };
+    const t2 = (await post(context, origin, '/tasks', {
+      title: 'Order stickers',
+      tags: ['swag'],
+    })) as { id: string; ref: string };
+    const sub1 = (await post(context, origin, '/tasks', {
+      title: 'Draft press note',
+      parent_id: t1.id,
+    })) as { id: string; ref: string };
+
+    // Start from /mail and navigate to /tasks so we can verify zero stale history entries remain after Task page Back.
+    await page.goto(`${origin}/mail`);
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await page.getByTestId('nav-tasks').click();
+    await expect(page).toHaveURL(/\/tasks/);
+
+    // 1. No stacked sidebar above the list; per-app bar shows leading Views button + current view title.
+    await expect(page.getByTestId('pillar-sidebar')).toHaveCount(0);
+    await expect(page.getByTestId('tasks-sidebar')).toHaveCount(0);
+    await expect(page.getByTestId('tasks-list')).toBeVisible();
+    const navBtn = page.getByTestId('tasks-phone-nav-button');
+    await expect(navBtn).toBeVisible();
+    await expect(page.getByTestId('tasks-phone-title')).toHaveText('Tasks');
+
+    // 2. Flat list rows render edge-to-edge with 16px gutter, >= 44px height, zero card shadows/radius, and readable cues.
+    const row1 = page.getByTestId(`tasks-row-${t1.ref}`);
+    await expect(row1).toBeVisible();
+    await expect(row1).toContainText('Prepare launch brief');
+    await expect(row1).toContainText('#launch');
+    await expect(row1.locator('.task-priority')).toHaveText('!!');
+
+    const flatMetrics = await page.evaluate((ref) => {
+      const surface = document.querySelector<HTMLElement>('[data-testid="tasks-surface"]');
+      const row = document.querySelector<HTMLElement>(`[data-testid="tasks-row-${ref}"]`);
+      if (!surface || !row) return null;
+      const surfaceStyle = getComputedStyle(surface);
+      const rowStyle = getComputedStyle(row);
+      const rowRect = row.getBoundingClientRect();
+      return {
+        surfaceMargin: parseFloat(surfaceStyle.marginTop) + parseFloat(surfaceStyle.marginLeft),
+        surfaceRadius: parseFloat(surfaceStyle.borderTopLeftRadius),
+        surfaceShadow: surfaceStyle.boxShadow,
+        rowRadius: parseFloat(rowStyle.borderTopLeftRadius),
+        rowShadow: rowStyle.boxShadow,
+        rowPadLeft: parseFloat(rowStyle.paddingLeft),
+        rowPadRight: parseFloat(rowStyle.paddingRight),
+        rowHeight: rowRect.height,
+        rowLeft: rowRect.left,
+        rowWidth: rowRect.width,
+      };
+    }, t1.ref);
+    expect(flatMetrics).not.toBeNull();
+    expect(flatMetrics!.surfaceMargin).toBe(0);
+    expect(flatMetrics!.surfaceRadius).toBe(0);
+    expect(flatMetrics!.surfaceShadow).toBe('none');
+    expect(flatMetrics!.rowRadius).toBe(0);
+    expect(flatMetrics!.rowShadow).toBe('none');
+    expect(flatMetrics!.rowPadLeft).toBe(16);
+    expect(flatMetrics!.rowPadRight).toBe(16);
+    expect(flatMetrics!.rowHeight).toBeGreaterThanOrEqual(44);
+    expect(flatMetrics!.rowLeft).toBeLessThanOrEqual(1);
+    expect(flatMetrics!.rowWidth).toBeGreaterThanOrEqual(388);
+
+    // 3. Tasks navigation opens from the bar button (keeping list mounted for scroll preservation) and closes cleanly on browser Back.
+    await navBtn.click();
+    const phoneNav = page.getByTestId('tasks-phone-nav');
+    await expect(phoneNav).toBeVisible();
+    await expect(page.getByTestId('tasks-list')).toHaveCount(1);
+    await expect(page.getByTestId('tasks-list')).toBeHidden();
+    await expect(phoneNav.getByTestId('tasks-side-today')).toBeVisible();
+    await expect(phoneNav.getByTestId('tasks-side-upcoming')).toBeVisible();
+    await expect(phoneNav.getByTestId('tasks-side-archive')).toBeVisible();
+    await expect(phoneNav.getByTestId('tasks-side-trash')).toBeVisible();
+    await expect(phoneNav.getByTestId('tasks-settings-link')).toBeVisible();
+
+    await page.goBack();
+    await expect(phoneNav).toHaveCount(0);
+    await expect(page.getByTestId('tasks-list')).toBeVisible();
+    await expect(page).toHaveURL(/\/tasks/);
+
+    // 4. Full-screen Task page + bottom-sheet menus + Back closes one layer at a time & flushes edits cleanly.
+    await page.getByTestId(`tasks-row-${t1.ref}`).click();
+    const dialog = page.getByTestId('task-dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveAttribute('data-phone-form', 'page');
+    await expect(page).toHaveURL(new RegExp(`/tasks/${t1.ref}`));
+    await expect(dialog.getByTestId('task-dialog-close')).toHaveAttribute('aria-label', 'Back');
+    await expect(dialog.getByTestId('task-dialog-primary-action')).toBeVisible();
+
+    const pageMetrics = await dialog.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const header = el.querySelector<HTMLElement>('.task-dialog-header');
+      const primary = el.querySelector<HTMLElement>('[data-testid="task-dialog-primary-action"]');
+      return {
+        radius: parseFloat(style.borderTopLeftRadius),
+        shadow: style.boxShadow,
+        width: rect.width,
+        height: rect.height,
+        headerDisplay: header ? getComputedStyle(header).display : null,
+        primaryRightGap: primary ? Math.round(rect.right - primary.getBoundingClientRect().right) : null,
+      };
+    });
+    expect(pageMetrics.radius).toBe(0);
+    expect(pageMetrics.shadow).toBe('none');
+    expect(pageMetrics.width).toBeGreaterThanOrEqual(388);
+    expect(pageMetrics.height).toBeGreaterThanOrEqual(798);
+    expect(pageMetrics.headerDisplay).toBe('grid');
+    expect(pageMetrics.primaryRightGap).toBeGreaterThanOrEqual(14);
+    expect(pageMetrics.primaryRightGap).toBeLessThanOrEqual(18);
+
+    // Open Task actions menu -> bottom sheet -> inline drill-down keeps menuitem semantics & focus -> Back closes ONLY the menu.
+    await dialog.getByTestId('task-dialog-menu').click();
+    const actionsMenu = page.getByTestId('task-dialog-actions-menu');
+    await expect(actionsMenu).toBeVisible();
+    await expect(actionsMenu).toHaveAttribute('data-phone-form', 'sheet');
+    const menuBox = await actionsMenu.boundingBox();
+    expect(menuBox).not.toBeNull();
+    expect(menuBox!.width).toBeGreaterThanOrEqual(388);
+    expect(menuBox!.y + menuBox!.height).toBeGreaterThanOrEqual(796);
+
+    const priorityTrigger = actionsMenu.getByRole('menuitem', { name: 'Priority' });
+    await expect(priorityTrigger).toBeVisible();
+    await priorityTrigger.click();
+    const priorityBack = actionsMenu.getByRole('menuitem', { name: 'Priority' });
+    await expect(priorityBack).toBeFocused();
+    await priorityBack.click();
+    await expect(actionsMenu.getByRole('menuitem', { name: 'Priority' })).toBeFocused();
+
+    await page.goBack();
+    await expect(actionsMenu).toBeHidden();
+    await expect(dialog).toBeVisible();
+
+    // Open Snooze from Task actions menu -> native bottom sheet -> Back closes ONLY Snooze.
+    await dialog.getByTestId('task-dialog-menu').click();
+    await expect(actionsMenu).toBeVisible();
+    await actionsMenu.getByTestId('tasks-snooze-action').click();
+    const snoozeSheet = page.getByTestId('task-snooze-dialog');
+    await expect(snoozeSheet).toBeVisible();
+    await expect(snoozeSheet).toHaveAttribute('data-phone-form', 'sheet');
+    await expect(snoozeSheet.getByTestId('task-snooze-dialog-handle')).toBeVisible();
+    const snoozeBox = await snoozeSheet.boundingBox();
+    expect(snoozeBox).not.toBeNull();
+    expect(snoozeBox!.width).toBeGreaterThanOrEqual(388);
+    expect(snoozeBox!.y + snoozeBox!.height).toBeGreaterThanOrEqual(796);
+
+    await page.goBack();
+    await expect(snoozeSheet).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+
+    // Edit title without blurring and press Back -> flushes edit to server and closes Task page cleanly.
+    const titleInput = dialog.getByTestId('task-dialog-title');
+    await titleInput.fill('Prepare launch brief v2');
+    await page.goBack();
+    await expect(dialog).toBeHidden();
+    await expect(page).toHaveURL(/\/tasks(\?|$)/);
+    await expect(page.getByTestId(`tasks-row-${t1.ref}`)).toContainText('Prepare launch brief v2');
+    await expect.poll(async () => {
+      const res = await context.request.get(`${origin}/api/v1/tasks/${t1.ref}`);
+      const body = (await res.json()) as { title: string };
+      return body.title;
+    }).toBe('Prepare launch brief v2');
+
+    // Reopen task, drill into subtask, tap top-bar Back to step up to parent, edit title, tap top-bar Back -> closes cleanly.
+    await page.getByTestId(`tasks-row-${t1.ref}`).click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByTestId(`task-dialog-subtask-${sub1.ref}`).click();
+    await expect(dialog.getByTestId('task-dialog-title')).toHaveValue('Draft press note');
+    await dialog.getByTestId('task-dialog-close').click();
+    await expect(dialog.getByTestId('task-dialog-title')).toHaveValue('Prepare launch brief v2');
+    await dialog.getByTestId('task-dialog-title').fill('Prepare launch brief v3');
+    await dialog.getByTestId('task-dialog-close').click();
+    await expect(dialog).toBeHidden();
+    await expect(page).toHaveURL(/\/tasks(\?|$)/);
+    await expect(page.getByTestId(`tasks-row-${t1.ref}`)).toContainText('Prepare launch brief v3');
+
+    // Creating a new task on phone: Back auto-saves non-blank draft cleanly.
+    await page.getByTestId('header-new-primary').click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId('task-dialog-save')).toBeDisabled();
+    await dialog.getByTestId('task-dialog-title').fill('Phone draft saved on Back');
+    await expect(dialog.getByTestId('task-dialog-save')).toBeEnabled();
+    await page.goBack();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId('tasks-list')).toContainText('Phone draft saved on Back');
+
+    // One more browser Back returns straight to /mail, proving zero stale history entries remain.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/mail(\/|\?|$)/);
+
+    // 5. Return to Tasks and verify view switching (Today) and tag filtering from Views.
+    await page.getByTestId('nav-tasks').click();
+    await expect(page).toHaveURL(/\/tasks/);
+    await navBtn.click();
+    await expect(phoneNav).toBeVisible();
+    await phoneNav.getByTestId('tasks-side-today').click();
+    await expect(phoneNav).toHaveCount(0);
+    await expect(page.getByTestId('tasks-phone-title')).toHaveText('Today');
+    await expect(page.getByTestId('tasks-today')).toContainText('Prepare launch brief v3');
+
+    await navBtn.click();
+    await expect(phoneNav).toBeVisible();
+    await phoneNav.getByTestId('tasks-side-tag-launch').click();
+    await expect(phoneNav).toHaveCount(0);
+    await expect(page.getByTestId('tasks-tag-chip-launch')).toBeVisible();
+    await expect(page.getByTestId(`tasks-row-${t1.ref}`)).toBeVisible();
+    await expect(page.getByTestId(`tasks-row-${t2.ref}`)).toHaveCount(0);
+    await page.getByTestId('tasks-tag-chip-remove-launch').click();
+    await expect(page.getByTestId(`tasks-row-${t2.ref}`)).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
+test('Landscape touch phone (844x390) uses phone look in Tasks with bar navigation and flat List view', async ({ browser, origin }) => {
+  const context = await browser.newContext({
+    viewport: { width: 844, height: 390 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    const page = await context.newPage();
+    await post(context, origin, '/auth/setup', admin);
+    await post(context, origin, '/tasks', { title: 'Landscape task item' });
+
+    await page.goto(`${origin}/tasks`);
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    await expect(page.getByTestId('pillar-sidebar')).toHaveCount(0);
+    await expect(page.getByTestId('tasks-phone-nav-button')).toBeVisible();
+    await expect(page.getByTestId('tasks-list')).toBeVisible();
+    await expect(page.getByTestId('tasks-board')).toHaveCount(0);
+    await expect(page.getByTestId('tasks-list')).toContainText('Landscape task item');
+  } finally {
+    await context.close();
+  }
+});

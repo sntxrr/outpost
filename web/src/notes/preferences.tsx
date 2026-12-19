@@ -1,4 +1,3 @@
-import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, SlidersHorizontal } from 'lucide-react';
 import type { ReactNode } from 'react';
@@ -6,7 +5,7 @@ import { apiClient } from '../api/client';
 import { preferencesQuery } from '../api/queries';
 import type { components } from '../api/schema';
 import { IconButton } from '../components/ui/icon-button';
-import { Menu, MenuTrigger } from '../components/ui/menu';
+import { Menu, MenuRadioGroup, MenuRadioIndicator, MenuRadioItem, MenuTrigger } from '../components/ui/menu';
 import { savePreferences } from '../settings/save-preferences';
 import type { AttachmentDestination, AttachmentSyntax } from './attachment-api';
 import type { NotesEditorWidth, NotesLayout, NotesSort } from './api';
@@ -52,33 +51,33 @@ export function useNotesPreferences(userID: string) {
 
 export function NotesViewMenu({ prefs }: { prefs: ReturnType<typeof useNotesPreferences> }) {
   return (
-    <Menu side="bottom" trigger={
+    <Menu side="bottom" label="View options" trigger={
       <MenuTrigger render={<IconButton icon={SlidersHorizontal} label="View options" data-testid="notes-view-menu" />} />
     }>
-      <BaseMenu.RadioGroup value={prefs.sort} onValueChange={(value) => prefs.setSort(value as NotesSort)} aria-label="Sort notes">
+      <MenuRadioGroup value={prefs.sort} onValueChange={(value) => prefs.setSort(value as NotesSort)} aria-label="Sort notes">
         <div aria-hidden="true" className="drive-menu-label">Sort by</div>
         <ViewChoice disabled={prefs.disabled} value="modified">Date edited</ViewChoice>
         <ViewChoice disabled={prefs.disabled} value="created">Date created</ViewChoice>
         <ViewChoice disabled={prefs.disabled} value="name">Title</ViewChoice>
-      </BaseMenu.RadioGroup>
-      <BaseMenu.RadioGroup value={prefs.layout} onValueChange={(value) => prefs.setLayout(value as NotesLayout)} aria-label="Notes layout">
+      </MenuRadioGroup>
+      <MenuRadioGroup value={prefs.layout} onValueChange={(value) => prefs.setLayout(value as NotesLayout)} aria-label="Notes layout">
         <div aria-hidden="true" className="drive-menu-label">Layout</div>
         <ViewChoice disabled={prefs.disabled} value="compact">Compact</ViewChoice>
         <ViewChoice disabled={prefs.disabled} value="comfortable">Comfortable</ViewChoice>
-      </BaseMenu.RadioGroup>
-      <BaseMenu.RadioGroup value={prefs.editorWidth} onValueChange={(value) => prefs.setEditorWidth(value as NotesEditorWidth)} aria-label="Editor width">
+      </MenuRadioGroup>
+      <MenuRadioGroup value={prefs.editorWidth} onValueChange={(value) => prefs.setEditorWidth(value as NotesEditorWidth)} aria-label="Editor width">
         <div aria-hidden="true" className="drive-menu-label">Editor width</div>
         <ViewChoice disabled={prefs.disabled} value="standard">Standard</ViewChoice>
         <ViewChoice disabled={prefs.disabled} value="wide">Wide</ViewChoice>
         <ViewChoice disabled={prefs.disabled} value="full">Full width</ViewChoice>
-      </BaseMenu.RadioGroup>
+      </MenuRadioGroup>
     </Menu>
   );
 }
 
 function ViewChoice({ value, disabled, children }: { value: string; disabled: boolean; children: ReactNode }) {
-  return <BaseMenu.RadioItem value={value} className="menu-item drive-menu-choice" disabled={disabled} closeOnClick>
-    <span className="drive-menu-indicator"><BaseMenu.RadioItemIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></BaseMenu.RadioItemIndicator></span>
+  return <MenuRadioItem value={value} className="menu-item drive-menu-choice" disabled={disabled} closeOnClick>
+    <span className="drive-menu-indicator"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>
     {children}
-  </BaseMenu.RadioItem>;
+  </MenuRadioItem>;
 }

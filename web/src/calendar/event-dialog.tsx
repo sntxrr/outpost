@@ -1,5 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { Ellipsis, Link2, Mail, MapPin, Pencil, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { ArrowLeft, Ellipsis, Link2, Mail, MapPin, Pencil, Trash2, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { apiClient } from '../api/client';
@@ -14,7 +14,9 @@ import { Popover } from '../components/ui/popover';
 import { Sheet } from '../components/ui/sheet';
 import { TimeCombobox } from '../components/ui/time-combobox';
 import { clockTimeToMinutes } from '../lib/clock-time';
-import { useNarrowScreen } from './narrow';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
+import { useIsPhone } from '../lib/phone';
+import { createPhoneCreateBaseline, resolveEventDialogBackAction } from './event-back-action';
 import { QuickEventForm, type CreateDraft } from './quick-create';
 import { wallTime } from './quick-time';
 import { calendarColor } from './schedule';
@@ -77,6 +79,7 @@ import {
   createCalendarDraftFields,
   createCalendarEventDraftSession,
   hasCalendarDraftForUser,
+  isCalendarDraftDirty,
   isSameCalendarDraftTarget,
   useCalendarEventDraft,
   type CalendarCreateDetails,
@@ -235,6 +238,8 @@ function InvitationResponse({
   proposeButtonRef?: (element: HTMLButtonElement | null) => void;
 }) {
   const id = useId();
+  const isPhone = useIsPhone();
+  const [counterDirty, setCounterDirty] = useState(false);
   const counterFormID = `${id}-counter-form`;
   const counterBlockedID = `${id}-counter-blocked`;
   const localProposeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -242,6 +247,30 @@ function InvitationResponse({
   const showCounterButton = event.can_counter || Boolean(event.counter_blocked_reason);
   const showCounterForm = proposing && event.can_counter;
   const blockedNote = !event.can_counter ? event.counter_blocked_reason : undefined;
+
+  useEffect(() => {
+    if (!showCounterForm) setCounterDirty(false);
+  }, [showCounterForm]);
+
+  const counterForm = (
+    <CounterProposalForm
+      key={`${event.etag}:${recurrenceID ?? ''}`}
+      id={counterFormID}
+      hideHeading={isPhone}
+      onDirtyChange={isPhone ? setCounterDirty : undefined}
+      source={source}
+      seriesSource={seriesSource}
+      timezone={timezone}
+      recurrenceID={asksScope ? recurrenceID : undefined}
+      allowScopeChoice={asksScope}
+      pending={pending}
+      onSubmit={counter}
+      onCancel={() => {
+        onProposingChange(false);
+        localProposeButtonRef.current?.focus();
+      }}
+    />
+  );
 
   return <div className="calendar-event-response">
     <p id={id} className="calendar-event-response-label">
@@ -276,21 +305,21 @@ function InvitationResponse({
       )}
     </div>
     {showCounterForm && (
-      <CounterProposalForm
-        key={`${event.etag}:${recurrenceID ?? ''}`}
-        id={counterFormID}
-        source={source}
-        seriesSource={seriesSource}
-        timezone={timezone}
-        recurrenceID={asksScope ? recurrenceID : undefined}
-        allowScopeChoice={asksScope}
-        pending={pending}
-        onSubmit={counter}
-        onCancel={() => {
-          onProposingChange(false);
-          localProposeButtonRef.current?.focus();
-        }}
-      />
+      isPhone ? (
+        <Sheet
+          title="Propose new time"
+          testID="calendar-counter-proposal-sheet"
+          phoneForm="sheet"
+          dirty={pending || counterDirty ? true : undefined}
+          close={() => {
+            if (pending) return false;
+            onProposingChange(false);
+            localProposeButtonRef.current?.focus();
+          }}
+        >
+          {counterForm}
+        </Sheet>
+      ) : counterForm
     )}
     {blockedNote && (
       <p id={counterBlockedID} className="calendar-event-counter-note" data-testid="calendar-event-counter-blocked">
@@ -360,7 +389,13 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   retryKey: (body: object) => string;
 }) {
   const id = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
+  const formId = `${id}-form`;
+  const titleErrorId = `${id}-title-error`;
+  const dialog = useRef<HTMLDialogElement | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const keepModalOpenRef = useRef(false);
+  const cancelHandledRef = useRef(false);
+  const programmaticCloseCountRef = useRef(0);
   const heading = useRef<HTMLHeadingElement>(null);
   const titleInput = useRef<HTMLInputElement>(null);
   const calendarInput = useRef<HTMLSelectElement>(null);
@@ -383,6 +418,15 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       ...(seedTimezone && !seedAllDay ? { timezone: seedTimezone } : {}),
       ...(createDetails ? { calendar_id: createDetails.calendar_id || defaultCalendar, allDay: createDetails.allDay } : {}),
     }
+  ));
+  const [phoneCreateBaseline, setPhoneCreateBaseline] = useState<Draft>(() => (
+    restoredDraft?.baseline ?? createPhoneCreateBaseline(newBaseline, {
+      seedTitle,
+      seedDescription,
+      seedLinkedEmail,
+      seedUrl,
+      seedLocation,
+    })
   ));
   const userPickedCalendar = useRef(false);
   const appliedDefaultOnSettle = useRef(preferencesSettled);
@@ -419,6 +463,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const endTimeValidRef = useRef(true);
   const rememberedTimedRef = useRef<RememberedTimedClock | undefined>(undefined);
   const quickValidateRef = useRef<(() => boolean) | null>(null);
+  const [titleError, setTitleError] = useState('');
   const [timingError, setTimingError] = useState<EventTimingValidationError | undefined>();
   const returnFocusAfterCounterRef = useRef(false);
   const [sendStep, setSendStep] = useState<{
@@ -504,18 +549,27 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
           : mode === 'delete' && scoped ? 'Delete recurring event?'
             : mode === 'edit' && wholeSeries ? 'Edit series' : editorTitles[mode];
 
-  // Reading and quick edits sit in a popover beside the event; editing modes
-  // stay workspace-scoped so the Workspace Header (+ New, Search, Bell) and
-  // Navigation Rail remain reachable for cross-Pillar switches. Confirmations
-  // (delete, duplicate, editScope, invite) remain modal dialogs.
+  // Reading and quick edits sit in a popover beside the event on desktop, or
+  // in a bottom sheet on phone. Editing modes stay workspace-scoped on desktop
+  // so the Workspace Header (+ New, Search, Bell) and Navigation Rail remain
+  // reachable for cross-Pillar switches, and open as a full-screen phone page
+  // on phones. Confirmations (delete, duplicate, editScope, respondScope,
+  // invite) remain modal dialogs on desktop and bottom sheets on phone.
   const inPopover = mode === 'details' || mode === 'quickEdit';
   const draftEditor = mode === 'quick' || mode === 'create' || mode === 'edit';
-  const narrow = useNarrowScreen();
+  const isPhone = useIsPhone();
+  const isPhonePage = isPhone && draftEditor;
+  const isPhoneSheet = isPhone && !inPopover && !draftEditor;
+  const useModalDialog = !inPopover && (!draftEditor || isPhone);
+  const inPopoverRef = useRef(inPopover);
+  inPopoverRef.current = inPopover;
+  const useModalDialogRef = useRef(useModalDialog);
+  useModalDialogRef.current = useModalDialog;
 
   useEffect(() => {
-    onDraftEditorOpenChange?.(draftEditor || (narrow && mode === 'quickEdit'));
+    onDraftEditorOpenChange?.(!isPhone && draftEditor);
     return () => onDraftEditorOpenChange?.(false);
-  }, [draftEditor, narrow, mode, onDraftEditorOpenChange]);
+  }, [draftEditor, isPhone, onDraftEditorOpenChange]);
 
   useEffect(() => {
     if (!isCalendarDraftMode(mode) || pending) return;
@@ -533,12 +587,38 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     }));
   }, [userID, selection, mode, pending, draft, original, newBaseline, snapshot, scope, quick, createTime, createDetails]);
 
+  const closeProgrammatically = useCallback((element: HTMLDialogElement) => {
+    if (!element.open) return;
+    if (element.isConnected) {
+      programmaticCloseCountRef.current += 1;
+    }
+    element.close();
+  }, []);
+
   useLayoutEffect(() => {
-    if (inPopover || draftEditor) return;
     const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, [inPopover, draftEditor]);
+    if (!element || !element.isConnected) return;
+    if (useModalDialog) {
+      if (element.open && !element.matches(':modal')) {
+        closeProgrammatically(element);
+      }
+      if (!element.open) {
+        element.showModal();
+      }
+    } else {
+      if (element.matches(':modal')) {
+        closeProgrammatically(element);
+      }
+      if (!element.open) {
+        element.show();
+      }
+    }
+    return () => {
+      if (element.open) {
+        closeProgrammatically(element);
+      }
+    };
+  }, [inPopover, useModalDialog, draftEditor, isPhone, closeProgrammatically]);
   useLayoutEffect(() => {
     const action = cancelledAction.current === 'delete' ? deleteButton.current
       : cancelledAction.current === 'edit' ? editButton.current
@@ -568,6 +648,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     }
     if ((shouldApplySettledDefault || !calendarValid) && draft.calendar_id !== defaultCalendar) {
       setNewBaseline((current) => ({ ...current, calendar_id: defaultCalendar }));
+      setPhoneCreateBaseline((current) => ({ ...current, calendar_id: defaultCalendar }));
       setDraft((current) => ({ ...current, calendar_id: defaultCalendar }));
     }
   }, [selection, restoredDraft, createDetails, preferencesSettled, writable, draft.calendar_id, defaultCalendar]);
@@ -584,11 +665,17 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       endTimeValidRef.current = true;
     }
     if (mode !== 'quick' && mode !== 'create' && mode !== 'edit') {
+      setTitleError('');
       setTimingError(undefined);
-    } else if (timingError && !validateEventDraftTiming(draft)) {
-      setTimingError(undefined);
+    } else {
+      if (titleError && draft.summary.trim() !== '') {
+        setTitleError('');
+      }
+      if (timingError && !validateEventDraftTiming(draft)) {
+        setTimingError(undefined);
+      }
     }
-  }, [draft.allDay, draft.start, draft.end, mode, timingError]);
+  }, [draft.allDay, draft.start, draft.end, draft.summary, mode, timingError, titleError]);
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]) {
     if (key === 'calendar_id') userPickedCalendar.current = true;
@@ -913,6 +1000,12 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     if (mode === 'details' || mode === 'quickEdit' || mode === 'respondScope') return;
     if (mode === 'delete' && askFollowingTasks) return;
     if (mode === 'quick' || mode === 'create' || mode === 'edit') {
+      if (!draft.summary.trim()) {
+        setTitleError('Enter an event title.');
+        titleInput.current?.focus();
+        return;
+      }
+      setTitleError('');
       if (!draft.allDay && !startTimeValidRef.current) {
         dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-start-time"]')?.focus();
         return;
@@ -1046,6 +1139,126 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const timingErrorId = `${id}-timing-error`;
   const startDescribedBy = timingError?.field === 'start' ? timingErrorId : undefined;
   const endDescribedBy = timingError?.field === 'end' ? timingErrorId : undefined;
+
+  function handlePhoneBack(): boolean | void {
+    if (inPopover) return;
+    const isEdit = mode === 'quick' || mode === 'create' || mode === 'edit';
+    const dirty = isEdit
+      ? isCalendarDraftDirty(draft, mode === 'edit' ? (original ?? newBaseline) : phoneCreateBaseline, mode)
+      : false;
+    const timingUntouched = mode === 'edit' && Boolean(
+      original && draft.allDay === original.allDay && draft.start === original.start && draft.end === original.end,
+    );
+    const plan = isEdit ? invitationAsk(mode) : undefined;
+    const decision = resolveEventDialogBackAction({
+      mode,
+      pending,
+      readOnly,
+      dirty,
+      summary: draft.summary,
+      allDay: draft.allDay,
+      start: draft.start,
+      end: draft.end,
+      startTimeValid: startTimeValidRef.current,
+      endTimeValid: endTimeValidRef.current,
+      timingUntouched,
+      recurrenceUntil: draft.recurrence?.until,
+      calendarRequired: !scoped || scope !== 'occurrence',
+      calendarID: draft.calendar_id,
+      needsInviteConfirm: Boolean(plan && senders?.length !== 0),
+      hasSendStep: Boolean(sendStep),
+      hasTimeChange: Boolean(timeChange),
+      hasError: Boolean(error),
+      startAction,
+    });
+
+    switch (decision.kind) {
+      case 'stay':
+        return false;
+      case 'return-from-invite':
+        if (sendStep) setMode(sendStep.from);
+        return false;
+      case 'return-to-details':
+        cancelledAction.current = decision.cancelledAction;
+        if (decision.cancelledAction === 'respond') setPendingResponse(undefined);
+        setMode('details');
+        return;
+      case 'close-clean':
+        if (decision.clearDraft) useCalendarEventDraft.getState().clear(userID);
+        onClose();
+        return;
+      case 'validation-error':
+        if (decision.field === 'summary') {
+          setTitleError(decision.message ?? 'Enter an event title.');
+          titleInput.current?.focus();
+        } else if (decision.field === 'calendar') {
+          calendarInput.current?.focus();
+        } else if (decision.field === 'start-time') {
+          dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-start-time"]')?.focus();
+        } else if (decision.field === 'end-time') {
+          dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-end-time"]')?.focus();
+        } else if (decision.field === 'start') {
+          if (decision.timingError) setTimingError(decision.timingError);
+          dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-event-start-date"]')?.focus();
+        } else if (decision.field === 'end') {
+          if (decision.timingError) setTimingError(decision.timingError);
+          if (sameTimedDay) {
+            dialog.current?.querySelector<HTMLInputElement>('[data-testid="calendar-event-end-time"]')?.focus();
+          } else {
+            dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-event-end-date"]')?.focus();
+          }
+        } else if (decision.field === 'recurrence-until') {
+          dialog.current?.querySelector<HTMLButtonElement>('[data-testid="calendar-recurrence-until"]')?.focus();
+        }
+        return false;
+      case 'confirm-invite':
+        if (formRef.current && !formRef.current.checkValidity()) {
+          formRef.current.reportValidity();
+          return false;
+        }
+        if (plan) {
+          setSendStep({ from: decision.from, plan });
+          setMode('invite');
+        }
+        return false;
+      case 'auto-save':
+        if (formRef.current && !formRef.current.checkValidity()) {
+          formRef.current.reportValidity();
+          return false;
+        }
+        setTitleError('');
+        setTimingError(undefined);
+        commit(decision.from);
+        return false;
+    }
+  }
+
+  const phoneOverlay = usePhoneNativeDialog({
+    open: !inPopover,
+    dialogRef: dialog,
+    phoneForm: draftEditor ? 'page' : 'sheet',
+    busy: pending,
+    dirty: mode === 'invite' ? true : undefined,
+    autoCloseOnDismiss: false,
+    onClose: dismiss,
+    onBack: handlePhoneBack,
+    onSwipeDismiss: () => {
+      if (pending) return false;
+      dismiss();
+    },
+  });
+
+  const setDialogNode = useCallback(
+    (node: HTMLDialogElement | null) => {
+      phoneOverlay.setDialogRef(node);
+      if (!node) {
+        programmaticCloseCountRef.current = 0;
+        keepModalOpenRef.current = false;
+        cancelHandledRef.current = false;
+      }
+    },
+    [phoneOverlay.setDialogRef],
+  );
   const join = actionRules?.meetingLink;
   const urlHref = safeHttpURL(shown?.url);
   const showUrl = Boolean(shown?.url) && (!join || urlHref !== join.href);
@@ -1113,7 +1326,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
         onClick={() => openAction('edit')} />}
       {event && !readOnly && <IconButton icon={Trash2} label="Delete event" tone="danger" ref={deleteButton} disabled={!actionRules?.canDelete}
         onClick={() => openAction('delete')} />}
-      {event && <Menu side="bottom" finalFocus={narrow ? undefined : heading} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More event actions" disabled={pending} />} />}>
+      {event && <Menu side="bottom" finalFocus={isPhone ? undefined : heading} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More event actions" disabled={pending} />} />}>
         {actionRules?.hasWritableCalendar && <MenuItem className="menu-item" onClick={() => openAction('duplicate')}>{duplicateLabel}</MenuItem>}
         <MenuLinkItem className="menu-item" href={`/api/v1/calendar/events/${event.id}/export`} download>
           {exportLabel}
@@ -1283,44 +1496,48 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     />
   );
 
-  // On a phone, quick-editing stays workspace-scoped above the bottom tab bar so
-  // the User can switch Pillars without losing edits; reading stays in a Sheet.
-  if (inPopover && narrow && mode === 'quickEdit' && quickForm) return (
+  const quickEditDirty = Boolean(
+    quick &&
+      (quick.draft.summary !== quick.before.summary ||
+        quick.draft.calendar_id !== quick.before.calendar_id ||
+        quick.draft.day !== quick.before.day ||
+        quick.draft.allDay !== quick.before.allDay ||
+        quick.draft.start !== quick.before.start ||
+        quick.draft.end !== quick.before.end),
+  );
+
+  // On a phone, quick-editing uses the shared bottom sheet with dirty-guard
+  // protection and Back history; reading stays in a bottom Sheet.
+  if (inPopover && isPhone && mode === 'quickEdit' && quickForm) return (
     <>
-      <div
-        className="calendar-event-dialog-backdrop"
-        onPointerDown={(pointerEvent) => {
-          if (pointerEvent.target === pointerEvent.currentTarget) popoverClosed(false, 'outside-press', pointerEvent.nativeEvent);
+      <Sheet
+        title={title}
+        testID="calendar-event-popover"
+        phoneForm="sheet"
+        dirty={pending || quickEditDirty}
+        initialFocus={titleInput}
+        finalFocus={() => false}
+        close={(reason) => {
+          if (pending) return false;
+          useCalendarEventDraft.getState().clear(userID);
+          if (reason === 'outside-press' || reason === 'swipe-down') {
+            onClose();
+          } else {
+            cancelledAction.current = 'edit';
+            setMode('details');
+          }
         }}
       >
-        <dialog
-          open
-          data-draft-editor="true"
-          data-testid="calendar-event-popover"
-          className="calendar-event-dialog calendar-quick-sheet"
-          aria-labelledby={id}
-          onKeyDown={(keyEvent) => {
-            if (keyEvent.key === 'Escape' && !keyEvent.defaultPrevented && !keyEvent.nativeEvent.isComposing) {
-              keyEvent.preventDefault();
-              popoverClosed(false, 'escape-key');
-            }
-          }}
-        >
-          <div className="calendar-quick-sheet-head">
-            <h2 id={id} ref={heading} tabIndex={-1}>{title}</h2>
-            <IconButton icon={X} label="Close" onClick={() => popoverClosed(false, 'close-press')} />
-          </div>
-          {quickForm}
-        </dialog>
-      </div>
+        {quickForm}
+      </Sheet>
       {replaceDraftDialog}
     </>
   );
 
   // On a phone the event opens in a bottom sheet with the same contents.
-  if (inPopover && narrow) return (
+  if (inPopover && isPhone) return (
     <>
-      <Sheet title={title} testID="calendar-event-popover" close={(reason) => popoverClosed(false, reason)}
+      <Sheet title={title} testID="calendar-event-popover" phoneForm="sheet" close={(reason) => popoverClosed(false, reason)}
         initialFocus={undefined} finalFocus={() => false} trailing={readActions}>
         <div className="calendar-event-read" onKeyDown={deleteKey}>{readBody}</div>
       </Sheet>
@@ -1350,34 +1567,126 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     </>
   );
 
+  const dialogClasses = [
+    'calendar-event-dialog',
+    full ? 'calendar-event-dialog-full' : '',
+    isPhonePage ? PHONE_OVERLAY_CLASSES.page : isPhoneSheet ? PHONE_OVERLAY_CLASSES.sheet : '',
+  ].filter(Boolean).join(' ');
+
   const dialogElement = (
     <dialog
-      ref={dialog}
-      open={draftEditor || undefined}
+      ref={setDialogNode}
+      open={draftEditor && !isPhone ? true : undefined}
       data-draft-editor={draftEditor ? 'true' : undefined}
-      className={full ? 'calendar-event-dialog calendar-event-dialog-full' : 'calendar-event-dialog'}
+      data-phone-form={isPhonePage ? 'page' : isPhoneSheet ? 'sheet' : undefined}
+      className={dialogClasses}
       aria-labelledby={id}
       aria-describedby={mode === 'respondScope' ? id + '-respond-desc' : undefined}
-      onCancel={(event) => { event.preventDefault(); dismiss(); }}
-      onKeyDown={draftEditor ? (event) => {
-        if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
-          event.preventDefault();
+      onCancel={(cancelEvent) => {
+        if (cancelEvent.target !== cancelEvent.currentTarget) return;
+        cancelEvent.preventDefault();
+        if (isPhone) {
+          const el = cancelEvent.currentTarget;
+          cancelHandledRef.current = true;
+          const keptOpen = handlePhoneBack() === false;
+          keepModalOpenRef.current = keptOpen;
+          // If the browser honored preventDefault(), el.open stays true and no
+          // `close` event is queued; clear the single-shot flags so later close
+          // events aren't ignored. If CloseWatcher still closed the dialog,
+          // el.open is already false before this microtask runs and onClose
+          // consumes the flags below.
+          queueMicrotask(() => {
+            if (el.open) {
+              cancelHandledRef.current = false;
+              keepModalOpenRef.current = false;
+            }
+          });
+        } else {
+          dismiss();
+        }
+      }}
+      onClose={(closeEvent) => {
+        if (closeEvent.target !== closeEvent.currentTarget) return;
+        if (programmaticCloseCountRef.current > 0) {
+          programmaticCloseCountRef.current -= 1;
+          return;
+        }
+        const el = closeEvent.currentTarget;
+        const alreadyHandled = cancelHandledRef.current;
+        cancelHandledRef.current = false;
+        if (keepModalOpenRef.current) {
+          keepModalOpenRef.current = false;
+          if (!inPopoverRef.current && useModalDialogRef.current && !el.open) {
+            el.showModal();
+          }
+          return;
+        }
+        if (alreadyHandled) return;
+        if (isPhone && useModalDialogRef.current) {
+          const keptOpen = handlePhoneBack() === false;
+          if (keptOpen && !el.open) {
+            el.showModal();
+          }
+        }
+      }}
+      onPointerDown={phoneOverlay.dialogProps.onPointerDown}
+      onPointerUp={phoneOverlay.dialogProps.onPointerUp}
+      onKeyDown={draftEditor && !isPhone ? (keyEvent) => {
+        if (keyEvent.key === 'Escape' && !keyEvent.defaultPrevented && !keyEvent.nativeEvent.isComposing) {
+          keyEvent.preventDefault();
           dismiss();
         }
       } : undefined}
     >
-      <div className="calendar-event-dialog-head">
-        <h2 id={id} ref={heading} tabIndex={-1}>{title}</h2>
-        {selection === 'new' && seedInferred && (mode === 'create' || mode === 'quick') && (
-          <p className="calendar-event-inferred-hint" data-testid="calendar-inferred-hint">
-            <Mail size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Suggested from email</span>
-          </p>
+      {isPhoneSheet && (
+        <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="calendar-event-sheet-handle" />
+      )}
+      {isPhonePage ? (
+        <header className={PHONE_OVERLAY_CLASSES.pageBar}>
+          <button
+            type="button"
+            className="icon-button phone-page-back"
+            aria-label="Back"
+            data-testid="calendar-event-back"
+            disabled={pending}
+            onClick={() => { handlePhoneBack(); }}
+          >
+            <ArrowLeft size={18} aria-hidden="true" />
+          </button>
+          <h2 id={id} ref={heading} tabIndex={-1}>{title}</h2>
+          <button
+            type="submit"
+            form={formId}
+            className="primary-button"
+            data-testid="calendar-event-save"
+            disabled={pending || readOnly}
+          >
+            {wholeSeries ? 'Save series' : 'Save'}
+          </button>
+        </header>
+      ) : null}
+      <div className={isPhonePage ? 'calendar-event-page-body' : isPhoneSheet ? 'calendar-event-sheet-body' : 'calendar-event-dialog-inner'}>
+        {!isPhonePage ? (
+          <div className="calendar-event-dialog-head">
+            <h2 id={id} ref={heading} tabIndex={-1}>{title}</h2>
+            {selection === 'new' && seedInferred && (mode === 'create' || mode === 'quick') && (
+              <p className="calendar-event-inferred-hint" data-testid="calendar-inferred-hint">
+                <Mail size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>Suggested from email</span>
+              </p>
+            )}
+          </div>
+        ) : (
+          selection === 'new' && seedInferred && (mode === 'create' || mode === 'quick') && (
+            <p className="calendar-event-inferred-hint" data-testid="calendar-inferred-hint">
+              <Mail size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>Suggested from email</span>
+            </p>
+          )
         )}
-      </div>
-      {error && <p role="alert" tabIndex={-1} ref={errorMessage}>{error}</p>}
-      {(
-        <form onSubmit={submit} aria-busy={pending}>
+        {error && <p role="alert" tabIndex={-1} ref={errorMessage}>{error}</p>}
+        {(
+          <form id={formId} ref={formRef} onSubmit={submit} aria-busy={pending}>
           <fieldset disabled={pending} className="calendar-event-fields" aria-label={title}>
             {timeChange && <>
               <p>{timeChange.kind === 'move' ? 'New start' : 'New end'} · {detailTime(
@@ -1412,7 +1721,15 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
               )}
             </> : mode !== 'editScope' && (
               <>
-                <label>Event title<input ref={titleInput} required maxLength={255} value={draft.summary} onChange={(change) => update('summary', change.currentTarget.value)} /></label>
+                <label>Event title<input ref={titleInput} required maxLength={255} value={draft.summary}
+                  aria-invalid={titleError ? true : undefined}
+                  aria-describedby={titleError ? titleErrorId : undefined}
+                  onChange={(change) => update('summary', change.currentTarget.value)} /></label>
+                {titleError && (
+                  <p id={titleErrorId} className="calendar-event-error" role="alert" data-testid="calendar-event-title-error">
+                    {titleError}
+                  </p>
+                )}
                 {(!scoped || scope !== 'occurrence') && calendarField}
                 <label className="calendar-event-all-day"><input type="checkbox" checked={draft.allDay} disabled={timingLocked}
                   onChange={(change) => toggleAllDay(change.currentTarget.checked)} /> All day</label>
@@ -1659,16 +1976,19 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
             </div> : <div className="calendar-event-actions">
               {mode === 'quick' && <button className="secondary-button" type="button" onClick={() => setMode('create')}>More options</button>}
               <button ref={cancelButton} className="secondary-button" type="button" onClick={dismiss}>Cancel</button>
-              <button className="primary-button" type="submit" data-tone={mode === 'delete' ? 'danger' : undefined}
-                disabled={(readOnly && mode !== 'duplicate') || (!!timeChange && (!event || staleSelection || (seriesLocked && scope === 'series')))}>
-                {timeChange ? 'Save changes' : mode === 'editScope' ? 'Continue' : mode === 'delete' ? wholeSeries ? 'Delete series' : 'Delete event'
-                : mode === 'duplicate' ? title : wholeSeries ? 'Save series' : 'Save event'}</button>
+              {!isPhonePage && (
+                <button className="primary-button" type="submit" data-tone={mode === 'delete' ? 'danger' : undefined}
+                  disabled={(readOnly && mode !== 'duplicate') || (!!timeChange && (!event || staleSelection || (seriesLocked && scope === 'series')))}>
+                  {timeChange ? 'Save changes' : mode === 'editScope' ? 'Continue' : mode === 'delete' ? wholeSeries ? 'Delete series' : 'Delete event'
+                  : mode === 'duplicate' ? title : wholeSeries ? 'Save series' : 'Save event'}</button>
+              )}
             </div>}
           </fieldset>
         </form>
       )}
+      </div>
     </dialog>
   );
 
-  return draftEditor ? <div className="calendar-event-dialog-backdrop">{dialogElement}</div> : dialogElement;
+  return draftEditor && !isPhone ? <div className="calendar-event-dialog-backdrop">{dialogElement}</div> : dialogElement;
 }

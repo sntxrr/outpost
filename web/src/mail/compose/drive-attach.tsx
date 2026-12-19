@@ -1,10 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, File as FileIcon, Folder, FolderOpen, Link2, TriangleAlert, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { value } from '../../account/controls';
 import { apiClient } from '../../api/client';
 import { APIError, requireData } from '../../api/result';
 import { LazyBoundary, lazyComponent } from '../../components/ui/lazy-boundary';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../../components/ui/use-phone-native-dialog';
 import type { Item } from '../../drive/listing';
 import {
   EMPTY_CUSTOM_EXPIRY,
@@ -69,9 +70,19 @@ export function ComposeDriveActions({
   const [mode, setMode] = useState<DialogMode | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const titleID = useId();
   const { enabled: sharingEnabled, maxHours } = useSharePolicy(userID);
+
+  const modal = usePhoneNativeDialog({
+    open: mode !== null,
+    busy: pending,
+    onClose: () => {
+      setError('');
+      setPending(false);
+      setMode(null);
+    },
+  });
+  const { isPhone, dialogRef } = modal;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -81,7 +92,7 @@ export function ComposeDriveActions({
     } else if (!mode && dialog.open) {
       dialog.close();
     }
-  }, [mode]);
+  }, [dialogRef, mode]);
 
   function openMode(next: DialogMode) {
     setError('');
@@ -89,11 +100,10 @@ export function ComposeDriveActions({
     setMode(next);
   }
 
-  function close() {
+  const close = useCallback(() => {
     if (pending) return;
-    setError('');
-    setMode(null);
-  }
+    modal.closeDialog();
+  }, [modal, pending]);
 
   function itemHint(item: Item): string | undefined {
     if (item.kind !== 'file') return undefined;
@@ -165,27 +175,17 @@ export function ComposeDriveActions({
         <Link2 size={15} aria-hidden="true" />
       </button>
       <dialog
-        ref={dialogRef}
-        className="compose-drive-dialog"
+        {...modal.dialogProps}
+        className={isPhone ? `compose-drive-dialog ${PHONE_OVERLAY_CLASSES.sheet}` : 'compose-drive-dialog'}
         data-testid="compose-drive-dialog"
         aria-labelledby={titleID}
         // Keys typed here belong to the dialog: Cmd/Ctrl+Enter must not
         // reach the composer and send the message before the link is in it.
         onKeyDown={(event) => event.stopPropagation()}
-        onCancel={(event) => {
-          event.preventDefault();
-          close();
-        }}
-        onClose={() => {
-          if (mode) {
-            setError('');
-            setPending(false);
-            setMode(null);
-          }
-        }}
       >
         {mode && (
           <>
+            {isPhone && <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="compose-drive-dialog-handle" />}
             <div className="dialog-heading">
               <h2 id={titleID}>{title}</h2>
               <button
@@ -259,8 +259,7 @@ export function ComposeDriveActions({
                   onChangeItem={() => openMode({ kind: mode.fromOverLimit ? 'attach' : 'share-pick' })}
                   onCancel={close}
                   onCreated={(link) => {
-                    dialogRef.current?.close();
-                    setMode(null);
+                    modal.closeDialog();
                     onInsertShareLink(link);
                   }}
                 />

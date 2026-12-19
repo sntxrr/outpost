@@ -3,11 +3,10 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { Folder, ListFilter, X } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { APIError } from '../api/result';
-import { Menu as BaseMenu } from '@base-ui/react/menu';
 import { HighlightedTextView, splitHighlightedSegments } from '../components/ui/highlighted-text';
 import { IconButton } from '../components/ui/icon-button';
 import { ListEnd } from '../components/ui/list-end';
-import { Menu, MenuTrigger } from '../components/ui/menu';
+import { Menu, MenuCheckboxItem, MenuTrigger } from '../components/ui/menu';
 import { TagPillList } from '../components/ui/tag-pill-list';
 import {
   hasCanonicalOperator,
@@ -178,16 +177,16 @@ export function DriveSearchFilterMenu({
   }
 
   return (
-    <Menu side="bottom" trigger={<MenuTrigger render={<IconButton icon={ListFilter} label="Search filters" className="drive-search-filters"
+    <Menu side="bottom" label="Search filters" trigger={<MenuTrigger render={<IconButton icon={ListFilter} label="Search filters" className="drive-search-filters"
       data-active={anyActive || undefined} />} />}>
       {typeChips.map((chip) => (
-        <BaseMenu.CheckboxItem key={chip.value} className="menu-item drive-search-filter" checked={hasType(chip.value)}
-          closeOnClick onCheckedChange={() => toggleType(chip.value)}>{chip.label}</BaseMenu.CheckboxItem>
+        <MenuCheckboxItem key={chip.value} className="menu-item drive-search-filter" checked={hasType(chip.value)}
+          closeOnClick onCheckedChange={() => toggleType(chip.value)}>{chip.label}</MenuCheckboxItem>
       ))}
-      {allowTrash && !inTrash && <BaseMenu.CheckboxItem className="menu-item drive-search-filter"
-        checked={hasTrash} closeOnClick onCheckedChange={() => toggleScope('trash')}>In Trash</BaseMenu.CheckboxItem>}
-      <BaseMenu.CheckboxItem className="menu-item drive-search-filter" checked={hasHidden}
-        closeOnClick onCheckedChange={toggleHidden}>Include hidden</BaseMenu.CheckboxItem>
+      {allowTrash && !inTrash && <MenuCheckboxItem className="menu-item drive-search-filter"
+        checked={hasTrash} closeOnClick onCheckedChange={() => toggleScope('trash')}>In Trash</MenuCheckboxItem>}
+      <MenuCheckboxItem className="menu-item drive-search-filter" checked={hasHidden}
+        closeOnClick onCheckedChange={toggleHidden}>Include hidden</MenuCheckboxItem>
     </Menu>
   );
 }

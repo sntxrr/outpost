@@ -67,4 +67,14 @@
   [data-surface-preview="flat"] .surface-rail { border-radius: 0; border-inline-end: 1px solid var(--border-hairline); }
   [data-surface-preview="flat"] .surface-main { border: 0; border-radius: 0; }
   [data-surface-preview="flat"] .surface-main > span { background: transparent; border: 0; border-block-start: 1px solid var(--border-hairline); border-radius: 0; }
+
+  .appearance-surface-note {
+    @apply m-0 text-xs leading-relaxed;
+    color: var(--text-secondary);
+  }
+
+  :root[data-surface="phone"] .appearance-settings { gap: 1.25rem; }
+  :root[data-surface="phone"] .segmented label { min-block-size: var(--phone-row-min-height); }
+  :root[data-surface="phone"] .swatch-grid { grid-template-columns: repeat(auto-fill, minmax(7rem, 1fr)); }
+  :root[data-surface="phone"] .swatch-grid-wide { grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); }
 }

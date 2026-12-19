@@ -19,17 +19,24 @@ import {
   useMailFolderSuggestions,
   type MovePickerOption,
 } from './move-suggestions-api';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './folder-manage.css';
 
 export { folderIsProtected, MAIL_ROWS_DRAG_TYPE, type FolderDialogState };
 
-function useModal(onClose: () => void) {
-  const ref = useRef<HTMLDialogElement>(null);
+function useModal(onClose: () => void, options?: { dirty?: boolean; busy?: boolean }) {
+  const modal = usePhoneNativeDialog({
+    open: true,
+    onClose,
+    dirty: options?.dirty,
+    busy: options?.busy,
+    desktopLightDismiss: true,
+  });
   useEffect(() => {
-    const dialog = ref.current;
+    const dialog = modal.dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
-  }, []);
-  return { ref, onClose, closedby: 'any' } as const;
+  }, [modal.dialogRef]);
+  return modal;
 }
 
 /** New folder, Rename, Delete and Empty Drafts/Trash/Spam, one dialog at a time. */
@@ -66,7 +73,6 @@ function NameFolderDialog({
   state: Exclude<FolderDialogState, { kind: 'delete' | 'empty' }>;
   onClose: () => void;
 }) {
-  const modal = useModal(onClose);
   const titleID = useId();
   const errorID = useId();
   const create = useCreateMailFolder(userID);
@@ -74,6 +80,7 @@ function NameFolderDialog({
   const retryKey = useRef(newIdempotencyKey());
   const [name, setName] = useState(state.kind === 'rename' ? state.folder.display_name : '');
   const mutation = state.kind === 'create' ? create : rename;
+  const modal = useModal(onClose, { busy: mutation.isPending });
   const title =
     state.kind === 'rename'
       ? `Rename “${folderLabel(state.folder)}”`
@@ -85,7 +92,7 @@ function NameFolderDialog({
     event.preventDefault();
     const trimmed = name.trim();
     if (!trimmed || mutation.isPending) return;
-    const done = { onSuccess: () => modal.ref.current?.close() };
+    const done = { onSuccess: () => modal.closeDialog() };
     if (state.kind === 'create') {
       create.mutate({ accountID: state.accountID, name: trimmed, parentFolderID: state.parent?.id, retryKey: retryKey.current }, done);
     } else {
@@ -94,7 +101,13 @@ function NameFolderDialog({
   }
 
   return (
-    <dialog {...modal} className="mail-folder-dialog" aria-labelledby={titleID} data-testid="mail-folder-dialog">
+    <dialog
+      {...modal.dialogProps}
+      className={`mail-folder-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
+      aria-labelledby={titleID}
+      data-testid="mail-folder-dialog"
+    >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-folder-dialog-handle" />
       <form onSubmit={submit}>
         <h1 id={titleID}>{title}</h1>
         <label className="mail-folder-dialog-field">
@@ -123,7 +136,7 @@ function NameFolderDialog({
           </p>
         )}
         <div className="mail-folder-dialog-actions">
-          <button type="button" className="secondary-button" onClick={() => modal.ref.current?.close()}>
+          <button type="button" className="secondary-button" onClick={modal.closeDialog}>
             Cancel
           </button>
           <button type="submit" className="primary-button" disabled={!name.trim() || mutation.isPending}>
@@ -136,13 +149,20 @@ function NameFolderDialog({
 }
 
 function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folder: MailFolder; onClose: () => void }) {
-  const modal = useModal(onClose);
   const titleID = useId();
   const del = useDeleteMailFolder(userID);
+  const modal = useModal(onClose, { dirty: false, busy: del.isPending });
   const count = folder.total_count;
   const hasMail = count > 0;
   return (
-    <dialog {...modal} className="mail-folder-dialog" aria-labelledby={titleID} data-testid="mail-folder-dialog" role="alertdialog">
+    <dialog
+      {...modal.dialogProps}
+      className={`mail-folder-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
+      aria-labelledby={titleID}
+      data-testid="mail-folder-dialog"
+      role="alertdialog"
+    >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-folder-dialog-handle" />
       <h1 id={titleID}>Delete “{folderLabel(folder)}”?</h1>
       {hasMail ? (
         <p>
@@ -158,7 +178,7 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
         </p>
       )}
       <div className="mail-folder-dialog-actions">
-        <button type="button" className="secondary-button" autoFocus onClick={() => modal.ref.current?.close()}>
+        <button type="button" className="secondary-button" autoFocus onClick={modal.closeDialog}>
           {hasMail ? 'Close' : 'Cancel'}
         </button>
         {!hasMail && (
@@ -166,7 +186,7 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
             type="button"
             className="primary-button mail-folder-danger"
             disabled={del.isPending}
-            onClick={() => del.mutate(folder.id, { onSuccess: () => modal.ref.current?.close() })}
+            onClick={() => del.mutate(folder.id, { onSuccess: () => modal.closeDialog() })}
           >
             {del.isPending ? 'Deleting…' : 'Delete folder'}
           </button>
@@ -189,9 +209,9 @@ function EmptyFolderDialog({
   onEmptied?: (folder: MailFolder) => void;
   onClose: () => void;
 }) {
-  const modal = useModal(onClose);
   const titleID = useId();
   const empty = useEmptyMailFolder(userID, onEmptied);
+  const modal = useModal(onClose, { dirty: false, busy: empty.isPending });
   const isDrafts = folder.role === 'drafts';
   const roleLabel = folder.role === 'spam' ? 'Spam' : isDrafts ? 'Drafts' : 'Trash';
   const actionLabel = `Empty ${roleLabel}`;
@@ -199,16 +219,13 @@ function EmptyFolderDialog({
   const isEmpty = count === 0;
   return (
     <dialog
-      {...modal}
-      closedby={empty.isPending ? 'none' : 'any'}
-      onCancel={(event) => {
-        if (empty.isPending) event.preventDefault();
-      }}
-      className="mail-folder-dialog"
+      {...modal.dialogProps}
+      className={`mail-folder-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
       aria-labelledby={titleID}
       data-testid="mail-folder-dialog"
       role="alertdialog"
     >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-folder-dialog-handle" />
       <h1 id={titleID}>{actionLabel}?</h1>
       {isEmpty ? (
         <p>{roleLabel} is already empty.</p>
@@ -227,7 +244,7 @@ function EmptyFolderDialog({
         </p>
       )}
       <div className="mail-folder-dialog-actions">
-        <button type="button" className="secondary-button" autoFocus disabled={empty.isPending} onClick={() => modal.ref.current?.close()}>
+        <button type="button" className="secondary-button" autoFocus disabled={empty.isPending} onClick={modal.closeDialog}>
           {isEmpty ? 'Close' : 'Cancel'}
         </button>
         {!isEmpty && (
@@ -237,7 +254,7 @@ function EmptyFolderDialog({
             disabled={empty.isPending}
             onClick={() =>
               empty.mutate(folder.id, {
-                onSuccess: () => modal.ref.current?.close(),
+                onSuccess: () => modal.closeDialog(),
               })
             }
           >
@@ -281,13 +298,13 @@ export function MoveFolderPicker({
   onMove: (folder: MailFolder) => void;
   onClose: () => void;
 }) {
-  const modal = useModal(onClose);
   const titleID = useId();
   const listID = useId();
   const [query, setQuery] = useState('');
   const [userInteracted, setUserInteracted] = useState(false);
   const [pinnedKey, setPinnedKey] = useState<string | null>(null);
   const [naming, setNaming] = useState<string | null>(null);
+  const modal = useModal(onClose, { dirty: naming !== null ? undefined : false });
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const oneAccount = accountIDs.length === 1 ? accountIDs[0] : undefined;
 
@@ -322,7 +339,7 @@ export function MoveFolderPicker({
   const hasTopSection = suggestedOptions.length > 0 || recentOptions.length > 0;
 
   function choose(folder: MailFolder) {
-    modal.ref.current?.close();
+    modal.closeDialog();
     onMove(folder);
   }
 
@@ -421,7 +438,13 @@ export function MoveFolderPicker({
   const title = count === 1 ? 'Move to folder' : `Move ${count} selected to folder`;
 
   return (
-    <dialog {...modal} className="mail-folder-dialog mail-move-picker" aria-labelledby={titleID} data-testid="mail-move-picker">
+    <dialog
+      {...modal.dialogProps}
+      className={`mail-folder-dialog mail-move-picker ${PHONE_OVERLAY_CLASSES.sheet}`}
+      aria-labelledby={titleID}
+      data-testid="mail-move-picker"
+    >
+      <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-move-picker-handle" />
       {!oneAccount ? (
         <>
           <h1 id={titleID}>{title}</h1>
@@ -430,7 +453,7 @@ export function MoveFolderPicker({
             messages from one account.
           </p>
           <div className="mail-folder-dialog-actions">
-            <button type="button" className="secondary-button" autoFocus onClick={() => modal.ref.current?.close()}>
+            <button type="button" className="secondary-button" autoFocus onClick={modal.closeDialog}>
               Close
             </button>
           </div>
@@ -458,6 +481,7 @@ export function MoveFolderPicker({
             aria-autocomplete="list"
             aria-activedescendant={activeOption ? optionID(activeOption) : undefined}
             placeholder="Type a folder name"
+            data-dirty-ignore=""
             autoFocus
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
@@ -493,6 +517,13 @@ export function MoveFolderPicker({
               {renderOption(options[options.length - 1]!)}
             </ul>
           </div>
+          {modal.isPhone && (
+            <div className="mail-folder-sheet-footer">
+              <button type="button" className="secondary-button mail-folder-sheet-cancel" onClick={modal.closeDialog}>
+                Cancel
+              </button>
+            </div>
+          )}
         </>
       )}
     </dialog>

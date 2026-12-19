@@ -7,6 +7,7 @@ import {
   type FormEvent, type KeyboardEvent, type RefObject,
 } from 'react';
 import { APIError } from '../api/result';
+import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { IconButton, Tip } from '../components/ui/icon-button';
 import { preferencesQuery, useCapabilities } from '../api/queries';
 import { useCreateRegistry } from '../shell/create-actions';
@@ -191,16 +192,10 @@ export function NoteEditorPane({
   const paneRef = useRef<HTMLElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
-  const confirmationRef = useRef<HTMLDialogElement | null>(null);
-  const cancelConfirmationRef = useRef<HTMLButtonElement | null>(null);
-  const leaveDialogRef = useRef<HTMLDialogElement | null>(null);
-  const stayButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const titleID = useId();
   const pathID = useId();
   const titleErrorID = useId();
-  const confirmationTitleID = useId();
-  const leaveDialogTitleID = useId();
   const editorOrigin = useId();
 
   const handleEditorChange = useCallback((nextContent: string) => {
@@ -309,16 +304,6 @@ export function NoteEditorPane({
     withResolver: true,
   });
 
-  useEffect(() => {
-    const dialog = leaveDialogRef.current;
-    if (navBlocker.status === 'blocked' && !dialog?.open) {
-      dialog?.showModal();
-      stayButtonRef.current?.focus();
-    } else if (navBlocker.status !== 'blocked' && dialog?.open) {
-      dialog.close();
-    }
-  }, [navBlocker.status]);
-
   const toggleMode = useCallback(() => {
     setMode((prev) => (prev === 'styled' ? 'raw' : 'styled'));
   }, []);
@@ -422,19 +407,17 @@ export function NoteEditorPane({
   function confirmResolution(action: NonNullable<typeof confirmation>) {
     setConfirmError('');
     setConfirmation(action);
-    confirmationRef.current?.showModal();
-    cancelConfirmationRef.current?.focus();
   }
 
   async function resolveConfirmation() {
     if (!confirmation || session.pending()) return;
     if (confirmation.kind === 'overwrite') {
       await session.overwrite(confirmation.etag);
-      confirmationRef.current?.close();
+      setConfirmation(null);
       return;
     }
     try {
-      if (await session.reloadLatest()) confirmationRef.current?.close();
+      if (await session.reloadLatest()) setConfirmation(null);
     } catch (error) {
       setConfirmError(error instanceof APIError ? error.message : 'Could not load the latest version from storage.');
     }
@@ -725,67 +708,48 @@ export function NoteEditorPane({
         userID={userID} folderID={prefs.notes_templates_folder_id}
         action={{ kind: 'insert', itemID, insert: insertTemplate }} close={() => setInsertTemplate(undefined)} />}
 
-      <dialog
-        ref={confirmationRef}
-        className="notes-confirm-dialog"
-        aria-labelledby={confirmationTitleID}
-        data-testid={overwriting ? 'overwrite-note-dialog' : 'reload-latest-dialog'}
-        onCancel={(event) => { if (session.pending()) event.preventDefault(); }}
-      >
-        <div className="notes-confirm-content">
-          <h1 id={confirmationTitleID}>{overwriting ? 'Overwrite the version in storage?' : 'Reload latest version?'}</h1>
-          <p>{overwriting ? 'Your draft will replace the version shown in the comparison.'
-            : 'Reloading from storage will discard your unsaved edits.'}</p>
-          {confirmError && <p className="inline-error" role="alert">{confirmError}</p>}
-          <div className="account-actions">
-            <button ref={cancelConfirmationRef} type="button" className="secondary-button" disabled={working}
-              onClick={() => confirmationRef.current?.close()}>Cancel</button>
-            <button type="button" className="primary-button" disabled={working}
-              onClick={() => void resolveConfirmation()}>
-              {overwriting ? 'Overwrite version in storage' : 'Discard and reload'}
-            </button>
-          </div>
-        </div>
-      </dialog>
+      {confirmation && (
+        <ConfirmDialog
+          title={overwriting ? 'Overwrite the version in storage?' : 'Reload latest version?'}
+          message={
+            overwriting
+              ? 'Your draft will replace the version shown in the comparison.'
+              : 'Reloading from storage will discard your unsaved edits.'
+          }
+          confirmLabel={overwriting ? 'Overwrite version in storage' : 'Discard and reload'}
+          destructive
+          pending={working}
+          error={confirmError || undefined}
+          testID={overwriting ? 'overwrite-note-dialog' : 'reload-latest-dialog'}
+          onConfirm={() => { void resolveConfirmation(); }}
+          close={() => {
+            if (!working) {
+              setConfirmError('');
+              setConfirmation(null);
+            }
+          }}
+        />
+      )}
 
-      <dialog
-        ref={leaveDialogRef}
-        className="notes-confirm-dialog"
-        aria-labelledby={leaveDialogTitleID}
-        data-testid="leave-unsaved-dialog"
-        onCancel={(event) => {
-          event.preventDefault();
-          useCreateRegistry.getState().clearPendingCreate();
-          navBlocker.reset?.();
-        }}
-      >
-        <div className="notes-confirm-content">
-          <h1 id={leaveDialogTitleID}>Leave without saving?</h1>
-          <p>
-            You have unsaved changes in this note. Stay to copy or resolve them, or discard your unsaved edits and leave.
-          </p>
-          <div className="account-actions">
-            <button
-              ref={stayButtonRef}
-              type="button"
-              className="secondary-button"
-              onClick={() => {
-                useCreateRegistry.getState().clearPendingCreate();
-                navBlocker.reset?.();
-              }}
-            >
-              Stay on note
-            </button>
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => { session.discard(); navBlocker.proceed?.(); }}
-            >
-              Discard and leave
-            </button>
-          </div>
-        </div>
-      </dialog>
+      {navBlocker.status === 'blocked' && (
+        <ConfirmDialog
+          title="Leave without saving?"
+          message="You have unsaved changes in this note. Stay to copy or resolve them, or discard your unsaved edits and leave."
+          confirmLabel="Discard and leave"
+          cancelLabel="Stay on note"
+          destructive
+          history={false}
+          testID="leave-unsaved-dialog"
+          onConfirm={() => {
+            session.discard();
+            navBlocker.proceed?.();
+          }}
+          close={() => {
+            useCreateRegistry.getState().clearPendingCreate();
+            navBlocker.reset?.();
+          }}
+        />
+      )}
     </section>
   );
 }

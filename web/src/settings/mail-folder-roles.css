@@ -13,8 +13,12 @@
   .mail-folder-role > span { @apply font-medium; color: var(--text-secondary); }
   .mail-folder-role > select {
     @apply min-h-9 min-w-0 rounded-md px-2.5;
+    max-inline-size: 100%;
     background: var(--bg-elevated);
     border: 1px solid var(--text-muted);
     color: var(--text-primary);
+  }
+  :root[data-surface="phone"] .mail-folder-role > select {
+    min-block-size: var(--phone-row-min-height);
   }
 }

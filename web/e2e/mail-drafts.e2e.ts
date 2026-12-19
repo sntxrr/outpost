@@ -610,3 +610,255 @@ test('Delete and Backspace in Mail Drafts discard once without double-firing or 
   await unifiedNav.getByRole('button', { name: /^All Inboxes\b/u }).click();
   await expect(listPane.locator('.mail-message-row', { hasText: 'Inbox message stays safe' })).toBeVisible();
 });
+
+test.describe('phone full-screen Compose with auto-save draft on Back', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 800 } });
+
+  test('renders full-screen page, opens pickers as bottom sheets above Compose, discards blank drafts, and auto-saves on Back with Draft saved Open toast', async ({
+    page,
+    context,
+    origin,
+    fakeMail,
+  }) => {
+    await connectSendingAccount(context, origin, fakeMail);
+    await page.goto('/mail');
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+
+    // Open Compose via + New.
+    await page.getByTestId('header-new-primary').click();
+    const sheet = page.getByTestId('compose-sheet');
+    await expect(sheet).toBeVisible();
+
+    // Full-screen phone page: edge to edge, no floating shadow or corner radius.
+    const box = (await sheet.boundingBox())!;
+    expect(box.x).toBe(0);
+    expect(box.y).toBe(0);
+    expect(Math.round(box.width)).toBe(390);
+    expect(Math.round(box.height)).toBe(800);
+    const styles = await sheet.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { boxShadow: cs.boxShadow, borderRadius: cs.borderRadius };
+    });
+    expect(styles.boxShadow).toBe('none');
+    expect(styles.borderRadius).toBe('0px');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    // Top bar holds Back arrow, title, and primary Send; desktop window controls are omitted; Discard stays available.
+    const header = sheet.locator('.compose-header');
+    await expect(header.getByTestId('compose-back')).toBeVisible();
+    await expect(header.getByRole('heading', { name: 'New message' })).toBeVisible();
+    await expect(header.getByRole('button', { name: 'Send', exact: true })).toBeVisible();
+    await expect(sheet.getByRole('button', { name: 'Minimize' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Expand' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Pop out' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Discard draft', exact: true })).toBeVisible();
+
+    // Blank new draft discards cleanly on Back arrow with no Draft saved toast.
+    await header.getByTestId('compose-back').click();
+    await expect(sheet).toHaveCount(0);
+    await expect(page.getByTestId('toast').filter({ hasText: 'Draft saved' })).toHaveCount(0);
+    expect((await fetchDraftsView(page, origin)).total_count).toBe(0);
+
+    // Reopen Compose and verify sub-menus & pickers open as full-width bottom sheets above Compose's top layer.
+    await page.getByTestId('header-new-primary').click();
+    await expect(sheet).toBeVisible();
+
+    // 1. Schedule send / Follow-up bottom sheet
+    await sheet.getByTestId('compose-schedule-send').click();
+    const scheduleSheet = sheet.locator('dialog.mail-schedule-sheet');
+    await expect(scheduleSheet).toBeVisible();
+    await expect(scheduleSheet.getByTestId('mail-schedule-sheet-handle')).toBeVisible();
+    const scheduleBox = (await scheduleSheet.boundingBox())!;
+    expect(Math.round(scheduleBox.width)).toBeGreaterThanOrEqual(388);
+    expect(Math.round(scheduleBox.y + scheduleBox.height)).toBeGreaterThanOrEqual(796);
+    await page.goBack();
+    await expect(scheduleSheet).toBeHidden();
+    await expect(sheet).toBeVisible();
+
+    // 2. Insert signature bottom sheet
+    await sheet.getByTestId('compose-insert-signature').click();
+    const sigMenu = sheet.getByTestId('compose-signature-menu');
+    await expect(sigMenu).toBeVisible();
+    await expect(sigMenu.getByTestId('compose-signature-menu-handle')).toBeVisible();
+    const sigBox = (await sigMenu.boundingBox())!;
+    expect(Math.round(sigBox.width)).toBeGreaterThanOrEqual(388);
+    expect(Math.round(sigBox.y + sigBox.height)).toBeGreaterThanOrEqual(796);
+    await page.goBack();
+    await expect(sigMenu).toBeHidden();
+    await expect(sheet).toBeVisible();
+
+    // 3. Drive attach bottom sheet
+    await sheet.getByTestId('compose-attach-drive').click();
+    const driveSheet = page.getByTestId('compose-drive-dialog');
+    await expect(driveSheet).toBeVisible();
+    await expect(driveSheet.getByTestId('compose-drive-dialog-handle')).toBeVisible();
+    const driveBox = (await driveSheet.boundingBox())!;
+    expect(Math.round(driveBox.width)).toBeGreaterThanOrEqual(388);
+    expect(Math.round(driveBox.y + driveBox.height)).toBeGreaterThanOrEqual(796);
+    await page.goBack();
+    await expect(driveSheet).toBeHidden();
+    await expect(sheet).toBeVisible();
+
+    // 4. Emoji picker bottom sheet
+    await sheet.getByTestId('compose-insert-emoji').click();
+    const emojiSheet = page.locator('.emoji-picker-popover');
+    await expect(emojiSheet).toBeVisible();
+    const emojiBox = (await emojiSheet.boundingBox())!;
+    expect(Math.round(emojiBox.width)).toBeGreaterThanOrEqual(388);
+    expect(Math.round(emojiBox.y + emojiBox.height)).toBeGreaterThanOrEqual(796);
+    await page.goBack();
+    await expect(emojiSheet).toBeHidden();
+    await expect(sheet).toBeVisible();
+
+    // Type a non-blank draft and tap the top-bar Back arrow -> auto-saves without prompting and shows Draft saved + Open toast.
+    await sheet.getByLabel('Subject', { exact: true }).fill('Phone back-arrow draft');
+    await sheet.getByTestId('compose-body').click();
+    await page.keyboard.type('First phone draft line.');
+    await sheet.getByTestId('compose-back').click();
+
+    await expect(sheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/mail/);
+    const savedToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(savedToast).toBeVisible();
+    await expect(savedToast.getByRole('button', { name: 'Open', exact: true })).toBeVisible();
+
+    // Tapping Open reopens that exact saved draft.
+    await savedToast.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Phone back-arrow draft');
+    await expect(sheet.getByTestId('compose-body')).toContainText('First phone draft line.');
+
+    // Edit and leave an uncommitted recipient in To, then trigger browser/Android Back (page.goBack()).
+    await sheet.getByLabel('Subject', { exact: true }).fill('Phone history-back draft');
+    await sheet.getByLabel('To', { exact: true }).fill('samira@studio.example');
+    await page.goBack();
+
+    await expect(sheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/mail/);
+    const historyToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(historyToast).toBeVisible();
+    await historyToast.getByRole('button', { name: 'Open', exact: true }).click();
+
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Phone history-back draft');
+    await expect(sheet.locator('.compose-chip')).toContainText('samira@studio.example');
+  });
+
+  test('handles direct /compose/$draftId and /mail/compose?mailto=... visits on phone cleanly without Back loops', async ({
+    page,
+    context,
+    origin,
+    fakeMail,
+  }) => {
+    const account = await connectSendingAccount(context, origin, fakeMail);
+    const directDraft = await createLocalDraft(page, origin, account.id, 'Direct phone draft', '<p>Started elsewhere</p>');
+    const directDraft2 = await createLocalDraft(page, origin, account.id, 'Direct back-arrow draft', '<p>Second draft</p>');
+
+    // 1a. Visit /drive first, then direct /compose/$draftId on phone: Back saves & replaces /compose/$draftId with /mail,
+    // and pressing Back a second time returns to /drive instead of looping back into /compose/$draftId.
+    await page.goto('/drive');
+    await expect(page).toHaveURL(/\/drive/);
+    await page.goto(`/compose/${directDraft.id}`);
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    const sheet = page.getByTestId('compose-sheet');
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Direct phone draft');
+    await expect(sheet.getByRole('button', { name: 'Minimize' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Expand' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Pop out' })).toHaveCount(0);
+
+    await sheet.getByLabel('Subject', { exact: true }).fill('Direct phone draft updated');
+    await page.goBack();
+
+    await expect(page).toHaveURL(/\/mail/);
+    await expect(sheet).toHaveCount(0);
+    const directToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(directToast).toBeVisible();
+
+    // Pressing Back again must leave /mail to /drive and NEVER reopen /compose/$draftId.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/drive/);
+    await expect(sheet).toHaveCount(0);
+
+    // 1b. Same guarantee when leaving /compose/$draftId via the top-bar Back arrow:
+    // saves draft, replaces /compose/$draftId with /mail, shows Draft saved + Open toast, and second Back returns to /drive.
+    await page.goto(`/compose/${directDraft2.id}`);
+    await expect(sheet).toBeVisible();
+    await sheet.getByLabel('Subject', { exact: true }).fill('Direct back-arrow updated');
+    await sheet.getByTestId('compose-back').click();
+
+    await expect(page).toHaveURL(/\/mail/);
+    await expect(sheet).toHaveCount(0);
+    const arrowToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(arrowToast).toBeVisible();
+    await arrowToast.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Direct back-arrow updated');
+    await sheet.getByRole('button', { name: 'Discard draft', exact: true }).click();
+    await expect(sheet).toHaveCount(0);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/drive/);
+    await expect(sheet).toHaveCount(0);
+
+    // 2. Direct /mail/compose?mailto=... visit on phone redirects to /mail with full-screen Compose and working Back auto-save.
+    const mailto = encodeURIComponent('mailto:samira@studio.example?subject=Phone%20Mailto');
+    await page.goto(`/mail/compose?mailto=${mailto}`);
+    await expect(page).toHaveURL(/\/mail$/);
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Phone Mailto');
+    await expect(sheet.locator('.compose-chip')).toContainText('samira@studio.example');
+
+    await page.goBack();
+    await expect(sheet).toHaveCount(0);
+    await expect(page).toHaveURL(/\/mail$/);
+    const mailtoToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(mailtoToast).toBeVisible();
+    await mailtoToast.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByLabel('Subject', { exact: true })).toHaveValue('Phone Mailto');
+  });
+});
+
+test.describe('landscape touch phone full-screen Compose', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 844, height: 390 } });
+
+  test('keeps the editor spacious and typable in a scrollable form and auto-saves on Back', async ({
+    page,
+    context,
+    origin,
+    fakeMail,
+  }) => {
+    await connectSendingAccount(context, origin, fakeMail);
+    await page.goto('/mail');
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+
+    await page.getByTestId('header-new-primary').click();
+    const sheet = page.getByTestId('compose-sheet');
+    await expect(sheet).toBeVisible();
+
+    const box = (await sheet.boundingBox())!;
+    expect(Math.round(box.width)).toBe(844);
+    expect(Math.round(box.height)).toBe(390);
+    await expect(sheet.getByRole('button', { name: 'Minimize' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Expand' })).toHaveCount(0);
+    await expect(sheet.getByRole('button', { name: 'Pop out' })).toHaveCount(0);
+
+    // Editor stays generous (>= 120px tall) and typable inside the scrollable form column.
+    const body = sheet.getByTestId('compose-body');
+    await body.scrollIntoViewIfNeeded();
+    const bodyBox = (await body.boundingBox())!;
+    expect(bodyBox.height).toBeGreaterThanOrEqual(120);
+    await body.click();
+    await page.keyboard.type('Written comfortably on a sideways phone.');
+    await expect(body).toContainText('Written comfortably on a sideways phone.');
+
+    await page.goBack();
+    await expect(sheet).toHaveCount(0);
+    const toast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Draft saved' });
+    await expect(toast).toBeVisible();
+    await toast.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByTestId('compose-body')).toContainText('Written comfortably on a sideways phone.');
+  });
+});

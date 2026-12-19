@@ -28,6 +28,7 @@ import { WorkbenchStub } from '../workbench/workbench-stub';
 import { createPillarForPath, primaryCreateAction, runRegisteredCreateHandler, useCreateRegistry } from './create-actions';
 import { clearAllDraftsForUser, useCrossPillarUnloadGuard } from './drafts';
 import { flushHeldDeletes } from './held-deletes';
+import { usePhoneHeaderScroll } from './phone-header-scroll';
 import { PillarSwitcher, type SwitcherDirection } from './pillar-switcher';
 import { pillars } from './pillars';
 import { Rail } from './rail';
@@ -63,6 +64,10 @@ function WorkspaceChrome({ user }: { user: User }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const path = useLocation({ select: (location) => location.pathname });
+  const scrollResetKey = useLocation({ select: (location) => `${location.pathname}${location.searchStr}` });
+  const headerRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const phoneHeader = usePhoneHeaderScroll(headerRef, mainRef, scrollResetKey);
   const currentPillar = pillars.find((pillar) => path === pillar.path || path.startsWith(pillar.path + '/'));
   const { status, dispatcher } = useWorkspaceEvents(user.id);
   const { data: capabilities } = useCapabilities(user.id);
@@ -180,11 +185,20 @@ function WorkspaceChrome({ user }: { user: User }) {
             <a className="skip-link" href="#workspace-main">Skip to main content</a>
             <ShellShortcuts.Provider value={shortcuts}>
               <ShellShortcutActions.Provider value={onAction}>
-                <WorkspaceHeader user={user} path={path} pillar={currentPillar} shortcuts={shortcuts}
-                  signingOut={signOut.isPending} signOut={() => signOut.mutate()} />
+                <WorkspaceHeader
+                  headerRef={headerRef}
+                  phoneHidden={phoneHeader.hidden}
+                  scrollSource={phoneHeader.scrollSource}
+                  user={user}
+                  path={path}
+                  pillar={currentPillar}
+                  shortcuts={shortcuts}
+                  signingOut={signOut.isPending}
+                  signOut={() => signOut.mutate()}
+                />
                 <Rail userID={user.id} shortcuts={shortcuts} />
                 <form ref={signOutForm} method="post" action="/api/v1/auth/logout" hidden />
-                <main id="workspace-main" className="workspace-main" tabIndex={-1}>
+                <main id="workspace-main" ref={mainRef} className="workspace-main" tabIndex={-1}>
                   {user.is_admin && <AdminNotices userID={user.id} />}
                   <Outlet />
                   {signOut.error && <p className="connection-notice" role="alert">{signOut.error.message}</p>}

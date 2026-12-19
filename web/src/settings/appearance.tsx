@@ -1,8 +1,10 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { Monitor, Moon, Sun } from 'lucide-react';
+import { useId } from 'react';
 import { preferencesQuery } from '../api/queries';
 import { themeNames, type Appearance } from '../appearance/theme';
 import { useAppearanceMutation } from '../appearance/use-appearance-mutation';
+import { useIsPhone } from '../lib/phone';
 import './appearance.css';
 
 const modes = [
@@ -19,6 +21,8 @@ const surfaces = [
 export function AppearanceSettings({ userID }: { userID: string }) {
   useSuspenseQuery(preferencesQuery(userID));
   const { appearance: chosen, pick, error: failed } = useAppearanceMutation(userID);
+  const isPhone = useIsPhone();
+  const surfacePhoneNoteID = useId();
 
   return (
     <section id="appearance" className="settings-group appearance-settings" data-testid="appearance-settings" aria-labelledby="appearance-title">
@@ -53,7 +57,11 @@ export function AppearanceSettings({ userID }: { userID: string }) {
         </div>
       </fieldset>
 
-      <fieldset className="appearance-choice" data-testid="appearance-surface">
+      <fieldset
+        className="appearance-choice"
+        data-testid="appearance-surface"
+        aria-describedby={isPhone ? surfacePhoneNoteID : undefined}
+      >
         <legend>Surface</legend>
         <div className="swatch-grid swatch-grid-wide">
           {surfaces.map(({ value, label, hint }) => (
@@ -67,6 +75,11 @@ export function AppearanceSettings({ userID }: { userID: string }) {
             </label>
           ))}
         </div>
+        {isPhone && (
+          <p id={surfacePhoneNoteID} className="appearance-surface-note" data-testid="appearance-surface-phone-note">
+            Applies to web app viewed on tablet and desktop.
+          </p>
+        )}
       </fieldset>
       {failed && <p role="alert" className="inline-error">{failed}</p>}
     </section>

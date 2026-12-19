@@ -1,24 +1,14 @@
 @reference "../../styles.css";
 
 @layer components.ui {
-  [data-base-ui-portal][popover] {
-    position: fixed;
-    inset: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    inline-size: 0;
-    block-size: 0;
-    overflow: visible;
-    background: transparent;
-    color: inherit;
-  }
   .popover-positioner { z-index: 25; }
   .popover {
-    @apply grid gap-2 p-3;
+    @apply grid;
+    gap: var(--popover-gap, 0.5rem);
+    padding: var(--popover-padding, 0.75rem);
     border-radius: var(--overlay-radius, 0.5rem);
-    inline-size: max-content;
-    max-inline-size: min(22rem, calc(100vw - 1rem));
+    inline-size: var(--popover-width, max-content);
+    max-inline-size: var(--popover-max-width, min(22rem, calc(100vw - 1rem)));
     max-block-size: var(--available-height);
     overflow-y: auto;
     background: var(--bg-elevated);
@@ -29,6 +19,35 @@
   }
   .popover[data-starting-style], .popover[data-ending-style] { opacity: 0; scale: 0.97; }
   .popover-title { @apply text-sm font-semibold; }
+
+  /* Phone bottom sheet layout when Popover renders through BaseDialog. */
+  :root[data-surface="phone"] .dialog.popover[data-phone-form="sheet"] {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    max-block-size: calc(100dvh - 2.5rem);
+    overflow: hidden;
+    transform-origin: bottom center;
+  }
+
+  :root[data-surface="phone"] .dialog.popover[data-phone-form="sheet"]:is([data-starting-style], [data-ending-style]) {
+    scale: 1;
+  }
+
+  :root[data-surface="phone"] .popover-sheet-body {
+    display: grid;
+    gap: 0.5rem;
+    min-block-size: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 0.75rem max(1rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    scroll-padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
 
   @media (prefers-reduced-motion: reduce) {
     .popover { transition: none; }

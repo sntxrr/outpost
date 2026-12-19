@@ -33,17 +33,19 @@
     z-index: 65;
   }
 
-  /* On narrow viewports, let the bulk actions scroll sideways on one line so
+  /* On phone viewports, let the bulk actions scroll sideways on one line so
      the selection bar stays at its exact single-row height without clipping. */
-  @media (width < 768px) {
-    .mail-bulk-bar .mail-thread-bar {
-      overflow-x: auto;
-      scrollbar-width: none;
-    }
+  :root[data-surface="phone"] .mail-bulk-bar {
+    padding-inline: var(--phone-gutter);
+  }
 
-    .mail-bulk-bar .mail-thread-bar::-webkit-scrollbar {
-      display: none;
-    }
+  :root[data-surface="phone"] .mail-bulk-bar .mail-thread-bar {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  :root[data-surface="phone"] .mail-bulk-bar .mail-thread-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .mail-action-btn {

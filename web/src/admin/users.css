@@ -180,4 +180,76 @@
   }
   .admin-user-danger h3 { color: var(--status-err); }
   .secondary-button[data-tone="danger"]:not(:disabled) { color: var(--status-err); }
+
+  /* Phone look (#1002): edge-to-edge user/invite rows, flat choices, and
+     hairline-divided sections inside UserSheet. */
+  :root[data-surface="phone"] .admin-users-search {
+    max-inline-size: none;
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .admin-users-add {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .admin-users-table-wrap {
+    overflow-x: auto;
+    max-inline-size: 100%;
+  }
+  :root[data-surface="phone"] .admin-users-table tbody tr {
+    min-block-size: var(--phone-row-min-height);
+  }
+  @container (width < 40rem) {
+    :root[data-surface="phone"] .admin-users-table tbody tr {
+      padding-inline: 0;
+    }
+  }
+  :root[data-surface="phone"] .admin-users-actions > button {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .admin-users-choice {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .admin-users-choice label {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-surface="phone"] .admin-users-choice label + label {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .admin-users-choice label:has(:checked) {
+    background: transparent;
+  }
+  :root[data-surface="phone"] .admin-users-storage-details {
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-surface="phone"] .admin-users-storage-details > summary {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .admin-users-storage-body {
+    padding-inline: 0;
+  }
+  :root[data-surface="phone"] .admin-users-storage-body .storage-fieldset {
+    background: transparent;
+  }
+  :root[data-surface="phone"] .admin-user-group + .admin-user-group {
+    padding-block-start: 1rem;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .admin-user-danger {
+    padding: 0;
+    padding-block-start: 1rem;
+    border: 0;
+    border-block-start: 1px solid color-mix(in oklab, var(--status-err) 45%, transparent);
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .admin-user-actions > button {
+    min-block-size: var(--phone-row-min-height);
+  }
 }

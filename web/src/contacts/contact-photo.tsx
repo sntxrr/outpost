@@ -1,5 +1,6 @@
 import { UserRound } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './contacts.css';
 
 const cropSize = 384;
@@ -116,7 +117,6 @@ export function PhotoCrop({ file, size = cropSize, onUse, onClose, onError }: {
   onClose: () => void;
   onError: (message: string) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const titleID = useId();
   const [image, setImage] = useState<ImageBitmap>();
@@ -125,11 +125,16 @@ export function PhotoCrop({ file, size = cropSize, onUse, onClose, onError }: {
   const [vertical, setVertical] = useState(50);
   // Keep the same square in the preview and the saved image.
   const side = image ? Math.min(image.width, image.height) / zoom : 0;
+  const modal = usePhoneNativeDialog({
+    open: true,
+    onClose,
+    dirty: zoom !== 1 || horizontal !== 50 || vertical !== 50,
+  });
 
   useLayoutEffect(() => {
-    const node = dialog.current;
+    const node = modal.dialogRef.current;
     if (node && !node.open) node.showModal();
-  }, []);
+  }, [modal.dialogRef]);
   useEffect(() => {
     let active = true;
     let bitmap: ImageBitmap | undefined;
@@ -143,14 +148,14 @@ export function PhotoCrop({ file, size = cropSize, onUse, onClose, onError }: {
     }).catch((error: Error) => {
       if (active) {
         onError(error.message);
-        dialog.current?.close();
+        modal.closeDialog();
       }
     });
     return () => {
       active = false;
       bitmap?.close();
     };
-  }, [file, onError]);
+  }, [file, onError, modal.closeDialog]);
   useLayoutEffect(() => {
     const context = canvas.current?.getContext('2d');
     if (!image || !context) return;
@@ -162,35 +167,44 @@ export function PhotoCrop({ file, size = cropSize, onUse, onClose, onError }: {
   }, [image, side, horizontal, vertical, size]);
 
   return (
-    <dialog ref={dialog} className="contact-vcard-dialog contact-photo-dialog" aria-labelledby={titleID} onClose={onClose}>
-      <h2 id={titleID}>Crop photo</h2>
-      {image ? (
-        <>
-          <canvas ref={canvas} width={size} height={size} role="img" aria-label="Crop preview" />
-          <label>
-            Zoom
-            <input type="range" min="1" max="3" step=".05" value={zoom} onChange={(e) => setZoom(e.currentTarget.valueAsNumber)} />
-          </label>
-          <label>
-            Horizontal position
-            <input type="range" min="0" max="100" value={horizontal} disabled={image.width === side}
-              onChange={(e) => setHorizontal(e.currentTarget.valueAsNumber)} />
-          </label>
-          <label>
-            Vertical position
-            <input type="range" min="0" max="100" value={vertical} disabled={image.height === side}
-              onChange={(e) => setVertical(e.currentTarget.valueAsNumber)} />
-          </label>
-        </>
-      ) : <p role="status">Loading photo…</p>}
-      <div className="contact-photo-crop-actions">
-        <button type="button" autoFocus onClick={() => dialog.current?.close()}>Cancel</button>
-        <button type="button" disabled={!image} onClick={() => {
-          const node = canvas.current;
-          if (!node) return;
-          onUse(node.toDataURL('image/jpeg', 0.9));
-          dialog.current?.close();
-        }}>Use crop</button>
+    <dialog
+      className={`contact-vcard-dialog contact-photo-dialog ${PHONE_OVERLAY_CLASSES.sheet}`}
+      aria-labelledby={titleID}
+      {...modal.dialogProps}
+    >
+      {modal.isPhone && (
+        <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="contact-photo-dialog-handle" />
+      )}
+      <div className="contact-native-sheet-body">
+        <h2 id={titleID}>Crop photo</h2>
+        {image ? (
+          <>
+            <canvas ref={canvas} width={size} height={size} role="img" aria-label="Crop preview" />
+            <label>
+              Zoom
+              <input type="range" min="1" max="3" step=".05" value={zoom} onChange={(e) => setZoom(e.currentTarget.valueAsNumber)} />
+            </label>
+            <label>
+              Horizontal position
+              <input type="range" min="0" max="100" value={horizontal} disabled={image.width === side}
+                onChange={(e) => setHorizontal(e.currentTarget.valueAsNumber)} />
+            </label>
+            <label>
+              Vertical position
+              <input type="range" min="0" max="100" value={vertical} disabled={image.height === side}
+                onChange={(e) => setVertical(e.currentTarget.valueAsNumber)} />
+            </label>
+          </>
+        ) : <p role="status">Loading photo…</p>}
+        <div className="contact-photo-crop-actions">
+          <button type="button" autoFocus onClick={modal.closeDialog}>Cancel</button>
+          <button type="button" disabled={!image} onClick={() => {
+            const node = canvas.current;
+            if (!node) return;
+            onUse(node.toDataURL('image/jpeg', 0.9));
+            modal.closeDialog();
+          }}>Use crop</button>
+        </div>
       </div>
     </dialog>
   );

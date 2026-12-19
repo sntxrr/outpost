@@ -56,5 +56,6 @@
   @media (pointer: coarse) {
     .profile-photo > button { min-height: 44px; }
   }
+  :root[data-surface="phone"] .profile-row { min-block-size: var(--phone-row-min-height); }
   .profile-settings { container-type: inline-size; }
 }

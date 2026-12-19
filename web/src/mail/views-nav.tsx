@@ -45,7 +45,7 @@ export interface MailViewsNavDrop {
 
 /**
  * Collapsible `Views` App Drawer section rendered directly beneath `All Mail`
- * (and conditional `Outbox`) on both desktop and `<768px` phone Mailboxes.
+ * (and conditional `Outbox`) on both desktop and phone Mailboxes.
  * Dynamically renders every enabled Built-in and Rule-backed Mail View from
  * `GET /api/v1/mail/views` with live SSE unread indicators honoring `badge_mode`.
  */

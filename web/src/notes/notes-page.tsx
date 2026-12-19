@@ -17,6 +17,7 @@ import { showToast } from '../components/ui/toast';
 import { isIndexing, useListing } from '../drive/listing';
 import { canTransferTo } from '../drive/transfer';
 import { useDriveUploads } from '../drive/uploads';
+import { useIsPhone } from '../lib/phone';
 import { registerCreateHandlers, useCreateRegistry, type CreateActionSeed } from '../shell/create-actions';
 import { PillarBar, PillarBarLead, PillarLayout } from '../shell/pillar-frame';
 import { pillars } from '../shell/pillars';
@@ -57,8 +58,6 @@ const notesPillar = pillars.find((pillar) => pillar.path === '/notes')!;
 const NARROW_MAIN_WIDTH = 1044;
 /** Fallback viewport query used only before `#workspace-main` is mounted. */
 const narrowQuery = '(width < 1100px)';
-/** Below this width Notes shows one screen at a time: folders, the list, or the note. */
-const phoneQuery = '(width < 768px)';
 
 function readWorkspaceMainWidth(): number | null {
   if (typeof document === 'undefined') return null;
@@ -116,8 +115,9 @@ function peekWarmResume(userID: string): { note: string; in?: string } | undefin
 export function NotesPage({ userID, search }: { userID: string; search: NoteSearchParams }) {
   const { noteId: routeNoteID } = useParams({ strict: false });
   const openingLine = useSearch({ strict: false, select: (value) => value.line });
-  const { narrow, ready: narrowReady } = useWorkspaceMainNarrow();
-  const phone = useMediaQuery(phoneQuery);
+  const { narrow: workspaceNarrow, ready: narrowReady } = useWorkspaceMainNarrow();
+  const phone = useIsPhone();
+  const narrow = phone || workspaceNarrow;
   const arrivedBare = !routeNoteID && Object.values(search).every((value) => value === undefined);
   const [warmResume, setWarmResume] = useState<{ note: string; in?: string } | undefined>(() => (
     arrivedBare && !narrow ? peekWarmResume(userID) : undefined
@@ -1518,7 +1518,8 @@ function NotesNewFolderDialog({ parent, title = 'New folder', initialName = '', 
 
   return (
     <Dialog title={title} testID="notes-new-folder-dialog" variant="account"
-      initialFocus={inputRef} close={() => { if (!create.isPending) close(); }}>
+      dirty={create.isPending ? true : undefined}
+      initialFocus={inputRef} close={() => { if (create.isPending) return false; close(); }}>
       <form className="account-form" onSubmit={submit}>
         <p className="notes-move-what">In <bdi>{parent.name}</bdi></p>
         <div className="account-field">
@@ -1577,7 +1578,8 @@ function NotesRenameFolderDialog({ folder, rename, close }: {
 
   return (
     <Dialog title="Rename folder" testID="notes-rename-folder-dialog" variant="account"
-      initialFocus={inputRef} close={() => { if (!save.isPending) close(); }}>
+      dirty={save.isPending ? true : undefined}
+      initialFocus={inputRef} close={() => { if (save.isPending) return false; close(); }}>
       <form className="account-form" onSubmit={submit}>
         <div className="account-field">
           <label htmlFor={fieldID}>Name</label>

@@ -393,7 +393,7 @@ export function ContactList({
         const el = viewport.current?.querySelector<HTMLButtonElement>('[data-contact-index="' + targetEntry.loadedIndex + '"]');
         if (el) {
           focusNextServerOffset.current = null;
-          el.focus();
+          el.focus({ preventScroll: true });
           return;
         }
       }

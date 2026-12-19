@@ -259,7 +259,7 @@ export function PillarBarLead({
   className,
 }: {
   always?: boolean;
-  /** Hide below 768px when the Pillar renders its own phone drawer/back control. */
+  /** Hide on phone viewports when the Pillar renders its own phone drawer/back control. */
   hideOnPhone?: boolean;
   /** Show a trailing vertical hairline divider after the Pillar title. */
   divider?: boolean;

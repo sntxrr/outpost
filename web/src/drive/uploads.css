@@ -49,36 +49,45 @@
   .upload-collision-actions, .upload-entry-actions { @apply flex flex-wrap gap-2; }
   .upload-entry-actions:empty { display: none; }
 
-  @media (width >= 768px) {
-    :root:has(.compose-sheet:popover-open:not([data-view="minimized"], [data-view="expanded"])) .upload-tray {
-      --tray-end: calc(min(36rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 0.75rem);
-    }
-    :root:has(.compose-sheet[data-view="minimized"]:popover-open) .upload-tray {
-      --tray-end: calc(min(20rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 0.75rem);
+  :root:not([data-surface="phone"]):has(.compose-sheet:popover-open:not([data-view="minimized"], [data-view="expanded"])) .upload-tray {
+    --tray-end: calc(min(36rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 0.75rem);
+  }
+  :root:not([data-surface="phone"]):has(.compose-sheet[data-view="minimized"]:popover-open) .upload-tray {
+    --tray-end: calc(min(20rem, 100vw - 2rem - var(--workbench-offset, 0px)) + 0.75rem);
+  }
+
+  :root[data-surface="phone"] {
+    --tray-strip-size: 2.75rem;
+  }
+  :root[data-surface="phone"]:has(.upload-tray) {
+    --upload-tray-offset: var(--tray-strip-size);
+  }
+  :root[data-surface="phone"] .upload-tray {
+    inset-inline: 0;
+    inset-block-end: var(--tab-bar-size);
+    max-inline-size: none;
+    justify-items: stretch;
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .upload-tray {
+      inset-inline-start: calc(3.25rem + env(safe-area-inset-left));
     }
   }
-  @media (width < 768px) {
-    :root { --tray-strip-size: 2.75rem; }
-    :root:has(.upload-tray) { --upload-tray-offset: var(--tray-strip-size); }
-    .upload-tray {
-      inset-inline: 0;
-      inset-block-end: var(--tab-bar-size);
-      max-inline-size: none;
-      justify-items: stretch;
-    }
-    .upload-tray-toggle {
-      min-block-size: var(--tray-strip-size);
-      border-radius: 0;
-      border-inline: 0;
-      border-block-end: 0;
-      box-shadow: none;
-      padding-inline: 1rem;
-    }
-    .upload-tray-toggle > svg:last-child { margin-inline-start: auto; }
-    .upload-tray-panel {
-      inline-size: auto;
-      margin-inline: 0.5rem;
-      max-block-size: min(28rem, 100dvh - 10rem);
-    }
+  :root[data-surface="phone"] .upload-tray-toggle {
+    min-block-size: var(--tray-strip-size);
+    border-radius: 0;
+    border-inline: 0;
+    border-block-end: 0;
+    box-shadow: none;
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .upload-tray-toggle > svg:last-child { margin-inline-start: auto; }
+  :root[data-surface="phone"] .upload-tray-panel {
+    inline-size: auto;
+    margin-inline: 0;
+    border-inline: 0;
+    border-radius: 0.875rem 0.875rem 0 0;
+    padding-inline: var(--phone-gutter);
+    max-block-size: min(28rem, 100dvh - 10rem);
   }
 }

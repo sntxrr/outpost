@@ -260,7 +260,38 @@
     color: var(--text-secondary);
   }
 
+  :root[data-surface="phone"] dialog.drive-lightbox {
+    inset: 0;
+    margin: 0;
+    inline-size: 100%;
+    block-size: 100dvh;
+    max-inline-size: 100%;
+    max-block-size: 100dvh;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .drive-lightbox-header,
+  :root[data-surface="phone"] .drive-lightbox-footer,
+  :root[data-surface="phone"] .drive-lightbox-banner,
+  :root[data-surface="phone"] .drive-lightbox-task-notice,
+  :root[data-surface="phone"] .drive-lightbox-truncation {
+    padding-inline: var(--phone-gutter);
+  }
+  :root[data-surface="phone"] .drive-lightbox-header {
+    padding-block-start: max(0.625rem, env(safe-area-inset-top));
+  }
+  :root[data-surface="phone"] .drive-lightbox-footer {
+    padding-block-end: max(0.5rem, env(safe-area-inset-bottom));
+  }
+  :root[data-surface="phone"] .drive-lightbox-meta {
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--border-hairline);
+    padding-inline: var(--phone-gutter);
+  }
+
   @media (forced-colors: active) {
     dialog.drive-lightbox { border: 1px solid CanvasText; }
+    :root[data-surface="phone"] dialog.drive-lightbox { border: 0; }
   }
 }

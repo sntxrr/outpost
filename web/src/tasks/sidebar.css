@@ -44,4 +44,28 @@
   .tasks-tag-browser {
     margin-block-start: 0.5rem;
   }
+
+  :root[data-surface="phone"] .tasks-sidebar {
+    padding: 0;
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .tasks-side-link {
+    min-block-size: var(--phone-row-min-height);
+    padding-block: 0.5rem;
+    padding-inline: var(--phone-gutter);
+    border-radius: 0;
+    border-block-end: 1px solid var(--border-hairline);
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .tasks-side-count {
+    font-size: var(--phone-row-secondary-size);
+  }
+
+  :root[data-surface="phone"] .tasks-tag-browser {
+    margin-block-start: 0;
+    padding: 0.75rem var(--phone-gutter);
+  }
 }
