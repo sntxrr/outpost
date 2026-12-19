@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Smartphone,
 } from 'lucide-react';
 import { useId, useState, type FormEvent } from 'react';
 import { ActionError, Field } from '../account/controls';
@@ -62,16 +63,26 @@ export type MCPConsentSubmissionValidation =
   | { readonly error: string; readonly field: 'permissions' | 'identities'; readonly body?: undefined }
   | { readonly error?: undefined; readonly field?: undefined; readonly body: OAuthConsentDecisionInput };
 
-const ALLOWED_CALLBACK_PROTOCOLS = new Set(['https:', 'http:', 'com.tumbleweedlabs.outpost:']);
+const ALLOWED_CALLBACK_PROTOCOLS = new Set([
+  'https:',
+  'http:',
+  'com.tumbleweedlabs.outpost:',
+  'com.tumbleweedlabs.outpost.dev:',
+]);
 
 export function oauthConsentQueryKey(approval: string) {
   return ['oauth', 'consent', approval] as const;
 }
 
+/** Returns true for the mandatory first-party Outpost Mobile confirmation flow. */
+export function isFirstPartyMobileConsent(consent: Pick<OAuthConsentResource, 'purpose' | 'registration_type' | 'client_id'>): boolean {
+  return consent.purpose === 'api' && consent.registration_type === 'builtin' && consent.client_id === 'outpost-mobile';
+}
+
 /**
  * Validates the client redirect URL returned by POST /api/v1/oauth/consent/{id}.
- * Permits https:, http:, and Outpost's native mobile scheme while rejecting
- * script or data URIs (the backend enforces exact redirect-URI and loopback rules).
+ * Permits https:, http:, and Outpost's native mobile schemes (store + dev) while
+ * rejecting script or data URIs (the backend enforces exact redirect-URI and loopback rules).
  */
 export function validateCallbackRedirectURL(raw: string): string {
   let parsed: URL;
@@ -512,7 +523,78 @@ export function OAuthConsentView({
     );
   }
 
-  // 2. Built-in native Outpost app consent (purpose === 'api').
+  // 2a. First-party Outpost Mobile confirmation (never skipped; device name + Allow / Cancel).
+  if (isFirstPartyMobileConsent(consent)) {
+    const mobileDeviceName = consent.device_name?.trim() || 'Mobile device';
+    return (
+      <Standalone title="Sign in to Outpost Mobile">
+        <div className="oauth-consent oauth-consent-mobile" data-testid="oauth-consent-mobile">
+          <p className="oauth-account-line">
+            Signed in as <strong>{accountDisplay}</strong>
+            {user.display_name?.trim() ? ` (${user.email})` : ''}
+          </p>
+
+          <section className="oauth-mobile-card" aria-label="Mobile device details">
+            <div className="oauth-identity-header">
+              <span
+                className="oauth-badge"
+                data-tone="builtin"
+                data-testid="oauth-identity-badge"
+              >
+                <ShieldCheck size={14} aria-hidden="true" />
+                <span>{identity.badgeLabel}</span>
+              </span>
+            </div>
+
+            <div className="oauth-mobile-device-row">
+              <span className="oauth-mobile-device-icon" aria-hidden="true">
+                <Smartphone size={18} />
+              </span>
+              <div className="oauth-mobile-device-text">
+                <span className="oauth-mobile-device-label">Device</span>
+                <strong className="oauth-mobile-device-name" data-testid="oauth-mobile-device-name">
+                  {mobileDeviceName}
+                </strong>
+              </div>
+            </div>
+
+            <p className="oauth-mobile-summary">
+              Only allow this if you just started signing in from the Outpost app on this device. It stays signed in until you sign it out from Signed-in devices.
+            </p>
+          </section>
+
+          <form
+            className="oauth-consent-form"
+            aria-label="Confirm Outpost Mobile sign-in"
+            onSubmit={(event) => void handleAllowSubmit(event)}
+          >
+            <ActionError error={submitError} />
+            <div className="oauth-consent-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={pending}
+                data-testid="oauth-consent-cancel"
+                onClick={() => void handleDeny()}
+              >
+                {pendingAction === 'deny' ? 'Canceling…' : 'Cancel'}
+              </button>
+              <button
+                type="submit"
+                className="primary-button"
+                disabled={pending}
+                data-testid="oauth-consent-allow"
+              >
+                {pendingAction === 'allow' ? 'Allowing…' : 'Allow'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Standalone>
+    );
+  }
+
+  // 2b. Other built-in native Outpost app consent (purpose === 'api', e.g. outpost-desktop).
   if (consent.purpose !== 'mcp') {
     return (
       <Standalone title={consentPageTitle(consent, identity)}>

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ChevronRight } from 'lucide-react';
-import { type RefObject, useRef, useState } from 'react';
+import { ChevronRight, Clock, Monitor, RefreshCw, Smartphone } from 'lucide-react';
+import { type RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { endSession, instanceQuery, profileQuery } from '../api/queries';
 import { checkResponse, requireData } from '../api/result';
@@ -15,25 +15,61 @@ import { Dialog } from '../components/ui/dialog';
 import { RelativeTime } from '../components/ui/relative-time';
 import { showToast } from '../components/ui/toast';
 import { ActivityRow, securityActivityKey } from './activity';
-import { deviceName, placeName } from './devices';
+import {
+  computePairingDeadlineMs,
+  formatDeviceKind,
+  formatDeviceName,
+  formatDevicePlatform,
+  formatPairingCountdown,
+  type MobilePairingPayload,
+  placeName,
+  remainingPairingMs,
+  sortDevices,
+  startPairingCountdown,
+} from './devices';
+import { buildMobilePairingQR } from './mobile-pairing-qr';
 import { userMCPKey } from '../mcp/query-keys';
 import './security.css';
 
 type Profile = components['schemas']['UserProfileResponse'];
 
+export const devicesQueryKey = (userID: string) => ['settings', 'devices', userID] as const;
+
+const systemNow = () => Date.now();
+
 export function Security({ user }: { user: Profile }) {
   return <>
     <SignIn user={user} />
-    <Sessions userID={user.id} />
+    <SignedInDevices userID={user.id} />
     <RecentActivity userID={user.id} />
   </>;
 }
 
-/** Password, two-step verification and linked sign-in, one row each. */
+interface PairingState {
+  readonly payload: MobilePairingPayload;
+  readonly deadlineMs: number;
+}
+
+/** Password, two-step verification, mobile pairing, and linked sign-in, one row each. */
 function SignIn({ user }: { user: Profile }) {
-  const [open, setOpen] = useState<'password' | 'two-step'>();
+  const [open, setOpen] = useState<'password' | 'two-step' | 'mobile-pairing'>();
+  const [pairing, setPairing] = useState<PairingState>();
   const passwordButton = useRef<HTMLButtonElement>(null);
   const twoStepButton = useRef<HTMLButtonElement>(null);
+  const connectMobileButton = useRef<HTMLButtonElement>(null);
+  const queryClient = useQueryClient();
+  const stepUp = useStepUp();
+  const pairingAction = useAction();
+
+  const startMobilePairing = () => void pairingAction.run(() => stepUp(async () => {
+    const res = await apiClient.POST('/api/v1/me/security/mobile-pairing');
+    const created = requireData(res);
+    const deadlineMs = computePairingDeadlineMs(created.expires_at, res.response.headers.get('Date'), systemNow());
+    setPairing({ payload: created, deadlineMs });
+    setOpen('mobile-pairing');
+    await queryClient.invalidateQueries({ queryKey: securityActivityKey(user.id) });
+  }));
+
   return (
     <section className="settings-group" aria-labelledby="sign-in-title" data-testid="sign-in-settings">
       <h2 id="sign-in-title">Signing in</h2>
@@ -53,11 +89,178 @@ function SignIn({ user }: { user: Profile }) {
           <button ref={twoStepButton} id="two-factor" type="button" className="secondary-button"
             onClick={() => setOpen('two-step')}>{user.totp_enabled ? 'Manage' : 'Set up'}</button>
         </li>
+        <li className="account-row" data-testid="mobile-pairing-settings">
+          <div>
+            <strong>Connect mobile app</strong>
+            <p className="muted">Sign in to the Outpost mobile app by scanning a short-lived QR code.</p>
+          </div>
+          <button
+            ref={connectMobileButton}
+            id="connect-mobile-app"
+            type="button"
+            className="secondary-button"
+            disabled={pairingAction.pending}
+            onClick={startMobilePairing}
+          >
+            {pairingAction.pending ? 'Preparing…' : 'Connect mobile app'}
+          </button>
+        </li>
         <LinkedIdentities userID={user.id} />
       </ul>
+      <ActionError error={pairingAction.error} />
       {open === 'password' && <ChangePasswordDialog userID={user.id} close={() => setOpen(undefined)} finalFocus={passwordButton} />}
       {open === 'two-step' && <TwoStepDialog userID={user.id} enabled={user.totp_enabled} close={() => setOpen(undefined)} finalFocus={twoStepButton} />}
+      {open === 'mobile-pairing' && pairing && (
+        <MobilePairingDialog
+          userID={user.id}
+          initialPairing={pairing.payload}
+          initialDeadlineMs={pairing.deadlineMs}
+          close={() => {
+            setOpen(undefined);
+            setPairing(undefined);
+          }}
+          finalFocus={connectMobileButton}
+        />
+      )}
     </section>
+  );
+}
+
+/** Browser-rendered QR code with live countdown and regeneration for Mobile Pairing. */
+export function MobilePairingDialog({
+  userID,
+  initialPairing,
+  initialDeadlineMs,
+  close,
+  finalFocus,
+  now = systemNow,
+}: {
+  userID: string;
+  initialPairing: MobilePairingPayload;
+  initialDeadlineMs?: number;
+  close: () => void;
+  finalFocus: RefObject<HTMLElement | null>;
+  now?: () => number;
+}) {
+  const [pairing, setPairing] = useState<PairingState>(() => ({
+    payload: initialPairing,
+    deadlineMs: initialDeadlineMs ?? computePairingDeadlineMs(initialPairing.expires_at, null, now()),
+  }));
+  const [remainingMs, setRemainingMs] = useState<number>(() => remainingPairingMs(pairing.deadlineMs, now()));
+  const [announcement, setAnnouncement] = useState<string>('');
+  const generationRef = useRef<number>(1);
+  const wasExpiredRef = useRef<boolean>(remainingMs <= 0);
+  const queryClient = useQueryClient();
+  const action = useAction();
+  const stepUp = useStepUp();
+
+  const qr = useMemo(() => buildMobilePairingQR(pairing.payload), [pairing.payload]);
+  const expired = remainingMs <= 0;
+
+  useEffect(() => {
+    wasExpiredRef.current = remainingPairingMs(pairing.deadlineMs, now()) <= 0;
+    return startPairingCountdown(
+      pairing.deadlineMs,
+      (nextRemaining) => {
+        setRemainingMs(nextRemaining);
+        if (nextRemaining <= 0 && !wasExpiredRef.current) {
+          wasExpiredRef.current = true;
+          setAnnouncement('Mobile pairing code expired. Generate a new code to try again.');
+        }
+      },
+      now,
+    );
+  }, [pairing.deadlineMs, now]);
+
+  const handleClose = () => {
+    if (action.pending) return;
+    void queryClient.invalidateQueries({ queryKey: devicesQueryKey(userID) });
+    void queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
+    close();
+  };
+
+  const regenerate = () => void action.run(() => stepUp(async () => {
+    const res = await apiClient.POST('/api/v1/me/security/mobile-pairing');
+    const next = requireData(res);
+    const nowMs = now();
+    const nextDeadlineMs = computePairingDeadlineMs(next.expires_at, res.response.headers.get('Date'), nowMs);
+    const nextRemaining = remainingPairingMs(nextDeadlineMs, nowMs);
+    wasExpiredRef.current = nextRemaining <= 0;
+    generationRef.current += 1;
+    setPairing({ payload: next, deadlineMs: nextDeadlineMs });
+    setRemainingMs(nextRemaining);
+    setAnnouncement(`New mobile pairing code generated (code ${generationRef.current}).`);
+    await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
+  }));
+
+  return (
+    <Dialog
+      title="Connect mobile app"
+      testID="mobile-pairing-dialog"
+      variant="account"
+      finalFocus={finalFocus}
+      close={handleClose}
+    >
+      <p className="mobile-pairing-intro">
+        Open the Outpost mobile app, choose Scan QR code, and point your camera here. This code works once and expires in 2 minutes.
+      </p>
+
+      <div className="mobile-pairing-stage" data-expired={expired || undefined}>
+        {expired ? (
+          <div className="mobile-pairing-expired" data-testid="mobile-pairing-expired">
+            <Clock size={22} aria-hidden="true" />
+            <strong>Code expired</strong>
+            <p className="muted">This pairing code can no longer be used. Regenerate to get a fresh code.</p>
+          </div>
+        ) : (
+          <>
+            <div className="mobile-pairing-qr-frame">
+              <svg
+                role="img"
+                aria-label="Mobile pairing QR code"
+                data-testid="mobile-pairing-qr"
+                viewBox={`0 0 ${qr.size} ${qr.size}`}
+                shapeRendering="crispEdges"
+                className="mobile-pairing-qr-svg"
+              >
+                <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                <path d={qr.path} fill="#000000" />
+              </svg>
+            </div>
+            <p className="mobile-pairing-countdown" data-testid="mobile-pairing-countdown">
+              Expires in <span className="mobile-pairing-timer">{formatPairingCountdown(remainingMs)}</span>
+            </p>
+            <p className="mobile-pairing-instance muted" data-testid="mobile-pairing-instance">
+              <code>{pairing.payload.instance_url}</code>
+            </p>
+          </>
+        )}
+      </div>
+
+      <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+      <ActionError error={action.error} />
+
+      <div className="calendar-event-actions mobile-pairing-actions">
+        <button
+          type="button"
+          className={expired ? 'primary-button' : 'secondary-button'}
+          disabled={action.pending}
+          data-testid="mobile-pairing-regenerate"
+          onClick={regenerate}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          {action.pending ? 'Regenerating…' : 'Regenerate'}
+        </button>
+        <button
+          type="button"
+          className={expired ? 'secondary-button' : 'primary-button'}
+          disabled={action.pending}
+          onClick={handleClose}
+        >
+          Done
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
@@ -92,7 +295,7 @@ function ChangePasswordDialog({ userID, close, finalFocus }: {
                 revoke_mcp_connections: revokeMCPConnections || undefined,
               },
             }));
-            await queryClient.invalidateQueries({ queryKey: ['settings', 'sessions', userID] });
+            await queryClient.invalidateQueries({ queryKey: devicesQueryKey(userID) });
             if (revokeMCPConnections) {
               await queryClient.invalidateQueries({ queryKey: userMCPKey(userID) });
             }
@@ -245,24 +448,24 @@ function LinkedIdentities({ userID }: { userID: string }) {
   </>;
 }
 
-function Sessions({ userID }: { userID: string }) {
-  const queryKey = ['settings', 'sessions', userID];
+function SignedInDevices({ userID }: { userID: string }) {
+  const queryKey = devicesQueryKey(userID);
   const queryClient = useQueryClient();
   const action = useAction();
   const list = useCursorList(queryKey, async (cursor, signal) =>
-    requireData(await apiClient.GET('/api/v1/me/sessions', { signal, params: { query: { cursor } } })));
-  const others = list.items.some((session) => !session.current);
+    requireData(await apiClient.GET('/api/v1/me/devices', { signal, params: { query: { cursor } } })));
+  const others = list.items.some((device) => !device.is_current);
 
   const signOutOthers = () => void action.run(async () => {
-    // Every page, not only the loaded ones.
+    // Every page, not only the loaded ones — revokes both other browsers and mobile devices.
     const ids: string[] = [];
     let cursor: string | undefined;
     do {
-      const page = requireData(await apiClient.GET('/api/v1/me/sessions', { params: { query: { cursor } } }));
-      for (const session of page.items ?? []) if (!session.current) ids.push(session.id);
+      const page = requireData(await apiClient.GET('/api/v1/me/devices', { params: { query: { cursor } } }));
+      for (const device of page.items ?? []) if (!device.is_current) ids.push(device.id);
       cursor = page.has_more && page.next_cursor ? page.next_cursor : undefined;
     } while (cursor);
-    for (const id of ids) checkResponse(await apiClient.DELETE('/api/v1/me/sessions/{id}', { params: { path: { id } } }));
+    for (const id of ids) checkResponse(await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id } } }));
     await queryClient.invalidateQueries({ queryKey });
     await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
     showToast({ message: ids.length === 1 ? 'Signed out 1 other device' : `Signed out ${ids.length} other devices` });
@@ -273,36 +476,66 @@ function Sessions({ userID }: { userID: string }) {
       <div className="settings-group-header">
         <h2 id="sessions-title">Signed-in devices</h2>
         {others && <ConfirmButton title="Sign out of other devices?" disabled={action.pending}
-          description="Every other browser and device signed in to your account will need to sign in again."
+          description="Every other browser and mobile device signed in to your account will need to sign in again."
           confirm={signOutOthers}>Sign out of other devices</ConfirmButton>}
       </div>
       <ul className="account-list">
         {/* The device you are using comes first; only it says "This device". */}
-        {[...list.items].sort((a, b) => Number(b.current) - Number(a.current)).map((session) => {
-          const name = deviceName(session.user_agent);
-          const place = placeName(session.client_ip);
-          return <li className="account-row" key={session.id} data-testid="session-row" data-current={session.current || undefined}>
-            <div>
-              <strong>{name}</strong>
-              <p className="muted">{session.current
-                ? <><span className="security-on">This device</span> · Active now</>
-                : <>Last active <RelativeTime value={session.last_seen_at} midSentence /></>}{place && ' · ' + place}</p>
+        {sortDevices(list.items).map((device) => {
+          const name = formatDeviceName(device);
+          const kindLabel = formatDeviceKind(device.kind);
+          const platformLabel = formatDevicePlatform(device.platform);
+          const place = placeName(device.client_ip);
+          const DeviceIcon = device.kind === 'mobile' ? Smartphone : Monitor;
+          return <li
+            className="account-row security-device-row"
+            key={device.id}
+            data-testid="session-row"
+            data-kind={device.kind}
+            data-current={device.is_current || undefined}
+          >
+            <div className="security-device-info">
+              <span className="security-device-icon" aria-hidden="true">
+                <DeviceIcon size={16} />
+              </span>
+              <div className="security-device-text">
+                <div className="security-device-title">
+                  <strong>{name}</strong>
+                  <span className="security-device-kind" data-kind={device.kind} data-testid="device-kind">
+                    {kindLabel}
+                  </span>
+                </div>
+                <p className="muted">
+                  {device.is_current
+                    ? <><span className="security-on">This device</span> · Active now</>
+                    : <>{platformLabel && `${platformLabel} · `}Last active <RelativeTime value={device.last_seen_at} midSentence /></>}
+                  {place && ' · ' + place}
+                </p>
+              </div>
             </div>
-            <ConfirmButton title={session.current ? 'Sign out of this device?' : `Sign out ${name}?`}
-              description={session.current ? 'You will go back to the sign-in page.' : 'It will need to sign in again.'}
+            <ConfirmButton
+              title={device.is_current ? 'Sign out of this device?' : `Sign out ${name}?`}
+              description={device.is_current
+                ? 'You will go back to the sign-in page.'
+                : device.kind === 'mobile'
+                  ? 'It will need to sign in again, and it will erase its Outpost data the next time it connects.'
+                  : 'It will need to sign in again.'}
               disabled={action.pending}
               confirm={() => void action.run(async () => {
-                checkResponse(await apiClient.DELETE('/api/v1/me/sessions/{id}', { params: { path: { id: session.id } } }));
-                if (session.current) await endSession(queryClient, userID);
+                checkResponse(await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id: device.id } } }));
+                if (device.is_current) await endSession(queryClient, userID);
                 else {
                   await queryClient.invalidateQueries({ queryKey });
                   await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
                 }
-              })}>{session.current ? 'Sign out of this device' : 'Sign out'}</ConfirmButton>
+              })}
+            >
+              {device.is_current ? 'Sign out of this device' : 'Sign out'}
+            </ConfirmButton>
           </li>;
         })}
       </ul>
-      <ListStatus list={list} empty="No active sessions." testID="sessions-list-end" />
+      <ListStatus list={list} empty="No signed-in devices." testID="sessions-list-end" />
       <ActionError error={action.error} />
     </section>
   );

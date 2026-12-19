@@ -138,7 +138,10 @@ describe('OAuth consent helpers', () => {
       .toBe('http://127.0.0.1:49152/oauth/callback?code=abc');
     expect(validateCallbackRedirectURL('com.tumbleweedlabs.outpost:/oauth/callback?code=abc'))
       .toBe('com.tumbleweedlabs.outpost:/oauth/callback?code=abc');
+    expect(validateCallbackRedirectURL('com.tumbleweedlabs.outpost.dev:/oauth/callback?code=abc&state=s1'))
+      .toBe('com.tumbleweedlabs.outpost.dev:/oauth/callback?code=abc&state=s1');
 
+    expect(() => validateCallbackRedirectURL('com.evil.outpost:/oauth/callback?code=abc')).toThrow();
     expect(() => validateCallbackRedirectURL('javascript:alert(1)')).toThrow();
     expect(() => validateCallbackRedirectURL('data:text/html,hi')).toThrow();
     expect(() => validateCallbackRedirectURL('not-a-url')).toThrow();
@@ -346,6 +349,36 @@ describe('OAuthConsentView distinct rendering edge cases', () => {
       step_up_satisfied: false,
     }), adminUser);
     expect(html).toContain('Admin access requires confirming your identity');
+  });
+
+  it('renders first-party outpost-mobile confirmation with device name, Allow, Cancel, and no checkboxes', () => {
+    const mobileConsent = makeNativeConsent({
+      client_id: 'outpost-mobile',
+      client_name: 'Outpost Mobile',
+      redirect_uri: 'com.tumbleweedlabs.outpost.dev:/oauth/callback',
+      redirect_host: '',
+      redirect_loopback: false,
+      device_name: "Maya's iPhone 16",
+      scopes: [
+        { scope: 'workspace:read', label: 'Read your Workspace' },
+        { scope: 'workspace:write', label: 'Edit your Workspace' },
+        { scope: 'offline_access', label: 'Keep access after you close the browser' },
+      ],
+    });
+    const html = renderConsentView(mobileConsent);
+    expect(html).toContain('data-testid="oauth-consent-mobile"');
+    expect(html).not.toContain('data-testid="oauth-consent-native"');
+    expect(html).not.toContain('data-testid="oauth-native-scopes"');
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).toContain('Sign in to Outpost Mobile');
+    expect(html).toContain('data-testid="oauth-mobile-device-name"');
+    expect(html).toContain('Maya&#x27;s iPhone 16');
+    expect(html).toContain('Only allow this if you just started signing in from the Outpost app on this device.');
+    expect(html).toContain('>Allow</button>');
+    expect(html).toContain('>Cancel</button>');
+
+    const fallbackHTML = renderConsentView({ ...mobileConsent, device_name: '   ' });
+    expect(fallbackHTML).toContain('Mobile device');
   });
 
   it('renders expired state when approval query parameter is missing', () => {
