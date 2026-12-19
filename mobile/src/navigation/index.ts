@@ -22,6 +22,14 @@ export {
   type NavLabelOverlayProps,
 } from './NavLabelOverlay';
 export { NavigationRail, type NavigationRailProps } from './NavigationRail';
+export {
+  OfflineIndicator,
+  createOfflineIndicatorRenderer,
+  shouldShowOfflineIndicator,
+  type CreateOfflineIndicatorRendererOptions,
+  type OfflineIndicatorCopy,
+  type OfflineIndicatorProps,
+} from './offline-indicator';
 export { OutpostMark, type OutpostMarkProps } from './OutpostMark';
 export {
   PlaceholderAppScreen,
