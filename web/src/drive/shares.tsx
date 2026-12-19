@@ -45,6 +45,7 @@ export {
 
 export type ShareLink = components['schemas']['ShareLink'];
 export type TrashImpact = components['schemas']['TrashImpact'];
+export type ShareableItem = Pick<Item, 'id' | 'name' | 'kind'>;
 
 type EditExpiryChoice = 'keep' | ExpiryPreset;
 
@@ -321,7 +322,7 @@ function RevealSharePassword({ link, label }: { link: ShareLink; label: string }
 
 export function ShareLinkManager({ userID, item, compact = false, openDialog }: {
   userID: string;
-  item: Item;
+  item: Pick<Item, 'id'>;
   compact?: boolean;
   openDialog?: () => void;
 }) {
@@ -493,7 +494,7 @@ export function ShareLinkManager({ userID, item, compact = false, openDialog }: 
   );
 }
 
-export function ShareLinkList({ userID, item, onManage }: { userID: string; item?: Item; onManage?: () => void }) {
+export function ShareLinkList({ userID, item, onManage }: { userID: string; item?: Pick<Item, 'id'>; onManage?: () => void }) {
   useDateTimePreferences(userID);
   const current = useShareLinks(userID, 'current', item?.id);
   const archive = useShareLinks(userID, 'archived', item?.id);
@@ -810,7 +811,7 @@ function ShareLinkEditForm({ userID, link, maxHours, onCancel, onSaved }: {
 
 export function DriveShareDialog({ userID, item, close }: {
   userID: string;
-  item: Item;
+  item: ShareableItem;
   close: () => void;
 }) {
   return (
