@@ -111,7 +111,7 @@ Requires `python3` with `venv` and a running Docker daemon. Pinned Python packag
 
 ## API contract
 
-After changing HTTP API endpoints or schemas, run `make generate-openapi` and commit both [`api/openapi.json`](../api/openapi.json) and [`web/src/api/schema.d.ts`](../web/src/api/schema.d.ts).
+After changing HTTP API endpoints or schemas, run `make generate-openapi` and commit both [`api/openapi.json`](../api/openapi.json) and [`packages/api-client/src/schema.d.ts`](../packages/api-client/src/schema.d.ts).
 
 - `make check-openapi` diffs the live CLI OpenAPI dump against `api/openapi.json`, verifies generated TypeScript types, and runs `tsc --noEmit`.
 - `make oasdiff BASE=origin/main` runs `scripts/check-api-break` (also part of `all-contract`). Before the `v1.0.0` tag exists it reports changes against `BASE`; once `v1.0.0` is tagged it fails on any breaking change to `/api/v1` ([ADR-0013](adr/0013-api-contract-delta-sync-streaming-and-versioning.md)).

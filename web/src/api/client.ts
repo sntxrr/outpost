@@ -1,4 +1,3 @@
-import createClient from "openapi-fetch";
-import type { paths } from "./schema";
+import { createOutpostClient } from '@outpost/api-client';
 
-export const apiClient = createClient<paths>();
+export const apiClient = createOutpostClient();

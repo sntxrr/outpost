@@ -9,6 +9,11 @@
 !cmd/**
 !internal/
 !internal/**
+!packages/
+!packages/api-client/
+!packages/api-client/package.json
+!packages/api-client/src/
+!packages/api-client/src/**
 !web/
 !web/*.go
 !web/index.html

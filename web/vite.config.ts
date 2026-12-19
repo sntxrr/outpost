@@ -2,10 +2,14 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin, type ProxyOptions } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { appearanceKey, bootstrapAppearance, schemeQuery, themeIDs } from './src/appearance/theme.ts';
+
+const configRoot = dirname(fileURLToPath(import.meta.url));
+const packagesRoot = resolve(configRoot, '../packages');
 
 function pdfResources(): Plugin {
   const require = createRequire(import.meta.url);
@@ -113,7 +117,7 @@ function bundleModules(): Plugin {
       const modules: Record<string, { importedIds: string[] }> = {};
       for (const rawId of [...this.getModuleIds()].sort()) {
         const rel = normalizeModuleId(rawId, webRoot);
-        if (!rel || !rel.startsWith('src/')) continue;
+        if (!rel || (!rel.startsWith('src/') && !rel.startsWith('../packages/'))) continue;
         const info = this.getModuleInfo(rawId);
         const importedIds = new Set<string>();
         for (const rawImp of info?.importedIds ?? []) {
@@ -225,6 +229,12 @@ export default defineConfig({
     bundleModules(),
     appearanceBootstrap(),
   ],
+  resolve: {
+    dedupe: ['@tanstack/react-query', 'openapi-fetch'],
+  },
+  optimizeDeps: {
+    exclude: ['@outpost/api-client'],
+  },
   build: {
     outDir: 'build',
     manifest: true,
@@ -232,6 +242,9 @@ export default defineConfig({
     license: { fileName: 'third-party-licenses.md' },
   },
   server: {
+    fs: {
+      allow: [configRoot, packagesRoot],
+    },
     https: devTLSCert && devTLSKey ? { cert: readFileSync(devTLSCert), key: readFileSync(devTLSKey) } : undefined,
     // Vite answers IP addresses and localhost by default. A dev address with a
     // name (`OUTPOST_DEV_HOST`, set by `make dev`) has to be allowed here.
