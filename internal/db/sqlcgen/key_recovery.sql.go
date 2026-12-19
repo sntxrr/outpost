@@ -12,8 +12,8 @@ import (
 
 const clearAllOAuthRetryEnvelopes = `-- name: ClearAllOAuthRetryEnvelopes :exec
 UPDATE oauth_tokens
-SET retry_envelope = NULL
-WHERE retry_envelope IS NOT NULL
+SET retry_envelope = NULL, retry_attempt_id = NULL
+WHERE retry_envelope IS NOT NULL OR retry_attempt_id IS NOT NULL
 `
 
 func (q *Queries) ClearAllOAuthRetryEnvelopes(ctx context.Context) error {

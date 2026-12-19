@@ -621,6 +621,7 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 			"grant_type":    {"refresh_token"},
 			"client_id":     {auth.ClientIDMobile},
 			"refresh_token": {tokens.Refresh},
+			"attempt_id":    {"att-bad-scope"},
 			"scope":         {badScope},
 		})
 		if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
@@ -638,6 +639,7 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 		"grant_type":    {"refresh_token"},
 		"client_id":     {auth.ClientIDMobile},
 		"refresh_token": {tokens.Refresh},
+		"attempt_id":    {"att-tampered-scope"},
 	})
 	if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
 		t.Fatalf("mobile refresh with tampered stored scope = (%d, %q), want (400, invalid_scope)", status, rej.Error)
@@ -756,6 +758,7 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"grant_type":      {"refresh_token"},
 		"client_id":       {auth.ClientIDMobile},
 		"refresh_token":   {tokens.Refresh},
+		"attempt_id":      {"att-survival-1"},
 		"device_name":     {"Maya's iPhone 16 Pro"},
 		"device_platform": {"ios"},
 		"app_version":     {"0.2.0"},
@@ -790,6 +793,7 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"grant_type":    {"refresh_token"},
 		"client_id":     {auth.ClientIDMobile},
 		"refresh_token": {refreshed.Refresh},
+		"attempt_id":    {"att-survival-2"},
 	}, map[string]string{"X-Forwarded-For": "203.0.113.21"})
 	if status != http.StatusOK || refreshed2.FamilyID != tokens.FamilyID {
 		t.Fatalf("second mobile refresh = (%d, %+v)", status, refreshed2)
@@ -820,4 +824,397 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 	}
 	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(refreshed2.Access))
 	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+}
+
+func mobileRefreshForm(token, attemptID string) url.Values {
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {auth.ClientIDMobile},
+		"refresh_token": {token},
+	}
+	if attemptID != "" {
+		form.Set("attempt_id", attemptID)
+	}
+	return form
+}
+
+func exchangeMobileOAuthTokens(t *testing.T, ti *testutil.TestInstance, session *http.Cookie, scopes string) oauthTestTokens {
+	t.Helper()
+	code, _ := approveMobileOAuthCode(t, ti, session, mobileOAuthAuthorization(mobileStoreRedirect, scopes))
+	status, tokens := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {auth.ClientIDMobile},
+		"redirect_uri":  {mobileStoreRedirect},
+		"code":          {code},
+		"code_verifier": {oauthVerifier},
+	})
+	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
+		t.Fatalf("exchangeMobileOAuthTokens = (%d, %+v)", status, tokens)
+	}
+	return tokens
+}
+
+func TestMobileOAuthRefreshRetry72HourWindowAndExpiredAccessRecovery(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+		"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+	}))
+	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
+
+	// Start both a mobile family and a desktop family at T0 so we can verify
+	// per-client retry-envelope TTLs during PruneExpiredAuthState.
+	mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+	deskStatus, desk := oauthPost(t, ti, "token", oauthCode(t, ti, session, "workspace:read offline_access"))
+	if deskStatus != http.StatusOK {
+		t.Fatalf("desktop exchange status = %d", deskStatus)
+	}
+
+	const attemptID = "att-mobile-retry-72h-1"
+	status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+	if status != http.StatusOK || rotated.Access == "" || rotated.Refresh == "" || rotated.Refresh == mob.Refresh || rotated.FamilyID != mob.FamilyID || rotated.Expires != 900 {
+		t.Fatalf("initial mobile refresh = (%d, %+v)", status, rotated)
+	}
+	deskRefStatus, deskRotated := oauthPost(t, ti, "token", refreshForm(desk.Refresh))
+	if deskRefStatus != http.StatusOK || deskRotated.Refresh == desk.Refresh {
+		t.Fatalf("initial desktop refresh = (%d, %+v)", deskRefStatus, deskRotated)
+	}
+
+	// Within the 15-minute access lifetime (T0 + 5m), retrying with the same
+	// attempt_id returns the exact identical token pair with decremented expires_in.
+	ti.Clock.Advance(5 * time.Minute)
+	status, samePair := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+	if status != http.StatusOK || samePair.Access != rotated.Access || samePair.Refresh != rotated.Refresh || samePair.FamilyID != mob.FamilyID || samePair.Expires != 600 {
+		t.Fatalf("retry at T0+5m = (%d, %+v), want identical pair with expires_in=600", status, samePair)
+	}
+
+	// Advance to T0 + 1h and run PruneExpiredAuthState / ClearOAuthRetryEnvelopes:
+	// - desktop's 20s retry envelope MUST be cleared
+	// - mobile's 72h retry envelope MUST survive (even though the 15m access token is pruned)
+	ti.Clock.Advance(55 * time.Minute) // now T0 + 1h
+	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
+		t.Fatalf("PruneExpiredAuthState at T0+1h: %v", err)
+	}
+	var deskEnvelopes, mobEnvelopes int
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ? AND retry_envelope IS NOT NULL`, desk.FamilyID).Scan(&deskEnvelopes); err != nil || deskEnvelopes != 0 {
+		t.Fatalf("desktop retry envelopes after T0+1h prune = (%d, %v), want 0", deskEnvelopes, err)
+	}
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ? AND retry_envelope IS NOT NULL`, mob.FamilyID).Scan(&mobEnvelopes); err != nil || mobEnvelopes != 1 {
+		t.Fatalf("mobile retry envelopes after T0+1h prune = (%d, %v), want 1", mobEnvelopes, err)
+	}
+
+	// Concurrent retries at T0 + 1h (after the original 15m access token expired and was pruned)
+	// recover a usable access token while keeping the EXACT same successor refresh token.
+	var recoveredConcurrent [2]oauthTestTokens
+	var wg sync.WaitGroup
+	for i := range recoveredConcurrent {
+		wg.Go(func() {
+			st, tok := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+			if st != http.StatusOK {
+				t.Errorf("concurrent mobile retry at T0+1h status=%d err=%q", st, tok.Error)
+			}
+			recoveredConcurrent[i] = tok
+		})
+	}
+	wg.Wait()
+	if recoveredConcurrent[0].Access == "" || recoveredConcurrent[0].Access == rotated.Access ||
+		recoveredConcurrent[0].Refresh != rotated.Refresh || recoveredConcurrent[0].Expires != 900 ||
+		recoveredConcurrent[0] != recoveredConcurrent[1] {
+		t.Fatalf("concurrent expired-access recovery at T0+1h mismatch: [0]=%+v [1]=%+v (orig=%+v)", recoveredConcurrent[0], recoveredConcurrent[1], rotated)
+	}
+
+	// Advance to T0 + 71h59m and run PruneExpiredAuthState again: envelope still survives,
+	// same attempt_id recovers usable tokens (without weakening rotation), and updates
+	// last_seen_at / last_client_ip / device metadata on the family.
+	ti.Clock.Advance(70*time.Hour + 59*time.Minute) // now T0 + 71h59m
+	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
+		t.Fatalf("PruneExpiredAuthState at T0+71h59m: %v", err)
+	}
+	lateRetryAt := ti.Clock.Now().UTC()
+	lateForm := mobileRefreshForm(mob.Refresh, attemptID)
+	lateForm.Set("app_version", "0.3.0")
+	status, recoveredLate := oauthPostWithHeaders(t, ti, "token", lateForm, map[string]string{
+		"X-Forwarded-For": "203.0.113.77",
+	})
+	if status != http.StatusOK || recoveredLate.Access == "" || recoveredLate.Refresh != rotated.Refresh || recoveredLate.FamilyID != mob.FamilyID || recoveredLate.Expires != 900 {
+		t.Fatalf("mobile retry at T0+71h59m = (%d, %+v), want usable pair with same refresh token", status, recoveredLate)
+	}
+	var lateIdle, lateAbs, lateSeen sql.NullString
+	var lateIP, lateAppVer string
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT idle_expires_at, absolute_expires_at, last_seen_at, last_client_ip, app_version
+		FROM oauth_families WHERE id = ?`, mob.FamilyID,
+	).Scan(&lateIdle, &lateAbs, &lateSeen, &lateIP, &lateAppVer); err != nil {
+		t.Fatalf("read mobile family after late retry: %v", err)
+	}
+	if lateIdle.Valid || lateAbs.Valid || !lateSeen.Valid || lateSeen.String != db.FormatTime(lateRetryAt) || lateIP != "203.0.113.77" || lateAppVer != "0.3.0" {
+		t.Fatalf("mobile family after late retry = (idle=%v, abs=%v, seen=%v, ip=%q, app=%q), want (NULL, NULL, %q, 203.0.113.77, 0.3.0)",
+			lateIdle, lateAbs, lateSeen, lateIP, lateAppVer, db.FormatTime(lateRetryAt))
+	}
+
+	// Advance 2 minutes to T0 + 72h01m (WITHOUT using recoveredLate.Access):
+	// recovery at T0+71h59m must NOT have extended the 72h ceiling from T0.
+	ti.Clock.Advance(2 * time.Minute) // now T0 + 72h01m
+	status, expiredRetry := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+	if status != http.StatusBadRequest || expiredRetry.Error != "invalid_grant" {
+		t.Fatalf("mobile retry at T0+72h01m = (%d, %q), want (400, invalid_grant)", status, expiredRetry.Error)
+	}
+	// Family must be torn down on reuse past 72h: both recovered access token and successor refresh token are dead.
+	resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(recoveredLate.Access))
+	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+	status, deadRefresh := oauthPost(t, ti, "token", mobileRefreshForm(rotated.Refresh, "att-after-teardown"))
+	if status != http.StatusBadRequest || deadRefresh.Error != "invalid_grant" {
+		t.Fatalf("successor refresh after 72h+1m teardown = (%d, %q), want (400, invalid_grant)", status, deadRefresh.Error)
+	}
+
+	// Verify PruneExpiredAuthState clears mobile retry envelopes once past 72h.
+	mob2 := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+	status, rot2 := oauthPost(t, ti, "token", mobileRefreshForm(mob2.Refresh, "att-prune-72h"))
+	if status != http.StatusOK || rot2.Refresh == "" {
+		t.Fatalf("second mobile refresh = (%d, %+v)", status, rot2)
+	}
+	ti.Clock.Advance(72*time.Hour + time.Minute)
+	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
+		t.Fatalf("PruneExpiredAuthState at +72h01m: %v", err)
+	}
+	var mob2Envelopes, mob2Attempts int
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT
+			SUM(CASE WHEN retry_envelope IS NOT NULL THEN 1 ELSE 0 END),
+			SUM(CASE WHEN retry_attempt_id IS NOT NULL THEN 1 ELSE 0 END)
+		FROM oauth_tokens WHERE family_id = ?`, mob2.FamilyID,
+	).Scan(&mob2Envelopes, &mob2Attempts); err != nil || mob2Envelopes != 0 || mob2Attempts != 0 {
+		t.Fatalf("mobile retry metadata after +72h01m prune = (envelopes=%d, attempts=%d, err=%v), want (0, 0)", mob2Envelopes, mob2Attempts, err)
+	}
+}
+
+func TestMobileOAuthRefreshRetryAttemptIDMismatchAndValidation(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t)
+	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
+
+	t.Run("different attempt_id triggers reuse teardown and audit", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-original-1"))
+		if status != http.StatusOK || rotated.Access == "" || rotated.Refresh == "" {
+			t.Fatalf("initial refresh = (%d, %+v)", status, rotated)
+		}
+
+		ti.Clock.Advance(1 * time.Minute)
+		status, rej := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-different-2"))
+		if status != http.StatusBadRequest || rej.Error != "invalid_grant" {
+			t.Fatalf("replay with different attempt_id = (%d, %q), want (400, invalid_grant)", status, rej.Error)
+		}
+
+		resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+		status, dead := oauthPost(t, ti, "token", mobileRefreshForm(rotated.Refresh, "att-next"))
+		if status != http.StatusBadRequest || dead.Error != "invalid_grant" {
+			t.Fatalf("successor refresh after attempt_id mismatch teardown = (%d, %q), want (400, invalid_grant)", status, dead.Error)
+		}
+
+		var auditCount int
+		if err := ti.DB.Reader().QueryRowContext(t.Context(),
+			`SELECT COUNT(*) FROM audit_logs WHERE action = 'auth.oauth_refresh_reused' AND target_id = ?`, mob.FamilyID,
+		).Scan(&auditCount); err != nil || auditCount != 1 {
+			t.Fatalf("reuse audit count = (%d, %v), want 1", auditCount, err)
+		}
+	})
+
+	t.Run("omitted attempt_id on rotated mobile token triggers reuse teardown", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-bound-1"))
+		if status != http.StatusOK {
+			t.Fatalf("initial refresh = (%d, %+v)", status, rotated)
+		}
+
+		ti.Clock.Advance(1 * time.Minute)
+		status, rej := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, ""))
+		if status != http.StatusBadRequest || rej.Error != "invalid_grant" {
+			t.Fatalf("replay with omitted attempt_id = (%d, %q), want (400, invalid_grant)", status, rej.Error)
+		}
+		resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+	})
+
+	t.Run("missing attempt_id on unrotated mobile refresh returns invalid_request without rotating or revoking", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		status, rej := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, ""))
+		if status != http.StatusBadRequest || rej.Error != "invalid_request" {
+			t.Fatalf("missing attempt_id on unrotated mobile refresh = (%d, %q), want (400, invalid_request)", status, rej.Error)
+		}
+
+		// Token was neither rotated nor revoked; retrying with a valid attempt_id succeeds cleanly.
+		status, ok := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-after-missing"))
+		if status != http.StatusOK || ok.Access == "" || ok.Refresh == "" {
+			t.Fatalf("valid refresh after missing attempt_id = (%d, %+v)", status, ok)
+		}
+	})
+
+	t.Run("malformed attempt_id on unrotated refresh returns invalid_request without revoking", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		status, rej := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "bad attempt\n"))
+		if status != http.StatusBadRequest || rej.Error != "invalid_request" {
+			t.Fatalf("malformed attempt_id = (%d, %q), want (400, invalid_request)", status, rej.Error)
+		}
+
+		status, ok := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-clean-1"))
+		if status != http.StatusOK || ok.Access == "" || ok.Refresh == "" {
+			t.Fatalf("valid refresh after malformed attempt_id = (%d, %+v)", status, ok)
+		}
+	})
+}
+
+func TestMobileOAuthRefreshRetryFirstUseInvalidation(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t)
+	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
+
+	t.Run("using new access token at T0+1m invalidates old refresh token so replay at T0+2m triggers reuse teardown", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		const attemptID = "att-first-use-access"
+		status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		if status != http.StatusOK || rotated.Access == "" || rotated.Refresh == "" {
+			t.Fatalf("initial refresh = (%d, %+v)", status, rotated)
+		}
+
+		// Use the successor access token at T0 + 1m.
+		ti.Clock.Advance(1 * time.Minute)
+		resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+		// Verify both the parent retry envelope and the access token's parent link were cleared atomically.
+		var envCount, attemptCount, parentCount int
+		if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+			SELECT
+				SUM(CASE WHEN retry_envelope IS NOT NULL THEN 1 ELSE 0 END),
+				SUM(CASE WHEN retry_attempt_id IS NOT NULL THEN 1 ELSE 0 END),
+				SUM(CASE WHEN kind = 'access' AND parent_refresh_hash IS NOT NULL THEN 1 ELSE 0 END)
+			FROM oauth_tokens WHERE family_id = ?`, mob.FamilyID,
+		).Scan(&envCount, &attemptCount, &parentCount); err != nil || envCount != 0 || attemptCount != 0 || parentCount != 0 {
+			t.Fatalf("post-access-use retry state = (env=%d, attempt=%d, accessParent=%d, err=%v), want (0, 0, 0)", envCount, attemptCount, parentCount, err)
+		}
+
+		// Replay old refresh token at T0 + 2m with the SAME attempt_id -> reuse teardown!
+		ti.Clock.Advance(1 * time.Minute)
+		status, replayed := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		if status != http.StatusBadRequest || replayed.Error != "invalid_grant" {
+			t.Fatalf("replay after successor access use = (%d, %q), want (400, invalid_grant)", status, replayed.Error)
+		}
+		resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+		status, dead := oauthPost(t, ti, "token", mobileRefreshForm(rotated.Refresh, "att-after-reuse"))
+		if status != http.StatusBadRequest || dead.Error != "invalid_grant" {
+			t.Fatalf("successor refresh after reuse teardown = (%d, %q), want (400, invalid_grant)", status, dead.Error)
+		}
+	})
+
+	t.Run("using successor refresh token invalidates parent retry envelope", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		status, gen2 := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-gen-1"))
+		if status != http.StatusOK || gen2.Refresh == "" {
+			t.Fatalf("gen1->gen2 refresh = (%d, %+v)", status, gen2)
+		}
+
+		// Never use gen2.Access; rotate gen2.Refresh directly at T0 + 20m.
+		ti.Clock.Advance(20 * time.Minute)
+		status, gen3 := oauthPost(t, ti, "token", mobileRefreshForm(gen2.Refresh, "att-gen-2"))
+		if status != http.StatusOK || gen3.Access == "" || gen3.Refresh == "" {
+			t.Fatalf("gen2->gen3 refresh = (%d, %+v)", status, gen3)
+		}
+
+		// Replaying gen1 refresh with its original attempt_id now triggers reuse teardown.
+		ti.Clock.Advance(1 * time.Minute)
+		status, replayed := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-gen-1"))
+		if status != http.StatusBadRequest || replayed.Error != "invalid_grant" {
+			t.Fatalf("replay of gen1 after gen2 rotated = (%d, %q), want (400, invalid_grant)", status, replayed.Error)
+		}
+		resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(gen3.Access))
+		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+		status, dead := oauthPost(t, ti, "token", mobileRefreshForm(gen3.Refresh, "att-gen-3"))
+		if status != http.StatusBadRequest || dead.Error != "invalid_grant" {
+			t.Fatalf("gen3 refresh after gen1 reuse teardown = (%d, %q), want (400, invalid_grant)", status, dead.Error)
+		}
+	})
+
+	t.Run("expired access token rejection does not invalidate retry envelope, while recovered access token first use does", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		const attemptID = "att-recover-then-use"
+		status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		if status != http.StatusOK {
+			t.Fatalf("initial refresh = (%d, %+v)", status, rotated)
+		}
+
+		// At T0 + 16m, rotated.Access is expired; presenting it fails with 401 and must NOT invalidate the retry envelope.
+		ti.Clock.Advance(16 * time.Minute)
+		resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+
+		// Advance to T0 + 71h59m, prune expired access tokens, then recover usable pair with the same attempt_id.
+		ti.Clock.Advance(71*time.Hour + 43*time.Minute) // total T0 + 71h59m
+		if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
+			t.Fatalf("PruneExpiredAuthState: %v", err)
+		}
+		status, recovered := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		if status != http.StatusOK || recovered.Access == "" || recovered.Access == rotated.Access || recovered.Refresh != rotated.Refresh || recovered.Expires != 900 {
+			t.Fatalf("recovered pair at T0+71h59m = (%d, %+v)", status, recovered)
+		}
+
+		// Using the recovered access token succeeds AND atomically invalidates the parent retry envelope.
+		ti.Clock.Advance(10 * time.Second)
+		resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(recovered.Access))
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+		// Replaying old refresh token 10s later (still before T0 + 72h!) now triggers reuse teardown.
+		ti.Clock.Advance(10 * time.Second)
+		status, replayed := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		if status != http.StatusBadRequest || replayed.Error != "invalid_grant" {
+			t.Fatalf("replay after recovered access use = (%d, %q), want (400, invalid_grant)", status, replayed.Error)
+		}
+		resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(recovered.Access))
+		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+	})
+
+	t.Run("concurrent first use of successor access token and retry of old refresh token stays atomic", func(t *testing.T) {
+		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
+		const attemptID = "att-concurrent-race"
+		status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		if status != http.StatusOK {
+			t.Fatalf("initial refresh = (%d, %+v)", status, rotated)
+		}
+
+		var (
+			meStatus    int
+			retryStatus int
+			retryTok    oauthTestTokens
+			wg          sync.WaitGroup
+		)
+		wg.Go(func() {
+			resp, _ := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+			meStatus = resp.StatusCode
+		})
+		wg.Go(func() {
+			retryStatus, retryTok = oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+		})
+		wg.Wait()
+
+		// Exactly two linearizable outcomes:
+		// 1) /me ran first (200) -> retry saw cleared envelope and triggered reuse teardown (400 invalid_grant).
+		// 2) retry ran first (200) -> /me ran second (200) and cleared the envelope, so a follow-up replay must tear down.
+		switch {
+		case meStatus == http.StatusOK && retryStatus == http.StatusBadRequest && retryTok.Error == "invalid_grant":
+			// Already torn down; confirm access token is now revoked.
+			resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+			assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+		case meStatus == http.StatusOK && retryStatus == http.StatusOK && retryTok.Refresh == rotated.Refresh:
+			// /me ran after retry and invalidated the envelope; next replay MUST trigger reuse teardown.
+			st, rep := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+			if st != http.StatusBadRequest || rep.Error != "invalid_grant" {
+				t.Fatalf("follow-up replay after concurrent /me = (%d, %q), want (400, invalid_grant)", st, rep.Error)
+			}
+			resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
+			assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+		default:
+			t.Fatalf("unexpected concurrent outcome: meStatus=%d retryStatus=%d retryTok=%+v", meStatus, retryStatus, retryTok)
+		}
+	})
 }

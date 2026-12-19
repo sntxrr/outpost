@@ -23,8 +23,8 @@ DELETE FROM oidc_sessions;
 
 -- name: ClearAllOAuthRetryEnvelopes :exec
 UPDATE oauth_tokens
-SET retry_envelope = NULL
-WHERE retry_envelope IS NOT NULL;
+SET retry_envelope = NULL, retry_attempt_id = NULL
+WHERE retry_envelope IS NOT NULL OR retry_attempt_id IS NOT NULL;
 
 -- name: ListAppPasswordKeyIDs :many
 SELECT DISTINCT key_id FROM app_passwords ORDER BY key_id;

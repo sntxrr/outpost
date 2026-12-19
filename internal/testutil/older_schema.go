@@ -215,6 +215,11 @@ var startupColumns = []startupColumn{
 		tableFrom: "oidc_oauth", columnFrom: "mobile_oauth_families"},
 	{table: "oauth_families", column: "last_client_ip", definition: "TEXT NOT NULL DEFAULT ''",
 		tableFrom: "oidc_oauth", columnFrom: "mobile_oauth_families"},
+	// Mobile refresh retry columns on oauth_tokens read/written during OAuth auth, refresh, and pruning.
+	{table: "oauth_tokens", column: "retry_attempt_id", definition: "TEXT",
+		tableFrom: "oidc_oauth", columnFrom: "mobile_refresh_retry"},
+	{table: "oauth_tokens", column: "parent_refresh_hash", definition: "TEXT",
+		tableFrom: "oidc_oauth", columnFrom: "mobile_refresh_retry"},
 }
 
 // startupTables is the same loan for whole tables. Creating an account gives

@@ -1459,13 +1459,15 @@ type OauthFamily struct {
 }
 
 type OauthToken struct {
-	TokenHash     string         `json:"token_hash"`
-	FamilyID      string         `json:"family_id"`
-	Kind          string         `json:"kind"`
-	Scopes        string         `json:"scopes"`
-	ExpiresAt     string         `json:"expires_at"`
-	RotatedAt     sql.NullString `json:"rotated_at"`
-	RetryEnvelope sql.NullString `json:"retry_envelope"`
+	TokenHash         string         `json:"token_hash"`
+	FamilyID          string         `json:"family_id"`
+	Kind              string         `json:"kind"`
+	Scopes            string         `json:"scopes"`
+	ExpiresAt         string         `json:"expires_at"`
+	RotatedAt         sql.NullString `json:"rotated_at"`
+	RetryEnvelope     sql.NullString `json:"retry_envelope"`
+	RetryAttemptID    sql.NullString `json:"retry_attempt_id"`
+	ParentRefreshHash sql.NullString `json:"parent_refresh_hash"`
 }
 
 type OidcFlow struct {

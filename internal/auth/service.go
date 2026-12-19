@@ -526,7 +526,10 @@ func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
 			return err
 		}
 		total += nUnapprovedDCR + nIdleDCR
-		n, err := q.ClearOAuthRetryEnvelopes(ctx, nullStr(db.FormatTime(now.Add(-refreshGrace))))
+		n, err := q.ClearOAuthRetryEnvelopes(ctx, sqlcgen.ClearOAuthRetryEnvelopesParams{
+			MobileBefore:  db.FormatTime(now.Add(-mobileRefreshGrace)),
+			DefaultBefore: db.FormatTime(now.Add(-refreshGrace)),
+		})
 		if err != nil {
 			return err
 		}

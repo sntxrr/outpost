@@ -44959,6 +44959,8 @@ export interface operations {
             content: {
                 "application/x-www-form-urlencoded": {
                     app_version?: string;
+                    /** @description Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window. */
+                    attempt_id?: string;
                     client_id: string;
                     code?: string;
                     code_verifier?: string;

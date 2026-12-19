@@ -403,3 +403,47 @@ func TestSanitizeOAuthDeviceMetadata(t *testing.T) {
 		}
 	})
 }
+
+func TestValidOAuthAttemptID(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "uuid", raw: "550e8400-e29b-41d4-a716-446655440000", want: true},
+		{name: "prefixed ulid-style", raw: "att_01950000-0000-7000-8000-000000000001", want: true},
+		{name: "colon and dot", raw: "retry:v1.abc_DEF-123", want: true},
+		{name: "max 128 bytes", raw: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", want: true},
+		{name: "empty rejected", raw: "", want: false},
+		{name: "too long 129 bytes", raw: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx", want: false},
+		{name: "whitespace rejected", raw: "attempt 1", want: false},
+		{name: "newline rejected", raw: "attempt\n1", want: false},
+		{name: "control char rejected", raw: "attempt\x001", want: false},
+		{name: "non-ascii rejected", raw: "attempt-é", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := validOAuthAttemptID(tc.raw); got != tc.want {
+				t.Fatalf("validOAuthAttemptID(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryGraceForClient(t *testing.T) {
+	t.Parallel()
+
+	if got := retryGraceForClient(ClientIDMobile); got != 72*time.Hour {
+		t.Fatalf("retryGraceForClient(mobile) = %v, want 72h", got)
+	}
+	if got := retryGraceForClient(ClientIDDesktop); got != 20*time.Second {
+		t.Fatalf("retryGraceForClient(desktop) = %v, want 20s", got)
+	}
+	if got := retryGraceForClient("https://claude.ai/oauth/client-metadata.json"); got != 20*time.Second {
+		t.Fatalf("retryGraceForClient(mcp) = %v, want 20s", got)
+	}
+}

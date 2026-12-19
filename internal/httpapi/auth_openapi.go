@@ -61,12 +61,19 @@ func registerAuthProtocolOperations(api huma.API) {
 			"302": redirect, "400": oauthError, "401": problem, "403": problem, "503": oauthError, "500": oauthError,
 		},
 	})
+	oauthTokenBody := oauthFormSchema([]string{"client_id", "grant_type"},
+		"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource",
+		"attempt_id", "device_name", "device_platform", "app_version")
+	maxAttemptIDLen := 128
+	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties["attempt_id"] = &huma.Schema{
+		Type:        "string",
+		Description: "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window.",
+		MaxLength:   &maxAttemptIDLen,
+	}
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthToken", Method: http.MethodPost, Path: auth.OAuthTokenPath, Tags: []string{"OAuth"},
-		Summary: "Exchange an authorization code or rotate a refresh token",
-		RequestBody: oauthFormSchema([]string{"client_id", "grant_type"},
-			"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource",
-			"device_name", "device_platform", "app_version"),
+		Summary:     "Exchange an authorization code or rotate a refresh token",
+		RequestBody: oauthTokenBody,
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Issued tokens", Content: map[string]*huma.MediaType{"application/json": {Schema: tokenSchema}}},
 			"400": oauthError, "503": oauthError, "500": oauthError,
