@@ -65,4 +65,11 @@
   }
   .date-time-preview-row dt { color: var(--text-secondary); }
   .date-time-preview-row dd { @apply font-medium tabular-nums text-end; color: var(--text-primary); }
+
+  :root[data-surface="phone"] .date-time-preview {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
 }

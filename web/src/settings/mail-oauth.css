@@ -18,4 +18,10 @@
   .mail-oauth-return {
     @apply grid gap-2;
   }
+  :root[data-surface="phone"] .mail-oauth-note {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
 }

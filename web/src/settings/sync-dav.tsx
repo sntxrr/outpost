@@ -25,6 +25,7 @@ import {
   useOAuthReturn,
 } from './sync-accounts';
 import { syncConnectionsKey, syncConnectionStatus } from './sync-queries';
+import { useSettingsNativeSheet } from './native-sheet';
 import '../calendar/calendar.css';
 import './settings.css';
 import './sync-dav.css';
@@ -447,13 +448,23 @@ function DisconnectDialog({ connection, userID, close, disconnected }: {
     staleTime: 0,
     queryFn: async ({ signal }) => requireData(await apiClient.GET(disconnectPath, { params, signal })),
   });
+  const sheet = useSettingsNativeSheet({
+    open: true,
+    dialogRef: dialog,
+    busy: action.pending,
+    onDismiss: () => {
+      if (!action.pending) dialog.current?.close();
+    },
+  });
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     return () => { element?.close(); };
   }, []);
-  return <dialog ref={dialog} className="calendar-event-dialog" aria-labelledby={titleID}
+  return <dialog ref={sheet.ref} className={sheet.sheetClass ? `calendar-event-dialog sync-sheet-dialog ${sheet.sheetClass}` : 'calendar-event-dialog'} aria-labelledby={titleID}
+    onPointerDown={sheet.onPointerDown} onPointerUp={sheet.onPointerUp}
     onCancel={(event) => { if (action.pending) event.preventDefault(); }} onClose={close}>
+    {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
     <h2 id={titleID}>Disconnect {connection.name}?</h2>
     {count.isPending && <p role="status">Counting affected items…</p>}
     {count.isError && <p role="alert">Could not count affected items.</p>}

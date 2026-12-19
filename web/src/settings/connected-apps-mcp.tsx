@@ -33,6 +33,7 @@ import {
   resolveMCPEndpointURL,
   type MCPQuickSetupClientID,
 } from '../mcp/setup-snippets';
+import { useSettingsNativeSheet } from './native-sheet';
 import { userMCPKey } from '../mcp/query-keys';
 import { securityActivityKey } from './activity';
 import './connected-apps.css';
@@ -190,6 +191,14 @@ function MCPNativeDialog({
   const titleID = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mountedRef = useRef(false);
+  const sheet = useSettingsNativeSheet({
+    open: true,
+    dialogRef,
+    busy,
+    onDismiss: () => {
+      if (!busy) close();
+    },
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -225,11 +234,13 @@ function MCPNativeDialog({
 
   return (
     <dialog
-      ref={dialogRef}
-      className="mcp-modal-dialog"
+      ref={sheet.ref}
+      className={sheet.sheetClass ? `mcp-modal-dialog ${sheet.sheetClass}` : 'mcp-modal-dialog'}
       data-size={size === 'wide' ? 'wide' : undefined}
       aria-labelledby={titleID}
       data-testid={testID}
+      onPointerDown={sheet.onPointerDown}
+      onPointerUp={sheet.onPointerUp}
       onCancel={(event) => {
         if (busy) event.preventDefault();
       }}
@@ -245,6 +256,7 @@ function MCPNativeDialog({
         close();
       }}
     >
+      {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
       <div className="mcp-modal-head">
         <h2 id={titleID}>{title}</h2>
         <button

@@ -139,4 +139,33 @@
   .sync-account-details { @apply grid min-w-0 gap-3; overflow-wrap: anywhere; }
   .sync-disconnect { @apply flex max-w-[43rem] justify-end; }
   .sync-disconnect > button { @apply inline-flex items-center gap-1.5; color: var(--status-err); }
+
+  :root[data-surface="phone"] .sync-cards {
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .sync-card {
+    padding-inline: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .sync-card + .sync-card {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  :root[data-surface="phone"] .sync-card-link {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0;
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .sync-card-link::after {
+    border-radius: 0;
+  }
+  :root[data-surface="phone"] .sync-conflict-row > summary {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .sync-disconnect {
+    max-inline-size: none;
+  }
 }

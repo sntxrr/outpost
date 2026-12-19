@@ -76,7 +76,17 @@ function StepUpPrompt({ scope, totp, finish }: { scope: VerificationScope; totp:
   const builtIn = instance?.login_modes?.includes('built_in') ?? true;
 
   return (
-    <Dialog variant="account" title="Verify your identity" testID="step-up-dialog" close={() => finish(false)}>
+    <Dialog
+      variant="account"
+      phoneForm="sheet"
+      title="Verify your identity"
+      testID="step-up-dialog"
+      dirty={action.pending ? true : undefined}
+      close={() => {
+        if (action.pending) return false;
+        finish(false);
+      }}
+    >
       <p>{masterKeyDownload ? 'Verify your identity to download the Master Key.' : 'Confirm your credentials to continue.'}</p>
       {builtIn && <form className="account-form" method="post" action="/api/v1/auth/step-up" aria-label="Verify with password"
         onSubmit={submit((form) => void action.run(async () => {

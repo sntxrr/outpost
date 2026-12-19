@@ -3,6 +3,7 @@ import { Monitor, Moon, Sun } from 'lucide-react';
 import { preferencesQuery } from '../api/queries';
 import { themeNames, type Appearance } from '../appearance/theme';
 import { useAppearanceMutation } from '../appearance/use-appearance-mutation';
+import { useIsPhone } from '../lib/phone';
 import './appearance.css';
 
 const modes = [
@@ -19,6 +20,7 @@ const surfaces = [
 export function AppearanceSettings({ userID }: { userID: string }) {
   useSuspenseQuery(preferencesQuery(userID));
   const { appearance: chosen, pick, error: failed } = useAppearanceMutation(userID);
+  const isPhone = useIsPhone();
 
   return (
     <section id="appearance" className="settings-group appearance-settings" data-testid="appearance-settings" aria-labelledby="appearance-title">
@@ -67,6 +69,11 @@ export function AppearanceSettings({ userID }: { userID: string }) {
             </label>
           ))}
         </div>
+        {isPhone && (
+          <p className="appearance-surface-note" data-testid="appearance-surface-phone-note">
+            Applies to web app viewed on tablet and desktop.
+          </p>
+        )}
       </fieldset>
       {failed && <p role="alert" className="inline-error">{failed}</p>}
     </section>

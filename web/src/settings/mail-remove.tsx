@@ -5,6 +5,7 @@ import { ActionError, useAction } from '../account/controls';
 import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
 import type { MailAccount } from '../mail/api';
+import { useSettingsNativeSheet } from './native-sheet';
 import './mail-remove.css';
 
 /**
@@ -24,6 +25,14 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
   const action = useAction();
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
+  const sheet = useSettingsNativeSheet({
+    open,
+    dialogRef: dialog,
+    busy: action.pending,
+    onDismiss: () => {
+      if (!action.pending) dialog.current?.close();
+    },
+  });
   const pop3 = account.protocol === 'pop3';
   const previewKey = ['mail', userID, 'removal-preview', account.id] as const;
   const preview = useQuery({
@@ -60,11 +69,13 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
         Remove account
       </button>
       <dialog
-        ref={dialog}
-        className="mail-remove-dialog"
+        ref={sheet.ref}
+        className={sheet.sheetClass ? `mail-remove-dialog ${sheet.sheetClass}` : 'mail-remove-dialog'}
         aria-labelledby={headingID}
         aria-describedby={descriptionID}
         data-testid={`mail-remove-${account.id}`}
+        onPointerDown={sheet.onPointerDown}
+        onPointerUp={sheet.onPointerUp}
         onClose={() => {
           setOpen(false);
           client.removeQueries({ queryKey: previewKey, exact: true });
@@ -73,6 +84,7 @@ export function MailRemoveAccount({ userID, account, onRemoved }: {
           if (action.pending) event.preventDefault();
         }}
       >
+        {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" />}
         <h1 id={headingID}>Remove {account.name}?</h1>
         <div id={descriptionID} className="mail-remove-body">
           <p>
