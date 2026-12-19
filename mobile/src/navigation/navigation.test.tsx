@@ -3,6 +3,11 @@ import React, { useMemo } from 'react';
 import { Dimensions, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import {
+  SignedInCompatibilityBanner,
+  resolveSignedInCompatibilityNotice,
+} from '../screens/auth';
+import type { AuthSessionState } from '../core/contracts';
 import { ThemeProvider } from '../theme';
 import { AppShell } from './AppShell';
 import { OUTPOST_APPS, resolveShellRouteFromPathname, type ShellRouteId } from './apps';
@@ -478,4 +483,89 @@ describe('Unified six-App AppShell navigator', () => {
     await fireEvent.press(screen.getByTestId('demo-picker-backdrop'));
     expect(screen.queryByTestId('demo-picker-menu')).toBeNull();
   });
+
+  it.each(['email', 'tasks', 'notes'] as const)(
+    'preserves ShellHeader bottom hairline on %s when SignedInCompatibilityBanner renders in topBanner slot and omits it when compatible or dismissed (L2)',
+    async (route) => {
+      function AttachedStripScreen() {
+        const slot = useMemo<ShellHeaderSlotConfig>(
+          () => ({
+            title: <Text testID={`strip-title-${route}`}>{route}</Text>,
+            hasAttachedStrip: true,
+          }),
+          [],
+        );
+        useShellHeaderSlot(route, slot);
+        return <View testID={`strip-body-${route}`} />;
+      }
+
+      jest.spyOn(Dimensions, 'get').mockReturnValue({
+        width: 390,
+        height: 844,
+        scale: 3,
+        fontScale: 1,
+      });
+
+      const initialMetrics = {
+        frame: { x: 0, y: 0, width: 390, height: 844 },
+        insets: { top: 47, right: 0, bottom: 34, left: 0 },
+      };
+
+      const renderTree = (sessionState: AuthSessionState, dismissed = false) => {
+        const showBanner =
+          !dismissed && resolveSignedInCompatibilityNotice(sessionState) !== null;
+        return (
+          <SafeAreaProvider initialMetrics={initialMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+              <AppShell
+                activeRoute={route}
+                onNavigate={jest.fn()}
+                topBanner={
+                  showBanner ? <SignedInCompatibilityBanner sessionState={sessionState} /> : null
+                }
+              >
+                <AttachedStripScreen />
+              </AppShell>
+            </ThemeProvider>
+          </SafeAreaProvider>
+        );
+      };
+
+      const compatibleState: AuthSessionState = {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_l2',
+        userId: 'usr_1',
+        isAdmin: false,
+        protocolStatus: 'compatible',
+        capabilities: [],
+      };
+      const warnAppState: AuthSessionState = {
+        ...compatibleState,
+        protocolStatus: 'warn_app_update_soon',
+      };
+
+      // Compatible session -> no banner rendered -> unified chrome band omits bottom hairline.
+      const view = await render(renderTree(compatibleState));
+      expect(screen.queryByTestId('shell-top-banner-slot')).toBeNull();
+      expect(
+        StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+      ).toBe(0);
+
+      // Compatibility warning visible -> banner sits below header -> bottom hairline preserved.
+      await view.rerender(renderTree(warnAppState));
+      expect(screen.getByTestId('shell-top-banner-slot')).toBeTruthy();
+      expect(screen.getByTestId('auth-compatibility-banner-app_update_soon')).toBeTruthy();
+      expect(
+        StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+      ).toBe(1);
+
+      // Once dismissed -> banner clears and unified chrome band omits hairline again.
+      await view.rerender(renderTree(warnAppState, true));
+      expect(screen.queryByTestId('shell-top-banner-slot')).toBeNull();
+      expect(
+        StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
+      ).toBe(0);
+    },
+  );
 });

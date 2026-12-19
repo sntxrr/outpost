@@ -1,5 +1,6 @@
 export { AuthGate, type AuthGateProps } from './auth-gate';
 export type {
+  AppTooOldDetails,
   AuthCredentialRecord,
   AuthSessionProvider,
   AuthSessionState,
@@ -23,6 +24,13 @@ export type {
   TerminalWipeReason,
   TerminalWipeStage,
 } from './contracts';
+export {
+  MOBILE_PROTOCOL_HEADER,
+  isAbortError,
+  normalizeInstanceUrl,
+  parseAppTooOld,
+  parseAppTooOldResponse,
+} from './http';
 export {
   MobileRuntimeProvider,
   useMobileRuntime,

@@ -26,6 +26,16 @@ export type ProtocolCompatibilityStatus =
   | 'app_too_old';
 
 /**
+ * Metadata attached when an Instance requires a newer mobile protocol revision
+ * (`app_too_old`, ADR-0037). `minMobileProtocolRevision` comes from HTTP 426 or
+ * `/api/v1/meta`; optional `serverVersion` is sourced from `/api/v1/meta`.
+ */
+export interface AppTooOldDetails {
+  readonly minMobileProtocolRevision?: number;
+  readonly serverVersion?: string;
+}
+
+/**
  * Terminal reasons that end a mobile sign-in and require wiping local device data (ADR-0036).
  * Routine 15-minute access expiry, transient network failures, and `app_too_old` never
  * produce a terminal wipe.
@@ -58,16 +68,14 @@ export type AuthSessionState =
       readonly status: 'signed_out';
       readonly reason: SignedOutReason;
     }
-  | {
+  | ({
       /**
        * Server rejected this app as below min_mobile_protocol_revision BEFORE token
        * validation. Local data is preserved without revoking or wiping (ADR-0037).
        */
       readonly status: 'app_too_old';
       readonly instanceUrl: string;
-      readonly minMobileProtocolRevision?: number;
-      readonly serverVersion?: string;
-    }
+    } & AppTooOldDetails)
   | {
       readonly status: 'signed_in';
       readonly instanceUrl: string;
@@ -95,11 +103,9 @@ export type RefreshTokenResult =
       readonly status: 'transient_error';
       readonly error: unknown;
     }
-  | {
+  | ({
       readonly status: 'app_too_old';
-      readonly minMobileProtocolRevision?: number;
-      readonly serverVersion?: string;
-    }
+    } & AppTooOldDetails)
   | {
       readonly status: 'terminal_rejected';
       readonly reason: TerminalWipeReason;

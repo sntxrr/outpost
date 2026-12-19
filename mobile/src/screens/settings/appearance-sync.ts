@@ -1,4 +1,5 @@
 import {
+  getQuerySeq,
   recordQuerySeq,
   type OutpostApiClient,
   type components,
@@ -9,12 +10,13 @@ import {
   type PaletteId,
   type SurfaceStyle,
 } from '@outpost/design-tokens';
-import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import { hashKey, type QueryClient, type QueryKey } from '@tanstack/react-query';
 
 import type {
   PreFirstPaintAppearanceSnapshot,
   PreFirstPaintAppearanceStore,
 } from '../../auth/wipe';
+import type { SyncChangeItem } from '../../sync/types';
 
 export type ServerPreferences = components['schemas']['Preferences'];
 export type ServerPreferencePatch = components['schemas']['PreferencePatch'];
@@ -70,6 +72,17 @@ export type PatchAppearanceResult =
     };
 
 export const APPEARANCE_PREFERENCES_QUERY_KEY = ['me', 'preferences'] as const;
+const APPEARANCE_PREFERENCES_QUERY_HASH = hashKey(APPEARANCE_PREFERENCES_QUERY_KEY);
+
+const inFlightAppearancePatches = new WeakMap<OutpostApiClient, number>();
+
+/**
+ * Returns true while `patchAppearancePreferences` is actively in flight for `apiClient`,
+ * allowing live SSE/catch-up preference handlers to avoid racing mobile's own PATCH.
+ */
+export function hasInFlightAppearancePatch(apiClient: OutpostApiClient): boolean {
+  return (inFlightAppearancePatches.get(apiClient) ?? 0) > 0;
+}
 
 const VALID_PALETTES = new Set<string>(paletteIds);
 const VALID_MODES = new Set<string>(['system', 'light', 'dark']);
@@ -229,6 +242,7 @@ export async function patchAppearancePreferences(
     });
   };
 
+  inFlightAppearancePatches.set(apiClient, (inFlightAppearancePatches.get(apiClient) ?? 0) + 1);
   try {
     let result = await sendPatch(options.ifMatch);
 
@@ -306,5 +320,159 @@ export async function patchAppearancePreferences(
       status: 'error',
       message: extractProblemMessage(error, 'Could not reach Instance to save appearance.'),
     };
+  } finally {
+    const remaining = (inFlightAppearancePatches.get(apiClient) ?? 1) - 1;
+    if (remaining <= 0) {
+      inFlightAppearancePatches.delete(apiClient);
+    } else {
+      inFlightAppearancePatches.set(apiClient, remaining);
+    }
   }
+}
+
+export interface LiveAppearanceSyncControllerOptions {
+  readonly apiClient: OutpostApiClient;
+  readonly queryClient: QueryClient;
+  readonly getAppearanceCacheStore?: () => PreFirstPaintAppearanceStore | null;
+  readonly onApply: (appearance: SyncedAppearanceState) => void;
+}
+
+export interface LiveAppearanceSyncTriggerOptions {
+  /**
+   * Originating Workspace sync change when triggered by SSE `item.changed` or
+   * delta catch-up. Enables sequence/ETag deduplication so mobile's own PATCH
+   * echoes never trigger re-entrant preference fetches.
+   */
+  readonly syncChange?: SyncChangeItem;
+}
+
+export interface LiveAppearanceSyncController {
+  sync(options?: LiveAppearanceSyncTriggerOptions): Promise<void>;
+}
+
+/**
+ * Coordinates live Appearance synchronization across sign-in, foreground resume,
+ * and live SSE / delta catch-up `['me', 'preferences']` invalidations:
+ * - Protects offline pending local picks (`pendingSync: true`) by flushing them
+ *   with `retryOnConflict: true` rather than clobbering them with a server GET.
+ * - Guards against re-entrant loops when mobile itself just patched preferences
+ *   by skipping `syncChange` echoes whose `seq` or `etag` is already applied or
+ *   while a mobile PATCH is actively in flight.
+ * - Coalesces overlapping triggers so rapid updates never race or loop.
+ */
+export function createLiveAppearanceSyncController(
+  options: LiveAppearanceSyncControllerOptions,
+): LiveAppearanceSyncController {
+  const { apiClient, queryClient, getAppearanceCacheStore, onApply } = options;
+
+  let activePromise: Promise<void> | null = null;
+  let queuedTrigger: { readonly force: boolean; readonly syncChange?: SyncChangeItem } | null = null;
+
+  function isAlreadyObservedChange(change: SyncChangeItem): boolean {
+    const recordedSeq = getQuerySeq(queryClient, APPEARANCE_PREFERENCES_QUERY_HASH);
+    if (recordedSeq !== undefined && Number.isSafeInteger(change.seq) && change.seq >= 0) {
+      if (BigInt(change.seq) <= recordedSeq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function runSinglePass(syncChange?: SyncChangeItem): Promise<void> {
+    if (syncChange) {
+      if (isAlreadyObservedChange(syncChange) || hasInFlightAppearancePatch(apiClient)) {
+        return;
+      }
+    }
+
+    const appearanceStore = getAppearanceCacheStore?.() ?? null;
+    try {
+      const cached = appearanceStore ? await appearanceStore.read().catch(() => null) : null;
+      if (cached?.pendingSync) {
+        const synced = await patchAppearancePreferences(apiClient, {
+          patch: { paletteId: cached.paletteId, mode: cached.mode },
+          ifMatch: cached.etag,
+          queryClient,
+          appearanceCacheStore: appearanceStore,
+          retryOnConflict: true,
+        });
+        if (synced.status === 'ok') {
+          onApply(synced.appearance);
+        }
+        return;
+      }
+
+      if (
+        syncChange &&
+        ((syncChange.etag && cached?.etag && syncChange.etag === cached.etag) ||
+          isAlreadyObservedChange(syncChange))
+      ) {
+        return;
+      }
+
+      const fetched = await fetchAppearancePreferences(apiClient, {
+        queryClient,
+      });
+      if (fetched.status !== 'ok') {
+        return;
+      }
+
+      // Re-check before writing/applying so an offline pick made while the GET
+      // was in flight is never overwritten.
+      const latestCached = appearanceStore ? await appearanceStore.read().catch(() => null) : null;
+      if (latestCached?.pendingSync) {
+        return;
+      }
+
+      if (appearanceStore) {
+        await appearanceStore
+          .write(toPreFirstPaintSnapshot(fetched.appearance))
+          .catch(() => undefined);
+      }
+      onApply(fetched.appearance);
+    } catch {
+      // Ignore offline/transient failure; pre-first-paint cache stays applied.
+    }
+  }
+
+  function sync(trigger?: LiveAppearanceSyncTriggerOptions): Promise<void> {
+    const syncChange = trigger?.syncChange;
+    if (syncChange) {
+      if (isAlreadyObservedChange(syncChange) || hasInFlightAppearancePatch(apiClient)) {
+        return activePromise ?? Promise.resolve();
+      }
+    }
+
+    if (activePromise) {
+      if (!syncChange) {
+        queuedTrigger = { force: true };
+      } else if (!queuedTrigger?.force) {
+        const prevSeq = queuedTrigger?.syncChange?.seq ?? -1;
+        if (syncChange.seq >= prevSeq) {
+          queuedTrigger = { force: false, syncChange };
+        }
+      }
+      return activePromise;
+    }
+
+    const run = (async () => {
+      let nextSyncChange = syncChange;
+      for (;;) {
+        await runSinglePass(nextSyncChange);
+        const pending = queuedTrigger;
+        if (!pending) {
+          break;
+        }
+        queuedTrigger = null;
+        nextSyncChange = pending.force ? undefined : pending.syncChange;
+      }
+    })().finally(() => {
+      activePromise = null;
+    });
+
+    activePromise = run;
+    return run;
+  }
+
+  return { sync };
 }

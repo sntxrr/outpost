@@ -10,6 +10,7 @@
     "./schema": "./src/schema.d.ts",
     "./client": "./src/client.ts",
     "./result": "./src/result.ts",
+    "./devices": "./src/devices.ts",
     "./idempotency": "./src/idempotency.ts",
     "./query-seq": "./src/query-seq.ts"
   },

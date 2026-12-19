@@ -1,3 +1,5 @@
+import type { AppTooOldDetails } from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER, parseAppTooOld } from '../core/http';
 import { createCapabilityGate, normalizeCapabilities, type CapabilityGate } from './capabilities';
 import {
   DEFAULT_APP_PROTOCOL_POLICY,
@@ -88,15 +90,13 @@ export type InstanceDiscoveryResult =
       readonly serverVersion: string;
       readonly message: string;
     }
-  | {
+  | ({
       readonly status: 'app_too_old';
       readonly instanceUrl: string;
       readonly meta?: DiscoveredInstanceMeta;
       readonly compatibility?: ProtocolCompatibilityResult;
-      readonly minMobileProtocolRevision?: number;
-      readonly serverVersion?: string;
       readonly message: string;
-    }
+    } & AppTooOldDetails)
   | {
       readonly status: 'ready';
       readonly instanceUrl: string;
@@ -511,7 +511,7 @@ export async function discoverInstance(
       method: 'GET',
       headers: {
         Accept: 'application/json',
-        'X-Outpost-Mobile-Protocol': String(policy.protocolRevision),
+        [MOBILE_PROTOCOL_HEADER]: String(policy.protocolRevision),
       },
       signal: controller.signal,
     });
@@ -549,17 +549,10 @@ export async function discoverInstance(
         : undefined;
 
   if (response.status === 426 || errorCode === 'app_too_old') {
-    const minRev =
-      typeof parsed?.min_mobile_protocol_revision === 'number'
-        ? parsed.min_mobile_protocol_revision
-        : undefined;
-    const serverVersion =
-      typeof parsed?.server_version === 'string' ? parsed.server_version : undefined;
     return {
       status: 'app_too_old',
       instanceUrl: normalizedUrl,
-      ...(minRev !== undefined ? { minMobileProtocolRevision: minRev } : {}),
-      ...(serverVersion ? { serverVersion } : {}),
+      ...parseAppTooOld(parsed),
       message:
         'This version of the Outpost app is too old for this Instance. Update Outpost from the App Store or Google Play to continue.',
     };

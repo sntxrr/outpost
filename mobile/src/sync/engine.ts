@@ -7,6 +7,7 @@ import type {
   TerminalWipeEvent,
   TerminalWipeReason,
 } from '../core/contracts';
+import { normalizeInstanceUrl } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import { runDeltaCatchUp } from './catch-up';
 import {
@@ -77,10 +78,6 @@ export interface MobileSyncEngine {
   triggerSyncNow(): void;
   getSnapshot(): SyncEngineSnapshot;
   subscribe(listener: SyncEngineListener): () => void;
-}
-
-function normalizeInstanceUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
 }
 
 function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {

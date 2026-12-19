@@ -2,10 +2,12 @@ import { IDEMPOTENCY_KEY_HEADER, newIdempotencyKey } from '@outpost/api-client';
 
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import type {
+  AppTooOldDetails,
   InstanceReachabilityStatus,
   TerminalWipeEvent,
   TerminalWipeReason,
 } from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER, isAbortError, normalizeInstanceUrl } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import type { DurableStore, PendingChangeRecord } from '../storage/durable-db';
 import { CacheProjectionError, writeDurableThenCache } from '../storage/storage';
@@ -14,9 +16,7 @@ import {
   type InstanceReachabilityTracker,
 } from '../sync/reachability';
 import {
-  MOBILE_PROTOCOL_HEADER,
   createSystemSyncClock,
-  type AppTooOldDetails,
   type SyncTimerHandle,
 } from '../sync/types';
 import type {
@@ -132,10 +132,6 @@ interface InFlightWorker {
   readonly promise: Promise<void>;
 }
 
-function normalizeInstanceUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
-}
-
 function formatError(error: unknown): string {
   if (error instanceof Error && error.message) {
     return error.message;
@@ -144,13 +140,6 @@ function formatError(error: unknown): string {
     return error;
   }
   return 'Network request failed';
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === 'AbortError' || /abort/i.test(error.message))
-  );
 }
 
 function computeCountsAndNextRetry(

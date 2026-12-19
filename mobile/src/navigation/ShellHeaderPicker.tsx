@@ -12,7 +12,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '../layout';
-import { useTheme } from '../theme';
+import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 
 export interface ShellHeaderPickerOption<T extends string = string> {
   readonly id: T;
@@ -274,8 +274,8 @@ export function ShellHeaderPicker<T extends string = string>({
 
 const styles = StyleSheet.create({
   trigger: {
-    minHeight: 44,
-    minWidth: 44,
+    minHeight: designChromeMetrics.touchTargetMin,
+    minWidth: designChromeMetrics.touchTargetMin,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
@@ -307,7 +307,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
   },
   optionRow: {
-    minHeight: 44,
+    minHeight: designChromeMetrics.touchTargetMin,
     paddingHorizontal: 14,
     flexDirection: 'row',
     alignItems: 'center',

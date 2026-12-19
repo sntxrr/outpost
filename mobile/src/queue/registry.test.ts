@@ -147,7 +147,6 @@ describe('classifyHttpReplayResponse', () => {
         code: 'app_too_old',
         detail: 'Please update Outpost',
         min_mobile_protocol_revision: 3,
-        server_version: '1.5.0',
       }),
       { status: 426, headers: { 'Content-Type': 'application/problem+json' } },
     );
@@ -155,7 +154,6 @@ describe('classifyHttpReplayResponse', () => {
       kind: 'app_too_old',
       statusCode: 426,
       minMobileProtocolRevision: 3,
-      serverVersion: '1.5.0',
     });
   });
 

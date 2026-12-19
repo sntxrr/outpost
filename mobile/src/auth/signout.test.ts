@@ -192,7 +192,6 @@ describe('AuthSignOutController wipe trigger routing', () => {
         JSON.stringify({
           error: 'app_too_old',
           min_mobile_protocol_revision: 4,
-          server_version: '2.0.0',
         }),
         { status: 426, headers: { 'Content-Type': 'application/json' } },
       );

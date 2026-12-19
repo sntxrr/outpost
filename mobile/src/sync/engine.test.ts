@@ -727,7 +727,6 @@ describe('MobileSyncEngine', () => {
         JSON.stringify({
           code: 'app_too_old',
           min_mobile_protocol_revision: 4,
-          server_version: '2.4.0',
         }),
         { status: 426, headers: { 'Content-Type': 'application/problem+json' } },
       );
@@ -750,7 +749,6 @@ describe('MobileSyncEngine', () => {
       await waitForSnapshot(engine, (s) => s.sseState === 'blocked_app_too_old');
       expect(onAppTooOld).toHaveBeenCalledWith({
         minMobileProtocolRevision: 4,
-        serverVersion: '2.4.0',
       });
       expect(onTerminalAuthRejection).not.toHaveBeenCalled();
       expect(pendingDelays()).toEqual([]);

@@ -1,6 +1,7 @@
 export {
   CompatibilityBanner,
   SignedInCompatibilityBanner,
+  resolveSignedInCompatibilityNotice,
   type CompatibilityBannerProps,
   type SignedInCompatibilityBannerProps,
 } from './CompatibilityBanner';

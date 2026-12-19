@@ -4,7 +4,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { ResponsiveLayout } from '../layout';
-import { useTheme } from '../theme';
+import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import { getShellRouteDefinition, type ShellRouteId } from './apps';
 import { OutpostMark } from './OutpostMark';
 import type { ShellHeaderSlotConfig } from './ShellHeaderSlot';
@@ -17,7 +17,9 @@ export interface ShellHeaderProps {
   readonly onToggleWorkbench: () => void;
   /** Optional screen-owned title, right-side actions, and attached-strip flag. */
   readonly slot?: ShellHeaderSlotConfig | null;
-  /** When true, an offline banner sits directly below ShellHeader so the bottom hairline stays visible. */
+  /** When true, a top chrome banner (offline indicator or compatibility warning) sits directly below ShellHeader so the bottom hairline stays visible. */
+  readonly hasTopBanner?: boolean;
+  /** Back-compat alias for `hasTopBanner`. */
   readonly hasOfflineIndicator?: boolean;
 }
 
@@ -33,6 +35,7 @@ export function ShellHeader({
   onSelectSettings,
   onToggleWorkbench,
   slot = null,
+  hasTopBanner = false,
   hasOfflineIndicator = false,
 }: ShellHeaderProps) {
   const insets = useSafeAreaInsets();
@@ -46,7 +49,7 @@ export function ShellHeader({
     : chromeMetrics.headerHeight;
   const settingsActive = activeRoute === 'settings';
   const WorkbenchIcon = workbenchOpen ? PanelRightClose : PanelRight;
-  const omitBottomBorder = Boolean(slot?.hasAttachedStrip && !hasOfflineIndicator);
+  const omitBottomBorder = Boolean(slot?.hasAttachedStrip && !hasTopBanner && !hasOfflineIndicator);
 
   return (
     <View
@@ -202,8 +205,8 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   actionButton: {
-    minHeight: 44,
-    minWidth: 44,
+    minHeight: designChromeMetrics.touchTargetMin,
+    minWidth: designChromeMetrics.touchTargetMin,
     alignItems: 'center',
     justifyContent: 'center',
     flexDirection: 'row',
@@ -218,7 +221,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   iconOnlyButton: {
-    width: 44,
-    height: 44,
+    width: designChromeMetrics.touchTargetMin,
+    height: designChromeMetrics.touchTargetMin,
   },
 });

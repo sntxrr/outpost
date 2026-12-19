@@ -1,8 +1,10 @@
 import type {
+  AppTooOldDetails,
   AuthSessionProvider,
   InstanceReachabilityState,
   RefreshTokenResult,
 } from '../core/contracts';
+import { MOBILE_PROTOCOL_HEADER } from '../core/http';
 import type { RefreshSessionOptions } from '../auth/store';
 
 export type SyncTimerHandle = ReturnType<typeof setTimeout>;
@@ -62,10 +64,7 @@ export type SyncSseState =
   | 'revoked'
   | 'stopped';
 
-export interface AppTooOldDetails {
-  readonly minMobileProtocolRevision?: number;
-  readonly serverVersion?: string;
-}
+export type { AppTooOldDetails };
 
 /**
  * Read-only snapshot exposed by `MobileSyncEngine` for UI observers and
@@ -82,4 +81,4 @@ export interface SyncEngineSnapshot {
 
 export type SyncEngineListener = (snapshot: SyncEngineSnapshot) => void;
 
-export const MOBILE_PROTOCOL_HEADER = 'X-Outpost-Mobile-Protocol';
+export { MOBILE_PROTOCOL_HEADER };

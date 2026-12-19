@@ -84,17 +84,12 @@ export function ShellHeaderSlotProvider({
     [],
   );
 
-  const clearSlot = useCallback((route: ShellRouteId, ownerId: string) => {
-    setSlotsByRoute((prev) => {
-      const current = prev[route];
-      if (!current || current.ownerId !== ownerId) {
-        return prev;
-      }
-      const next = { ...prev };
-      delete next[route];
-      return next;
-    });
-  }, []);
+  const clearSlot = useCallback(
+    (route: ShellRouteId, ownerId: string) => {
+      setSlot(route, ownerId, null);
+    },
+    [setSlot],
+  );
 
   const setterValue = useMemo<ShellHeaderSlotSetterValue>(
     () => ({ setSlot, clearSlot }),

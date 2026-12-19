@@ -223,8 +223,8 @@ export function AppTooOldScreen({
             Your local data stays safe
           </Text>
           <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-            Your sign-in and any unsent changes remain untouched on this device. Once you update
-            Outpost, everything will pick up right where you left off.
+            Your sign-in and any changes waiting to send remain untouched on this device. Once you
+            update Outpost, everything will pick up right where you left off.
           </Text>
         </View>
 

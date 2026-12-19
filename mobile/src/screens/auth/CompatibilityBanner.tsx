@@ -169,6 +169,36 @@ export interface SignedInCompatibilityBannerProps {
 }
 
 /**
+ * Resolves the active signed-in compatibility notice (if any) from `AuthSessionState`.
+ * Shared by `SignedInCompatibilityBanner` and `TabsLayout` so `AppShell` only mounts
+ * its top banner slot when a warning banner will actually render.
+ */
+export function resolveSignedInCompatibilityNotice(
+  sessionState: AuthSessionState | null | undefined,
+  minRequiredServerVersion = DEFAULT_MIN_REQUIRED_SERVER_VERSION,
+): CompatibilityNotice | null {
+  if (!sessionState || sessionState.status !== 'signed_in') {
+    return null;
+  }
+
+  const compatibility: ProtocolCompatibilityResult = {
+    status: sessionState.protocolStatus,
+    blocked: false,
+    preservesLocalData: false,
+    shouldWarnAppUpdateSoon: sessionState.protocolStatus === 'warn_app_update_soon',
+    shouldWarnServerUpdateSoon: sessionState.protocolStatus === 'warn_server_update_soon',
+    minRequiredServerVersion,
+    minMobileProtocolRevision: 0,
+  };
+
+  return resolveCompatibilityNotice({
+    compatibility,
+    isSignedIn: true,
+    isAdmin: sessionState.isAdmin,
+  });
+}
+
+/**
  * Signed-in shell banner adapter for `#1047`: reads the signed-in `AuthSessionState`
  * (`protocolStatus` and post-sign-in `isAdmin`) and renders the User "Update Outpost soon"
  * banner or Admin-only "Instance needs updating soon" notice.
@@ -182,26 +212,15 @@ export function SignedInCompatibilityBanner({
 }: SignedInCompatibilityBannerProps) {
   const runtime = useOptionalCoreRuntime();
   const state = sessionState ?? runtime?.authSession.state;
+  const notice = resolveSignedInCompatibilityNotice(state, minRequiredServerVersion);
 
-  if (!state || state.status !== 'signed_in') {
+  if (!notice) {
     return null;
   }
 
-  const compatibility: ProtocolCompatibilityResult = {
-    status: state.protocolStatus,
-    blocked: false,
-    preservesLocalData: false,
-    shouldWarnAppUpdateSoon: state.protocolStatus === 'warn_app_update_soon',
-    shouldWarnServerUpdateSoon: state.protocolStatus === 'warn_server_update_soon',
-    minRequiredServerVersion,
-    minMobileProtocolRevision: 0,
-  };
-
   return (
     <CompatibilityBanner
-      compatibility={compatibility}
-      isSignedIn
-      isAdmin={state.isAdmin}
+      notice={notice}
       onDismiss={onDismiss}
       onAction={onAction}
       actionLabel={actionLabel}

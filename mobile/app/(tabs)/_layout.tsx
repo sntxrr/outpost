@@ -9,7 +9,10 @@ import {
   resolveShellRouteFromPathname,
   type ShellRouteId,
 } from '../../src/navigation';
-import { SignedInCompatibilityBanner } from '../../src/screens/auth';
+import {
+  SignedInCompatibilityBanner,
+  resolveSignedInCompatibilityNotice,
+} from '../../src/screens/auth';
 import { useTheme } from '../../src/theme';
 
 const renderEmptyTabBar = () => null;
@@ -28,6 +31,8 @@ export default function TabsLayout() {
       ? `${authState.instanceUrl}|${authState.familyId}|${authState.protocolStatus}`
       : 'none';
   const bannerDismissed = dismissedBannerKey === sessionBannerKey;
+  const showCompatibilityBanner =
+    !bannerDismissed && resolveSignedInCompatibilityNotice(authState) !== null;
 
   const activeRoute = resolveShellRouteFromPathname(pathname);
 
@@ -40,10 +45,15 @@ export default function TabsLayout() {
   );
 
   return (
-    <AppShell activeRoute={activeRoute} onNavigate={handleNavigate}>
-      {!bannerDismissed ? (
-        <SignedInCompatibilityBanner onDismiss={() => setDismissedBannerKey(sessionBannerKey)} />
-      ) : null}
+    <AppShell
+      activeRoute={activeRoute}
+      onNavigate={handleNavigate}
+      topBanner={
+        showCompatibilityBanner ? (
+          <SignedInCompatibilityBanner onDismiss={() => setDismissedBannerKey(sessionBannerKey)} />
+        ) : null
+      }
+    >
       <Tabs
         tabBar={renderEmptyTabBar}
         screenOptions={{

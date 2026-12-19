@@ -40,8 +40,10 @@ uncommitted and untracked files) against its merge base with <base-ref>
      always includes ./internal/db/... when internal/db/migrations/ changed)
   5. go test ./internal/app cross-cutting contract tests (if ./internal/app affected)
   6. make ci-mobile-checks (if mobile/*, packages/*, or shared appearance palettes changed)
-  7. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
-  8. scripts/check-new-tests --fast --no-build <base-ref>
+  7. npm --prefix mobile run test:integration (if mobile/*, packages/api-client/*, or
+     server auth/sync/httpapi packages changed and mobile/node_modules is present)
+  8. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
+  9. scripts/check-new-tests --fast --no-build <base-ref>
 
 Options:
   --list      Print the planned steps and targets, then exit without running.
@@ -286,6 +288,7 @@ unknown_web_areas=()
 unknown_packages=()
 has_web_cross_pillar=0
 mobile_selected=0
+mobile_integration_selected=0
 
 add_e2e_patterns() {
     local had_nullglob=0 pat match
@@ -323,6 +326,10 @@ while IFS= read -r file; do
     case "$file" in
         mobile/*)
             mobile_selected=1
+            mobile_integration_selected=1
+            ;;
+        internal/auth/* | internal/authctx/* | internal/sync/* | internal/sse/* | internal/httpapi/* | internal/httpx/*)
+            mobile_integration_selected=1
             ;;
         packages/*)
             pkg_rest=${file#packages/}
@@ -332,6 +339,7 @@ while IFS= read -r file; do
                 case "$pkg_name" in
                     api-client)
                         mobile_selected=1
+                        mobile_integration_selected=1
                         if [[ $pkg_subpath == "package.json" || $pkg_subpath == "package-lock.json" ]]; then
                             e2e_all=1
                         else
@@ -504,6 +512,15 @@ if ((mobile_selected)); then
 else
     printf '  [mobile]     (skip: mobile not affected)\n'
 fi
+if ((mobile_integration_selected)); then
+    if [[ -d mobile/node_modules ]]; then
+        printf '  [mobile-int] npm --prefix mobile run test:integration\n'
+    else
+        printf '  [mobile-int] (skip: mobile/node_modules not installed)\n'
+    fi
+else
+    printf '  [mobile-int] (skip: mobile integration not affected)\n'
+fi
 if ((e2e_all)); then
     printf '  [e2e]        npm --prefix web run test:e2e (all specs)\n'
 elif ((${#e2e_specs[@]} > 0)); then
@@ -596,10 +613,41 @@ fi
 # running E2E / check-new-tests so Chromium scenarios never test a missing or
 # stale binary.
 e2e_binary_ready=1
+e2e_built_binary=0
 if ((!contract_ok)) && ((e2e_all || ${#e2e_specs[@]} > 0 || has_changed_e2e_files)); then
     printf '\n=== [e2e-build] make build-binary (ci-contract-checks failed; building binary for E2E)\n'
-    if ! make build-binary; then
+    if make build-binary; then
+        e2e_built_binary=1
+    else
         e2e_binary_ready=0
+    fi
+fi
+
+if ((mobile_integration_selected)) && [[ -d mobile/node_modules ]]; then
+    printf '\n=== [mobile-int] npm --prefix mobile run test:integration\n'
+    mobile_int_bin=""
+    mobile_int_tmp_bin=""
+    if ((contract_ok || e2e_built_binary)) && [[ -x "$repo_root/outpost" ]]; then
+        mobile_int_bin="$repo_root/outpost"
+    else
+        mobile_int_tmp_bin=$(mktemp "${TMPDIR:-/tmp}/pre-pr-outpost.XXXXXX")
+        printf 'pre-pr: building Outpost binary once for mobile integration tests (%s)\n' "$mobile_int_tmp_bin"
+        if go build -o "$mobile_int_tmp_bin" ./cmd/outpost; then
+            mobile_int_bin="$mobile_int_tmp_bin"
+        fi
+    fi
+
+    if [[ -z $mobile_int_bin ]]; then
+        printf 'pre-pr: skipping mobile integration tests because go build ./cmd/outpost failed\n' >&2
+        record_fail "mobile-integration  (go build ./cmd/outpost failed)"
+    elif OUTPOST_BIN="$mobile_int_bin" npm --prefix mobile run test:integration; then
+        record_pass "mobile-integration"
+    else
+        record_fail "mobile-integration"
+    fi
+
+    if [[ -n $mobile_int_tmp_bin ]]; then
+        rm -f -- "$mobile_int_tmp_bin"
     fi
 fi
 

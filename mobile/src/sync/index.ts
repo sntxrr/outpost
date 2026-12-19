@@ -15,9 +15,13 @@ export {
   type SyncBackoffConfig,
 } from './engine';
 export {
+  createPreferencesInvalidationRegistry,
+  defaultQueryKeysForChange,
   invalidateAllSyncQueries,
+  invalidateDefaultQueriesForChange,
   invalidateQueriesForChanges,
   invalidateQueriesForOperationalEvent,
+  isPreferencesSyncChange,
   type SyncPillarInvalidationRegistry,
   type SyncPillarInvalidator,
 } from './invalidation';
