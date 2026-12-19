@@ -168,17 +168,11 @@
     overflow-wrap: anywhere;
   }
 
-  /* Seven single-metric charts sit in a two-column grid, one column on a narrow screen. */
+  /* Seven single-metric charts sit in a two-column grid, one column on phone. */
   .admin-system-charts {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.875rem;
-  }
-
-  @media (width < 768px) {
-    .admin-system-charts {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 
   .admin-system-chart-card {
@@ -252,14 +246,12 @@
     background: var(--bg-hover);
   }
 
-  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
-    :root[data-surface="hybrid"] .admin-system-chart-svg {
-      background: var(--bg-canvas);
-    }
+  :root[data-surface="hybrid"] .admin-system-chart-svg {
+    background: var(--bg-canvas);
+  }
 
-    :root[data-surface="flat"] .admin-system-chart-svg {
-      border-radius: 0.1875rem;
-    }
+  :root[data-surface="flat"] .admin-system-chart-svg {
+    border-radius: 0.1875rem;
   }
 
   .admin-system-users-link:focus-visible {
@@ -278,5 +270,99 @@
   .admin-system-users-link > svg {
     flex: none;
     color: var(--text-secondary);
+  }
+
+  /* Phone look (#1002): flatten Overview panels, health sections, metric rows,
+     charts, and user storage link into full-width hairline-split rows. */
+  :root[data-surface="phone"] .admin-system {
+    max-inline-size: none;
+    gap: 1.25rem;
+  }
+
+  :root[data-surface="phone"] .admin-system-refresh {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] :is(.admin-system-alert, .admin-system-notice, .admin-system-error) {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-system-cards {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-system-card {
+    padding: 0.875rem 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-system-card + .admin-system-card {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-system-metrics {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .admin-system-metrics > div {
+    min-block-size: var(--phone-row-min-height);
+    align-items: center;
+    padding-block: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .admin-system-metrics dt {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+
+  :root[data-surface="phone"] .admin-system-metrics dd {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .admin-system-status-list {
+    gap: 0;
+  }
+
+  :root[data-surface="phone"] .admin-system-status-row {
+    min-block-size: var(--phone-row-min-height);
+    align-items: center;
+    padding-block: 0.5rem;
+  }
+
+  :root[data-surface="phone"] .admin-system-charts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    border-block: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-system-chart-card {
+    padding: 0.875rem 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .admin-system-chart-card + .admin-system-chart-card {
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="phone"] .admin-system-users-link {
+    min-block-size: var(--phone-row-min-height);
+    padding: 0.75rem 0;
+    border: 0;
+    border-block: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
   }
 }

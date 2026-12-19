@@ -133,4 +133,29 @@
   .admin-smtp-test-error {
     @apply grid gap-1;
   }
+
+  /* Phone look (#1002): flat fieldsets, disclosures, and full-width notices. */
+  :root[data-surface="phone"] :is(.admin-smtp-signin, .admin-smtp-fieldset, .admin-smtp-advanced) {
+    padding-inline: 0;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  :root[data-surface="phone"] .admin-smtp-advanced > summary {
+    display: flex;
+    align-items: center;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] :is(.admin-smtp-warning, .admin-smtp-test-result) {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-smtp-test-action {
+    min-block-size: var(--phone-row-min-height);
+  }
 }

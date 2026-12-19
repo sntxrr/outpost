@@ -136,18 +136,39 @@
     flex-shrink: 0;
   }
 
-  @media (width < 768px) {
-    .admin-logs-panel {
-      @apply gap-3;
-    }
+  /* Phone look (#1002): full-width flat logs console with edge-to-edge viewport. */
+  :root[data-surface="phone"] .admin-logs {
+    max-inline-size: none;
+  }
 
-    .admin-logs-actions {
-      margin-inline-start: 0;
-    }
+  :root[data-surface="phone"] .admin-logs-panel {
+    @apply gap-3;
+  }
 
-    .admin-logs-controls .account-field {
-      flex: 1 1 8.5rem;
-      max-inline-size: none;
-    }
+  :root[data-surface="phone"] .admin-logs-actions {
+    margin-inline-start: 0;
+  }
+
+  :root[data-surface="phone"] .admin-logs-actions .secondary-button {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .admin-logs-controls .account-field {
+    flex: 1 1 8.5rem;
+    max-inline-size: none;
+  }
+
+  :root[data-surface="phone"] .admin-logs-viewport {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-logs-error {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
   }
 }

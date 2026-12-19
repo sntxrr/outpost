@@ -172,5 +172,31 @@
       color: var(--text-secondary);
       @apply text-xs font-medium;
     }
+
+    :root[data-surface="phone"] .admin-backups-table tbody tr {
+      padding-inline: 0;
+    }
+  }
+
+  /* Phone look (#1002): flat backup panels, edge-to-edge callouts, and 44px touch targets. */
+  :root[data-surface="phone"] .admin-backups {
+    max-inline-size: none;
+    gap: 1.25rem;
+  }
+
+  :root[data-surface="phone"] .admin-backups-header .primary-button {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] :is(.admin-backups-alert, .admin-backups-note) {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .admin-backups .profile-details > div {
+    min-block-size: var(--phone-row-min-height);
+    align-items: center;
   }
 }

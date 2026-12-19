@@ -6,6 +6,7 @@ import { useStepUp } from '../account/step-up';
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import { showToast } from '../components/ui/toast';
+import { useSettingsNativeSheet } from '../settings/native-sheet';
 import { MCPPermissionMatrix } from '../mcp/permission-matrix';
 import {
   cloneMCPPermissions,
@@ -182,6 +183,11 @@ function MCPModalDialog({
   const titleID = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mountedRef = useRef(false);
+  const sheet = useSettingsNativeSheet({
+    open: true,
+    dialogRef,
+    onDismiss: close,
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -205,16 +211,19 @@ function MCPModalDialog({
 
   return (
     <dialog
-      ref={dialogRef}
-      className="admin-ai-dialog"
+      ref={sheet.ref}
+      className={sheet.sheetClass ? `admin-ai-dialog ${sheet.sheetClass}` : 'admin-ai-dialog'}
       aria-labelledby={titleID}
       data-testid={testID}
+      onPointerDown={sheet.onPointerDown}
+      onPointerUp={sheet.onPointerUp}
       onClose={(event) => {
         event.currentTarget.returnValue = '';
         if (!mountedRef.current || event.currentTarget.open) return;
         close();
       }}
     >
+      {sheet.isPhone && <div className={sheet.handleClass} aria-hidden="true" data-testid={`${testID}-handle`} />}
       <div className="admin-ai-dialog-head">
         <h2 id={titleID}>{title}</h2>
         <button type="button" className="icon-button" aria-label="Close dialog" onClick={close}>
