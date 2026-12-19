@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SQLITE_SIDECAR_SUFFIXES,
+  type BinaryFileStore,
   type SqliteBindValue,
   type SqliteDatabase,
   type SqliteDatabaseDriver,
@@ -311,6 +312,56 @@ export function createNodeTextFileStore(): TextFileStore {
 
     async deleteFile(filePath: string): Promise<void> {
       await rm(toNodePath(filePath), { force: true });
+    },
+  };
+}
+
+/**
+ * Atomic Node.js binary file store (temp file + rename) for durable attachment
+ * and inline-image staging in Jest and Node integration tests.
+ */
+export function createNodeBinaryFileStore(): BinaryFileStore {
+  return {
+    async readBytes(filePath: string): Promise<Uint8Array | null> {
+      try {
+        const buffer = await readFile(toNodePath(filePath));
+        return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return null;
+        }
+        throw error;
+      }
+    },
+
+    async writeBytes(filePath: string, bytes: Uint8Array): Promise<void> {
+      const fsPath = toNodePath(filePath);
+      const dir = path.dirname(fsPath);
+      await mkdir(dir, { recursive: true });
+      const tempPath = `${fsPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tempPath, bytes);
+        await rename(tempPath, fsPath);
+      } catch (error) {
+        await rm(tempPath, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    },
+
+    async deleteFile(filePath: string): Promise<void> {
+      await rm(toNodePath(filePath), { force: true });
+    },
+
+    async exists(filePath: string): Promise<boolean> {
+      try {
+        const info = await lstat(toNodePath(filePath));
+        return info.isFile();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return false;
+        }
+        throw error;
+      }
     },
   };
 }

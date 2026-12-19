@@ -33,6 +33,22 @@ export {
   type DurableMigration,
 } from './durable-migrations';
 export {
+  ALLOWED_INLINE_IMAGE_CONTENT_TYPES,
+  DurableStagingPathError,
+  MAIL_STAGED_INLINE_PLACEHOLDER_PREFIX,
+  UnsupportedInlineImageTypeError,
+  buildStagedInlinePlaceholder,
+  createDurableMailStagingStore,
+  type CreateDurableMailStagingStoreOptions,
+  type DurableMailStagingStore,
+  type PendingMailDraftLink,
+  type StageMailAttachmentInput,
+  type StagedAttachmentStatus,
+  type StagedMailAttachmentRecord,
+  type UpsertPendingMailDraftLinkInput,
+} from './durable-staging';
+export {
+  createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
   createExpoTextFileStore,
@@ -79,6 +95,7 @@ export {
 } from './storage';
 export {
   SQLITE_SIDECAR_SUFFIXES,
+  type BinaryFileStore,
   type SqliteBindValue,
   type SqliteDatabase,
   type SqliteDatabaseDriver,
