@@ -91,6 +91,7 @@ type Options struct {
 	S3HTTPClient     *http.Client
 	Argon2Params     *Argon2Params
 	LoginRateLimit   auth.RateLimitConfig
+	OAuthPushRelay   auth.OAuthPushRelayHook
 	ShareRateLimit   shares.RateLimitConfig
 	SkipEnvBootstrap bool
 	Authenticator    authctx.Authenticator

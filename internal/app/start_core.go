@@ -115,6 +115,7 @@ func (i *Instance) startCoreServices(
 		OnMCPToolsChanged:      func(credID string) { i.MCP().NotifyCredentialToolsChanged(credID) },
 		OnMCPCredentialRevoked: func(credID string) { i.MCP().DisconnectCredential(credID) },
 		OnMCPWorkspaceDisabled: func(workspaceID string) { i.MCP().DisconnectWorkspace(workspaceID) },
+		OAuthPushRelay:         i.opts.OAuthPushRelay,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("app: init auth service: %w", err)

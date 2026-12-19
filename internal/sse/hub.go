@@ -3,12 +3,14 @@ package sse
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
@@ -23,6 +25,7 @@ const (
 	EventSyncStatus     = "sync.status"
 	EventPreviewReady   = "preview.ready"
 	EventAuthExpired    = "auth.expired"
+	EventAuthRevoked    = "auth.revoked"
 	EventResyncRequired = "resync.required"
 	// EventMailCountsUpdated carries a Mail Account's folder counts, never message content.
 	EventMailCountsUpdated = "mail.counts_updated"
@@ -104,6 +107,12 @@ type AuthExpiredEvent struct {
 	Reason string `json:"reason" doc:"Reason the stream closed due to credential expiration."`
 }
 
+// AuthRevokedEvent is emitted right before closing an SSE stream whose backing
+// session or OAuth token family was revoked so clients stop reconnecting cleanly.
+type AuthRevokedEvent struct {
+	Reason string `json:"reason" doc:"Reason the stream closed due to credential revocation."`
+}
+
 // ResyncRequiredEvent is emitted on reconnect when Last-Event-ID cannot be
 // replayed incrementally (expired past retention horizon or gap exceeds replay cap).
 type ResyncRequiredEvent struct {
@@ -143,9 +152,15 @@ type subscriber struct {
 	send        chan outboundMessage
 	done        <-chan struct{}
 	cancel      context.CancelFunc
+	revoked     atomic.Bool
 }
 
 func (s *subscriber) disconnect() {
+	s.cancel()
+}
+
+func (s *subscriber) revoke() {
+	s.revoked.Store(true)
 	s.cancel()
 }
 
@@ -310,10 +325,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	rc := http.NewResponseController(w)
-	writeEvent := func(data []byte) error {
-		// A write in progress has a bounded lifetime even when the client
-		// stops reading. Check revocation before every live and replay frame.
-		if err := streamCtx.Err(); err != nil {
+	writeTerminalEvent := func(data []byte) error {
+		if err := r.Context().Err(); err != nil {
 			return err
 		}
 		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -324,6 +337,19 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return rc.Flush()
+	}
+	writeEvent := func(data []byte) error {
+		// A write in progress has a bounded lifetime even when the client
+		// stops reading. Check revocation before every live and replay frame.
+		if err := streamCtx.Err(); err != nil {
+			return err
+		}
+		return writeTerminalEvent(data)
+	}
+	emitRevokedIfNeeded := func() {
+		if sub.revoked.Load() {
+			_ = writeTerminalEvent(formatEvent("", EventAuthRevoked, AuthRevokedEvent{Reason: "token_revoked"}))
+		}
 	}
 	if err := writeEvent(nil); err != nil {
 		return
@@ -383,6 +409,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Prioritize forced disconnect / shutdown / client cancel over buffered events.
 		select {
 		case <-sub.done:
+			emitRevokedIfNeeded()
 			return
 		case <-r.Context().Done():
 			return
@@ -391,6 +418,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		select {
 		case <-sub.done:
+			emitRevokedIfNeeded()
 			return
 		case <-r.Context().Done():
 			return
@@ -399,6 +427,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-pingTicker.C():
 			if err := writeEvent([]byte(": ping\n\n")); err != nil {
+				if errors.Is(err, context.Canceled) {
+					emitRevokedIfNeeded()
+				}
 				return
 			}
 		case msg := <-sub.send:
@@ -406,6 +437,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if err := writeEvent(msg.frame); err != nil {
+				if errors.Is(err, context.Canceled) {
+					emitRevokedIfNeeded()
+				}
 				return
 			}
 		}
@@ -495,13 +529,14 @@ func (h *Hub) DisconnectWorkspace(workspaceID string) {
 	h.mu.Unlock()
 
 	for _, sub := range toDisconnect {
-		sub.disconnect()
+		sub.revoke()
 	}
 	h.notifyPresence(emptied...)
 }
 
 // DisconnectToken immediately terminates all active SSE streams authenticated
-// with tokenID (session ID or OAuth access token ID).
+// with tokenID (session ID or OAuth family ID), emitting a terminal auth.revoked
+// frame before closing.
 func (h *Hub) DisconnectToken(tokenID string) {
 	if tokenID == "" {
 		return
@@ -521,7 +556,7 @@ func (h *Hub) DisconnectToken(tokenID string) {
 	h.mu.Unlock()
 
 	for _, sub := range toDisconnect {
-		sub.disconnect()
+		sub.revoke()
 	}
 	h.notifyPresence(emptied...)
 }
