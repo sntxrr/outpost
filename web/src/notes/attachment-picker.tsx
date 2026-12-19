@@ -38,7 +38,9 @@ export function AttachmentPicker({ userID, initialQuery, error, pending, close, 
     fetchNextPage: images.fetchNextPage,
   };
   return (
-    <Dialog title="Embed Drive image" testID="notes-image-picker" variant="account" initialFocus={input} close={close}>
+    <Dialog title="Embed Drive image" testID="notes-image-picker" variant="account"
+      dirty={pending ? true : undefined}
+      initialFocus={input} close={() => { if (pending) return false; close(); }}>
       <label className="field">Find a Drive image
         <input ref={input} name="image" type="search" value={value} maxLength={120}
           onChange={(event) => setValue(event.currentTarget.value)} />

@@ -52,7 +52,7 @@ import {
   subscribeActiveTableCell,
   type ActiveTableCellTarget,
 } from './table-editor';
-import { useMediaQuery } from './use-media-query';
+import { useIsPhone } from '../lib/phone';
 
 export interface FormatState {
   bold: boolean;
@@ -106,7 +106,6 @@ export interface FormatBarInsertAction {
 }
 
 const menuStyles: BlockStyle[] = ['title', 'heading', 'subheading', 'body', 'bullets', 'numbers', 'quote', 'code'];
-const PHONE_MEDIA_QUERY = '(max-width: 767px)';
 const PRIMARY_CONTROL_COUNT = 6;
 const OVERFLOW_HYSTERESIS_PX = 12;
 
@@ -172,7 +171,7 @@ export function FormatBar({ viewRef, active, disabled, surface = 'notes', extraI
   const expandedWidthRef = useRef(0);
 
   const capabilities = formatBarCapabilities(surface);
-  const isPhone = useMediaQuery(PHONE_MEDIA_QUERY);
+  const isPhone = useIsPhone();
   const [containerOverflow, setContainerOverflow] = useState(false);
   const [inTableCell, setInTableCell] = useState(() => hasActiveTableCell(viewRef.current));
 
