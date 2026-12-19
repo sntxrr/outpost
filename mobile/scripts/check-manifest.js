@@ -1,0 +1,764 @@
+#!/usr/bin/env node
+/**
+ * Drift guard for mobile/identity.manifest.json, mobile/app.config.ts,
+ * Expo config plugins (iOS/Android backup exclusion, Android release user-CA
+ * network_security_config, test-only iOS helper target), and standalone
+ * Stage B dependency resolution.
+ *
+ * Run via:
+ *   npm --prefix mobile run check:manifest
+ * Automatically invoked on `npm --prefix mobile test` (and CI `mobile-checks`).
+ */
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const { getConfig } = require('expo/config');
+
+const {
+  ANDROID_BACKUP_RULES_RELATIVE_PATH,
+  ANDROID_BACKUP_RULES_RESOURCE,
+  ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH,
+  ANDROID_DATA_EXTRACTION_RULES_RESOURCE,
+  ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
+  ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
+  ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
+  APPLE_TEAM_ID_PATTERN,
+  IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
+  buildIosHelperTargetConfig,
+  loadIdentityManifest,
+  resolveIdentity,
+} = require('../plugins');
+
+const EXPECTED_OAUTH_CLIENT_ID = 'outpost-mobile';
+const EXPECTED_OAUTH_SCOPES = ['workspace:read', 'workspace:write', 'offline_access'];
+const EXPECTED_OAUTH_REDIRECT_PATH = '/oauth/callback';
+const EXPECTED_BACKUP_DOMAINS = ['root', 'file', 'database', 'sharedpref', 'external'];
+
+const REQUIRED_STAGE_B_PACKAGES = [
+  '@outpost/api-client',
+  '@tanstack/react-query',
+  'eventsource-parser',
+  'expo-application',
+  'expo-auth-session',
+  'expo-camera',
+  'expo-crypto',
+  'expo-device',
+  'expo-file-system',
+  'expo-network',
+  'expo-sqlite',
+  'expo-web-browser',
+  'openapi-fetch',
+];
+
+// Matches Expo SDK 58's generated Swift AppDelegate template.
+const EXPO_SDK_58_APP_DELEGATE_SWIFT = [
+  'internal import Expo',
+  'import React',
+  'import ReactAppDependencyProvider',
+  '',
+  '@main',
+  'class AppDelegate: ExpoAppDelegate, ExpoReactNativeFactoryProvider {',
+  '  var window: UIWindow?',
+  '',
+  '  public override func application(',
+  '    _ application: UIApplication,',
+  '    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil',
+  '  ) -> Bool {',
+  '    return super.application(application, didFinishLaunchingWithOptions: launchOptions)',
+  '  }',
+  '}',
+  '',
+].join('\n');
+
+const SAMPLE_PODFILE = [
+  "platform :ios, '16.4'",
+  "target 'OutpostDev' do",
+  '  use_expo_modules!',
+  'end',
+  '',
+].join('\n');
+
+function createBaseAndroidManifest() {
+  return {
+    manifest: {
+      $: {
+        'xmlns:android': 'http://schemas.android.com/apk/res/android',
+      },
+      queries: [],
+      application: [
+        {
+          $: {
+            'android:name': '.MainApplication',
+          },
+        },
+      ],
+    },
+  };
+}
+
+function validateManifestInvariants(manifest, options = {}) {
+  const errors = [];
+  const requireTeamId = Boolean(options.requireTeamId);
+
+  if (manifest.schemaVersion !== 1) {
+    errors.push(`schemaVersion must be 1, got ${String(manifest.schemaVersion)}`);
+  }
+
+  if (manifest.publisher?.accountType !== 'individual') {
+    errors.push('publisher.accountType must be "individual" (ADR-0035)');
+  }
+
+  const teamId = manifest.publisher?.iosTeamId;
+  if (teamId !== null && teamId !== undefined) {
+    if (typeof teamId !== 'string' || !APPLE_TEAM_ID_PATTERN.test(teamId)) {
+      errors.push(`publisher.iosTeamId must be null or 10 uppercase alphanumerics, got "${String(teamId)}"`);
+    }
+  } else if (requireTeamId) {
+    errors.push('publisher.iosTeamId is required when OUTPOST_REQUIRE_TEAM_ID=1');
+  }
+
+  if (manifest.oauth?.clientId !== EXPECTED_OAUTH_CLIENT_ID) {
+    errors.push(
+      `oauth.clientId must be "${EXPECTED_OAUTH_CLIENT_ID}", got "${String(manifest.oauth?.clientId)}"`,
+    );
+  }
+
+  const scopes = manifest.oauth?.scopes;
+  if (
+    !Array.isArray(scopes) ||
+    scopes.length !== EXPECTED_OAUTH_SCOPES.length ||
+    EXPECTED_OAUTH_SCOPES.some((scope, idx) => scopes[idx] !== scope)
+  ) {
+    errors.push(
+      `oauth.scopes must equal [${EXPECTED_OAUTH_SCOPES.join(', ')}], got [${Array.isArray(scopes) ? scopes.join(', ') : String(scopes)}]`,
+    );
+  }
+
+  if (manifest.oauth?.redirectPath !== EXPECTED_OAUTH_REDIRECT_PATH) {
+    errors.push(
+      `oauth.redirectPath must be "${EXPECTED_OAUTH_REDIRECT_PATH}", got "${String(manifest.oauth?.redirectPath)}"`,
+    );
+  }
+
+  const prod = manifest.variants?.production;
+  const dev = manifest.variants?.development;
+  if (!prod || !dev) {
+    errors.push('variants must define both "production" and "development"');
+    return errors;
+  }
+
+  if (prod.ios.bundleIdentifier === dev.ios.bundleIdentifier) {
+    errors.push('production and development ios.bundleIdentifier must be distinct (ADR-0035)');
+  }
+  if (prod.android.applicationId === dev.android.applicationId) {
+    errors.push('production and development android.applicationId must be distinct (ADR-0035)');
+  }
+  if (prod.ios.appGroup === dev.ios.appGroup) {
+    errors.push('production and development ios.appGroup must be distinct');
+  }
+  if (prod.ios.keychainAccessGroup === dev.ios.keychainAccessGroup) {
+    errors.push('production and development ios.keychainAccessGroup must be distinct');
+  }
+  if (prod.oauth.redirectUri === dev.oauth.redirectUri) {
+    errors.push('production and development oauth.redirectUri must be distinct');
+  }
+
+  const expectedByVariant = {
+    production: {
+      bundleId: 'com.tumbleweedlabs.outpost',
+      redirectUri: 'com.tumbleweedlabs.outpost:/oauth/callback',
+    },
+    development: {
+      bundleId: 'com.tumbleweedlabs.outpost.dev',
+      redirectUri: 'com.tumbleweedlabs.outpost.dev:/oauth/callback',
+    },
+  };
+
+  for (const variantName of ['production', 'development']) {
+    const variant = manifest.variants[variantName];
+    const expected = expectedByVariant[variantName];
+    const expectedAppGroup = `group.${expected.bundleId}`;
+    const expectedKeychainGroup = `$(AppIdentifierPrefix)${expected.bundleId}`;
+
+    if (variant.ios.bundleIdentifier !== expected.bundleId) {
+      errors.push(
+        `${variantName}.ios.bundleIdentifier must be "${expected.bundleId}", got "${variant.ios.bundleIdentifier}"`,
+      );
+    }
+    if (variant.android.applicationId !== expected.bundleId) {
+      errors.push(
+        `${variantName}.android.applicationId must be "${expected.bundleId}", got "${variant.android.applicationId}"`,
+      );
+    }
+    if (variant.ios.appGroup !== expectedAppGroup) {
+      errors.push(
+        `${variantName}.ios.appGroup must be "${expectedAppGroup}", got "${variant.ios.appGroup}"`,
+      );
+    }
+    if (variant.ios.keychainAccessGroup !== expectedKeychainGroup) {
+      errors.push(
+        `${variantName}.ios.keychainAccessGroup must be "${expectedKeychainGroup}" (standard Team-ID group per ADR-0035), got "${variant.ios.keychainAccessGroup}"`,
+      );
+    }
+    if (variant.oauth.scheme !== expected.bundleId) {
+      errors.push(
+        `${variantName}.oauth.scheme must be "${expected.bundleId}", got "${variant.oauth.scheme}"`,
+      );
+    }
+    if (variant.oauth.redirectUri !== expected.redirectUri) {
+      errors.push(
+        `${variantName}.oauth.redirectUri must be "${expected.redirectUri}", got "${variant.oauth.redirectUri}"`,
+      );
+    }
+
+    const targets = variant.ios.targets ?? {};
+    if (!targets.app || !targets.app.enabled) {
+      errors.push(`${variantName}.ios.targets.app must exist and be enabled`);
+    }
+
+    for (const [targetKey, target] of Object.entries(targets)) {
+      if (target.appGroup !== variant.ios.appGroup) {
+        errors.push(
+          `${variantName}.ios.targets.${targetKey}.appGroup ("${target.appGroup}") drifts from variant appGroup ("${variant.ios.appGroup}")`,
+        );
+      }
+      if (target.keychainAccessGroup !== variant.ios.keychainAccessGroup) {
+        errors.push(
+          `${variantName}.ios.targets.${targetKey}.keychainAccessGroup ("${target.keychainAccessGroup}") drifts from variant keychainAccessGroup ("${variant.ios.keychainAccessGroup}")`,
+        );
+      }
+      const validBundleId =
+        targetKey === 'app'
+          ? target.bundleIdentifier === variant.ios.bundleIdentifier
+          : target.bundleIdentifier.startsWith(`${variant.ios.bundleIdentifier}.`);
+      if (!validBundleId) {
+        errors.push(
+          `${variantName}.ios.targets.${targetKey}.bundleIdentifier ("${target.bundleIdentifier}") is not scoped under "${variant.ios.bundleIdentifier}"`,
+        );
+      }
+      if (variantName === 'production' && target.testOnly) {
+        errors.push(
+          `production.ios.targets.${targetKey} is marked testOnly; test-only targets are forbidden in production`,
+        );
+      }
+    }
+  }
+
+  const devHelper = dev.ios.targets?.authRefreshHelper;
+  if (!devHelper || !devHelper.testOnly || !devHelper.enabled) {
+    errors.push(
+      'development.ios.targets.authRefreshHelper must be defined with testOnly=true and enabled=true for W0-B6b concurrent refresh verification',
+    );
+  }
+
+  return errors;
+}
+
+function validateAndroidNetworkSecurityXml(xml, variant) {
+  const errors = [];
+  if (!xml.includes('<base-config cleartextTrafficPermitted="false">')) {
+    errors.push(`${variant} main network_security_config.xml must disable cleartext traffic in base-config`);
+  }
+  if (!xml.includes('<certificates src="system" />')) {
+    errors.push(`${variant} main network_security_config.xml must trust system CAs`);
+  }
+  if (!xml.includes('<certificates src="user" />')) {
+    errors.push(
+      `${variant} main network_security_config.xml must trust user-installed CAs in release builds (ADR-0035)`,
+    );
+  }
+  if (xml.includes('cleartextTrafficPermitted="true"')) {
+    errors.push(`${variant} main network_security_config.xml must never permit cleartext traffic`);
+  }
+  return errors;
+}
+
+function validateBackupExclusionXml(backupRulesXml, dataExtractionRulesXml) {
+  const errors = [];
+  if (!backupRulesXml.includes('<full-backup-content>')) {
+    errors.push('backup_rules.xml must contain <full-backup-content>');
+  }
+  if (!dataExtractionRulesXml.includes('<cloud-backup>')) {
+    errors.push('data_extraction_rules.xml must contain <cloud-backup>');
+  }
+  if (!dataExtractionRulesXml.includes('<device-transfer>')) {
+    errors.push('data_extraction_rules.xml must contain <device-transfer>');
+  }
+
+  const cloudSection = dataExtractionRulesXml.split('<cloud-backup>')[1]?.split('</cloud-backup>')[0] ?? '';
+  const transferSection =
+    dataExtractionRulesXml.split('<device-transfer>')[1]?.split('</device-transfer>')[0] ?? '';
+
+  for (const domain of EXPECTED_BACKUP_DOMAINS) {
+    const excludeTag = `<exclude domain="${domain}" path="." />`;
+    if (!backupRulesXml.includes(excludeTag)) {
+      errors.push(`backup_rules.xml is missing ${excludeTag}`);
+    }
+    if (!cloudSection.includes(excludeTag)) {
+      errors.push(`data_extraction_rules.xml <cloud-backup> is missing ${excludeTag}`);
+    }
+    if (!transferSection.includes(excludeTag)) {
+      errors.push(`data_extraction_rules.xml <device-transfer> is missing ${excludeTag}`);
+    }
+  }
+
+  return errors;
+}
+
+function validateIosBackupExclusionSwift(swiftSource, appGroup) {
+  const errors = [];
+  if (!swiftSource.includes('URLResourceKey.isExcludedFromBackupKey')) {
+    errors.push('OutpostBackupExclusion.swift must set URLResourceKey.isExcludedFromBackupKey (NSURLIsExcludedFromBackupKey)');
+  }
+  if (!swiftSource.includes('.documentDirectory')) {
+    errors.push('OutpostBackupExclusion.swift must exclude .documentDirectory');
+  }
+  if (!swiftSource.includes('.applicationSupportDirectory')) {
+    errors.push('OutpostBackupExclusion.swift must exclude .applicationSupportDirectory');
+  }
+  if (!swiftSource.includes(appGroup)) {
+    errors.push(`OutpostBackupExclusion.swift must reference App Group "${appGroup}"`);
+  }
+  return errors;
+}
+
+async function runModIfPresent(modFn, baseModResults, modRequest, exp) {
+  if (typeof modFn !== 'function') {
+    return null;
+  }
+  const result = await modFn({
+    ...exp,
+    modRequest,
+    modResults: baseModResults,
+    modRawConfig: exp,
+  });
+  return result.modResults;
+}
+
+async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
+  const errors = [];
+  const expected = resolveIdentity(manifest, variant, {});
+
+  const prevVariant = process.env.APP_VARIANT;
+  const prevTeamId = process.env.APPLE_TEAM_ID;
+  let exp;
+  try {
+    process.env.APP_VARIANT = variant;
+    delete process.env.APPLE_TEAM_ID;
+    ({ exp } = getConfig(mobileRoot, {
+      skipSDKVersionRequirement: true,
+      isPublicConfig: false,
+      isModdedConfig: true,
+    }));
+  } finally {
+    if (prevVariant === undefined) {
+      delete process.env.APP_VARIANT;
+    } else {
+      process.env.APP_VARIANT = prevVariant;
+    }
+    if (prevTeamId === undefined) {
+      delete process.env.APPLE_TEAM_ID;
+    } else {
+      process.env.APPLE_TEAM_ID = prevTeamId;
+    }
+  }
+
+  if (exp.name !== expected.displayName) {
+    errors.push(`${variant} app.config name ("${exp.name}") !== manifest displayName ("${expected.displayName}")`);
+  }
+  if (exp.scheme !== expected.oauth.scheme) {
+    errors.push(`${variant} app.config scheme ("${String(exp.scheme)}") !== manifest scheme ("${expected.oauth.scheme}")`);
+  }
+  if (exp.ios?.bundleIdentifier !== expected.ios.bundleIdentifier) {
+    errors.push(
+      `${variant} app.config ios.bundleIdentifier ("${String(exp.ios?.bundleIdentifier)}") !== manifest ("${expected.ios.bundleIdentifier}")`,
+    );
+  }
+  if (exp.android?.package !== expected.android.applicationId) {
+    errors.push(
+      `${variant} app.config android.package ("${String(exp.android?.package)}") !== manifest ("${expected.android.applicationId}")`,
+    );
+  }
+  if (exp.android?.allowBackup !== false) {
+    errors.push(`${variant} app.config android.allowBackup must be false`);
+  }
+
+  // Assert required native file-writing and Xcode project mods are registered on app.config.
+  if (typeof exp.mods?.android?.dangerous !== 'function') {
+    errors.push(`${variant} app.config is missing android.dangerous mod`);
+  }
+  if (typeof exp.mods?.ios?.dangerous !== 'function') {
+    errors.push(`${variant} app.config is missing ios.dangerous mod`);
+  }
+  if (typeof exp.mods?.ios?.xcodeproj !== 'function') {
+    errors.push(`${variant} app.config is missing ios.xcodeproj mod`);
+  }
+
+  const projectName = expected.displayName.replace(/\s+/g, '');
+  const tmpPlatformRoot = fs.mkdtempSync(path.join(os.tmpdir(), `outpost-manifest-${variant}-`));
+  const iosPlatformRoot = path.join(tmpPlatformRoot, 'ios');
+  const androidPlatformRoot = path.join(tmpPlatformRoot, 'android');
+
+  try {
+    fs.mkdirSync(iosPlatformRoot, { recursive: true });
+    fs.mkdirSync(androidPlatformRoot, { recursive: true });
+
+    const baseIosModRequest = {
+      projectRoot: mobileRoot,
+      platformProjectRoot: iosPlatformRoot,
+      projectName,
+      platform: 'ios',
+      modName: 'test',
+      introspect: false,
+    };
+
+    const baseAndroidModRequest = {
+      projectRoot: mobileRoot,
+      platformProjectRoot: androidPlatformRoot,
+      projectName,
+      platform: 'android',
+      modName: 'test',
+      introspect: false,
+    };
+
+    // Execute real iOS entitlements mod
+    const entitlements = await runModIfPresent(
+      exp.mods?.ios?.entitlements,
+      {},
+      { ...baseIosModRequest, modName: 'entitlements' },
+      exp,
+    );
+    if (!entitlements) {
+      errors.push(`${variant} app.config did not register an iOS entitlements mod`);
+    } else {
+      const appGroups = entitlements['com.apple.security.application-groups'];
+      const keychainGroups = entitlements['keychain-access-groups'];
+      if (!Array.isArray(appGroups) || !appGroups.includes(expected.ios.appGroup)) {
+        errors.push(`${variant} iOS entitlements app group mismatch: ${JSON.stringify(appGroups)}`);
+      }
+      if (!Array.isArray(keychainGroups) || !keychainGroups.includes(expected.ios.keychainAccessGroup)) {
+        errors.push(`${variant} iOS entitlements keychain group mismatch: ${JSON.stringify(keychainGroups)}`);
+      }
+    }
+
+    // Execute real iOS Info.plist mod
+    const infoPlist = await runModIfPresent(
+      exp.mods?.ios?.infoPlist,
+      {},
+      { ...baseIosModRequest, modName: 'infoPlist' },
+      exp,
+    );
+    if (!infoPlist) {
+      errors.push(`${variant} app.config did not register an iOS infoPlist mod`);
+    } else {
+      if (infoPlist.OutpostOAuthClientId !== expected.oauth.clientId) {
+        errors.push(`${variant} iOS Info.plist OutpostOAuthClientId mismatch`);
+      }
+      if (infoPlist.OutpostOAuthRedirectUri !== expected.oauth.redirectUri) {
+        errors.push(`${variant} iOS Info.plist OutpostOAuthRedirectUri mismatch`);
+      }
+      if (infoPlist.OutpostAppGroup !== expected.ios.appGroup) {
+        errors.push(`${variant} iOS Info.plist OutpostAppGroup mismatch`);
+      }
+      if (infoPlist.OutpostKeychainAccessGroup !== expected.ios.keychainAccessGroup) {
+        errors.push(`${variant} iOS Info.plist OutpostKeychainAccessGroup mismatch`);
+      }
+      const urlTypes = Array.isArray(infoPlist.CFBundleURLTypes) ? infoPlist.CFBundleURLTypes : [];
+      const hasScheme = urlTypes.some(
+        (entry) =>
+          Array.isArray(entry.CFBundleURLSchemes) &&
+          entry.CFBundleURLSchemes.includes(expected.oauth.scheme),
+      );
+      if (!hasScheme) {
+        errors.push(`${variant} iOS Info.plist CFBundleURLTypes missing OAuth scheme "${expected.oauth.scheme}"`);
+      }
+      if (variant === 'production' && infoPlist.NSAppTransportSecurity?.NSAllowsArbitraryLoads !== false) {
+        errors.push('production iOS Info.plist must set NSAppTransportSecurity.NSAllowsArbitraryLoads = false');
+      }
+    }
+
+    // Execute real iOS AppDelegate mod against Expo SDK 58 Swift template
+    const appDelegate = await runModIfPresent(
+      exp.mods?.ios?.appDelegate,
+      { path: 'AppDelegate.swift', language: 'swift', contents: EXPO_SDK_58_APP_DELEGATE_SWIFT },
+      { ...baseIosModRequest, modName: 'appDelegate' },
+      exp,
+    );
+    if (
+      !appDelegate ||
+      !appDelegate.contents.includes(
+        `OutpostBackupExclusion.excludeAppStorageFromBackup(appGroup: "${expected.ios.appGroup}")`,
+      )
+    ) {
+      errors.push(`${variant} iOS AppDelegate mod did not inject OutpostBackupExclusion hook`);
+    }
+
+    // Execute real AndroidManifest mod
+    const androidManifest = await runModIfPresent(
+      exp.mods?.android?.manifest,
+      createBaseAndroidManifest(),
+      { ...baseAndroidModRequest, modName: 'manifest' },
+      exp,
+    );
+    const appAttrs = androidManifest?.manifest?.application?.[0]?.$;
+    if (!appAttrs) {
+      errors.push(`${variant} app.config did not produce an AndroidManifest <application> node`);
+    } else {
+      if (appAttrs['android:allowBackup'] !== 'false') {
+        errors.push(`${variant} AndroidManifest must set android:allowBackup="false"`);
+      }
+      if (appAttrs['android:fullBackupContent'] !== ANDROID_BACKUP_RULES_RESOURCE) {
+        errors.push(
+          `${variant} AndroidManifest must set android:fullBackupContent="${ANDROID_BACKUP_RULES_RESOURCE}"`,
+        );
+      }
+      if (appAttrs['android:dataExtractionRules'] !== ANDROID_DATA_EXTRACTION_RULES_RESOURCE) {
+        errors.push(
+          `${variant} AndroidManifest must set android:dataExtractionRules="${ANDROID_DATA_EXTRACTION_RULES_RESOURCE}"`,
+        );
+      }
+      if (appAttrs['android:networkSecurityConfig'] !== ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE) {
+        errors.push(
+          `${variant} AndroidManifest must set android:networkSecurityConfig="${ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE}"`,
+        );
+      }
+      if (variant === 'production' && appAttrs['android:usesCleartextTraffic'] !== 'false') {
+        errors.push('production AndroidManifest must set android:usesCleartextTraffic="false"');
+      }
+    }
+
+    // Execute real Android dangerous mod into temp directory and validate actual files written to disk
+    if (typeof exp.mods?.android?.dangerous === 'function') {
+      await runModIfPresent(
+        exp.mods.android.dangerous,
+        {},
+        { ...baseAndroidModRequest, modName: 'dangerous' },
+        exp,
+      );
+
+      const mainNetSecPath = path.join(androidPlatformRoot, ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH);
+      const debugNetSecPath = path.join(androidPlatformRoot, ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH);
+      const backupRulesPath = path.join(androidPlatformRoot, ANDROID_BACKUP_RULES_RELATIVE_PATH);
+      const dataExtractionPath = path.join(androidPlatformRoot, ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH);
+
+      if (!fs.existsSync(mainNetSecPath)) {
+        errors.push(`${variant} android.dangerous did not write ${ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH}`);
+      } else {
+        errors.push(...validateAndroidNetworkSecurityXml(fs.readFileSync(mainNetSecPath, 'utf8'), variant));
+      }
+
+      if (variant === 'production') {
+        if (fs.existsSync(debugNetSecPath)) {
+          errors.push('production android.dangerous must not write debug network_security_config.xml');
+        }
+      } else if (!fs.existsSync(debugNetSecPath)) {
+        errors.push('development android.dangerous must write debug network_security_config.xml overlay for LAN/Tailscale Metro');
+      } else {
+        const debugXml = fs.readFileSync(debugNetSecPath, 'utf8');
+        if (!debugXml.includes('cleartextTrafficPermitted="true"') || !debugXml.includes('<certificates src="user" />')) {
+          errors.push('development debug network_security_config.xml must allow Metro cleartext and trust user CAs');
+        }
+      }
+
+      if (!fs.existsSync(backupRulesPath) || !fs.existsSync(dataExtractionPath)) {
+        errors.push(`${variant} android.dangerous did not write backup_rules.xml and data_extraction_rules.xml`);
+      } else {
+        errors.push(
+          ...validateBackupExclusionXml(
+            fs.readFileSync(backupRulesPath, 'utf8'),
+            fs.readFileSync(dataExtractionPath, 'utf8'),
+          ),
+        );
+      }
+    }
+
+    // Execute real iOS dangerous mod into temp directory and validate actual Swift & helper target files on disk
+    if (typeof exp.mods?.ios?.dangerous === 'function') {
+      await runModIfPresent(
+        exp.mods.ios.dangerous,
+        {},
+        { ...baseIosModRequest, modName: 'dangerous' },
+        exp,
+      );
+
+      const backupSwiftPath = path.join(iosPlatformRoot, projectName, IOS_BACKUP_EXCLUSION_SWIFT_FILENAME);
+      if (!fs.existsSync(backupSwiftPath)) {
+        errors.push(`${variant} ios.dangerous did not write ${IOS_BACKUP_EXCLUSION_SWIFT_FILENAME}`);
+      } else {
+        errors.push(
+          ...validateIosBackupExclusionSwift(
+            fs.readFileSync(backupSwiftPath, 'utf8'),
+            expected.ios.appGroup,
+          ),
+        );
+      }
+
+      const helper = buildIosHelperTargetConfig(expected);
+      if (variant === 'production') {
+        if (helper !== null) {
+          errors.push('production build must not generate a test-only iOS helper target');
+        }
+        const unexpectedHelperDir = path.join(iosPlatformRoot, 'OutpostAuthRefreshHelper');
+        if (fs.existsSync(unexpectedHelperDir)) {
+          errors.push('production ios.dangerous must not write OutpostAuthRefreshHelper files');
+        }
+      } else if (!helper) {
+        errors.push('development build must generate the test-only iOS authRefreshHelper target');
+      } else {
+        const helperDir = path.join(iosPlatformRoot, helper.targetName);
+        const helperEntPath = path.join(helperDir, `${helper.targetName}.entitlements`);
+        const helperPlistPath = path.join(helperDir, 'Info.plist');
+        const helperSwiftPath = path.join(helperDir, 'AuthRefreshHelperApp.swift');
+
+        if (!fs.existsSync(helperEntPath) || !fs.existsSync(helperPlistPath) || !fs.existsSync(helperSwiftPath)) {
+          errors.push('development ios.dangerous did not write OutpostAuthRefreshHelper entitlements, Info.plist, and Swift entrypoint');
+        } else {
+          const entitlementsPlist = fs.readFileSync(helperEntPath, 'utf8');
+          if (!entitlementsPlist.includes(`<string>${expected.ios.appGroup}</string>`)) {
+            errors.push('development iOS helper target entitlements missing matching App Group');
+          }
+          if (!entitlementsPlist.includes(`<string>${expected.ios.keychainAccessGroup}</string>`)) {
+            errors.push('development iOS helper target entitlements missing matching Keychain access group');
+          }
+          const helperInfoPlist = fs.readFileSync(helperPlistPath, 'utf8');
+          if (!helperInfoPlist.includes(`<string>${helper.bundleIdentifier}</string>`)) {
+            errors.push('development iOS helper target Info.plist missing matching bundle identifier');
+          }
+          if (!helperInfoPlist.includes('<key>UIApplicationSceneManifest</key>')) {
+            errors.push('development iOS helper target Info.plist missing UIApplicationSceneManifest');
+          }
+        }
+      }
+    }
+
+    // Verify Podfile target registration for the development helper target (and absence in production)
+    const podfileResult = await runModIfPresent(
+      exp.mods?.ios?.podfile,
+      { path: 'Podfile', language: 'rb', contents: SAMPLE_PODFILE },
+      { ...baseIosModRequest, modName: 'podfile' },
+      exp,
+    );
+    if (variant === 'development') {
+      if (!podfileResult || !podfileResult.contents.includes("target 'OutpostAuthRefreshHelper' do")) {
+        errors.push('development ios.podfile mod must add target OutpostAuthRefreshHelper');
+      }
+    } else if (podfileResult?.contents?.includes("target 'OutpostAuthRefreshHelper' do")) {
+      errors.push('production ios.podfile mod must not include target OutpostAuthRefreshHelper');
+    }
+  } finally {
+    fs.rmSync(tmpPlatformRoot, { recursive: true, force: true });
+  }
+
+  return errors;
+}
+
+function resolvePackageLocation(dep, mobileRoot) {
+  try {
+    return fs.realpathSync(require.resolve(dep, { paths: [mobileRoot] }));
+  } catch (primaryErr) {
+    const manifestInNodeModules = path.join(mobileRoot, 'node_modules', dep, 'package.json');
+    if (fs.existsSync(manifestInNodeModules)) {
+      return fs.realpathSync(manifestInNodeModules);
+    }
+    throw primaryErr;
+  }
+}
+
+function validateStandaloneDependencies(mobileRoot) {
+  const errors = [];
+  const pkgPath = path.join(mobileRoot, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+  if (pkg.dependencies?.['@outpost/api-client'] !== 'file:../packages/api-client') {
+    errors.push('mobile/package.json must link "@outpost/api-client" to "file:../packages/api-client"');
+  }
+  if (!pkg.scripts?.['test:integration']) {
+    errors.push('mobile/package.json must register a "test:integration" script');
+  }
+
+  const repoRoot = path.resolve(mobileRoot, '..');
+  const webRoot = path.join(repoRoot, 'web') + path.sep;
+
+  for (const dep of REQUIRED_STAGE_B_PACKAGES) {
+    if (!pkg.dependencies?.[dep]) {
+      errors.push(`mobile/package.json is missing required Stage B dependency "${dep}"`);
+      continue;
+    }
+    try {
+      const resolved = resolvePackageLocation(dep, mobileRoot);
+      if (resolved.startsWith(webRoot)) {
+        errors.push(`Dependency "${dep}" resolved inside web/ (${resolved}); mobile/ must remain standalone`);
+      }
+    } catch (error) {
+      errors.push(`Unable to resolve "${dep}" from mobile/: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const tsconfig = JSON.parse(fs.readFileSync(path.join(mobileRoot, 'tsconfig.json'), 'utf8'));
+  if (!tsconfig.compilerOptions?.paths?.['@outpost/api-client']) {
+    errors.push('mobile/tsconfig.json must map "@outpost/api-client" in compilerOptions.paths');
+  }
+
+  const jestConfig = require(path.join(mobileRoot, 'jest.config.js'));
+  if (!jestConfig.moduleNameMapper?.['^@outpost/api-client$']) {
+    errors.push('mobile/jest.config.js must map "^@outpost/api-client$" in moduleNameMapper');
+  }
+
+  const metroConfigSource = fs.readFileSync(path.join(mobileRoot, 'metro.config.js'), 'utf8');
+  if (!metroConfigSource.includes("'@outpost/api-client'")) {
+    errors.push('mobile/metro.config.js must configure "@outpost/api-client" in resolver.extraNodeModules');
+  }
+
+  return errors;
+}
+
+async function runAllChecks({
+  mobileRoot = path.resolve(__dirname, '..'),
+  requireTeamId = process.env.OUTPOST_REQUIRE_TEAM_ID === '1',
+} = {}) {
+  const manifestPath = path.join(mobileRoot, 'identity.manifest.json');
+  const manifest = loadIdentityManifest(manifestPath);
+
+  const errors = [
+    ...validateManifestInvariants(manifest, { requireTeamId }),
+    ...validateStandaloneDependencies(mobileRoot),
+    ...(await validateEvaluatedVariant(mobileRoot, manifest, 'production')),
+    ...(await validateEvaluatedVariant(mobileRoot, manifest, 'development')),
+  ];
+
+  return {
+    ok: errors.length === 0,
+    errors,
+  };
+}
+
+if (require.main === module) {
+  runAllChecks()
+    .then((result) => {
+      if (!result.ok) {
+        console.error('mobile manifest check failed:');
+        for (const error of result.errors) {
+          console.error(`  - ${error}`);
+        }
+        process.exit(1);
+      }
+      console.log(
+        'mobile manifest check passed (identity parity, backup exclusion, Android release user-CA config, helper target, standalone deps).',
+      );
+    })
+    .catch((error) => {
+      console.error('mobile manifest check errored:', error);
+      process.exit(1);
+    });
+}
+
+module.exports = {
+  runAllChecks,
+  validateAndroidNetworkSecurityXml,
+  validateBackupExclusionXml,
+  validateEvaluatedVariant,
+  validateIosBackupExclusionSwift,
+  validateManifestInvariants,
+  validateStandaloneDependencies,
+};

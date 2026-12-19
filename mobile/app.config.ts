@@ -1,35 +1,84 @@
-import type { ExpoConfig, ConfigContext } from 'expo/config';
+import type { ConfigContext, ExpoConfig } from 'expo/config';
 
-const APP_VARIANT = process.env.APP_VARIANT ?? 'development';
-const IS_PRODUCTION = APP_VARIANT === 'production';
+import {
+  loadIdentityManifest,
+  resolveIdentity,
+  resolveVariantName,
+  withAndroidNetworkSecurity,
+  withBackupExclusion,
+  withOutpostIdentity,
+} from './plugins';
 
-const BUNDLE_ID = IS_PRODUCTION
-  ? 'com.tumbleweedlabs.outpost'
-  : 'com.tumbleweedlabs.outpost.dev';
+export default ({ config }: ConfigContext): ExpoConfig => {
+  const manifest = loadIdentityManifest();
+  const variant = resolveVariantName(process.env.APP_VARIANT);
+  const identity = resolveIdentity(manifest, variant, process.env);
 
-export default ({ config }: ConfigContext): ExpoConfig => ({
-  ...config,
-  name: IS_PRODUCTION ? 'Outpost' : 'Outpost Dev',
-  slug: 'outpost',
-  version: '0.1.0',
-  // ADR-0035: Phones rotate on every screen; tablets support every orientation.
-  orientation: 'default',
-  scheme: BUNDLE_ID,
-  userInterfaceStyle: 'automatic',
-  ios: {
-    supportsTablet: true,
-    bundleIdentifier: BUNDLE_ID,
-  },
-  android: {
-    package: BUNDLE_ID,
-  },
-  plugins: [
-    'expo-router',
-    'expo-font',
-    'expo-splash-screen',
-    'expo-status-bar',
-  ],
-  experiments: {
-    typedRoutes: true,
-  },
-});
+  const baseConfig: ExpoConfig = {
+    ...config,
+    name: identity.displayName,
+    slug: 'outpost',
+    version: '0.1.0',
+    // ADR-0035: Phones rotate on every screen; tablets support every orientation.
+    orientation: 'default',
+    scheme: identity.oauth.scheme,
+    userInterfaceStyle: 'automatic',
+    ios: {
+      supportsTablet: true,
+      bundleIdentifier: identity.ios.bundleIdentifier,
+      ...(identity.iosTeamId ? { appleTeamId: identity.iosTeamId } : {}),
+    },
+    android: {
+      package: identity.android.applicationId,
+      allowBackup: false,
+      blockedPermissions: [
+        'android.permission.READ_EXTERNAL_STORAGE',
+        'android.permission.WRITE_EXTERNAL_STORAGE',
+      ],
+    },
+    extra: {
+      ...config.extra,
+      outpostIdentity: identity,
+    },
+    plugins: [
+      'expo-router',
+      'expo-font',
+      'expo-splash-screen',
+      'expo-status-bar',
+      'expo-web-browser',
+      [
+        'expo-camera',
+        {
+          cameraPermission: 'Outpost uses the camera to scan Mobile Pairing QR codes.',
+          microphonePermission: false,
+          recordAudioAndroid: false,
+          barcodeScannerEnabled: true,
+        },
+      ],
+      [
+        'expo-sqlite',
+        {
+          enableFTS: true,
+          useSQLCipher: false,
+        },
+      ],
+      [
+        'expo-file-system',
+        {
+          enableFileSharing: false,
+          supportsOpeningDocumentsInPlace: false,
+        },
+      ],
+    ],
+    experiments: {
+      typedRoutes: true,
+    },
+  };
+
+  return withBackupExclusion(
+    withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
+      variant: identity.variant,
+    }),
+    { appGroup: identity.ios.appGroup },
+  );
+};

@@ -17,6 +17,7 @@ const config = getDefaultConfig(projectRoot);
 config.watchFolders = [packagesRoot];
 config.resolver.nodeModulesPaths = [path.resolve(projectRoot, 'node_modules')];
 config.resolver.extraNodeModules = {
+  '@outpost/api-client': path.resolve(packagesRoot, 'api-client'),
   '@outpost/design-tokens': path.resolve(packagesRoot, 'design-tokens/src'),
 };
 const escapedWebRoot = webRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
