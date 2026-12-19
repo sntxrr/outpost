@@ -155,7 +155,7 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 		if form.Get("token") == "" {
 			return nil, oauthRequestError("invalid_request")
 		}
-		return nil, svc.RevokeOAuthToken(ctx, form.Get("client_id"), form.Get("token"))
+		return nil, svc.RevokeOAuthToken(ctx, form.Get("client_id"), form.Get("token"), ClientInfoFromContext(ctx).IP)
 	}))
 
 	root.Post(auth.OAuthRegisterPath, func(w http.ResponseWriter, r *http.Request) {

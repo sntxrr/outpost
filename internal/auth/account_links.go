@@ -827,6 +827,8 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 			return err
 		}
 	}
+	var revokedAPI []RevokedOAuthFamily
+	var revokedMCP []string
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		now := db.FormatTime(s.clock.Now())
 		link, err := q.ConsumeResetLink(ctx, sqlcgen.ConsumeResetLinkParams{TokenHash: hash, Kind: string(kind), ExpiresAt: now})
@@ -844,36 +846,53 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 			return ErrInvalidAccountLink
 		}
 		workspaceID = user.WorkspaceID
-		if err := applyAccountRecovery(ctx, q, user, kind, passwordHash, now); err != nil {
+		reason := OAuthTeardownReasonPasswordReset
+		if kind == ResetTOTP {
+			reason = OAuthTeardownReasonTOTPReset
+		}
+		revokedAPI, revokedMCP, err = applyAccountRecovery(ctx, q, user, kind, passwordHash, now, oauthTeardownParams{
+			WorkspaceID: user.WorkspaceID,
+			ActorType:   "user",
+			ActorID:     user.ID,
+			Reason:      reason,
+			ClientIP:    clientIP,
+			NowStr:      now,
+			TxHook:      s.pushRelayTxHook(),
+		})
+		if err != nil {
 			return err
 		}
 		return insertAuditLog(ctx, q, now, userAudit(user.ID, user.toPublic(), auditResetRedeemedAction[kind], clientIP))
 	})
 	if err == nil {
+		s.finishOAuthFamilyTeardown(revokedAPI)
+		for _, fam := range revokedMCP {
+			s.disconnectCredential(fam)
+		}
 		s.disconnectWorkspace(workspaceID)
 	}
 	return err
 }
 
-func applyAccountRecovery(ctx context.Context, q *sqlcgen.Queries, user userRecord, kind ResetKind, passwordHash, now string) error {
+func applyAccountRecovery(ctx context.Context, q *sqlcgen.Queries, user userRecord, kind ResetKind, passwordHash, now string, teardown oauthTeardownParams) ([]RevokedOAuthFamily, []string, error) {
 	switch kind {
 	case ResetPassword:
 		if err := q.UpdateUserPasswordHash(ctx, sqlcgen.UpdateUserPasswordHashParams{
 			ID: user.ID, PasswordHash: nullStr(passwordHash), UpdatedAt: now,
 		}); err != nil {
-			return err
+			return nil, nil, err
 		}
 	case ResetTOTP:
 		if err := q.DisableUserTOTP(ctx, sqlcgen.DisableUserTOTPParams{ID: user.ID, UpdatedAt: now}); err != nil {
-			return err
+			return nil, nil, err
 		}
 		if err := q.DeleteUserRecoveryCodes(ctx, user.ID); err != nil {
-			return err
+			return nil, nil, err
 		}
 	default:
-		return ErrInvalidAccountLink
+		return nil, nil, ErrInvalidAccountLink
 	}
-	return revokeAccountCredentials(ctx, q, user.ID, user.WorkspaceID, now)
+	return revokeAccountCredentials(ctx, q, user.ID, user.WorkspaceID, now, teardown)
 }
 
 // Put the token in the fragment so copying or opening a link does not put

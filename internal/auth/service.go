@@ -211,6 +211,7 @@ type Options struct {
 	OnMCPToolsChanged      func(credID string)
 	OnMCPCredentialRevoked func(credID string)
 	OnMCPWorkspaceDisabled func(workspaceID string)
+	OAuthPushRelay         OAuthPushRelayHook
 	OIDCHTTPClient         *http.Client
 	ProviderNetwork        outbound.Network
 	CIMDFetcher            *outbound.CIMDFetcher
@@ -251,6 +252,7 @@ type Service struct {
 	crypto               *crypto.Service
 	drive                WorkspaceStorageLifecycle
 	accountEmailQueue    atomic.Pointer[accountEmailQueueHolder]
+	oauthPushRelay       atomic.Pointer[oauthPushRelayHolder]
 	provisioners         []WorkspaceProvisioner
 	clock                clock.Clock
 	cfgFn                func() *config.Config
@@ -361,6 +363,9 @@ func NewService(opts Options) (*Service, error) {
 	}
 	if opts.AccountEmailQueue != nil {
 		svc.SetAccountEmailQueue(opts.AccountEmailQueue)
+	}
+	if opts.OAuthPushRelay != nil {
+		svc.SetOAuthPushRelayHook(opts.OAuthPushRelay)
 	}
 	return svc, nil
 }

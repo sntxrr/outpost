@@ -16,6 +16,8 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/db"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/sse"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
@@ -1217,4 +1219,587 @@ func TestMobileOAuthRefreshRetryFirstUseInvalidation(t *testing.T) {
 			t.Fatalf("unexpected concurrent outcome: meStatus=%d retryStatus=%d retryTok=%+v", meStatus, retryStatus, retryTok)
 		}
 	})
+}
+
+type appPushRelayRecorder struct {
+	mu      sync.Mutex
+	txBatches [][]auth.RevokedOAuthFamily
+	post    []auth.RevokedOAuthFamily
+}
+
+func (r *appPushRelayRecorder) OnOAuthFamiliesTeardownTx(_ context.Context, _ *sqlcgen.Queries, revoked []auth.RevokedOAuthFamily) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.txBatches = append(r.txBatches, append([]auth.RevokedOAuthFamily(nil), revoked...))
+	return nil
+}
+
+func (r *appPushRelayRecorder) OnOAuthFamilyRevoked(revoked auth.RevokedOAuthFamily) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.post = append(r.post, revoked)
+}
+
+func (r *appPushRelayRecorder) take() (txBatches [][]auth.RevokedOAuthFamily, post []auth.RevokedOAuthFamily) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, b := range r.txBatches {
+		txBatches = append(txBatches, append([]auth.RevokedOAuthFamily(nil), b...))
+	}
+	post = append([]auth.RevokedOAuthFamily(nil), r.post...)
+	r.txBatches = nil
+	r.post = nil
+	return txBatches, post
+}
+
+func exchangeMobileOAuthWithMeta(t *testing.T, ti *testutil.TestInstance, session *http.Cookie, deviceName, platform string) (oauthTestTokens, string) {
+	t.Helper()
+	q := mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read workspace:write offline_access")
+	q.Set("device_name", deviceName)
+	q.Set("device_platform", platform)
+	code, _ := approveMobileOAuthCode(t, ti, session, q)
+	status, tokens := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {auth.ClientIDMobile},
+		"redirect_uri":  {mobileStoreRedirect},
+		"code":          {code},
+		"code_verifier": {oauthVerifier},
+	})
+	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
+		t.Fatalf("exchangeMobileOAuthWithMeta = (%d, %+v)", status, tokens)
+	}
+	return tokens, code
+}
+
+func assertSSERevokedAndClosed(t *testing.T, stream *http.Response) {
+	t.Helper()
+	body, err := io.ReadAll(stream.Body)
+	_ = stream.Body.Close()
+	if err != nil {
+		t.Fatalf("read revoked SSE stream: %v", err)
+	}
+	wantFrame := "event: " + sse.EventAuthRevoked + "\ndata: {\"reason\":\"token_revoked\"}\n\n"
+	if !strings.Contains(string(body), wantFrame) {
+		t.Fatalf("revoked SSE body = %q, want %q", string(body), wantFrame)
+	}
+	if strings.Contains(string(body), sse.EventAuthExpired) {
+		t.Fatalf("revoked SSE body unexpectedly contained auth.expired: %q", string(body))
+	}
+}
+
+type appOAuthAuditRow struct {
+	ActorType   string
+	ActorID     string
+	Action      string
+	TargetType  string
+	TargetID    string
+	ClientIP    string
+	MetadataRaw string
+	Metadata    map[string]any
+}
+
+func assertSingleOAuthTeardownAudit(t *testing.T, ti *testutil.TestInstance, familyID, wantAction, wantReason, wantClientID, wantPlatform, wantActorType, wantActorID string, forbiddenSecrets ...string) {
+	t.Helper()
+	rows, err := ti.DB.Reader().QueryContext(t.Context(), `
+		SELECT actor_type, actor_id, action, COALESCE(target_type, ''), COALESCE(target_id, ''),
+		       COALESCE(client_ip, ''), metadata_json
+		FROM audit_logs
+		WHERE target_id = ? AND target_type = 'oauth_family'
+		ORDER BY created_at ASC, id ASC`, familyID)
+	if err != nil {
+		t.Fatalf("query audit_logs for %s: %v", familyID, err)
+	}
+	defer rows.Close()
+
+	var entries []appOAuthAuditRow
+	for rows.Next() {
+		var r appOAuthAuditRow
+		if err := rows.Scan(&r.ActorType, &r.ActorID, &r.Action, &r.TargetType, &r.TargetID, &r.ClientIP, &r.MetadataRaw); err != nil {
+			t.Fatalf("scan audit_logs: %v", err)
+		}
+		if err := json.Unmarshal([]byte(r.MetadataRaw), &r.Metadata); err != nil {
+			t.Fatalf("unmarshal audit metadata %q: %v", r.MetadataRaw, err)
+		}
+		entries = append(entries, r)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("audit entries for %s = %d, want 1 (%+v)", familyID, len(entries), entries)
+	}
+	got := entries[0]
+	if got.Action != wantAction || got.ActorType != wantActorType || (wantActorID != "" && got.ActorID != wantActorID) {
+		t.Fatalf("audit entry for %s = %+v, want action=%q actor=(%q, %q)", familyID, got, wantAction, wantActorType, wantActorID)
+	}
+	if got.Metadata["family_id"] != familyID || got.Metadata["client_id"] != wantClientID || got.Metadata["reason"] != wantReason {
+		t.Fatalf("audit metadata for %s = %+v, want family_id=%q client_id=%q reason=%q", familyID, got.Metadata, familyID, wantClientID, wantReason)
+	}
+	if wantPlatform != "" {
+		if got.Metadata["device_platform"] != wantPlatform {
+			t.Fatalf("audit device_platform for %s = %v, want %q", familyID, got.Metadata["device_platform"], wantPlatform)
+		}
+	} else if _, hasPlatform := got.Metadata["device_platform"]; hasPlatform {
+		t.Fatalf("unexpected device_platform key in metadata for %s: %+v", familyID, got.Metadata)
+	}
+	for _, secret := range forbiddenSecrets {
+		if secret != "" && strings.Contains(got.MetadataRaw, secret) {
+			t.Fatalf("audit metadata for %s leaked forbidden string %q: %s", familyID, secret, got.MetadataRaw)
+		}
+	}
+}
+
+func assertOAuthFamilyRemoved(t *testing.T, ti *testutil.TestInstance, familyID string) {
+	t.Helper()
+	var famCount, tokCount int
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_families WHERE id = ?`, familyID).Scan(&famCount); err != nil || famCount != 0 {
+		t.Fatalf("oauth_families count for %s = (%d, %v), want 0", familyID, famCount, err)
+	}
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?`, familyID).Scan(&tokCount); err != nil || tokCount != 0 {
+		t.Fatalf("oauth_tokens count for %s = (%d, %v), want 0", familyID, tokCount, err)
+	}
+}
+
+func assertPushRelaySawFamily(t *testing.T, hook *appPushRelayRecorder, familyID string, wantReason auth.OAuthTeardownReason) {
+	t.Helper()
+	txBatches, post := hook.take()
+	assertPushRelayBatchesContain(t, txBatches, post, familyID, wantReason)
+}
+
+func assertPushRelayBatchesContain(t *testing.T, txBatches [][]auth.RevokedOAuthFamily, post []auth.RevokedOAuthFamily, familyID string, wantReason auth.OAuthTeardownReason) {
+	t.Helper()
+	var sawTx, sawPost bool
+	for _, batch := range txBatches {
+		for _, ev := range batch {
+			if ev.FamilyID == familyID && ev.Reason == wantReason {
+				sawTx = true
+			}
+		}
+	}
+	for _, ev := range post {
+		if ev.FamilyID == familyID && ev.Reason == wantReason {
+			sawPost = true
+		}
+	}
+	if !sawTx || !sawPost {
+		t.Fatalf("Push Relay hook for family %s reason=%q: sawTx=%v sawPost=%v (tx=%+v post=%+v)", familyID, wantReason, sawTx, sawPost, txBatches, post)
+	}
+}
+
+func TestUnifiedOAuthTeardownDirectReplayAndSessionPaths(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+		"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+	}))
+	pushHook := &appPushRelayRecorder{}
+	ti.Instance.Auth().SetOAuthPushRelayHook(pushHook)
+
+	const password = "correct horse battery staple"
+	admin, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", password)
+
+	// Seed Workspace content marker so we prove teardown audit logs never leak Workspace content.
+	const workspaceSecret = "WORKSPACE_SECRET_CONTENT_MARKER_1035"
+	noteResp, noteBody := doJSONReq(t, ti, http.MethodPost, "/api/v1/notes", map[string]any{
+		"name":    workspaceSecret + ".md",
+		"content": "Private workspace body " + workspaceSecret,
+	}, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, noteResp, noteBody, http.StatusCreated, "")
+
+	// 1a. POST /api/v1/oauth/revoke with live SSE stream (refresh token).
+	mobRevoke, _ := exchangeMobileOAuthWithMeta(t, ti, session, "Secret Revoke iPhone", "ios")
+	revokeStream := openOAuthEvents(t, ti, mobRevoke.Access)
+	st, res := oauthPostWithHeaders(t, ti, "revoke", url.Values{
+		"client_id": {auth.ClientIDMobile},
+		"token":     {mobRevoke.Refresh},
+	}, map[string]string{"X-Forwarded-For": "203.0.113.11"})
+	if st != http.StatusOK {
+		t.Fatalf("POST /oauth/revoke = (%d, %q)", st, res.Error)
+	}
+	assertSSERevokedAndClosed(t, revokeStream)
+	assertOAuthFamilyRemoved(t, ti, mobRevoke.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobRevoke.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonRevoke), auth.ClientIDMobile, "ios", "user", admin.ID, mobRevoke.Access, mobRevoke.Refresh, "Secret Revoke iPhone", workspaceSecret)
+	assertPushRelaySawFamily(t, pushHook, mobRevoke.FamilyID, auth.OAuthTeardownReasonRevoke)
+	// Repeat revoke is idempotent and writes no duplicate audit entry.
+	if st, _ := oauthPost(t, ti, "revoke", url.Values{"client_id": {auth.ClientIDMobile}, "token": {mobRevoke.Refresh}}); st != http.StatusOK {
+		t.Fatalf("repeat /oauth/revoke status = %d, want 200", st)
+	}
+	assertSingleOAuthTeardownAudit(t, ti, mobRevoke.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonRevoke), auth.ClientIDMobile, "ios", "user", admin.ID)
+
+	// 1b. POST /api/v1/oauth/revoke works with refresh token even AFTER access token has expired.
+	mobExpiredAcc, _ := exchangeMobileOAuthWithMeta(t, ti, session, "Expired Access Phone", "android")
+	ti.Clock.Advance(16 * time.Minute)
+	resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(mobExpiredAcc.Access))
+	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+	if st, _ := oauthPost(t, ti, "revoke", url.Values{"client_id": {auth.ClientIDMobile}, "token": {mobExpiredAcc.Refresh}}); st != http.StatusOK {
+		t.Fatalf("revoke with expired access token status = %d, want 200", st)
+	}
+	assertOAuthFamilyRemoved(t, ti, mobExpiredAcc.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobExpiredAcc.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonRevoke), auth.ClientIDMobile, "android", "user", admin.ID, mobExpiredAcc.Access, mobExpiredAcc.Refresh, "Expired Access Phone")
+	assertPushRelaySawFamily(t, pushHook, mobExpiredAcc.FamilyID, auth.OAuthTeardownReasonRevoke)
+
+	// 2. POST /api/v1/auth/logout with OAuth Bearer token.
+	mobLogout, _ := exchangeMobileOAuthWithMeta(t, ti, session, "Secret Logout Pixel", "android")
+	logoutStream := openOAuthEvents(t, ti, mobLogout.Access)
+	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/logout", nil, nil, bearer(mobLogout.Access))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	assertSSERevokedAndClosed(t, logoutStream)
+	assertOAuthFamilyRemoved(t, ti, mobLogout.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobLogout.FamilyID, "auth.logout", string(auth.OAuthTeardownReasonLogout), auth.ClientIDMobile, "android", "user", admin.ID, mobLogout.Access, mobLogout.Refresh, "Secret Logout Pixel", workspaceSecret)
+	assertPushRelaySawFamily(t, pushHook, mobLogout.FamilyID, auth.OAuthTeardownReasonLogout)
+
+	// 3. Remote sign-out seam (RevokeOAuthFamily, used by #1038 DELETE /api/v1/me/devices/{id}).
+	mobRemote, _ := exchangeMobileOAuthWithMeta(t, ti, session, "Remote Sign-out iPad", "ios")
+	remoteStream := openOAuthEvents(t, ti, mobRemote.Access)
+	if err := ti.Instance.Auth().RevokeOAuthFamily(t.Context(), admin.ID, admin.WorkspaceID, mobRemote.FamilyID, "198.51.100.55"); err != nil {
+		t.Fatalf("RevokeOAuthFamily: %v", err)
+	}
+	assertSSERevokedAndClosed(t, remoteStream)
+	assertOAuthFamilyRemoved(t, ti, mobRemote.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobRemote.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonDeviceRevoked), auth.ClientIDMobile, "ios", "user", admin.ID, mobRemote.Access, mobRemote.Refresh, "Remote Sign-out iPad")
+	assertPushRelaySawFamily(t, pushHook, mobRemote.FamilyID, auth.OAuthTeardownReasonDeviceRevoked)
+
+	// 4. Auth-code replay tears down the mobile family, disconnects SSE with auth.revoked, and audits once.
+	mobReplay, usedCode := exchangeMobileOAuthWithMeta(t, ti, session, "Replay Attack Phone", "ios")
+	replayStream := openOAuthEvents(t, ti, mobReplay.Access)
+	st, rej := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {auth.ClientIDMobile},
+		"redirect_uri":  {mobileStoreRedirect},
+		"code":          {usedCode},
+		"code_verifier": {oauthVerifier},
+	})
+	if st != http.StatusBadRequest || rej.Error != "invalid_grant" {
+		t.Fatalf("auth-code replay = (%d, %q), want (400, invalid_grant)", st, rej.Error)
+	}
+	assertSSERevokedAndClosed(t, replayStream)
+	assertOAuthFamilyRemoved(t, ti, mobReplay.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobReplay.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonCodeReplayed), auth.ClientIDMobile, "ios", "user", admin.ID, mobReplay.Access, mobReplay.Refresh, usedCode, "Replay Attack Phone")
+	assertPushRelaySawFamily(t, pushHook, mobReplay.FamilyID, auth.OAuthTeardownReasonCodeReplayed)
+
+	// 5. Refresh-token reuse tears down the mobile family, disconnects SSE with auth.revoked, and writes auth.oauth_refresh_reused.
+	mobReuse, _ := exchangeMobileOAuthWithMeta(t, ti, session, "Reuse Attack Phone", "android")
+	st, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mobReuse.Refresh, "att-reuse-1"))
+	if st != http.StatusOK {
+		t.Fatalf("initial mobile refresh = (%d, %+v)", st, rotated)
+	}
+	reuseStream := openOAuthEvents(t, ti, rotated.Access)
+	st, rej = oauthPost(t, ti, "token", mobileRefreshForm(mobReuse.Refresh, "att-wrong-2"))
+	if st != http.StatusBadRequest || rej.Error != "invalid_grant" {
+		t.Fatalf("refresh reuse = (%d, %q), want (400, invalid_grant)", st, rej.Error)
+	}
+	assertSSERevokedAndClosed(t, reuseStream)
+	assertOAuthFamilyRemoved(t, ti, mobReuse.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobReuse.FamilyID, "auth.oauth_refresh_reused", string(auth.OAuthTeardownReasonRefreshReused), auth.ClientIDMobile, "android", "user", admin.ID, mobReuse.Access, mobReuse.Refresh, rotated.Access, rotated.Refresh, "Reuse Attack Phone")
+	assertPushRelaySawFamily(t, pushHook, mobReuse.FamilyID, auth.OAuthTeardownReasonRefreshReused)
+
+	// 6. Browser session revocation and browser logout tear down session-bound desktop OAuth families
+	// via unified teardown while leaving sessionless mobile OAuth families signed in.
+	session2 := loginAccount(t, ti, "admin", password)
+	deskStatus, deskOnS2 := oauthPost(t, ti, "token", oauthCode(t, ti, session2, "workspace:read offline_access"))
+	if deskStatus != http.StatusOK {
+		t.Fatalf("desktop exchange on session2 = %d", deskStatus)
+	}
+	mobSurvivor, _ := exchangeMobileOAuthWithMeta(t, ti, session2, "Surviving Phone", "ios")
+	deskS2Stream := openOAuthEvents(t, ti, deskOnS2.Access)
+
+	// Look up session2's ID from /api/v1/me/sessions and revoke it from session1.
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me/sessions", nil, session, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	var sessPage struct {
+		Items []struct {
+			ID      string `json:"id"`
+			Current bool   `json:"current"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(body, &sessPage); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	var session2ID string
+	for _, item := range sessPage.Items {
+		if !item.Current {
+			session2ID = item.ID
+			break
+		}
+	}
+	if session2ID == "" {
+		t.Fatalf("could not find non-current session2 ID in %+v", sessPage.Items)
+	}
+	resp, body = doJSONReq(t, ti, http.MethodDelete, "/api/v1/me/sessions/"+session2ID, nil, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	assertSSERevokedAndClosed(t, deskS2Stream)
+	assertOAuthFamilyRemoved(t, ti, deskOnS2.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, deskOnS2.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonSessionRevoked), auth.ClientIDDesktop, "", "user", admin.ID, deskOnS2.Access, deskOnS2.Refresh)
+	assertPushRelaySawFamily(t, pushHook, deskOnS2.FamilyID, auth.OAuthTeardownReasonSessionRevoked)
+	// Mobile family approved by session2 MUST survive session2 revocation!
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(mobSurvivor.Access))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// Also verify browser logout on session3 tears down session3's desktop family while mobile survives.
+	session3 := loginAccount(t, ti, "admin", password)
+	deskStatus, deskOnS3 := oauthPost(t, ti, "token", oauthCode(t, ti, session3, "workspace:read offline_access"))
+	if deskStatus != http.StatusOK {
+		t.Fatalf("desktop exchange on session3 = %d", deskStatus)
+	}
+	deskS3Stream := openOAuthEvents(t, ti, deskOnS3.Access)
+	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/logout", nil, session3, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	assertSSERevokedAndClosed(t, deskS3Stream)
+	assertOAuthFamilyRemoved(t, ti, deskOnS3.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, deskOnS3.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonSessionRevoked), auth.ClientIDDesktop, "", "user", admin.ID, deskOnS3.Access, deskOnS3.Refresh)
+	assertPushRelaySawFamily(t, pushHook, deskOnS3.FamilyID, auth.OAuthTeardownReasonSessionRevoked)
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(mobSurvivor.Access))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+}
+
+func TestUnifiedOAuthTeardownPasswordChangeBrowsersPhonesAndMCP(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t)
+	pushHook := &appPushRelayRecorder{}
+	ti.Instance.Auth().SetOAuthPushRelayHook(pushHook)
+
+	const pass1 = "initial password number one"
+	const pass2 = "second password number two"
+	const pass3 = "third password number three"
+	const pass4 = "fourth password number four"
+
+	admin, browserA := setupAdminHTTP(t, ti, "admin@example.test", "admin", pass1)
+	headers := sameOriginHeaders(ti)
+
+	browserB := loginAccount(t, ti, "admin", pass1)
+	deskStatus, deskOnA := oauthPost(t, ti, "token", oauthCode(t, ti, browserA, "workspace:read offline_access"))
+	if deskStatus != http.StatusOK {
+		t.Fatalf("deskOnA exchange = %d", deskStatus)
+	}
+	deskStatus, deskOnB := oauthPost(t, ti, "token", oauthCode(t, ti, browserB, "workspace:read offline_access"))
+	if deskStatus != http.StatusOK {
+		t.Fatalf("deskOnB exchange = %d", deskStatus)
+	}
+	mob, _ := exchangeMobileOAuthWithMeta(t, ti, browserA, "User Primary iPhone", "ios")
+	mcpConn := seedActiveMCPOAuthConnection(t, ti, admin.ID, admin.WorkspaceID, "Claude Desktop", auth.MCPPermissions{})
+
+	countMCP := func() int {
+		t.Helper()
+		var n int
+		if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_families WHERE id = ?`, mcpConn.familyID).Scan(&n); err != nil {
+			t.Fatalf("count mcp family: %v", err)
+		}
+		return n
+	}
+
+	// 1. Unticked password change (revoke_other_sessions=false, revoke_mcp_connections=false):
+	// leaves browsers, desktop families, mobile families, AND MCP connections signed in.
+	resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/me/security/password", map[string]any{
+		"current_password":       pass1,
+		"new_password":           pass2,
+		"revoke_other_sessions":  false,
+		"revoke_mcp_connections": false,
+	}, browserA, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	for _, check := range []struct {
+		name   string
+		cookie *http.Cookie
+		hdr    map[string]string
+	}{
+		{"browserB", browserB, nil},
+		{"deskOnA", nil, bearer(deskOnA.Access)},
+		{"deskOnB", nil, bearer(deskOnB.Access)},
+		{"mobile", nil, bearer(mob.Access)},
+	} {
+		r, b := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, check.cookie, check.hdr)
+		assertAccountStatus(t, r, b, http.StatusOK, "")
+	}
+	if countMCP() != 1 {
+		t.Fatalf("unticked password change unexpectedly revoked MCP family")
+	}
+	if txGot, postGot := pushHook.take(); len(txGot) != 0 || len(postGot) != 0 {
+		t.Fatalf("unticked password change fired Push Relay hook: tx=%+v post=%+v", txGot, postGot)
+	}
+
+	// 2. Ticked password change (revoke_other_sessions=true, revoke_mcp_connections=false):
+	// revokes other browser sessions, other desktop OAuth families, AND sessionless mobile families
+	// (with SSE auth.revoked, audit, and Push Relay hook), while keeping current browser, current
+	// session's desktop family, AND MCP connections intact.
+	mobStream := openOAuthEvents(t, ti, mob.Access)
+	deskBStream := openOAuthEvents(t, ti, deskOnB.Access)
+	stepUpAccount(t, ti, browserA, pass2)
+	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/me/security/password", map[string]any{
+		"current_password":       pass2,
+		"new_password":           pass3,
+		"revoke_other_sessions":  true,
+		"revoke_mcp_connections": false,
+	}, browserA, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	assertSSERevokedAndClosed(t, mobStream)
+	assertSSERevokedAndClosed(t, deskBStream)
+	assertOAuthFamilyRemoved(t, ti, mob.FamilyID)
+	assertOAuthFamilyRemoved(t, ti, deskOnB.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mob.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonPasswordChanged), auth.ClientIDMobile, "ios", "user", admin.ID, mob.Access, mob.Refresh, "User Primary iPhone")
+	assertSingleOAuthTeardownAudit(t, ti, deskOnB.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonPasswordChanged), auth.ClientIDDesktop, "", "user", admin.ID, deskOnB.Access, deskOnB.Refresh)
+
+	txBatches, postEvents := pushHook.take()
+	assertPushRelayBatchesContain(t, txBatches, postEvents, mob.FamilyID, auth.OAuthTeardownReasonPasswordChanged)
+	assertPushRelayBatchesContain(t, txBatches, postEvents, deskOnB.FamilyID, auth.OAuthTeardownReasonPasswordChanged)
+
+	// Other browser and revoked tokens are rejected; current browser, deskOnA, and MCP survive!
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, browserB, nil)
+	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(mob.Access))
+	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, browserA, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(deskOnA.Access))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if countMCP() != 1 {
+		t.Fatalf("revoke_other_sessions=true without revoke_mcp_connections should preserve MCP family")
+	}
+
+	// 3. Separate MCP toggle (revoke_other_sessions=false, revoke_mcp_connections=true):
+	// revokes MCP family while leaving a newly signed-in phone intact.
+	mob2, _ := exchangeMobileOAuthWithMeta(t, ti, browserA, "Second Phone", "android")
+	stepUpAccount(t, ti, browserA, pass3)
+	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/me/security/password", map[string]any{
+		"current_password":       pass3,
+		"new_password":           pass4,
+		"revoke_other_sessions":  false,
+		"revoke_mcp_connections": true,
+	}, browserA, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	if countMCP() != 0 {
+		t.Fatalf("revoke_mcp_connections=true did not revoke MCP family")
+	}
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(mob2.Access))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if txGot, postGot := pushHook.take(); len(txGot) != 0 || len(postGot) != 0 {
+		t.Fatalf("revoke_mcp_connections=true alone should not fire API Push Relay hook: tx=%+v post=%+v", txGot, postGot)
+	}
+}
+
+func TestUnifiedOAuthTeardownRecoverySuspensionDeletionAndBreakGlass(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t)
+	pushHook := &appPushRelayRecorder{}
+	ti.Instance.Auth().SetOAuthPushRelayHook(pushHook)
+
+	const adminPass = "admin password very strong"
+	const alicePass1 = "alice password number one"
+	const alicePass2 = "alice password number two"
+	headers := sameOriginHeaders(ti)
+
+	admin, adminCookie := setupAdminHTTP(t, ti, "admin@example.test", "admin", adminPass)
+	resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/admin/users", map[string]string{
+		"email":    "alice@example.test",
+		"username": "alice",
+		"password": alicePass1,
+	}, adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	var alice auth.User
+	if err := json.Unmarshal(body, &alice); err != nil || alice.ID == "" {
+		t.Fatalf("decode alice: %v (%s)", err, body)
+	}
+
+	issueResetToken := func(kind string) string {
+		t.Helper()
+		stepUpAccount(t, ti, adminCookie, adminPass)
+		r, b := doJSONReq(t, ti, http.MethodPost, "/api/v1/admin/users/"+alice.ID+"/reset-links", map[string]string{
+			"kind": kind,
+		}, adminCookie, headers)
+		assertAccountStatus(t, r, b, http.StatusCreated, "")
+		var linkResp struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(b, &linkResp); err != nil || linkResp.URL == "" {
+			t.Fatalf("decode reset link (%s): %v (%s)", kind, err, b)
+		}
+		u, err := url.Parse(linkResp.URL)
+		if err != nil {
+			t.Fatalf("parse reset link URL: %v", err)
+		}
+		return strings.TrimPrefix(u.Fragment, "token=")
+	}
+
+	// 1. Password reset link redemption tears down mobile family + MCP, emits SSE auth.revoked, audits, fires Push Relay hook.
+	aliceCookie := loginAccount(t, ti, "alice", alicePass1)
+	mobResetPW, _ := exchangeMobileOAuthWithMeta(t, ti, aliceCookie, "Alice Reset PW Phone", "ios")
+	mcpConn := seedActiveMCPOAuthConnection(t, ti, alice.ID, alice.WorkspaceID, "Alice Claude", auth.MCPPermissions{})
+	resetPWStream := openOAuthEvents(t, ti, mobResetPW.Access)
+
+	pwToken := issueResetToken("password")
+	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/reset/password", map[string]string{
+		"token":    pwToken,
+		"password": alicePass2,
+	}, nil, nil)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	assertSSERevokedAndClosed(t, resetPWStream)
+	assertOAuthFamilyRemoved(t, ti, mobResetPW.FamilyID)
+	assertOAuthFamilyRemoved(t, ti, mcpConn.familyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobResetPW.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonPasswordReset), auth.ClientIDMobile, "ios", "user", alice.ID, mobResetPW.Access, mobResetPW.Refresh, "Alice Reset PW Phone")
+	assertPushRelaySawFamily(t, pushHook, mobResetPW.FamilyID, auth.OAuthTeardownReasonPasswordReset)
+
+	// 2. TOTP reset link redemption tears down mobile family with reason=totp_reset.
+	aliceCookie = loginAccount(t, ti, "alice", alicePass2)
+	_ = enrollOAuthTOTP(t, ti, aliceCookie)
+	mobResetTOTP, _ := exchangeMobileOAuthWithMeta(t, ti, aliceCookie, "Alice Reset TOTP Phone", "android")
+	resetTOTPStream := openOAuthEvents(t, ti, mobResetTOTP.Access)
+
+	totpToken := issueResetToken("totp")
+	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/reset/totp", map[string]string{
+		"token": totpToken,
+	}, nil, nil)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	assertSSERevokedAndClosed(t, resetTOTPStream)
+	assertOAuthFamilyRemoved(t, ti, mobResetTOTP.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobResetTOTP.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonTOTPReset), auth.ClientIDMobile, "android", "user", alice.ID, mobResetTOTP.Access, mobResetTOTP.Refresh, "Alice Reset TOTP Phone")
+	assertPushRelaySawFamily(t, pushHook, mobResetTOTP.FamilyID, auth.OAuthTeardownReasonTOTPReset)
+
+	// 3. Admin suspension tears down mobile family with reason=user_suspended, actor=admin, and empty client_ip (never leaking Admin IP to User Security Activity).
+	aliceCookie = loginAccount(t, ti, "alice", alicePass2)
+	mobSuspend, _ := exchangeMobileOAuthWithMeta(t, ti, aliceCookie, "Alice Suspend Phone", "ios")
+	suspendStream := openOAuthEvents(t, ti, mobSuspend.Access)
+
+	stepUpAccount(t, ti, adminCookie, adminPass)
+	resp, body = doJSONReq(t, ti, http.MethodPatch, "/api/v1/admin/users/"+alice.ID, map[string]string{"status": "suspended"}, adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	assertSSERevokedAndClosed(t, suspendStream)
+	assertOAuthFamilyRemoved(t, ti, mobSuspend.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobSuspend.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonUserSuspended), auth.ClientIDMobile, "ios", "user", admin.ID, mobSuspend.Access, mobSuspend.Refresh, "Alice Suspend Phone")
+	var suspendAuditIP sql.NullString
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT client_ip FROM audit_logs WHERE target_id = ? AND target_type = 'oauth_family'`, mobSuspend.FamilyID).Scan(&suspendAuditIP); err != nil || suspendAuditIP.Valid {
+		t.Fatalf("suspension teardown audit client_ip = (%v, %v), want NULL (must not expose Admin IP in User Security Activity)", suspendAuditIP, err)
+	}
+	assertPushRelaySawFamily(t, pushHook, mobSuspend.FamilyID, auth.OAuthTeardownReasonUserSuspended)
+
+	// 4. Admin user deletion runs unified teardown BEFORE q.DeleteAccount cascade:
+	// SSE receives auth.revoked, audit persists AFTER user deletion (with empty client_ip), and Push Relay hook fires.
+	resp, body = doJSONReq(t, ti, http.MethodPatch, "/api/v1/admin/users/"+alice.ID, map[string]string{"status": "active"}, adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	aliceCookie = loginAccount(t, ti, "alice", alicePass2)
+	mobDelete, _ := exchangeMobileOAuthWithMeta(t, ti, aliceCookie, "Alice Delete Phone", "android")
+	deleteStream := openOAuthEvents(t, ti, mobDelete.Access)
+
+	stepUpAccount(t, ti, adminCookie, adminPass)
+	resp, body = doJSONReq(t, ti, http.MethodDelete, "/api/v1/admin/users/"+alice.ID, nil, adminCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	assertSSERevokedAndClosed(t, deleteStream)
+	assertOAuthFamilyRemoved(t, ti, mobDelete.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobDelete.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonUserDeleted), auth.ClientIDMobile, "android", "user", admin.ID, mobDelete.Access, mobDelete.Refresh, "Alice Delete Phone")
+	var deleteAuditIP sql.NullString
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT client_ip FROM audit_logs WHERE target_id = ? AND target_type = 'oauth_family'`, mobDelete.FamilyID).Scan(&deleteAuditIP); err != nil || deleteAuditIP.Valid {
+		t.Fatalf("deletion teardown audit client_ip = (%v, %v), want NULL", deleteAuditIP, err)
+	}
+	assertPushRelaySawFamily(t, pushHook, mobDelete.FamilyID, auth.OAuthTeardownReasonUserDeleted)
+
+	// 5. Offline break-glass CLI (password reset + TOTP disable) tears down mobile families with cli actor.
+	mobBG1, _ := exchangeMobileOAuthWithMeta(t, ti, adminCookie, "Admin Break-Glass Phone 1", "ios")
+	if err := auth.ResetAdminPasswordOffline(t.Context(), ti.DB, ti.Clock, "admin@example.test", "admin offline reset password"); err != nil {
+		t.Fatalf("ResetAdminPasswordOffline: %v", err)
+	}
+	assertOAuthFamilyRemoved(t, ti, mobBG1.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobBG1.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonBreakGlassPasswordReset), auth.ClientIDMobile, "ios", "cli", "cli", mobBG1.Access, mobBG1.Refresh, "Admin Break-Glass Phone 1")
+
+	adminCookie2 := loginAccount(t, ti, "admin", "admin offline reset password")
+	mobBG2, _ := exchangeMobileOAuthWithMeta(t, ti, adminCookie2, "Admin Break-Glass Phone 2", "android")
+	if err := auth.DisableAdminTOTPOffline(t.Context(), ti.DB, ti.Clock, "admin@example.test"); err != nil {
+		t.Fatalf("DisableAdminTOTPOffline: %v", err)
+	}
+	assertOAuthFamilyRemoved(t, ti, mobBG2.FamilyID)
+	assertSingleOAuthTeardownAudit(t, ti, mobBG2.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonBreakGlassTOTPDisable), auth.ClientIDMobile, "android", "cli", "cli", mobBG2.Access, mobBG2.Refresh, "Admin Break-Glass Phone 2")
 }

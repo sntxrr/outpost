@@ -340,6 +340,22 @@ func TestSSEAuthExpiredAndStalledConsumerAndTargetedDisconnect(t *testing.T) {
 	hub.DisconnectToken("tok_tokA")
 	waitUntil(t, func() bool { return hub.WorkspaceConnections("ws_1") == 1 }, "tokA disconnected while tokB stays")
 
+	rTokA := bufio.NewReader(respTokA.Body)
+	revFrame, err := readNextFrame(t, rTokA)
+	if err != nil {
+		t.Fatalf("read revoked frame on tokA: %v", err)
+	}
+	if revFrame.Event != sse.EventAuthRevoked {
+		t.Fatalf("tokA terminal event = %q, want %q", revFrame.Event, sse.EventAuthRevoked)
+	}
+	var revPayload sse.AuthRevokedEvent
+	if err := json.Unmarshal([]byte(revFrame.Data), &revPayload); err != nil || revPayload.Reason != "token_revoked" {
+		t.Fatalf("tokA auth.revoked payload = (%+v, %v), want reason=token_revoked", revPayload, err)
+	}
+	if _, err := readNextFrame(t, rTokA); err != io.EOF {
+		t.Fatalf("expected EOF after auth.revoked on tokA, got %v", err)
+	}
+
 	// 3. Stalled consumer whose bounded send buffer fills is disconnected cleanly.
 	// Use a blocking ResponseWriter directly via hub.ServeHTTP so the write blocks deterministically.
 	blockWrite := make(chan struct{})
@@ -702,5 +718,112 @@ func TestSSELatestSeqHeaderOnOpenAndOrdering(t *testing.T) {
 	frame, err := readNextFrame(t, bufio.NewReader(resp.Body))
 	if err != nil || frame.Event != sse.EventItemChanged || frame.ID != "11" {
 		t.Fatalf("expected live item.changed seq=11 after registration, got (%+v, %v)", frame, err)
+	}
+}
+
+func TestSSEDisconnectOAuthFamilyEmitsAuthRevokedWhileShutdownClosesQuietly(t *testing.T) {
+	t.Parallel()
+
+	hub, srv := newTestSSEServer(t, sse.HubOptions{
+		Clock: clock.NewFake(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)),
+	}, func(r *http.Request) *authctx.Principal {
+		fam := r.URL.Query().Get("family")
+		return &authctx.Principal{
+			UserID:        "usr_1",
+			WorkspaceID:   "ws_1",
+			AuthKind:      authctx.AuthKindOAuthBearer,
+			TokenID:       "tok_" + fam,
+			OAuthFamilyID: fam,
+		}
+	})
+
+	respA, err := srv.Client().Get(srv.URL + "?family=oaf_mobile_a")
+	if err != nil {
+		t.Fatalf("GET family A: %v", err)
+	}
+	defer respA.Body.Close()
+
+	respB, err := srv.Client().Get(srv.URL + "?family=oaf_mobile_b")
+	if err != nil {
+		t.Fatalf("GET family B: %v", err)
+	}
+	defer respB.Body.Close()
+
+	// Both GET responses only return after register(sub) and flushing 200 OK.
+	if got := hub.WorkspaceConnections("ws_1"); got != 2 {
+		t.Fatalf("WorkspaceConnections = %d, want 2", got)
+	}
+
+	// Revoking family A synchronously unregisters A, emits auth.revoked, and closes only A.
+	hub.DisconnectToken("oaf_mobile_a")
+	if got := hub.WorkspaceConnections("ws_1"); got != 1 {
+		t.Fatalf("WorkspaceConnections after DisconnectToken = %d, want 1", got)
+	}
+
+	rA := bufio.NewReader(respA.Body)
+	fA, err := readNextFrame(t, rA)
+	if err != nil || fA.Event != sse.EventAuthRevoked {
+		t.Fatalf("family A frame = (%+v, %v), want event=%q", fA, err, sse.EventAuthRevoked)
+	}
+	var payload sse.AuthRevokedEvent
+	if err := json.Unmarshal([]byte(fA.Data), &payload); err != nil || payload.Reason != "token_revoked" {
+		t.Fatalf("family A payload = (%+v, %v), want reason=token_revoked", payload, err)
+	}
+	if _, err := readNextFrame(t, rA); err != io.EOF {
+		t.Fatalf("family A expected EOF after auth.revoked, got %v", err)
+	}
+
+	// Graceful Shutdown closes family B cleanly WITHOUT emitting auth.revoked.
+	hub.Shutdown()
+	bodyB, err := io.ReadAll(respB.Body)
+	if err != nil {
+		t.Fatalf("read family B after shutdown: %v", err)
+	}
+	if strings.Contains(string(bodyB), sse.EventAuthRevoked) {
+		t.Fatalf("Shutdown emitted unexpected auth.revoked on family B: %q", string(bodyB))
+	}
+}
+
+func TestSSEDisconnectTokenDuringReplayAbortsReplayAndEmitsAuthRevoked(t *testing.T) {
+	t.Parallel()
+
+	replay := disconnectReplay{started: make(chan struct{})}
+	hub, srv := newTestSSEServer(t, sse.HubOptions{Replayer: replay}, func(_ *http.Request) *authctx.Principal {
+		return &authctx.Principal{
+			WorkspaceID:   "ws_1",
+			TokenID:       "tok_1",
+			OAuthFamilyID: "oaf_replay_revoke",
+		}
+	})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", "0")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+
+	select {
+	case <-replay.started:
+	case <-t.Context().Done():
+		t.Fatal("replay did not start")
+	}
+
+	hub.DisconnectToken("oaf_replay_revoke")
+
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body after DisconnectToken during replay: %v", err)
+	}
+	body := string(raw)
+	if strings.Contains(body, "itm_replay") {
+		t.Fatalf("revoked stream leaked replayed item: %q", body)
+	}
+	want := "event: " + sse.EventAuthRevoked + "\ndata: {\"reason\":\"token_revoked\"}\n\n"
+	if body != want {
+		t.Fatalf("body = %q, want %q", body, want)
 	}
 }

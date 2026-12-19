@@ -89,17 +89,32 @@ SET idle_expires_at = sqlc.arg(idle_expires_at),
     app_version = COALESCE(NULLIF(CAST(sqlc.arg(app_version) AS TEXT), ''), app_version)
 WHERE id = sqlc.arg(id);
 
--- name: DeleteOAuthFamily :exec
-DELETE FROM oauth_families WHERE id = ?;
+-- name: DeleteOAuthFamilyReturning :one
+DELETE FROM oauth_families
+WHERE id = ?
+RETURNING id, client_id, user_id, purpose, device_platform;
+
+-- name: DeleteUserAPIOAuthFamilyReturning :one
+DELETE FROM oauth_families
+WHERE id = ? AND user_id = ? AND purpose = 'api'
+RETURNING id, client_id, user_id, purpose, device_platform;
 
 -- name: DeleteOAuthFamiliesForSession :many
-DELETE FROM oauth_families WHERE session_id = ? AND user_id = ? RETURNING id;
+DELETE FROM oauth_families
+WHERE session_id = ? AND user_id = ? AND purpose = 'api'
+RETURNING id, client_id, user_id, purpose, device_platform;
 
 -- name: DeleteOtherOAuthFamiliesForUser :many
-DELETE FROM oauth_families WHERE user_id = ? AND purpose = 'api' AND session_id IS NOT NULL AND session_id != ? RETURNING id;
+DELETE FROM oauth_families
+WHERE user_id = sqlc.arg(user_id)
+  AND purpose = 'api'
+  AND (session_id IS NULL OR session_id != CAST(sqlc.arg(session_id) AS TEXT))
+RETURNING id, client_id, user_id, purpose, device_platform;
 
--- name: DeleteOAuthFamiliesForUser :exec
-DELETE FROM oauth_families WHERE user_id = ?;
+-- name: DeleteAPIOAuthFamiliesForUser :many
+DELETE FROM oauth_families
+WHERE user_id = ? AND purpose = 'api'
+RETURNING id, client_id, user_id, purpose, device_platform;
 
 -- name: DeleteExpiredOAuthCodes :execrows
 DELETE FROM oauth_auth_codes WHERE expires_at <= ?;
@@ -107,6 +122,9 @@ DELETE FROM oauth_auth_codes WHERE expires_at <= ?;
 -- name: DeleteExpiredOAuthAccess :execrows
 DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?;
 
+-- Daily expiry pruning silently deletes expired desktop and MCP OAuth families
+-- (without audit logs or Push Relay hooks). Mobile offline_access families store
+-- NULL idle/absolute expiry columns and are never pruned here.
 -- name: DeleteExpiredOAuthFamilies :execrows
 DELETE FROM oauth_families
 WHERE (
@@ -132,6 +150,9 @@ WHERE retry_envelope IS NOT NULL
   );
 
 -- name: FindOAuthTokenFamily :one
-SELECT f.id FROM oauth_tokens t JOIN oauth_families f ON f.id = t.family_id
+SELECT f.id, f.user_id, f.purpose, w.id AS workspace_id
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+JOIN workspaces w ON w.user_id = f.user_id
 WHERE f.client_id = sqlc.arg(client_id)
     AND (t.token_hash = sqlc.arg(access_hash) OR t.token_hash = sqlc.arg(refresh_hash));

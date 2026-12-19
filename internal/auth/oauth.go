@@ -545,7 +545,8 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 	digest := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(digest[:])
 	codeHash := hashOpaqueToken("oauth.code", rawCode)
-	var revoked string
+	var replayed bool
+	var revoked []RevokedOAuthFamily
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		now := s.clock.Now().UTC()
 		nowStr := db.FormatTime(now)
@@ -561,8 +562,17 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			return ErrOAuthGrant
 		}
 		if code.FamilyID.Valid {
-			revoked = code.FamilyID.String
-			return q.DeleteOAuthFamily(ctx, revoked)
+			replayed = true
+			revoked, err = teardownOAuthFamilyByIDTx(ctx, q, code.FamilyID.String, oauthTeardownParams{
+				WorkspaceID: code.WorkspaceID,
+				ActorType:   "user",
+				ActorID:     code.UserID,
+				Reason:      OAuthTeardownReasonCodeReplayed,
+				ClientIP:    clientIP,
+				NowStr:      nowStr,
+				TxHook:      s.pushRelayTxHook(),
+			})
+			return err
 		}
 
 		p := &authctx.Principal{UserID: code.UserID, WorkspaceID: code.WorkspaceID, TokenID: code.SessionID, AuthKind: authctx.AuthKindSession}
@@ -787,8 +797,8 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			return ErrOAuthGrant
 		}
 	})
-	if err == nil && revoked != "" {
-		s.disconnectCredential(revoked)
+	if err == nil && replayed {
+		s.finishOAuthFamilyTeardown(revoked)
 		err = ErrOAuthGrant
 	}
 	return tokens, err
@@ -853,13 +863,15 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	return out, err
 }
 
-func revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, nowStr, clientIP string) error {
-	if err := q.DeleteOAuthFamily(ctx, row.FamilyID); err != nil {
-		return err
-	}
-	return insertAuditLog(ctx, q, nowStr, auditEntry{
-		WorkspaceID: row.WorkspaceID, ActorType: "user", ActorID: row.UserID, ClientIP: clientIP,
-		Action: "auth.oauth_refresh_reused", TargetType: "oauth_family", TargetID: row.FamilyID,
+func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, nowStr, clientIP string) ([]RevokedOAuthFamily, error) {
+	return teardownOAuthFamilyByIDTx(ctx, q, row.FamilyID, oauthTeardownParams{
+		WorkspaceID: row.WorkspaceID,
+		ActorType:   "user",
+		ActorID:     row.UserID,
+		Reason:      OAuthTeardownReasonRefreshReused,
+		ClientIP:    clientIP,
+		NowStr:      nowStr,
+		TxHook:      s.pushRelayTxHook(),
 	})
 }
 
@@ -955,7 +967,8 @@ func (s *Service) recoverMobileRetryTokensTx(ctx context.Context, q *sqlcgen.Que
 
 func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, requestedResource, attemptID string, meta OAuthDeviceMetadata, clientIP string) (OAuthTokens, error) {
 	var out OAuthTokens
-	var revoked string
+	var reusedDetected bool
+	var revoked []RevokedOAuthFamily
 	if !ValidOpaqueToken(raw) {
 		return out, ErrOAuthGrant
 	}
@@ -998,8 +1011,9 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 				}
 			}
 			if reused {
-				revoked = row.FamilyID
-				return revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+				reusedDetected = true
+				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+				return err
 			}
 		}
 
@@ -1098,8 +1112,9 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 					return err
 				}
 				if needsTeardown {
-					revoked = row.FamilyID
-					return revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+					reusedDetected = true
+					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+					return err
 				}
 				if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{
 					ID:             row.FamilyID,
@@ -1250,8 +1265,8 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		}
 		return nil
 	})
-	if err == nil && revoked != "" {
-		s.disconnectCredential(revoked)
+	if err == nil && reusedDetected {
+		s.finishOAuthFamilyTeardown(revoked)
 		err = ErrOAuthGrant
 	}
 	return out, err
@@ -1317,11 +1332,10 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	}, nil
 }
 
-func (s *Service) RevokeOAuthToken(ctx context.Context, clientID, raw string) error {
-	var family string
+func (s *Service) RevokeOAuthToken(ctx context.Context, clientID, raw, clientIP string) error {
+	var revoked []RevokedOAuthFamily
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		var err error
-		family, err = q.FindOAuthTokenFamily(ctx, sqlcgen.FindOAuthTokenFamilyParams{
+		found, err := q.FindOAuthTokenFamily(ctx, sqlcgen.FindOAuthTokenFamilyParams{
 			ClientID: clientID, AccessHash: hashOpaqueToken("oauth.access", raw),
 			RefreshHash: hashOpaqueToken("oauth.refresh", raw),
 		})
@@ -1331,29 +1345,43 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, clientID, raw string) er
 		if err != nil {
 			return err
 		}
-		return q.DeleteOAuthFamily(ctx, family)
+		revoked, err = teardownOAuthFamilyByIDTx(ctx, q, found.ID, oauthTeardownParams{
+			WorkspaceID: found.WorkspaceID,
+			ActorType:   "user",
+			ActorID:     found.UserID,
+			Reason:      OAuthTeardownReasonRevoke,
+			ClientIP:    clientIP,
+			NowStr:      db.FormatTime(s.clock.Now()),
+			TxHook:      s.pushRelayTxHook(),
+		})
+		return err
 	})
 	if err == nil {
-		s.disconnectCredential(family)
+		s.finishOAuthFamilyTeardown(revoked)
 	}
 	return err
 }
 
 func (s *Service) LogoutOAuth(ctx context.Context, p *authctx.Principal, clientIP string) error {
+	var revoked []RevokedOAuthFamily
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 			return err
 		}
-		if err := q.DeleteOAuthFamily(ctx, p.OAuthFamilyID); err != nil {
-			return err
-		}
-		return insertAuditLog(ctx, q, db.FormatTime(s.clock.Now()), auditEntry{
-			WorkspaceID: p.WorkspaceID, ActorType: "user", ActorID: p.UserID, ClientIP: clientIP,
-			Action: "auth.logout", TargetType: "oauth_family", TargetID: p.OAuthFamilyID,
+		var err error
+		revoked, err = teardownOAuthFamilyByIDTx(ctx, q, p.OAuthFamilyID, oauthTeardownParams{
+			WorkspaceID: p.WorkspaceID,
+			ActorType:   "user",
+			ActorID:     p.UserID,
+			Reason:      OAuthTeardownReasonLogout,
+			ClientIP:    clientIP,
+			NowStr:      db.FormatTime(s.clock.Now()),
+			TxHook:      s.pushRelayTxHook(),
 		})
+		return err
 	})
 	if err == nil {
-		s.disconnectCredential(p.OAuthFamilyID)
+		s.finishOAuthFamilyTeardown(revoked)
 	}
 	return err
 }

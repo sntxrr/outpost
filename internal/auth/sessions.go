@@ -210,7 +210,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*au
 // intact), and writes an audit_logs entry.
 func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, clientIP string) error {
 	nowStr := db.FormatTime(s.clock.Now())
-	var families []string
+	var families []RevokedOAuthFamily
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
 		if _, rerr := q.RevokeSessionByIDForUser(ctx, sqlcgen.RevokeSessionByIDForUserParams{
 			RevokedAt: sql.NullString{String: nowStr, Valid: true},
@@ -220,7 +220,15 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 			return rerr
 		}
 		var err error
-		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: nullStr(sessionID), UserID: userID})
+		families, err = teardownSessionOAuthFamiliesTx(ctx, q, userID, sessionID, oauthTeardownParams{
+			WorkspaceID: workspaceID,
+			ActorType:   "user",
+			ActorID:     userID,
+			Reason:      OAuthTeardownReasonSessionRevoked,
+			ClientIP:    clientIP,
+			NowStr:      nowStr,
+			TxHook:      s.pushRelayTxHook(),
+		})
 		if err != nil {
 			return err
 		}
@@ -244,9 +252,7 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 		return err
 	}
 	s.disconnectCredential(sessionID)
-	for _, family := range families {
-		s.disconnectCredential(family)
-	}
+	s.finishOAuthFamilyTeardown(families)
 	return nil
 }
 
@@ -307,7 +313,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 		return ErrNotFound
 	}
 	nowStr := db.FormatTime(s.clock.Now())
-	var families []string
+	var families []RevokedOAuthFamily
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
 		n, rerr := q.RevokeSessionByIDForUser(ctx, sqlcgen.RevokeSessionByIDForUserParams{
 			RevokedAt: sql.NullString{String: nowStr, Valid: true},
@@ -321,7 +327,15 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 			return ErrNotFound
 		}
 		var err error
-		families, err = q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{SessionID: nullStr(sessionID), UserID: userID})
+		families, err = teardownSessionOAuthFamiliesTx(ctx, q, userID, sessionID, oauthTeardownParams{
+			WorkspaceID: workspaceID,
+			ActorType:   "user",
+			ActorID:     userID,
+			Reason:      OAuthTeardownReasonSessionRevoked,
+			ClientIP:    clientIP,
+			NowStr:      nowStr,
+			TxHook:      s.pushRelayTxHook(),
+		})
 		if err != nil {
 			return err
 		}
@@ -345,9 +359,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, workspaceID, sessio
 		return err
 	}
 	s.disconnectCredential(sessionID)
-	for _, family := range families {
-		s.disconnectCredential(family)
-	}
+	s.finishOAuthFamilyTeardown(families)
 	return nil
 }
 
