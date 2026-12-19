@@ -8,7 +8,7 @@ import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-nat
 import { useDeferAppIconSync } from '../../../modules/outpost-app-icon/src';
 import type { PreFirstPaintAppearanceStore } from '@/auth';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { useOptionalShell } from '@/navigation';
+import { useIsShellRouteActive } from '@/navigation';
 import {
   shadowTokenToStyle,
   SurfaceRow,
@@ -65,12 +65,12 @@ export function AppearanceScreen({
 }: AppearanceScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
-  const shell = useOptionalShell();
+  const isSettingsActive = useIsShellRouteActive('settings', true);
   const queryClient = useOptionalQueryClient();
 
   // Hold off calling iOS setAlternateIconName while the User is actively browsing
   // palettes and modes on Appearance; applies once as soon as they leave.
-  useDeferAppIconSync(shell ? shell.activeRoute === 'settings' : true);
+  useDeferAppIconSync(isSettingsActive);
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);

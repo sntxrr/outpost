@@ -7,9 +7,11 @@ import {
   type IdentityManifest,
 } from '../plugins';
 import {
+  validateAndroidManifestPermissions,
   validateAndroidNetworkSecurityXml,
   validateBackupExclusionXml,
   validateIosBackupExclusionSwift,
+  validateIosWave1InfoPlist,
   validateManifestInvariants,
   validateStandaloneDependencies,
 } from './check-manifest';
@@ -132,5 +134,45 @@ describe('check-manifest drift guard', () => {
     const errors = validateIosBackupExclusionSwift(brokenSwift, 'group.com.tumbleweedlabs.outpost');
     expect(errors.some((err: string) => err.includes('isExcludedFromBackupKey'))).toBe(true);
     expect(errors.some((err: string) => err.includes('group.com.tumbleweedlabs.outpost'))).toBe(true);
+  });
+
+  it('rejects iOS Info.plist missing BGTaskSchedulerPermittedIdentifiers, undeclared UIBackgroundModes, or missing usage strings', () => {
+    const errors = validateIosWave1InfoPlist(
+      {
+        UIBackgroundModes: ['fetch'],
+        BGTaskSchedulerPermittedIdentifiers: [],
+        NSMicrophoneUsageDescription: 'unexpected mic usage',
+      },
+      'production',
+    );
+    expect(errors.some((err: string) => err.includes('processing'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('fetch'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('BGTaskSchedulerPermittedIdentifiers'))).toBe(
+      true,
+    );
+    expect(errors.some((err: string) => err.includes('NSCameraUsageDescription'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('NSPhotoLibraryUsageDescription'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('NSMicrophoneUsageDescription'))).toBe(true);
+  });
+
+  it('rejects AndroidManifest with active restricted storage permissions, missing blockers, or missing ACTION_DIAL query', () => {
+    const errors = validateAndroidManifestPermissions(
+      {
+        manifest: {
+          $: { 'xmlns:android': 'http://schemas.android.com/apk/res/android' },
+          'uses-permission': [
+            { $: { 'android:name': 'android.permission.READ_EXTERNAL_STORAGE' } },
+            { $: { 'android:name': 'android.permission.MANAGE_EXTERNAL_STORAGE' } },
+          ],
+          queries: [],
+          application: [{ $: { 'android:name': '.MainApplication' } }],
+        },
+      },
+      'production',
+    );
+    expect(errors.some((err: string) => err.includes('READ_EXTERNAL_STORAGE'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('MANAGE_EXTERNAL_STORAGE'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('tools:node="remove"'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('ACTION_DIAL'))).toBe(true);
   });
 });
