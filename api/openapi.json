@@ -15815,6 +15815,34 @@
           "mail_suggest_follow_up": {
             "type": "boolean"
           },
+          "mail_swipe_left": {
+            "description": "Action triggered by swiping left on a Mail list row.",
+            "enum": [
+              "archive",
+              "trash",
+              "toggle_read",
+              "snooze",
+              "pin",
+              "star",
+              "move",
+              "none"
+            ],
+            "type": "string"
+          },
+          "mail_swipe_right": {
+            "description": "Action triggered by swiping right on a Mail list row.",
+            "enum": [
+              "archive",
+              "trash",
+              "toggle_read",
+              "snooze",
+              "pin",
+              "star",
+              "move",
+              "none"
+            ],
+            "type": "string"
+          },
           "mail_tab_title_count": {
             "type": "boolean"
           },
@@ -16191,6 +16219,34 @@
           "mail_suggest_follow_up": {
             "description": "Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask.",
             "type": "boolean"
+          },
+          "mail_swipe_left": {
+            "description": "Action triggered by swiping left on a Mail list row.",
+            "enum": [
+              "archive",
+              "trash",
+              "toggle_read",
+              "snooze",
+              "pin",
+              "star",
+              "move",
+              "none"
+            ],
+            "type": "string"
+          },
+          "mail_swipe_right": {
+            "description": "Action triggered by swiping right on a Mail list row.",
+            "enum": [
+              "archive",
+              "trash",
+              "toggle_read",
+              "snooze",
+              "pin",
+              "star",
+              "move",
+              "none"
+            ],
+            "type": "string"
           },
           "mail_tab_title_count": {
             "description": "Show the Unified Inbox unread count in the browser tab title.",
@@ -46953,6 +47009,17 @@
       },
       "post": {
         "operationId": "createMailDraft",
+        "parameters": [
+          {
+            "description": "Optional UUID retry key kept for 24 hours. A retry with the same key returns the draft the first request created.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key kept for 24 hours. A retry with the same key returns the draft the first request created.",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -53936,7 +54003,7 @@
     },
     "/api/v1/mail/messages/{id}/invitation/response": {
       "post": {
-        "description": "Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation.",
+        "description": "Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation. With an Idempotency-Key, a retry within 24 hours returns the same result and never sends a second email to the organizer.",
         "operationId": "respondToMailInvitation",
         "parameters": [
           {
@@ -53944,6 +54011,15 @@
             "name": "id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional UUID retry key kept for 24 hours. A retry returns the same response and never sends a second email to the organizer.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key kept for 24 hours. A retry returns the same response and never sends a second email to the organizer.",
               "type": "string"
             }
           }

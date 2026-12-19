@@ -1485,3 +1485,100 @@ func TestPreferencesLatestSeq(t *testing.T) {
 		t.Fatalf("bobPrefs.LatestSeq = %d, want 0 (Workspace isolation)", bobPrefs.LatestSeq)
 	}
 }
+
+func TestMailSwipePreferences(t *testing.T) {
+	t.Parallel()
+
+	wantActions := []string{"archive", "trash", "toggle_read", "snooze", "pin", "star", "move", "none"}
+
+	for _, fieldName := range []string{"MailSwipeLeft", "MailSwipeRight"} {
+		for _, typ := range []reflect.Type{reflect.TypeOf(Preferences{}), reflect.TypeOf(PreferencePatch{})} {
+			field, ok := typ.FieldByName(fieldName)
+			if !ok {
+				t.Fatalf("%s.%s field not found", typ.Name(), fieldName)
+			}
+			gotEnum := strings.Split(field.Tag.Get("enum"), ",")
+			if !slices.Equal(gotEnum, wantActions) {
+				t.Fatalf("%s.%s enum = %v, want %v", typ.Name(), fieldName, gotEnum, wantActions)
+			}
+		}
+	}
+
+	env := newPrefTestEnv(t)
+	ctx := context.Background()
+	alice := env.createWorkspace(t, "alice")
+
+	// Fresh workspace gets defaults.
+	prefs, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(initial): %v", err)
+	}
+	if prefs.MailSwipeLeft != "archive" {
+		t.Fatalf("default MailSwipeLeft = %q, want archive", prefs.MailSwipeLeft)
+	}
+	if prefs.MailSwipeRight != "toggle_read" {
+		t.Fatalf("default MailSwipeRight = %q, want toggle_read", prefs.MailSwipeRight)
+	}
+
+	// All 8 valid enum values persist for both left and right.
+	etag := prefs.ETag
+	for i, left := range wantActions {
+		right := wantActions[(i+3)%len(wantActions)]
+		l, r := left, right
+		updated, err := env.svc.UpdatePreferences(ctx, alice, etag, PreferencePatch{
+			MailSwipeLeft:  &l,
+			MailSwipeRight: &r,
+		}, nil)
+		if err != nil {
+			t.Fatalf("UpdatePreferences(%q, %q): %v", left, right, err)
+		}
+		if updated.MailSwipeLeft != left || updated.MailSwipeRight != right {
+			t.Fatalf("updated swipe = (%q, %q), want (%q, %q)", updated.MailSwipeLeft, updated.MailSwipeRight, left, right)
+		}
+		reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+		if err != nil {
+			t.Fatalf("Preferences(reloaded): %v", err)
+		}
+		if reloaded.MailSwipeLeft != left || reloaded.MailSwipeRight != right {
+			t.Fatalf("reloaded swipe = (%q, %q), want (%q, %q)", reloaded.MailSwipeLeft, reloaded.MailSwipeRight, left, right)
+		}
+		etag = updated.ETag
+	}
+
+	// Invalid enum values are rejected with ErrValidation.
+	for _, bad := range []string{"", "delete", "mark_read", "flag", "reply", "ARCHIVE"} {
+		b := bad
+		if _, err := env.svc.UpdatePreferences(ctx, alice, etag, PreferencePatch{MailSwipeLeft: &b}, nil); !errors.Is(err, ErrValidation) {
+			t.Fatalf("MailSwipeLeft=%q err = %v, want ErrValidation", bad, err)
+		}
+		if _, err := env.svc.UpdatePreferences(ctx, alice, etag, PreferencePatch{MailSwipeRight: &b}, nil); !errors.Is(err, ErrValidation) {
+			t.Fatalf("MailSwipeRight=%q err = %v, want ErrValidation", bad, err)
+		}
+	}
+
+	// Stale If-Match returns PreferenceConflict.
+	archive := "archive"
+	var conflict *PreferenceConflict
+	if _, err := env.svc.UpdatePreferences(ctx, alice, `"preferences-1"`, PreferencePatch{MailSwipeLeft: &archive}, nil); !errors.As(err, &conflict) {
+		t.Fatalf("stale If-Match err = %v, want *PreferenceConflict", err)
+	}
+
+	// Legacy stored document without swipe keys falls back to defaults.
+	if err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		return q.SavePreferences(ctx, sqlcgen.SavePreferencesParams{
+			WorkspaceID: alice.WorkspaceID,
+			Document:    `{"theme":"graphite","mode":"dark"}`,
+			Revision:    99,
+			UpdatedAt:   db.FormatTime(env.clock.Now().UTC()),
+		})
+	}); err != nil {
+		t.Fatalf("SavePreferences(legacy): %v", err)
+	}
+	legacyPrefs, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if legacyPrefs.MailSwipeLeft != "archive" || legacyPrefs.MailSwipeRight != "toggle_read" {
+		t.Fatalf("legacy fallback swipe = (%q, %q), want (archive, toggle_read)", legacyPrefs.MailSwipeLeft, legacyPrefs.MailSwipeRight)
+	}
+}

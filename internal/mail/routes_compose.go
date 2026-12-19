@@ -73,7 +73,8 @@ type mailReplySeedOutput struct {
 }
 
 type createMailDraftInput struct {
-	Body mailDraftBody
+	IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Optional UUID retry key kept for 24 hours. A retry with the same key returns the draft the first request created."`
+	Body           mailDraftBody
 }
 
 type mailDraftIDInput struct {
@@ -272,12 +273,21 @@ func registerComposeRoutes(deps RouteDeps) {
 
 	createOp := draftOp("createMailDraft", http.MethodPost, mailDraftsPath, "Save a new draft")
 	createOp.DefaultStatus = http.StatusCreated
+	createOp.Middlewares = huma.Middlewares{func(hc huma.Context, next func(huma.Context)) {
+		r, _ := humachi.Unwrap(hc)
+		if r != nil && len(r.Header.Values("Idempotency-Key")) > 1 {
+			p := newProblem(hc.Context(), http.StatusUnprocessableEntity, "invalid_idempotency_key", ErrInvalidIdempotencyKey.Error())
+			_ = huma.WriteErr(deps.AuthedAPI, hc, p.Status, p.Detail, p)
+			return
+		}
+		next(hc)
+	}}
 	huma.Register(deps.AuthedAPI, createOp, func(ctx context.Context, in *createMailDraftInput) (*mailDraftCreateOutput, error) {
 		svc, principal, err := requireMailService(ctx, deps)
 		if err != nil {
 			return nil, err
 		}
-		d, err := svc.CreateDraft(ctx, principal.WorkspaceID, principal.UserID, in.Body.params())
+		d, err := svc.createDraftWithIdempotency(ctx, principal.WorkspaceID, principal.UserID, in.Body.params(), http.MethodPost, mailDraftsPath, in.IdempotencyKey)
 		if err != nil {
 			return nil, mapComposeError(ctx, deps, err)
 		}

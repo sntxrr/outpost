@@ -3290,7 +3290,7 @@ export interface paths {
         put?: never;
         /**
          * Answer the invitation in a message
-         * @description Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation.
+         * @description Records the answer on the event. When a synced Calendar has the event and its account is invited, the provider tells the organizer. Otherwise the event is saved in calendar_id (or updated where it is already saved) and the reply is emailed to the organizer from the account that received the invitation. With an Idempotency-Key, a retry within 24 hours returns the same result and never sends a second email to the organizer.
          */
         post: operations["respondToMailInvitation"];
         delete?: never;
@@ -11839,6 +11839,16 @@ export interface components {
             /** @description Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes. */
             mail_startup_account_id?: string;
             mail_suggest_follow_up?: boolean;
+            /**
+             * @description Action triggered by swiping left on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_left?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
+            /**
+             * @description Action triggered by swiping right on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_right?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
             mail_tab_title_count?: boolean;
             /**
              * Format: int64
@@ -11990,6 +12000,16 @@ export interface components {
             mail_startup_account_id?: string;
             /** @description Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask. */
             mail_suggest_follow_up: boolean;
+            /**
+             * @description Action triggered by swiping left on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_left?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
+            /**
+             * @description Action triggered by swiping right on a Mail list row.
+             * @enum {string}
+             */
+            mail_swipe_right?: "archive" | "trash" | "toggle_read" | "snooze" | "pin" | "star" | "move" | "none";
             /** @description Show the Unified Inbox unread count in the browser tab title. */
             mail_tab_title_count: boolean;
             /**
@@ -30354,7 +30374,10 @@ export interface operations {
     createMailDraft: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key kept for 24 hours. A retry with the same key returns the draft the first request created. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -35265,7 +35288,10 @@ export interface operations {
     respondToMailInvitation: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key kept for 24 hours. A retry returns the same response and never sends a second email to the organizer. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
             };

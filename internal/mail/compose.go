@@ -2,10 +2,13 @@ package mail
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -413,17 +416,120 @@ func (s *Service) appendOutboxChangeTx(ctx context.Context, q *sqlcgen.Queries, 
 
 // CreateDraft saves a new draft.
 func (s *Service) CreateDraft(ctx context.Context, workspaceID, userID string, in DraftParams) (MailDraftResource, error) {
+	return s.createDraftWithIdempotency(ctx, workspaceID, userID, in, "", "", "")
+}
+
+func hashCreateDraftRequest(p DraftParams) (string, error) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	defer clear(raw)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s *Service) replayCreateDraftTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	userID string,
+	cacheKey sqlcgen.GetIdempotencyKeyParams,
+	requestHash, nowStr string,
+) (out MailDraftResource, replayed bool, expired bool, err error) {
+	existing, err := q.GetIdempotencyKey(ctx, cacheKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MailDraftResource{}, false, false, nil
+	}
+	if err != nil {
+		return MailDraftResource{}, false, false, err
+	}
+	if existing.ExpiresAt <= nowStr {
+		return MailDraftResource{}, false, true, nil
+	}
+	if s.crypto == nil {
+		return MailDraftResource{}, false, false, ErrIdempotencyUnavailable
+	}
+	storedHash := existing.RequestHash
+	if envelope, sealed := strings.CutPrefix(storedHash, sealedRequestHashPrefix); sealed {
+		plain, derr := s.crypto.DecryptForUser(ctx, userID, retryRecordID(cacheKey), retryRequestHashPurpose, envelope)
+		if derr != nil {
+			return MailDraftResource{}, false, false, ErrIdempotencyUnavailable
+		}
+		storedHash = string(plain)
+		clear(plain)
+	}
+	if storedHash != requestHash {
+		return MailDraftResource{}, false, false, ErrIdempotencyConflict
+	}
+	if len(existing.ResponseBody) == 0 {
+		return MailDraftResource{}, false, false, ErrIdempotencyUnavailable
+	}
+	plainResp, derr := s.crypto.DecryptForUser(ctx, userID, retryRecordID(cacheKey), retryResponsePurpose, string(existing.ResponseBody))
+	if derr != nil {
+		return MailDraftResource{}, false, false, ErrIdempotencyUnavailable
+	}
+	defer clear(plainResp)
+	if err := json.Unmarshal(plainResp, &out); err != nil {
+		return MailDraftResource{}, false, false, ErrIdempotencyUnavailable
+	}
+	return out, true, false, nil
+}
+
+func (s *Service) createDraftWithIdempotency(
+	ctx context.Context,
+	workspaceID, userID string,
+	in DraftParams,
+	method, path, rawIdempotencyKey string,
+) (MailDraftResource, error) {
+	idemKey, validKey := parseIdempotencyKey(rawIdempotencyKey)
+	if !validKey {
+		return MailDraftResource{}, ErrInvalidIdempotencyKey
+	}
 	in, err := normalizeDraft(in)
 	if err != nil {
 		return MailDraftResource{}, err
+	}
+	var (
+		requestHash string
+		cacheKey    sqlcgen.GetIdempotencyKeyParams
+	)
+	if idemKey != "" {
+		if s.crypto == nil {
+			return MailDraftResource{}, ErrIdempotencyUnavailable
+		}
+		requestHash, err = hashCreateDraftRequest(in)
+		if err != nil {
+			return MailDraftResource{}, err
+		}
+		cacheKey = sqlcgen.GetIdempotencyKeyParams{
+			WorkspaceID: workspaceID,
+			Method:      method,
+			Path:        path,
+			Key:         idemKey,
+		}
+		// Check for a live replay before reading forwarded attachment bytes so
+		// retries answer cleanly even if the source message or parts changed.
+		rq := s.store.Queries()
+		if err := s.authorizeMCPWriteTx(ctx, rq); err != nil {
+			return MailDraftResource{}, err
+		}
+		if err := ensureActiveWorkspaceTx(ctx, rq, userID, workspaceID); err != nil {
+			return MailDraftResource{}, err
+		}
+		if replayedDraft, replayed, _, rerr := s.replayCreateDraftTx(ctx, rq, userID, cacheKey, requestHash, db.FormatTime(s.clock.Now().UTC())); rerr != nil {
+			return MailDraftResource{}, rerr
+		} else if replayed {
+			return replayedDraft, nil
+		}
 	}
 	forwarded, err := s.forwardedPartsFor(ctx, workspaceID, "", in.AccountID, in.SourceMessageID, in.SourceKind, in.Attachments)
 	if err != nil {
 		return MailDraftResource{}, err
 	}
 	var (
-		out    MailDraftResource
-		change wsync.Change
+		out      MailDraftResource
+		change   wsync.Change
+		recorded bool
 	)
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.authorizeMCPWriteTx(ctx, q); err != nil {
@@ -431,6 +537,25 @@ func (s *Service) CreateDraft(ctx context.Context, workspaceID, userID string, i
 		}
 		if err := ensureActiveWorkspaceTx(ctx, q, userID, workspaceID); err != nil {
 			return err
+		}
+		now := s.clock.Now().UTC()
+		nowStr := db.FormatTime(now)
+		if idemKey != "" {
+			replayedDraft, replayed, expired, rerr := s.replayCreateDraftTx(ctx, q, userID, cacheKey, requestHash, nowStr)
+			if rerr != nil {
+				return rerr
+			}
+			if replayed {
+				out = replayedDraft
+				return nil
+			}
+			if expired {
+				if err := q.DeleteExpiredIdempotencyKey(ctx, sqlcgen.DeleteExpiredIdempotencyKeyParams{
+					WorkspaceID: workspaceID, Method: method, Path: path, Key: idemKey, ExpiresAt: nowStr,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 		acct, err := requireAccountTx(ctx, q, workspaceID, in.AccountID)
 		if err != nil {
@@ -477,7 +602,6 @@ func (s *Service) CreateDraft(ctx context.Context, workspaceID, userID string, i
 		if err != nil {
 			return err
 		}
-		nowStr := db.FormatTime(s.clock.Now().UTC())
 		bodyText, snippet := draftBodyText(plainText, in.BodyHTML, in.BodyText)
 		row, err := q.CreateMailDraft(ctx, sqlcgen.CreateMailDraftParams{
 			ID:             draftID,
@@ -520,12 +644,47 @@ func (s *Service) CreateDraft(ctx context.Context, workspaceID, userID string, i
 			return err
 		}
 		change, err = s.appendDraftChangeTx(ctx, q, workspaceID, row.ID, row.ThreadID, out.ETag, wsync.OpUpsert)
-		return err
+		if err != nil {
+			return err
+		}
+		recorded = true
+		if idemKey != "" {
+			respBytes, err := json.Marshal(out)
+			if err != nil {
+				return err
+			}
+			defer clear(respBytes)
+			sealedBody, err := s.crypto.EncryptWithExistingUserDEK(ctx, userID, retryRecordID(cacheKey), retryResponsePurpose, respBytes)
+			if err != nil {
+				return err
+			}
+			sealedHash, err := s.crypto.EncryptWithExistingUserDEK(ctx, userID, retryRecordID(cacheKey), retryRequestHashPurpose, []byte(requestHash))
+			if err != nil {
+				return err
+			}
+			if err := q.InsertIdempotencyKey(ctx, sqlcgen.InsertIdempotencyKeyParams{
+				WorkspaceID:         workspaceID,
+				Method:              method,
+				Path:                path,
+				Key:                 idemKey,
+				RequestHash:         sealedRequestHashPrefix + sealedHash,
+				ResponseStatus:      http.StatusCreated,
+				ResponseHeadersJson: "{}",
+				ResponseBody:        []byte(sealedBody),
+				CreatedAt:           nowStr,
+				ExpiresAt:           db.FormatTime(now.Add(idempotencyTTL)),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return MailDraftResource{}, err
 	}
-	s.notifyChanges([]wsync.Change{change})
+	if recorded {
+		s.notifyChanges([]wsync.Change{change})
+	}
 	return out, nil
 }
 

@@ -75,6 +75,8 @@ type Preferences struct {
 	MailStartupAccountID                string                     `json:"mail_startup_account_id,omitempty" doc:"Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes."`
 	MailHiddenViews                     []string                   `json:"mail_hidden_views" nullable:"false" doc:"Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases)."`
 	MailPurchasesIncludeShipping        bool                       `json:"mail_purchases_include_shipping" doc:"Include shipping and delivery updates in the Purchases built-in Mail View (when false, pure shipping updates route to Notifications)."`
+	MailSwipeLeft                       string                     `json:"mail_swipe_left,omitempty" enum:"archive,trash,toggle_read,snooze,pin,star,move,none" doc:"Action triggered by swiping left on a Mail list row."`
+	MailSwipeRight                      string                     `json:"mail_swipe_right,omitempty" enum:"archive,trash,toggle_read,snooze,pin,star,move,none" doc:"Action triggered by swiping right on a Mail list row."`
 	TasksAutoArchive                    string                     `json:"tasks_auto_archive" enum:"1w,2w,1m,never" doc:"Auto-archive finished tasks in Done after this duration, or never."`
 	TasksDefaultTimedReminder           string                     `json:"tasks_default_timed_reminder" enum:"none,at_time,5m,15m,30m,60m,1d" doc:"Default reminder for new tasks with a due time."`
 	TasksDefaultDateReminder            string                     `json:"tasks_default_date_reminder" enum:"none,on_day,day_before" doc:"Default reminder for new date-only tasks."`
@@ -141,6 +143,8 @@ type PreferencePatch struct {
 	MailStartupAccountID                *string                     `json:"mail_startup_account_id,omitempty" maxLength:"64" doc:"Mail Account ID for startup inbox and default From address. An empty string restores All Inboxes."`
 	MailHiddenViews                     []string                    `json:"mail_hidden_views,omitempty" nullable:"false" maxItems:"10" doc:"Whole-list replacement of hidden built-in Mail View slugs (vip, invites, notifications, newsletters, purchases); omit to leave unchanged, pass an empty array to show all built-in views."`
 	MailPurchasesIncludeShipping        *bool                       `json:"mail_purchases_include_shipping,omitempty" doc:"Include shipping and delivery updates in the Purchases built-in Mail View."`
+	MailSwipeLeft                       *string                     `json:"mail_swipe_left,omitempty" enum:"archive,trash,toggle_read,snooze,pin,star,move,none" doc:"Action triggered by swiping left on a Mail list row."`
+	MailSwipeRight                      *string                     `json:"mail_swipe_right,omitempty" enum:"archive,trash,toggle_read,snooze,pin,star,move,none" doc:"Action triggered by swiping right on a Mail list row."`
 	TasksAutoArchive                    *string                     `json:"tasks_auto_archive,omitempty" enum:"1w,2w,1m,never"`
 	TasksDefaultTimedReminder           *string                     `json:"tasks_default_timed_reminder,omitempty" enum:"none,at_time,5m,15m,30m,60m,1d"`
 	TasksDefaultDateReminder            *string                     `json:"tasks_default_date_reminder,omitempty" enum:"none,on_day,day_before"`
@@ -192,6 +196,8 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 		MailBadgeMode:                "dot",
 		MailHiddenViews:              []string{},
 		MailPurchasesIncludeShipping: true,
+		MailSwipeLeft:                "archive",
+		MailSwipeRight:               "toggle_read",
 		TasksAutoArchive:            "2w",
 		TasksDefaultTimedReminder:   "at_time",
 		TasksDefaultDateReminder:    "none",
@@ -223,6 +229,12 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 	case "small", "medium", "large", "original":
 	default:
 		prefs.MailInlineImageSize = "large"
+	}
+	if !isValidMailSwipeAction(prefs.MailSwipeLeft) {
+		prefs.MailSwipeLeft = "archive"
+	}
+	if !isValidMailSwipeAction(prefs.MailSwipeRight) {
+		prefs.MailSwipeRight = "toggle_read"
 	}
 	if prefs.DateFormat == "" {
 		prefs.DateFormat = "auto"
@@ -625,6 +637,18 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 		if patch.MailPurchasesIncludeShipping != nil {
 			prefs.MailPurchasesIncludeShipping = *patch.MailPurchasesIncludeShipping
 		}
+		if patch.MailSwipeLeft != nil {
+			if !isValidMailSwipeAction(*patch.MailSwipeLeft) {
+				return fmt.Errorf("%w: invalid Mail left swipe action", ErrValidation)
+			}
+			prefs.MailSwipeLeft = *patch.MailSwipeLeft
+		}
+		if patch.MailSwipeRight != nil {
+			if !isValidMailSwipeAction(*patch.MailSwipeRight) {
+				return fmt.Errorf("%w: invalid Mail right swipe action", ErrValidation)
+			}
+			prefs.MailSwipeRight = *patch.MailSwipeRight
+		}
 		if patch.TasksAutoArchive != nil {
 			switch *patch.TasksAutoArchive {
 			case "1w", "2w", "1m", "never":
@@ -777,6 +801,15 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 func isValidMailHiddenView(slug string) bool {
 	switch slug {
 	case "vip", "invites", "notifications", "newsletters", "purchases":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidMailSwipeAction(action string) bool {
+	switch action {
+	case "archive", "trash", "toggle_read", "snooze", "pin", "star", "move", "none":
 		return true
 	default:
 		return false

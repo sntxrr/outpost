@@ -429,3 +429,133 @@ func TestMailComposeConnectionTestChecksSMTPHTTP(t *testing.T) {
 		t.Fatalf("IMAP-only test reported SMTP: %s", raw)
 	}
 }
+
+func TestMailDraftCreateIdempotencyHTTP(t *testing.T) {
+	t.Parallel()
+	f := newComposeIsolationFixture(t, nil)
+
+	if _, err := f.fake.AddAccount("bob@example.test", "bob-pw"); err != nil {
+		t.Fatal(err)
+	}
+	bobAcct := createMailAccountHTTP(t, f.isolationFixture, f.bobCookie, map[string]any{
+		"name":          "Bob Work",
+		"email":         "bob@example.test",
+		"imap_host":     "imap.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "bob@example.test",
+		"imap_password": "bob-pw",
+		"smtp_host":     "smtp.example.test",
+		"smtp_port":     587,
+		"smtp_security": "starttls",
+	})
+
+	listDrafts := func(cookie *http.Cookie) []mail.MailDraftResource {
+		t.Helper()
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, mailDraftsPath, nil, cookie, nil)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		return decodeIsolation[struct {
+			Items []mail.MailDraftResource `json:"items"`
+		}](t, raw).Items
+	}
+
+	const key = "9b2a0f44-6e2b-4d4a-9c7c-7f0c7d3b2101"
+	aliceBody := map[string]any{
+		"account_id": f.account.ID,
+		"to":         []map[string]string{{"address": "carol@example.test"}},
+		"subject":    "Quarterly notes",
+		"body_html":  "<p>Offline draft</p>",
+	}
+
+	// Malformed Idempotency-Key is rejected with 422 invalid_idempotency_key.
+	resp, raw := doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, aliceBody, f.aliceCookie, f.headers("Idempotency-Key", "not-a-uuid"))
+	assertAccountStatus(t, resp, raw, http.StatusUnprocessableEntity, "invalid_idempotency_key")
+
+	// Duplicate Idempotency-Key headers are rejected with 422 invalid_idempotency_key.
+	dupPayload, err := json.Marshal(aliceBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, f.ti.URL+mailDraftsPath, bytes.NewReader(dupPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupReq.AddCookie(f.aliceCookie)
+	for k, v := range f.headers() {
+		dupReq.Header.Set(k, v)
+	}
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Add("Idempotency-Key", key)
+	dupReq.Header.Add("Idempotency-Key", key)
+	dupResp, err := f.ti.Client.Do(dupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dupBuf bytes.Buffer
+	_, _ = dupBuf.ReadFrom(dupResp.Body)
+	_ = dupResp.Body.Close()
+	assertAccountStatus(t, dupResp, dupBuf.Bytes(), http.StatusUnprocessableEntity, "invalid_idempotency_key")
+
+	// First create succeeds with 201.
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, aliceBody, f.aliceCookie, f.headers("Idempotency-Key", key))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	d1 := decodeIsolation[mail.MailDraftResource](t, raw)
+	if resp.Header.Get("Location") != mailDraftsPath+"/"+d1.ID || resp.Header.Get("ETag") != d1.ETag {
+		t.Fatalf("first create headers Location=%q ETag=%q, want %q %q", resp.Header.Get("Location"), resp.Header.Get("ETag"), mailDraftsPath+"/"+d1.ID, d1.ETag)
+	}
+
+	// Cross-Workspace isolation: Bob reuses the exact same Idempotency-Key UUID
+	// and gets his own draft without leaking Alice's draft or hitting 422.
+	bobBody := map[string]any{
+		"account_id": bobAcct.ID,
+		"to":         []map[string]string{{"address": "dave@example.test"}},
+		"subject":    "Bob's draft with same key",
+		"body_html":  "<p>Bob content</p>",
+	}
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, bobBody, f.bobCookie, f.headers("Idempotency-Key", key))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	bobDraft := decodeIsolation[mail.MailDraftResource](t, raw)
+	if bobDraft.ID == d1.ID || bobDraft.AccountID != bobAcct.ID || bobDraft.Subject != "Bob's draft with same key" {
+		t.Fatalf("bob draft = %+v, leaked or mismatched Alice's %+v", bobDraft, d1)
+	}
+	if len(listDrafts(f.bobCookie)) != 1 {
+		t.Fatalf("Bob draft count = %d, want 1", len(listDrafts(f.bobCookie)))
+	}
+
+	// Replaying within 24h returns the identical draft and creates no duplicates.
+	f.ti.Clock.Advance(23*time.Hour + 59*time.Minute)
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, aliceBody, f.aliceCookie, f.headers("Idempotency-Key", key))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	d1Replay := decodeIsolation[mail.MailDraftResource](t, raw)
+	if d1Replay.ID != d1.ID || d1Replay.ETag != d1.ETag || resp.Header.Get("Location") != mailDraftsPath+"/"+d1.ID {
+		t.Fatalf("replay draft = %+v (Location=%q), want %+v", d1Replay, resp.Header.Get("Location"), d1)
+	}
+	if got := listDrafts(f.aliceCookie); len(got) != 1 {
+		t.Fatalf("Alice draft count after replay = %d, want 1", len(got))
+	}
+
+	// Reusing the same Idempotency-Key with a different payload returns 422 idempotency_key_reused.
+	modifiedBody := map[string]any{
+		"account_id": f.account.ID,
+		"to":         []map[string]string{{"address": "carol@example.test"}},
+		"subject":    "Quarterly notes (changed)",
+		"body_html":  "<p>Offline draft</p>",
+	}
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, modifiedBody, f.aliceCookie, f.headers("Idempotency-Key", key))
+	assertAccountStatus(t, resp, raw, http.StatusUnprocessableEntity, "idempotency_key_reused")
+	if got := listDrafts(f.aliceCookie); len(got) != 1 {
+		t.Fatalf("Alice draft count after conflict = %d, want 1", len(got))
+	}
+
+	// Past 24h TTL, the key expires cleanly and creates a fresh draft.
+	f.ti.Clock.Advance(2 * time.Minute)
+	resp, raw = doJSONReq(t, f.ti, http.MethodPost, mailDraftsPath, modifiedBody, f.aliceCookie, f.headers("Idempotency-Key", key))
+	assertAccountStatus(t, resp, raw, http.StatusCreated, "")
+	d2 := decodeIsolation[mail.MailDraftResource](t, raw)
+	if d2.ID == d1.ID || d2.Subject != "Quarterly notes (changed)" {
+		t.Fatalf("post-expiry draft = %+v, want new draft distinct from %s", d2, d1.ID)
+	}
+	if got := listDrafts(f.aliceCookie); len(got) != 2 {
+		t.Fatalf("Alice draft count after expiry = %d, want 2", len(got))
+	}
+}
