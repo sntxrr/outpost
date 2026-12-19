@@ -65,19 +65,35 @@ import {
   type LiveAppearanceSyncController,
 } from '../screens/settings/appearance-sync';
 import {
+  cancelAllWaitingMailReminders,
+  createExpoBackgroundMailTaskAdapter,
+  createExpoNotificationsAdapter,
   createPendingChangesEngine,
   createPendingChangesRegistry,
+  createWaitingMailReminderController,
+  defineBackgroundMailSendTask,
+  registerBackgroundMailSendTask,
+  registerMailReplayRules,
+  setActiveBackgroundMailSendProvider,
+  unregisterBackgroundMailSendTask,
+  type BackgroundMailSendTaskAdapter,
   type PendingChangesEngine,
   type PendingChangesRegistry,
+  type WaitingMailReminderController,
+  type WaitingReminderNotificationsAdapter,
 } from '../queue';
 import {
   attachQueryCachePersistence,
+  createDurableMailStagingStore,
+  createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
   createExpoTextFileStore,
   getDefaultExpoStorageRoots,
   hydrateQueryClientFromCache,
   openMobileStorage,
+  type BinaryFileStore,
+  type DurableMailStagingStore,
   type MobileStorage,
   type QueryCachePersistenceHandle,
   type SqliteDatabaseDriver,
@@ -188,6 +204,38 @@ export function createReactNativeForegroundLifecycleSource(): ForegroundLifecycl
 
 const DEFAULT_FOREGROUND_SOURCE = createReactNativeForegroundLifecycleSource();
 
+// Define the expo-background-task handler synchronously at JS bundle startup on
+// native iOS/Android so headless background wakeups find the task already defined
+// before any React components mount (ADR-0036 / #1089). Never touches notification
+// permissions at module load time.
+if (
+  (Platform.OS === 'ios' || Platform.OS === 'android') &&
+  typeof process?.env?.JEST_WORKER_ID === 'undefined'
+) {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const taskManager = require('expo-task-manager') as Parameters<
+      typeof createExpoBackgroundMailTaskAdapter
+    >[0] extends { readonly taskManager?: infer T }
+      ? T
+      : never;
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const backgroundTask = require('expo-background-task') as Parameters<
+      typeof createExpoBackgroundMailTaskAdapter
+    >[0] extends { readonly backgroundTask?: infer T }
+      ? T
+      : never;
+    defineBackgroundMailSendTask({
+      adapter: createExpoBackgroundMailTaskAdapter({
+        taskManager,
+        backgroundTask,
+      }),
+    });
+  } catch {
+    // Ignore when native background task modules are unavailable (e.g. Expo Go / web).
+  }
+}
+
 function createForegroundLifecycleBridge(source: ForegroundLifecycleSource) {
   const subscribers = new Set<ForegroundLifecycleListener>();
   let unsubscribeSource: (() => void) | null = null;
@@ -233,10 +281,17 @@ export interface LiveMobileRuntimeConfig {
   readonly sqliteDriver?: SqliteDatabaseDriver;
   readonly filesystem?: StorageFilesystem;
   readonly textFileStore?: TextFileStore;
+  readonly binaryFileStore?: BinaryFileStore;
   readonly fetchImpl?: typeof fetch;
   readonly protocolPolicy?: AppProtocolPolicy;
   /** Subscribe to `expo-network` OS connectivity hints (default `true`). */
   readonly enableNetworkListener?: boolean;
+  /** Register the 24h `expo-background-task` queued-mail flush worker when signed in (default `true`). */
+  readonly enableBackgroundMailTask?: boolean;
+  /** Injectable `expo-background-task` / `expo-task-manager` adapter for tests. */
+  readonly backgroundTaskAdapter?: BackgroundMailSendTaskAdapter;
+  /** Injectable `expo-notifications` adapter for contextual ~2h waiting-mail reminders. */
+  readonly notificationsAdapter?: WaitingReminderNotificationsAdapter;
   /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
   readonly profileRetryInitialDelayMs?: number;
   /** Optional callback invoked when boot wipe recovery + pre-first-paint hydration complete. */
@@ -667,17 +722,23 @@ export function RootProviders({
   );
   const [liveAuthState, setLiveAuthState] = useState<AuthSessionState>({ status: 'loading' });
   const [liveStorage, setLiveStorage] = useState<MobileStorage | null>(null);
+  const [liveMailStagingStore, setLiveMailStagingStore] =
+    useState<DurableMailStagingStore | null>(null);
   const [liveSyncEngine, setLiveSyncEngine] = useState<MobileSyncEngine | null>(null);
   const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
+  const [liveWaitingMailReminder, setLiveWaitingMailReminder] =
+    useState<WaitingMailReminderController | null>(null);
   const [liveAppearanceCache, setLiveAppearanceCache] =
     useState<PreFirstPaintAppearanceStore | null>(null);
   const [liveUserProfile, setLiveUserProfile] = useState<MobileUserProfile | null>(null);
 
   const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
+  const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
   const livePersistenceRef = useRef<QueryCachePersistenceHandle | null>(null);
   const liveSyncEngineRef = useRef<MobileSyncEngine | null>(null);
   const liveQueueEngineRef = useRef<PendingChangesEngine | null>(null);
+  const liveWaitingMailReminderRef = useRef<WaitingMailReminderController | null>(null);
   const liveSessionTeardownRef = useRef<(() => Promise<void>) | null>(null);
   const inFlightSessionTeardownRef = useRef<Promise<void> | null>(null);
   const liveAppearanceCacheRef = useRef<PreFirstPaintAppearanceStore | null>(null);
@@ -686,6 +747,7 @@ export function RootProviders({
   const liveRootsRef = useRef<StorageRootPaths | null>(null);
   const liveSqliteDriverRef = useRef<SqliteDatabaseDriver | null>(null);
   const liveFilesystemRef = useRef<StorageFilesystem | null>(null);
+  const liveBinaryFileStoreRef = useRef<BinaryFileStore | null>(null);
   const liveRuntimeConfigRef = useRef<LiveMobileRuntimeConfig | undefined>(liveRuntime);
 
   useEffect(() => {
@@ -800,10 +862,12 @@ export function RootProviders({
         const filesystem = cfg?.filesystem ?? createExpoStorageFilesystem();
         const sqliteDriver = cfg?.sqliteDriver ?? createExpoSqliteDriver({ filesystem });
         const textFileStore = cfg?.textFileStore ?? createExpoTextFileStore();
+        const binaryFileStore = cfg?.binaryFileStore ?? createExpoBinaryFileStore();
 
         liveRootsRef.current = roots;
         liveFilesystemRef.current = filesystem;
         liveSqliteDriverRef.current = sqliteDriver;
+        liveBinaryFileStoreRef.current = binaryFileStore;
 
         const markerStore: WipeInProgressMarkerStore = createFileWipeInProgressMarkerStore(
           roots,
@@ -899,6 +963,24 @@ export function RootProviders({
             if (queue) {
               await queue.stop();
             }
+          },
+          unregisterBackgroundTasks: async () => {
+            setActiveBackgroundMailSendProvider(null);
+            const activeCfg = liveRuntimeConfigRef.current;
+            const bgAdapter =
+              activeCfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
+            await unregisterBackgroundMailSendTask({ adapter: bgAdapter }).catch(() => undefined);
+          },
+          cancelPendingNotifications: async () => {
+            const reminder = liveWaitingMailReminderRef.current;
+            if (reminder) {
+              await reminder.cancelAll().catch(() => undefined);
+              return;
+            }
+            const activeCfg = liveRuntimeConfigRef.current;
+            const notifAdapter =
+              activeCfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
+            await cancelAllWaitingMailReminders(notifAdapter).catch(() => undefined);
           },
           appearanceCacheStore: appearanceStore,
           sessionMetadataStore: sessionMetaStore,
@@ -1582,12 +1664,17 @@ export function RootProviders({
     const roots = liveRootsRef.current;
     const sqliteDriver = liveSqliteDriverRef.current;
     const filesystem = liveFilesystemRef.current;
+    const binaryFileStore = liveBinaryFileStoreRef.current ?? createExpoBinaryFileStore();
     if (!roots || !sqliteDriver || !filesystem) {
       return;
     }
 
     let cancelled = false;
     let openedStorage: MobileStorage | null = null;
+    let mailStagingStore: DurableMailStagingStore | null = null;
+    let unregisterMailRules: (() => void) | null = null;
+    let detachWaitingReminder: (() => void) | null = null;
+    let waitingReminder: WaitingMailReminderController | null = null;
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
     let syncEngine: MobileSyncEngine | null = null;
     let queueEngine: PendingChangesEngine | null = null;
@@ -1670,6 +1757,29 @@ export function RootProviders({
         onTerminalAuthRejection: handleTerminalRejection,
       });
 
+      mailStagingStore = createDurableMailStagingStore({
+        durableStore: storage.durable,
+        binaryFiles: binaryFileStore,
+        pendingUploadsDir: storage.layout.pendingUploadsDir,
+        durableFilesDir: storage.layout.durableFilesDir,
+        automaticCacheDir: storage.layout.automaticCacheDir,
+      });
+      unregisterMailRules = registerMailReplayRules(queueRegistry, {
+        durableStore: storage.durable,
+        stagingStore: mailStagingStore,
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
+        getAppState: () => foregroundLifecycleSource.getState(),
+      });
+
+      const notificationsAdapter =
+        cfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
+      waitingReminder = createWaitingMailReminderController({
+        adapter: notificationsAdapter,
+      });
+
       queueEngine = createPendingChangesEngine({
         instanceUrl: signedInInstanceUrl,
         durableStore: storage.durable,
@@ -1685,14 +1795,74 @@ export function RootProviders({
         onTerminalAuthRejection: handleTerminalRejection,
       });
 
+      liveMailStagingStoreRef.current = mailStagingStore;
+      liveWaitingMailReminderRef.current = waitingReminder;
       liveSyncEngineRef.current = syncEngine;
       liveQueueEngineRef.current = queueEngine;
       setLiveStorage(storage);
+      setLiveMailStagingStore(mailStagingStore);
+      setLiveWaitingMailReminder(waitingReminder);
       setLiveSyncEngine(syncEngine);
       setLiveQueueEngine(queueEngine);
 
       syncEngine.start();
       await queueEngine.start();
+
+      if (cancelled) {
+        return;
+      }
+
+      // Attach AFTER queueEngine.start() so pre-existing rows loaded from durable.db
+      // on launch/sign-in NEVER trigger a notification permission prompt (#1089).
+      detachWaitingReminder = waitingReminder.attachToEngine(queueEngine, {
+        isOffline: () => {
+          const status = reachabilityTracker.getState().status;
+          return (
+            status === 'offline' ||
+            status === 'reconnecting' ||
+            reachabilityTracker.getOsNetworkConnected() === false
+          );
+        },
+      });
+
+      const activeStaging = mailStagingStore;
+      const activeReminder = waitingReminder;
+      const activeQueue = queueEngine;
+      setActiveBackgroundMailSendProvider(() => {
+        if (cancelled || liveStorageRef.current !== storage) {
+          return null;
+        }
+        return {
+          instanceUrl: signedInInstanceUrl,
+          durableStore: storage.durable,
+          stagingStore: activeStaging,
+          authSession: engineAuthSession,
+          getCapabilities: () => {
+            const authState = liveAuthStore.getState();
+            return authState.status === 'signed_in' ? authState.capabilities : [];
+          },
+          fetchImpl,
+          protocolRevision,
+          reminderController: activeReminder,
+          notificationsAdapter,
+          onAppTooOld: (details) => {
+            liveAuthStore.markAppTooOld(details);
+          },
+          onTerminalAuthRejection: handleTerminalRejection,
+          onQueueMutated: async () => {
+            await activeQueue.refreshSnapshot().catch(() => undefined);
+          },
+        };
+      });
+
+      if (cfg?.enableBackgroundMailTask !== false) {
+        const bgAdapter =
+          cfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
+        void registerBackgroundMailSendTask({
+          adapter: bgAdapter,
+          notificationsAdapter,
+        }).catch(() => undefined);
+      }
     };
 
     const teardownSession = (): Promise<void> => {
@@ -1705,10 +1875,18 @@ export function RootProviders({
         // delete SQLite files while an open handle is still initializing.
         await startPromise?.catch(() => undefined);
 
+        setActiveBackgroundMailSendProvider(null);
+        detachWaitingReminder?.();
+        detachWaitingReminder = null;
+        unregisterMailRules?.();
+        unregisterMailRules = null;
+
         const syncToStop = syncEngine;
         const queueToStop = queueEngine;
         const persistenceToDispose = persistenceHandle;
         const storageToClose = openedStorage;
+        const stagingToClear = mailStagingStore;
+        const reminderToClear = waitingReminder;
 
         if (liveSyncEngineRef.current === syncToStop) {
           liveSyncEngineRef.current = null;
@@ -1717,6 +1895,14 @@ export function RootProviders({
         if (liveQueueEngineRef.current === queueToStop) {
           liveQueueEngineRef.current = null;
           setLiveQueueEngine(null);
+        }
+        if (liveMailStagingStoreRef.current === stagingToClear) {
+          liveMailStagingStoreRef.current = null;
+          setLiveMailStagingStore(null);
+        }
+        if (liveWaitingMailReminderRef.current === reminderToClear) {
+          liveWaitingMailReminderRef.current = null;
+          setLiveWaitingMailReminder(null);
         }
         if (livePersistenceRef.current === persistenceToDispose) {
           livePersistenceRef.current = null;
@@ -1828,9 +2014,11 @@ export function RootProviders({
       authStore: liveAuthStore,
       signOutController: liveSignOutController,
       storage: liveStorage,
+      mailStagingStore: liveMailStagingStore,
       syncEngine: liveSyncEngine,
       queueEngine: liveQueueEngine,
       queueRegistry,
+      waitingMailReminder: liveWaitingMailReminder,
       appearanceCache: liveAppearanceCache,
       userProfile: liveUserProfile,
       refreshUserProfile,
@@ -1842,9 +2030,11 @@ export function RootProviders({
       liveAuthStore,
       liveSignOutController,
       liveStorage,
+      liveMailStagingStore,
       liveSyncEngine,
       liveQueueEngine,
       queueRegistry,
+      liveWaitingMailReminder,
       liveAppearanceCache,
       liveUserProfile,
       refreshUserProfile,
