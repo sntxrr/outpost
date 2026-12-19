@@ -36,6 +36,9 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 	if meta["min_client_api_version"] != version.MinClientAPIVersion {
 		t.Fatalf("min_client_api_version = %v, want %q", meta["min_client_api_version"], version.MinClientAPIVersion)
 	}
+	if meta["mobile_protocol_revision"] != float64(1) {
+		t.Fatalf("mobile_protocol_revision = %v, want 1", meta["mobile_protocol_revision"])
+	}
 	if meta["mobile_protocol_revision"] != float64(version.MobileProtocolRevision) {
 		t.Fatalf("mobile_protocol_revision = %v, want %d", meta["mobile_protocol_revision"], version.MobileProtocolRevision)
 	}
@@ -54,10 +57,21 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 	if typedMeta.Capabilities == nil {
 		t.Fatalf("/api/v1/meta capabilities was null, want non-null array: %s", rawMeta)
 	}
-	for _, want := range []string{"mobile_oauth", "mobile_refresh_retry_72h"} {
+	for _, want := range []string{
+		"mail_draft_idempotency",
+		"mail_invitation_idempotency",
+		"mail_swipe_preferences",
+		"mobile_oauth",
+		"mobile_pairing",
+		"mobile_refresh_retry_72h",
+		"unified_devices",
+	} {
 		if !slices.Contains(typedMeta.Capabilities, want) {
 			t.Fatalf("/api/v1/meta capabilities = %v, missing %q", typedMeta.Capabilities, want)
 		}
+	}
+	if !slices.IsSorted(typedMeta.Capabilities) {
+		t.Fatalf("/api/v1/meta capabilities = %v, want sorted order", typedMeta.Capabilities)
 	}
 
 	// Authenticated GET /api/v1/me/capabilities reports the same server-support
