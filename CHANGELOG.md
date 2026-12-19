@@ -2,7 +2,43 @@
 
 ## [Unreleased]
 
-- **Outpost is becoming HTTPS-only (notice release; opt-in enforcement, #1016):**
+## v1.0.3-beta.1
+
+First beta release for v1.0.3. Ships a unified **Phone look** across every web
+screen (upright and sideways) with flat edge-to-edge layouts, bottom-sheet
+menus/popovers, full-screen editors with auto-save on Back, and hide-on-scroll
+phone chrome; brings all signed-in tablet and desktop screens into parity
+across all three **Surface styles** (**Inset & Cards**, **Inset & Flat**, and
+**Flat Architectural**); prepares Outpost to become **HTTPS-only** with a
+notice release, generalized `outpost doctor` / Admin proxy diagnostics,
+quickstart local-HTTPS `compose.yaml`, and opt-in
+`OUTPOST_HTTPS_ENFORCEMENT=enforce`; and fixes an **Admin → Jobs** live-update
+race. No database migrations since `v1.0.2` (schema stays at 127). See the
+[v1.0.3-beta.1 release notes](docs/releases/v1.0.3-beta.1.md) for full details
+and upgrade steps.
+
+- **Phone Look across all web screens (#1002, PR #1070):**
+  Applies one unified **Phone look** (`data-surface="phone"`) below `768px`
+  wide or on coarse-pointer screens under `500px` tall (sideways phones) while
+  preserving saved tablet/desktop Surface preferences; flattens Mail, Calendar,
+  Contacts, Tasks, Drive, Notes, User Settings, Admin, and standalone pages
+  into edge-to-edge layouts (`16px` gutters, `44px` rows, hairline dividers);
+  adds a hide-on-scroll Workspace Header, pinned bottom PillarBar, sideways
+  icon rail, and Workbench landscape-phone guard; converts shared menus,
+  popovers, context menus, and confirmations to bottom sheets; adds full-screen
+  phone editors with auto-save on Back (Compose drafts, Tasks, Calendar events,
+  Contacts), router-safe LIFO Back history (`CloseWatcher`), and an unsaved
+  dirty guard; and enforces consistency with `phone-look-guard.test.ts` and
+  phone parity E2E walks.
+- **Surface style parity across all signed-in screens (#1001, PR #1049):**
+  Brings all signed-in tablet and desktop screens into parity across **Inset &
+  Cards**, **Inset & Flat**, and **Flat Architectural** in light and dark
+  modes, framing the App Drawer, Settings/Admin nav, and top-of-workspace admin
+  notices in Inset & Cards, sharing `SectionLayout` and `:root` overlay tokens
+  across apps and dialogs, updating Tasks, Calendar, Drive, Mail objects,
+  Workbench, Pop-out Compose (`800×720`), and single-line loading screens, and
+  adding a checked-in Surface manifest with automated parity guards.
+- **Outpost is becoming HTTPS-only (notice release; opt-in enforcement, #1016, PR #1051):**
   This release defaults to `OUTPOST_HTTPS_ENFORCEMENT=warn` (reworded Admin
   *"Insecure HTTP"* banner, Notification Bell alert, and startup warning
   announcing that plain-HTTP sign-in and authenticated requests will be refused
@@ -43,6 +79,11 @@
   the share so no unfurl metadata leaks; and `Strict-Transport-Security` (HSTS)
   is now omitted on `127.0.0.1` and `[::1]` alongside `localhost` and
   `*.localhost`.
+- **Admin Jobs live-update race fix (#970, PR #1000):** `PublishAdminJobUpdated`
+  reads the stored job row under a lock at publish time (with a 5-second read
+  timeout and safe handling of missing/unreadable rows) so a stale late
+  `"queued"` event cannot drop a fast-failing job from the Admin Jobs Failed
+  list.
 
 ## v1.0.2
 
