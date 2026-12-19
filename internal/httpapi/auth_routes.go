@@ -905,6 +905,8 @@ func mapAuthError(ctx context.Context, logger *slog.Logger, err error) *Problem 
 		p = NewProblem(http.StatusBadRequest, "invalid_client", err.Error())
 	case errors.Is(err, auth.ErrOAuthRedirect):
 		p = NewProblem(http.StatusBadRequest, "invalid_redirect_uri", err.Error())
+	case errors.Is(err, auth.ErrOAuthScope):
+		p = NewProblem(http.StatusBadRequest, "invalid_scope", err.Error())
 	case errors.Is(err, authctx.ErrUnauthenticated):
 		p = NewProblem(http.StatusUnauthorized, "unauthenticated", err.Error())
 	case errors.Is(err, auth.ErrAdminRequired):

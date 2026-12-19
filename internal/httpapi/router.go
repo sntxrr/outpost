@@ -82,6 +82,9 @@ type Dependencies struct {
 	MCPMetrics      *mcp.Metrics
 	StaticFS        fs.FS
 	ProviderNetwork outbound.Network
+	// MobileProtocol supplies the active mobile protocol revision policy
+	// (current, minimum accepted, warn-below). Nil uses version.DefaultMobileProtocolPolicy.
+	MobileProtocol func() version.MobileProtocolPolicy
 }
 
 // Router wraps the root chi HTTP handler, the Huma OpenAPI 3.1 API instance,
@@ -178,6 +181,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		return nil
 	}))
 	root.Use(httpsRequestContextMiddleware(deps.Config))
+	root.Use(mobileProtocolContextMiddleware(deps.MobileProtocol))
 	root.Use(HSTSMiddleware(deps.Config))
 	root.Use(recoverMiddleware(deps.Logger))
 	root.Use(dav.Middleware(deps.DAV))

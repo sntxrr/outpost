@@ -29,6 +29,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
+	"github.com/tumbleweedlabs/outpost/internal/version"
 )
 
 // SyncBuffer is a goroutine-safe bytes.Buffer for capturing structured logs
@@ -106,6 +107,7 @@ type configOptions struct {
 	onEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
 	modelDownloadClient          *http.Client
 	modelCatalogOverride         []embeddings.CatalogModel
+	mobileProtocol               func() version.MobileProtocolPolicy
 	plainHTTP                    bool
 }
 
@@ -269,6 +271,12 @@ func WithPlainHTTP() Option {
 	return func(o *configOptions) { o.plainHTTP = true }
 }
 
+// WithMobileProtocolPolicy overrides the server's mobile protocol revision
+// policy for this TestInstance without mutating process globals.
+func WithMobileProtocolPolicy(fn func() version.MobileProtocolPolicy) Option {
+	return func(o *configOptions) { o.mobileProtocol = fn }
+}
+
 // NewTestInstance spins up a fully wired, parallel-safe Outpost Instance backed
 // by a temp SQLite database, FakeClock, local TLS httptest.Server (by default),
 // and captured JSON log sink.
@@ -368,6 +376,7 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 		OnEmbeddingsBackfillBatch:    cfg.onEmbeddingsBackfillBatch,
 		ModelDownloadClient:          cfg.modelDownloadClient,
 		ModelCatalogOverride:         cfg.modelCatalogOverride,
+		MobileProtocol:               cfg.mobileProtocol,
 	})
 	if err != nil {
 		t.Fatalf("testutil.NewTestInstance: app.New error = %v", err)

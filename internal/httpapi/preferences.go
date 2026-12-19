@@ -58,6 +58,7 @@ type capabilityOutput struct {
 			ReadOnly     bool                           `json:"read_only"`
 			PreviewTools *drive.PreviewToolCapabilities `json:"preview_tools,omitempty"`
 		} `json:"drive"`
+		Capabilities []string `json:"capabilities" nullable:"false" doc:"Named Instance and Workspace capabilities available to this signed-in User."`
 	}
 }
 
@@ -131,6 +132,47 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		}
 		out.Body.Features.ShareLinks = out.Body.Features.Drive && deps.Shares != nil && deps.Shares() != nil && sharesEnabled
 		out.Body.Features.WebPush = deps.WebPush != nil && deps.WebPush() != nil && webPushEnabled
+		var featureCaps []string
+		if out.Body.Features.AppPasswords {
+			featureCaps = append(featureCaps, "app_passwords")
+		}
+		if out.Body.Features.Calendar {
+			featureCaps = append(featureCaps, "calendar")
+		}
+		if out.Body.Features.CalendarSubscriptions {
+			featureCaps = append(featureCaps, "calendar_subscriptions")
+		}
+		if out.Body.Features.Contacts {
+			featureCaps = append(featureCaps, "contacts")
+		}
+		if out.Body.Features.DAV {
+			featureCaps = append(featureCaps, "dav")
+		}
+		if out.Body.Features.Drive {
+			featureCaps = append(featureCaps, "drive")
+		}
+		if out.Body.Features.DriveWrite {
+			featureCaps = append(featureCaps, "drive_write")
+		}
+		if out.Body.Features.Mail {
+			featureCaps = append(featureCaps, "mail")
+		}
+		if out.Body.Features.Previews {
+			featureCaps = append(featureCaps, "previews")
+		}
+		if out.Body.Features.ShareLinks {
+			featureCaps = append(featureCaps, "share_links")
+		}
+		if out.Body.Features.SoftQuota {
+			featureCaps = append(featureCaps, "soft_quota")
+		}
+		if out.Body.Features.Uploads {
+			featureCaps = append(featureCaps, "uploads")
+		}
+		if out.Body.Features.WebPush {
+			featureCaps = append(featureCaps, "web_push")
+		}
+		out.Body.Capabilities = mergeNamedCapabilities(instanceCapabilities(), featureCaps...)
 		return out, nil
 	})
 }

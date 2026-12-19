@@ -4888,13 +4888,13 @@ export interface paths {
         };
         /**
          * Inspect a pending OAuth consent request
-         * @description Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.
+         * @description Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, sanitized device_name for mandatory first-party mobile consent, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.
          */
         get: operations["getOAuthConsent"];
         put?: never;
         /**
          * Approve or cancel a pending OAuth consent request
-         * @description Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.
+         * @description Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). First-party outpost-mobile authorizations always require explicit Allow or Deny confirmation (never auto-skipped) and propagate sanitized device_name onto the issued code. Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.
          */
         post: operations["submitOAuthConsent"];
         delete?: never;
@@ -7336,6 +7336,8 @@ export interface components {
             retention_days: number;
         };
         CapabilityOutputBody: {
+            /** @description Named Instance and Workspace capabilities available to this signed-in User. */
+            capabilities: string[];
             drive: components["schemas"]["DriveStruct"];
             features: components["schemas"]["FeaturesStruct"];
             limits: components["schemas"]["LimitsStruct"];
@@ -10943,6 +10945,8 @@ export interface components {
         MetaResponseBody: {
             /** @description Current major HTTP API version. */
             api_version: string;
+            /** @description Named Instance-level capabilities supported by this server. */
+            capabilities: string[];
             /** @description True when signed-out Users can request a password reset email from /login. */
             forgot_password_enabled: boolean;
             /** @description Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP. */
@@ -10957,6 +10961,16 @@ export interface components {
             login_modes: string[] | null;
             /** @description Minimum client API version supported by this Instance. */
             min_client_api_version: string;
+            /**
+             * Format: int64
+             * @description Lowest mobile protocol revision this Instance accepts before returning app_too_old.
+             */
+            min_mobile_protocol_revision: number;
+            /**
+             * Format: int64
+             * @description Current whole-number mobile protocol revision supported by this Instance.
+             */
+            mobile_protocol_revision: number;
             /** @description OAuth 2.0 PKCE discovery endpoints. */
             oauth: components["schemas"]["OAuthMeta"];
             /** @description External OIDC availability and public display metadata. */
@@ -10973,6 +10987,11 @@ export interface components {
              * @enum {string}
              */
             sign_in_refused_reason?: "https_required" | "untrusted_proxy" | "public_url_not_https";
+            /**
+             * Format: int64
+             * @description Mobile protocol revision below which apps show an update-soon warning.
+             */
+            warn_mobile_protocol_revision: number;
         };
         Metadata: {
             aliases: string[] | null;
@@ -11285,6 +11304,7 @@ export interface components {
             /** @enum {string} */
             client_name_source: "builtin" | "publisher_supplied" | "self_reported";
             client_uri?: string;
+            /** @description Sanitized human-readable device name shown during first-party mobile consent. */
             device_name?: string;
             display_name?: string;
             /** Format: date-time */
@@ -44415,8 +44435,13 @@ export interface operations {
                 device_platform?: string;
                 /** @description Optional client app version string. */
                 app_version?: string;
+                /** @description Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol); optional for desktop, web, and MCP clients. */
+                mobile_protocol_revision?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Optional integer mobile protocol revision header. Enforced for outpost-mobile when mobile_protocol_revision is omitted. */
+                "X-Outpost-Mobile-Protocol"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -44447,6 +44472,21 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            426: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44458,6 +44498,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44469,6 +44511,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44480,6 +44524,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44517,6 +44563,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44546,6 +44594,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44557,6 +44607,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44831,6 +44883,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44842,6 +44896,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44862,6 +44918,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44873,6 +44931,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44884,6 +44944,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44921,6 +44983,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44932,6 +44996,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44943,6 +45009,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -44951,7 +45019,10 @@ export interface operations {
     oauthToken: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Integer mobile protocol revision header. Enforced for outpost-mobile before token validation (unless supplied via mobile_protocol_revision); optional for desktop and MCP clients. */
+                "X-Outpost-Mobile-Protocol"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -44967,6 +45038,8 @@ export interface operations {
                     device_name?: string;
                     device_platform?: string;
                     grant_type: string;
+                    /** @description Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol) and checked before token validation; optional for desktop and MCP clients. */
+                    mobile_protocol_revision?: string;
                     redirect_uri?: string;
                     refresh_token?: string;
                     resource?: string;
@@ -44992,6 +45065,21 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
+                    };
+                };
+            };
+            /** @description OAuth protocol error */
+            426: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -45003,6 +45091,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };
@@ -45014,6 +45104,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: string;
+                        error_description?: string;
+                        min_mobile_protocol_revision?: number;
                     };
                 };
             };

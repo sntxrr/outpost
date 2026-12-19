@@ -1,0 +1,163 @@
+package httpapi
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/tumbleweedlabs/outpost/internal/version"
+)
+
+func TestCheckMobileProtocolRevision(t *testing.T) {
+	t.Parallel()
+
+	policy := version.MobileProtocolPolicy{Current: 3, Min: 2, Warn: 3}
+
+	cases := []struct {
+		name       string
+		headers    []string
+		param      string
+		required   bool
+		wantStatus MobileProtocolCheckStatus
+		wantRev    int
+	}{
+		{
+			name:       "optional and absent allows request",
+			required:   false,
+			wantStatus: MobileProtocolOK,
+		},
+		{
+			name:       "required and absent returns app_too_old",
+			required:   true,
+			wantStatus: MobileProtocolTooOld,
+		},
+		{
+			name:       "header below minimum returns app_too_old",
+			headers:    []string{"1"},
+			required:   true,
+			wantStatus: MobileProtocolTooOld,
+			wantRev:    1,
+		},
+		{
+			name:       "zero revision returns app_too_old",
+			headers:    []string{"0"},
+			required:   true,
+			wantStatus: MobileProtocolTooOld,
+			wantRev:    0,
+		},
+		{
+			name:       "header meeting minimum succeeds",
+			headers:    []string{"2"},
+			required:   true,
+			wantStatus: MobileProtocolOK,
+			wantRev:    2,
+		},
+		{
+			name:       "param above minimum succeeds",
+			param:      "3",
+			required:   true,
+			wantStatus: MobileProtocolOK,
+			wantRev:    3,
+		},
+		{
+			name:       "matching header and param succeeds",
+			headers:    []string{"2"},
+			param:      "2",
+			required:   true,
+			wantStatus: MobileProtocolOK,
+			wantRev:    2,
+		},
+		{
+			name:       "conflicting header and param rejected as invalid",
+			headers:    []string{"2"},
+			param:      "3",
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
+			name:       "duplicate header values rejected as invalid",
+			headers:    []string{"2", "2"},
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
+			name:       "empty header value rejected as invalid",
+			headers:    []string{""},
+			required:   false,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
+			name:       "negative param rejected as invalid",
+			param:      "-1",
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
+			name:       "non-integer header rejected as invalid",
+			headers:    []string{"1.0"},
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
+			name:       "leading zero rejected as invalid",
+			headers:    []string{"02"},
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
+			name:       "optional header below minimum still returns app_too_old",
+			headers:    []string{"1"},
+			required:   false,
+			wantStatus: MobileProtocolTooOld,
+			wantRev:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/oauth/token", nil)
+			for _, h := range tc.headers {
+				req.Header.Add(HeaderMobileProtocolRevision, h)
+			}
+			got := CheckMobileProtocolRevision(req, tc.param, tc.required, policy)
+			if got.Status != tc.wantStatus {
+				t.Fatalf("status = %v (msg=%q), want %v", got.Status, got.ErrorMessage, tc.wantStatus)
+			}
+			if got.Status == MobileProtocolTooOld && got.MinRevision != policy.Min {
+				t.Fatalf("MinRevision = %d, want %d", got.MinRevision, policy.Min)
+			}
+			if got.Status != MobileProtocolInvalid && got.Revision != tc.wantRev {
+				t.Fatalf("Revision = %d, want %d", got.Revision, tc.wantRev)
+			}
+		})
+	}
+}
+
+func TestCheckMobileProtocolRevisionInt(t *testing.T) {
+	t.Parallel()
+
+	policy := version.MobileProtocolPolicy{Current: 2, Min: 2, Warn: 2}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/mobile-pairing/exchange", nil)
+
+	if res := CheckMobileProtocolRevisionInt(req, nil, true, policy); res.Status != MobileProtocolTooOld {
+		t.Fatalf("nil body revision without header = %v, want TooOld", res.Status)
+	}
+	neg := -1
+	if res := CheckMobileProtocolRevisionInt(req, &neg, true, policy); res.Status != MobileProtocolInvalid {
+		t.Fatalf("negative body revision = %v, want Invalid", res.Status)
+	}
+	old := 1
+	if res := CheckMobileProtocolRevisionInt(req, &old, true, policy); res.Status != MobileProtocolTooOld || res.MinRevision != 2 {
+		t.Fatalf("old body revision = %+v, want TooOld with min=2", res)
+	}
+	okRev := 2
+	if res := CheckMobileProtocolRevisionInt(req, &okRev, true, policy); res.Status != MobileProtocolOK || res.Revision != 2 {
+		t.Fatalf("valid body revision = %+v, want OK with rev=2", res)
+	}
+	reqWithHeader := httptest.NewRequest(http.MethodPost, "/api/v1/auth/mobile-pairing/exchange", nil)
+	reqWithHeader.Header.Set(HeaderMobileProtocolRevision, "1")
+	if res := CheckMobileProtocolRevisionInt(reqWithHeader, &okRev, true, policy); res.Status != MobileProtocolInvalid {
+		t.Fatalf("conflicting header/body revision = %v, want Invalid", res.Status)
+	}
+}

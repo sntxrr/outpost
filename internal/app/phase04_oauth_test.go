@@ -17,6 +17,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
@@ -496,13 +497,14 @@ func startOAuthPasswordLogin(t *testing.T, ti *testutil.TestInstance, password s
 func mobileOAuthAuthorization(redirectURI, scopes string) url.Values {
 	digest := sha256.Sum256([]byte(oauthVerifier))
 	return url.Values{
-		"client_id":             {auth.ClientIDMobile},
-		"response_type":         {"code"},
-		"redirect_uri":          {redirectURI},
-		"scope":                 {scopes},
-		"state":                 {"mobile-state"},
-		"code_challenge_method": {"S256"},
-		"code_challenge":        {base64.RawURLEncoding.EncodeToString(digest[:])},
+		"client_id":                           {auth.ClientIDMobile},
+		"response_type":                       {"code"},
+		"redirect_uri":                        {redirectURI},
+		"scope":                               {scopes},
+		"state":                               {"mobile-state"},
+		"code_challenge_method":               {"S256"},
+		"code_challenge":                      {base64.RawURLEncoding.EncodeToString(digest[:])},
+		httpapi.ParamMobileProtocolRevision:   {"1"},
 	}
 }
 
@@ -591,11 +593,12 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 		t.Fatalf("tamper auth code scope: %v", err)
 	}
 	status, rejected := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {auth.ClientIDMobile},
-		"redirect_uri":  {mobileStoreRedirect},
-		"code":          {badCode},
-		"code_verifier": {oauthVerifier},
+		"grant_type":                        {"authorization_code"},
+		"client_id":                         {auth.ClientIDMobile},
+		"redirect_uri":                      {mobileStoreRedirect},
+		"code":                              {badCode},
+		"code_verifier":                     {oauthVerifier},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if status != http.StatusBadRequest || rejected.Error != "invalid_scope" {
 		t.Fatalf("exchange tampered mobile scope = (%d, %q), want (400, invalid_scope)", status, rejected.Error)
@@ -608,11 +611,12 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 	// 3. Normal mobile authorize + exchange succeeds, and refresh refuses disallowed scopes.
 	goodCode, _ := approveMobileOAuthCode(t, ti, session, mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read workspace:write offline_access"))
 	status, tokens := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {auth.ClientIDMobile},
-		"redirect_uri":  {mobileStoreRedirect},
-		"code":          {goodCode},
-		"code_verifier": {oauthVerifier},
+		"grant_type":                        {"authorization_code"},
+		"client_id":                         {auth.ClientIDMobile},
+		"redirect_uri":                      {mobileStoreRedirect},
+		"code":                              {goodCode},
+		"code_verifier":                     {oauthVerifier},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
 		t.Fatalf("mobile exchange = (%d, %+v)", status, tokens)
@@ -620,11 +624,12 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 
 	for _, badScope := range []string{"workspace:read admin", "workspace:read dav", "mcp"} {
 		status, rej := oauthPost(t, ti, "token", url.Values{
-			"grant_type":    {"refresh_token"},
-			"client_id":     {auth.ClientIDMobile},
-			"refresh_token": {tokens.Refresh},
-			"attempt_id":    {"att-bad-scope"},
-			"scope":         {badScope},
+			"grant_type":                        {"refresh_token"},
+			"client_id":                         {auth.ClientIDMobile},
+			"refresh_token":                     {tokens.Refresh},
+			"attempt_id":                        {"att-bad-scope"},
+			"scope":                             {badScope},
+			httpapi.ParamMobileProtocolRevision: {"1"},
 		})
 		if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
 			t.Fatalf("mobile refresh requested %q = (%d, %q), want (400, invalid_scope)", badScope, status, rej.Error)
@@ -638,10 +643,11 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 		t.Fatalf("tamper refresh token scope: %v", err)
 	}
 	status, rej := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"refresh_token"},
-		"client_id":     {auth.ClientIDMobile},
-		"refresh_token": {tokens.Refresh},
-		"attempt_id":    {"att-tampered-scope"},
+		"grant_type":                        {"refresh_token"},
+		"client_id":                         {auth.ClientIDMobile},
+		"refresh_token":                     {tokens.Refresh},
+		"attempt_id":                        {"att-tampered-scope"},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
 		t.Fatalf("mobile refresh with tampered stored scope = (%d, %q), want (400, invalid_scope)", status, rej.Error)
@@ -681,7 +687,10 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"code_verifier": {oauthVerifier},
 		"device_name":   {"Spoofed Name Must Not Override Consent"},
 		"app_version":   {"0.1.0\n"},
-	}, map[string]string{"X-Forwarded-For": "198.51.100.10"})
+	}, map[string]string{
+		"X-Forwarded-For":                    "198.51.100.10",
+		httpapi.HeaderMobileProtocolRevision: "1",
+	})
 	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || tokens.Expires != 900 || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
 		t.Fatalf("mobile exchange = (%d, %+v)", status, tokens)
 	}
@@ -764,7 +773,10 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"device_name":     {"Maya's iPhone 16 Pro"},
 		"device_platform": {"ios"},
 		"app_version":     {"0.2.0"},
-	}, map[string]string{"X-Forwarded-For": "203.0.113.20"})
+	}, map[string]string{
+		"X-Forwarded-For":                    "203.0.113.20",
+		httpapi.HeaderMobileProtocolRevision: "1",
+	})
 	if status != http.StatusOK || refreshed.Access == "" || refreshed.Refresh == "" || refreshed.FamilyID != tokens.FamilyID || refreshed.Expires != 900 {
 		t.Fatalf("mobile refresh at +95d = (%d, %+v), want family_id=%q", status, refreshed, tokens.FamilyID)
 	}
@@ -796,7 +808,10 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"client_id":     {auth.ClientIDMobile},
 		"refresh_token": {refreshed.Refresh},
 		"attempt_id":    {"att-survival-2"},
-	}, map[string]string{"X-Forwarded-For": "203.0.113.21"})
+	}, map[string]string{
+		"X-Forwarded-For":                    "203.0.113.21",
+		httpapi.HeaderMobileProtocolRevision: "1",
+	})
 	if status != http.StatusOK || refreshed2.FamilyID != tokens.FamilyID {
 		t.Fatalf("second mobile refresh = (%d, %+v)", status, refreshed2)
 	}
@@ -816,10 +831,11 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 	// scope still triggers reuse detection and revokes the family.
 	ti.Clock.Advance(30 * time.Second)
 	status, replayed := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"refresh_token"},
-		"client_id":     {auth.ClientIDMobile},
-		"refresh_token": {tokens.Refresh},
-		"scope":         {"workspace:read admin"},
+		"grant_type":                        {"refresh_token"},
+		"client_id":                         {auth.ClientIDMobile},
+		"refresh_token":                     {tokens.Refresh},
+		"scope":                             {"workspace:read admin"},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if status != http.StatusBadRequest || replayed.Error != "invalid_grant" {
 		t.Fatalf("replayed rotated token with disallowed scope = (%d, %q), want (400, invalid_grant)", status, replayed.Error)
@@ -830,9 +846,10 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 
 func mobileRefreshForm(token, attemptID string) url.Values {
 	form := url.Values{
-		"grant_type":    {"refresh_token"},
-		"client_id":     {auth.ClientIDMobile},
-		"refresh_token": {token},
+		"grant_type":                        {"refresh_token"},
+		"client_id":                         {auth.ClientIDMobile},
+		"refresh_token":                     {token},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	}
 	if attemptID != "" {
 		form.Set("attempt_id", attemptID)
@@ -844,11 +861,12 @@ func exchangeMobileOAuthTokens(t *testing.T, ti *testutil.TestInstance, session 
 	t.Helper()
 	code, _ := approveMobileOAuthCode(t, ti, session, mobileOAuthAuthorization(mobileStoreRedirect, scopes))
 	status, tokens := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {auth.ClientIDMobile},
-		"redirect_uri":  {mobileStoreRedirect},
-		"code":          {code},
-		"code_verifier": {oauthVerifier},
+		"grant_type":                        {"authorization_code"},
+		"client_id":                         {auth.ClientIDMobile},
+		"redirect_uri":                      {mobileStoreRedirect},
+		"code":                              {code},
+		"code_verifier":                     {oauthVerifier},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
 		t.Fatalf("exchangeMobileOAuthTokens = (%d, %+v)", status, tokens)
@@ -1259,11 +1277,12 @@ func exchangeMobileOAuthWithMeta(t *testing.T, ti *testutil.TestInstance, sessio
 	q.Set("device_platform", platform)
 	code, _ := approveMobileOAuthCode(t, ti, session, q)
 	status, tokens := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {auth.ClientIDMobile},
-		"redirect_uri":  {mobileStoreRedirect},
-		"code":          {code},
-		"code_verifier": {oauthVerifier},
+		"grant_type":                        {"authorization_code"},
+		"client_id":                         {auth.ClientIDMobile},
+		"redirect_uri":                      {mobileStoreRedirect},
+		"code":                              {code},
+		"code_verifier":                     {oauthVerifier},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
 		t.Fatalf("exchangeMobileOAuthWithMeta = (%d, %+v)", status, tokens)
@@ -1459,11 +1478,12 @@ func TestUnifiedOAuthTeardownDirectReplayAndSessionPaths(t *testing.T) {
 	mobReplay, usedCode := exchangeMobileOAuthWithMeta(t, ti, session, "Replay Attack Phone", "ios")
 	replayStream := openOAuthEvents(t, ti, mobReplay.Access)
 	st, rej := oauthPost(t, ti, "token", url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {auth.ClientIDMobile},
-		"redirect_uri":  {mobileStoreRedirect},
-		"code":          {usedCode},
-		"code_verifier": {oauthVerifier},
+		"grant_type":                        {"authorization_code"},
+		"client_id":                         {auth.ClientIDMobile},
+		"redirect_uri":                      {mobileStoreRedirect},
+		"code":                              {usedCode},
+		"code_verifier":                     {oauthVerifier},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	})
 	if st != http.StatusBadRequest || rej.Error != "invalid_grant" {
 		t.Fatalf("auth-code replay = (%d, %q), want (400, invalid_grant)", st, rej.Error)
