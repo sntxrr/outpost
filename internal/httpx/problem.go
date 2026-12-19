@@ -25,15 +25,16 @@ type FieldError struct {
 // Problem is Outpost's unified RFC 9457 Problem Details payload shared across
 // both Huma JSON routes and raw chi handlers.
 type Problem struct {
-	Type       string         `json:"type" doc:"URI identifying the error class."`
-	Title      string         `json:"title" doc:"Short HTTP status summary."`
-	Status     int            `json:"status" doc:"HTTP status code."`
-	Detail     string         `json:"detail,omitempty" doc:"Human-readable explanation without internal stack/SQL leaks."`
-	RequestID  string         `json:"request_id,omitempty" doc:"Correlation ID for the failing request."`
-	Code       string         `json:"code" doc:"Stable snake_case machine-readable error code."`
-	Errors     []FieldError   `json:"errors,omitempty" doc:"Field-level validation errors for 422 responses."`
-	Extensions map[string]any `json:"-"`
-	Headers    http.Header    `json:"-"`
+	Type                      string         `json:"type" doc:"URI identifying the error class."`
+	Title                     string         `json:"title" doc:"Short HTTP status summary."`
+	Status                    int            `json:"status" doc:"HTTP status code."`
+	Detail                    string         `json:"detail,omitempty" doc:"Human-readable explanation without internal stack/SQL leaks."`
+	RequestID                 string         `json:"request_id,omitempty" doc:"Correlation ID for the failing request."`
+	Code                      string         `json:"code" doc:"Stable snake_case machine-readable error code."`
+	MinMobileProtocolRevision int            `json:"min_mobile_protocol_revision,omitempty" doc:"Lowest mobile protocol revision accepted by this Instance when code is app_too_old."`
+	Errors                    []FieldError   `json:"errors,omitempty" doc:"Field-level validation errors for 422 responses."`
+	Extensions                map[string]any `json:"-"`
+	Headers                   http.Header    `json:"-"`
 }
 
 // GetHeaders satisfies huma.HeadersError so custom response headers (such as Retry-After)
@@ -90,6 +91,9 @@ func (p Problem) MarshalJSON() ([]byte, error) {
 		obj["request_id"] = p.RequestID
 	}
 	obj["code"] = p.Code
+	if p.MinMobileProtocolRevision > 0 {
+		obj["min_mobile_protocol_revision"] = p.MinMobileProtocolRevision
+	}
 	if len(p.Errors) > 0 {
 		obj["errors"] = p.Errors
 	}

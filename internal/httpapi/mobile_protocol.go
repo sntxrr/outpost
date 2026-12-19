@@ -3,7 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
-	"slices"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -38,7 +38,7 @@ const (
 )
 
 // MobileProtocolCheckResult captures the evaluated revision and any refusal
-// detail so callers can emit either OAuth JSON errors or RFC 9457 Problem Details.
+// detail so callers can emit either OAuth errors or RFC 9457 Problem Details.
 type MobileProtocolCheckResult struct {
 	Status       MobileProtocolCheckStatus
 	Revision     int
@@ -76,6 +76,8 @@ func mobileProtocolPolicy(deps Dependencies) version.MobileProtocolPolicy {
 	return version.DefaultMobileProtocolPolicy()
 }
 
+// normalizeMobileProtocolPolicy fills non-positive defaults and enforces the
+// monotonic invariant 1 <= Min <= Warn <= Current.
 func normalizeMobileProtocolPolicy(p version.MobileProtocolPolicy) version.MobileProtocolPolicy {
 	def := version.DefaultMobileProtocolPolicy()
 	if p.Current <= 0 {
@@ -84,8 +86,17 @@ func normalizeMobileProtocolPolicy(p version.MobileProtocolPolicy) version.Mobil
 	if p.Min <= 0 {
 		p.Min = def.Min
 	}
+	if p.Min > p.Current {
+		p.Min = p.Current
+	}
 	if p.Warn <= 0 {
 		p.Warn = def.Warn
+	}
+	if p.Warn < p.Min {
+		p.Warn = p.Min
+	}
+	if p.Warn > p.Current {
+		p.Warn = p.Current
 	}
 	return p
 }
@@ -109,60 +120,61 @@ func parseMobileProtocolRevision(raw string) (int, bool) {
 	return v, true
 }
 
+func parseSingleMobileProtocolValues(values []string, label string) (rev int, present bool, errMsg string) {
+	if len(values) == 0 {
+		return 0, false, ""
+	}
+	if len(values) > 1 {
+		return 0, true, "multiple " + label + " values are not allowed"
+	}
+	v, ok := parseMobileProtocolRevision(strings.TrimSpace(values[0]))
+	if !ok {
+		return 0, true, "invalid " + label + ": expected non-negative integer revision"
+	}
+	return v, true, ""
+}
+
 // CheckMobileProtocolRevision extracts and validates the mobile protocol
-// revision from the X-Outpost-Mobile-Protocol request header and/or an
-// explicit parameter value (query or form field).
+// revision from the X-Outpost-Mobile-Protocol request header and/or explicit
+// parameter values (e.g. query[ParamMobileProtocolRevision] or
+// form[ParamMobileProtocolRevision]).
 //
-// When required is true (outpost-mobile OAuth authorize/token and Mobile
-// Pairing exchange), a missing revision is refused as MobileProtocolTooOld.
-// When required is false (desktop/web/MCP and general /api/v1/* endpoints),
-// absence is allowed, while any explicitly supplied revision is still checked
-// before token validation.
-func CheckMobileProtocolRevision(r *http.Request, paramValue string, required bool, policy version.MobileProtocolPolicy) MobileProtocolCheckResult {
+// Callers enforce revision checks by surface:
+//   - GET /api/v1/oauth/authorize and POST /api/v1/oauth/token only invoke this
+//     check for client_id == "outpost-mobile" (with required=true), leaving
+//     desktop and MCP OAuth clients untouched.
+//   - Authenticated /api/v1/* routes check X-Outpost-Mobile-Protocol (with
+//     required=false) whenever the header is explicitly present, before token
+//     validation.
+//   - Mobile Pairing exchange (#1037) invokes CheckMobileProtocolProblemInt
+//     (with required=true) before consuming a pairing code.
+//
+// An explicitly supplied empty value in either header or parameter is rejected
+// as MobileProtocolInvalid (400 invalid_request); complete absence returns
+// MobileProtocolTooOld when required is true, or MobileProtocolOK when false.
+func CheckMobileProtocolRevision(r *http.Request, paramValues []string, required bool, policy version.MobileProtocolPolicy) MobileProtocolCheckResult {
 	policy = normalizeMobileProtocolPolicy(policy)
 
-	var (
-		hasHeader bool
-		headerRev int
-	)
+	var headerVals []string
 	if r != nil {
-		headerVals := r.Header.Values(HeaderMobileProtocolRevision)
-		if len(headerVals) > 1 {
-			return MobileProtocolCheckResult{
-				Status:       MobileProtocolInvalid,
-				MinRevision:  policy.Min,
-				ErrorMessage: "multiple X-Outpost-Mobile-Protocol headers are not allowed",
-			}
-		}
-		if len(headerVals) == 1 {
-			hasHeader = true
-			v, ok := parseMobileProtocolRevision(strings.TrimSpace(headerVals[0]))
-			if !ok {
-				return MobileProtocolCheckResult{
-					Status:       MobileProtocolInvalid,
-					MinRevision:  policy.Min,
-					ErrorMessage: "invalid X-Outpost-Mobile-Protocol header: expected non-negative integer revision",
-				}
-			}
-			headerRev = v
+		headerVals = r.Header.Values(HeaderMobileProtocolRevision)
+	}
+	headerRev, hasHeader, errMsg := parseSingleMobileProtocolValues(headerVals, HeaderMobileProtocolRevision+" header")
+	if errMsg != "" {
+		return MobileProtocolCheckResult{
+			Status:       MobileProtocolInvalid,
+			MinRevision:  policy.Min,
+			ErrorMessage: errMsg,
 		}
 	}
 
-	var (
-		hasParam bool
-		paramRev int
-	)
-	if paramValue != "" {
-		hasParam = true
-		v, ok := parseMobileProtocolRevision(strings.TrimSpace(paramValue))
-		if !ok {
-			return MobileProtocolCheckResult{
-				Status:       MobileProtocolInvalid,
-				MinRevision:  policy.Min,
-				ErrorMessage: "invalid mobile_protocol_revision parameter: expected non-negative integer revision",
-			}
+	paramRev, hasParam, errMsg := parseSingleMobileProtocolValues(paramValues, ParamMobileProtocolRevision+" parameter")
+	if errMsg != "" {
+		return MobileProtocolCheckResult{
+			Status:       MobileProtocolInvalid,
+			MinRevision:  policy.Min,
+			ErrorMessage: errMsg,
 		}
-		paramRev = v
 	}
 
 	if hasHeader && hasParam && headerRev != paramRev {
@@ -213,7 +225,7 @@ func CheckMobileProtocolRevision(r *http.Request, paramValue string, required bo
 func CheckMobileProtocolRevisionInt(r *http.Request, bodyRevision *int, required bool, policy version.MobileProtocolPolicy) MobileProtocolCheckResult {
 	policy = normalizeMobileProtocolPolicy(policy)
 	if bodyRevision == nil {
-		return CheckMobileProtocolRevision(r, "", required, policy)
+		return CheckMobileProtocolRevision(r, nil, required, policy)
 	}
 	if *bodyRevision < 0 {
 		return MobileProtocolCheckResult{
@@ -222,15 +234,15 @@ func CheckMobileProtocolRevisionInt(r *http.Request, bodyRevision *int, required
 			ErrorMessage: "invalid mobile_protocol_revision: expected non-negative integer revision",
 		}
 	}
-	return CheckMobileProtocolRevision(r, strconv.Itoa(*bodyRevision), required, policy)
+	return CheckMobileProtocolRevision(r, []string{strconv.Itoa(*bodyRevision)}, required, policy)
 }
 
 func mobileProtocolProblem(r *http.Request, res MobileProtocolCheckResult) *Problem {
 	var prob *Problem
 	switch res.Status {
 	case MobileProtocolTooOld:
-		prob = NewProblem(http.StatusUpgradeRequired, CodeAppTooOld, res.ErrorMessage).
-			WithExtension("min_mobile_protocol_revision", res.MinRevision)
+		prob = NewProblem(http.StatusUpgradeRequired, CodeAppTooOld, res.ErrorMessage)
+		prob.MinMobileProtocolRevision = res.MinRevision
 	case MobileProtocolInvalid:
 		prob = NewProblem(http.StatusBadRequest, "invalid_request", res.ErrorMessage)
 	default:
@@ -246,8 +258,8 @@ func mobileProtocolProblem(r *http.Request, res MobileProtocolCheckResult) *Prob
 // CheckMobileProtocolProblem evaluates the mobile protocol revision and returns
 // an RFC 9457 Problem Details error (426 app_too_old or 400 invalid_request) on
 // refusal, or nil when allowed.
-func CheckMobileProtocolProblem(r *http.Request, paramValue string, required bool, deps Dependencies) *Problem {
-	res := CheckMobileProtocolRevision(r, paramValue, required, mobileProtocolPolicy(deps))
+func CheckMobileProtocolProblem(r *http.Request, paramValues []string, required bool, deps Dependencies) *Problem {
+	res := CheckMobileProtocolRevision(r, paramValues, required, mobileProtocolPolicy(deps))
 	return mobileProtocolProblem(r, res)
 }
 
@@ -263,7 +275,7 @@ func checkOptionalMobileProtocolHeaderProblem(r *http.Request) *Problem {
 	if r == nil || len(r.Header.Values(HeaderMobileProtocolRevision)) == 0 {
 		return nil
 	}
-	res := CheckMobileProtocolRevision(r, "", false, mobileProtocolPolicyFromContext(r.Context()))
+	res := CheckMobileProtocolRevision(r, nil, false, mobileProtocolPolicyFromContext(r.Context()))
 	return mobileProtocolProblem(r, res)
 }
 
@@ -280,9 +292,39 @@ func writeMobileProtocolOAuthError(w http.ResponseWriter, res MobileProtocolChec
 	}
 }
 
-// instanceCapabilities returns the sorted list of Instance-level named
-// capabilities advertised on GET /api/v1/meta and included in
-// GET /api/v1/me/capabilities (ADR-0037).
+func redirectMobileProtocolOAuthError(w http.ResponseWriter, r *http.Request, issuer, redirect, state string, res MobileProtocolCheckResult) {
+	params := url.Values{}
+	switch res.Status {
+	case MobileProtocolTooOld:
+		params.Set("error", CodeAppTooOld)
+		if res.ErrorMessage != "" {
+			params.Set("error_description", res.ErrorMessage)
+		}
+		if res.MinRevision > 0 {
+			params.Set("min_mobile_protocol_revision", strconv.Itoa(res.MinRevision))
+		}
+	case MobileProtocolInvalid:
+		params.Set("error", "invalid_request")
+		if res.ErrorMessage != "" {
+			params.Set("error_description", res.ErrorMessage)
+		}
+	default:
+		return
+	}
+	if issuer != "" {
+		params.Set("iss", issuer)
+	}
+	if state != "" {
+		params.Set("state", state)
+	}
+	http.Redirect(w, r, appendOAuthRedirectParams(redirect, params), http.StatusFound)
+}
+
+// instanceCapabilities returns the sorted list of server-support named
+// capabilities advertised identically on GET /api/v1/meta and
+// GET /api/v1/me/capabilities (ADR-0037). Per-Instance Admin feature toggles
+// stay in /api/v1/me/capabilities `features` booleans so disabling a toggle
+// never causes a client to display "Needs Outpost server X or later".
 // Follow-up tickets (#1037 Mobile Pairing, #1038 unified devices) append their
 // capability names here when those endpoints ship.
 func instanceCapabilities() []string {
@@ -290,29 +332,4 @@ func instanceCapabilities() []string {
 		"mobile_oauth",
 		"mobile_refresh_retry_72h",
 	}
-}
-
-func mergeNamedCapabilities(base []string, extra ...string) []string {
-	seen := make(map[string]struct{}, len(base)+len(extra))
-	out := make([]string, 0, len(base)+len(extra))
-	for _, capName := range base {
-		if capName == "" {
-			continue
-		}
-		if _, ok := seen[capName]; !ok {
-			seen[capName] = struct{}{}
-			out = append(out, capName)
-		}
-	}
-	for _, capName := range extra {
-		if capName == "" {
-			continue
-		}
-		if _, ok := seen[capName]; !ok {
-			seen[capName] = struct{}{}
-			out = append(out, capName)
-		}
-	}
-	slices.Sort(out)
-	return out
 }

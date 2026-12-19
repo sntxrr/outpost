@@ -226,7 +226,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 
 	humaCfg := huma.DefaultConfig("Outpost API", version.ServerVersion)
 	humaCfg.OpenAPI.OpenAPI = "3.1.0"
-	humaCfg.OpenAPI.Info.Description = "Outpost personal workspace and productivity suite HTTP API."
+	humaCfg.OpenAPI.Info.Description = "Outpost personal workspace and productivity suite HTTP API. Mobile clients send X-Outpost-Mobile-Protocol (integer revision); requests below min_mobile_protocol_revision are refused before token validation with HTTP 426 Upgrade Required and RFC 9457 code app_too_old (carrying min_mobile_protocol_revision)."
 	// Disable Huma's default SchemaLinkTransformer hook so responses omit bogus
 	// $schema links when schemas are disabled and custom MarshalJSON (RFC 9457
 	// Problem Details extensions such as pruned_before_seq / current_etag) is preserved.

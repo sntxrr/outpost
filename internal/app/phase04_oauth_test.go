@@ -497,14 +497,14 @@ func startOAuthPasswordLogin(t *testing.T, ti *testutil.TestInstance, password s
 func mobileOAuthAuthorization(redirectURI, scopes string) url.Values {
 	digest := sha256.Sum256([]byte(oauthVerifier))
 	return url.Values{
-		"client_id":                           {auth.ClientIDMobile},
-		"response_type":                       {"code"},
-		"redirect_uri":                        {redirectURI},
-		"scope":                               {scopes},
-		"state":                               {"mobile-state"},
-		"code_challenge_method":               {"S256"},
-		"code_challenge":                      {base64.RawURLEncoding.EncodeToString(digest[:])},
-		httpapi.ParamMobileProtocolRevision:   {"1"},
+		"client_id":                         {auth.ClientIDMobile},
+		"response_type":                     {"code"},
+		"redirect_uri":                      {redirectURI},
+		"scope":                             {scopes},
+		"state":                             {"mobile-state"},
+		"code_challenge_method":             {"S256"},
+		"code_challenge":                    {base64.RawURLEncoding.EncodeToString(digest[:])},
+		httpapi.ParamMobileProtocolRevision: {"1"},
 	}
 }
 
@@ -1240,9 +1240,9 @@ func TestMobileOAuthRefreshRetryFirstUseInvalidation(t *testing.T) {
 }
 
 type appPushRelayRecorder struct {
-	mu      sync.Mutex
+	mu        sync.Mutex
 	txBatches [][]auth.RevokedOAuthFamily
-	post    []auth.RevokedOAuthFamily
+	post      []auth.RevokedOAuthFamily
 }
 
 func (r *appPushRelayRecorder) OnOAuthFamiliesTeardownTx(_ context.Context, _ *sqlcgen.Queries, revoked []auth.RevokedOAuthFamily) error {

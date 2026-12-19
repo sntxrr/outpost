@@ -60,12 +60,17 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 		}
 	}
 
-	// Authenticated GET /api/v1/me/capabilities includes a non-null named
-	// capabilities list containing every Instance capability plus live Workspace features.
+	// Authenticated GET /api/v1/me/capabilities reports the same server-support
+	// named capabilities list without mixing in per-Instance Admin toggles
+	// (those stay under `features` booleans so disabling a toggle never makes a
+	// mobile client claim "Needs Outpost server X or later").
 	resp, rawCaps := doJSONReq(t, ti, http.MethodGet, "/api/v1/me/capabilities", nil, session, nil)
 	assertAccountStatus(t, resp, rawCaps, http.StatusOK, "")
 
 	var typedCaps struct {
+		Features struct {
+			ShareLinks bool `json:"share_links"`
+		} `json:"features"`
 		Capabilities []string `json:"capabilities"`
 	}
 	if err := json.Unmarshal(rawCaps, &typedCaps); err != nil {
@@ -74,15 +79,35 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 	if typedCaps.Capabilities == nil {
 		t.Fatalf("/api/v1/me/capabilities capabilities was null, want non-null array: %s", rawCaps)
 	}
-	for _, want := range typedMeta.Capabilities {
-		if !slices.Contains(typedCaps.Capabilities, want) {
-			t.Fatalf("/api/v1/me/capabilities = %v, missing meta capability %q", typedCaps.Capabilities, want)
-		}
+	if !slices.Equal(typedCaps.Capabilities, typedMeta.Capabilities) {
+		t.Fatalf("/api/v1/me/capabilities = %v, want exact server-support match with /api/v1/meta %v", typedCaps.Capabilities, typedMeta.Capabilities)
 	}
-	for _, want := range []string{"app_passwords", "calendar", "contacts", "drive", "drive_write", "mail", "share_links"} {
-		if !slices.Contains(typedCaps.Capabilities, want) {
-			t.Fatalf("/api/v1/me/capabilities = %v, missing workspace capability %q", typedCaps.Capabilities, want)
-		}
+	if slices.Contains(typedCaps.Capabilities, "share_links") || slices.Contains(typedCaps.Capabilities, "mail") {
+		t.Fatalf("/api/v1/me/capabilities capabilities must not include Admin feature toggles: %v", typedCaps.Capabilities)
+	}
+
+	// Disabling an Admin toggle (shares_enabled=false) flips features.share_links
+	// to false while keeping server-support capabilities unchanged.
+	noSharesTI := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+		"OUTPOST_SHARES_ENABLED": "false",
+	}))
+	_, noSharesSession := setupAdminHTTP(t, noSharesTI, "admin@example.test", "admin", "correct horse battery staple")
+	resp, rawNoShares := doJSONReq(t, noSharesTI, http.MethodGet, "/api/v1/me/capabilities", nil, noSharesSession, nil)
+	assertAccountStatus(t, resp, rawNoShares, http.StatusOK, "")
+	var noSharesCaps struct {
+		Features struct {
+			ShareLinks bool `json:"share_links"`
+		} `json:"features"`
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(rawNoShares, &noSharesCaps); err != nil {
+		t.Fatalf("decode no-shares /api/v1/me/capabilities: %v", err)
+	}
+	if noSharesCaps.Features.ShareLinks {
+		t.Fatal("expected features.share_links=false when OUTPOST_SHARES_ENABLED=false")
+	}
+	if !slices.Equal(noSharesCaps.Capabilities, typedMeta.Capabilities) {
+		t.Fatalf("capabilities changed when Admin toggle disabled: got %v, want %v", noSharesCaps.Capabilities, typedMeta.Capabilities)
 	}
 
 	// Custom protocol policy injected into an Instance is reflected by /api/v1/meta
@@ -119,34 +144,65 @@ func TestMobileProtocolAppTooOldRejectsBeforeValidationAndPreservesFamily(t *tes
 	}))
 	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
 
-	// 1. Missing revision on GET /api/v1/oauth/authorize for outpost-mobile returns
-	// 426 app_too_old BEFORE creating an approval or redirecting to /login.
+	// 1. Missing revision on GET /api/v1/oauth/authorize for outpost-mobile with a
+	// verified registered callback URI redirects back to the app with
+	// error=app_too_old (returning control out of ASWebAuthenticationSession /
+	// Custom Tabs) BEFORE creating an approval or redirecting to /login.
 	missingQuery := mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read workspace:write offline_access")
 	missingQuery.Del(httpapi.ParamMobileProtocolRevision)
 	for _, cookies := range [][]*http.Cookie{nil, {session}} {
 		resp, body := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+missingQuery.Encode(), cookies...)
-		if resp.StatusCode != http.StatusUpgradeRequired {
-			t.Fatalf("authorize without revision (authed=%t) status = %d, want 426; body=%s", len(cookies) > 0, resp.StatusCode, body)
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("authorize without revision on registered URI (authed=%t) status = %d, want 302; body=%s", len(cookies) > 0, resp.StatusCode, body)
 		}
-		var errPayload struct {
-			Error  string `json:"error"`
-			MinRev int    `json:"min_mobile_protocol_revision"`
+		dest, err := resp.Location()
+		if err != nil {
+			t.Fatalf("parse redirect location: %v", err)
 		}
-		if err := json.Unmarshal(body, &errPayload); err != nil || errPayload.Error != httpapi.CodeAppTooOld || errPayload.MinRev != 1 {
-			t.Fatalf("authorize without revision payload = %+v (err=%v, body=%s)", errPayload, err, body)
+		if dest.Scheme != "com.tumbleweedlabs.outpost" || dest.Path != "/oauth/callback" {
+			t.Fatalf("unexpected callback destination %q", dest.String())
+		}
+		q := dest.Query()
+		if q.Get("error") != httpapi.CodeAppTooOld || q.Get("min_mobile_protocol_revision") != "1" || q.Get("state") != "mobile-state" || q.Get("iss") != ti.URL {
+			t.Fatalf("authorize app_too_old callback query = %v, want error=app_too_old min=1 state=mobile-state iss=%s", q, ti.URL)
 		}
 	}
+
+	// Unregistered redirect_uri NEVER gets an open redirect: falls back to direct 426 JSON.
+	evilQuery := mobileOAuthAuthorization("https://evil.example/cb", "workspace:read offline_access")
+	evilQuery.Del(httpapi.ParamMobileProtocolRevision)
+	evilResp, evilBody := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+evilQuery.Encode(), session)
+	if evilResp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("authorize without revision on unregistered URI status = %d, want 426; body=%s", evilResp.StatusCode, evilBody)
+	}
+	var evilPayload struct {
+		Error  string `json:"error"`
+		MinRev int    `json:"min_mobile_protocol_revision"`
+	}
+	if err := json.Unmarshal(evilBody, &evilPayload); err != nil || evilPayload.Error != httpapi.CodeAppTooOld || evilPayload.MinRev != 1 {
+		t.Fatalf("authorize unregistered URI payload = %+v (err=%v, body=%s)", evilPayload, err, evilBody)
+	}
+
 	var approvalCount int
 	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_approvals`).Scan(&approvalCount); err != nil || approvalCount != 0 {
 		t.Fatalf("approvals created on app_too_old authorize = (%d, %v), want 0", approvalCount, err)
 	}
 
-	// Malformed revision on authorize returns 400 invalid_request without creating an approval.
-	badRevQuery := mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read offline_access")
-	badRevQuery.Set(httpapi.ParamMobileProtocolRevision, "v1")
-	resp, body := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+badRevQuery.Encode(), session)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("authorize with malformed revision status = %d, want 400; body=%s", resp.StatusCode, body)
+	// Malformed or explicitly empty mobile_protocol_revision on a registered URI
+	// redirects invalid_request; on an unregistered URI returns 400 invalid_request.
+	for _, badVal := range []string{"v1", ""} {
+		badRevQuery := mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read offline_access")
+		badRevQuery.Set(httpapi.ParamMobileProtocolRevision, badVal)
+		resp, _ := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+badRevQuery.Encode(), session)
+		if resp.StatusCode != http.StatusFound || redirectValues(t, resp).Get("error") != "invalid_request" {
+			t.Fatalf("authorize with malformed/empty revision %q status = %d Location = %q, want 302 invalid_request", badVal, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+	badEvilQuery := mobileOAuthAuthorization("https://evil.example/cb", "workspace:read offline_access")
+	badEvilQuery.Set(httpapi.ParamMobileProtocolRevision, "")
+	badEvilResp, badEvilBody := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+badEvilQuery.Encode(), session)
+	if badEvilResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("authorize empty revision on unregistered URI status = %d, want 400; body=%s", badEvilResp.StatusCode, badEvilBody)
 	}
 
 	// 2. Sign in at revision 1 while server min is 1.
@@ -193,6 +249,13 @@ func TestMobileProtocolAppTooOldRejectsBeforeValidationAndPreservesFamily(t *tes
 		httpapi.HeaderMobileProtocolRevision: "1",
 	})
 	assertAccountStatus(t, apiResp, apiBody, http.StatusUpgradeRequired, httpapi.CodeAppTooOld)
+	var apiProb struct {
+		Code   string `json:"code"`
+		MinRev int    `json:"min_mobile_protocol_revision"`
+	}
+	if err := json.Unmarshal(apiBody, &apiProb); err != nil || apiProb.Code != httpapi.CodeAppTooOld || apiProb.MinRev != 2 {
+		t.Fatalf("426 problem payload = %+v (err=%v, body=%s)", apiProb, err, apiBody)
+	}
 
 	// 4. Refresh with stale revision (1) or missing revision rejects with 426 app_too_old
 	// BEFORE token validation and NEVER revokes the token family!

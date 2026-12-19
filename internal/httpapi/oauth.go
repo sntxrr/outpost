@@ -47,10 +47,18 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			return
 		}
 		// Enforce mobile protocol revision BEFORE session auth or approval
-		// creation so an outdated mobile app is refused with 426 app_too_old
-		// without creating consent rows or forcing a sign-in round-trip.
+		// creation so an outdated mobile app is refused without creating
+		// consent rows or forcing a sign-in round-trip. When redirect_uri is a
+		// verified registered outpost-mobile callback URI, redirect the OAuth
+		// error back to the app so system-browser flows (ASWebAuthenticationSession /
+		// Custom Tabs) close cleanly and show the native update screen; otherwise
+		// fall back to direct JSON to avoid open redirects.
 		if clientID == auth.ClientIDMobile {
-			if res := CheckMobileProtocolRevision(r, query.Get(ParamMobileProtocolRevision), true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+			if res := CheckMobileProtocolRevision(r, query[ParamMobileProtocolRevision], true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				if svc.CheckOAuthRedirect(r.Context(), auth.ClientIDMobile, redirect) == nil {
+					redirectMobileProtocolOAuthError(w, r, canonicalPublicURL(deps.Config()), redirect, query.Get("state"), res)
+					return
+				}
 				writeMobileProtocolOAuthError(w, res)
 				return
 			}
@@ -307,7 +315,7 @@ func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS,
 		// refresh-token validation so app_too_old refuses without consuming
 		// auth codes or revoking the token family.
 		if enforceMobileProtocol && client.ID == auth.ClientIDMobile {
-			if res := CheckMobileProtocolRevision(r, form.Get(ParamMobileProtocolRevision), true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+			if res := CheckMobileProtocolRevision(r, form[ParamMobileProtocolRevision], true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
 				writeMobileProtocolOAuthError(w, res)
 				return
 			}

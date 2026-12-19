@@ -2790,7 +2790,7 @@
         "additionalProperties": false,
         "properties": {
           "capabilities": {
-            "description": "Named Instance and Workspace capabilities available to this signed-in User.",
+            "description": "Named server-support capabilities advertised by this Instance (ADR-0037). Per-Instance Admin feature toggles remain under features.",
             "items": {
               "type": "string"
             },
@@ -5877,6 +5877,11 @@
           },
           "existing_name": {
             "type": "string"
+          },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
           },
           "request_id": {
             "description": "Correlation ID for the failing request.",
@@ -16528,6 +16533,11 @@
               "null"
             ]
           },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "request_id": {
             "description": "Correlation ID for the failing request.",
             "type": "string"
@@ -20153,6 +20163,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "pruned_before_seq": {
             "description": "Highest workspace_changes sequence number pruned for this Workspace (inclusive). Any since \u003c pruned_before_seq requires a full resync.",
             "format": "int64",
@@ -23499,7 +23514,7 @@
     }
   },
   "info": {
-    "description": "Outpost personal workspace and productivity suite HTTP API.",
+    "description": "Outpost personal workspace and productivity suite HTTP API. Mobile clients send X-Outpost-Mobile-Protocol (integer revision); requests below min_mobile_protocol_revision are refused before token validation with HTTP 426 Upgrade Required and RFC 9457 code app_too_old (carrying min_mobile_protocol_revision).",
     "title": "Outpost API",
     "version": "0.0.0-dev"
   },
@@ -82788,6 +82803,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
                       "type": "string"
@@ -82860,6 +82880,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
@@ -83063,6 +83088,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
@@ -83418,6 +83448,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
                       "type": "string"
@@ -83490,6 +83525,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",

@@ -7336,7 +7336,7 @@ export interface components {
             retention_days: number;
         };
         CapabilityOutputBody: {
-            /** @description Named Instance and Workspace capabilities available to this signed-in User. */
+            /** @description Named server-support capabilities advertised by this Instance (ADR-0037). Per-Instance Admin feature toggles remain under features. */
             capabilities: string[];
             drive: components["schemas"]["DriveStruct"];
             features: components["schemas"]["FeaturesStruct"];
@@ -8381,6 +8381,11 @@ export interface components {
             /** @description Live strong ETag, when the destination is a replaceable file. */
             etag?: string;
             existing_name?: string;
+            /**
+             * Format: int64
+             * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_mobile_protocol_revision?: number;
             /** @description Correlation ID for the failing request. */
             request_id?: string;
             /**
@@ -12038,6 +12043,11 @@ export interface components {
             detail?: string;
             /** @description Field-level validation errors for 422 responses. */
             errors?: components["schemas"]["FieldError"][] | null;
+            /**
+             * Format: int64
+             * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_mobile_protocol_revision?: number;
             /** @description Correlation ID for the failing request. */
             request_id?: string;
             /**
@@ -13361,6 +13371,11 @@ export interface components {
              * @description Latest known workspace_changes sequence number for this Workspace.
              */
             latest_seq: number;
+            /**
+             * Format: int64
+             * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_mobile_protocol_revision?: number;
             /**
              * Format: int64
              * @description Highest workspace_changes sequence number pruned for this Workspace (inclusive). Any since < pruned_before_seq requires a full resync.
@@ -54712,6 +54727,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_mobile_protocol_revision?: number;
                         /** @description Correlation ID for the failing request. */
                         request_id?: string;
                         /**
@@ -54748,6 +54768,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_mobile_protocol_revision?: number;
                         /** @description Correlation ID for the failing request. */
                         request_id?: string;
                         /**
@@ -54924,6 +54949,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_mobile_protocol_revision?: number;
                         /** @description Correlation ID for the failing request. */
                         request_id?: string;
                         /**
@@ -55134,6 +55164,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_mobile_protocol_revision?: number;
                         /** @description Correlation ID for the failing request. */
                         request_id?: string;
                         /**
@@ -55170,6 +55205,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_mobile_protocol_revision?: number;
                         /** @description Correlation ID for the failing request. */
                         request_id?: string;
                         /**

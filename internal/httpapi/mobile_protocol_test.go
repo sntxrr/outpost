@@ -16,7 +16,7 @@ func TestCheckMobileProtocolRevision(t *testing.T) {
 	cases := []struct {
 		name       string
 		headers    []string
-		param      string
+		params     []string
 		required   bool
 		wantStatus MobileProtocolCheckStatus
 		wantRev    int
@@ -54,7 +54,7 @@ func TestCheckMobileProtocolRevision(t *testing.T) {
 		},
 		{
 			name:       "param above minimum succeeds",
-			param:      "3",
+			params:     []string{"3"},
 			required:   true,
 			wantStatus: MobileProtocolOK,
 			wantRev:    3,
@@ -62,7 +62,7 @@ func TestCheckMobileProtocolRevision(t *testing.T) {
 		{
 			name:       "matching header and param succeeds",
 			headers:    []string{"2"},
-			param:      "2",
+			params:     []string{"2"},
 			required:   true,
 			wantStatus: MobileProtocolOK,
 			wantRev:    2,
@@ -70,7 +70,7 @@ func TestCheckMobileProtocolRevision(t *testing.T) {
 		{
 			name:       "conflicting header and param rejected as invalid",
 			headers:    []string{"2"},
-			param:      "3",
+			params:     []string{"3"},
 			required:   true,
 			wantStatus: MobileProtocolInvalid,
 		},
@@ -81,14 +81,26 @@ func TestCheckMobileProtocolRevision(t *testing.T) {
 			wantStatus: MobileProtocolInvalid,
 		},
 		{
+			name:       "duplicate param values rejected as invalid",
+			params:     []string{"2", "2"},
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
 			name:       "empty header value rejected as invalid",
 			headers:    []string{""},
 			required:   false,
 			wantStatus: MobileProtocolInvalid,
 		},
 		{
+			name:       "empty param value rejected as invalid symmetrically with header",
+			params:     []string{""},
+			required:   true,
+			wantStatus: MobileProtocolInvalid,
+		},
+		{
 			name:       "negative param rejected as invalid",
-			param:      "-1",
+			params:     []string{"-1"},
 			required:   true,
 			wantStatus: MobileProtocolInvalid,
 		},
@@ -120,7 +132,7 @@ func TestCheckMobileProtocolRevision(t *testing.T) {
 			for _, h := range tc.headers {
 				req.Header.Add(HeaderMobileProtocolRevision, h)
 			}
-			got := CheckMobileProtocolRevision(req, tc.param, tc.required, policy)
+			got := CheckMobileProtocolRevision(req, tc.params, tc.required, policy)
 			if got.Status != tc.wantStatus {
 				t.Fatalf("status = %v (msg=%q), want %v", got.Status, got.ErrorMessage, tc.wantStatus)
 			}
@@ -159,5 +171,51 @@ func TestCheckMobileProtocolRevisionInt(t *testing.T) {
 	reqWithHeader.Header.Set(HeaderMobileProtocolRevision, "1")
 	if res := CheckMobileProtocolRevisionInt(reqWithHeader, &okRev, true, policy); res.Status != MobileProtocolInvalid {
 		t.Fatalf("conflicting header/body revision = %v, want Invalid", res.Status)
+	}
+}
+
+func TestNormalizeMobileProtocolPolicyClampsInvariants(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   version.MobileProtocolPolicy
+		want version.MobileProtocolPolicy
+	}{
+		{
+			name: "zero values fall back to defaults",
+			in:   version.MobileProtocolPolicy{},
+			want: version.DefaultMobileProtocolPolicy(),
+		},
+		{
+			name: "min exceeding current clamps down to current",
+			in:   version.MobileProtocolPolicy{Current: 2, Min: 5, Warn: 3},
+			want: version.MobileProtocolPolicy{Current: 2, Min: 2, Warn: 2},
+		},
+		{
+			name: "warn below min clamps up to min",
+			in:   version.MobileProtocolPolicy{Current: 4, Min: 3, Warn: 1},
+			want: version.MobileProtocolPolicy{Current: 4, Min: 3, Warn: 3},
+		},
+		{
+			name: "warn above current clamps down to current",
+			in:   version.MobileProtocolPolicy{Current: 4, Min: 2, Warn: 9},
+			want: version.MobileProtocolPolicy{Current: 4, Min: 2, Warn: 4},
+		},
+		{
+			name: "valid monotonic policy preserved",
+			in:   version.MobileProtocolPolicy{Current: 4, Min: 2, Warn: 3},
+			want: version.MobileProtocolPolicy{Current: 4, Min: 2, Warn: 3},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := normalizeMobileProtocolPolicy(tc.in)
+			if got != tc.want {
+				t.Fatalf("normalizeMobileProtocolPolicy(%+v) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
