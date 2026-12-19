@@ -2,9 +2,9 @@
 
 /*
  * The header's height is --workspace-header-size and where it stops covering
- * the page is --workspace-sticky-top (both set in styles.css). From 768px up
- * the header stays at the top of the window; on a phone it scrolls away with
- * the page.
+ * the page is --workspace-sticky-top (both set in styles.css). On tablet and
+ * desktop the header stays at the top of the window; on a phone it hides on
+ * downward scroll and returns on upward scroll, syncing --workspace-sticky-top.
  */
 @layer components.shell {
   .workspace-header {
@@ -31,16 +31,36 @@
   .workspace-header-slot { @apply flex items-center gap-1; }
   .workspace-header-slot:empty { display: none; }
 
-  @media (width < 768px) {
-    .workspace-header {
-      position: static;
-      grid-template-columns: minmax(0, 1fr) auto auto;
-      gap: 0.25rem;
-      padding-block: 0;
-      padding-inline: 0.5rem;
+  :root[data-surface="phone"] .workspace-header {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 6;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 0.25rem;
+    padding-block: 0;
+    padding-inline: 0.5rem;
+    transition:
+      transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin-block-start 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  :root[data-surface="phone"] .workspace-header[data-phone-hidden="true"] {
+    transform: translateY(-100%);
+    pointer-events: none;
+  }
+  :root[data-surface="phone"] .workspace-header[data-phone-hidden="true"][data-scroll-source="inner"] {
+    transform: none;
+    margin-block-start: calc(-1 * var(--workspace-header-size));
+  }
+  :root[data-surface="phone"] .workspace-header:has(.header-search[data-phone-open="true"]) {
+    z-index: 29;
+  }
+  :root[data-surface="phone"] .workspace-header-actions { gap: 0.375rem; }
+  :root[data-surface="phone"] .workspace-header .brand-label { display: none; }
+  :root[data-surface="phone"] .workspace-header-slot[data-testid="header-workbench-slot"] { display: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root[data-surface="phone"] .workspace-header {
+      transition: none;
     }
-    .workspace-header-actions { gap: 0.375rem; }
-    .workspace-header .brand-label { display: none; }
-    .workspace-header-slot[data-testid="header-workbench-slot"] { display: none; }
   }
 }

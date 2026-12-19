@@ -7,22 +7,41 @@
  * file that takes HeaderSlotProps (header-slots.ts). Fill a slot by editing
  * its file; this file stays as it is.
  */
+import type { Ref } from 'react';
 import { OutpostMark } from './outpost-mark';
 import { shellNavigationProps } from './chrome';
 import { HeaderNew } from './header-new';
 import { HeaderNotifications } from './header-notifications';
 import { HeaderSearch } from './header-search';
 import type { HeaderSlotProps } from './header-slots';
+import type { PhoneScrollSource } from './phone-header-scroll';
 import { UserMenu } from './user-menu';
 import { WorkbenchToggle } from '../workbench/workbench-stub';
 import './workspace-header.css';
 
-export function WorkspaceHeader({ signingOut, signOut, ...slot }: HeaderSlotProps & {
+export function WorkspaceHeader({
+  headerRef,
+  phoneHidden = false,
+  scrollSource = 'document',
+  signingOut,
+  signOut,
+  ...slot
+}: HeaderSlotProps & {
+  headerRef?: Ref<HTMLElement>;
+  phoneHidden?: boolean;
+  scrollSource?: PhoneScrollSource;
   signingOut: boolean;
   signOut: () => void;
 }) {
   return (
-    <header className="workspace-header" data-testid="workspace-header" {...shellNavigationProps}>
+    <header
+      ref={headerRef}
+      className="workspace-header"
+      data-testid="workspace-header"
+      data-phone-hidden={phoneHidden ? 'true' : undefined}
+      data-scroll-source={phoneHidden ? scrollSource : undefined}
+      {...shellNavigationProps}
+    >
       <div className="workspace-header-brand">
         <span className="brand-mark"><OutpostMark size={38} /></span>
         <span className="brand-label">Outpost</span>

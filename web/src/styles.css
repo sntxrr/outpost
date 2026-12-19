@@ -91,8 +91,8 @@
     --workspace-header-size: 3.5rem;
     --workspace-header-control-size: max(2.25rem, var(--control-size));
     /* How much of the top of the window the header covers while the page
-       scrolls: what sticks below it starts here. Zero on a phone, where the
-       header scrolls away with the page. */
+       scrolls: what sticks below it starts here. Drops to zero on a phone while
+       the header is hidden on downward scroll, and returns when it reveals. */
     --workspace-sticky-top: var(--workspace-header-size);
     /* Shared compact control height (32px desktop; 44px on coarse touch pointers). */
     --control-size: 2rem;
@@ -179,8 +179,23 @@
     }
   }
 
-  @media (width < 768px) {
-    :root { --workspace-sticky-top: 0px; }
+  :root[data-surface="phone"] {
+    /* The bottom tab bar's height: its top border, padding and 3rem entries. */
+    --tab-bar-size: calc(3.375rem + 1px + max(0.375rem, env(safe-area-inset-bottom)));
+    scroll-padding-block-end: var(--tab-bar-size);
+  }
+  :root[data-surface="phone"]:has(.workspace-header[data-phone-hidden="true"]),
+  :root[data-surface="phone"]:not(:has(.workspace-header)) {
+    --workspace-sticky-top: 0px;
+  }
+  :root[data-surface="phone"]:has(.pillar-frame .pillar-bar:not([data-overlay="true"])) {
+    scroll-padding-block-start: calc(var(--workspace-sticky-top) + var(--pillar-bar-size));
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] {
+      /* Sideways phone replaces the bottom tab bar with a slim left icon strip. */
+      --tab-bar-size: 0px;
+    }
   }
 
   /* Touch hit targets follow the pointer capability, not screen width, so a
@@ -382,13 +397,28 @@
     color: inherit;
   }
 
-  @media (width < 768px) {
-    /* The bottom tab bar's height: its top border, padding and 3rem entries. */
-    :root { --tab-bar-size: calc(3.375rem + 1px + max(0.375rem, env(safe-area-inset-bottom))); }
-    .workspace { grid-template: "header" auto "main" 1fr "pillars" auto / minmax(0, 1fr); }
-    .pillar-panes, .pillar-panes[data-sidebar="closed"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
-    .pillar-panes[data-sidebar="closed"] { grid-template-rows: 1fr; }
-    .pillar-sidebar { border-inline-end: 0; border-block-end: 1px solid var(--border-hairline); }
+  :root[data-surface="phone"] .workspace {
+    grid-template: "header" auto "main" 1fr "pillars" auto / minmax(0, 1fr);
+  }
+  :root[data-surface="phone"] .workspace:has(.workspace-header[data-phone-hidden="true"][data-scroll-source="inner"]) .workspace-main > .shell-notice {
+    display: none;
+  }
+  :root[data-surface="phone"] .pillar-panes,
+  :root[data-surface="phone"] .pillar-panes[data-sidebar="closed"] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+  :root[data-surface="phone"] .pillar-panes[data-sidebar="closed"] {
+    grid-template-rows: 1fr;
+  }
+  :root[data-surface="phone"] .pillar-sidebar {
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--border-hairline);
+  }
+  @media (orientation: landscape) {
+    :root[data-surface="phone"] .workspace {
+      grid-template: "header header" auto "rail main" minmax(0, 1fr) / auto minmax(0, 1fr);
+    }
   }
 
   @media (forced-colors: active) {
