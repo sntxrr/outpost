@@ -53,8 +53,9 @@ function resolveOfflineCopy(
   if (status === 'reconnecting') {
     return {
       title: 'Reconnecting to Outpost…',
-      detail: 'Showing saved data until the Instance responds',
-      accessibilityLabel: 'Reconnecting to Outpost. Showing saved data until the Instance responds.',
+      detail: 'Showing offline data until the Instance responds',
+      accessibilityLabel:
+        'Reconnecting to Outpost. Showing offline data until the Instance responds.',
       tone: 'neutral',
     };
   }
@@ -63,8 +64,8 @@ function resolveOfflineCopy(
     case 'network_offline':
       return {
         title: 'Offline',
-        detail: 'No internet connection — showing saved data',
-        accessibilityLabel: 'Offline. No internet connection. Showing saved data.',
+        detail: 'No internet connection — showing offline data',
+        accessibilityLabel: 'Offline. No internet connection. Showing offline data.',
         tone: 'warn',
       };
     case 'server_error':
@@ -86,8 +87,8 @@ function resolveOfflineCopy(
     default:
       return {
         title: 'Cannot reach Outpost',
-        detail: 'Showing saved data',
-        accessibilityLabel: 'Cannot reach Outpost. Showing saved data.',
+        detail: 'Showing offline data',
+        accessibilityLabel: 'Cannot reach Outpost. Showing offline data.',
         tone: 'warn',
       };
   }

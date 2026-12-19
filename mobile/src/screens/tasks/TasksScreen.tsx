@@ -1,7 +1,8 @@
-import { CheckSquare, Undo2, X } from 'lucide-react-native';
+import { CheckSquare, Columns3, List, Undo2, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { usePullToRefresh } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
   ShellHeaderPicker,
@@ -203,27 +204,75 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     );
   }, []);
 
-  const handleSelectListFilter = useCallback((nextListId: string) => {
-    setListFilter(nextListId);
+  const activeCount = useMemo(
+    () => tasks.filter((task) => task.column_id !== 'done').length,
+    [tasks],
+  );
+  const highCount = useMemo(
+    () =>
+      tasks.filter((task) => task.priority === 'high' && task.column_id !== 'done')
+        .length,
+    [tasks],
+  );
+  const doneCount = useMemo(
+    () => tasks.filter((task) => task.column_id === 'done').length,
+    [tasks],
+  );
+
+  const selectedViewOptionId = useMemo(() => {
+    if (listFilter !== 'all') {
+      return `list:${listFilter}`;
+    }
+    return `status:${statusFilter}`;
+  }, [listFilter, statusFilter]);
+
+  const handleSelectHeaderOption = useCallback((optionId: string) => {
+    if (optionId.startsWith('status:')) {
+      const nextStatus = optionId.slice('status:'.length) as TasksStatusFilter;
+      setListFilter('all');
+      setStatusFilter(nextStatus);
+    } else if (optionId.startsWith('list:')) {
+      const nextListId = optionId.slice('list:'.length);
+      setListFilter(nextListId);
+      setStatusFilter('all');
+    }
     setDetailOpen(false);
   }, []);
 
   const listPickerOptions = useMemo<readonly ShellHeaderPickerOption[]>(
     () => [
       {
-        id: 'all',
+        id: 'status:all',
         label: 'All Tasks',
         count: listCounts.all ?? 0,
         testID: 'tasks-list-filter-all',
       },
+      {
+        id: 'status:active',
+        label: 'Active',
+        count: activeCount,
+        testID: 'tasks-status-filter-active',
+      },
+      {
+        id: 'status:high',
+        label: 'High priority',
+        count: highCount,
+        testID: 'tasks-status-filter-high',
+      },
+      {
+        id: 'status:done',
+        label: 'Done',
+        count: doneCount,
+        testID: 'tasks-status-filter-done',
+      },
       ...syntheticTaskLists.map((list) => ({
-        id: list.id,
+        id: `list:${list.id}`,
         label: list.name,
         count: listCounts[list.id] ?? 0,
         testID: `tasks-list-filter-${list.id}`,
       })),
     ],
-    [listCounts],
+    [activeCount, doneCount, highCount, listCounts],
   );
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
@@ -231,18 +280,115 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
       title: (
         <ShellHeaderPicker
           testID="tasks-list-picker"
-          menuTitle="Lists"
-          accessibilityPrefix="Task list"
-          selectedId={listFilter}
+          menuTitle="Tasks"
+          accessibilityPrefix="Tasks view"
+          selectedId={selectedViewOptionId}
           options={listPickerOptions}
           showTriggerCount
           triggerCountTestID="tasks-list-picker-count"
-          onSelect={handleSelectListFilter}
+          onSelect={handleSelectHeaderOption}
         />
       ),
-      hasAttachedStrip: true,
+      rightActions: layout.canShowTasksBoard ? (
+        <View
+          testID="tasks-view-switcher"
+          style={[
+            styles.headerViewSwitch,
+            {
+              borderRadius: radii.xs,
+              borderColor: colors.borderHairline,
+              backgroundColor: colors.bgHover,
+            },
+          ]}
+        >
+          <Pressable
+            testID="tasks-switch-list"
+            onPress={() => setRequestedViewMode('list')}
+            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+            accessibilityRole="button"
+            accessibilityLabel="List view"
+            accessibilityState={{ selected: activeViewMode === 'list' }}
+            style={[
+              styles.headerViewSwitchBtn,
+              {
+                borderRadius: radii.xs,
+                backgroundColor:
+                  activeViewMode === 'list' ? colors.bgElevated : 'transparent',
+              },
+            ]}
+          >
+            <List
+              size={14}
+              color={
+                activeViewMode === 'list' ? colors.accentText : colors.textSecondary
+              }
+              strokeWidth={2}
+            />
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color:
+                    activeViewMode === 'list' ? colors.accentText : colors.textSecondary,
+                },
+              ]}
+            >
+              List
+            </Text>
+          </Pressable>
+          <Pressable
+            testID="tasks-switch-board"
+            onPress={() => setRequestedViewMode('board')}
+            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+            accessibilityRole="button"
+            accessibilityLabel="Board view"
+            accessibilityState={{ selected: activeViewMode === 'board' }}
+            style={[
+              styles.headerViewSwitchBtn,
+              {
+                borderRadius: radii.xs,
+                backgroundColor:
+                  activeViewMode === 'board' ? colors.bgElevated : 'transparent',
+              },
+            ]}
+          >
+            <Columns3
+              size={14}
+              color={
+                activeViewMode === 'board' ? colors.accentText : colors.textSecondary
+              }
+              strokeWidth={2}
+            />
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color:
+                    activeViewMode === 'board' ? colors.accentText : colors.textSecondary,
+                },
+              ]}
+            >
+              Board
+            </Text>
+          </Pressable>
+        </View>
+      ) : undefined,
+      hasAttachedStrip: false,
     }),
-    [handleSelectListFilter, listFilter, listPickerOptions],
+    [
+      activeViewMode,
+      colors.accentText,
+      colors.bgElevated,
+      colors.bgHover,
+      colors.borderHairline,
+      colors.textSecondary,
+      handleSelectHeaderOption,
+      layout.canShowTasksBoard,
+      listPickerOptions,
+      radii.xs,
+      selectedViewOptionId,
+      typography.caption,
+    ],
   );
 
   const inShellHeader = useShellHeaderSlot('tasks', headerSlot);
@@ -252,9 +398,19 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     setDetailOpen(true);
   }, []);
 
+  const { refreshControl, refreshing, onRefresh } = usePullToRefresh({
+    testID: 'tasks-refresh-control',
+  });
+
   const listPane =
     visibleTasks.length === 0 ? (
-      <View testID="tasks-empty-state" style={[styles.emptyState, { padding: spacing.xxl }]}>
+      <ScrollView
+        testID="tasks-empty-state"
+        alwaysBounceVertical
+        refreshControl={refreshControl}
+        contentContainerStyle={[styles.emptyState, { padding: spacing.xxl }]}
+        showsVerticalScrollIndicator={false}
+      >
         <CheckSquare size={26} color={colors.textMuted} strokeWidth={1.6} />
         <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
           No matching tasks
@@ -283,10 +439,12 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
             Show all tasks
           </Text>
         </Pressable>
-      </View>
+      </ScrollView>
     ) : (
       <ScrollView
         testID="tasks-list-view"
+        alwaysBounceVertical
+        refreshControl={refreshControl}
         contentContainerStyle={{ paddingBottom: spacing.xxl }}
         showsVerticalScrollIndicator={false}
       >
@@ -346,19 +504,22 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
       testID="tasks-screen"
       style={[styles.root, { backgroundColor: colors.bgChrome }]}
     >
-      <TasksToolbar
-        lists={syntheticTaskLists}
-        listFilter={listFilter}
-        listCounts={listCounts}
-        statusFilter={statusFilter}
-        viewMode={activeViewMode}
-        canShowBoard={layout.canShowTasksBoard}
-        hideListChips={inShellHeader}
-        isAttachedToHeader={inShellHeader}
-        onSelectListFilter={handleSelectListFilter}
-        onSelectStatusFilter={setStatusFilter}
-        onSelectViewMode={setRequestedViewMode}
-      />
+      {!inShellHeader ? (
+        <TasksToolbar
+          lists={syntheticTaskLists}
+          listFilter={listFilter}
+          listCounts={listCounts}
+          statusFilter={statusFilter}
+          viewMode={activeViewMode}
+          canShowBoard={layout.canShowTasksBoard}
+          onSelectListFilter={(nextListId) => {
+            setListFilter(nextListId);
+            setDetailOpen(false);
+          }}
+          onSelectStatusFilter={setStatusFilter}
+          onSelectViewMode={setRequestedViewMode}
+        />
+      ) : null}
 
       <View style={styles.body}>
         {activeViewMode === 'board' ? (
@@ -368,6 +529,8 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
             onToggleComplete={handleToggleComplete}
             onMoveToColumn={handleMoveToColumn}
             onToggleSubtask={handleToggleSubtask}
+            refreshing={refreshing}
+            onRefresh={onRefresh}
           />
         ) : (
           <TwoPaneLayout
@@ -439,6 +602,20 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 0,
     minWidth: 0,
+  },
+  headerViewSwitch: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    padding: 2,
+    gap: 2,
+  },
+  headerViewSwitchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    minHeight: 28,
   },
   body: {
     flex: 1,

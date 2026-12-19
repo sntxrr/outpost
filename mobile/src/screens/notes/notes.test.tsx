@@ -5,7 +5,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/navigation';
 import { syntheticNoteFolders, syntheticNotes } from '@/synthetic';
-import { getPaletteTokens, ThemeProvider, type SurfaceStyle } from '@/theme';
+import { ThemeProvider, type SurfaceStyle } from '@/theme';
 
 import { FORMATTING_CONTROLS } from './FormattingBar';
 import { NotesScreen } from './NotesScreen';
@@ -64,11 +64,20 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
       insets: { top: 20, right: 0, bottom: 34, left: 0 },
     });
 
-    // Starts on list pane in 1-pane phone mode.
+    // Starts on list pane in 1-pane phone mode with folder picker in ShellHeader and no redundant strip.
     expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
     expect(screen.queryByTestId('note-editor-pane')).toBeNull();
+    expect(screen.queryByTestId('notes-folder-strip-bar')).toBeNull();
 
-    // All folders + All Notes chip appear.
+    const titleSlot = screen.getByTestId('shell-header-title-slot');
+    const folderPicker = within(titleSlot).getByTestId('notes-folder-picker');
+    expect(StyleSheet.flatten(folderPicker.props.style).minHeight).toBeGreaterThanOrEqual(44);
+    expect(screen.getByTestId('notes-folder-picker-count').props.children).toBe(
+      syntheticNotes.length,
+    );
+
+    // Opening the header picker exposes All Notes + every folder.
+    await fireEvent.press(folderPicker);
     expect(screen.getByTestId('notes-folder-all')).toBeTruthy();
     for (const folder of syntheticNoteFolders) {
       expect(screen.getByTestId(`notes-folder-${folder.id}`)).toBeTruthy();
@@ -78,7 +87,7 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     const firstNote = syntheticNotes[0]!;
     expect(screen.getByTestId(`note-pin-indicator-${firstNote.id}`)).toBeTruthy();
 
-    // Filter to Field Notes folder.
+    // Filter to Field Notes folder via header picker.
     await fireEvent.press(screen.getByTestId('notes-folder-nfd_field_notes'));
     const fieldNotes = syntheticNotes.filter(
       (n) => n.note_folder_id === 'nfd_field_notes',
@@ -109,25 +118,14 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     expect(newButtonStyle.minHeight).toBeGreaterThanOrEqual(44);
     expect(newButtonStyle.minWidth).toBeGreaterThanOrEqual(44);
 
-    // Redundant "All Notes" sub-bar is removed from NotesListPane.
+    // Redundant "All Notes" sub-bar and folder pill strip are removed from NotesListPane.
     expect(screen.queryByTestId('notes-list-header-bar')).toBeNull();
-
-    // Unified chrome band on phone list view: ShellHeader omits hairline, folder strip sits on bgChrome with tightened padding.
-    const lightGraphite = getPaletteTokens('graphite', 'light').colors;
+    expect(screen.queryByTestId('notes-folder-strip-bar')).toBeNull();
     expect(
       StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(0);
-    const folderBarStyle = StyleSheet.flatten(
-      screen.getByTestId('notes-folder-strip-bar').props.style,
-    );
-    expect(folderBarStyle.backgroundColor).toBe(lightGraphite.bgChrome);
-    expect(folderBarStyle.borderBottomWidth).toBe(1);
-    const folderScrollStyle = StyleSheet.flatten(
-      screen.getByTestId('notes-folder-strip').props.contentContainerStyle,
-    );
-    expect(folderScrollStyle.paddingTop).toBe(2);
-    expect(folderScrollStyle.paddingBottom).toBe(6);
+    ).toBe(1);
 
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
     await fireEvent.press(screen.getByTestId('notes-folder-nfd_reference'));
     await fireEvent.press(newButton);
 

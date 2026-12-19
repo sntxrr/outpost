@@ -152,3 +152,7 @@ export function renderIosHelperTargetEntitlementsPlist(helper: IosHelperTargetCo
 export function renderIosHelperTargetInfoPlist(helper: IosHelperTargetConfig): string;
 export function renderIosHelperStubSwift(helper: IosHelperTargetConfig): string;
 export const withOutpostIdentity: ConfigPlugin<OutpostIdentityPluginOptions>;
+
+export const PALETTE_IDS: readonly string[];
+export function writeOutpostAppIconSets(sourceDir: string, xcassetsDir: string): number;
+export const withOutpostAppIcons: ConfigPlugin<void>;

@@ -30,6 +30,8 @@ import {
   createMemoryTextFileStore,
   createPreFirstPaintAppearanceStore,
   createSessionMetadataStore,
+  createUserPhotoCacheStore,
+  hasLeftoverLocalData,
   registerDeviceWipeParticipants,
   runStartupWipeRecovery,
 } from './wipe';
@@ -130,6 +132,7 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
       const appearanceStore = createPreFirstPaintAppearanceStore(temp.roots, textFiles);
       const sessionMetaStore = createSessionMetadataStore(temp.roots, textFiles);
+      const userPhotoCacheStore = createUserPhotoCacheStore(temp.roots, textFiles);
       const coordinator = createTestWipeCoordinator();
       const queryClient = new QueryClient();
 
@@ -179,6 +182,10 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
         displayName: 'Maya Lin',
         isAdmin: true,
       });
+      await userPhotoCacheStore.write({
+        etag: 'photo-etag-1',
+        dataUri: 'data:image/png;base64,iVBORw0KGgo=',
+      });
 
       const stopOrder: string[] = [];
       let resetThemeCalled = false;
@@ -206,6 +213,7 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
         },
         appearanceCacheStore: appearanceStore,
         sessionMetadataStore: sessionMetaStore,
+        userPhotoCacheStore,
         onResetTheme: () => {
           resetThemeCalled = true;
         },
@@ -241,7 +249,16 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       expect(queryClient.getQueryData(['me', 'profile'])).toBeUndefined();
       expect(await appearanceStore.read()).toBeNull();
       expect(await sessionMetaStore.read()).toBeNull();
+      expect(await userPhotoCacheStore.read()).toBeNull();
       expect(await markerStore.read()).toBeNull();
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(false);
+      // Writing only the user photo cache must be detected as leftover local data.
+      await userPhotoCacheStore.write({
+        etag: 'photo-etag-leftover',
+        dataUri: 'data:image/png;base64,iVBORw0KGgo=',
+      });
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+      await userPhotoCacheStore.clear();
       expect(resetThemeCalled).toBe(true);
       expect(stopOrder).toEqual(['stopEngines', 'clearStorageRef']);
       expect(navigatedToSignInEvent).toMatchObject({ reason: 'user_sign_out' });
@@ -268,6 +285,7 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
       const appearanceStore = createPreFirstPaintAppearanceStore(temp.roots, textFiles);
       const sessionMetaStore = createSessionMetadataStore(temp.roots, textFiles);
+      const userPhotoCacheStore = createUserPhotoCacheStore(temp.roots, textFiles);
       const coordinator = createTestWipeCoordinator();
       const queryClient = new QueryClient();
 
@@ -299,6 +317,10 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
         familyId: 'oaf_wipe_test_1',
         userId: 'usr_crash',
       });
+      await userPhotoCacheStore.write({
+        etag: 'photo-crash-1',
+        dataUri: 'data:image/png;base64,iVBORw0KGgo=',
+      });
 
       // Marker left behind by a kill mid-signout.
       await markerStore.write({
@@ -316,6 +338,7 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
         getQueryClient: () => queryClient,
         appearanceCacheStore: appearanceStore,
         sessionMetadataStore: sessionMetaStore,
+        userPhotoCacheStore,
       });
 
       const resumed = await runStartupWipeRecovery({
@@ -335,6 +358,7 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       expect(await filesystem.exists(storage.layout.handoffDir)).toBe(false);
       expect(await appearanceStore.read()).toBeNull();
       expect(await sessionMetaStore.read()).toBeNull();
+      expect(await userPhotoCacheStore.read()).toBeNull();
 
       // Initializing authStore after startup wipe recovery produces signed_out.
       const state = await authStore.initialize();

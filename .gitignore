@@ -25,6 +25,7 @@ mobile/ios/
 mobile/android/
 mobile/.expo/
 mobile/dist/
+mobile/expo-env.d.ts
 
 .DS_Store
 

@@ -16,8 +16,12 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { AppState, type AppStateStatus } from 'react-native';
+import { AppState, Platform, type AppStateStatus } from 'react-native';
 
+import {
+  syncAppIconForTheme,
+  useIsAppIconSyncDeferred,
+} from '../../modules/outpost-app-icon/src';
 import {
   AuthStoreProvider,
   DEFAULT_APP_PROTOCOL_POLICY,
@@ -31,6 +35,7 @@ import {
   createNativeAuthStoreBridge,
   createPreFirstPaintAppearanceStore,
   createSessionMetadataStore,
+  createUserPhotoCacheStore,
   evaluateProtocolCompatibility,
   executeTerminalWipe,
   getDefaultDeviceMetadata,
@@ -45,9 +50,16 @@ import {
   type OutpostAuthStore,
   type PreFirstPaintAppearanceStore,
   type SessionMetadataStore,
+  type UserPhotoCacheStore,
   type WipeInProgressMarkerStore,
 } from '../auth';
 import { createOfflineIndicatorRenderer } from '../navigation/offline-indicator';
+import { resetSettingsSectionRequest } from '../navigation/settings-section-bus';
+import {
+  isDevDiagnosticsEnabled,
+  registerDevDiagnosticsTestAction,
+} from '../screens/dev-diagnostics/dev-diagnostics';
+import { resetMailPreferences } from '../screens/email/mail-preferences';
 import {
   createLiveAppearanceSyncController,
   type LiveAppearanceSyncController,
@@ -267,16 +279,22 @@ interface ThemeBridgeHandle {
     readonly paletteId?: PaletteId;
     readonly mode?: ModePreference;
     readonly surface?: SurfaceStyle;
+    readonly syncWithAccount?: boolean;
   }): void;
   reset(): void;
 }
 
 function ThemeControllerBridge({
   bridgeRef,
+  ready,
+  isForeground,
 }: {
   readonly bridgeRef: React.MutableRefObject<ThemeBridgeHandle | null>;
+  readonly ready: boolean;
+  readonly isForeground: boolean;
 }) {
-  const { setPaletteId, setMode, setSurface } = useTheme();
+  const { paletteId, mode, setPaletteId, setMode, setSurface, setSyncWithAccount } = useTheme();
+  const isAppIconSyncDeferred = useIsAppIconSyncDeferred();
   useEffect(() => {
     bridgeRef.current = {
       apply(patch) {
@@ -289,19 +307,73 @@ function ThemeControllerBridge({
         if (patch.surface !== undefined) {
           setSurface(patch.surface);
         }
+        if (patch.syncWithAccount !== undefined) {
+          setSyncWithAccount(patch.syncWithAccount);
+        }
       },
       reset() {
         setPaletteId('graphite');
         setMode('system');
         setSurface('flat');
+        setSyncWithAccount(true);
       },
     };
     return () => {
       bridgeRef.current = null;
     };
-  }, [bridgeRef, setMode, setPaletteId, setSurface]);
+  }, [bridgeRef, setMode, setPaletteId, setSurface, setSyncWithAccount]);
+
+  useEffect(() => {
+    if (!ready || !isForeground || isAppIconSyncDeferred) {
+      return;
+    }
+    void syncAppIconForTheme(paletteId, mode);
+  }, [ready, isForeground, isAppIconSyncDeferred, paletteId, mode]);
 
   return null;
+}
+
+const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const DEFAULT_API_REQUEST_TIMEOUT_MS = 8_000;
+const MAX_CACHED_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = i + 1 < bytes.length ? bytes[i + 1]! : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2]! : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out += BASE64_CHARS[(triple >> 18) & 63];
+    out += BASE64_CHARS[(triple >> 12) & 63];
+    out += i + 1 < bytes.length ? BASE64_CHARS[(triple >> 6) & 63] : '=';
+    out += i + 2 < bytes.length ? BASE64_CHARS[triple & 63] : '=';
+  }
+  return out;
+}
+
+/**
+ * Resolves the default `fetch` implementation for live mobile runtime:
+ * uses `expo/fetch` on native iOS/Android so `ReadableStream` SSE streams and
+ * `AbortSignal` cancellations work natively, and falls back to `globalThis.fetch`
+ * in Node/Jest tests and web runtimes.
+ */
+function resolveDefaultMobileFetch(): typeof fetch {
+  if (
+    (Platform.OS === 'ios' || Platform.OS === 'android') &&
+    typeof process?.env?.JEST_WORKER_ID === 'undefined'
+  ) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const expoFetchMod = require('expo/fetch') as { fetch?: typeof fetch };
+      if (typeof expoFetchMod.fetch === 'function') {
+        return expoFetchMod.fetch;
+      }
+    } catch {
+      // Fall back to globalThis.fetch when expo/fetch is unavailable.
+    }
+  }
+  return globalThis.fetch;
 }
 
 function parseBearerTokenFromHeader(headerValue: string | null): string | null {
@@ -317,8 +389,60 @@ function createRuntimeApiFetch(options: {
   readonly protocolRevision: number;
   readonly reachability: InstanceReachabilityTracker;
   readonly signOutController: AuthSignOutController;
+  readonly requestTimeoutMs?: number;
 }): typeof fetch {
-  const { baseFetch, protocolRevision, reachability, signOutController } = options;
+  const {
+    baseFetch,
+    protocolRevision,
+    reachability,
+    signOutController,
+    requestTimeoutMs = DEFAULT_API_REQUEST_TIMEOUT_MS,
+  } = options;
+
+  const fetchWithTimeout = async (
+    request: Request,
+    outerSignal: AbortSignal | null | undefined,
+  ): Promise<Response> => {
+    const reqController = new AbortController();
+    let timedOut = false;
+    const onOuterAbort = () => reqController.abort();
+    if (outerSignal?.aborted) {
+      reqController.abort();
+    } else {
+      outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const timeoutId =
+      requestTimeoutMs > 0 && !reqController.signal.aborted
+        ? setTimeout(() => {
+            timedOut = true;
+            reqController.abort();
+          }, requestTimeoutMs)
+        : null;
+
+    try {
+      const timedReq = new Request(request, { signal: reqController.signal });
+      return await baseFetch(timedReq);
+    } catch (error) {
+      if (outerSignal?.aborted) {
+        throw error;
+      }
+      const effectiveError = timedOut ? new Error('Request timed out') : error;
+      if (timedOut || !isAbortError(error)) {
+        const reason =
+          classifyReachabilityFailure({
+            error: effectiveError,
+            osNetworkConnected: reachability.getOsNetworkConnected(),
+          }) ?? 'instance_unreachable';
+        reachability.recordFailure(reason);
+      }
+      throw effectiveError;
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+    }
+  };
 
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const baseReq = new Request(input, init);
@@ -326,25 +450,13 @@ function createRuntimeApiFetch(options: {
     if (!headers.has(MOBILE_PROTOCOL_HEADER)) {
       headers.set(MOBILE_PROTOCOL_HEADER, String(protocolRevision));
     }
+    const outerSignal = init?.signal ?? baseReq.signal;
     const firstReq = new Request(baseReq, { headers });
     const retryTemplate = firstReq.clone();
     let retried = false;
 
     try {
-      let response: Response;
-      try {
-        response = await baseFetch(firstReq);
-      } catch (error) {
-        if (!isAbortError(error)) {
-          const reason =
-            classifyReachabilityFailure({
-              error,
-              osNetworkConnected: reachability.getOsNetworkConnected(),
-            }) ?? 'instance_unreachable';
-          reachability.recordFailure(reason);
-        }
-        throw error;
-      }
+      const response = await fetchWithTimeout(firstReq, outerSignal);
 
       if (response.status === 426) {
         reachability.recordSuccess();
@@ -370,7 +482,7 @@ function createRuntimeApiFetch(options: {
           const retryHeaders = new Headers(retryTemplate.headers);
           retryHeaders.set('Authorization', `Bearer ${outcome.accessToken}`);
           const retryReq = new Request(retryTemplate, { headers: retryHeaders });
-          const retryResp = await baseFetch(retryReq);
+          const retryResp = await fetchWithTimeout(retryReq, outerSignal);
           if (retryResp.status === 426) {
             const details = await parseAppTooOldResponse(retryResp);
             await signOutController.handleApiAuthFailure({
@@ -533,9 +645,19 @@ export function RootProviders({
   const [reachabilityTracker] = useState<InstanceReachabilityTracker | null>(() =>
     isLiveMode ? createInstanceReachabilityTracker() : null,
   );
-  const [queueRegistry] = useState<PendingChangesRegistry | null>(() =>
-    isLiveMode ? createPendingChangesRegistry() : null,
-  );
+  const [queueRegistry] = useState<PendingChangesRegistry | null>(() => {
+    if (!isLiveMode) {
+      return null;
+    }
+    const registry = createPendingChangesRegistry();
+    // Register the dev-only diagnostics probe action on boot so test changes
+    // persisted to durable.db before an offline swipe-kill drain cleanly after
+    // a cold restart instead of failing with `unregistered_action`.
+    if (isDevDiagnosticsEnabled()) {
+      registerDevDiagnosticsTestAction(registry);
+    }
+    return registry;
+  });
 
   const [liveReady, setLiveReady] = useState(!isLiveMode);
   const [liveCredsTemporarilyUnavailable, setLiveCredsTemporarilyUnavailable] = useState(false);
@@ -560,6 +682,7 @@ export function RootProviders({
   const inFlightSessionTeardownRef = useRef<Promise<void> | null>(null);
   const liveAppearanceCacheRef = useRef<PreFirstPaintAppearanceStore | null>(null);
   const liveSessionMetaStoreRef = useRef<SessionMetadataStore | null>(null);
+  const liveUserPhotoCacheRef = useRef<UserPhotoCacheStore | null>(null);
   const liveRootsRef = useRef<StorageRootPaths | null>(null);
   const liveSqliteDriverRef = useRef<SqliteDatabaseDriver | null>(null);
   const liveFilesystemRef = useRef<StorageFilesystem | null>(null);
@@ -625,9 +748,15 @@ export function RootProviders({
         if (typeof Network.addNetworkStateListener === 'function') {
           subscription = Network.addNetworkStateListener((state) => {
             if (typeof state.isConnected === 'boolean') {
-              reachabilityTracker.setOsNetworkConnected(
-                state.isConnected && state.isInternetReachable !== false,
-              );
+              const prevOsConnected = reachabilityTracker.getOsNetworkConnected();
+              const osConnected = state.isConnected && state.isInternetReachable !== false;
+              reachabilityTracker.setOsNetworkConnected(osConnected);
+              // A VPN/Tailscale toggle on iOS fires a network-path event even while Wi-Fi
+              // stays connected (true -> true). Trigger an immediate sync probe here;
+              // false -> true transitions already trigger via subscribeNetworkHintOnline.
+              if (osConnected && prevOsConnected !== false) {
+                liveSyncEngineRef.current?.triggerSyncNow();
+              }
             }
           });
         }
@@ -682,8 +811,10 @@ export function RootProviders({
         );
         const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
         const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+        const userPhotoCacheStore = createUserPhotoCacheStore(roots, textFileStore);
         liveAppearanceCacheRef.current = appearanceStore;
         liveSessionMetaStoreRef.current = sessionMetaStore;
+        liveUserPhotoCacheRef.current = userPhotoCacheStore;
         setLiveAppearanceCache(appearanceStore);
 
         const isDevRuntime = typeof __DEV__ === 'boolean' && __DEV__;
@@ -699,7 +830,7 @@ export function RootProviders({
               : createNativeAuthStoreBridge());
 
         const protocolPolicy = cfg?.protocolPolicy ?? DEFAULT_APP_PROTOCOL_POLICY;
-        const fetchImpl = cfg?.fetchImpl ?? globalThis.fetch;
+        const fetchImpl = cfg?.fetchImpl ?? resolveDefaultMobileFetch();
 
         const store = createAuthStore({
           bridge,
@@ -771,12 +902,15 @@ export function RootProviders({
           },
           appearanceCacheStore: appearanceStore,
           sessionMetadataStore: sessionMetaStore,
+          userPhotoCacheStore,
           onResetTheme: () => {
             themeBridgeRef.current?.reset();
           },
           onWipeComplete: () => {
             setLiveUserProfile(null);
             setLiveCredsTemporarilyUnavailable(false);
+            resetMailPreferences();
+            resetSettingsSectionRequest();
             reachabilityTracker?.reset();
           },
         });
@@ -829,6 +963,7 @@ export function RootProviders({
               paletteId: cachedAppearance.paletteId,
               mode: cachedAppearance.mode,
               surface: cachedAppearance.desktopSurface,
+              syncWithAccount: cachedAppearance.syncWithAccount ?? true,
             });
           }
         } catch {
@@ -877,7 +1012,10 @@ export function RootProviders({
 
         if (initialState.status === 'signed_in') {
           try {
-            const cachedMeta = await sessionMetaStore.read();
+            const [cachedMeta, cachedPhoto] = await Promise.all([
+              sessionMetaStore.read(),
+              userPhotoCacheStore.read().catch(() => null),
+            ]);
             if (
               !cancelled &&
               cachedMeta &&
@@ -888,12 +1026,19 @@ export function RootProviders({
                 userId: cachedMeta.userId,
                 isAdmin: cachedMeta.isAdmin,
               });
+              const photoDataUri =
+                cachedPhoto &&
+                (!cachedMeta.photoEtag || cachedPhoto.etag === cachedMeta.photoEtag)
+                  ? cachedPhoto.dataUri
+                  : null;
               setLiveUserProfile({
                 id: cachedMeta.userId,
                 email: cachedMeta.email ?? '',
                 username: cachedMeta.email ?? cachedMeta.userId,
                 displayName: cachedMeta.displayName ?? cachedMeta.email ?? 'Signed in',
                 isAdmin: Boolean(cachedMeta.isAdmin),
+                photoEtag: cachedMeta.photoEtag ?? null,
+                photoDataUri,
               });
             }
           } catch {
@@ -958,7 +1103,10 @@ export function RootProviders({
 
   const wiredProtocolRevision =
     liveRuntime?.protocolPolicy?.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
-  const wiredFetchImpl = liveRuntime?.fetchImpl ?? globalThis.fetch;
+  const wiredFetchImpl = useMemo(
+    () => liveRuntime?.fetchImpl ?? resolveDefaultMobileFetch(),
+    [liveRuntime?.fetchImpl],
+  );
 
   const wiredApiClient = useMemo<OutpostApiClient | null>(() => {
     if (
@@ -975,7 +1123,17 @@ export function RootProviders({
       baseUrl: signedInInstanceUrl,
       auth: {
         mode: 'bearer',
-        getAccessToken: () => liveAuthStore.getAccessToken(),
+        getAccessToken: async () => {
+          const token = await liveAuthStore.getAccessToken();
+          if (!token && liveAuthStore.getState().status === 'signed_in') {
+            reachabilityTracker.recordFailure(
+              reachabilityTracker.getOsNetworkConnected() === false
+                ? 'network_offline'
+                : 'instance_unreachable',
+            );
+          }
+          return token;
+        },
       },
       fetch: createRuntimeApiFetch({
         baseFetch: wiredFetchImpl,
@@ -1103,14 +1261,50 @@ export function RootProviders({
           : [];
       const mergedCaps = mergeCapabilities(metaCaps, userCaps);
 
+      const isSameSession = () => {
+        const st = liveAuthStore.getState();
+        return (
+          st.status === 'signed_in' &&
+          st.instanceUrl === signedInInstanceUrl &&
+          st.familyId === signedInFamilyId
+        );
+      };
+
       const meData = meRes?.response.ok ? meRes.data : undefined;
+      let pendingPhotoDownload: {
+        readonly etag: string;
+        readonly fallbackDataUri: string | null;
+        readonly baseProfile: MobileUserProfile;
+      } | null = null;
+
       if (meData) {
+        const nextPhotoEtag = meData.photo_etag ?? null;
+        const photoCacheStore = liveUserPhotoCacheRef.current;
+        const cachedPhoto = photoCacheStore
+          ? await photoCacheStore.read().catch(() => null)
+          : null;
+        if (!isSameSession()) {
+          return true;
+        }
+        const matchedPhotoDataUri: string | null =
+          nextPhotoEtag && cachedPhoto?.etag === nextPhotoEtag ? cachedPhoto.dataUri : null;
+
+        if (!nextPhotoEtag) {
+          void photoCacheStore?.clear().catch(() => undefined);
+        }
+
+        const initialPhotoDataUri = nextPhotoEtag
+          ? (matchedPhotoDataUri ?? cachedPhoto?.dataUri ?? null)
+          : null;
+
         const profile: MobileUserProfile = {
           id: meData.id,
           email: meData.email,
           username: meData.username,
           displayName: meData.display_name || meData.username || meData.email,
           isAdmin: Boolean(meData.is_admin),
+          photoEtag: nextPhotoEtag,
+          photoDataUri: initialPhotoDataUri,
         };
         setLiveUserProfile(profile);
         void liveSessionMetaStoreRef.current
@@ -1121,8 +1315,17 @@ export function RootProviders({
             email: profile.email,
             displayName: profile.displayName,
             isAdmin: profile.isAdmin,
+            photoEtag: profile.photoEtag ?? null,
           })
           .catch(() => undefined);
+
+        if (nextPhotoEtag && !matchedPhotoDataUri) {
+          pendingPhotoDownload = {
+            etag: nextPhotoEtag,
+            fallbackDataUri: cachedPhoto?.dataUri ?? null,
+            baseProfile: profile,
+          };
+        }
       }
 
       if (metaRes?.response.ok && metaRes.data) {
@@ -1148,6 +1351,78 @@ export function RootProviders({
 
       void syncServerAppearance();
 
+      // Download & cache the user's profile photo asynchronously after session metadata
+      // is committed so a slow/stalled photo download never blocks storage or sync boot,
+      // and re-verify session ownership before persisting to prevent post-wipe resurrection.
+      if (pendingPhotoDownload) {
+        const { etag: photoEtagToFetch, fallbackDataUri, baseProfile } = pendingPhotoDownload;
+        const photoCacheStore = liveUserPhotoCacheRef.current;
+        void (async () => {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(
+            () => controller.abort(),
+            DEFAULT_API_REQUEST_TIMEOUT_MS,
+          );
+          try {
+            const accessToken = await liveAuthStore.getAccessToken();
+            if (!accessToken || !isSameSession()) {
+              return;
+            }
+            const photoUrl = `${signedInInstanceUrl.replace(/\/+$/, '')}/api/v1/me/photo?v=${encodeURIComponent(photoEtagToFetch)}`;
+            const photoRes = await wiredFetchImpl(photoUrl, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                [MOBILE_PROTOCOL_HEADER]: String(wiredProtocolRevision),
+              },
+              cache: 'no-store',
+              credentials: 'omit',
+              signal: controller.signal,
+            });
+            if (!isSameSession()) {
+              return;
+            }
+            if (photoRes.status === 404) {
+              await photoCacheStore?.clear().catch(() => undefined);
+              if (isSameSession()) {
+                setLiveUserProfile({ ...baseProfile, photoDataUri: null });
+              }
+              return;
+            }
+            if (!photoRes.ok) {
+              if (fallbackDataUri !== baseProfile.photoDataUri && isSameSession()) {
+                setLiveUserProfile({ ...baseProfile, photoDataUri: fallbackDataUri });
+              }
+              return;
+            }
+            const contentType =
+              photoRes.headers.get('Content-Type')?.split(';', 1)[0]?.trim() || 'image/png';
+            if (!contentType.startsWith('image/')) {
+              return;
+            }
+            const buf = await photoRes.arrayBuffer();
+            if (
+              !isSameSession() ||
+              buf.byteLength === 0 ||
+              buf.byteLength > MAX_CACHED_PROFILE_PHOTO_BYTES
+            ) {
+              return;
+            }
+            const photoDataUri = `data:${contentType};base64,${bytesToBase64(new Uint8Array(buf))}`;
+            await photoCacheStore
+              ?.write({ etag: photoEtagToFetch, dataUri: photoDataUri })
+              .catch(() => undefined);
+            if (isSameSession()) {
+              setLiveUserProfile({ ...baseProfile, photoDataUri });
+            }
+          } catch {
+            // Keep existing cached photo on transient/offline failure.
+          } finally {
+            clearTimeout(timeoutId);
+          }
+        })();
+      }
+
       const updatedState = liveAuthStore.getState();
       return (
         updatedState.status !== 'signed_in' ||
@@ -1164,6 +1439,8 @@ export function RootProviders({
     liveAuthStore,
     signedInInstanceUrl,
     signedInFamilyId,
+    wiredFetchImpl,
+    wiredProtocolRevision,
     syncServerAppearance,
   ]);
 
@@ -1200,7 +1477,10 @@ export function RootProviders({
       if (!liveAuthStore.getState().status || liveAuthStore.getState().status === 'signed_in') {
         const cur = liveAuthStore.getState();
         if (cur.status === 'signed_in' && !cur.userId) {
-          const cachedMeta = await liveSessionMetaStoreRef.current?.read().catch(() => null);
+          const [cachedMeta, cachedPhoto] = await Promise.all([
+            liveSessionMetaStoreRef.current?.read().catch(() => null),
+            liveUserPhotoCacheRef.current?.read().catch(() => null),
+          ]);
           if (
             !cancelled &&
             cachedMeta &&
@@ -1211,12 +1491,19 @@ export function RootProviders({
               userId: cachedMeta.userId,
               isAdmin: cachedMeta.isAdmin,
             });
+            const photoDataUri =
+              cachedPhoto &&
+              (!cachedMeta.photoEtag || cachedPhoto.etag === cachedMeta.photoEtag)
+                ? cachedPhoto.dataUri
+                : null;
             setLiveUserProfile({
               id: cachedMeta.userId,
               email: cachedMeta.email ?? '',
               username: cachedMeta.email ?? cachedMeta.userId,
               displayName: cachedMeta.displayName ?? cachedMeta.email ?? 'Signed in',
               isAdmin: Boolean(cachedMeta.isAdmin),
+              photoEtag: cachedMeta.photoEtag ?? null,
+              photoDataUri,
             });
           }
         }
@@ -1350,7 +1637,7 @@ export function RootProviders({
       const cfg = liveRuntimeConfigRef.current;
       const protocolRevision =
         cfg?.protocolPolicy?.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
-      const fetchImpl = cfg?.fetchImpl ?? globalThis.fetch;
+      const fetchImpl = cfg?.fetchImpl ?? resolveDefaultMobileFetch();
 
       const engineAuthSession = {
         get state() {
@@ -1583,7 +1870,13 @@ export function RootProviders({
           initialMode={initialMode}
           initialSurface={initialSurface}
         >
-          {isLiveMode ? <ThemeControllerBridge bridgeRef={themeBridgeRef} /> : null}
+          {isLiveMode ? (
+            <ThemeControllerBridge
+              bridgeRef={themeBridgeRef}
+              ready={liveReady}
+              isForeground={foregroundState === 'foreground'}
+            />
+          ) : null}
           {content}
         </ThemeProvider>
       </CoreRuntimeContext.Provider>

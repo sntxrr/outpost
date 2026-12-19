@@ -2,7 +2,7 @@ import { Inbox, Mail, Undo2, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
+import { usePullToRefresh } from '@/core';
 import {
   ShellHeaderPicker,
   useOptionalShell,
@@ -21,6 +21,7 @@ import { useTheme } from '@/theme';
 
 import { EmailFilterBar } from './EmailFilterBar';
 import { EmailThreadView } from './EmailThreadView';
+import { useMailPreferences } from './mail-preferences';
 import { SwipeableEmailRow } from './SwipeableEmailRow';
 import {
   EMAIL_FILTER_OPTIONS,
@@ -41,14 +42,13 @@ export interface EmailScreenProps {
  * - Responsive 2-pane reader on tablets (>= 800pt) and single-pane drill-in on phones
  */
 export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScreenProps) {
-  const layout = useResponsiveLayout();
   const shell = useOptionalShell();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
 
   const [threads, setThreads] = useState<readonly SyntheticMailThread[]>(initialThreads);
   const [filter, setFilter] = useState<EmailMailboxFilter>('inbox');
-  const [showAvatars, setShowAvatars] = useState(true);
+  const { showAvatars } = useMailPreferences();
   const [selectedId, setSelectedId] = useState<string>(initialThreads[0]?.id ?? '');
   const [detailOpen, setDetailOpen] = useState(false);
   const [openSwipeId, setOpenSwipeId] = useState<string | null>(null);
@@ -94,13 +94,6 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
     [selectedId, threads],
   );
 
-  const handleToggleQuickFilter = useCallback(
-    (quickFilter: EmailMailboxFilter) => {
-      handleSelectFilter(filter === quickFilter ? 'inbox' : quickFilter);
-    },
-    [filter, handleSelectFilter],
-  );
-
   const mailboxOptions = useMemo<readonly ShellHeaderPickerOption<EmailMailboxFilter>[]>(
     () =>
       EMAIL_FILTER_OPTIONS.map((option) => ({
@@ -112,8 +105,6 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
       })),
     [counts],
   );
-
-  const hasAttachedStrip = layout.paneCount === 1 && !detailOpen;
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
@@ -129,9 +120,9 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
           onSelect={handleSelectFilter}
         />
       ),
-      hasAttachedStrip,
+      hasAttachedStrip: false,
     }),
-    [filter, handleSelectFilter, hasAttachedStrip, mailboxOptions],
+    [filter, handleSelectFilter, mailboxOptions],
   );
 
   const inShellHeader = useShellHeaderSlot('email', headerSlot);
@@ -273,20 +264,27 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
     );
   }, []);
 
+  const { refreshControl } = usePullToRefresh({ testID: 'email-refresh-control' });
+
   const listPane = (
     <View style={styles.listPaneWrap}>
-      <EmailFilterBar
-        activeFilter={filter}
-        counts={counts}
-        showAvatars={showAvatars}
-        mode={inShellHeader ? 'quick-filters' : 'full'}
-        isAttachedToHeader={hasAttachedStrip && inShellHeader}
-        onToggleAvatars={() => setShowAvatars((prev) => !prev)}
-        onSelectFilter={inShellHeader ? handleToggleQuickFilter : handleSelectFilter}
-      />
+      {!inShellHeader ? (
+        <EmailFilterBar
+          activeFilter={filter}
+          counts={counts}
+          mode="full"
+          onSelectFilter={handleSelectFilter}
+        />
+      ) : null}
 
       {visibleThreads.length === 0 ? (
-        <View testID="email-empty-state" style={[styles.emptyState, { padding: spacing.xxl }]}>
+        <ScrollView
+          testID="email-empty-state"
+          alwaysBounceVertical
+          refreshControl={refreshControl}
+          contentContainerStyle={[styles.emptyState, { padding: spacing.xxl }]}
+          showsVerticalScrollIndicator={false}
+        >
           <Inbox size={26} color={colors.textMuted} strokeWidth={1.6} />
           <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
             {`No messages in ${filter.charAt(0).toUpperCase() + filter.slice(1)}`}
@@ -314,10 +312,12 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
               </Text>
             </Pressable>
           ) : null}
-        </View>
+        </ScrollView>
       ) : (
         <ScrollView
           testID="email-thread-list"
+          alwaysBounceVertical
+          refreshControl={refreshControl}
           contentContainerStyle={{
             paddingVertical: surfaceMetrics.itemUsesCard ? spacing.md : 0,
             paddingBottom: undoBanner ? 72 : spacing.xxl,

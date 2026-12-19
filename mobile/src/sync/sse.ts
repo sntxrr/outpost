@@ -4,8 +4,12 @@ import { createParser, type EventSourceMessage } from 'eventsource-parser';
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import type { AppTooOldDetails } from '../core/contracts';
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl, parseAppTooOld } from '../core/http';
+import { createSystemSyncClock, type SyncClock, type SyncTimerHandle } from './types';
 
 export const DEFAULT_SSE_MAX_BUFFER_SIZE = 64 * 1024;
+export const DEFAULT_SSE_OPEN_TIMEOUT_MS = 8_000;
+/** Outpost server emits `: ping` keepalives every 25s; 35s silence flags a dead VPN/TCP socket. */
+export const DEFAULT_SSE_HEARTBEAT_TIMEOUT_MS = 35_000;
 
 export interface MobileSseOpenInfo {
   readonly latestSeq?: bigint;
@@ -20,6 +24,11 @@ export interface ConnectMobileSseOptions {
   readonly protocolRevision?: number;
   readonly fetchImpl?: typeof fetch;
   readonly maxBufferSize?: number;
+  /** Maximum time (ms) to wait for SSE response headers before failing. Set `0` to disable. */
+  readonly openTimeoutMs?: number;
+  /** Maximum silence (ms) between SSE bytes/pings before treating the stream as disconnected. Set `0` to disable. */
+  readonly heartbeatTimeoutMs?: number;
+  readonly clock?: SyncClock;
   readonly onOpen?: (info: MobileSseOpenInfo) => void;
   readonly onEvent?: (event: EventSourceMessage) => void;
   readonly onComment?: (comment: string) => void;
@@ -115,6 +124,9 @@ export async function connectMobileSseStream(
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const protocolRevision = options.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
   const maxBufferSize = options.maxBufferSize ?? DEFAULT_SSE_MAX_BUFFER_SIZE;
+  const clock = options.clock ?? createSystemSyncClock();
+  const openTimeoutMs = options.openTimeoutMs ?? DEFAULT_SSE_OPEN_TIMEOUT_MS;
+  const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_SSE_HEARTBEAT_TIMEOUT_MS;
   const url = buildEventsUrl(baseUrl, pillars);
 
   const headers = new Headers({
@@ -127,29 +139,61 @@ export async function connectMobileSseStream(
     headers.set('Last-Event-ID', trimmedLastId);
   }
 
+  const streamController = new AbortController();
+  let openTimedOut = false;
+  let heartbeatTimedOut = false;
+  const onOuterAbort = () => streamController.abort();
+  if (signal.aborted) {
+    return { kind: 'aborted' };
+  }
+  signal.addEventListener('abort', onOuterAbort, { once: true });
+
+  let openTimer: SyncTimerHandle | null =
+    openTimeoutMs > 0
+      ? clock.setTimeout(() => {
+          openTimedOut = true;
+          streamController.abort();
+        }, openTimeoutMs)
+      : null;
+
+  const clearOpenTimer = () => {
+    if (openTimer !== null) {
+      clock.clearTimeout(openTimer);
+      openTimer = null;
+    }
+  };
+
   let response: Response;
   try {
     response = await fetchImpl(url, {
       method: 'GET',
       headers,
-      signal,
+      signal: streamController.signal,
       credentials: 'omit',
       redirect: 'error',
       cache: 'no-store',
     });
   } catch (error) {
+    clearOpenTimer();
+    signal.removeEventListener('abort', onOuterAbort);
     if (signal.aborted) {
       return { kind: 'aborted' };
     }
-    return { kind: 'error', error };
+    return {
+      kind: 'error',
+      error: openTimedOut ? new Error('Event stream connection timed out') : error,
+    };
   }
+  clearOpenTimer();
 
   if (signal.aborted) {
+    signal.removeEventListener('abort', onOuterAbort);
     await response.body?.cancel().catch(() => undefined);
     return { kind: 'aborted' };
   }
 
   if (response.status === 426) {
+    signal.removeEventListener('abort', onOuterAbort);
     const body = await readJsonSafe(response);
     const problem = parseProblemDetails(body);
     return {
@@ -159,11 +203,13 @@ export async function connectMobileSseStream(
   }
 
   if (response.status === 401) {
+    signal.removeEventListener('abort', onOuterAbort);
     await response.body?.cancel().catch(() => undefined);
     return { kind: 'unauthorized', status: 401 };
   }
 
   if (response.status === 403) {
+    signal.removeEventListener('abort', onOuterAbort);
     const body = await readJsonSafe(response);
     const problem = parseProblemDetails(body);
     return {
@@ -175,6 +221,7 @@ export async function connectMobileSseStream(
 
   const contentType = response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
   if (!response.ok || !response.body || contentType !== 'text/event-stream') {
+    signal.removeEventListener('abort', onOuterAbort);
     const body = !response.ok ? await readJsonSafe(response) : undefined;
     const problem = parseProblemDetails(body);
     await response.body?.cancel().catch(() => undefined);
@@ -246,19 +293,44 @@ export async function connectMobileSseStream(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
 
-  const onAbort = () => {
+  let heartbeatTimer: SyncTimerHandle | null = null;
+  const clearHeartbeatTimer = () => {
+    if (heartbeatTimer !== null) {
+      clock.clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+  const armHeartbeatTimer = () => {
+    clearHeartbeatTimer();
+    if (heartbeatTimeoutMs > 0) {
+      heartbeatTimer = clock.setTimeout(() => {
+        heartbeatTimedOut = true;
+        streamController.abort();
+        void reader.cancel().catch(() => undefined);
+      }, heartbeatTimeoutMs);
+    }
+  };
+
+  const onStreamAbort = () => {
     void reader.cancel().catch(() => undefined);
   };
-  signal.addEventListener('abort', onAbort, { once: true });
+  streamController.signal.addEventListener('abort', onStreamAbort, { once: true });
+  armHeartbeatTimer();
 
   try {
     for (;;) {
       if (signal.aborted) {
         return { kind: 'aborted' };
       }
+      if (heartbeatTimedOut) {
+        return { kind: 'disconnected', reason: 'heartbeat_timeout' };
+      }
       const { done, value } = await reader.read();
       if (signal.aborted) {
         return { kind: 'aborted' };
+      }
+      if (heartbeatTimedOut) {
+        return { kind: 'disconnected', reason: 'heartbeat_timeout' };
       }
       if (done) {
         const trailing = decoder.decode();
@@ -271,6 +343,7 @@ export async function connectMobileSseStream(
         return { kind: 'disconnected', reason: 'stream_closed' };
       }
       if (value && value.byteLength > 0) {
+        armHeartbeatTimer();
         const chunk = decoder.decode(value, { stream: true });
         if (chunk) {
           parser.feed(chunk);
@@ -284,12 +357,17 @@ export async function connectMobileSseStream(
     if (signal.aborted) {
       return { kind: 'aborted' };
     }
+    if (heartbeatTimedOut) {
+      return { kind: 'disconnected', reason: 'heartbeat_timeout' };
+    }
     if (terminalOutcome !== null) {
       return terminalOutcome;
     }
     return { kind: 'error', error };
   } finally {
-    signal.removeEventListener('abort', onAbort);
+    clearHeartbeatTimer();
+    signal.removeEventListener('abort', onOuterAbort);
+    streamController.signal.removeEventListener('abort', onStreamAbort);
     await reader.cancel().catch(() => undefined);
     try {
       reader.releaseLock();

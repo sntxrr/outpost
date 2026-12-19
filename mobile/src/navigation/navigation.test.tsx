@@ -94,7 +94,8 @@ describe('Unified six-App AppShell navigator', () => {
       await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
       expect(onNavigate).toHaveBeenCalledWith('tasks');
 
-      await fireEvent.press(screen.getByTestId('shell-settings-button'));
+      await fireEvent.press(screen.getByTestId('shell-user-menu-button'));
+      await fireEvent.press(screen.getByTestId('user-menu-settings'));
       expect(onNavigate).toHaveBeenCalledWith('settings');
     },
   );
@@ -268,10 +269,10 @@ describe('Unified six-App AppShell navigator', () => {
       const headerRow = screen.getByTestId('shell-header-row');
       expect(StyleSheet.flatten(headerRow.props.style).height).toBe(expectedHeight);
 
-      const settingsBtn = screen.getByTestId('shell-settings-button');
-      const settingsStyle = StyleSheet.flatten(settingsBtn.props.style);
-      expect(settingsStyle.height ?? settingsStyle.minHeight).toBeGreaterThanOrEqual(44);
-      expect(settingsStyle.width ?? settingsStyle.minWidth).toBeGreaterThanOrEqual(44);
+      const userMenuBtn = screen.getByTestId('shell-user-menu-button');
+      const userMenuStyle = StyleSheet.flatten(userMenuBtn.props.style);
+      expect(userMenuStyle.height ?? userMenuStyle.minHeight).toBeGreaterThanOrEqual(44);
+      expect(userMenuStyle.width ?? userMenuStyle.minWidth).toBeGreaterThanOrEqual(44);
 
       const workbenchBtn = screen.queryByTestId('shell-workbench-toggle');
       if (workbenchBtn) {

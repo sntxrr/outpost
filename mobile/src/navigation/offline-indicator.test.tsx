@@ -80,6 +80,7 @@ describe('OfflineIndicator', () => {
     expect(banner.props.accessibilityLiveRegion).toBe('polite');
     expect(banner.props.accessibilityLabel).toMatch(/cannot reach outpost/i);
     expect(screen.getByText('Cannot reach Outpost')).toBeTruthy();
+    expect(screen.getByText('Showing offline data')).toBeTruthy();
 
     const retryButton = screen.getByTestId('offline-indicator-retry');
     expect(retryButton.props.accessibilityRole).toBe('button');

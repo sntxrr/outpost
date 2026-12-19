@@ -1,15 +1,21 @@
 import {
   Activity,
   HardDrive,
+  Mail,
   Palette,
   Shield,
   type LucideIcon,
 } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
+import {
+  subscribeSettingsSectionRequests,
+  takePendingSettingsSectionRequest,
+  UserAvatar,
+} from '@/navigation';
 import {
   DevSyncDiagnosticsScreen,
   isDevDiagnosticsEnabled,
@@ -26,10 +32,16 @@ import { syntheticUser } from '@/synthetic';
 import { useTheme } from '@/theme';
 
 import { AppearanceScreen } from './AppearanceScreen';
+import { MailSettingsScreen } from './MailSettingsScreen';
 import { SecurityScreen } from './SecurityScreen';
 import { StorageScreen } from './StorageScreen';
 
-export type SettingsSectionId = 'appearance' | 'security' | 'storage' | 'dev-diagnostics';
+export type SettingsSectionId =
+  | 'appearance'
+  | 'mail'
+  | 'security'
+  | 'storage'
+  | 'dev-diagnostics';
 
 interface SettingsNavItem {
   readonly id: SettingsSectionId;
@@ -42,14 +54,6 @@ export interface SettingsScreenProps {
   readonly initialSection?: SettingsSectionId;
   /** Optional override for tests (defaults to `isDevDiagnosticsEnabled()`). */
   readonly devDiagnosticsEnabled?: boolean;
-}
-
-function getInitials(displayName: string): string {
-  const parts = displayName.trim().split(/\s+/);
-  return parts
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() ?? '')
-    .join('');
 }
 
 /**
@@ -80,6 +84,12 @@ export function SettingsScreen({
         icon: Palette,
       },
       {
+        id: 'mail',
+        label: 'Mail',
+        subtitle: 'Sender avatars & list display',
+        icon: Mail,
+      },
+      {
         id: 'security',
         label: 'Security',
         subtitle: 'Signed-in devices & sign out',
@@ -103,7 +113,16 @@ export function SettingsScreen({
     return base;
   }, [showDevDiagnostics]);
 
-  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(initialSection);
+  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(
+    () => takePendingSettingsSectionRequest() ?? initialSection,
+  );
+
+  useEffect(() => {
+    return subscribeSettingsSectionRequests((nextSection) => {
+      setSelectedSection(nextSection);
+    });
+  }, []);
+
   const activeSection: SettingsSectionId =
     selectedSection === 'dev-diagnostics' && !showDevDiagnostics
       ? 'appearance'
@@ -136,20 +155,11 @@ export function SettingsScreen({
     <View testID="settings-profile-header" style={styles.profileHeaderWrap}>
       <SurfaceCard style={{ backgroundColor: colors.bgSidebar }}>
         <View style={[styles.profileRow, { gap: spacing.md }]}>
-          <View
-            style={[
-              styles.avatar,
-              {
-                borderRadius: radii.pill,
-                backgroundColor: colors.accentSoft,
-                borderColor: colors.selectionBorder,
-              },
-            ]}
-          >
-            <Text style={[typography.bodySemibold, { color: colors.accentText }]}>
-              {getInitials(displayName)}
-            </Text>
-          </View>
+          <UserAvatar
+            displayName={displayName}
+            photoEtag={userProfile?.photoEtag}
+            size={44}
+          />
 
           <View style={styles.profileCopy}>
             <View style={styles.profileNameRow}>
@@ -195,6 +205,8 @@ export function SettingsScreen({
 
   const renderActiveDetail = () => {
     switch (activeSection) {
+      case 'mail':
+        return <MailSettingsScreen />;
       case 'security':
         return <SecurityScreen />;
       case 'storage':
@@ -339,13 +351,6 @@ const styles = StyleSheet.create({
   profileRow: {
     flexDirection: 'row',
     alignItems: 'center',
-  },
-  avatar: {
-    width: 44,
-    height: 44,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   profileCopy: {
     flex: 1,

@@ -15,6 +15,9 @@ export interface MobileUserProfile {
   readonly username: string;
   readonly displayName: string;
   readonly isAdmin: boolean;
+  readonly photoEtag?: string | null;
+  /** Locally cached data URI for offline / cold-start avatar rendering. */
+  readonly photoDataUri?: string | null;
 }
 
 export interface MobileRuntimeContextValue {
