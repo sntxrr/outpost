@@ -30,7 +30,6 @@ import {
 
 import { AppearancePreviewCard } from './AppearancePreviewCard';
 import { PaletteSwatchGrid } from './PaletteSwatchGrid';
-import { SurfaceStylePicker } from './SurfaceStylePicker';
 
 type SettingsSectionId = 'appearance' | 'security' | 'storage';
 
@@ -104,9 +103,14 @@ export function AppearanceScreen() {
     setMode(nextMode);
   };
 
+  const isFlatSidebar = theme.effectiveSurface === 'flat';
+
   const profileHeader = (
     <View testID="settings-profile-header" style={styles.profileHeaderWrap}>
-      <SurfaceCard isLast>
+      <SurfaceCard
+        isLast={!isFlatSidebar}
+        style={isFlatSidebar ? { backgroundColor: colors.bgSidebar } : undefined}
+      >
         <View style={[styles.profileRow, { gap: spacing.md }]}>
           <View
             style={[
@@ -255,13 +259,6 @@ export function AppearanceScreen() {
         <PaletteSwatchGrid />
       </SurfaceSection>
 
-      <SurfaceSection
-        title="Tablet Surface style"
-        description="Controls how work surfaces, list rows, and split panes sit on tablets."
-      >
-        <SurfaceStylePicker />
-      </SurfaceSection>
-
       <SurfaceSection title="Live preview">
         <AppearancePreviewCard />
       </SurfaceSection>
@@ -371,8 +368,9 @@ export function AppearanceScreen() {
     const listPane = (
       <ScrollView
         contentContainerStyle={{
-          paddingVertical: surfaceMetrics.itemUsesCard ? spacing.md : spacing.sm,
-          gap: spacing.sm,
+          paddingTop: surfaceMetrics.itemUsesCard ? spacing.md : 0,
+          paddingBottom: surfaceMetrics.itemUsesCard ? spacing.md : spacing.sm,
+          gap: isFlatSidebar ? 0 : spacing.sm,
         }}
         showsVerticalScrollIndicator={false}
       >
@@ -412,7 +410,7 @@ export function AppearanceScreen() {
                 <Text
                   style={[typography.micro, { color: colors.textSecondary }]}
                 >
-                  Mode, 14 palettes, Surface style
+                  Mode and 14 palettes
                 </Text>
               </View>
             </View>

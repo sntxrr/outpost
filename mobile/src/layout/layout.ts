@@ -26,8 +26,8 @@ export interface ResponsiveLayout {
   readonly isTablet: boolean;
   readonly presentation: LayoutPresentation;
   readonly navigationMode: NavigationMode;
-  /** Always `'phone'` on phones; `null` on tablets (use the user's saved Surface style). */
-  readonly effectiveSurface: 'phone' | null;
+  /** Always `'phone'` on phones and `'flat'` (Flat Architectural) on tablets. */
+  readonly effectiveSurface: 'phone' | 'flat';
   readonly paneCount: 1 | 2;
   readonly canShowWorkbench: boolean;
   readonly canShowTasksBoard: boolean;
@@ -92,7 +92,7 @@ export function computeLayout(input: LayoutInput): ResponsiveLayout {
     isTablet: true,
     presentation,
     navigationMode,
-    effectiveSurface: null,
+    effectiveSurface: 'flat',
     paneCount,
     canShowWorkbench,
     canShowTasksBoard,
@@ -103,12 +103,12 @@ export function computeLayout(input: LayoutInput): ResponsiveLayout {
 
 /**
  * Resolves the active Surface style for a layout decision:
- * phones always render the single `'phone'` look regardless of saved Surface style;
- * tablets honor the saved Surface style (`inset`, `hybrid`, or `flat`).
+ * phones render the edge-to-edge `'phone'` look and tablets render Flat Architectural (`'flat'`),
+ * ignoring the desktop web Surface preference while preserving it for server sync.
  */
 export function resolveEffectiveSurface(
   layout: Pick<ResponsiveLayout, 'isPhone'>,
-  savedSurface: SurfaceStyle,
+  _savedSurface: SurfaceStyle,
 ): EffectiveSurface {
-  return layout.isPhone ? 'phone' : savedSurface;
+  return layout.isPhone ? 'phone' : 'flat';
 }

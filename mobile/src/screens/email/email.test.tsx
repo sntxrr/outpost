@@ -157,48 +157,48 @@ describe('EmailScreen prototype', () => {
     expect(screen.queryByTestId('email-undo-banner')).toBeNull();
   });
 
-  it('applies distinct Surface styles on tablet and single edge-to-edge phone look across palettes', async () => {
+  it('toggles sender avatar tiles in the inbox list', async () => {
+    await renderEmail({ width: 375, height: 667 });
     const firstId = syntheticMailThreads[0]!.id;
 
-    // Tablet Inset & Cards (Tokyo Night dark)
-    const insetView = await renderEmail(
-      { width: 1024, height: 768 },
-      { paletteId: 'tokyo-night', mode: 'dark', surface: 'inset' },
-    );
-    const insetPaneStyle = StyleSheet.flatten(
-      screen.getByTestId('email-screen-list-pane').props.style,
-    );
-    const insetRowStyle = StyleSheet.flatten(
-      screen.getByTestId(`email-row-${firstId}`).props.style,
-    );
-    expect(insetPaneStyle.borderRadius).toBe(10);
-    expect(insetRowStyle.borderRadius).toBe(10);
-    await insetView.unmount();
+    // Avatars are shown by default.
+    expect(screen.getByTestId(`email-avatar-${firstId}`)).toBeTruthy();
 
-    // Tablet Inset & Flat (hybrid)
-    const hybridView = await renderEmail(
-      { width: 1024, height: 768 },
-      { paletteId: 'stone', mode: 'light', surface: 'hybrid' },
-    );
-    expect(screen.getByTestId('email-screen-divider')).toBeTruthy();
-    const hybridRowStyle = StyleSheet.flatten(
-      screen.getByTestId(`email-row-${firstId}`).props.style,
-    );
-    expect(hybridRowStyle.borderRadius).toBe(0);
-    expect(hybridRowStyle.borderBottomWidth).toBe(1);
-    await hybridView.unmount();
+    // Toggling Avatars hides them cleanly.
+    await fireEvent.press(screen.getByTestId('email-toggle-avatars'));
+    expect(screen.queryByTestId(`email-avatar-${firstId}`)).toBeNull();
 
-    // Tablet Flat Architectural
-    const flatView = await renderEmail(
-      { width: 1024, height: 768 },
-      { paletteId: 'cobalt', mode: 'dark', surface: 'flat' },
-    );
-    const flatRootStyle = StyleSheet.flatten(
-      screen.getByTestId('email-screen').props.style,
-    );
-    expect(flatRootStyle.margin).toBe(0);
-    expect(flatRootStyle.borderRadius).toBe(0);
-    await flatView.unmount();
+    // Toggling again brings them back.
+    await fireEvent.press(screen.getByTestId('email-toggle-avatars'));
+    expect(screen.getByTestId(`email-avatar-${firstId}`)).toBeTruthy();
+  });
+
+  it('applies unified Flat Architectural on tablets and single edge-to-edge phone look across palettes', async () => {
+    const firstId = syntheticMailThreads[0]!.id;
+
+    // Tablet always uses Flat Architectural (even if saved desktop surface is `inset` or `hybrid`).
+    for (const [paletteId, mode, surface] of [
+      ['tokyo-night', 'dark', 'inset'],
+      ['stone', 'light', 'hybrid'],
+      ['cobalt', 'dark', 'flat'],
+    ] as const) {
+      const tabletView = await renderEmail(
+        { width: 1024, height: 768 },
+        { paletteId, mode, surface },
+      );
+      const rootStyle = StyleSheet.flatten(
+        screen.getByTestId('email-screen').props.style,
+      );
+      const rowStyle = StyleSheet.flatten(
+        screen.getByTestId(`email-row-${firstId}`).props.style,
+      );
+      expect(screen.getByTestId('email-screen-divider')).toBeTruthy();
+      expect(rootStyle.margin).toBe(0);
+      expect(rootStyle.borderRadius).toBe(0);
+      expect(rowStyle.borderRadius).toBe(0);
+      expect(rowStyle.borderBottomWidth).toBe(1);
+      await tabletView.unmount();
+    }
 
     // Phone ignores saved `inset` Surface style and renders edge-to-edge tight rows.
     const phoneView = await renderEmail(

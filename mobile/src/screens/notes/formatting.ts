@@ -7,12 +7,16 @@
 export type MarkdownFormatAction =
   | 'bold'
   | 'italic'
+  | 'strikethrough'
   | 'heading'
   | 'bulletList'
+  | 'numberedList'
   | 'checklist'
   | 'code'
+  | 'codeBlock'
   | 'quote'
-  | 'link';
+  | 'link'
+  | 'divider';
 
 export interface TextSelection {
   readonly start: number;
@@ -148,7 +152,7 @@ function applyLinkFormat(
   };
 }
 
-type LinePrefixKind = 'heading' | 'bulletList' | 'checklist' | 'quote';
+type LinePrefixKind = 'heading' | 'bulletList' | 'numberedList' | 'checklist' | 'quote';
 
 function lineHasPrefix(line: string, kind: LinePrefixKind): boolean {
   switch (kind) {
@@ -156,6 +160,8 @@ function lineHasPrefix(line: string, kind: LinePrefixKind): boolean {
       return /^##\s/.test(line);
     case 'bulletList':
       return /^-\s(?!\[[ xX]\]\s)/.test(line);
+    case 'numberedList':
+      return /^\d+\.\s/.test(line);
     case 'checklist':
       return /^-\s\[[ xX]\]\s/.test(line);
     case 'quote':
@@ -169,6 +175,8 @@ function removeLinePrefix(line: string, kind: LinePrefixKind): string {
       return line.replace(/^##\s/, '');
     case 'bulletList':
       return line.replace(/^-\s/, '');
+    case 'numberedList':
+      return line.replace(/^\d+\.\s/, '');
     case 'checklist':
       return line.replace(/^-\s\[[ xX]\]\s/, '');
     case 'quote':
@@ -176,7 +184,7 @@ function removeLinePrefix(line: string, kind: LinePrefixKind): string {
   }
 }
 
-function addLinePrefix(line: string, kind: LinePrefixKind): string {
+function addLinePrefix(line: string, kind: LinePrefixKind, index: number): string {
   switch (kind) {
     case 'heading': {
       // Replace any existing heading level (e.g. `# ` or `### `) with `## `.
@@ -184,13 +192,17 @@ function addLinePrefix(line: string, kind: LinePrefixKind): string {
       return `## ${stripped}`;
     }
     case 'bulletList': {
-      // Convert checklist to plain bullet if already a checklist item.
-      const stripped = line.replace(/^-\s\[[ xX]\]\s/, '');
+      // Convert checklist or numbered item to plain bullet cleanly.
+      const stripped = line.replace(/^(?:-\s\[[ xX]\]\s|\d+\.\s)/, '');
       return `- ${stripped}`;
     }
+    case 'numberedList': {
+      const stripped = line.replace(/^(?:-\s\[[ xX]\]\s|-\s|\d+\.\s)/, '');
+      return `${index + 1}. ${stripped}`;
+    }
     case 'checklist': {
-      // Upgrade plain bullet to checklist item instead of doubling `- `.
-      const stripped = line.replace(/^-\s/, '');
+      // Upgrade plain bullet or numbered item to checklist item cleanly.
+      const stripped = line.replace(/^(?:-\s|\d+\.\s)/, '');
       return `- [ ] ${stripped}`;
     }
     case 'quote':
@@ -220,7 +232,7 @@ function applyLinePrefix(
   const updatedLines = lines.map((line, index) => {
     const nextLine = allHavePrefix
       ? removeLinePrefix(line, kind)
-      : addLinePrefix(line, kind);
+      : addLinePrefix(line, kind, index);
     const delta = nextLine.length - line.length;
     if (index === 0) {
       firstLineDelta = delta;
@@ -249,6 +261,38 @@ function applyLinePrefix(
   };
 }
 
+function applyCodeBlock(
+  text: string,
+  selection: TextSelection,
+): MarkdownFormatResult {
+  const { start, end } = clampSelection(text, selection);
+  const selected = text.slice(start, end);
+  const body = selected.length > 0 ? selected : 'code';
+  const prefix = start > 0 && text[start - 1] !== '\n' ? '\n```\n' : '```\n';
+  const suffix = '\n```';
+  const nextText = text.slice(0, start) + prefix + body + suffix + text.slice(end);
+  const contentStart = start + prefix.length;
+  return {
+    text: nextText,
+    selection: { start: contentStart, end: contentStart + body.length },
+  };
+}
+
+function applyDivider(
+  text: string,
+  selection: TextSelection,
+): MarkdownFormatResult {
+  const { start, end } = clampSelection(text, selection);
+  const leading = start > 0 && text[start - 1] !== '\n' ? '\n\n' : '';
+  const inserted = `${leading}---\n`;
+  const nextText = text.slice(0, start) + inserted + text.slice(end);
+  const cursor = start + inserted.length;
+  return {
+    text: nextText,
+    selection: { start: cursor, end: cursor },
+  };
+}
+
 /**
  * Applies a Markdown formatting action to `text` at the given `selection`,
  * returning the updated Markdown text and the next cursor/selection range.
@@ -263,12 +307,19 @@ export function applyMarkdownFormat(
       return applyInlineWrap(text, selection, '**', 'bold');
     case 'italic':
       return applyInlineWrap(text, selection, '_', 'italic');
+    case 'strikethrough':
+      return applyInlineWrap(text, selection, '~~', 'strikethrough');
     case 'code':
       return applyInlineWrap(text, selection, '`', 'code');
+    case 'codeBlock':
+      return applyCodeBlock(text, selection);
+    case 'divider':
+      return applyDivider(text, selection);
     case 'link':
       return applyLinkFormat(text, selection);
     case 'heading':
     case 'bulletList':
+    case 'numberedList':
     case 'checklist':
     case 'quote':
       return applyLinePrefix(text, selection, action);

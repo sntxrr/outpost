@@ -1,8 +1,9 @@
-import { CheckSquare } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import { CheckSquare, Undo2, X } from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { useResponsiveLayout } from '@/layout';
+import { useOptionalShell } from '@/navigation';
 import { SurfaceSection, TwoPaneLayout } from '@/surfaces';
 import {
   syntheticTaskColumns,
@@ -35,8 +36,15 @@ export interface TasksScreenProps {
  * - Segmented `List | Board` switch strictly on tablets >= 768pt (`layout.canShowTasksBoard`),
  *   falling back cleanly to List if the window narrows below 768pt
  */
+interface CompletedUndoState {
+  readonly taskId: string;
+  readonly title: string;
+  readonly previousColumn: SyntheticTaskColumnId;
+}
+
 export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps) {
   const layout = useResponsiveLayout();
+  const shell = useOptionalShell();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
@@ -49,6 +57,19 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
   const [requestedViewMode, setRequestedViewMode] = useState<TasksViewMode>('list');
   const [selectedTaskId, setSelectedTaskId] = useState<string>(initialTasks[0]?.id ?? '');
   const [detailOpen, setDetailOpen] = useState(false);
+  const [undoBanner, setUndoBanner] = useState<CompletedUndoState | null>(null);
+
+  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
+  useEffect(() => {
+    if (
+      shell &&
+      shell.reselectRoute === 'tasks' &&
+      shell.reselectCount !== lastReselectRef.current
+    ) {
+      lastReselectRef.current = shell.reselectCount;
+      setDetailOpen(false);
+    }
+  }, [shell]);
 
   // Enforce ADR-0035: Board is strictly a tablet >= 768pt view.
   const activeViewMode: TasksViewMode = layout.canShowTasksBoard
@@ -89,6 +110,9 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
               : task,
           ),
         );
+        if (undoBanner?.taskId === taskId) {
+          setUndoBanner(null);
+        }
       } else {
         setPreviousColumnById((prev) => ({ ...prev, [taskId]: target.column_id }));
         setTasks((prev) =>
@@ -102,10 +126,30 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
               : task,
           ),
         );
+        setUndoBanner({
+          taskId: target.id,
+          title: target.title,
+          previousColumn: target.column_id,
+        });
       }
     },
-    [previousColumnById, tasks],
+    [previousColumnById, tasks, undoBanner],
   );
+
+  const handleUndoComplete = useCallback(() => {
+    if (!undoBanner) {
+      return;
+    }
+    const { taskId, previousColumn } = undoBanner;
+    setTasks((prev) =>
+      prev.map((task) =>
+        task.id === taskId
+          ? { ...task, column_id: previousColumn, completed_at: null }
+          : task,
+      ),
+    );
+    setUndoBanner(null);
+  }, [undoBanner]);
 
   const handleMoveToColumn = useCallback(
     (taskId: string, nextColumnId: SyntheticTaskColumnId) => {
@@ -115,6 +159,13 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
       }
       if (target.column_id !== 'done' && nextColumnId === 'done') {
         setPreviousColumnById((map) => ({ ...map, [taskId]: target.column_id }));
+        setUndoBanner({
+          taskId: target.id,
+          title: target.title,
+          previousColumn: target.column_id,
+        });
+      } else if (undoBanner?.taskId === taskId && nextColumnId !== 'done') {
+        setUndoBanner(null);
       }
       setTasks((prev) =>
         prev.map((task) =>
@@ -128,7 +179,7 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
         ),
       );
     },
-    [tasks],
+    [tasks, undoBanner],
   );
 
   const handleToggleSubtask = useCallback((taskId: string, subtaskId: string) => {
@@ -278,6 +329,54 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
             backLabel="Back to tasks"
           />
         )}
+
+        {undoBanner ? (
+          <View
+            testID="tasks-undo-banner"
+            accessibilityRole="alert"
+            style={[
+              styles.undoBanner,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderStrong,
+                borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+                margin: spacing.md,
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={1}
+              style={[typography.secondary, styles.undoLabel, { color: colors.textPrimary }]}
+            >
+              {`Completed · ${undoBanner.title}`}
+            </Text>
+            <Pressable
+              testID="tasks-undo-button"
+              onPress={handleUndoComplete}
+              accessibilityRole="button"
+              accessibilityLabel="Undo complete task"
+              style={({ pressed }) => [
+                styles.undoAction,
+                {
+                  borderRadius: radii.xs,
+                  backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                },
+              ]}
+            >
+              <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
+              <Text style={[typography.caption, { color: colors.accentText }]}>Undo</Text>
+            </Pressable>
+            <Pressable
+              testID="tasks-undo-dismiss"
+              onPress={() => setUndoBanner(null)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss notice"
+            >
+              <X size={15} color={colors.textMuted} strokeWidth={1.8} />
+            </Pressable>
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -293,6 +392,31 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 0,
     minWidth: 0,
+    position: 'relative',
+  },
+  undoBanner: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    zIndex: 15,
+  },
+  undoLabel: {
+    flex: 1,
+    minWidth: 0,
+  },
+  undoAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
   },
   emptyState: {
     flex: 1,

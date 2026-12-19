@@ -1,3 +1,4 @@
+import { UserRound } from 'lucide-react-native';
 import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
@@ -8,16 +9,20 @@ import { EMAIL_FILTER_OPTIONS, type EmailMailboxFilter } from './types';
 export interface EmailFilterBarProps {
   readonly activeFilter: EmailMailboxFilter;
   readonly counts: Readonly<Record<EmailMailboxFilter, number>>;
+  readonly showAvatars: boolean;
+  readonly onToggleAvatars: () => void;
   readonly onSelectFilter: (filter: EmailMailboxFilter) => void;
 }
 
 /**
- * Calm horizontal mailbox filter bar with live tabular counts.
- * Adapts corner radius, padding, and surface framing to the active Surface style.
+ * Calm horizontal mailbox filter bar with live tabular counts and
+ * an inline sender-avatar (contact tile) visibility toggle.
  */
 export function EmailFilterBar({
   activeFilter,
   counts,
+  showAvatars,
+  onToggleAvatars,
   onSelectFilter,
 }: EmailFilterBarProps) {
   const { theme, effectiveSurface } = useTheme();
@@ -100,6 +105,42 @@ export function EmailFilterBar({
             </Pressable>
           );
         })}
+
+        <Pressable
+          testID="email-toggle-avatars"
+          onPress={onToggleAvatars}
+          accessibilityRole="switch"
+          accessibilityLabel="Show sender avatars"
+          accessibilityState={{ checked: showAvatars }}
+          style={({ pressed }) => [
+            styles.chip,
+            {
+              borderRadius: chipRadius,
+              borderColor: showAvatars ? colors.selectionBorder : colors.borderHairline,
+              backgroundColor: showAvatars
+                ? colors.selectionBg
+                : pressed
+                  ? colors.bgHover
+                  : effectiveSurface === 'inset'
+                    ? colors.bgElevated
+                    : 'transparent',
+            },
+          ]}
+        >
+          <UserRound
+            size={13}
+            color={showAvatars ? colors.accentText : colors.textSecondary}
+            strokeWidth={2}
+          />
+          <Text
+            style={[
+              typography.caption,
+              { color: showAvatars ? colors.accentText : colors.textSecondary },
+            ]}
+          >
+            Avatars
+          </Text>
+        </Pressable>
       </ScrollView>
     </View>
   );

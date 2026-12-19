@@ -6,7 +6,6 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import {
   paletteIds,
   paletteNames,
-  SURFACE_STYLE_OPTIONS,
   ThemeProvider,
   useTheme,
   type ModePreference,
@@ -72,7 +71,7 @@ describe('Settings -> AppearanceScreen', () => {
     jest.restoreAllMocks();
   });
 
-  it('switches Light/Dark/System mode, all 14 palettes, and all 3 Surface styles live on tablet', async () => {
+  it('switches Light/Dark/System mode and all 14 palettes live on tablet without showing a Surface picker', async () => {
     await renderAppearance({
       width: 1024,
       height: 768,
@@ -82,16 +81,17 @@ describe('Settings -> AppearanceScreen', () => {
     });
 
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|light|light|inset|inset|tablet',
+      'graphite|light|light|inset|flat|tablet',
     );
     expect(screen.getByTestId('settings-profile-header')).toBeTruthy();
     expect(screen.getByText('Maya Lin')).toBeTruthy();
+    expect(screen.queryByTestId('appearance-surface-picker')).toBeNull();
     expect(screen.queryByTestId('appearance-phone-surface-notice')).toBeNull();
 
     // Switch color mode: Light -> Dark -> System.
     await fireEvent.press(screen.getByTestId('appearance-mode-dark'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|dark|dark|inset|inset|tablet',
+      'graphite|dark|dark|inset|flat|tablet',
     );
     expect(
       screen.getByTestId('appearance-mode-dark').props.accessibilityState,
@@ -99,12 +99,12 @@ describe('Settings -> AppearanceScreen', () => {
 
     await fireEvent.press(screen.getByTestId('appearance-mode-system'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|system|light|inset|inset|tablet',
+      'graphite|system|light|inset|flat|tablet',
     );
 
     await fireEvent.press(screen.getByTestId('appearance-mode-light'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|light|light|inset|inset|tablet',
+      'graphite|light|light|inset|flat|tablet',
     );
 
     // Confirm all 14 Outpost palettes render and update useTheme() live on tap.
@@ -118,7 +118,7 @@ describe('Settings -> AppearanceScreen', () => {
 
     await fireEvent.press(screen.getByTestId('appearance-palette-tokyo-night'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'tokyo-night|light|light|inset|inset|tablet',
+      'tokyo-night|light|light|inset|flat|tablet',
     );
     expect(screen.getByTestId('appearance-summary-palette').props.children).toBe(
       'Tokyo Night',
@@ -126,22 +126,7 @@ describe('Settings -> AppearanceScreen', () => {
 
     await fireEvent.press(screen.getByTestId('appearance-palette-ethereal'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'ethereal|light|light|inset|inset|tablet',
-    );
-
-    // Switch across all three tablet Surface styles with wireframes rendered.
-    for (const opt of SURFACE_STYLE_OPTIONS) {
-      expect(screen.getByTestId(`surface-wireframe-${opt.id}`)).toBeTruthy();
-    }
-
-    await fireEvent.press(screen.getByTestId('appearance-surface-hybrid'));
-    expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'ethereal|light|light|hybrid|hybrid|tablet',
-    );
-
-    await fireEvent.press(screen.getByTestId('appearance-surface-flat'));
-    expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'ethereal|light|light|flat|flat|tablet',
+      'ethereal|light|light|inset|flat|tablet',
     );
 
     // Future Wave 0 Stage B sections navigate cleanly without dead buttons.
@@ -151,7 +136,7 @@ describe('Settings -> AppearanceScreen', () => {
     expect(screen.getByTestId('appearance-palette-grid')).toBeTruthy();
   });
 
-  it('shows the single-phone-look notice on phones while saving tablet Surface preference', async () => {
+  it('hides the tablet Surface style picker on phones where the single phone look always applies', async () => {
     await renderAppearance({
       width: 375,
       height: 667,
@@ -163,12 +148,13 @@ describe('Settings -> AppearanceScreen', () => {
     expect(screen.getByTestId('theme-probe').props.children).toBe(
       'graphite|light|light|inset|phone|phone',
     );
-    expect(screen.getByTestId('appearance-phone-surface-notice')).toBeTruthy();
+    expect(screen.queryByTestId('appearance-surface-picker')).toBeNull();
+    expect(screen.queryByTestId('appearance-surface-flat')).toBeNull();
 
-    // Selecting a Surface style saves it for tablets while keeping effectiveSurface = phone.
-    await fireEvent.press(screen.getByTestId('appearance-surface-flat'));
+    // Color mode and 14 palettes still work normally on phones.
+    await fireEvent.press(screen.getByTestId('appearance-mode-dark'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|light|light|flat|phone|phone',
+      'graphite|dark|dark|inset|phone|phone',
     );
 
     // Stage B rows expand inline on single-pane phone.

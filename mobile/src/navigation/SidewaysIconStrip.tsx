@@ -5,29 +5,49 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme';
 import { OUTPOST_APPS, type AppId, type ShellRouteId } from './apps';
 import type { LongPressNavItem } from './NavLabelOverlay';
+import { useNavScrub } from './useNavScrub';
 
 export interface SidewaysIconStripProps {
   readonly activeRoute: ShellRouteId;
   readonly isCompactLandscape: boolean;
   readonly onSelectApp: (appId: AppId) => void;
-  readonly onLongPressItem: (item: LongPressNavItem) => void;
+  readonly onScrubPreview: (
+    item: LongPressNavItem | null,
+    options?: { readonly scrubbing: boolean },
+  ) => void;
 }
 
 /**
  * Sideways phone presentation of Outpost's unified six-App navigator (ADR-0035):
  * - Slim icon-only strip anchored to the left edge (no bottom tab bar).
  * - Cleared past the left camera cut-out using `useSafeAreaInsets().left`.
- * - Works cleanly down to 320pt height: 6 items x 44pt + gaps + padding <= 300pt.
+ * - Supports vertical scrub-to-switch across all six Apps.
  */
 export function SidewaysIconStrip({
   activeRoute,
   isCompactLandscape,
   onSelectApp,
-  onLongPressItem,
+  onScrubPreview,
 }: SidewaysIconStripProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { colors, chromeMetrics, radii } = theme;
+
+  const {
+    setContainerNode,
+    hoveredAppId,
+    panHandlers,
+    handleContainerLayout,
+    handleItemPressIn,
+    handleItemLongPress,
+    handleItemPressOut,
+  } = useNavScrub({
+    apps: OUTPOST_APPS,
+    axis: 'vertical',
+    allowImmediateSlide: true,
+    onSelectApp,
+    onScrubPreview,
+  });
 
   const stripPaddingLeft = insets.left + 3;
   const totalWidth = chromeMetrics.sidewaysStripWidth + insets.left;
@@ -39,8 +59,11 @@ export function SidewaysIconStrip({
 
   return (
     <View
+      ref={setContainerNode}
       testID="shell-sideways-strip"
       accessibilityRole="tablist"
+      onLayout={handleContainerLayout}
+      {...panHandlers}
       style={[
         styles.strip,
         {
@@ -57,18 +80,23 @@ export function SidewaysIconStrip({
     >
       {OUTPOST_APPS.map((app) => {
         const selected = activeRoute === app.id;
+        const hovered = hoveredAppId === app.id;
+        const highlighted = hovered || (hoveredAppId === null && selected);
         const Icon = app.icon;
-        const tint = selected ? colors.accentText : colors.textSecondary;
+        const tint = highlighted ? colors.accentText : colors.textSecondary;
 
         return (
           <Pressable
             key={app.id}
             testID={`nav-strip-${app.id}`}
+            delayLongPress={240}
+            onPressIn={handleItemPressIn}
             onPress={() => onSelectApp(app.id)}
-            onLongPress={() => onLongPressItem({ label: app.label, icon: app.icon })}
+            onLongPress={() => handleItemLongPress(app)}
+            onPressOut={handleItemPressOut}
             accessibilityRole="tab"
             accessibilityLabel={app.label}
-            accessibilityHint={`Opens ${app.label}. Long press to preview label.`}
+            accessibilityHint={`Opens ${app.label}. Hold and scrub up or down to switch Apps.`}
             accessibilityState={{ selected }}
             style={({ pressed }) => [
               styles.iconButton,
@@ -76,15 +104,17 @@ export function SidewaysIconStrip({
                 minHeight: itemMinHeight,
                 maxHeight: itemMaxHeight,
                 borderRadius: radii.md,
-                backgroundColor: selected
-                  ? colors.selectionBg
-                  : pressed
-                    ? colors.bgHover
-                    : 'transparent',
+                backgroundColor: hovered
+                  ? colors.accentSoft
+                  : selected
+                    ? colors.selectionBg
+                    : pressed
+                      ? colors.bgHover
+                      : 'transparent',
               },
             ]}
           >
-            {selected ? (
+            {highlighted ? (
               <View
                 pointerEvents="none"
                 style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
@@ -93,7 +123,7 @@ export function SidewaysIconStrip({
             <Icon
               size={isCompactLandscape ? 20 : 21}
               color={tint}
-              strokeWidth={selected ? 2.15 : 1.75}
+              strokeWidth={highlighted ? 2.15 : 1.75}
             />
           </Pressable>
         );

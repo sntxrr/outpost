@@ -22,6 +22,8 @@ import { SurfaceRow } from '@/surfaces';
 import type { SyntheticMailThread } from '@/synthetic';
 import { useTheme } from '@/theme';
 
+import { getInitials } from './types';
+
 const SWIPE_SNAP_WIDTH = 86;
 const SWIPE_OPEN_THRESHOLD = 36;
 const SWIPE_COMMIT_THRESHOLD = 104;
@@ -31,6 +33,7 @@ export interface SwipeableEmailRowProps {
   readonly thread: SyntheticMailThread;
   readonly selected: boolean;
   readonly isLast: boolean;
+  readonly showAvatar?: boolean;
   readonly isSwipeOpen: boolean;
   readonly onSwipeOpenChange: (open: boolean) => void;
   readonly onSelect: (threadId: string) => void;
@@ -43,12 +46,14 @@ export interface SwipeableEmailRowProps {
  * Tactile Email list row supporting:
  * - Real horizontal touch swipes via PanResponder + Animated (right = Read/Unread, left = Archive)
  * - Direct accessible quick actions (Star, Read/Unread, Archive) for pointer, TalkBack/VoiceOver, and tests
+ * - Optional circular sender initials avatar tile
  * - Full differentiation across Inset & Cards, Inset & Flat, Flat Architectural, and single phone look
  */
 export function SwipeableEmailRow({
   thread,
   selected,
   isLast,
+  showAvatar = false,
   isSwipeOpen,
   onSwipeOpenChange,
   onSelect,
@@ -237,9 +242,14 @@ export function SwipeableEmailRow({
         </Pressable>
       </View>
 
-      {/* Foreground swipeable row */}
+      {/* Foreground swipeable row — opaque backing prevents translucent selectionBg
+          from revealing the hidden swipe trays underneath. */}
       <Animated.View
-        style={{ transform: [{ translateX }] }}
+        style={{
+          backgroundColor: colors.bgCanvas,
+          borderRadius: isCard ? radii.sheet : 0,
+          transform: [{ translateX }],
+        }}
         {...panResponder.panHandlers}
       >
         <SurfaceRow
@@ -260,7 +270,32 @@ export function SwipeableEmailRow({
             rowBackgroundOverride,
           ]}
         >
-          {/* Top metadata line: unread dot, pin, sender, message count, attachment, time */}
+          <View style={showAvatar ? styles.rowWithAvatar : undefined}>
+            {showAvatar ? (
+              <View
+                testID={`email-avatar-${thread.id}`}
+                style={[
+                  styles.avatarTile,
+                  {
+                    backgroundColor: thread.is_read ? colors.badgeBg : colors.accentSoft,
+                    borderColor: thread.is_read ? colors.borderHairline : colors.selectionBorder,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    typography.caption,
+                    styles.avatarText,
+                    { color: thread.is_read ? colors.badgeText : colors.accentText },
+                  ]}
+                >
+                  {getInitials(thread.from.name)}
+                </Text>
+              </View>
+            ) : null}
+
+            <View style={showAvatar ? styles.rowBodyColumn : undefined}>
+              {/* Top metadata line: unread dot, pin, sender, message count, attachment, time */}
           <View style={styles.topRow}>
             <View style={styles.senderCluster}>
               {!thread.is_read ? (
@@ -460,6 +495,8 @@ export function SwipeableEmailRow({
               </Pressable>
             </View>
           </View>
+            </View>
+          </View>
         </SurfaceRow>
       </Animated.View>
     </View>
@@ -469,6 +506,29 @@ export function SwipeableEmailRow({
 const styles = StyleSheet.create({
   swipeContainer: {
     position: 'relative',
+  },
+  rowWithAvatar: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  avatarTile: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+    flexShrink: 0,
+  },
+  avatarText: {
+    fontWeight: '600',
+    letterSpacing: 0.2,
+  },
+  rowBodyColumn: {
+    flex: 1,
+    minWidth: 0,
   },
   cardInsideSwipe: {
     marginHorizontal: 0,
