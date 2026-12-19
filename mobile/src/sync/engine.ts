@@ -331,7 +331,11 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     eventWorkTail = next;
   }
 
-  async function handleSseMessage(gen: number, msg: EventSourceMessage): Promise<void> {
+  async function handleSseMessage(
+    gen: number,
+    signal: AbortSignal,
+    msg: EventSourceMessage,
+  ): Promise<void> {
     if (!isCurrent(gen)) {
       return;
     }
@@ -341,19 +345,88 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       if (change) {
         const seq = BigInt(change.seq);
         const nowIso = clock.nowIso();
-        await invalidateQueriesForChanges(queryClient, [change], invalidationRegistry);
-        if (!isCurrent(gen)) {
-          return;
-        }
-        if (currentCursor === null || seq > currentCursor) {
-          await cacheStore.setSyncCursor(seq, nowIso);
+        const hasSequenceGap = currentCursor !== null && seq > currentCursor + 1n;
+
+        if (hasSequenceGap) {
+          // Multi-row server transactions (e.g. Mail triage appending `mail_message`
+          // delete/move + `mail_folder` count rows) may notify only the final seq over
+          // SSE. Catch up `/api/v1/sync/changes` before advancing past the gap so
+          // intermediate tombstones and folder/book moves are never skipped.
+          const gapCatchUp = await runDeltaCatchUp({
+            instanceUrl: baseUrl,
+            cacheStore,
+            queryClient,
+            authSession,
+            fetchImpl,
+            protocolRevision,
+            pillars,
+            pageLimit,
+            maxPages,
+            signal,
+            reachability,
+            clock,
+            invalidationRegistry,
+            onRebuildCache: rebuildCache,
+            nowIso: () => clock.nowIso(),
+          });
           if (!isCurrent(gen)) {
             return;
           }
-          currentCursor = seq;
+          if (gapCatchUp.status === 'caught_up') {
+            const caughtCursor = parseLatestSeq(gapCatchUp.cursor);
+            if (caughtCursor !== undefined) {
+              currentCursor = caughtCursor;
+            }
+            lastSyncAt = clock.nowIso();
+            emitSnapshot();
+          } else if (gapCatchUp.status === 'rebuilt') {
+            currentCursor =
+              gapCatchUp.cursor !== null ? (parseLatestSeq(gapCatchUp.cursor) ?? null) : null;
+            lastSyncAt = clock.nowIso();
+            emitSnapshot();
+          } else if (gapCatchUp.status === 'app_too_old') {
+            haltAppTooOld({
+              minMobileProtocolRevision: gapCatchUp.minMobileProtocolRevision,
+              serverVersion: gapCatchUp.serverVersion,
+            });
+            return;
+          } else if (gapCatchUp.status === 'terminal_rejected') {
+            await haltRevoked(gapCatchUp.reason);
+            return;
+          } else if (gapCatchUp.status === 'signed_out') {
+            abortActiveWork();
+            sseState = 'stopped';
+            emitSnapshot();
+            return;
+          } else if (gapCatchUp.status === 'error') {
+            // Never advance `currentCursor` over an un-replayed gap; still invalidate
+            // the received change so active screens refresh while reconnect catches up.
+            await invalidateQueriesForChanges(queryClient, [change], invalidationRegistry, {
+              cacheStore,
+            });
+            if (!isCurrent(gen)) {
+              return;
+            }
+            lastError = formatError(gapCatchUp.error);
+            emitSnapshot();
+          }
+        } else {
+          await invalidateQueriesForChanges(queryClient, [change], invalidationRegistry, {
+            cacheStore,
+          });
+          if (!isCurrent(gen)) {
+            return;
+          }
+          if (currentCursor === null || seq > currentCursor) {
+            await cacheStore.setSyncCursor(seq, nowIso);
+            if (!isCurrent(gen)) {
+              return;
+            }
+            currentCursor = seq;
+          }
+          lastSyncAt = nowIso;
+          emitSnapshot();
         }
-        lastSyncAt = nowIso;
-        emitSnapshot();
       }
     } else if (msg.event) {
       const payload = parseJsonObjectSafe(msg.data);
@@ -521,7 +594,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
         }
         lastActivityAt = clock.now();
         reachability.recordSuccess(clock.nowIso());
-        enqueueEventWork(gen, () => handleSseMessage(gen, msg));
+        enqueueEventWork(gen, () => handleSseMessage(gen, signal, msg));
       },
     });
 

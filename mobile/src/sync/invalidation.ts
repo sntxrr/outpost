@@ -1,5 +1,7 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 
+import type { CacheStore } from '../storage/cache-db';
+import { reconcileSearchIndexForSyncChanges } from '../storage/search-index';
 import type { SyncChangeItem } from './types';
 
 export type SyncPillarInvalidator = (
@@ -8,6 +10,15 @@ export type SyncPillarInvalidator = (
 ) => void | Promise<void>;
 
 export type SyncPillarInvalidationRegistry = Readonly<Record<string, SyncPillarInvalidator>>;
+
+export interface InvalidateQueriesForChangesOptions {
+  /**
+   * When provided, reconciles offline FTS5 search index rows (`mail_search_items`,
+   * `contacts_search_items`) and `recent_opened_items` against delete tombstones
+   * and folder/address-book moves in the same sync step.
+   */
+  readonly cacheStore?: CacheStore;
+}
 
 export function defaultQueryKeysForChange(change: SyncChangeItem): readonly QueryKey[] {
   const pillar = change.pillar.trim().toLowerCase();
@@ -83,8 +94,69 @@ export function createPreferencesInvalidationRegistry(
 }
 
 /**
+ * Builds a `SyncPillarInvalidationRegistry` that keeps all default `mail` and
+ * `contacts` TanStack Query invalidations intact while reconciling `cache.db`'s
+ * offline FTS5 search tables against delete tombstones and folder/book moves.
+ */
+export function createSearchIndexInvalidationRegistry(
+  cacheStore: CacheStore,
+): SyncPillarInvalidationRegistry {
+  const handleChange: SyncPillarInvalidator = async (queryClient, change) => {
+    invalidateDefaultQueriesForChange(queryClient, change);
+    await reconcileSearchIndexForSyncChanges(cacheStore, [change]);
+  };
+  return {
+    mail: handleChange,
+    contacts: handleChange,
+  };
+}
+
+/**
+ * Composes multiple pillar invalidation registries so separate features (e.g.
+ * preferences sync and offline FTS5 search index reconciliation) can subscribe
+ * cleanly without overwriting each other.
+ */
+export function composeInvalidationRegistries(
+  ...registries: readonly (SyncPillarInvalidationRegistry | undefined)[]
+): SyncPillarInvalidationRegistry {
+  const byPillar = new Map<string, SyncPillarInvalidator[]>();
+  for (const registry of registries) {
+    if (!registry) {
+      continue;
+    }
+    for (const [pillar, handler] of Object.entries(registry)) {
+      const normalized = pillar.trim().toLowerCase();
+      if (!normalized) {
+        continue;
+      }
+      const list = byPillar.get(normalized);
+      if (list) {
+        list.push(handler);
+      } else {
+        byPillar.set(normalized, [handler]);
+      }
+    }
+  }
+
+  const composed: Record<string, SyncPillarInvalidator> = {};
+  for (const [pillar, handlers] of byPillar.entries()) {
+    if (handlers.length === 1) {
+      composed[pillar] = handlers[0]!;
+    } else {
+      composed[pillar] = async (queryClient, change) => {
+        for (const handler of handlers) {
+          await handler(queryClient, change);
+        }
+      };
+    }
+  }
+  return composed;
+}
+
+/**
  * Invalidates affected TanStack Query keys for a batch of ordered delta changes
- * (from `/api/v1/sync/changes` or SSE `item.changed`).
+ * (from `/api/v1/sync/changes` or SSE `item.changed`), and reconciles `cache.db`'s
+ * offline FTS5 search index when `options.cacheStore` is supplied.
  *
  * Marks queries stale synchronously and triggers active refetches without awaiting
  * network refetch completion so slow or failing screens never block catch-up
@@ -94,6 +166,7 @@ export async function invalidateQueriesForChanges(
   queryClient: QueryClient,
   changes: readonly SyncChangeItem[],
   customRegistry?: SyncPillarInvalidationRegistry,
+  options?: InvalidateQueriesForChangesOptions,
 ): Promise<void> {
   if (changes.length === 0) {
     return;
@@ -118,6 +191,10 @@ export async function invalidateQueriesForChanges(
 
   for (const queryKey of defaultKeysToInvalidate.values()) {
     void queryClient.invalidateQueries({ queryKey });
+  }
+
+  if (options?.cacheStore) {
+    await reconcileSearchIndexForSyncChanges(options.cacheStore, changes);
   }
 
   if (customTasks.length > 0) {

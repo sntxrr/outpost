@@ -1,10 +1,25 @@
 import type { QueryKey } from '@tanstack/react-query';
 
-import type { SqliteDatabase, SqliteDatabaseDriver } from './types';
+import type {
+  SqliteDatabase,
+  SqliteDatabaseDriver,
+  SqliteQueryExecutor,
+  SqliteTransaction,
+} from './types';
 
-export const CACHE_SCHEMA_VERSION = 1;
+export const CACHE_SCHEMA_VERSION = 2;
 
-const REQUIRED_CACHE_TABLES = ['query_snapshots', 'sync_cursor', 'cache_values'] as const;
+const REQUIRED_CACHE_TABLES = [
+  'query_snapshots',
+  'sync_cursor',
+  'cache_values',
+  'mail_search_items',
+  'mail_search_fts',
+  'contacts_search_items',
+  'contacts_search_fts',
+  'recent_searches',
+  'recent_opened_items',
+] as const;
 
 const CACHE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS query_snapshots (
@@ -31,6 +46,187 @@ CREATE TABLE IF NOT EXISTS cache_values (
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mail_search_items (
+  fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL UNIQUE,
+  thread_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  folder_id TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '',
+  sender_name TEXT NOT NULL DEFAULT '',
+  sender_address TEXT NOT NULL DEFAULT '',
+  snippet TEXT NOT NULL DEFAULT '',
+  date_iso TEXT NOT NULL DEFAULT '',
+  date_ms INTEGER NOT NULL DEFAULT 0,
+  is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+  is_starred INTEGER NOT NULL DEFAULT 0 CHECK (is_starred IN (0, 1)),
+  has_attachments INTEGER NOT NULL DEFAULT 0 CHECK (has_attachments IN (0, 1)),
+  indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_search_items_account_folder
+  ON mail_search_items (account_id, folder_id);
+
+CREATE INDEX IF NOT EXISTS idx_mail_search_items_folder
+  ON mail_search_items (folder_id);
+
+CREATE INDEX IF NOT EXISTS idx_mail_search_items_thread
+  ON mail_search_items (thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_mail_search_items_retention
+  ON mail_search_items (date_ms DESC, indexed_at DESC, message_id ASC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS mail_search_fts USING fts5(
+  subject,
+  sender_name,
+  sender_address,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_mail_search_items_ai
+AFTER INSERT ON mail_search_items
+BEGIN
+  INSERT INTO mail_search_fts (rowid, subject, sender_name, sender_address)
+  VALUES (NEW.fts_rowid, NEW.subject, NEW.sender_name, NEW.sender_address);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_mail_search_items_au
+AFTER UPDATE OF subject, sender_name, sender_address ON mail_search_items
+WHEN OLD.subject IS NOT NEW.subject
+  OR OLD.sender_name IS NOT NEW.sender_name
+  OR OLD.sender_address IS NOT NEW.sender_address
+BEGIN
+  DELETE FROM mail_search_fts WHERE rowid = OLD.fts_rowid;
+  INSERT INTO mail_search_fts (rowid, subject, sender_name, sender_address)
+  VALUES (NEW.fts_rowid, NEW.subject, NEW.sender_name, NEW.sender_address);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_mail_search_items_ad
+AFTER DELETE ON mail_search_items
+BEGIN
+  DELETE FROM mail_search_fts WHERE rowid = OLD.fts_rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS contacts_search_items (
+  fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  contact_id TEXT NOT NULL UNIQUE,
+  address_book_id TEXT NOT NULL,
+  group_ids_json TEXT NOT NULL DEFAULT '[]',
+  display_name TEXT NOT NULL DEFAULT '',
+  first_name TEXT NOT NULL DEFAULT '',
+  last_name TEXT NOT NULL DEFAULT '',
+  organization TEXT NOT NULL DEFAULT '',
+  emails_json TEXT NOT NULL DEFAULT '[]',
+  emails_text TEXT NOT NULL DEFAULT '',
+  phones_json TEXT NOT NULL DEFAULT '[]',
+  phones_text TEXT NOT NULL DEFAULT '',
+  etag TEXT,
+  indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_search_items_book
+  ON contacts_search_items (address_book_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS contacts_search_fts USING fts5(
+  display_name,
+  first_name,
+  last_name,
+  organization,
+  emails,
+  phones,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_contacts_search_items_ai
+AFTER INSERT ON contacts_search_items
+BEGIN
+  INSERT INTO contacts_search_fts (
+    rowid,
+    display_name,
+    first_name,
+    last_name,
+    organization,
+    emails,
+    phones
+  )
+  VALUES (
+    NEW.fts_rowid,
+    NEW.display_name,
+    NEW.first_name,
+    NEW.last_name,
+    NEW.organization,
+    NEW.emails_text,
+    NEW.phones_text
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_contacts_search_items_au
+AFTER UPDATE OF display_name, first_name, last_name, organization, emails_text, phones_text ON contacts_search_items
+WHEN OLD.display_name IS NOT NEW.display_name
+  OR OLD.first_name IS NOT NEW.first_name
+  OR OLD.last_name IS NOT NEW.last_name
+  OR OLD.organization IS NOT NEW.organization
+  OR OLD.emails_text IS NOT NEW.emails_text
+  OR OLD.phones_text IS NOT NEW.phones_text
+BEGIN
+  DELETE FROM contacts_search_fts WHERE rowid = OLD.fts_rowid;
+  INSERT INTO contacts_search_fts (
+    rowid,
+    display_name,
+    first_name,
+    last_name,
+    organization,
+    emails,
+    phones
+  )
+  VALUES (
+    NEW.fts_rowid,
+    NEW.display_name,
+    NEW.first_name,
+    NEW.last_name,
+    NEW.organization,
+    NEW.emails_text,
+    NEW.phones_text
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_contacts_search_items_ad
+AFTER DELETE ON contacts_search_items
+BEGIN
+  DELETE FROM contacts_search_fts WHERE rowid = OLD.fts_rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS recent_searches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  normalized_query TEXT NOT NULL UNIQUE,
+  query TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'all',
+  searched_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_searches_order
+  ON recent_searches (searched_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS recent_opened_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_key TEXT NOT NULL UNIQUE,
+  pillar TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  subtitle TEXT NOT NULL DEFAULT '',
+  route TEXT,
+  metadata_json TEXT,
+  opened_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_opened_items_order
+  ON recent_opened_items (opened_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_recent_opened_items_pillar_item
+  ON recent_opened_items (pillar, item_id);
 `;
 
 export interface QuerySnapshotRecord {
@@ -77,6 +273,10 @@ export interface CacheStore {
   getValue<T = unknown>(key: string): Promise<T | null>;
   setValue<T = unknown>(key: string, value: T, updatedAt?: string): Promise<void>;
   deleteValue(key: string): Promise<void>;
+  /** Executes read/write queries serialized against cache lifecycle (`rebuild()`/`close()`). */
+  withDatabase<T>(fn: (db: SqliteQueryExecutor) => Promise<T>): Promise<T>;
+  /** Executes a transaction serialized against cache lifecycle (`rebuild()`/`close()`). */
+  withTransaction<T>(fn: (tx: SqliteTransaction) => Promise<T>): Promise<T>;
   /** Deletes and recreates ONLY the cache DB file (preserving durable DB untouched). */
   rebuild(): Promise<void>;
   close(): Promise<void>;
@@ -468,6 +668,14 @@ class SqliteCacheStore implements CacheStore {
     return this.runSerialized(async (db) => {
       await db.run('DELETE FROM cache_values WHERE key = ?', [key]);
     });
+  }
+
+  withDatabase<T>(fn: (db: SqliteQueryExecutor) => Promise<T>): Promise<T> {
+    return this.runSerialized((db) => fn(db));
+  }
+
+  withTransaction<T>(fn: (tx: SqliteTransaction) => Promise<T>): Promise<T> {
+    return this.runSerialized((db) => db.transaction(fn));
   }
 
   rebuild(): Promise<void> {
