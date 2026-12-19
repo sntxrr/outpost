@@ -1,12 +1,12 @@
 import { Inbox, Mail, Undo2, X } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { usePullToRefresh } from '@/core';
 import {
   ShellHeaderPicker,
-  useOptionalShell,
   useShellHeaderSlot,
+  useShellRouteReselect,
   type ShellHeaderPickerOption,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
@@ -42,7 +42,6 @@ export interface EmailScreenProps {
  * - Responsive 2-pane reader on tablets (>= 800pt) and single-pane drill-in on phones
  */
 export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScreenProps) {
-  const shell = useOptionalShell();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
 
@@ -54,17 +53,10 @@ export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScre
   const [openSwipeId, setOpenSwipeId] = useState<string | null>(null);
   const [undoBanner, setUndoBanner] = useState<ArchivedUndoState | null>(null);
 
-  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
-  useEffect(() => {
-    if (
-      shell &&
-      shell.reselectRoute === 'email' &&
-      shell.reselectCount !== lastReselectRef.current
-    ) {
-      lastReselectRef.current = shell.reselectCount;
-      setDetailOpen(false);
-    }
-  }, [shell]);
+  const handleReselect = useCallback(() => {
+    setDetailOpen(false);
+  }, []);
+  useShellRouteReselect('email', handleReselect);
 
   const counts = useMemo(() => getEmailFilterCounts(threads), [threads]);
 

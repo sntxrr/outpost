@@ -1,11 +1,11 @@
 import { Plus } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
   ShellHeaderPicker,
-  useOptionalShell,
   useShellHeaderSlot,
+  useShellRouteReselect,
   type ShellHeaderPickerOption,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
@@ -32,7 +32,6 @@ import {
  * keyboard-attached Markdown formatting bar proof.
  */
 export function NotesScreen() {
-  const shell = useOptionalShell();
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
@@ -46,17 +45,10 @@ export function NotesScreen() {
   const [detailOpen, setDetailOpen] = useState(false);
   const draftCounterRef = useRef(1);
 
-  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
-  useEffect(() => {
-    if (
-      shell &&
-      shell.reselectRoute === 'notes' &&
-      shell.reselectCount !== lastReselectRef.current
-    ) {
-      lastReselectRef.current = shell.reselectCount;
-      setDetailOpen(false);
-    }
-  }, [shell]);
+  const handleReselect = useCallback(() => {
+    setDetailOpen(false);
+  }, []);
+  useShellRouteReselect('notes', handleReselect);
 
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};
