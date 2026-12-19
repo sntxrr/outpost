@@ -19,6 +19,7 @@ import {
 } from 'lucide-react-native';
 import React, { useMemo, useState } from 'react';
 import {
+  Keyboard,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -38,7 +39,11 @@ import {
 } from '../../../mail';
 import {
   ComposerEngineEditor,
+  ComposerToolbar,
+  INITIAL_COMPOSER_TOOLBAR_STATE,
   type ComposerEngineHandle,
+  type ComposerToolbarState,
+  type SelectedComposerImage,
 } from '../../../mail/composer-engine';
 import { shadowTokenToStyle } from '../../../surfaces';
 import { useTheme } from '../../../theme';
@@ -180,6 +185,10 @@ export function MailComposerSheet({
     draft.cc.length > 0 || draft.bcc.length > 0,
   );
   const [quoteExpanded, setQuoteExpanded] = useState(false);
+  const [toolbarState, setToolbarState] = useState<ComposerToolbarState>(
+    INITIAL_COMPOSER_TOOLBAR_STATE,
+  );
+  const [selectedImage, setSelectedImage] = useState<SelectedComposerImage | null>(null);
 
   const isVisible = presentation === 'open';
   const isTabletSheet = layout.windowWidth >= 768 && !layout.isPhone;
@@ -848,8 +857,10 @@ export function MailComposerSheet({
               visible={isVisible && !draft.plainText}
               warmImmediately={false}
               placeholder="Write your message"
-              showToolbar={isVisible && !draft.plainText}
+              showToolbar={false}
               onHtmlChange={(html) => onBodyHtmlChange(html)}
+              onToolbarStateChange={setToolbarState}
+              onSelectedImageChange={setSelectedImage}
               onInsertPhoto={onInsertInlinePhoto}
               onAttach={onOpenAttachPicker}
               onPickSignature={onOpenSignaturePicker}
@@ -875,61 +886,66 @@ export function MailComposerSheet({
           ) : null}
         </View>
 
-        {/* Clean Swappable Signature Slot below editable body (Rich-text mode) */}
-        {!draft.plainText ? (
-          <View
-            testID="composer-signature-slot"
-            style={[
-              styles.signatureSlot,
-              {
-                borderTopColor: colors.borderHairline,
-                backgroundColor: colors.bgSubtle,
-                borderRadius: radii.sm,
-              },
-            ]}
-          >
-            <View style={styles.signatureHeader}>
-              <View style={styles.signatureTitleRow}>
-                <PenLine size={13} color={colors.textMuted} strokeWidth={1.9} />
-                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                  Signature
+        {/* Clean Swappable Signature Slot below editable body (Rich-text & Plain-text modes) */}
+        <View
+          testID="composer-signature-slot"
+          style={[
+            styles.signatureSlot,
+            {
+              borderTopColor: colors.borderHairline,
+              backgroundColor: colors.bgSubtle,
+              borderRadius: radii.sm,
+            },
+          ]}
+        >
+          <View style={styles.signatureHeader}>
+            <View style={styles.signatureTitleRow}>
+              <PenLine size={13} color={colors.textMuted} strokeWidth={1.9} />
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                Signature
+              </Text>
+            </View>
+            <View style={styles.signatureActions}>
+              <Pressable
+                testID="composer-signature-change"
+                onPress={onOpenSignaturePicker}
+                accessibilityRole="button"
+              >
+                <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+                  {draft.signatureHtml || draft.signatureId ? 'Change' : 'Insert signature'}
                 </Text>
-              </View>
-              <View style={styles.signatureActions}>
+              </Pressable>
+              {draft.signatureHtml || draft.signatureId ? (
                 <Pressable
-                  testID="composer-signature-change"
-                  onPress={onOpenSignaturePicker}
+                  testID="composer-signature-remove"
+                  onPress={onRemoveSignature}
                   accessibilityRole="button"
                 >
-                  <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                    {draft.signatureHtml ? 'Change' : 'Insert signature'}
-                  </Text>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>Remove</Text>
                 </Pressable>
-                {draft.signatureHtml ? (
-                  <Pressable
-                    testID="composer-signature-remove"
-                    onPress={onRemoveSignature}
-                    accessibilityRole="button"
-                  >
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>Remove</Text>
-                  </Pressable>
-                ) : null}
-              </View>
+              ) : null}
             </View>
-            {signaturePreviewText ? (
-              <Text
-                testID="composer-signature-preview"
-                style={[typography.caption, { color: colors.textSecondary }]}
-              >
-                {signaturePreviewText}
-              </Text>
-            ) : (
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                No signature
-              </Text>
-            )}
           </View>
-        ) : null}
+          {draft.plainText ? (
+            <Text
+              testID="composer-signature-preview"
+              style={[typography.caption, { color: colors.textSecondary }]}
+            >
+              {draft.signatureId ? 'Plain-text signature applied' : 'No signature'}
+            </Text>
+          ) : signaturePreviewText ? (
+            <Text
+              testID="composer-signature-preview"
+              style={[typography.caption, { color: colors.textSecondary }]}
+            >
+              {signaturePreviewText}
+            </Text>
+          ) : (
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              No signature
+            </Text>
+          )}
+        </View>
 
         {/* Collapsed quote_html viewable via read-only MailHtmlReader (#1083) */}
         {preparedQuoteDoc ? (
@@ -998,6 +1014,27 @@ export function MailComposerSheet({
           </View>
         ) : null}
       </ScrollView>
+
+      {/* Hoisted outside ScrollView so KeyboardStickyView genuinely sticks above the software keyboard */}
+      {isVisible && !draft.plainText ? (
+        <ComposerToolbar
+          toolbarState={toolbarState}
+          selectedImage={selectedImage}
+          onCommand={(cmd) => editorRef.current?.execCommand(cmd)}
+          onSetLink={(href) => editorRef.current?.setLink(href)}
+          onInsertPhoto={onInsertInlinePhoto}
+          onAttach={onOpenAttachPicker}
+          onPickSignature={onOpenSignaturePicker}
+          onDismissKeyboard={() => {
+            editorRef.current?.blur();
+            Keyboard.dismiss();
+          }}
+          onSelectImageWidth={(width) => editorRef.current?.setSelectedImageWidth(width)}
+          onUpdateImageAlt={(alt) => editorRef.current?.setSelectedImageAlt(alt)}
+          onRemoveImage={() => editorRef.current?.removeSelectedImage()}
+          onClearImageSelection={() => editorRef.current?.clearImageSelection()}
+        />
+      ) : null}
     </View>
   );
 

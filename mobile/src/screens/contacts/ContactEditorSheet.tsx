@@ -16,7 +16,6 @@ import {
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -27,7 +26,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { useOptionalCoreRuntime } from '@/core';
+import { AuthorizedImage, useOptionalCoreRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import type { CacheStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
@@ -410,7 +409,9 @@ export function ContactEditorSheet({
         return;
       }
 
-      const effectivePhoto = photosWritable ? photo : undefined;
+      const effectivePhoto = photosWritable
+        ? (pendingCrop ? pendingCrop.dataUri : photo)
+        : undefined;
       const draftState = { names, rows, photo: effectivePhoto };
       const invalid = validateContactDraft(baseline, draftState);
       if (invalid) {
@@ -488,6 +489,7 @@ export function ContactEditorSheet({
       names,
       onClose,
       onSaved,
+      pendingCrop,
       photo,
       photosWritable,
       rows,
@@ -539,7 +541,7 @@ export function ContactEditorSheet({
     await executeSave(freshEtag);
   }, [apiClient, baseline, cacheStore, conflictEtag, executeSave, isOffline, saving]);
 
-  const isTabletModal = layout.windowWidth >= 768;
+  const isTabletModal = !layout.isPhone && layout.windowWidth >= 768;
   const tabletSurfaceStyle: ViewStyle =
     surface === 'inset'
       ? {
@@ -814,10 +816,15 @@ export function ContactEditorSheet({
             ]}
           >
             {currentPhotoUri ? (
-              <Image
+              <AuthorizedImage
                 testID="contact-editor-photo-preview"
-                source={{ uri: currentPhotoUri }}
+                uri={currentPhotoUri}
                 style={styles.avatarImage}
+                fallback={
+                  <Text style={[typography.title, { color: colors.textSecondary }]}>
+                    {avatarInitials}
+                  </Text>
+                }
               />
             ) : (
               <Text style={[typography.title, { color: colors.textSecondary }]}>

@@ -14,6 +14,7 @@ import React, {
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { subscribeNativeHardwareKeyShortcuts } from '../../modules/outpost-keyboard-shortcuts/src';
 import { useOfflineIndicatorSlot } from '../core';
 import { useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
@@ -126,7 +127,12 @@ export function useTabletSearchShortcut({
       globalTarget.addEventListener('keydown', domListener);
     }
 
+    const unsubscribeNative = subscribeNativeHardwareKeyShortcuts((payload) => {
+      dispatchHardwareKeyShortcut(payload);
+    });
+
     return () => {
+      unsubscribeNative();
       hardwareKeyListeners.delete(handleShortcut);
       if (typeof globalTarget.removeEventListener === 'function') {
         globalTarget.removeEventListener('keydown', domListener);

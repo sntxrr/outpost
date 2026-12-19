@@ -146,6 +146,8 @@ export interface DurableMailStagingStore {
     },
   ): Promise<StagedMailAttachmentRecord | null>;
   markAttachmentFailed(id: string): Promise<StagedMailAttachmentRecord | null>;
+  deleteStagedAttachment(id: string): Promise<boolean>;
+  deleteUploadedLocalBytesForDraft(draftLocalKey: string): Promise<void>;
   bindStagedAttachmentsToServerDraft(
     draftLocalKey: string,
     serverDraftId: string,
@@ -578,6 +580,30 @@ export function createDurableMailStagingStore(
     });
   }
 
+  async function deleteStagedAttachment(id: string): Promise<boolean> {
+    const existing = await getStagedAttachment(id);
+    if (!existing) {
+      return false;
+    }
+    const deleted = await durableStore.db.transaction(async (tx) => {
+      const res = await tx.run(`DELETE FROM mail_staged_attachments WHERE id = ?`, [id]);
+      return res.changes > 0;
+    });
+    if (deleted) {
+      await binaryFiles.deleteFile(existing.absolutePath).catch(() => undefined);
+    }
+    return deleted;
+  }
+
+  async function deleteUploadedLocalBytesForDraft(draftLocalKey: string): Promise<void> {
+    const rows = await listStagedAttachmentsForDraft(draftLocalKey);
+    for (const row of rows) {
+      if (row.status === 'uploaded') {
+        await binaryFiles.deleteFile(row.absolutePath).catch(() => undefined);
+      }
+    }
+  }
+
   async function bindStagedAttachmentsToServerDraft(
     draftLocalKey: string,
     serverDraftId: string,
@@ -756,6 +782,8 @@ export function createDurableMailStagingStore(
     markAttachmentUploading,
     markAttachmentUploaded,
     markAttachmentFailed,
+    deleteStagedAttachment,
+    deleteUploadedLocalBytesForDraft,
     bindStagedAttachmentsToServerDraft,
     cleanupDraftStaging,
     getDraftLink,

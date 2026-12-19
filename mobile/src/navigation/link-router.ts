@@ -626,6 +626,8 @@ let overlayStack: readonly OverlayDetailEntry[] = [];
 let nextOverlaySeq = 1;
 const stackListeners = new Set<() => void>();
 const openInAppListeners = new Set<(target: WorkspaceLinkTarget) => void>();
+const openInAppListenersByApp = new Map<AppId, Set<(target: WorkspaceLinkTarget) => void>>();
+const pendingOpenInAppByApp = new Map<AppId, WorkspaceLinkTarget>();
 const detailRenderers = new Map<BuiltLinkTargetKind, OverlayDetailRenderer>();
 const rendererListeners = new Set<() => void>();
 let rendererRegistryVersion = 0;
@@ -781,8 +783,21 @@ export function subscribeOverlayOpenInApp(
   };
 }
 
-/** Emits an `"Open in <App>"` event so the destination App focuses `target`. */
+/** Emits an `"Open in <App>"` event so the destination App focuses `target`.
+ * If no screen for `target.appId` has mounted yet (lazy tab), the promotion is
+ * buffered until `useOpenInAppTarget(target.appId, ...)` mounts and consumes it. */
 export function emitOverlayOpenInApp(target: WorkspaceLinkTarget): void {
+  const appListeners = openInAppListenersByApp.get(target.appId);
+  if (appListeners && appListeners.size > 0) {
+    pendingOpenInAppByApp.delete(target.appId);
+    for (const listener of [...appListeners]) {
+      if (appListeners.has(listener)) {
+        listener(target);
+      }
+    }
+  } else {
+    pendingOpenInAppByApp.set(target.appId, target);
+  }
   for (const listener of [...openInAppListeners]) {
     if (openInAppListeners.has(listener)) {
       listener(target);
@@ -790,11 +805,18 @@ export function emitOverlayOpenInApp(target: WorkspaceLinkTarget): void {
   }
 }
 
+/** Clears buffered `"Open in <App>"` target promotions (called on sign-out / terminal wipe). */
+export function clearPendingOpenInAppTargets(): void {
+  pendingOpenInAppByApp.clear();
+}
+
 /** Resets overlay stack, open-in-app listeners, and registered renderers (used on sign-out / tests). */
 export function resetLinkRouter(): void {
   overlayStack = [];
   detailRenderers.clear();
   openInAppListeners.clear();
+  openInAppListenersByApp.clear();
+  pendingOpenInAppByApp.clear();
   notifyStackListeners();
   notifyRendererListeners();
 }
@@ -839,10 +861,31 @@ export function useOpenInAppTarget(
   }, [onOpenTarget]);
 
   useEffect(() => {
-    return subscribeOverlayOpenInApp((target) => {
+    const listener = (target: WorkspaceLinkTarget) => {
       if (target.appId === appId) {
         callbackRef.current(target);
       }
-    });
+    };
+    let set = openInAppListenersByApp.get(appId);
+    if (!set) {
+      set = new Set();
+      openInAppListenersByApp.set(appId, set);
+    }
+    set.add(listener);
+
+    // Immediately consume any buffered "Open in <App>" promotion that arrived
+    // before this lazy tab mounted.
+    const pending = pendingOpenInAppByApp.get(appId);
+    if (pending) {
+      pendingOpenInAppByApp.delete(appId);
+      callbackRef.current(pending);
+    }
+
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        openInAppListenersByApp.delete(appId);
+      }
+    };
   }, [appId]);
 }

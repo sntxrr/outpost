@@ -512,14 +512,24 @@ export function UnifiedSearchScreen({
         settledQuery,
         scope === 'email' ? mailFilters : EMPTY_MAIL_FILTERS,
       );
+      const hasOfflineMailQueryOrFilter =
+        mailParsed.textQuery.length > 0 ||
+        mailParsed.unreadOnly ||
+        mailParsed.starredOnly ||
+        mailParsed.hasAttachmentsOnly ||
+        Boolean(mailParsed.fromFilter);
       const mailPromise =
-        (scope === 'all' || scope === 'email') && mailParsed.textQuery.length > 0
-          ? searchMailOffline(cacheStore, mailParsed.textQuery, {
-              limit: scope === 'all' ? ALL_SCOPE_PREVIEW_LIMIT : FULL_SCOPE_PAGE_LIMIT,
-              unreadOnly: mailParsed.unreadOnly,
-              starredOnly: mailParsed.starredOnly,
-              hasAttachmentsOnly: mailParsed.hasAttachmentsOnly,
-            }).then((hits) => {
+        (scope === 'all' || scope === 'email') && hasOfflineMailQueryOrFilter
+          ? searchMailOffline(
+              cacheStore,
+              mailParsed.textQuery || mailParsed.fromFilter || '',
+              {
+                limit: scope === 'all' ? ALL_SCOPE_PREVIEW_LIMIT : FULL_SCOPE_PAGE_LIMIT,
+                unreadOnly: mailParsed.unreadOnly,
+                starredOnly: mailParsed.starredOnly,
+                hasAttachmentsOnly: mailParsed.hasAttachmentsOnly,
+              },
+            ).then((hits) => {
               if (!mailParsed.fromFilter) {
                 return hits;
               }
@@ -1568,6 +1578,7 @@ export function UnifiedSearchScreen({
         apiClient={apiClient}
         cacheStore={cacheStore}
         isOffline={isOffline}
+        overlayMode
         onShowAllInMail={handleShowAllInMailFromContact}
         onOpenMailMessage={(hit) =>
           handleOpenEmailResult(normalizeOnlineMailHit(hit))

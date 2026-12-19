@@ -21,6 +21,8 @@ export interface AlphabetRailProps {
   readonly activeLetter?: string | null;
   /** Invoked whenever the user taps or scrubs onto a populated letter bucket. */
   readonly onSelectLetter: (letter: string, section: ContactIndexSection) => void;
+  /** Optional callback to jump back to the top of the directory (`↑`). */
+  readonly onJumpToTop?: () => void;
   /** Disables interaction (e.g. while empty or loading). */
   readonly disabled?: boolean;
   readonly testID?: string;
@@ -135,6 +137,7 @@ export function AlphabetRail({
   sections,
   activeLetter = null,
   onSelectLetter,
+  onJumpToTop,
   disabled = false,
   testID = 'alphabet-rail',
 }: AlphabetRailProps) {
@@ -230,6 +233,25 @@ export function AlphabetRail({
         style={styles.rail}
         {...controller.panResponder.panHandlers}
       >
+        {onJumpToTop ? (
+          <Pressable
+            testID={`${testID}-top`}
+            disabled={disabled}
+            onPress={() => {
+              if (disabled) return;
+              void Haptics.selectionAsync().catch(() => undefined);
+              onJumpToTop();
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Jump to top"
+            hitSlop={{ left: 6, right: 6, top: 2, bottom: 1 }}
+            style={styles.letterSlot}
+          >
+            <Text style={[styles.letterText, { color: colors.accentText, fontWeight: '700' }]}>
+              ↑
+            </Text>
+          </Pressable>
+        ) : null}
         {ALPHABET_LETTERS.map((letter) => {
           const section = sectionsByLetter.get(letter);
           const isPopulated = Boolean(section);

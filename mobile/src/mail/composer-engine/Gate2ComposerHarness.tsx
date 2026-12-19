@@ -1,4 +1,4 @@
-import { File as ExpoFile, Paths } from 'expo-file-system';
+import { resolveScopedCacheTargetFile, safeDeleteExpoFile } from '../../storage/scoped-cache-file';
 import * as ImagePicker from 'expo-image-picker';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -164,10 +164,11 @@ export function Gate2ComposerHarness({
     let naturalWidth = 640;
     let naturalHeight = 400;
 
+    let tempFile: ReturnType<typeof resolveScopedCacheTargetFile> | null = null;
     try {
       const base64Body = GATE2_SAMPLE_PNG_DATA_URL.split(',')[1] ?? '';
       const pngBytes = decodeBase64ToBytes(base64Body);
-      const tempFile = new ExpoFile(Paths.cache, 'gate2-inline-sample.png');
+      tempFile = resolveScopedCacheTargetFile(null, 'gate2', 'gate2-inline-sample.png');
       tempFile.create({ overwrite: true });
       await tempFile.write(pngBytes);
 
@@ -192,6 +193,8 @@ export function Gate2ComposerHarness({
     } catch (error) {
       nativeManipulatorOk = false;
       manipulatorError = error instanceof Error ? error.message : String(error);
+    } finally {
+      safeDeleteExpoFile(tempFile);
     }
 
     // 2) Reload web draft with existing canonical image, insert staged image, select & resize via NodeSelection

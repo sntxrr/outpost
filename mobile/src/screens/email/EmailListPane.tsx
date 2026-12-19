@@ -64,6 +64,7 @@ import {
   type MailSelection,
   type MailTriageActionKind,
   type MailViewResource,
+  type MailWeekStart,
   type ResolvedSwipeAction,
   type SenderPhoto,
   type WaitingToSendItemSummary,
@@ -97,6 +98,8 @@ export interface EmailListPaneProps {
   readonly statusBanner?: string | null;
   readonly refreshControl?: React.ReactElement;
   readonly now?: Date;
+  readonly weekStart?: MailWeekStart;
+  readonly timeZone?: string;
   readonly onLoadMore?: () => void;
   readonly onSelectItem: (item: EmailListItem) => void;
   readonly onToggleCheck: (item: EmailListItem) => void;
@@ -104,6 +107,9 @@ export interface EmailListPaneProps {
   readonly onClearSelection: () => void;
   readonly onSelectAll: () => void;
   readonly onOpenDraft?: (draftId: string, accountId: string) => void;
+  readonly onOpenFollowUp?: (item: MailFollowUpResource) => void;
+  readonly onOpenScheduled?: (item: MailOutboxResource) => void;
+  readonly onOpenOutbox?: (item: MailOutboxResource) => void;
   readonly onExecuteSwipeAction: (item: EmailListItem, action: ResolvedSwipeAction) => void;
   readonly onBulkAction: (actionKind: MailTriageActionKind, extra?: {
     readonly destinationFolderId?: string;
@@ -170,6 +176,8 @@ export function EmailListPane({
   statusBanner,
   refreshControl,
   now,
+  weekStart,
+  timeZone,
   onLoadMore,
   onSelectItem,
   onToggleCheck,
@@ -177,6 +185,9 @@ export function EmailListPane({
   onClearSelection,
   onSelectAll,
   onOpenDraft,
+  onOpenFollowUp,
+  onOpenScheduled,
+  onOpenOutbox,
   onExecuteSwipeAction,
   onBulkAction,
   onApplyViewOverride,
@@ -269,9 +280,11 @@ export function EmailListPane({
             pinnedFirst,
             now,
             collapsedKeys: collapsedSections,
+            weekStart,
+            timeZone,
           })
         : [],
-    [collapsedSections, groupChronologically, items, now, pinnedFirst],
+    [collapsedSections, groupChronologically, items, now, pinnedFirst, timeZone, weekStart],
   );
 
   const selectedItems = useMemo(
@@ -610,8 +623,20 @@ export function EmailListPane({
     </View>
   );
 
-  // Move destination folders scoped to the target account(s)
+  // Move destination folders scoped to the target account(s).
+  // Moving messages across different Mail accounts in one batch is unsupported by IMAP/SMTP.
+  const isMultiAccountBulkMove = useMemo(() => {
+    if (moveModalTarget?.kind !== 'bulk') {
+      return false;
+    }
+    const accountIds = new Set(selectedItems.map((i) => i.accountId).filter(Boolean));
+    return accountIds.size > 1;
+  }, [moveModalTarget, selectedItems]);
+
   const moveCandidateFolders = useMemo(() => {
+    if (isMultiAccountBulkMove) {
+      return [];
+    }
     const targetAccountId =
       moveModalTarget?.kind === 'single'
         ? moveModalTarget.item.accountId
@@ -619,7 +644,7 @@ export function EmailListPane({
     return folders.filter(
       (f) => f.selectable && (!targetAccountId || f.account_id === targetAccountId),
     );
-  }, [folders, moveModalTarget, selectedItems]);
+  }, [folders, isMultiAccountBulkMove, moveModalTarget, selectedItems]);
 
   const typedRefreshControl = refreshControl as
     | React.ReactElement<RefreshControlProps>
@@ -785,14 +810,16 @@ export function EmailListPane({
             'Messages queued on your Outpost server appear here.',
           )}
           renderItem={({ item }: ListRenderItemInfo<MailOutboxResource>) => (
-            <View
+            <Pressable
               testID={`email-outbox-row-${item.id}`}
-              style={[
+              onPress={() => onOpenOutbox?.(item)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
                 styles.specialRow,
                 {
                   borderBottomColor: colors.borderHairline,
                   paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-                  backgroundColor: colors.bgCanvas,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 },
               ]}
             >
@@ -814,7 +841,7 @@ export function EmailListPane({
               >
                 {item.last_error || item.snippet || `Deliver at ${formatEmailTimestamp(item.deliver_at, now)}`}
               </Text>
-            </View>
+            </Pressable>
           )}
         />
       );
@@ -872,14 +899,16 @@ export function EmailListPane({
             </View>
           )}
           renderItem={({ item }) => (
-            <View
+            <Pressable
               testID={`email-followup-row-${item.id}`}
-              style={[
+              onPress={() => onOpenFollowUp?.(item)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
                 styles.specialRow,
                 {
                   borderBottomColor: colors.borderHairline,
                   paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-                  backgroundColor: colors.bgCanvas,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 },
               ]}
             >
@@ -929,7 +958,7 @@ export function EmailListPane({
                   </Pressable>
                 ) : null}
               </View>
-            </View>
+            </Pressable>
           )}
         />
       );
@@ -949,14 +978,16 @@ export function EmailListPane({
             'Messages scheduled to send later will appear here.',
           )}
           renderItem={({ item }: ListRenderItemInfo<MailOutboxResource>) => (
-            <View
+            <Pressable
               testID={`email-scheduled-row-${item.id}`}
-              style={[
+              onPress={() => onOpenScheduled?.(item)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
                 styles.specialRow,
                 {
                   borderBottomColor: colors.borderHairline,
                   paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-                  backgroundColor: colors.bgCanvas,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 },
               ]}
             >
@@ -975,21 +1006,29 @@ export function EmailListPane({
               <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
                 {item.snippet || (item.recipients ?? []).join(', ')}
               </Text>
-            </View>
+            </Pressable>
           )}
         />
       );
     }
 
-    // 5. Drafts view (non-chronological FlatList)
+    // 5. Drafts view (non-chronological FlatList; scoped to account when viewing a single-account Drafts folder)
     if (
       (selection.kind === 'unified' && selection.id === 'drafts') ||
       (selection.kind === 'folder' && folderRole === 'drafts')
     ) {
+      const targetDraftFolder =
+        selection.kind === 'folder'
+          ? folders.find((f) => f.id === selection.id) ?? null
+          : null;
+      const scopedDrafts = targetDraftFolder
+        ? draftsViewItems.filter((item) => item.account_id === targetDraftFolder.account_id)
+        : draftsViewItems;
+
       return (
         <FlatList
           testID="email-drafts-list"
-          data={draftsViewItems}
+          data={scopedDrafts}
           keyExtractor={(item) => `${item.kind}:${item.id}`}
           refreshControl={typedRefreshControl}
           ListHeaderComponent={listHeaderBanners}
@@ -1255,6 +1294,14 @@ export function EmailListPane({
             <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
               Move to folder
             </Text>
+            {isMultiAccountBulkMove ? (
+              <Text
+                testID="email-move-multi-account-notice"
+                style={[typography.secondary, { color: colors.textSecondary, padding: spacing.md }]}
+              >
+                Select messages from a single account to move them to a folder.
+              </Text>
+            ) : null}
             {moveCandidateFolders.map((folder) => (
               <Pressable
                 key={folder.id}

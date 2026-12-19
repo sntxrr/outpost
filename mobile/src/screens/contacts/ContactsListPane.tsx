@@ -406,7 +406,7 @@ export function ContactsListPane({
         </Text>
 
         <View style={styles.toolbarActions}>
-          {isJumped ? (
+          {isJumped || Boolean(activeLetter) ? (
             <Pressable
               testID="contacts-jump-top-button"
               onPress={onJumpToTop}
@@ -540,6 +540,7 @@ export function ContactsListPane({
             sections={sections}
             activeLetter={activeLetter}
             onSelectLetter={onJumpToLetter}
+            onJumpToTop={onJumpToTop}
           />
         ) : null}
       </View>

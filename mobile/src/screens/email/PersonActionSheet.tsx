@@ -219,7 +219,7 @@ export function PersonActionSheet({
 
   const displayName = person.name?.trim() || person.address;
   const initials = senderInitials(person);
-  const avatarBg = senderAvatarHue(person.address || displayName);
+  const avatarBg = `hsl(${senderAvatarHue(person.address || displayName)}, 62%, 42%)`;
   const onlineActionsDisabled = isOffline || busyAction !== null;
 
   return (

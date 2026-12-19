@@ -427,7 +427,7 @@ export function InviteCard({
           return;
         }
         if (!queueEngine) {
-          setErrorMessage('Offline queue unavailable.');
+          setErrorMessage('Pending Changes unavailable.');
           return;
         }
         setBusyAction(`rsvp:${status}`);
@@ -553,6 +553,7 @@ export function InviteCard({
           ...(!counterAllDay ? { timezone: counterTimezone } : {}),
           ...(effectiveCalendarId ? { calendar_id: effectiveCalendarId } : {}),
           ...(counterComment.trim() ? { comment: counterComment.trim() } : {}),
+          ...(invitation.recurrence_id ? { recurrence_id: invitation.recurrence_id } : {}),
         },
       });
       if (!res.response.ok) {
@@ -582,6 +583,7 @@ export function InviteCard({
     counterStartTime,
     counterTimezone,
     effectiveCalendarId,
+    invitation.recurrence_id,
     isOffline,
     messageId,
   ]);
@@ -864,7 +866,7 @@ export function InviteCard({
             capability={MOBILE_CAPABILITIES.MAIL_INVITATION_IDEMPOTENCY}
             capabilities={capabilities}
             featureLabel="Offline invitation replies"
-            description="Connect to the server to reply, or upgrade your Outpost server to queue single-event replies offline."
+            description="Connect to your Instance to reply, or upgrade your Outpost server to queue single-event replies offline."
             variant="inline"
           />
         ) : (

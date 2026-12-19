@@ -1,6 +1,7 @@
 import { PanelLeft, PanelLeftClose, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState, type ComponentRef } from 'react';
 import {
+  BackHandler,
   PanResponder,
   Pressable,
   StyleSheet,
@@ -39,7 +40,10 @@ const SWIPE_COMMIT_VELOCITY = 0.45;
  * - `< 768pt` (phones) and `768–1023pt` (medium tablets): `'overlay'`
  * - `>= 1024pt` (wide tablets): `'persistent'` (collapsible persistent sidebar)
  */
-export function resolveAppDrawerMode(windowWidth: number): AppDrawerMode {
+export function resolveAppDrawerMode(windowWidth: number, isPhone = false): AppDrawerMode {
+  if (isPhone) {
+    return 'overlay';
+  }
   return windowWidth >= APP_DRAWER_PERSISTENT_MIN_WIDTH ? 'persistent' : 'overlay';
 }
 
@@ -305,7 +309,7 @@ export function AppDrawer({
   const { theme } = useTheme();
   const { colors, shadows, spacing, radii, typography } = theme;
 
-  const mode = resolveAppDrawerMode(layout.windowWidth);
+  const mode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const [uncontrolledByMode, setUncontrolledByMode] = useState<
     Partial<Record<AppDrawerMode, boolean>>
   >({});
@@ -337,6 +341,20 @@ export function AppDrawer({
   useEffect(() => {
     gestureController.setOptions({ isOpen, enableEdgeSwipe, setOpen });
   }, [gestureController, isOpen, enableEdgeSwipe, setOpen]);
+
+  // Android hardware Back closes an open overlay drawer cleanly.
+  useEffect(() => {
+    if (mode !== 'overlay' || !isOpen) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setOpen(false);
+      return true;
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [isOpen, mode, setOpen]);
 
   const setContainerNode = useCallback(
     (node: ComponentRef<typeof View> | null) => {

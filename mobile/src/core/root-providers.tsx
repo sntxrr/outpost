@@ -53,12 +53,19 @@ import {
   type UserPhotoCacheStore,
   type WipeInProgressMarkerStore,
 } from '../auth';
+import { resetComposerBus } from '../navigation/composer-bus';
+import {
+  clearPendingOpenInAppTargets,
+  closeAllOverlayDetails,
+} from '../navigation/link-router';
+import { clearAuthorizedImageCache } from './AuthorizedImage';
 import { createOfflineIndicatorRenderer } from '../navigation/offline-indicator';
 import { resetSettingsSectionRequest } from '../navigation/settings-section-bus';
 import {
   isDevDiagnosticsEnabled,
   registerDevDiagnosticsTestAction,
 } from '../screens/dev-diagnostics/dev-diagnostics';
+import { resetSessionDismissedUnsubscribes } from '../screens/email/MessageReaderCard';
 import { resetMailPreferences } from '../screens/email/mail-preferences';
 import {
   createLiveAppearanceSyncController,
@@ -993,6 +1000,11 @@ export function RootProviders({
             setLiveCredsTemporarilyUnavailable(false);
             resetMailPreferences();
             resetSettingsSectionRequest();
+            closeAllOverlayDetails();
+            clearPendingOpenInAppTargets();
+            clearAuthorizedImageCache();
+            resetComposerBus();
+            resetSessionDismissedUnsubscribes();
             reachabilityTracker?.reset();
           },
         });
@@ -1718,7 +1730,17 @@ export function RootProviders({
         return;
       }
 
-      persistenceHandle = attachQueryCachePersistence(queryClient, storage.cache);
+      persistenceHandle = attachQueryCachePersistence(queryClient, storage.cache, {
+        // ADR-0034: Never persist mail message HTML (especially load_remote=true with
+        // 24-hour signed proxy URLs) in cache.db query_snapshots; offline HTML storage
+        // is strictly managed by createMailHtmlOfflineCache (load_remote=false only).
+        shouldPersistQuery: (query) =>
+          !(
+            Array.isArray(query.queryKey) &&
+            query.queryKey[0] === 'mail' &&
+            query.queryKey[1] === 'message-html'
+          ),
+      });
       livePersistenceRef.current = persistenceHandle;
 
       const cfg = liveRuntimeConfigRef.current;

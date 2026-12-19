@@ -954,4 +954,112 @@ describe('Wave 1 Mail Pending Changes replay rules (ADR-0036 / #1088)', () => {
       '<p><img src="/api/v1/mail/drafts/drf_1/attachments/att_1"><img src="/api/v1/mail/drafts/drf_1/attachments/att_2"></p>',
     );
   });
+
+  it('retries PUT on DRAFT_SEND after a 503 failure without skipping PUT or re-uploading staged attachments (Spec #8)', async () => {
+    const registry = createPendingChangesRegistry();
+    registerMailReplayRules(registry, {
+      durableStore,
+      stagingStore,
+      getCapabilities: () => [MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY],
+    });
+
+    const localDraftId = 'local_drf_retry_put_503';
+    const stagedInline = await stagingStore.stageAttachment({
+      id: 'stg_retry_img',
+      draftLocalKey: localDraftId,
+      filename: 'photo.jpg',
+      contentType: 'image/jpeg',
+      bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
+      isInline: true,
+    });
+    const stagedDoc = await stagingStore.stageAttachment({
+      id: 'stg_retry_pdf',
+      draftLocalKey: localDraftId,
+      filename: 'notes.pdf',
+      contentType: 'application/pdf',
+      bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+      isInline: false,
+    });
+
+    const uploadCalls: string[] = [];
+    const putBodies: unknown[] = [];
+    let putAttempts = 0;
+    let sendCalls = 0;
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: 'https://mail.example.test',
+      durableStore,
+      registry,
+      authSession: createFakeAuthSession(),
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'POST' && url.endsWith('/api/v1/mail/drafts')) {
+          return jsonResponse({ id: 'drf_503', etag: '"drf-v1"' }, 201, { ETag: '"drf-v1"' });
+        }
+        if (method === 'POST' && url.includes('/api/v1/mail/drafts/drf_503/attachments')) {
+          uploadCalls.push(url);
+          const idx = uploadCalls.length;
+          return jsonResponse(
+            {
+              id: `att_${idx}`,
+              content_url: `/api/v1/mail/drafts/drf_503/attachments/att_${idx}`,
+            },
+            201,
+          );
+        }
+        if (method === 'PUT' && url.endsWith('/api/v1/mail/drafts/drf_503')) {
+          putAttempts += 1;
+          putBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          if (putAttempts === 1) {
+            return jsonResponse({ code: 'unavailable', detail: 'Temporary outage' }, 503);
+          }
+          return jsonResponse({ id: 'drf_503', etag: '"drf-v2"' }, 200, { ETag: '"drf-v2"' });
+        }
+        if (method === 'POST' && url.endsWith('/api/v1/mail/drafts/drf_503/send')) {
+          sendCalls += 1;
+          return jsonResponse({ id: 'obx_503', status: 'queued' }, 200);
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`);
+      },
+    });
+
+    await engine.start();
+    await enqueueOfflineDraftChain(engine, stagingStore, {
+      localDraftId,
+      draft: {
+        account_id: 'acc_1',
+        to: [{ address: 'bob@example.test' }],
+        subject: 'Retry PUT check',
+        body_html: `<p><img src="${stagedInline.placeholderId}"></p>`,
+      },
+      send: true,
+    });
+
+    // Attempt 1: create succeeds, both attachments upload, PUT fails with 503.
+    const afterFirstFlush = await engine.flush();
+    expect(uploadCalls).toHaveLength(2);
+    expect(putAttempts).toBe(1);
+    expect(sendCalls).toBe(0);
+    expect(afterFirstFlush.counts.total).toBe(1);
+    // Staged bytes must remain intact until PUT succeeds.
+    expect(await stagingStore.readStagedAttachmentBytes(stagedInline.id)).not.toBeNull();
+    expect(await stagingStore.readStagedAttachmentBytes(stagedDoc.id)).not.toBeNull();
+
+    // Attempt 2: MUST NOT re-upload, MUST retry PUT with rewritten URLs & attachments,
+    // delete staged bytes after PUT succeeds, and only then call POST /send.
+    const afterSecondFlush = await engine.flush({ ignoreBackoff: true });
+    await engine.stop();
+
+    expect(afterSecondFlush.counts.total).toBe(0);
+    expect(uploadCalls).toHaveLength(2);
+    expect(putAttempts).toBe(2);
+    expect(sendCalls).toBe(1);
+
+    const lastPut = putBodies[1] as { body_html: string; attachments: { id: string }[] };
+    expect(lastPut.body_html).not.toContain('outpost-staged://');
+    expect(lastPut.body_html).toContain('/api/v1/mail/drafts/drf_503/attachments/att_1');
+    expect(lastPut.attachments).toEqual([{ id: 'att_2' }]);
+    expect(await stagingStore.listStagedAttachmentsForDraft(localDraftId)).toEqual([]);
+  });
 });

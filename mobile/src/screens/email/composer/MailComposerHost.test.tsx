@@ -643,4 +643,116 @@ describe('MailComposerHost (Wave 1 #1093)', () => {
     });
     expect(screen.getByText(/huge\.zip/i)).toBeTruthy();
   });
+
+  it('honors mail_startup_account_id (Spec #20), allows attaching to a blank draft (Spec #17), shows Signature slot in plain-text mode (Spec #3), and saves instead of deleting on Minimize X (Spec #34)', async () => {
+    const deleteSpy = jest.fn(async () => ({ data: null }));
+    const fakeApiClient = {
+      POST: jest.fn(async () => ({
+        data: {
+          id: 'drf_blank_1',
+          etag: '"etag-1"',
+          account_id: PERSONAL_ACCOUNT.id,
+          identity_id: PERSONAL_IDENTITY.id,
+          to: [],
+          cc: [],
+          bcc: [],
+          subject: '',
+          body_html: '<p></p>',
+          body_text: '',
+          plain_text: false,
+          quote_html: '',
+          attachments: [],
+        },
+      })),
+      PUT: jest.fn(async () => ({ data: { id: 'drf_blank_1', etag: '"etag-2"' } })),
+      DELETE: deleteSpy,
+    } as unknown as OutpostApiClient;
+
+    const stageAttachment = jest.fn(async () => ({
+      id: 'stg_blank_1',
+      draftLocalKey: 'local_1',
+      pendingChangeId: null,
+      placeholderId: null,
+      localRelPath: 'mail-attachments/local_1/stg_blank_1.pdf',
+      absolutePath: '/tmp/stg_blank_1.pdf',
+      filename: 'spec.pdf',
+      contentType: 'application/pdf',
+      byteSize: 4,
+      isInline: false,
+      width: null,
+      height: null,
+      serverDraftId: null,
+      serverAttachmentId: null,
+      serverContentUrl: null,
+      status: 'staged' as const,
+      createdAt: '2026-12-19T00:00:00.000Z',
+      updatedAt: '2026-12-19T00:00:00.000Z',
+    }));
+    const deleteStagedAttachment = jest.fn(async () => true);
+
+    const pickers = {
+      pickPhotoFromCamera: jest.fn(async () => null),
+      pickPhotoFromLibrary: jest.fn(async () => null),
+      pickDocument: jest.fn(async () => ({
+        uri: 'file:///tmp/spec.pdf',
+        filename: 'spec.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 4,
+      })),
+      readFileBytes: jest.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46])),
+    };
+
+    await renderHost({
+      width: 390,
+      height: 844,
+      hostProps: {
+        apiClient: fakeApiClient,
+        initialBootstrap: {
+          ...BOOTSTRAP,
+          preferences: {
+            ...BOOTSTRAP.preferences,
+            mail_startup_account_id: PERSONAL_ACCOUNT.id,
+          },
+        },
+        stagingStore: {
+          stageAttachment,
+          deleteStagedAttachment,
+          cleanupDraftStaging: jest.fn(async () => undefined),
+        } as unknown as MailComposerHostProps['stagingStore'],
+        attachmentPickers: pickers,
+      },
+    });
+
+    await act(async () => {
+      openComposer({ mode: 'new', source: 'email' });
+    });
+
+    // Startup account preference selects Personal identity on new compose (Spec #20).
+    expect(screen.getByText(/maya@home\.example/i)).toBeTruthy();
+
+    // Attach on a completely blank draft succeeds without error (Spec #17).
+    await fireEvent.press(screen.getByTestId('composer-attach-button'));
+    await fireEvent.press(screen.getByTestId('composer-attach-document'));
+
+    await waitFor(() => {
+      expect(stageAttachment).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('composer-attachment-stg_blank_1')).toBeTruthy();
+    });
+
+    // Removing the staged attachment cleans up durable staging bytes (Spec #34).
+    await fireEvent.press(screen.getByTestId('composer-attachment-remove-stg_blank_1'));
+    expect(deleteStagedAttachment).toHaveBeenCalledWith('stg_blank_1');
+
+    // Personal account defaults to plain-text mode -> Signature slot remains accessible (Spec #3).
+    expect(screen.getByTestId('composer-plain-body-input')).toBeTruthy();
+    expect(screen.getByTestId('composer-signature-slot')).toBeTruthy();
+    expect(screen.getByTestId('composer-signature-change')).toBeTruthy();
+
+    // Minimize, then press X on minimize bar -> closes cleanly WITHOUT deleting the draft (Spec #34).
+    await fireEvent.press(screen.getByTestId('composer-minimize-button'));
+    expect(screen.getByTestId('composer-minimize-bar')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('composer-minimize-bar-close'));
+    expect(screen.queryByTestId('composer-minimize-bar')).toBeNull();
+    expect(deleteSpy).not.toHaveBeenCalled();
+  });
 });

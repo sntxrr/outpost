@@ -37,6 +37,7 @@ import {
   fetchDraftById,
   fetchRecipientSuggestions,
   fetchReplySeed,
+  promoteMessageToDraft,
   queueOfflineDraftOrSend,
   saveDraftOnline,
   sendDraftOnline,
@@ -57,7 +58,10 @@ import {
   type FollowUpSuggestion,
 } from './follow-up-detector';
 import { htmlToPlainText, plainTextToHtml } from './html-text';
-import { createDefaultCalendarInvite } from './InviteStrip';
+import {
+  createDefaultCalendarInvite,
+  validateDraftCalendarInvite,
+} from './InviteStrip';
 import { MailComposerSheet } from './MailComposerSheet';
 import {
   evaluateSendChecks,
@@ -80,6 +84,7 @@ import type {
   ComposerDraftState,
   ComposerPreferencesSnapshot,
   ComposerPresentationState,
+  ComposerRecipientChip,
   ComposerSaveStatus,
   MailAccountResource,
   MailDraftResource,
@@ -280,7 +285,9 @@ export function MailComposerHost({
   const zone = normalizeTimeZone(preferences.calendar_timezone, getDeviceTimeZone());
 
   const ensureBootstrap = useCallback(async (): Promise<ComposerBootstrapData> => {
-    if (bootstrapLoadedRef.current || !apiClient || isOffline) {
+    // Refresh accounts, identities, signatures, and preferences on composer open
+    // whenever online (preserving explicit `initialBootstrap` injection for tests).
+    if (initialBootstrap || !apiClient || isOffline) {
       return bootstrapRef.current;
     }
     try {
@@ -295,7 +302,7 @@ export function MailComposerHost({
     } catch {
       return bootstrapRef.current;
     }
-  }, [apiClient, isOffline]);
+  }, [apiClient, initialBootstrap, isOffline]);
 
   const loadDraftIntoEditor = useCallback((nextDraft: ComposerDraftState) => {
     if (!nextDraft.plainText) {
@@ -371,10 +378,140 @@ export function MailComposerHost({
         setDismissedFollowUpSuggest(false);
         setSaveStatus('idle');
 
-        // 1. Existing server draft
+        // 0. Local queued ("Waiting to send") draft — restore full durable payload and
+        // staged attachments BEFORE cancelling the queued send so nothing is lost.
+        if (seed.localDraftId) {
+          const payload = seed.localDraftPayload ?? {};
+          const parseAddrs = (raw: unknown): ComposerRecipientChip[] => {
+            if (!Array.isArray(raw)) return [];
+            const chips: ComposerRecipientChip[] = [];
+            for (const entry of raw) {
+              if (!entry || typeof entry !== 'object') continue;
+              const obj = entry as Record<string, unknown>;
+              const email =
+                typeof obj.address === 'string'
+                  ? obj.address.trim()
+                  : typeof obj.email === 'string'
+                    ? obj.email.trim()
+                    : '';
+              if (!email) continue;
+              const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : undefined;
+              chips.push(name ? { email, name } : { email });
+            }
+            return chips;
+          };
+
+          const rawAccountId =
+            typeof payload.account_id === 'string' && payload.account_id
+              ? payload.account_id
+              : seed.accountId;
+          const rawIdentityId =
+            typeof payload.identity_id === 'string' && payload.identity_id
+              ? payload.identity_id
+              : seed.identityId;
+          const targetIdentity =
+            (rawIdentityId ? boot.identities.find((i) => i.id === rawIdentityId) : undefined) ??
+            (rawAccountId
+              ? boot.identities.find((i) => i.account_id === rawAccountId && i.is_primary) ??
+                boot.identities.find((i) => i.account_id === rawAccountId)
+              : undefined) ??
+            boot.identities[0];
+          const targetAccount =
+            boot.accounts.find((a) => a.id === (rawAccountId ?? targetIdentity?.account_id)) ??
+            boot.accounts[0];
+
+          const plainText = Boolean(payload.plain_text);
+          const rawBodyHtml = typeof payload.body_html === 'string' ? payload.body_html : '';
+          const extracted = extractEditableBodyAndSignature(rawBodyHtml, boot.signatures);
+          const stagedRows = stagingStore
+            ? await stagingStore.listStagedAttachmentsForDraft(seed.localDraftId).catch(() => [])
+            : [];
+          const stagedAttachments: ComposerAttachmentItem[] = stagedRows
+            .filter((row) => !row.isInline)
+            .map((row) => ({
+              id: row.id,
+              localStagedId: row.id,
+              filename: row.filename,
+              contentType: row.contentType,
+              sizeBytes: row.byteSize,
+              inline: false,
+            }));
+          const stagedInline: ComposerAttachmentItem[] = stagedRows
+            .filter((row) => row.isInline)
+            .map((row) => ({
+              id: row.id,
+              localStagedId: row.id,
+              filename: row.filename,
+              contentType: row.contentType,
+              sizeBytes: row.byteSize,
+              inline: true,
+              contentUrl: row.serverContentUrl ?? row.placeholderId ?? undefined,
+              width: row.width,
+              height: row.height,
+            }));
+
+          const link = stagingStore
+            ? await stagingStore.getDraftLink(seed.localDraftId).catch(() => null)
+            : null;
+
+          const nextDraft: ComposerDraftState = {
+            localDraftId: seed.localDraftId,
+            serverDraftId: link?.serverDraftId ?? null,
+            etag: link?.etag ?? null,
+            accountId: targetAccount?.id ?? rawAccountId ?? '',
+            identityId: targetIdentity?.id ?? rawIdentityId ?? '',
+            mode: 'draft',
+            sourceMessageId:
+              typeof payload.source_message_id === 'string' ? payload.source_message_id : '',
+            sourceKind:
+              payload.source_kind === 'reply' ||
+              payload.source_kind === 'reply_all' ||
+              payload.source_kind === 'forward'
+                ? payload.source_kind
+                : '',
+            to: parseAddrs(payload.to),
+            cc: parseAddrs(payload.cc),
+            bcc: parseAddrs(payload.bcc),
+            subject: typeof payload.subject === 'string' ? payload.subject : (seed.subject ?? ''),
+            plainText,
+            bodyHtml: extracted.bodyHtml || '<p></p>',
+            signatureHtml: plainText ? null : extracted.signatureHtml,
+            signatureId: plainText ? '' : extracted.signatureId,
+            bodyText: typeof payload.body_text === 'string' ? payload.body_text : '',
+            quoteHtml: typeof payload.quote_html === 'string' ? payload.quote_html : '',
+            attachments: stagedAttachments,
+            inlineImages: stagedInline,
+            previewMap: {},
+            calendarInvite:
+              payload.calendar_invite && typeof payload.calendar_invite === 'object'
+                ? (payload.calendar_invite as MailDraftCalendarInvite)
+                : null,
+            followUp:
+              payload.follow_up && typeof payload.follow_up === 'object'
+                ? (payload.follow_up as MailFollowUpSpec)
+                : null,
+            dirty: true,
+          };
+
+          setDraft(nextDraft);
+          setHasMountedSheet(true);
+          setPresentation('open');
+          loadDraftIntoEditor(nextDraft);
+
+          // Cancel the queued send record AFTER hydrating composer so it won't auto-send
+          // while editing (keeping localDraftId and staged attachment files intact).
+          if (seed.pendingSendChangeId && queueEngine) {
+            await queueEngine.discardItem(seed.pendingSendChangeId).catch(() => undefined);
+          }
+          return;
+        }
+
+        // 1. Existing server draft (or IMAP msg_... draft promoted via POST /messages/{id}/draft)
         if (seed.draftId && apiClient && !isOffline) {
           try {
-            const loaded = await fetchDraftById(apiClient, seed.draftId);
+            const loaded = seed.draftId.startsWith('msg_')
+              ? await promoteMessageToDraft(apiClient, seed.draftId)
+              : await fetchDraftById(apiClient, seed.draftId);
             if (loaded) {
               const nextDraft = await hydrateAndLoadServerDraft(loaded, boot.signatures);
               setDraft(nextDraft);
@@ -449,16 +586,22 @@ export function MailComposerHost({
           }
         }
 
-        // 3. New message / Contacts / mailto: seed
+        // 3. New message / Contacts / mailto: seed — honor mail_startup_account_id when set
+        const startupAccountId =
+          boot.preferences.mail_startup_account_id &&
+          boot.accounts.some((a) => a.id === boot.preferences.mail_startup_account_id)
+            ? boot.preferences.mail_startup_account_id
+            : undefined;
+        const preferredAccountId = seed.accountId ?? startupAccountId;
         const targetIdentity =
           (seed.identityId ? boot.identities.find((i) => i.id === seed.identityId) : undefined) ??
-          (seed.accountId
-            ? boot.identities.find((i) => i.account_id === seed.accountId && i.is_primary) ??
-              boot.identities.find((i) => i.account_id === seed.accountId)
+          (preferredAccountId
+            ? boot.identities.find((i) => i.account_id === preferredAccountId && i.is_primary) ??
+              boot.identities.find((i) => i.account_id === preferredAccountId)
             : undefined) ??
           boot.identities[0];
         const targetAccount =
-          boot.accounts.find((a) => a.id === (seed.accountId ?? targetIdentity?.account_id)) ??
+          boot.accounts.find((a) => a.id === (preferredAccountId ?? targetIdentity?.account_id)) ??
           boot.accounts[0];
 
         const base = makeEmptyDraft(targetAccount, targetIdentity);
@@ -486,7 +629,16 @@ export function MailComposerHost({
         loadDraftIntoEditor(nextDraft);
       })();
     },
-    [apiClient, ensureBootstrap, hydrateAndLoadServerDraft, isOffline, loadDraftIntoEditor, zone],
+    [
+      apiClient,
+      ensureBootstrap,
+      hydrateAndLoadServerDraft,
+      isOffline,
+      loadDraftIntoEditor,
+      queueEngine,
+      stagingStore,
+      zone,
+    ],
   );
 
   useComposerLauncher(handleLaunch);
@@ -541,8 +693,11 @@ export function MailComposerHost({
 
   // 2-second online autosave
   const persistDraftNow = useCallback(
-    async (currentDraft: ComposerDraftState): Promise<ComposerDraftState> => {
-      if (!hasAnyDraftContent(currentDraft)) {
+    async (
+      currentDraft: ComposerDraftState,
+      options?: { readonly force?: boolean },
+    ): Promise<ComposerDraftState> => {
+      if (!options?.force && !hasAnyDraftContent(currentDraft)) {
         return currentDraft;
       }
 
@@ -594,7 +749,28 @@ export function MailComposerHost({
       void persistDraftNow(draftRef.current);
     }, autosaveDelayMs);
     return () => clearTimeout(timer);
-  }, [autosaveDelayMs, draft.dirty, draft.subject, draft.bodyHtml, draft.bodyText, draft.signatureHtml, draft.to, draft.cc, draft.bcc, draft.calendarInvite, draft.followUp, persistDraftNow, presentation]);
+  }, [
+    autosaveDelayMs,
+    draft.accountId,
+    draft.attachments,
+    draft.bcc,
+    draft.bodyHtml,
+    draft.bodyText,
+    draft.calendarInvite,
+    draft.cc,
+    draft.dirty,
+    draft.followUp,
+    draft.identityId,
+    draft.inlineImages,
+    draft.plainText,
+    draft.quoteHtml,
+    draft.signatureHtml,
+    draft.signatureId,
+    draft.subject,
+    draft.to,
+    persistDraftNow,
+    presentation,
+  ]);
 
   // Undo Send Toast 1-second countdown timer
   useEffect(() => {
@@ -873,9 +1049,11 @@ export function MailComposerHost({
         return;
       }
 
-      const persisted = current.serverDraftId ? current : await persistDraftNow(current);
+      const persisted = current.serverDraftId
+        ? current
+        : await persistDraftNow(current, { force: true });
       if (!persisted.serverDraftId) {
-        setSendError('Save the draft before uploading attachments.');
+        setSendError('Could not create draft for attachment upload.');
         return;
       }
 
@@ -994,8 +1172,13 @@ export function MailComposerHost({
         return;
       }
 
-      const persisted = current.serverDraftId ? current : await persistDraftNow(current);
-      if (!persisted.serverDraftId) return;
+      const persisted = current.serverDraftId
+        ? current
+        : await persistDraftNow(current, { force: true });
+      if (!persisted.serverDraftId) {
+        setSendError('Could not create draft for inline photo upload.');
+        return;
+      }
 
       const uploaded = await uploadDraftAttachmentOnline({
         instanceUrl,
@@ -1048,6 +1231,12 @@ export function MailComposerHost({
         : (await editorRef.current?.flushHtml()) ?? current.bodyHtml;
       const finalDraft: ComposerDraftState = { ...current, bodyHtml: latestHtml };
 
+      const inviteError = validateDraftCalendarInvite(finalDraft.calendarInvite);
+      if (inviteError) {
+        setSendError(inviteError);
+        return;
+      }
+
       const sizeCheck = validateTotalMessageSize({
         attachments: finalDraft.attachments,
         inlineImages: finalDraft.inlineImages,
@@ -1069,7 +1258,7 @@ export function MailComposerHost({
       try {
         if (isOffline || !apiClient) {
           if (!queueEngine || !stagingStore) {
-            setSendError('Offline queue is unavailable.');
+            setSendError('Pending Changes is unavailable.');
             return;
           }
           await queueOfflineDraftOrSend({
@@ -1136,6 +1325,11 @@ export function MailComposerHost({
   const attemptSend = useCallback(
     (phase: 'send' | 'schedule', deliverAt?: Date) => {
       const current = draftRef.current;
+      const inviteError = validateDraftCalendarInvite(current.calendarInvite);
+      if (inviteError) {
+        setSendError(inviteError);
+        return;
+      }
       const blockingChecks = evaluateSendChecks({
         enabled: preferences.mail_send_checks_enabled !== false,
         phase,
@@ -1229,10 +1423,10 @@ export function MailComposerHost({
           saveStatus={saveStatus}
           isOffline={isOffline}
           onRestore={() => setPresentation('open')}
-          onDiscard={handleDiscardDraft}
+          onDiscard={handleCloseComposer}
         />
       ) : null,
-    [draft, handleDiscardDraft, isOffline, presentation, saveStatus],
+    [draft, handleCloseComposer, isOffline, presentation, saveStatus],
   );
 
   useShellMinimizeBar(minimizeBarNode);
@@ -1285,13 +1479,17 @@ export function MailComposerHost({
         onRemoveQuote={() => setDraft((prev) => ({ ...prev, quoteHtml: '', dirty: true }))}
         onOpenAttachPicker={() => setAttachPickerOpen(true)}
         onInsertInlinePhoto={() => void handleInsertInlineImage('library')}
-        onRemoveAttachment={(id) =>
+        onRemoveAttachment={(id) => {
+          const target = draftRef.current.attachments.find((att) => att.id === id);
+          if (target?.localStagedId && stagingStore) {
+            void stagingStore.deleteStagedAttachment(target.localStagedId).catch(() => undefined);
+          }
           setDraft((prev) => ({
             ...prev,
             attachments: prev.attachments.filter((att) => att.id !== id),
             dirty: true,
-          }))
-        }
+          }));
+        }}
         onToggleInvite={() =>
           setDraft((prev) => ({
             ...prev,

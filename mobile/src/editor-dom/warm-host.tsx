@@ -53,7 +53,7 @@ export interface WarmDomLifecycleState {
   readonly warmDurationMs: number | null;
   readonly readyCount: number;
   readonly recoveryCount: number;
-  readonly notifyDomReady: () => void;
+  readonly notifyDomReady: () => boolean;
 }
 
 /**
@@ -77,6 +77,7 @@ export function useWarmDomLifecycle(options?: {
   const [domReady, setDomReady] = useState(false);
   const [warmDurationMs, setWarmDurationMs] = useState<number | null>(null);
   const [readyCount, setReadyCount] = useState(0);
+  const readyCountRef = useRef(0);
   const mountStartedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -103,18 +104,19 @@ export function useWarmDomLifecycle(options?: {
     };
   }, [mounted]);
 
-  const notifyDomReady = useCallback(() => {
+  const notifyDomReady = useCallback((): boolean => {
     const startedAt = mountStartedAtRef.current ?? Date.now();
     const elapsed = Math.max(0, Date.now() - startedAt);
+    const nextReadyCount = readyCountRef.current + 1;
+    readyCountRef.current = nextReadyCount;
+    const recovered = nextReadyCount > 1;
     setDomReady(true);
     setWarmDurationMs((prev) => (prev === null ? elapsed : prev));
-    setReadyCount((prev) => {
-      const next = prev + 1;
-      if (next > 1) {
-        onRecoverRef.current?.();
-      }
-      return next;
-    });
+    setReadyCount(nextReadyCount);
+    if (recovered) {
+      onRecoverRef.current?.();
+    }
+    return recovered;
   }, []);
 
   return {

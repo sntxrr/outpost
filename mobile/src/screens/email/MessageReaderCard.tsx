@@ -372,7 +372,7 @@ export function MessageReaderCard({
     vipEmails && senderEmail && vipEmails.has(normalizeSenderEmail(senderEmail)),
   );
   const initials = senderInitials(fromAddress);
-  const avatarBg = senderAvatarHue(senderEmail || senderName);
+  const avatarBg = `hsl(${senderAvatarHue(senderEmail || senderName)}, 62%, 42%)`;
 
   // Effective Follow-up Reminder
   const activeFollowUp: MailActiveFollowUp | null =

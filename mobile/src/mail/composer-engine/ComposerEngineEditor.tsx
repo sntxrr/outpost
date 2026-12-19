@@ -82,7 +82,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
     const domRef = useRef<ComposeEditorDomRef | null>(null);
     const revisionCounterRef = useRef(0);
     const latestDraftRef = useRef<LoadDraftPayload | null>(null);
-    const latestHtmlRef = useRef<string>('');
+    const latestHtmlRef = useRef<string | null>(null);
     const snapshotResolversRef = useRef<Map<string, (html: string) => void>>(new Map());
     const snapshotSeqRef = useRef(0);
 
@@ -115,7 +115,8 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
       const recoveryPayload: LoadDraftPayload = {
         ...base,
         revision: revisionCounterRef.current,
-        html: latestHtmlRef.current || base.html,
+        // Preserve intentional empty body `""` instead of resurrecting stale `base.html`.
+        html: latestHtmlRef.current !== null ? latestHtmlRef.current : base.html,
       };
       latestDraftRef.current = recoveryPayload;
       pushDraftToDom(recoveryPayload);
@@ -127,8 +128,9 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
     });
 
     const handleDomReady = useCallback(() => {
-      lifecycle.notifyDomReady();
-      if (latestDraftRef.current) {
+      const recovered = lifecycle.notifyDomReady();
+      // Only push initial draft on first mount; recovery already pushed via onRecover.
+      if (!recovered && latestDraftRef.current) {
         pushDraftToDom(latestDraftRef.current);
       }
     }, [lifecycle, pushDraftToDom]);
@@ -303,7 +305,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
         },
         flushHtml: () => {
           if (!lifecycle.domReady || !domRef.current?.requestHtmlSnapshot) {
-            return Promise.resolve(latestHtmlRef.current);
+            return Promise.resolve(latestHtmlRef.current ?? '');
           }
           snapshotSeqRef.current += 1;
           const requestId = `snap_${snapshotSeqRef.current}`;
@@ -311,7 +313,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
             const timeout = setTimeout(() => {
               if (snapshotResolversRef.current.has(requestId)) {
                 snapshotResolversRef.current.delete(requestId);
-                resolve(latestHtmlRef.current);
+                resolve(latestHtmlRef.current ?? '');
               }
             }, 1500);
             snapshotResolversRef.current.set(requestId, (html) => {

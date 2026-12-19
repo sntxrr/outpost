@@ -112,7 +112,7 @@ export const contactsQueryKeys = {
   recentMail: (query: string) => ['contacts', 'recent-mail', query] as const,
   linkedTasks: (contactId: string) => ['contacts', 'linked-tasks', contactId] as const,
   mailAccounts: () => ['contacts', 'mail-accounts'] as const,
-  mailVips: () => ['contacts', 'mail-vips'] as const,
+  mailVips: () => ['mail', 'vips'] as const,
   syncConnections: () => ['contacts', 'sync-connections'] as const,
   trash: () => ['contacts', 'trash'] as const,
   trashDetail: (trashId: string) => ['contacts', 'trash', 'detail', trashId] as const,
@@ -689,10 +689,35 @@ export async function fetchSyncConnections(
 export async function fetchContactsTrashList(
   apiClient: OutpostApiClient,
 ): Promise<ContactsTrashListBody> {
-  const res = await apiClient.GET('/api/v1/contacts/trash', {
-    params: { query: { limit: 100 } },
-  });
-  return requireData(res);
+  const allItems: ContactsTrashSummaryResource[] = [];
+  const seenIds = new Set<string>();
+  let retentionDays = 30;
+  let cursor: string | undefined;
+
+  for (let page = 0; page < 50; page += 1) {
+    const res = await apiClient.GET('/api/v1/contacts/trash', {
+      params: { query: { limit: 100, ...(cursor ? { cursor } : {}) } },
+    });
+    const data = requireData(res);
+    retentionDays = data.retention_days ?? retentionDays;
+    for (const item of data.items ?? []) {
+      if (!seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        allItems.push(item);
+      }
+    }
+    if (!data.has_more || !data.next_cursor || data.next_cursor === cursor) {
+      break;
+    }
+    cursor = data.next_cursor;
+  }
+
+  return {
+    items: allItems,
+    has_more: false,
+    next_cursor: null,
+    retention_days: retentionDays,
+  };
 }
 
 export async function createAddressBook(
@@ -775,8 +800,11 @@ export async function deleteContactGroup(
   checkResponse(res);
 }
 
+const BULK_CONTACTS_MAX_CHUNK = 200;
+
 /**
- * Fans out Copy or Move across each source Address Book containing selected contacts.
+ * Fans out Copy or Move across each source Address Book containing selected contacts,
+ * chunking requests to at most 200 items per bulk call.
  */
 export async function runBulkCopyOrMove(
   apiClient: OutpostApiClient,
@@ -791,44 +819,60 @@ export async function runBulkCopyOrMove(
     if (sourceBookId === destinationBookId || items.length === 0) {
       continue;
     }
-    const res = await apiClient.POST('/api/v1/address-books/{id}/contacts/bulk', {
-      params: { path: { id: sourceBookId } },
-      body: {
-        action,
-        destination_book_id: destinationBookId,
-        contacts: items.map((c) => ({ id: c.id, if_match: c.etag })),
-      },
-    });
-    const out = requireData(res);
-    totalCount += out.count;
+    for (let offset = 0; offset < items.length; offset += BULK_CONTACTS_MAX_CHUNK) {
+      const chunk = items.slice(offset, offset + BULK_CONTACTS_MAX_CHUNK);
+      const res = await apiClient.POST('/api/v1/address-books/{id}/contacts/bulk', {
+        params: { path: { id: sourceBookId } },
+        body: {
+          action,
+          destination_book_id: destinationBookId,
+          contacts: chunk.map((c) => ({ id: c.id, if_match: c.etag })),
+        },
+      });
+      const out = requireData(res);
+      totalCount += out.count;
+    }
   }
 
   return totalCount;
 }
 
 /**
- * Fans out bulk Delete across each source Address Book containing selected contacts.
+ * Fans out bulk Delete across each source Address Book containing selected contacts,
+ * chunking to at most 200 items per bulk call and evicting deleted contacts from FTS5.
  */
 export async function runBulkDelete(
   apiClient: OutpostApiClient,
   contacts: readonly ContactSummary[],
+  cacheStore?: CacheStore | null,
 ): Promise<number> {
   const byBook = groupContactsByBook(contacts);
   let totalCount = 0;
+  const deletedIds: string[] = [];
 
   for (const [sourceBookId, items] of byBook.entries()) {
     if (items.length === 0) {
       continue;
     }
-    const res = await apiClient.POST('/api/v1/address-books/{id}/contacts/bulk', {
-      params: { path: { id: sourceBookId } },
-      body: {
-        action: 'delete',
-        contacts: items.map((c) => ({ id: c.id, if_match: c.etag })),
-      },
-    });
-    const out = requireData(res);
-    totalCount += out.count;
+    for (let offset = 0; offset < items.length; offset += BULK_CONTACTS_MAX_CHUNK) {
+      const chunk = items.slice(offset, offset + BULK_CONTACTS_MAX_CHUNK);
+      const res = await apiClient.POST('/api/v1/address-books/{id}/contacts/bulk', {
+        params: { path: { id: sourceBookId } },
+        body: {
+          action: 'delete',
+          contacts: chunk.map((c) => ({ id: c.id, if_match: c.etag })),
+        },
+      });
+      const out = requireData(res);
+      totalCount += out.count;
+      for (const c of chunk) {
+        deletedIds.push(c.id);
+      }
+    }
+  }
+
+  if (cacheStore && deletedIds.length > 0) {
+    await evictContactSearchItems(cacheStore, deletedIds).catch(() => undefined);
   }
 
   return totalCount;
@@ -1510,10 +1554,40 @@ export async function fetchContactMemberships(
   apiClient: OutpostApiClient,
   contactId: string,
 ): Promise<ContactMemberships> {
-  const res = await apiClient.GET('/api/v1/contacts/{id}/groups', {
-    params: { path: { id: contactId } },
-  });
-  return requireData(res);
+  const allGroups: GroupSummary[] = [];
+  const seenGroupIds = new Set<string>();
+  let inlineCategories: string[] = [];
+  let cursor: string | undefined;
+
+  for (let page = 0; page < 50; page += 1) {
+    const res = await apiClient.GET('/api/v1/contacts/{id}/groups', {
+      params: {
+        path: { id: contactId },
+        query: { limit: 100, ...(cursor ? { cursor } : {}) },
+      },
+    });
+    const data = requireData(res);
+    if (page === 0) {
+      inlineCategories = data.inline_categories ?? [];
+    }
+    for (const group of data.items ?? []) {
+      if (!seenGroupIds.has(group.id)) {
+        seenGroupIds.add(group.id);
+        allGroups.push(group);
+      }
+    }
+    if (!data.has_more || !data.next_cursor || data.next_cursor === cursor) {
+      break;
+    }
+    cursor = data.next_cursor;
+  }
+
+  return {
+    items: allGroups,
+    inline_categories: inlineCategories,
+    has_more: false,
+    next_cursor: null,
+  };
 }
 
 export async function fetchMailAccounts(

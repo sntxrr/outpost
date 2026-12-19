@@ -70,9 +70,11 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
     private const val SANDBOX_DOC_HOST = "mail-sandbox.outpost.invalid"
     private const val OVERFLOW_TOLERANCE_PX = 8
     private const val VISUAL_STATE_REQUEST_ID = 1083L
+    private const val TRAP_CLEANUP_TIMEOUT_MS = 5000L
   }
 
   var listener: MailHtmlCoreWebViewListener? = null
+  @Volatile
   var policy: MailHtmlSecurityPolicy = MailHtmlSecurityPolicy()
     private set
   var isScrollableMode: Boolean = false
@@ -86,9 +88,12 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
 
   private var loadedDocumentKey: String? = null
   private var hasNonEmptyHtml: Boolean = false
+  @Volatile
   private var expectingInitialDocumentLoad: Boolean = false
+  @Volatile
   private var expectedSandboxDocUrl: String? = null
   private val pendingStreamHtml = AtomicReference<String?>(null)
+  private val activeTrapWebViews = LinkedHashMap<WebView, Runnable>()
   private var pageFinished: Boolean = false
   private var currentScalePxPerCss: Float = density
   private var baseScalePxPerCss: Float? = null
@@ -176,8 +181,9 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
               "OK",
               mapOf(
                 "Cache-Control" to "no-store",
-                // Enforce opaque null origin identical to about:blank with zero script/form privileges.
-                "Content-Security-Policy" to "sandbox",
+                // Enforce opaque null origin identical to about:blank with zero script/form privileges,
+                // while allowing target="_blank" popups so onCreateWindow intercepts links cleanly.
+                "Content-Security-Policy" to "sandbox allow-popups",
                 "Referrer-Policy" to "no-referrer",
               ),
               Utf8CharSequenceInputStream(streamedHtml),
@@ -193,8 +199,8 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
         )
         if (decision.allowed) {
           // Return null to let Android WebView fetch the allowed image subresource.
-          // Schedule a post-fetch measurement pass in case an image triggers relayout.
-          scheduleMeasure(120L)
+          // Schedule a post-fetch measurement pass on the main thread in case an image triggers relayout.
+          mainHandler.post { scheduleMeasure(120L) }
           return null
         }
         return WebResourceResponse(
@@ -276,7 +282,11 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
         }
         val transport = resultMsg?.obj as? WebViewTransport ?: return false
         // Locked-down throwaway WebView captures the target URL without JS or network access.
-        val trap = WebView(view.context).apply {
+        lateinit var trap: WebView
+        val cleanupTrap = Runnable {
+          destroyTrapWebView(trap)
+        }
+        trap = WebView(view.context).apply {
           settings.javaScriptEnabled = false
           settings.allowFileAccess = false
           settings.allowContentAccess = false
@@ -293,12 +303,13 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
               request: WebResourceRequest,
             ): Boolean {
               interceptLinkUrl(request.url?.toString())
-              w.stopLoading()
-              w.destroy()
+              destroyTrapWebView(w)
               return true
             }
           }
         }
+        activeTrapWebViews[trap] = cleanupTrap
+        mainHandler.postDelayed(cleanupTrap, TRAP_CLEANUP_TIMEOUT_MS)
         transport.webView = trap
         resultMsg.sendToTarget()
         return true
@@ -453,8 +464,34 @@ class MailHtmlCoreWebView(context: Context) : WebView(context) {
     }
   }
 
+  private fun destroyTrapWebView(trap: WebView) {
+    val runnable = activeTrapWebViews.remove(trap)
+    if (runnable != null) {
+      mainHandler.removeCallbacks(runnable)
+    }
+    try {
+      trap.stopLoading()
+      trap.destroy()
+    } catch (_: Throwable) {
+      // Ignore double-destroy or teardown races.
+    }
+  }
+
+  private fun destroyAllTrapWebViews() {
+    val traps = activeTrapWebViews.keys.toList()
+    for (trap in traps) {
+      destroyTrapWebView(trap)
+    }
+  }
+
+  override fun onDetachedFromWindow() {
+    destroyAllTrapWebViews()
+    super.onDetachedFromWindow()
+  }
+
   override fun destroy() {
     mainHandler.removeCallbacks(measureRunnable)
+    destroyAllTrapWebViews()
     pendingStreamHtml.set(null)
     super.destroy()
   }

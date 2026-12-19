@@ -605,74 +605,101 @@ export async function fetchAndPrepareMailHtml(
   const doc = (await htmlResponse.json()) as MailMessageHtmlResource;
   const inlineImages = doc.inline_images ?? [];
 
-  const resolvedImages = await Promise.all(
-    inlineImages.map(async (img) => {
-      const targetUrl = resolveSameOriginInlineUrl(img.url, instanceOrigin);
-      if (!targetUrl) {
-        return null;
-      }
-      try {
-        const res = await fetchFn(targetUrl, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${options.accessToken}`,
-            [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
-          },
-          signal: options.signal,
-        });
-        if (!res.ok) return null;
-
-        const declaredMime = normalizeDeclaredContentType(res.headers.get('content-type'));
-        if (declaredMime && !ALLOWED_INLINE_IMAGE_MIME_SET.has(declaredMime)) {
-          return null;
-        }
-
-        const buffer = await res.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
-          return null;
-        }
-
-        const sniffedMime = sniffRasterImageMime(bytes);
-        if (!sniffedMime || !ALLOWED_INLINE_IMAGE_MIME_SET.has(sniffedMime)) {
-          return null;
-        }
-
-        const dataUrl = `data:${sniffedMime};base64,${bytesToBase64(bytes)}`;
-        return {
-          url: img.url,
-          dataUrl,
-          rawBytes: bytes.byteLength,
-        };
-      } catch (err) {
-        if (options.signal?.aborted) throw err;
-        return null;
-      }
-    }),
-  );
-
   let html = doc.html;
   let remainingBytes = maxBytes;
   let embeddedCount = 0;
   let usedBytes = 0;
 
-  for (const image of resolvedImages) {
-    if (!image || !image.dataUrl.startsWith('data:image/')) continue;
-    let imageEmbedded = false;
-    for (const quote of ['"', '&#34;']) {
-      const needle = `${quote}${image.url}${quote}`;
-      const parts = html.split(needle);
-      const occurrences = parts.length - 1;
-      if (occurrences === 0) continue;
-      const cost = occurrences * image.rawBytes;
-      if (cost > remainingBytes) continue;
-      remainingBytes -= cost;
-      usedBytes += cost;
-      html = parts.join(`${quote}${image.dataUrl}${quote}`);
-      imageEmbedded = true;
+  // Enforce the cumulative 48 MiB inline-image budget sequentially BEFORE decoding
+  // and base64-encoding each image so peak memory never exceeds the budget.
+  for (const img of inlineImages) {
+    if (remainingBytes <= 0) {
+      break;
     }
-    if (imageEmbedded) {
-      embeddedCount += 1;
+    const targetUrl = resolveSameOriginInlineUrl(img.url, instanceOrigin);
+    if (!targetUrl) {
+      continue;
+    }
+
+    // Count how many times this inline URL appears before fetching it so we can
+    // enforce the remaining cumulative budget up front.
+    let totalOccurrences = 0;
+    for (const quote of ['"', '&#34;']) {
+      const needle = `${quote}${img.url}${quote}`;
+      totalOccurrences += html.split(needle).length - 1;
+    }
+    if (totalOccurrences === 0) {
+      continue;
+    }
+
+    try {
+      const res = await fetchFn(targetUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${options.accessToken}`,
+          [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
+        },
+        signal: options.signal,
+      });
+      if (!res.ok) continue;
+
+      const declaredMime = normalizeDeclaredContentType(res.headers.get('content-type'));
+      if (declaredMime && !ALLOWED_INLINE_IMAGE_MIME_SET.has(declaredMime)) {
+        continue;
+      }
+
+      const contentLengthHeader = res.headers.get('content-length');
+      if (contentLengthHeader) {
+        const declaredSize = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declaredSize) && declaredSize > remainingBytes) {
+          continue;
+        }
+      }
+
+      const buffer = await res.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      if (bytes.byteLength === 0 || bytes.byteLength > remainingBytes) {
+        continue;
+      }
+
+      const sniffedMime = sniffRasterImageMime(bytes);
+      if (!sniffedMime || !ALLOWED_INLINE_IMAGE_MIME_SET.has(sniffedMime)) {
+        continue;
+      }
+
+      // Verify at least one occurrence fits within remainingBytes before base64 encoding.
+      let quoteFits = false;
+      for (const quote of ['"', '&#34;']) {
+        const needle = `${quote}${img.url}${quote}`;
+        const occurrences = html.split(needle).length - 1;
+        if (occurrences > 0 && occurrences * bytes.byteLength <= remainingBytes) {
+          quoteFits = true;
+          break;
+        }
+      }
+      if (!quoteFits) {
+        continue;
+      }
+
+      const dataUrl = `data:${sniffedMime};base64,${bytesToBase64(bytes)}`;
+      let imageEmbedded = false;
+      for (const quote of ['"', '&#34;']) {
+        const needle = `${quote}${img.url}${quote}`;
+        const parts = html.split(needle);
+        const occurrences = parts.length - 1;
+        if (occurrences === 0) continue;
+        const cost = occurrences * bytes.byteLength;
+        if (cost > remainingBytes) continue;
+        remainingBytes -= cost;
+        usedBytes += cost;
+        html = parts.join(`${quote}${dataUrl}${quote}`);
+        imageEmbedded = true;
+      }
+      if (imageEmbedded) {
+        embeddedCount += 1;
+      }
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
     }
   }
 

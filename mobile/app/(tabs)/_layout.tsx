@@ -1,5 +1,5 @@
 import { Tabs, useIsFocused } from 'expo-router';
-import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Platform } from 'react-native';
 
 import { useOptionalCoreRuntime } from '../../src/core';
@@ -14,8 +14,10 @@ import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
+import { registerContactsOverlayRenderer } from '../../src/screens/contacts/ContactDetailPane';
 import { MailComposerHost } from '../../src/screens/email/composer';
-import { UnifiedSearchHost } from '../../src/screens/search';
+import { registerEmailOverlayDetailRenderers } from '../../src/screens/email/EmailThreadView';
+import { UnifiedSearchHost, openUnifiedSearch } from '../../src/screens/search';
 import { useTheme } from '../../src/theme';
 
 type TabsComponentProps = React.ComponentProps<typeof Tabs>;
@@ -64,7 +66,12 @@ interface TabsShellHostProps {
   readonly children: React.ReactNode;
 }
 
-const STABLE_UNIFIED_SEARCH_HOST = <UnifiedSearchHost />;
+const STABLE_SHELL_OVERLAY_HOSTS = (
+  <>
+    <UnifiedSearchHost />
+    <MailComposerHost />
+  </>
+);
 
 function TabsShellHost({
   activeRoute,
@@ -78,6 +85,21 @@ function TabsShellHost({
   useLayoutEffect(() => {
     latestRef.current = { activeRoute, stateKey, dispatch };
   }, [activeRoute, stateKey, dispatch]);
+
+  // Register Email & Contacts overlay detail renderers eagerly at AppShell level
+  // so cross-App links work even before the target lazy tab has ever been visited.
+  useEffect(() => {
+    const unregisterEmail = registerEmailOverlayDetailRenderers();
+    const unregisterContacts = registerContactsOverlayRenderer({
+      onShowAllInMail: (query) => {
+        openUnifiedSearch({ scope: 'email', query });
+      },
+    });
+    return () => {
+      unregisterEmail();
+      unregisterContacts();
+    };
+  }, []);
 
   const handleNavigate = useCallback((routeId: ShellRouteId) => {
     const { activeRoute: currentRoute, stateKey: target, dispatch: navDispatch } =
@@ -97,10 +119,9 @@ function TabsShellHost({
       activeRoute={activeRoute}
       onNavigate={handleNavigate}
       topBanner={topBanner}
-      overlayHost={STABLE_UNIFIED_SEARCH_HOST}
+      overlayHost={STABLE_SHELL_OVERLAY_HOSTS}
     >
       {children}
-      <MailComposerHost />
     </AppShell>
   );
 }

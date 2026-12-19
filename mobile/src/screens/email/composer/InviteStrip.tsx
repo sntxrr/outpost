@@ -16,6 +16,7 @@ import {
   shiftEndForStartChange,
   toggleAllDayWindow,
   validateAllDayRange,
+  validateRecurrenceRule,
   validateTimedRange,
   type CalendarResource,
   type MailDraftCalendarInvite,
@@ -62,6 +63,35 @@ export function isValidConferenceUrl(raw: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+export function validateDraftCalendarInvite(
+  invite: MailDraftCalendarInvite | null | undefined,
+): string | null {
+  if (!invite) {
+    return null;
+  }
+  const startStr = invite.start?.trim() ?? '';
+  const endStr = invite.end?.trim() ?? '';
+  if (!startStr || !endStr) {
+    return 'Calendar invite requires a start and end time.';
+  }
+  const rangeRes = invite.all_day
+    ? validateAllDayRange(startStr, endStr)
+    : validateTimedRange(startStr, endStr);
+  if (!rangeRes.valid) {
+    return rangeRes.error ?? 'Calendar invite end time must be after start time.';
+  }
+  if (!isValidConferenceUrl(invite.conference_url)) {
+    return 'Enter a valid http:// or https:// video link.';
+  }
+  if (invite.recurrence && invite.recurrence.frequency !== 'none') {
+    const recRes = validateRecurrenceRule(invite.recurrence, startStr);
+    if (!recRes.valid) {
+      return recRes.error ?? 'Calendar invite repeat rule is invalid.';
+    }
+  }
+  return null;
 }
 
 export function InviteStrip({

@@ -328,7 +328,15 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
       expect(activePermissions).not.toContain(blocked);
       expect(removedPermissions).toContain(blocked);
     }
-    expect(cleaned.manifest['uses-permission-sdk-23']).toEqual([]);
+    const usesSdk23 = cleaned.manifest['uses-permission-sdk-23'] ?? [];
+    for (const blocked of ANDROID_BLOCKED_PERMISSIONS) {
+      expect(
+        usesSdk23.some(
+          (entry) =>
+            entry.$['android:name'] === blocked && entry.$['tools:node'] === 'remove',
+        ),
+      ).toBe(true);
+    }
 
     const queryIntents = cleaned.manifest.queries?.[0]?.intent ?? [];
     const hasDialTel = queryIntents.some(

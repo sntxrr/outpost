@@ -687,24 +687,30 @@ const ComposeEditorDom = forwardRef<ComposeEditorDomRef, ComposeEditorDomProps>(
           const current = editorRef.current;
           if (!current || current.isDestroyed) return;
           const htmlText = typeof signatureHtml === 'string' ? signatureHtml : null;
-          let existingPos: number | null = null;
-          let existingSize = 0;
+          const ranges: { from: number; to: number }[] = [];
           current.state.doc.descendants((node, pos) => {
             if (node.type.name === 'signature') {
-              existingPos = pos;
-              existingSize = node.nodeSize;
+              ranges.push({ from: pos, to: pos + node.nodeSize });
               return false;
             }
             return true;
           });
-          if (existingPos !== null) {
-            current.commands.deleteRange({ from: existingPos, to: existingPos + existingSize });
+          // Delete all existing signature blocks from bottom to top so positions stay valid.
+          for (let i = ranges.length - 1; i >= 0; i -= 1) {
+            const r = ranges[i]!;
+            current.commands.deleteRange(r);
           }
           if (htmlText && htmlText.trim()) {
-            const wrapped = htmlText.includes('data-signature')
-              ? htmlText
-              : `<div data-signature="">${htmlText}</div>`;
-            current.commands.insertContentAt(current.state.doc.content.size, wrapped);
+            // Strip any outer data-signature wrapper or active tags before re-wrapping cleanly.
+            const stripped = htmlText
+              .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, '')
+              .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, '')
+              .replace(/<div\b[^>]*\bdata-signature\b[^>]*>([\s\S]*?)<\/div>/iu, '$1')
+              .trim();
+            if (stripped) {
+              const wrapped = `<div data-signature="">${stripped}</div>`;
+              current.commands.insertContentAt(current.state.doc.content.size, wrapped);
+            }
           }
           current.view.dispatch(closeHistory(current.state.tr));
           emitEditorUiState(current, true);

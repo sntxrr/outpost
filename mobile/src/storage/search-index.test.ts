@@ -24,6 +24,7 @@ import {
   listRecentSearches,
   openCacheDatabase,
   openMobileStorage,
+  reconcileSearchIndexForSyncChanges,
   recordRecentOpenedItem,
   recordRecentSearch,
   removeRecentOpenedItem,
@@ -904,6 +905,60 @@ describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () 
       expect(prefEvents).toEqual(['prefs']);
     } finally {
       queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('preserves grouped Unified View rows with empty folder_id on sync upserts (Spec #26) and supports offline filter-only Mail search (Spec #31)', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'cache-filter.db');
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+
+    try {
+      await upsertMailConversationsFromSummaries(
+        store,
+        [
+          {
+            id: 'thr_unified',
+            latest_message_id: 'msg_unified',
+            account_id: 'acc_1',
+            subject: 'Unified view digest',
+            participants: [{ name: 'Sam', address: 'sam@example.test' }],
+            snippet: 'Unread summary',
+            latest_at: '2026-12-19T10:00:00.000Z',
+            sort_at: '2026-12-19T10:00:00.000Z',
+            is_read: false,
+            is_flagged: true,
+            has_attachments: true,
+          },
+        ],
+        { folderId: '' },
+      );
+
+      // Ordinary sync upsert carrying parent_id='fld_inbox' must NOT evict the folder_id='' row.
+      await reconcileSearchIndexForSyncChanges(store, [
+        {
+          pillar: 'mail',
+          resource_type: 'mail_message',
+          resource_id: 'msg_unified',
+          parent_id: 'fld_inbox',
+          op: 'upsert',
+        },
+      ]);
+
+      const afterSync = await searchMailOffline(store, 'digest');
+      expect(afterSync.map((h) => h.messageId)).toEqual(['msg_unified']);
+
+      // Filter-only offline search (empty text query + unread/starred/attachment filters) returns matches.
+      const unreadOnly = await searchMailOffline(store, '', { unreadOnly: true });
+      expect(unreadOnly.map((h) => h.messageId)).toEqual(['msg_unified']);
+
+      const starredWithAttachment = await searchMailOffline(store, '', {
+        starredOnly: true,
+        hasAttachmentsOnly: true,
+      });
+      expect(starredWithAttachment.map((h) => h.messageId)).toEqual(['msg_unified']);
+    } finally {
       await store.close();
     }
   });

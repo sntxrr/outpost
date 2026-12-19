@@ -2007,3 +2007,72 @@ func TestMailInvitationResponseIdempotencyHTTP(t *testing.T) {
 		t.Fatalf("SMTP count after post-expiry response = %d, want 3", got)
 	}
 }
+
+func TestMailInvitationResponseIdempotencyWorkspaceIsolationHTTP(t *testing.T) {
+	t.Parallel()
+	f := newComposeIsolationFixture(t, nil)
+	aliceCal := createCalendarHTTP(t, f.isolationFixture)
+
+	inviteID := f.deliverInvitation(
+		t,
+		"Ada Organizer <ada@example.com>",
+		"Invitation: Workspace isolation check",
+		"invite-idem-iso@example.com",
+		"REQUEST",
+		imipFixture(t, "request-timezone.ics"),
+	)
+	respPath := mailInvitationPath(inviteID) + "/response"
+	const sharedKey = "550e8400-e29b-41d4-a716-446655440099"
+
+	// Alice answers with sharedKey.
+	aliceHeaders := sameOriginHeaders(f.ti)
+	aliceHeaders["Idempotency-Key"] = sharedKey
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, respPath, map[string]any{
+		"status":      "accepted",
+		"calendar_id": aliceCal.ID,
+	}, f.aliceCookie, aliceHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitSendAndFollowupSync(t, f.stream)
+
+	// Bob in another Workspace cannot replay Alice's cached response using sharedKey
+	// against Alice's message (must receive 404 not_found, not Alice's cached body).
+	bobHeaders := sameOriginHeaders(f.ti)
+	bobHeaders["Idempotency-Key"] = sharedKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, respPath, map[string]any{
+		"status":      "accepted",
+		"calendar_id": aliceCal.ID,
+	}, f.bobCookie, bobHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	if bytes.Contains(body, []byte("Design review")) || bytes.Contains(body, []byte(aliceCal.ID)) {
+		t.Fatalf("cross-Workspace response leaked Alice's cached invitation body: %s", body)
+	}
+
+	// Concurrent duplicate requests with a fresh key in Alice's Workspace serialize
+	// inside the single write transaction and send only one organizer email.
+	const concurrentKey = "550e8400-e29b-41d4-a716-446655440100"
+	const workers = 4
+	results := make(chan int, workers)
+	for range workers {
+		go func() {
+			hdrs := sameOriginHeaders(f.ti)
+			hdrs["Idempotency-Key"] = concurrentKey
+			r, _ := doJSONReq(t, f.ti, http.MethodPost, respPath, map[string]any{
+				"status":      "declined",
+				"calendar_id": aliceCal.ID,
+			}, f.aliceCookie, hdrs)
+			results <- r.StatusCode
+		}()
+	}
+	for range workers {
+		if code := <-results; code != http.StatusOK {
+			t.Fatalf("concurrent idempotent response status = %d, want 200", code)
+		}
+	}
+	waitSendAndFollowupSync(t, f.stream)
+	if got := countOutbox(t, f.isolationFixture); got != 2 {
+		t.Fatalf("outbox count after concurrent duplicate responses = %d, want 2", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 2 {
+		t.Fatalf("SMTP count after concurrent duplicate responses = %d, want 2", got)
+	}
+}

@@ -413,8 +413,12 @@ export function createWaitingMailReminderController(
   const channelId = options.channelId ?? WAITING_MAIL_REMINDER_CHANNEL_ID;
 
   let permissionPromptAttempted = false;
+  let inFlightPermissionPromise: Promise<
+    { readonly allowed: true } | { readonly allowed: false; readonly unavailable?: unknown }
+  > | null = null;
   let globalWipeEpoch = 0;
   const trackedByPendingId = new Map<string, TrackedReminderMeta>();
+  const inFlightScheduleByPendingId = new Map<string, Promise<ScheduleWaitingMailReminderResult>>();
   const cancelEpochByPendingId = new Map<string, number>();
 
   function getCancelEpoch(pendingChangeId: string): number {
@@ -428,27 +432,44 @@ export function createWaitingMailReminderController(
   async function ensurePermissionInContext(): Promise<
     { readonly allowed: true } | { readonly allowed: false; readonly unavailable?: unknown }
   > {
-    let current: NotificationPermissionSnapshot;
+    if (inFlightPermissionPromise) {
+      return inFlightPermissionPromise;
+    }
+
+    const run = (async (): Promise<
+      { readonly allowed: true } | { readonly allowed: false; readonly unavailable?: unknown }
+    > => {
+      let current: NotificationPermissionSnapshot;
+      try {
+        current = await adapter.getPermissionsAsync();
+      } catch (error) {
+        return { allowed: false, unavailable: error };
+      }
+
+      if (isPermissionAllowed(current)) {
+        return { allowed: true };
+      }
+
+      if (permissionPromptAttempted || current.canAskAgain === false) {
+        return { allowed: false };
+      }
+
+      permissionPromptAttempted = true;
+      try {
+        const requested = await adapter.requestPermissionsAsync();
+        return { allowed: isPermissionAllowed(requested) };
+      } catch (error) {
+        return { allowed: false, unavailable: error };
+      }
+    })();
+
+    inFlightPermissionPromise = run;
     try {
-      current = await adapter.getPermissionsAsync();
-    } catch (error) {
-      return { allowed: false, unavailable: error };
-    }
-
-    if (isPermissionAllowed(current)) {
-      return { allowed: true };
-    }
-
-    if (permissionPromptAttempted || current.canAskAgain === false) {
-      return { allowed: false };
-    }
-
-    permissionPromptAttempted = true;
-    try {
-      const requested = await adapter.requestPermissionsAsync();
-      return { allowed: isPermissionAllowed(requested) };
-    } catch (error) {
-      return { allowed: false, unavailable: error };
+      return await run;
+    } finally {
+      if (inFlightPermissionPromise === run) {
+        inFlightPermissionPromise = null;
+      }
     }
   }
 
@@ -464,84 +485,109 @@ export function createWaitingMailReminderController(
       return { status: 'unavailable', fallbackToInAppRow: true };
     }
 
-    const localDraftId = input.localDraftId?.trim() || null;
-    const itemKey = input.itemKey?.trim() || null;
-    const startWipeEpoch = globalWipeEpoch;
-    const startCancelEpoch = getCancelEpoch(pendingChangeId);
-
-    const permission = await ensurePermissionInContext();
-    if (
-      startWipeEpoch !== globalWipeEpoch ||
-      startCancelEpoch !== getCancelEpoch(pendingChangeId)
-    ) {
-      return { status: 'cancelled_before_schedule', fallbackToInAppRow: false };
+    const existingTracked = trackedByPendingId.get(pendingChangeId);
+    if (existingTracked) {
+      return {
+        status: 'scheduled',
+        notificationId: existingTracked.notificationId,
+        triggerAtMs: clock.now() + delayMs,
+      };
     }
 
-    if (!permission.allowed) {
-      if (permission.unavailable !== undefined) {
-        return {
-          status: 'unavailable',
-          fallbackToInAppRow: true,
-          error: permission.unavailable,
-        };
-      }
-      return { status: 'permission_denied', fallbackToInAppRow: true };
+    const existingInFlight = inFlightScheduleByPendingId.get(pendingChangeId);
+    if (existingInFlight) {
+      return existingInFlight;
     }
 
-    if (adapter.ensureChannelAsync) {
-      try {
-        await adapter.ensureChannelAsync(channelId);
-      } catch {
-        // Non-fatal on platforms without notification channels.
-      }
-    }
+    const run = (async (): Promise<ScheduleWaitingMailReminderResult> => {
+      const localDraftId = input.localDraftId?.trim() || null;
+      const itemKey = input.itemKey?.trim() || null;
+      const startWipeEpoch = globalWipeEpoch;
+      const startCancelEpoch = getCancelEpoch(pendingChangeId);
 
-    const identifier = buildWaitingMailReminderId(pendingChangeId);
-    const triggerAtMs = clock.now() + delayMs;
-    const delaySeconds = Math.max(1, Math.round(delayMs / 1_000));
-
-    try {
-      const notificationId = await adapter.scheduleNotificationAsync({
-        identifier,
-        title,
-        body,
-        triggerAtMs,
-        delaySeconds,
-        channelId,
-        data: {
-          kind: WAITING_MAIL_REMINDER_KIND,
-          pendingChangeId,
-          ...(localDraftId ? { localDraftId } : {}),
-          ...(itemKey ? { itemKey } : {}),
-        },
-      });
-
+      const permission = await ensurePermissionInContext();
       if (
         startWipeEpoch !== globalWipeEpoch ||
         startCancelEpoch !== getCancelEpoch(pendingChangeId)
       ) {
-        await adapter.cancelScheduledNotificationAsync(notificationId).catch(() => undefined);
         return { status: 'cancelled_before_schedule', fallbackToInAppRow: false };
       }
 
-      trackedByPendingId.set(pendingChangeId, {
-        pendingChangeId,
-        notificationId,
-        localDraftId,
-        itemKey,
-      });
+      if (!permission.allowed) {
+        if (permission.unavailable !== undefined) {
+          return {
+            status: 'unavailable',
+            fallbackToInAppRow: true,
+            error: permission.unavailable,
+          };
+        }
+        return { status: 'permission_denied', fallbackToInAppRow: true };
+      }
 
-      return {
-        status: 'scheduled',
-        notificationId,
-        triggerAtMs,
-      };
-    } catch (error) {
-      return {
-        status: 'unavailable',
-        fallbackToInAppRow: true,
-        error,
-      };
+      if (adapter.ensureChannelAsync) {
+        try {
+          await adapter.ensureChannelAsync(channelId);
+        } catch {
+          // Non-fatal on platforms without notification channels.
+        }
+      }
+
+      const identifier = buildWaitingMailReminderId(pendingChangeId);
+      const triggerAtMs = clock.now() + delayMs;
+      const delaySeconds = Math.max(1, Math.round(delayMs / 1_000));
+
+      try {
+        const notificationId = await adapter.scheduleNotificationAsync({
+          identifier,
+          title,
+          body,
+          triggerAtMs,
+          delaySeconds,
+          channelId,
+          data: {
+            kind: WAITING_MAIL_REMINDER_KIND,
+            pendingChangeId,
+            ...(localDraftId ? { localDraftId } : {}),
+            ...(itemKey ? { itemKey } : {}),
+          },
+        });
+
+        if (
+          startWipeEpoch !== globalWipeEpoch ||
+          startCancelEpoch !== getCancelEpoch(pendingChangeId)
+        ) {
+          await adapter.cancelScheduledNotificationAsync(notificationId).catch(() => undefined);
+          return { status: 'cancelled_before_schedule', fallbackToInAppRow: false };
+        }
+
+        trackedByPendingId.set(pendingChangeId, {
+          pendingChangeId,
+          notificationId,
+          localDraftId,
+          itemKey,
+        });
+
+        return {
+          status: 'scheduled',
+          notificationId,
+          triggerAtMs,
+        };
+      } catch (error) {
+        return {
+          status: 'unavailable',
+          fallbackToInAppRow: true,
+          error,
+        };
+      }
+    })();
+
+    inFlightScheduleByPendingId.set(pendingChangeId, run);
+    try {
+      return await run;
+    } finally {
+      if (inFlightScheduleByPendingId.get(pendingChangeId) === run) {
+        inFlightScheduleByPendingId.delete(pendingChangeId);
+      }
     }
   }
 

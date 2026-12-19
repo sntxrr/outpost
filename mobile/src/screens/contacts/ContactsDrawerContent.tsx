@@ -57,6 +57,7 @@ export interface ContactsDrawerContentProps {
   readonly trashRetentionDays?: number;
   readonly syncBanner: ContactsSyncBannerInfo | null;
   readonly busy?: boolean;
+  readonly isOffline?: boolean;
   readonly errorMessage?: string | null;
   readonly onSelectScope: (scope: ContactsScope) => void;
   readonly onCreateBook: (input: { readonly name: string; readonly color?: string }) => void | Promise<void>;
@@ -92,6 +93,7 @@ export function ContactsDrawerContent({
   trashRetentionDays = 30,
   syncBanner,
   busy = false,
+  isOffline = false,
   errorMessage = null,
   onSelectScope,
   onCreateBook,
@@ -142,7 +144,7 @@ export function ContactsDrawerContent({
   }, [books, groupsByBook]);
 
   const handleSaveBookForm = async () => {
-    if (!bookForm || busy) {
+    if (!bookForm || busy || isOffline) {
       return;
     }
     if (bookForm.mode === 'create') {
@@ -184,7 +186,7 @@ export function ContactsDrawerContent({
   };
 
   const handleSaveGroupForm = async () => {
-    if (!groupForm || busy) {
+    if (!groupForm || busy || isOffline) {
       return;
     }
     if (groupForm.mode === 'create') {
