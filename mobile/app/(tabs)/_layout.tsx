@@ -14,6 +14,7 @@ import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
+import { MailComposerHost } from '../../src/screens/email/composer';
 import { useTheme } from '../../src/theme';
 
 type TabsComponentProps = React.ComponentProps<typeof Tabs>;
@@ -91,6 +92,7 @@ function TabsShellHost({
   return (
     <AppShell activeRoute={activeRoute} onNavigate={handleNavigate} topBanner={topBanner}>
       {children}
+      <MailComposerHost />
     </AppShell>
   );
 }

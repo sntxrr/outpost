@@ -1,0 +1,142 @@
+export {
+  DEFAULT_SMTP_MAX_MESSAGE_BYTES,
+  createDefaultComposerAttachmentPickers,
+  formatByteSize,
+  hydrateDraftInlineImages,
+  prepareInlineImageInsert,
+  prepareStagedInlineImageForOffline,
+  reverseMapBodyHtmlForSave,
+  validateAttachmentAgainstLimit,
+  validateTotalMessageSize,
+  type AttachmentSizeCheckResult,
+  type ComposerAttachmentPickers,
+  type HydrateDraftInlineImagesResult,
+  type PickedLocalFile,
+  type ReverseMapSaveResult,
+  type StagedInlineImageResult,
+} from './attachment-manager';
+export {
+  attachmentFromApi,
+  buildMailDraftBody,
+  buildPendingMailDraftBodyPayload,
+  deleteDraftOnline,
+  fetchComposerBootstrapData,
+  fetchDraftById,
+  fetchRecipientSuggestions,
+  fetchReplySeed,
+  queueOfflineDraftOrSend,
+  saveDraftOnline,
+  sendDraftOnline,
+  undoOutboxSendOnline,
+  uploadDraftAttachmentOnline,
+  type ComposerBootstrapData,
+} from './composer-api';
+export {
+  ComposerMinimizeBar,
+  type ComposerMinimizeBarProps,
+} from './ComposerMinimizeBar';
+export {
+  AttachmentSourceModal,
+  FollowUpPickerModal,
+  IdentityPickerModal,
+  ScheduleSendPickerModal,
+  SignaturePickerModal,
+  buildScheduleSendPresets,
+  type AttachmentSourceModalProps,
+  type FollowUpPickerModalProps,
+  type IdentityPickerModalProps,
+  type ScheduleSendPickerModalProps,
+  type ScheduleSendPreset,
+  type SignaturePickerModalProps,
+} from './ComposerPickers';
+export {
+  SUGGEST_FOLLOW_UP_DEBOUNCE_MS,
+  detectSuggestedFollowUp,
+  evaluateSuggestedFollowUp,
+  formatFollowUpSpecLabel,
+  type FollowUpSuggestion,
+  type FollowUpSuggestionKind,
+} from './follow-up-detector';
+export {
+  PLAIN_SIGNATURE_SEPARATOR,
+  decodeHtmlEntities,
+  escapeHtml,
+  extractComposeAnalysis,
+  htmlToPlainText,
+  isDriveShareLinkURL,
+  plainTextToHtml,
+  stripAllSignatureDivs,
+  type ComposeTextAnalysis,
+} from './html-text';
+export {
+  InviteStrip,
+  createDefaultCalendarInvite,
+  isValidConferenceUrl,
+  type InviteStripProps,
+} from './InviteStrip';
+export {
+  MailComposerHost,
+  ONLINE_AUTOSAVE_DEBOUNCE_MS,
+  type MailComposerHostProps,
+} from './MailComposerHost';
+export {
+  MailComposerSheet,
+  type MailComposerSheetProps,
+} from './MailComposerSheet';
+export {
+  RecipientField,
+  isValidEmailAddress,
+  parseTypedRecipient,
+  type RecipientFieldProps,
+} from './RecipientField';
+export {
+  SEND_CHECKS_DEBOUNCE_MS,
+  candidateDismissKey,
+  detectEmptySubject,
+  detectForgottenAttachment,
+  detectRelativeDaySchedule,
+  evaluateSendChecks,
+  extractNamedRecipientCandidates,
+  filterMissingRecipientSuggestions,
+  isCandidateAlreadyCovered,
+  normalizeForRecipientMatch,
+  personMatchesCandidate,
+  type EvaluateSendChecksInput,
+  type SendCheck,
+} from './send-checks';
+export {
+  applyExplicitSignatureHtml,
+  applyExplicitSignatureText,
+  assembleDraftBodyHtml,
+  convertPlainBodyToRichParts,
+  convertRichPartsToPlainBody,
+  extractEditableBodyAndSignature,
+  matchSignatureByHtml,
+  resolveIdentityDefaultSignature,
+  signatureContentOf,
+  swapSignatureOnIdentityChangeHtml,
+  swapSignatureOnIdentityChangeText,
+  type ExtractedBodyAndSignature,
+  type IdentitySignatureSwapResult,
+  type SignatureContent,
+} from './signature-manager';
+export type {
+  ComposerAttachmentItem,
+  ComposerDraftState,
+  ComposerPreferencesSnapshot,
+  ComposerPresentationState,
+  ComposerRecipientChip,
+  ComposerSaveStatus,
+  MailAccountResource,
+  MailAddress,
+  MailDraftAttachment,
+  MailDraftBody,
+  MailDraftResource,
+  MailFollowUpSpec,
+  MailIdentityResource,
+  MailOutboxResource,
+  MailSignatureResource,
+  RecipientSuggestion,
+  UndoSendToastState,
+} from './types';
+export { UndoSendToast, type UndoSendToastProps } from './UndoSendToast';
