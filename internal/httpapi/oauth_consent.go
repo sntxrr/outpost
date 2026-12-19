@@ -52,7 +52,7 @@ func registerOAuthConsentRoutes(authedAPI huma.API, deps Dependencies) {
 	const consentPath = auth.OAuthConsentPath + "/{id}"
 
 	getOp := oauthConsentOperation("getOAuthConsent", http.MethodGet, consentPath, "Inspect a pending OAuth consent request")
-	getOp.Description = "Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections."
+	getOp.Description = "Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, sanitized device_name for mandatory first-party mobile consent, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections."
 	getOp.Errors = []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusServiceUnavailable}
 	huma.Register(authedAPI, getOp, func(ctx context.Context, input *oauthConsentIDInput) (*oauthConsentOutput, error) {
 		svc, p, err := accountService(ctx, deps)
@@ -92,7 +92,7 @@ func registerOAuthConsentRoutes(authedAPI huma.API, deps Dependencies) {
 	})
 
 	postOp := oauthConsentOperation("submitOAuthConsent", http.MethodPost, consentPath, "Approve or cancel a pending OAuth consent request")
-	postOp.Description = "Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL."
+	postOp.Description = "Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). First-party outpost-mobile authorizations always require explicit Allow or Deny confirmation (never auto-skipped) and propagate sanitized device_name onto the issued code. Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL."
 	postOp.Errors = []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusServiceUnavailable}
 	huma.Register(authedAPI, postOp, func(ctx context.Context, input *submitOAuthConsentInput) (*submitOAuthConsentOutput, error) {
 		svc, p, err := accountService(ctx, deps)

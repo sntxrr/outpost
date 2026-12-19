@@ -58,6 +58,7 @@ type capabilityOutput struct {
 			ReadOnly     bool                           `json:"read_only"`
 			PreviewTools *drive.PreviewToolCapabilities `json:"preview_tools,omitempty"`
 		} `json:"drive"`
+		Capabilities []string `json:"capabilities" nullable:"false" doc:"Named server-support capabilities advertised by this Instance (ADR-0037). Per-Instance Admin feature toggles remain under features."`
 	}
 }
 
@@ -131,6 +132,7 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		}
 		out.Body.Features.ShareLinks = out.Body.Features.Drive && deps.Shares != nil && deps.Shares() != nil && sharesEnabled
 		out.Body.Features.WebPush = deps.WebPush != nil && deps.WebPush() != nil && webPushEnabled
+		out.Body.Capabilities = instanceCapabilities()
 		return out, nil
 	})
 }

@@ -115,7 +115,7 @@ type OAuthConsentResource struct {
 	SelectedPermissions MCPPermissions       `json:"selected_permissions"`
 	AllowedIdentityIDs  []string             `json:"allowed_identity_ids" nullable:"false"`
 	DisplayName         string               `json:"display_name,omitempty"`
-	DeviceName          string               `json:"device_name,omitempty"`
+	DeviceName          string               `json:"device_name,omitempty" doc:"Sanitized human-readable device name shown during first-party mobile consent."`
 	SendingIdentities   []MCPSendingIdentity `json:"sending_identities" nullable:"false"`
 }
 
@@ -643,7 +643,11 @@ func (s *Service) SubmitOAuthConsent(ctx context.Context, p *authctx.Principal, 
 
 		// Allow — built-in native Outpost app (purpose == 'api').
 		if approval.Purpose != "mcp" {
-			admin := hasOAuthScope(approval.Scopes, ScopeAdmin)
+			normScopes, err := NormalizeOAuthScopesForClient(approval.ClientID, "api", approval.Scopes)
+			if err != nil {
+				return err
+			}
+			admin := hasOAuthScope(normScopes, ScopeAdmin)
 			if err := s.AuthorizeMutation(ctx, q, p, admin, admin); err != nil {
 				return err
 			}
@@ -658,16 +662,24 @@ func (s *Service) SubmitOAuthConsent(ctx context.Context, p *authctx.Principal, 
 			if err != nil {
 				return err
 			}
+			var meta OAuthDeviceMetadata
+			if approval.ClientID == ClientIDMobile {
+				meta = sanitizeOAuthDeviceMetadata(OAuthDeviceMetadata{
+					DeviceName:     approval.DeviceName,
+					DevicePlatform: approval.DevicePlatform,
+					AppVersion:     approval.AppVersion,
+				})
+			}
 			if err := q.InsertOAuthCode(ctx, sqlcgen.InsertOAuthCodeParams{
 				CodeHash:       hashOpaqueToken("oauth.code", code),
 				ClientID:       approval.ClientID,
 				SessionID:      p.TokenID,
 				RedirectUri:    approval.RedirectUri,
 				Challenge:      approval.Challenge,
-				Scopes:         approval.Scopes,
-				DeviceName:     approval.DeviceName,
-				DevicePlatform: approval.DevicePlatform,
-				AppVersion:     approval.AppVersion,
+				Scopes:         normScopes,
+				DeviceName:     meta.DeviceName,
+				DevicePlatform: meta.DevicePlatform,
+				AppVersion:     meta.AppVersion,
 				ExpiresAt:      db.FormatTime(now.Add(codeLifetime)),
 			}); err != nil {
 				return err
@@ -903,7 +915,7 @@ func (s *Service) buildOAuthConsentResourceTx(
 		StepUpSatisfied:    IsStepUpValidAt(p, now),
 		ExpiresAt:          expiresAt,
 		AllowedIdentityIDs: []string{},
-		DeviceName:         strings.TrimSpace(approval.DeviceName),
+		DeviceName:         SanitizeOAuthDeviceName(approval.DeviceName),
 		SendingIdentities:  []MCPSendingIdentity{},
 	}
 

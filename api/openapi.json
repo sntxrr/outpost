@@ -2789,6 +2789,13 @@
       "CapabilityOutputBody": {
         "additionalProperties": false,
         "properties": {
+          "capabilities": {
+            "description": "Named server-support capabilities advertised by this Instance (ADR-0037). Per-Instance Admin feature toggles remain under features.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "drive": {
             "$ref": "#/components/schemas/DriveStruct"
           },
@@ -2802,7 +2809,8 @@
         "required": [
           "limits",
           "features",
-          "drive"
+          "drive",
+          "capabilities"
         ],
         "type": "object"
       },
@@ -5869,6 +5877,11 @@
           },
           "existing_name": {
             "type": "string"
+          },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
           },
           "request_id": {
             "description": "Correlation ID for the failing request.",
@@ -13170,6 +13183,13 @@
             "description": "Current major HTTP API version.",
             "type": "string"
           },
+          "capabilities": {
+            "description": "Named Instance-level capabilities supported by this server.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "forgot_password_enabled": {
             "description": "True when signed-out Users can request a password reset email from /login.",
             "type": "boolean"
@@ -13204,6 +13224,16 @@
             "description": "Minimum client API version supported by this Instance.",
             "type": "string"
           },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision this Instance accepts before returning app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "mobile_protocol_revision": {
+            "description": "Current whole-number mobile protocol revision supported by this Instance.",
+            "format": "int64",
+            "type": "integer"
+          },
           "oauth": {
             "$ref": "#/components/schemas/OAuthMeta",
             "description": "OAuth 2.0 PKCE discovery endpoints."
@@ -13232,6 +13262,11 @@
               "public_url_not_https"
             ],
             "type": "string"
+          },
+          "warn_mobile_protocol_revision": {
+            "description": "Mobile protocol revision below which apps show an update-soon warning.",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
@@ -13239,6 +13274,10 @@
           "server_version",
           "api_version",
           "min_client_api_version",
+          "mobile_protocol_revision",
+          "min_mobile_protocol_revision",
+          "warn_mobile_protocol_revision",
+          "capabilities",
           "initialized",
           "login_modes",
           "forgot_password_enabled",
@@ -14165,6 +14204,7 @@
             "type": "string"
           },
           "device_name": {
+            "description": "Sanitized human-readable device name shown during first-party mobile consent.",
             "type": "string"
           },
           "display_name": {
@@ -16492,6 +16532,11 @@
               "array",
               "null"
             ]
+          },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
           },
           "request_id": {
             "description": "Correlation ID for the failing request.",
@@ -20118,6 +20163,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "min_mobile_protocol_revision": {
+            "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "pruned_before_seq": {
             "description": "Highest workspace_changes sequence number pruned for this Workspace (inclusive). Any since \u003c pruned_before_seq requires a full resync.",
             "format": "int64",
@@ -23464,7 +23514,7 @@
     }
   },
   "info": {
-    "description": "Outpost personal workspace and productivity suite HTTP API.",
+    "description": "Outpost personal workspace and productivity suite HTTP API. Mobile clients send X-Outpost-Mobile-Protocol (integer revision); requests below min_mobile_protocol_revision are refused before token validation with HTTP 426 Upgrade Required and RFC 9457 code app_too_old (carrying min_mobile_protocol_revision).",
     "title": "Outpost API",
     "version": "0.0.0-dev"
   },
@@ -67347,6 +67397,22 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol); optional for desktop, web, and MCP clients.",
+            "in": "query",
+            "name": "mobile_protocol_revision",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional integer mobile protocol revision header. Enforced for outpost-mobile when mobile_protocol_revision is omitted.",
+            "in": "header",
+            "name": "X-Outpost-Mobile-Protocol",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -67377,6 +67443,36 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "426": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67395,6 +67491,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67413,6 +67515,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67431,6 +67539,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67491,6 +67605,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67529,6 +67649,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67547,6 +67673,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67567,7 +67699,7 @@
     },
     "/api/v1/oauth/consent/{id}": {
       "get": {
-        "description": "Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.",
+        "description": "Returns session-bound consent details for a pending MCP (CIMD or DCR) or built-in native Outpost app authorization request, including verified CIMD origin vs. DCR unverified badge metadata, redirect host and loopback flag, sanitized device_name for mandatory first-party mobile consent, live Admin ceiling, User MCP state, Sending Identity options, and saved draft selections.",
         "operationId": "getOAuthConsent",
         "parameters": [
           {
@@ -67791,7 +67923,7 @@
         ]
       },
       "post": {
-        "description": "Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.",
+        "description": "Consumes a single-use OAuth approval and returns the validated client redirect URL (including RFC 9207 iss and state). First-party outpost-mobile authorizations always require explicit Allow or Deny confirmation (never auto-skipped) and propagate sanitized device_name onto the issued code. Allow on MCP approvals requires Step-up Re-authentication (returning 403 step_up_required without consuming the approval while preserving submitted draft selections), User MCP enabled (403 mcp_user_disabled), a non-empty Admin ceiling (403 mcp_admin_ceiling_empty), and at least one permitted capability (422 mcp_no_permissions_selected). Deny consumes the approval without Step-up and returns an access_denied redirect URL.",
         "operationId": "submitOAuthConsent",
         "parameters": [
           {
@@ -67959,6 +68091,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -67977,6 +68115,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68005,6 +68149,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68023,6 +68173,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68041,6 +68197,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68099,6 +68261,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68117,6 +68285,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68135,6 +68309,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68156,6 +68336,16 @@
     "/api/v1/oauth/token": {
       "post": {
         "operationId": "oauthToken",
+        "parameters": [
+          {
+            "description": "Integer mobile protocol revision header. Enforced for outpost-mobile before token validation (unless supplied via mobile_protocol_revision); optional for desktop and MCP clients.",
+            "in": "header",
+            "name": "X-Outpost-Mobile-Protocol",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/x-www-form-urlencoded": {
@@ -68185,6 +68375,10 @@
                     "type": "string"
                   },
                   "grant_type": {
+                    "type": "string"
+                  },
+                  "mobile_protocol_revision": {
+                    "description": "Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol) and checked before token validation; optional for desktop and MCP clients.",
                     "type": "string"
                   },
                   "redirect_uri": {
@@ -68228,6 +68422,36 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OAuth protocol error"
+          },
+          "426": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68246,6 +68470,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -68264,6 +68494,12 @@
                   "properties": {
                     "error": {
                       "type": "string"
+                    },
+                    "error_description": {
+                      "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "type": "integer"
                     }
                   },
                   "required": [
@@ -82567,6 +82803,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
                       "type": "string"
@@ -82639,6 +82880,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
@@ -82842,6 +83088,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
@@ -83197,6 +83448,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
                       "type": "string"
@@ -83269,6 +83525,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_mobile_protocol_revision": {
+                      "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "request_id": {
                       "description": "Correlation ID for the failing request.",
