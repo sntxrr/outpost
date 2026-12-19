@@ -43,7 +43,7 @@ export const settingsGroups: { label: string; sections: SettingsSection[] }[] = 
     label: 'Account',
     sections: [
       { id: 'profile', label: 'Profile & Appearance', icon: UserRound, to: '/settings/profile', keywords: ['name', 'theme', 'dark mode', 'colors'] },
-      { id: 'security', label: 'Security', icon: Shield, to: '/settings/security', keywords: ['password', 'sessions', 'two-step', '2fa', 'activity'] },
+      { id: 'security', label: 'Security', icon: Shield, to: '/settings/security', keywords: ['password', 'sessions', 'devices', 'mobile', 'qr', 'pairing', 'two-step', '2fa', 'activity'] },
       { id: 'connected-apps', label: 'Connected apps', icon: Plug, to: '/settings/connected-apps', keywords: ['app passwords', 'dav', 'caldav', 'carddav', 'mcp', 'ai assistants', 'oauth', 'tokens'] },
     ],
   },
@@ -78,7 +78,8 @@ export const settingsControls: SettingsControl[] = [
   { id: 'appearance', label: 'Appearance', section: 'profile', hash: 'appearance', keywords: ['theme', 'dark mode', 'light mode', 'palette', 'color mode'] },
   { id: 'change-password', label: 'Change password', section: 'security', hash: 'change-password', keywords: ['password'] },
   { id: 'two-factor', label: 'Two-step verification', section: 'security', hash: 'two-factor', keywords: ['2fa', 'two-factor', 'totp', 'authenticator', 'recovery codes', 'two-step'] },
-  { id: 'sessions', label: 'Signed-in devices', section: 'security', hash: 'sessions', keywords: ['sessions', 'sign out', 'devices'] },
+  { id: 'connect-mobile-app', label: 'Connect mobile app', section: 'security', hash: 'connect-mobile-app', keywords: ['mobile', 'phone', 'qr', 'pairing', 'ios', 'android'] },
+  { id: 'sessions', label: 'Signed-in devices', section: 'security', hash: 'sessions', keywords: ['sessions', 'sign out', 'devices', 'mobile', 'phone'] },
   { id: 'app-passwords', label: 'App passwords', section: 'connected-apps', hash: 'app-passwords', keywords: ['app password', 'dav password'] },
   { id: 'add-mail-account', label: 'Add a mail account', section: 'mail', hash: 'add-mail-account', keywords: ['imap', 'smtp', 'gmail', 'outlook', 'pop3'] },
   {
