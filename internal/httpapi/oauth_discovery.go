@@ -2,16 +2,15 @@ package httpapi
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/config"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 )
 
@@ -173,68 +172,20 @@ func checkWellKnownOrigin(r *http.Request, cfgFn func() *config.Config) bool {
 	return match
 }
 
-// isVerifiedHTTPS reports whether r arrived over direct TLS or a trusted proxy
-// asserting X-Forwarded-Proto: https.
-func isVerifiedHTTPS(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if r.TLS != nil {
-		return true
-	}
-	info := ClientInfoFromContext(r.Context())
-	return info.FromTrustedProxy && strings.EqualFold(info.Scheme, "https")
-}
-
 // mcpTokenTransportAllowed enforces mandatory verified HTTPS on off-loopback
 // MCP token exchanges. Plain HTTP is allowed only when OUTPOST_PUBLIC_URL is
 // an http:// loopback URL and both the connecting peer and resolved client IP
 // are loopback addresses.
 func mcpTokenTransportAllowed(r *http.Request, cfg *config.Config) bool {
-	if isVerifiedHTTPS(r) {
+	var trusted []netip.Prefix
+	if cfg != nil {
+		trusted = cfg.TrustedProxyPrefixes()
+	}
+	if httpx.IsSecureRequest(r, trusted) {
 		return true
 	}
 	if cfg == nil {
 		return false
 	}
-	u := cfg.ParsedPublicURL()
-	if u == nil {
-		parsed, err := url.Parse(canonicalPublicURL(cfg))
-		if err != nil {
-			return false
-		}
-		u = parsed
-	}
-	if !strings.EqualFold(u.Scheme, "http") || !isLoopbackHost(u.Hostname()) {
-		return false
-	}
-	if !isLoopbackAddrString(r.RemoteAddr) {
-		return false
-	}
-	if info := ClientInfoFromContext(r.Context()); info.IP != "" && !isLoopbackAddrString(info.IP) {
-		return false
-	}
-	return true
-}
-
-func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	return err == nil && addr.Unmap().IsLoopback()
-}
-
-func isLoopbackAddrString(raw string) bool {
-	host := strings.TrimSpace(raw)
-	if host == "" {
-		return false
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Unmap().IsLoopback()
+	return httpx.IsSameMachineLoopback(r, cfg.ParsedPublicURL(), trusted)
 }

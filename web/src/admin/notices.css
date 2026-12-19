@@ -47,6 +47,12 @@
     color: var(--text-secondary);
     overflow-wrap: anywhere;
   }
+  .insecure-http-notice code {
+    @apply rounded px-1 py-0.5 text-xs;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
   @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
     :root[data-surface="hybrid"] .insecure-http-notice {
       background: color-mix(in oklab, var(--status-warn) 9%, var(--bg-canvas));
@@ -57,10 +63,87 @@
     }
   }
 
+  /* General Instance HTTPS and reverse-proxy diagnostic warning (Admin General & Overview). */
+  .admin-https-diagnostic {
+    @apply flex items-start gap-2.5 px-3 py-3 text-sm leading-relaxed;
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-canvas));
+    border-block: 1px solid color-mix(in oklab, var(--status-warn) 35%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+    color: var(--text-primary);
+  }
+  .admin-https-diagnostic > svg {
+    @apply mt-0.5 shrink-0;
+    color: var(--status-warn);
+  }
+  .admin-https-diagnostic-body {
+    @apply grid min-w-0 flex-1 gap-1;
+    overflow-wrap: anywhere;
+  }
+  .admin-https-diagnostic-heading {
+    @apply flex flex-wrap items-center gap-2;
+  }
+  .admin-https-diagnostic-heading strong {
+    @apply font-semibold;
+    color: var(--text-primary);
+  }
+  .admin-https-diagnostic-badge {
+    @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium;
+    background: color-mix(in oklab, var(--status-warn) 16%, var(--bg-canvas));
+    border: 1px solid color-mix(in oklab, var(--status-warn) 40%, var(--border-hairline));
+    color: var(--text-primary);
+  }
+  .admin-https-diagnostic-body p {
+    @apply m-0 text-xs leading-relaxed;
+    color: var(--text-secondary);
+  }
+  .admin-https-diagnostic-fix > span {
+    @apply font-medium;
+    color: var(--text-primary);
+  }
+  .admin-https-diagnostic-meta {
+    color: var(--text-muted);
+  }
+  .admin-https-diagnostic code {
+    @apply rounded px-1 py-0.5 text-xs;
+    font-family: var(--font-mono);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+
+  @media (width >= 768px) and (not ((pointer: coarse) and (height < 500px))) {
+    :root[data-surface="inset"] .admin-https-diagnostic {
+      @apply rounded-xl px-4 py-3.5;
+      background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-subtle));
+      border: 1px solid color-mix(in oklab, var(--status-warn) 38%, var(--border-hairline));
+      border-inline-start: 3px solid var(--status-warn);
+    }
+    :root[data-surface="inset"] .admin-https-diagnostic code {
+      background: var(--bg-canvas);
+    }
+    :root[data-surface="hybrid"] .admin-https-diagnostic {
+      @apply rounded-lg px-4 py-3;
+      background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+      border: 1px solid color-mix(in oklab, var(--status-warn) 32%, var(--border-hairline));
+      border-inline-start: 3px solid var(--status-warn);
+    }
+    :root[data-surface="flat"] .admin-https-diagnostic {
+      @apply px-3.5 py-3;
+      border-radius: 0.25rem;
+      background: transparent;
+      border: 1px solid var(--border-hairline);
+      border-inline-start: 2px solid var(--status-warn);
+    }
+  }
+
   @media (forced-colors: active) {
-    .insecure-http-notice {
+    .insecure-http-notice,
+    .admin-https-diagnostic {
       border: 1px solid CanvasText;
       border-inline-start: 3px solid CanvasText;
+    }
+    .admin-https-diagnostic-badge {
+      border: 1px solid CanvasText;
     }
   }
 }

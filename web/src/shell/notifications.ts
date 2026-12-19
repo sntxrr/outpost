@@ -290,7 +290,7 @@ export function buildAdminSystemNotifications(instance?: { insecure_http_warning
     group: 'admin',
     tone: 'warn',
     title: 'Insecure HTTP',
-    detail: 'Outpost is using unencrypted HTTP on a non-loopback address. Configure an HTTPS public URL to protect credentials and sessions in transit.',
+    detail: 'The next release of Outpost will refuse plain-HTTP sign-in. Set OUTPOST_PUBLIC_URL to https:// behind a TLS reverse proxy with OUTPOST_TRUSTED_PROXIES (or direct TLS), or test early with OUTPOST_HTTPS_ENFORCEMENT=enforce.',
     actionLabel: 'System overview',
     destination: { to: '/admin/system' },
     testID: 'notification-insecure-http',

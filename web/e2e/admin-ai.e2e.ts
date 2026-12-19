@@ -823,3 +823,59 @@ mcpConfigLockedTest.describe('Admin Settings -> AI (MCP config locks & HTTPS pro
     },
   );
 });
+
+const generalProxyWarningTest = test.extend({});
+generalProxyWarningTest.describe('General Admin HTTPS proxy warning (decoupled from MCP)', () => {
+  generalProxyWarningTest.use({
+    httpsProxy: true,
+    ignoreHTTPSErrors: true,
+    extraEnv: {
+      OUTPOST_TRUSTED_PROXIES: '',
+      OUTPOST_MCP_ENABLED: 'false',
+    },
+    viewport: { width: 1440, height: 900 },
+  });
+
+  generalProxyWarningTest(
+    'surfaces the general Admin proxy diagnostic warning on General and Overview even when MCP is disabled',
+    async ({ page, context, origin }) => {
+      const { consoleErrors, pageErrors } = trackPageErrors(page);
+      await post(context, origin, '/auth/setup', admin);
+
+      // Confirm MCP is disabled while GET /api/v1/admin/settings reports the general proxy diagnostic.
+      const mcp = await fetchAdminMCP(context, origin);
+      expect(mcp.enabled).toBe(false);
+      const settingsResp = await context.request.get(origin + '/api/v1/admin/settings');
+      await expect(settingsResp).toBeOK();
+      const settings = await settingsResp.json() as {
+        https_proxy_diagnostic?: { status: string; warning: boolean; untrusted_proxy_detected: boolean };
+      };
+      expect(settings.https_proxy_diagnostic?.warning).toBe(true);
+      expect(settings.https_proxy_diagnostic?.status).toBe('untrusted_proxy');
+      expect(settings.https_proxy_diagnostic?.untrusted_proxy_detected).toBe(true);
+
+      // General settings shows the warning decoupled from MCP.
+      await page.goto('/admin/general');
+      const generalWarning = page.getByTestId('admin-https-proxy-warning');
+      await expect(generalWarning).toBeVisible();
+      await expect(generalWarning).toHaveAttribute('data-status', 'untrusted_proxy');
+      await expect(generalWarning).toContainText('Reverse proxy is not trusted');
+      await expect(generalWarning).toContainText('OUTPOST_TRUSTED_PROXIES');
+      await expect(generalWarning).toContainText('X-Forwarded-Proto: https');
+
+      // System overview also surfaces the general Admin proxy diagnostic warning.
+      await page.goto('/admin/system');
+      const systemWarning = page.getByTestId('admin-https-proxy-warning');
+      await expect(systemWarning).toBeVisible();
+      await expect(systemWarning).toContainText('OUTPOST_TRUSTED_PROXIES');
+
+      // Phone viewport (390px) stays free of horizontal overflow.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(systemWarning).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+
+      expect(consoleErrors, 'No console errors on Admin proxy warning screens').toEqual([]);
+      expect(pageErrors, 'No uncaught page errors on Admin proxy warning screens').toEqual([]);
+    },
+  );
+});

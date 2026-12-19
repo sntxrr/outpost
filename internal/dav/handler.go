@@ -16,6 +16,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -63,8 +64,9 @@ type Authenticator interface {
 
 // Options configures the embedded CalDAV and CardDAV Handler. All collaborators
 // except Logger (which defaults to slog.Default), Tasks (optional; nil leaves
-// _tasks hidden), and VirtualCalendarPreferences (optional; nil leaves virtual
-// calendars hidden) are required.
+// _tasks hidden), VirtualCalendarPreferences (optional; nil leaves virtual
+// calendars hidden), and Config (optional; nil disables Enforce-mode HTTPS
+// checks in isolated unit tests) are required.
 type Options struct {
 	Store                      *db.Store
 	Auth                       Authenticator
@@ -72,6 +74,7 @@ type Options struct {
 	Contacts                   *contacts.Service
 	Tasks                      *tasks.Service
 	VirtualCalendarPreferences VirtualCalendarPreferencesFunc
+	Config                     func() *config.Config
 	Logger                     *slog.Logger
 }
 
@@ -84,6 +87,7 @@ type Handler struct {
 	contacts     *contacts.Service
 	tasks        *tasks.Service
 	virtualPrefs VirtualCalendarPreferencesFunc
+	config       func() *config.Config
 	logger       *slog.Logger
 }
 
@@ -113,6 +117,7 @@ func NewHandler(opts Options) (*Handler, error) {
 		contacts:     opts.Contacts,
 		tasks:        opts.Tasks,
 		virtualPrefs: opts.VirtualCalendarPreferences,
+		config:       opts.Config,
 		logger:       logger,
 	}, nil
 }
@@ -162,12 +167,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		redirectWellKnownDAV(w, r)
 		return
 	}
+	if !h.httpsAllowed(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.Error(w, "HTTPS is required", http.StatusForbidden)
+		return
+	}
 	if r.Method == http.MethodOptions {
 		w.Header().Set("DAV", davCompliance)
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	h.serveDAV(w, r)
+}
+
+func (h *Handler) httpsAllowed(r *http.Request) bool {
+	if h.config == nil {
+		return true
+	}
+	cfg := h.config()
+	if cfg == nil || !cfg.HTTPSEnforced() {
+		return true
+	}
+	if cfg.InLimitedHTTPState() {
+		return false
+	}
+	trusted := cfg.TrustedProxyPrefixes()
+	return httpx.IsSecureRequest(r, trusted) || httpx.IsSameMachineLoopback(r, cfg.ParsedPublicURL(), trusted)
 }
 
 type davFailure struct {

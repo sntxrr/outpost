@@ -138,8 +138,8 @@ func (c *mcpClient) PostRaw(t *testing.T, body []byte, overrideHeaders map[strin
 	if err != nil {
 		t.Fatalf("new /mcp request: %v", err)
 	}
-	// TestInstance binds an ephemeral loopback port while OUTPOST_PUBLIC_URL
-	// defaults to http://127.0.0.1:8080; send the canonical public Host by default.
+	// When OUTPOST_PUBLIC_URL is overridden to a different host than the bound
+	// TestInstance listener, send the canonical public Host by default.
 	if cfg := c.ti.Instance.Config(); cfg != nil {
 		if pub := cfg.ParsedPublicURL(); pub != nil && pub.Host != "" {
 			req.Host = pub.Host

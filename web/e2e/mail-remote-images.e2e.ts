@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, blockExternalRequests, connectLocalBridgeMailAccount, expect, type FakeMailServer, post, test, trackCSPViolations } from './instance';
+import { admin, blockExternalRequests, connectLocalBridgeMailAccount, expect, type FakeMailServer, newTestContext, post, test, trackCSPViolations } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -132,7 +132,7 @@ test('loads remote images straight from the sender with no referrer when the Adm
   origin,
   fakeMail,
 }) => {
-  const context = await browser.newContext({ baseURL: origin });
+  const context = await newTestContext(browser, { baseURL: origin });
   try {
     const externalRequests = await blockExternalRequests(context, origin);
     const senderRequests: { referer?: string }[] = [];

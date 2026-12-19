@@ -624,15 +624,16 @@ func setupCLISearchAdmin(t *testing.T, ti *testutil.TestInstance) (*http.Cookie,
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup status = %d body = %s", resp.StatusCode, raw)
 	}
+	cookieName := apiclient.SessionCookieName(ti)
 	var sessionCookie *http.Cookie
 	for _, c := range resp.Cookies() {
-		if c.Name == "outpost_session" {
+		if c.Name == cookieName {
 			sessionCookie = c
 			break
 		}
 	}
 	if sessionCookie == nil {
-		t.Fatal("missing outpost_session cookie from setup")
+		t.Fatalf("missing %s cookie from setup", cookieName)
 	}
 	var payload struct {
 		User struct {
@@ -666,12 +667,13 @@ func cliLoginAdmin(t *testing.T, ti *testutil.TestInstance) *http.Cookie {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("login status = %d body = %s", resp.StatusCode, raw)
 	}
+	cookieName := apiclient.SessionCookieName(ti)
 	for _, c := range resp.Cookies() {
-		if c.Name == "outpost_session" {
+		if c.Name == cookieName {
 			return c
 		}
 	}
-	t.Fatal("missing outpost_session cookie from login")
+	t.Fatalf("missing %s cookie from login", cookieName)
 	return nil
 }
 

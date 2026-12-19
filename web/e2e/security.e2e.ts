@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { admin, expect, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
+import { admin, expect, newTestContext, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
 
 const iPhone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 
@@ -8,7 +8,7 @@ test('Security fits on one screen, with every change in a dialog', async ({ page
   await page.setViewportSize({ width: 1440, height: 900 });
   await post(context, origin, '/auth/setup', admin);
   // A second session, signed in from a phone.
-  const phone = await browser.newContext({ baseURL: origin, userAgent: iPhone });
+  const phone = await newTestContext(browser, { baseURL: origin, userAgent: iPhone });
   try {
     await post(phone, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     await post(context, origin, '/me/app-passwords', { label: 'Laptop calendar', access: 'read_only' });
@@ -320,5 +320,230 @@ test.describe('HTTPS session cookie', () => {
     const cookiesAfterLogout = await context.cookies(origin);
     expect(cookiesAfterLogout.some((c) => c.name === '__Host-outpost_session')).toBe(false);
     expect(cookiesAfterLogout.some((c) => c.name === 'outpost_session')).toBe(false);
+  });
+});
+
+test.describe('HTTPS enforcement pre-form refusal pages', () => {
+  const httpsRequiredTest = test.extend({});
+  httpsRequiredTest.describe('https_required', () => {
+    httpsRequiredTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'https://outpost.example.test',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    httpsRequiredTest('renders https_required refusal with safe https_url CTA before any password input across all account routes', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as {
+        sign_in_refused_reason?: string;
+        https_url?: string;
+        insecure_http_warning: boolean;
+      };
+      expect(meta.sign_in_refused_reason).toBe('https_required');
+      expect(meta.https_url).toBe('https://outpost.example.test');
+      expect(meta.insecure_http_warning).toBe(false);
+
+      // Record any transient <input type="password"> or <form> inserted from initial load through refusal.
+      await page.addInitScript(() => {
+        const state = { passwordInputs: 0, forms: 0 };
+        (window as unknown as { __refusalAudit: typeof state }).__refusalAudit = state;
+        const scan = (root: ParentNode) => {
+          state.passwordInputs += root.querySelectorAll('input[type="password"]').length;
+          state.forms += root.querySelectorAll('form').length;
+        };
+        const observer = new MutationObserver(() => {
+          if (document.documentElement) scan(document.documentElement);
+        });
+        observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type'] });
+      });
+
+      // Hold /api/v1/meta on /login until the app shell mounts so any pre-meta password form flash is caught.
+      let releaseMeta!: () => void;
+      const metaGate = new Promise<void>((resolve) => {
+        releaseMeta = resolve;
+      });
+      let metaIntercepted!: () => void;
+      const metaSeen = new Promise<void>((resolve) => {
+        metaIntercepted = resolve;
+      });
+      await page.route('**/api/v1/meta', async (route) => {
+        metaIntercepted();
+        await metaGate;
+        await route.continue();
+      });
+      const navPromise = page.goto('/login?next=%2Fmail');
+      await metaSeen;
+      await expect(page.locator('#root')).toBeAttached();
+      const midLoadAudit = await page.evaluate(() => (window as unknown as { __refusalAudit: { passwordInputs: number; forms: number } }).__refusalAudit);
+      expect(midLoadAudit).toEqual({ passwordInputs: 0, forms: 0 });
+      releaseMeta();
+      await navPromise;
+      await page.unroute('**/api/v1/meta');
+
+      const routes: Array<{ path: string; expectedHref: string }> = [
+        { path: '/setup', expectedHref: 'https://outpost.example.test/setup?next=%2F' },
+        { path: '/login?next=%2Fmail', expectedHref: 'https://outpost.example.test/login?next=%2Fmail' },
+        { path: '/register', expectedHref: 'https://outpost.example.test/register?next=%2F' },
+        { path: '/invite#token=invTok123', expectedHref: 'https://outpost.example.test/invite#token=invTok123' },
+        { path: '/forgot-password', expectedHref: 'https://outpost.example.test/forgot-password?next=%2F' },
+        { path: '/reset/password#token=rstTok456', expectedHref: 'https://outpost.example.test/reset/password#token=rstTok456' },
+        { path: '/reset/totp#token=totpTok789', expectedHref: 'https://outpost.example.test/reset/totp#token=totpTok789' },
+      ];
+
+      await page.setViewportSize({ width: 1280, height: 800 });
+      for (const { path, expectedHref } of routes) {
+        await page.goto(path);
+        const refusal = page.getByTestId('https-refusal');
+        await expect(refusal, `refusal visible on ${path}`).toBeVisible();
+        await expect(refusal).toHaveAttribute('data-reason', 'https_required');
+        await expect(page.locator('input[type="password"]')).toHaveCount(0);
+        await expect(page.locator('form')).toHaveCount(0);
+        const audit = await page.evaluate(() => (window as unknown as { __refusalAudit: { passwordInputs: number; forms: number } }).__refusalAudit);
+        expect(audit, `no transient password/form DOM insertion on ${path}`).toEqual({ passwordInputs: 0, forms: 0 });
+        const cta = refusal.getByTestId('https-refusal-cta');
+        await expect(cta).toHaveAttribute('href', expectedHref);
+        await expect(cta).toHaveAttribute('referrerpolicy', 'no-referrer');
+        const urlBox = refusal.getByTestId('https-refusal-url');
+        await expect(urlBox).toContainText('https://outpost.example.test');
+        await expect(urlBox).not.toContainText('invTok123');
+        await expect(urlBox).not.toContainText('rstTok456');
+        await expect(urlBox).not.toContainText('totpTok789');
+      }
+
+      // Phone viewport stays free of horizontal overflow.
+      await page.goto('/login');
+      const refusal = page.getByTestId('https-refusal');
+      await expect(refusal).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(refusal.getByTestId('https-refusal-cta')).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    });
+  });
+
+  const untrustedProxyTest = test.extend({});
+  untrustedProxyTest.describe('untrusted_proxy', () => {
+    untrustedProxyTest.use({
+      httpsProxy: true,
+      ignoreHTTPSErrors: true,
+      extraEnv: {
+        OUTPOST_TRUSTED_PROXIES: '',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    untrustedProxyTest('renders untrusted_proxy refusal naming OUTPOST_TRUSTED_PROXIES with no https:// loop or password input', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as {
+        sign_in_refused_reason?: string;
+        https_url?: string;
+        insecure_http_warning: boolean;
+      };
+      expect(meta.sign_in_refused_reason).toBe('untrusted_proxy');
+      expect(meta.https_url).toBeUndefined();
+      expect(meta.insecure_http_warning).toBe(false);
+
+      for (const path of ['/setup', '/login', '/register', '/invite', '/forgot-password', '/reset/password', '/reset/totp']) {
+        await page.goto(path);
+        const refusal = page.getByTestId('https-refusal');
+        await expect(refusal, `untrusted_proxy refusal visible on ${path}`).toBeVisible();
+        await expect(refusal).toHaveAttribute('data-reason', 'untrusted_proxy');
+        await expect(refusal).toContainText('OUTPOST_TRUSTED_PROXIES');
+        await expect(page.locator('input[type="password"]')).toHaveCount(0);
+        await expect(page.locator('a[href^="https://"]')).toHaveCount(0);
+        await expect(refusal.getByTestId('https-refusal-cta')).toHaveCount(0);
+      }
+    });
+  });
+
+  const publicURLNotHTTPSTest = test.extend({});
+  publicURLNotHTTPSTest.describe('public_url_not_https', () => {
+    publicURLNotHTTPSTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'http://outpost.example.test',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    publicURLNotHTTPSTest('renders public_url_not_https refusal naming OUTPOST_PUBLIC_URL and suppresses insecure_http_warning', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as {
+        sign_in_refused_reason?: string;
+        https_url?: string;
+        insecure_http_warning: boolean;
+      };
+      expect(meta.sign_in_refused_reason).toBe('public_url_not_https');
+      expect(meta.https_url).toBeUndefined();
+      expect(meta.insecure_http_warning).toBe(false);
+
+      for (const path of ['/setup', '/login', '/register', '/forgot-password', '/reset/password']) {
+        await page.goto(path);
+        const refusal = page.getByTestId('https-refusal');
+        await expect(refusal, `public_url_not_https refusal visible on ${path}`).toBeVisible();
+        await expect(refusal).toHaveAttribute('data-reason', 'public_url_not_https');
+        await expect(refusal).toContainText('OUTPOST_PUBLIC_URL');
+        await expect(page.locator('input[type="password"]')).toHaveCount(0);
+        await expect(page.locator('a[href^="https://"]')).toHaveCount(0);
+      }
+    });
+  });
+
+  const warnModeTest = test.extend({});
+  warnModeTest.describe('Warn mode vs Enforce suppression', () => {
+    warnModeTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'http://outpost.example.test',
+      },
+    });
+
+    warnModeTest('allows sign-in in Warn mode and displays the reworded next-release banner and notification', async ({ page, context, origin }) => {
+      const metaResp = await context.request.get(origin + '/api/v1/meta');
+      await expect(metaResp).toBeOK();
+      const meta = await metaResp.json() as { sign_in_refused_reason?: string; insecure_http_warning: boolean };
+      expect(meta.sign_in_refused_reason).toBeUndefined();
+      expect(meta.insecure_http_warning).toBe(true);
+
+      await post(context, origin, '/auth/setup', admin);
+      await page.goto('/admin/general');
+
+      const banner = page.getByTestId('insecure-http-notice');
+      await expect(banner).toBeVisible();
+      await expect(banner).toContainText('next release');
+      await expect(banner).toContainText('OUTPOST_PUBLIC_URL');
+      await expect(banner).toContainText('OUTPOST_TRUSTED_PROXIES');
+      await expect(banner).toContainText('OUTPOST_HTTPS_ENFORCEMENT=enforce');
+
+      await page.getByTestId('notification-bell').click();
+      const notif = page.getByTestId('notification-insecure-http');
+      await expect(notif).toBeVisible();
+      await expect(notif).toContainText('next release');
+      await expect(notif).toContainText('OUTPOST_PUBLIC_URL');
+    });
+  });
+
+  const enforceHTTPSAdminTest = test.extend({});
+  enforceHTTPSAdminTest.describe('Enforce mode on HTTPS suppresses Warn UI', () => {
+    enforceHTTPSAdminTest.use({
+      httpsProxy: true,
+      ignoreHTTPSErrors: true,
+      extraEnv: {
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    enforceHTTPSAdminTest('suppresses the Warn banner and notification when Enforce mode is active', async ({ page, context, origin }) => {
+      await post(context, origin, '/auth/setup', admin);
+      await page.goto('/admin/general');
+      await expect(page.getByTestId('admin-general')).toBeVisible();
+      await expect(page.getByTestId('insecure-http-notice')).toHaveCount(0);
+      await expect(page.getByTestId('admin-https-proxy-warning')).toHaveCount(0);
+      await expect(page.getByTestId('notification-bell-indicator')).toHaveCount(0);
+    });
   });
 });

@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { admin, blockExternalRequests, driveMenuItem, expect, openAdminUser, openUserMenu, post, regularUser, searchIn, test } from './instance';
+import { admin, blockExternalRequests, driveMenuItem, expect, newTestContext, openAdminUser, openUserMenu, post, regularUser, searchIn, test } from './instance';
 import { FakeS3Fixture } from './s3-fixture';
 import type { components } from '../src/api/schema';
 
@@ -13,7 +13,7 @@ test.describe('Workspace storage', () => {
     await post(context, origin, '/admin/users', regularUser);
 
     const attached = await mkdtemp(join(tmpdir(), 'outpost-attachment-'));
-    const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const externalRequests = await blockExternalRequests(userContext, origin);
       await mkdir(join(attached, 'Reports'));
@@ -96,7 +96,7 @@ test('updates storage warnings and shows private folder usage only to its owner'
   await page.keyboard.press('Escape');
   await expect(owner).toHaveCount(0);
 
-  const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+  const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
   try {
     await blockExternalRequests(userContext, origin);
     await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
@@ -175,7 +175,7 @@ test.describe('S3-compatible storage', () => {
     s3.put('ws/EmptyDir/', '');
     s3.put('ws/Reports/.hidden.txt', 'Hidden S3 file');
 
-    const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const externalRequests = await blockExternalRequests(userContext, origin);
 

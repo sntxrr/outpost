@@ -996,7 +996,7 @@ func TestProtectedShareUnlockAndPasswordChanges(t *testing.T) {
 	assertAccountStatus(t, res, raw, http.StatusNoContent, "")
 	assertPublicSharePrivacyHeaders(t, res)
 	cookies := res.Cookies()
-	if len(cookies) != 1 || cookies[0].Path != public || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].MaxAge <= 0 || cookies[0].Secure {
+	if len(cookies) != 1 || cookies[0].Path != public || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].MaxAge <= 0 || !cookies[0].Secure {
 		t.Fatalf("unexpected unlock cookie attributes: %v", res.Header.Values("Set-Cookie"))
 	}
 	unlock := cookies[0]
@@ -1095,7 +1095,7 @@ func TestShareActivityBatchesSuccessfulRecipientRequests(t *testing.T) {
 
 func TestShareUnlocksExpireAndStayInvalidAfterPolicyChanges(t *testing.T) {
 	t.Parallel()
-	f := newIsolationFixture(t, testutil.WithEnv(map[string]string{"OUTPOST_TRUSTED_PROXIES": "127.0.0.1/32"}))
+	f := newIsolationFixture(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{"OUTPOST_TRUSTED_PROXIES": "127.0.0.1/32"}))
 	file := seedDownloadFile(t, f, "Policy report.txt", "private file")
 	password := map[string]string{"password": "policy share password"}
 	create := func() string {

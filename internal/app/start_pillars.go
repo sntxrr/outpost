@@ -404,6 +404,7 @@ func (i *Instance) startDAV(
 				CalendarTimezone:    prefs.CalendarTimezone,
 			}, nil
 		},
+		Config: i.Config,
 		Logger: logging.WithSubsystem(i.logger, "dav"),
 	})
 	if err != nil {

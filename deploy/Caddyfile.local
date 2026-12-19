@@ -1,0 +1,27 @@
+# Local-HTTPS Caddy configuration for the repository root compose.yaml.
+#
+# Serves https://localhost (or $OUTPOST_DOMAIN when overridden) using Caddy's
+# internal certificate authority (`tls internal`) and redirects plain HTTP to
+# HTTPS. Outpost itself stays off host ports on the private Compose bridge
+# network, so browsers and tools always connect through HTTPS.
+#
+# Caddy sets X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host, strips
+# untrusted client-supplied forwarding headers by default, proxies WebDAV /
+# CalDAV / CardDAV methods, streams SSE (text/event-stream) without buffering,
+# and imposes no request body size cap on large Drive uploads.
+#
+# default_sni lets local proxies that connect by loopback IP without SNI
+# (such as `tailscale serve https+insecure://127.0.0.1:<port>`) complete the
+# TLS handshake cleanly.
+{
+	default_sni {$OUTPOST_DOMAIN:localhost}
+}
+
+http://{$OUTPOST_DOMAIN:localhost} {
+	redir {$OUTPOST_PUBLIC_URL:https://localhost}{uri} 308
+}
+
+https://{$OUTPOST_DOMAIN:localhost} {
+	tls internal
+	reverse_proxy outpost:8080
+}

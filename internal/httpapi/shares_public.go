@@ -16,6 +16,8 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 )
@@ -57,6 +59,9 @@ type unlockShareOutput struct {
 }
 
 func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
+	httpsAPI := newHTTPSEnforcedGroup(api, deps.Config)
+	httpsRoot := root.With(RequireHTTPSMiddleware(deps.Config))
+
 	// Public JSON metadata endpoint under /api/v1/public/shares/{token}.
 	getOp := huma.Operation{
 		OperationID: "getPublicShare",
@@ -68,7 +73,7 @@ func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
 		Security:    []map[string][]string{},
 		Errors:      []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError},
 	}
-	huma.Register(api, getOp, func(ctx context.Context, input *PublicShareInput) (*publicShareOutput, error) {
+	huma.Register(httpsAPI, getOp, func(ctx context.Context, input *PublicShareInput) (*publicShareOutput, error) {
 		svc := resolveSharesService(deps)
 		if svc == nil {
 			return nil, publicUnavailableProblem(ctx)
@@ -87,7 +92,7 @@ func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
 		}, nil
 	})
 
-	huma.Register(api, huma.Operation{
+	huma.Register(httpsAPI, huma.Operation{
 		OperationID:   "unlockPublicShare",
 		Method:        http.MethodPost,
 		Path:          publicShareUnlockPath,
@@ -117,16 +122,14 @@ func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapPublicShareProblem(ctx, deps, err)
 		}
-		secure := client.Scheme == "https"
+		var cfg *config.Config
 		if deps.Config != nil {
-			if cfg := deps.Config(); cfg != nil {
-				secure = secure || cfg.IsHTTPS()
-			}
+			cfg = deps.Config()
 		}
 		cookie := http.Cookie{
 			Name: publicShareUnlockCookie, Value: grant,
 			Path:     strings.Replace(publicSharesBasePath, "{token}", input.Token, 1),
-			HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
+			HttpOnly: true, Secure: auth.UseSecureCookiesContext(ctx, cfg), SameSite: http.SameSiteLaxMode,
 			MaxAge: int(shares.UnlockLifetime.Seconds()),
 		}
 		return &unlockShareOutput{Cookie: cookie.String()}, nil
@@ -155,11 +158,11 @@ func registerPublicShares(root chi.Router, api huma.API, deps Dependencies) {
 			svc.RecordDownload(resolved.ShareID)
 		}
 	}
-	root.Get(publicShareDownloadPath, downloadHandler)
-	root.Head(publicShareDownloadPath, downloadHandler)
+	httpsRoot.Get(publicShareDownloadPath, downloadHandler)
+	httpsRoot.Head(publicShareDownloadPath, downloadHandler)
 	documentPublicShareDownload(api)
-	registerPublicSharePreview(root, api, deps)
-	registerPublicShareFolders(root, api, deps)
+	registerPublicSharePreview(httpsRoot, httpsAPI, deps)
+	registerPublicShareFolders(httpsRoot, httpsAPI, deps)
 
 	// Standalone /s/<token> shell entry with conservative server-side text unfurls.
 	sharePageHandler := func(w http.ResponseWriter, r *http.Request) {
@@ -245,11 +248,23 @@ func servePublicSharePage(w http.ResponseWriter, r *http.Request, deps Dependenc
 	setPublicSharePrivacyHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
-	instanceName := "Outpost"
+	var cfg *config.Config
 	if deps.Config != nil {
-		if cfg := deps.Config(); cfg != nil && strings.TrimSpace(cfg.InstanceName) != "" {
-			instanceName = cfg.InstanceName
+		cfg = deps.Config()
+	}
+	if !EvaluateHTTPSPolicy(r, cfg).Allowed {
+		body := renderShareHTTPSRefusalShell(deps.StaticFS)
+		w.WriteHeader(http.StatusForbidden)
+		if r.Method == http.MethodHead {
+			return
 		}
+		_, _ = w.Write(body)
+		return
+	}
+
+	instanceName := "Outpost"
+	if cfg != nil && strings.TrimSpace(cfg.InstanceName) != "" {
+		instanceName = cfg.InstanceName
 	}
 
 	status := http.StatusNotFound
@@ -315,6 +330,40 @@ func unavailableUnfurl(instanceName string) shareUnfurlMeta {
 		Heading:     publicUnavailableMessage,
 		BodyText:    "This Share Link may have expired, been revoked, or been removed.",
 	}
+}
+
+func renderShareHTTPSRefusalShell(staticFS fs.FS) []byte {
+	const privacyTags = `<meta name="referrer" content="no-referrer">` + "\n    " +
+		`<meta name="robots" content="noindex, nofollow">`
+	if staticFS != nil {
+		if raw, err := fs.ReadFile(staticFS, "index.html"); err == nil && len(raw) > 0 {
+			doc := string(raw)
+			doc = strings.Replace(doc, `<meta name="referrer" content="same-origin">`, "", 1)
+			doc = strings.Replace(doc, `<meta name="referrer" content="same-origin" />`, "", 1)
+			if strings.Contains(doc, `<title>Outpost</title>`) {
+				doc = strings.Replace(doc, `<title>Outpost</title>`, privacyTags+"\n    <title>Outpost</title>", 1)
+			} else if idx := strings.Index(strings.ToLower(doc), "</head>"); idx >= 0 {
+				doc = doc[:idx] + privacyTags + "\n" + doc[idx:]
+			}
+			return []byte(doc)
+		}
+	}
+	return []byte(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    ` + privacyTags + `
+    <title>Outpost</title>
+  </head>
+  <body>
+    <main>
+      <h1>HTTPS is required</h1>
+      <p>Open this link over HTTPS to continue.</p>
+    </main>
+  </body>
+</html>
+`)
 }
 
 func renderSharePageHTML(staticFS fs.FS, meta shareUnfurlMeta) []byte {

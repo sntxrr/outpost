@@ -127,6 +127,39 @@ func TestTransportCanonicalHostOriginAndHTTPSChecks(t *testing.T) {
 	if mcpTransportHTTPSAllowed(reqNonLoopbackPeer, loopbackCfg) {
 		t.Fatal("loopback plain HTTP from non-loopback peer must be rejected")
 	}
+
+	// Limited non-loopback HTTP state under Enforce must refuse MCP even over
+	// direct TLS or trusted-proxy TLS.
+	limitedCfg, err := config.Resolve(config.Input{
+		Env: map[string]string{
+			"OUTPOST_PUBLIC_URL":        "http://outpost.lan:8080",
+			"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+			"OUTPOST_TRUSTED_PROXIES":   "10.0.0.0/8",
+		},
+	})
+	if err != nil {
+		t.Fatalf("resolve limitedCfg: %v", err)
+	}
+	reqLimitedDirectTLS := httptest.NewRequest(http.MethodPost, "https://outpost.lan:8080/mcp", nil)
+	reqLimitedDirectTLS.TLS = &tls.ConnectionState{}
+	reqLimitedDirectTLS.RemoteAddr = "198.51.100.12:54321"
+	if mcpTransportHTTPSAllowed(reqLimitedDirectTLS, limitedCfg) {
+		t.Fatal("MCP must refuse direct TLS when in limited non-loopback HTTP state under enforce")
+	}
+	var limitedProxyAllowed bool
+	limitedMW := httpx.TrustedProxyMiddleware(limitedCfg.TrustedProxyPrefixes)
+	limitedMW(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		limitedProxyAllowed = mcpTransportHTTPSAllowed(r, limitedCfg)
+	})).ServeHTTP(httptest.NewRecorder(), func() *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "http://10.0.0.2/mcp", nil)
+		r.RemoteAddr = "10.0.0.5:43210"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-For", "198.51.100.12")
+		return r
+	}())
+	if limitedProxyAllowed {
+		t.Fatal("MCP must refuse trusted-proxy TLS when in limited non-loopback HTTP state under enforce")
+	}
 }
 
 func TestMetricsClosedEnumClamping(t *testing.T) {

@@ -2,6 +2,7 @@ package apiclient_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
@@ -16,17 +17,27 @@ func TestSetupAdminCreateUserLoginStepUpAndRawBody(t *testing.T) {
 	const password = "correct horse battery staple"
 	ti := testutil.NewTestInstance(t)
 
+	if !strings.HasPrefix(ti.URL, "https://") {
+		t.Fatalf("default TestInstance URL = %q, want https://", ti.URL)
+	}
+	if got := ti.Instance.Config().PublicURL; got != ti.URL {
+		t.Fatalf("default OUTPOST_PUBLIC_URL = %q, want bound %q", got, ti.URL)
+	}
+	if ti.Server.Certificate() == nil {
+		t.Fatal("default TestInstance missing TLS certificate")
+	}
+
 	admin, adminCookie := apiclient.SetupAdmin(t, ti, "admin@example.test", "admin", password)
 	if admin.Username != "admin" || !admin.IsAdmin {
 		t.Fatalf("SetupAdmin returned %+v, want admin user", admin)
 	}
-	if adminCookie == nil || adminCookie.Name != auth.SessionCookieName {
-		t.Fatalf("SetupAdmin cookie = %v, want %s", adminCookie, auth.SessionCookieName)
+	if adminCookie == nil || adminCookie.Name != auth.HostSessionCookieName || !adminCookie.Secure {
+		t.Fatalf("SetupAdmin cookie = %+v, want secure %s", adminCookie, auth.HostSessionCookieName)
 	}
 
 	headers := apiclient.SameOriginHeaders(ti)
 	if headers["Origin"] != ti.URL || headers["Sec-Fetch-Site"] != "same-origin" {
-		t.Fatalf("SameOriginHeaders(http) = %v, want Origin=%s", headers, ti.URL)
+		t.Fatalf("SameOriginHeaders(tls) = %v, want Origin=%s", headers, ti.URL)
 	}
 
 	alice := apiclient.CreateUser(t, ti, adminCookie, "alice@example.test", "alice", password)
@@ -59,9 +70,51 @@ func TestSetupAdminCreateUserLoginStepUpAndRawBody(t *testing.T) {
 		"password":   "wrong-password-1234",
 	}, nil, nil)
 	apiclient.AssertStatus(t, resp, body, http.StatusUnauthorized, "invalid_credentials")
-	if got := apiclient.FindCookie(resp, auth.SessionCookieName); got != nil {
+	if got := apiclient.FindCookie(resp, apiclient.SessionCookieName(ti)); got != nil {
 		t.Fatalf("expected no session cookie on failed login, got %v", got)
 	}
+	if got := apiclient.FindCookie(resp, auth.SessionCookieName); got != nil {
+		t.Fatalf("expected no legacy session cookie on failed login, got %v", got)
+	}
+}
+
+func TestPlainHTTPTransportOptionIndependentOfPublicURL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("plain HTTP defaults public URL to bound http server URL", func(t *testing.T) {
+		t.Parallel()
+		ti := testutil.NewTestInstance(t, testutil.WithPlainHTTP())
+		if !strings.HasPrefix(ti.URL, "http://") {
+			t.Fatalf("WithPlainHTTP URL = %q, want http://", ti.URL)
+		}
+		if got := ti.Instance.Config().PublicURL; got != ti.URL {
+			t.Fatalf("WithPlainHTTP OUTPOST_PUBLIC_URL = %q, want %q", got, ti.URL)
+		}
+		if ti.Server.Certificate() != nil {
+			t.Fatal("WithPlainHTTP unexpectedly started TLS")
+		}
+		_, adminCookie := apiclient.SetupAdmin(t, ti, "plain@example.test", "plainadmin", "correct horse battery staple")
+		if adminCookie.Name != auth.SessionCookieName || adminCookie.Secure {
+			t.Fatalf("plain HTTP SetupAdmin cookie = %+v, want non-Secure %s", adminCookie, auth.SessionCookieName)
+		}
+	})
+
+	t.Run("plain HTTP keeps explicit https public URL override", func(t *testing.T) {
+		t.Parallel()
+		ti := testutil.NewTestInstance(t,
+			testutil.WithPlainHTTP(),
+			testutil.WithEnv(map[string]string{"OUTPOST_PUBLIC_URL": "https://outpost.example.test"}),
+		)
+		if !strings.HasPrefix(ti.URL, "http://") {
+			t.Fatalf("WithPlainHTTP+https public URL served over %q, want http://", ti.URL)
+		}
+		if got := ti.Instance.Config().PublicURL; got != "https://outpost.example.test" {
+			t.Fatalf("OUTPOST_PUBLIC_URL = %q, want https://outpost.example.test", got)
+		}
+		if ti.Server.Certificate() != nil {
+			t.Fatal("WithPlainHTTP unexpectedly started TLS")
+		}
+	})
 }
 
 func TestSameOriginHeadersUsesHTTPSPublicURL(t *testing.T) {

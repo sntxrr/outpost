@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 
 	"github.com/tumbleweedlabs/outpost/internal/config"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 )
 
@@ -68,9 +70,11 @@ func allowedOriginsForRequest(r *http.Request, cfgFn func() *config.Config) map[
 	allowed := make(map[string]struct{}, 2)
 
 	publicHTTPS := false
+	var trusted []netip.Prefix
 	if cfgFn != nil {
 		if cfg := cfgFn(); cfg != nil {
 			publicHTTPS = cfg.IsHTTPS()
+			trusted = cfg.TrustedProxyPrefixes()
 			if u := cfg.ParsedPublicURL(); u != nil {
 				if norm, ok := normalizeOriginFromParts(u.Scheme, u.Host); ok {
 					allowed[norm] = struct{}{}
@@ -80,19 +84,20 @@ func allowedOriginsForRequest(r *http.Request, cfgFn func() *config.Config) map[
 	}
 
 	if r != nil {
-		info := ClientInfoFromContext(r.Context())
-		reqScheme := info.Scheme
-		reqHost := info.Host
-		if reqScheme == "" || reqHost == "" {
-			reqScheme = "http"
-			if r.TLS != nil {
-				reqScheme = "https"
-			}
+		reqScheme := "http"
+		if httpx.IsSecureRequest(r, trusted) {
+			reqScheme = "https"
+		}
+		reqHost := ClientInfoFromContext(r.Context()).Host
+		if reqHost == "" {
+			reqHost = httpx.ResolveClientInfo(r, trusted).Host
+		}
+		if reqHost == "" {
 			reqHost = r.Host
 		}
 		// Never allow an http:// request origin when OUTPOST_PUBLIC_URL requires https://
 		// (prevents scheme-downgrade CSRF bypass behind a TLS-terminating reverse proxy).
-		if reqHost != "" && (!publicHTTPS || strings.EqualFold(reqScheme, "https")) {
+		if reqHost != "" && (!publicHTTPS || reqScheme == "https") {
 			if norm, ok := normalizeOriginFromParts(reqScheme, reqHost); ok {
 				allowed[norm] = struct{}{}
 			}

@@ -1,8 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { request } from 'node:http';
-import { createServer } from 'node:https';
-import { once } from 'node:events';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,9 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { expect, test as base, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { expect, test as base, type Browser, type BrowserContext, type BrowserContextOptions, type Locator, type Page } from '@playwright/test';
 import type { components } from '../src/api/schema';
 import { startFakeOIDC, type FakeOIDCProvider } from './fake-oidc';
+import { startHTTPSProxy } from './tls';
 
 const binary = fileURLToPath(new URL('../../outpost', import.meta.url));
 const fakeMailBinary = fileURLToPath(new URL('../../outpost-fakemail', import.meta.url));
@@ -74,17 +72,28 @@ export const regularUser = { email: 'user@example.test', password: 'outpost smok
 export const test = base.extend<{
   origin: string; httpsProxy: boolean; dataDir: string; driveSeed: DriveSeed | null; preSeedAdmin: boolean;
   extraEnv: Record<string, string> | null;
+  extraAllowedOrigins: string[] | null;
   driveArchiveMaxEntries: number | null; managedStorageSlug: string | null;
   driveMaxSimpleUploadBytes: number | null; driveTUSChunkBytes: number | null;
   fakeMailSMTPMaxMessageBytes: number | null; fakeMailSMTPAllowNoAuth: boolean; fakeMail: FakeMailServer;
   oidcProvider: boolean; idp: FakeOIDCProvider | null;
 }>({
-  httpsProxy: [false, { option: true }],
+  launchOptions: [async ({ launchOptions }, use) => {
+    const spkiHash = process.env.OUTPOST_E2E_TLS_SPKI_HASH?.trim();
+    const args = spkiHash
+      ? [...(launchOptions.args ?? []), `--ignore-certificate-errors-spki-list=${spkiHash}`]
+      : launchOptions.args;
+    await use({ ...launchOptions, ...(args ? { args } : {}) });
+  }, { scope: 'worker' }],
+  /** Serves the test Instance behind a local HTTPS proxy. Set `false` only for plain-HTTP-specific tests. */
+  httpsProxy: [true, { option: true }],
   /** Starts a fake OpenID provider, `idp`, that the Instance trusts. */
   oidcProvider: [false, { option: true }],
   driveSeed: [null, { option: true }],
   preSeedAdmin: [false, { option: true }],
   extraEnv: [null, { option: true }],
+  /** Additional origins allowed to be intercepted by `page.route` without failing the external-request guard. */
+  extraAllowedOrigins: [null, { option: true }],
   driveArchiveMaxEntries: [null, { option: true }],
   managedStorageSlug: [null, { option: true }],
   driveMaxSimpleUploadBytes: [null, { option: true }],
@@ -109,7 +118,7 @@ export const test = base.extend<{
     }
   },
   origin: async ({ httpsProxy, dataDir, driveSeed, preSeedAdmin, extraEnv, driveArchiveMaxEntries, managedStorageSlug, driveMaxSimpleUploadBytes, driveTUSChunkBytes, idp }, use, testInfo) => {
-    const proxy = httpsProxy ? await startHTTPSProxy(dataDir) : null;
+    const proxy = httpsProxy ? await startHTTPSProxy() : null;
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OUTPOST_')));
       const instanceEnv = {
@@ -124,7 +133,7 @@ export const test = base.extend<{
       if (driveSeed) {
         seededSession = await copyOrBuildDriveSeed(dataDir, instanceEnv, driveSeed);
       } else if (process.env.OUTPOST_E2E_TEMPLATES_DIR) {
-        if (preSeedAdmin && !httpsProxy && !idp && !managedStorageSlug) {
+        if (preSeedAdmin && !idp && !managedStorageSlug) {
           await cp(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'admin'), dataDir, { recursive: true });
           const raw = await readFile(join(process.env.OUTPOST_E2E_TEMPLATES_DIR, 'admin.session.json'), 'utf8');
           const parsed = JSON.parse(raw) as { cookie: string; body: unknown };
@@ -216,8 +225,8 @@ export const test = base.extend<{
     await use(origin);
   },
 
-  context: async ({ context, origin }, use) => {
-    const externalRequests = await blockExternalRequests(context, origin);
+  context: async ({ context, origin, extraAllowedOrigins }, use) => {
+    const externalRequests = await blockExternalRequests(context, origin, extraAllowedOrigins ?? []);
     await use(context);
     expect(externalRequests, 'Browser requests must stay on the Outpost origin').toEqual([]);
   },
@@ -395,47 +404,12 @@ export const test = base.extend<{
   },
 });
 
-async function startHTTPSProxy(dataDir: string): Promise<{
-  origin: string;
-  setUpstream: (url: string) => void;
-  close: () => Promise<void>;
-}> {
-  const keyPath = join(dataDir, 'proxy.key');
-  const certPath = join(dataDir, 'proxy.crt');
-  await promisify(execFile)('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-    '-subj', '/CN=127.0.0.1', '-days', '1', '-keyout', keyPath, '-out', certPath]);
-  let upstream = '';
-  const proxy = createServer({ key: await readFile(keyPath), cert: await readFile(certPath) }, (incoming, outgoing) => {
-    if (!upstream) {
-      outgoing.writeHead(503).end();
-      return;
-    }
-    const upstreamRequest = request(upstream + incoming.url, {
-      method: incoming.method,
-      headers: { ...incoming.headers, 'x-forwarded-proto': 'https', 'x-forwarded-host': incoming.headers.host },
-    }, (response) => {
-      outgoing.writeHead(response.statusCode!, response.headers);
-      response.pipe(outgoing);
-    });
-    upstreamRequest.on('error', () => { outgoing.writeHead(502).end(); });
-    incoming.pipe(upstreamRequest);
-  });
-  proxy.listen(0, '127.0.0.1');
-  await once(proxy, 'listening');
-  const address = proxy.address();
-  if (!address || typeof address === 'string') {
-    proxy.close();
-    throw new Error('HTTPS proxy did not bind a TCP port');
-  }
-  return {
-    origin: 'https://127.0.0.1:' + address.port,
-    setUpstream(url: string) { upstream = url; },
-    async close() {
-      proxy.close();
-      proxy.closeAllConnections();
-      await once(proxy, 'close');
-    },
-  };
+/**
+ * Creates a secondary browser context with `ignoreHTTPSErrors: true` enabled
+ * for the shared local HTTPS test proxy.
+ */
+export function newTestContext(browser: Browser, options: BrowserContextOptions = {}): Promise<BrowserContext> {
+  return browser.newContext({ ignoreHTTPSErrors: true, ...options });
 }
 
 export { expect };
@@ -477,45 +451,60 @@ type PreSeededSession = {
 const preSeededSessions = new Map<string, PreSeededSession>();
 
 async function captureLoginSession(dir: string, instanceEnv: Record<string, string>, driveSeed: DriveSeed): Promise<{ cookie: string; body: unknown }> {
+  const warmupProxy = await startHTTPSProxy();
   const child = spawn(binary, ['serve'], {
     cwd: dir,
-    env: { ...instanceEnv, OUTPOST_DATA_DIR: dir },
+    env: {
+      ...instanceEnv,
+      OUTPOST_DATA_DIR: dir,
+      OUTPOST_LISTEN_ADDR: '127.0.0.1:0',
+      OUTPOST_PUBLIC_URL: warmupProxy.origin,
+      OUTPOST_TRUSTED_PROXIES: '127.0.0.1/32',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let origin: string | undefined;
   let logs = '';
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  let resolveListening!: (upstream: string) => void;
+  const listeningPromise = new Promise<string>((resolve) => {
+    resolveListening = resolve;
+  });
   child.stderr.on('data', (d) => { logs += String(d); });
   const stdout = createInterface({ input: child.stdout });
   stdout.on('line', (line) => {
     logs += line + '\n';
     if (!line.startsWith('{')) return;
     try {
-      const entry = JSON.parse(line);
-      if (entry.msg === 'listening') origin = 'http://' + entry.addr;
+      const entry = JSON.parse(line) as { msg?: string; addr?: string };
+      if (entry.msg === 'listening' && entry.addr) {
+        resolveListening('http://' + entry.addr);
+      }
     } catch {
       // ignore
     }
   });
   try {
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline) {
-      if (origin) {
-        try {
-          if ((await fetch(origin + '/readyz', { signal: AbortSignal.timeout(1_000) })).ok) break;
-        } catch {
-          // retry
-        }
+    const upstreamOrigin = await Promise.race([
+      listeningPromise,
+      closed.then(() => {
+        throw new Error(`outpost serve exited early during driveSeed session warm-up:\n${logs}`);
+      }),
+    ]);
+    warmupProxy.setUpstream(upstreamOrigin);
+    for (;;) {
+      try {
+        if ((await fetch(warmupProxy.origin + '/readyz')).ok) break;
+      } catch {
+        // Socket can bind briefly before HTTP handlers accept requests.
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error(`outpost serve exited early during driveSeed session warm-up:\n${logs}`);
       }
-      await setTimeout(15);
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    if (!origin) throw new Error(`outpost serve did not become ready during driveSeed session warm-up:\n${logs}`);
-    const resp = await fetch(origin + '/api/v1/auth/login', {
+    const resp = await fetch(warmupProxy.origin + '/api/v1/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: origin },
+      headers: { 'Content-Type': 'application/json', Origin: warmupProxy.origin },
       body: JSON.stringify({ identifier: driveSeed.email, password: driveSeed.password }),
     });
     if (!resp.ok) throw new Error(`driveSeed session login failed (${resp.status}): ${await resp.text()}`);
@@ -528,13 +517,17 @@ async function captureLoginSession(dir: string, instanceEnv: Record<string, stri
     if (!cookie) throw new Error('driveSeed session login returned no session cookie');
     return { cookie, body: await resp.json() };
   } finally {
-    child.kill('SIGTERM');
-    const stopped = await Promise.race([closed.then(() => true), setTimeout(10_000, false)]);
-    if (!stopped) {
-      child.kill('SIGKILL');
-      await closed;
+    try {
+      child.kill('SIGTERM');
+      const stopped = await Promise.race([closed.then(() => true), setTimeout(10_000, false)]);
+      if (!stopped) {
+        child.kill('SIGKILL');
+        await closed;
+      }
+      stdout.close();
+    } finally {
+      await warmupProxy.close();
     }
-    stdout.close();
   }
 }
 
@@ -585,13 +578,14 @@ async function copyOrBuildDriveSeed(dataDir: string, instanceEnv: Record<string,
   }
 }
 
-export async function blockExternalRequests(context: BrowserContext, origin: string) {
+export async function blockExternalRequests(context: BrowserContext, origin: string, allowedOrigins: readonly string[] = []) {
   const externalRequests: string[] = [];
   const parsedOrigin = new URL(origin);
+  const allowed = new Set([origin, ...allowedOrigins]);
   // Playwright routes the first request of a redirect chain only.
   context.on('request', (request) => {
     const url = new URL(request.url());
-    if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin !== origin) {
+    if ((url.protocol === 'http:' || url.protocol === 'https:') && !allowed.has(url.origin)) {
       externalRequests.push(url.origin);
     }
   });

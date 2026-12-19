@@ -16,6 +16,14 @@ import (
 )
 
 func authenticateRequest(r *http.Request, authFn func() authctx.Authenticator, cfgFn func() *config.Config) (*authctx.Principal, *Problem) {
+	var cfg *config.Config
+	if cfgFn != nil {
+		cfg = cfgFn()
+	}
+	if prob := enforceHTTPSProblem(r, cfg); prob != nil {
+		return nil, prob
+	}
+
 	var authenticator authctx.Authenticator = authctx.DenyAllAuthenticator{}
 	if authFn != nil {
 		if resolved := authFn(); resolved != nil {
@@ -84,7 +92,7 @@ func humaAuthMiddleware(api huma.API, authFn func() authctx.Authenticator, cfgFn
 		r, w := humachi.Unwrap(ctx)
 		p, prob := authenticateRequest(r, authFn, cfgFn)
 		if prob != nil {
-			_ = huma.WriteErr(api, ctx, prob.Status, prob.Detail, prob)
+			writeHumaProblem(api, ctx, prob)
 			return
 		}
 		reissueLegacySessionCookie(w, r, p, authFn, cfgFn)
@@ -127,14 +135,14 @@ func reissueLegacySessionCookieWithClock(w http.ResponseWriter, r *http.Request,
 	if r.URL != nil && r.URL.Path == "/api/v1/auth/logout" {
 		return
 	}
-	if cfg == nil || !cfg.IsHTTPS() {
+	if !auth.UseSecureCookies(r, cfg) {
 		return
 	}
 	token, isLegacy, ok := auth.ResolveSessionCookieToken(r, true)
 	if !ok || !isLegacy {
 		return
 	}
-	http.SetCookie(w, buildSessionCookie(cfg, clk, token, *cookieExp))
+	http.SetCookie(w, buildSessionCookie(true, clk, token, *cookieExp))
 	http.SetCookie(w, buildClearCookie(auth.SessionCookieName, true))
 }
 

@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
 )
@@ -62,14 +64,50 @@ func ResolveSessionCookieToken(r *http.Request, isHTTPS bool) (token string, isL
 	return "", false, false
 }
 
-func (s *Service) sessionCookieToken(r *http.Request) (string, bool) {
-	isHTTPS := false
-	if s.cfgFn != nil {
-		if cfg := s.cfgFn(); cfg != nil {
-			isHTTPS = cfg.IsHTTPS()
-		}
+// UseSecureCookies reports whether cookies emitted or resolved for r must use
+// the Secure attribute (and __Host- prefix for session cookies).
+//
+// Verified HTTPS requests (direct TLS or trusted proxy X-Forwarded-Proto: https)
+// and Instances configured with an https:// OUTPOST_PUBLIC_URL always use Secure
+// cookies. Under OUTPOST_HTTPS_ENFORCEMENT=enforce, unprefixed non-Secure
+// cookies are permitted solely on the permanent same-machine plain-http://
+// loopback exception; under warn, existing plain-HTTP cookie behavior is
+// preserved for the notice release.
+func UseSecureCookies(r *http.Request, cfg *config.Config) bool {
+	if cfg == nil {
+		return httpx.IsSecureRequest(r, nil)
 	}
-	token, _, ok := ResolveSessionCookieToken(r, isHTTPS)
+	trusted := cfg.TrustedProxyPrefixes()
+	if httpx.IsSecureRequest(r, trusted) || cfg.IsHTTPS() {
+		return true
+	}
+	if cfg.HTTPSEnforced() {
+		return !httpx.IsSameMachineLoopback(r, cfg.ParsedPublicURL(), trusted)
+	}
+	return false
+}
+
+// UseSecureCookiesContext is the context-based equivalent of UseSecureCookies
+// for Huma handlers whose ctx was populated by httpx.TrustedProxyMiddleware.
+func UseSecureCookiesContext(ctx context.Context, cfg *config.Config) bool {
+	if cfg == nil {
+		return httpx.IsSecureContext(ctx)
+	}
+	if httpx.IsSecureContext(ctx) || cfg.IsHTTPS() {
+		return true
+	}
+	if cfg.HTTPSEnforced() {
+		return !httpx.IsSameMachineLoopbackContext(ctx, cfg.ParsedPublicURL())
+	}
+	return false
+}
+
+func (s *Service) sessionCookieToken(r *http.Request) (string, bool) {
+	var cfg *config.Config
+	if s.cfgFn != nil {
+		cfg = s.cfgFn()
+	}
+	token, _, ok := ResolveSessionCookieToken(r, UseSecureCookies(r, cfg))
 	return token, ok
 }
 

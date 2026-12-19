@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
@@ -92,12 +93,20 @@ func FindCookie(resp *http.Response, name string) *http.Cookie {
 	return nil
 }
 
-// SessionCookieName returns the canonical session cookie name for ti's public
-// URL scheme (__Host-outpost_session on HTTPS, outpost_session on plain HTTP).
+// SessionCookieName returns the canonical session cookie name for ti's
+// transport and public URL configuration (__Host-outpost_session on HTTPS or
+// enforced non-loopback HTTP, outpost_session on plain HTTP).
 func SessionCookieName(ti *testutil.TestInstance) string {
-	if ti != nil && ti.Instance != nil {
-		if cfg := ti.Instance.Config(); cfg != nil {
-			return auth.SessionCookieNameForHTTPS(cfg.IsHTTPS())
+	if ti != nil {
+		if strings.HasPrefix(ti.URL, "https://") {
+			return auth.HostSessionCookieName
+		}
+		if ti.Instance != nil {
+			if cfg := ti.Instance.Config(); cfg != nil {
+				if cfg.IsHTTPS() || cfg.InLimitedHTTPState() {
+					return auth.HostSessionCookieName
+				}
+			}
 		}
 	}
 	return auth.SessionCookieName

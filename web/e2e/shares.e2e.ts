@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, blockExternalRequests, expect, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
+import { admin, blockExternalRequests, expect, newTestContext, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
 
 async function listDriveItemsWhenReady(
@@ -39,7 +39,7 @@ test.describe('Read-only Share Links', () => {
     await lifetime.getByRole('button', { name: 'Save' }).click();
     await expect(page.getByTestId('share-lifetime-row')).toContainText('2 hours');
 
-    const ownerContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const ownerContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       await post(ownerContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
       const owner = await ownerContext.newPage();
@@ -126,7 +126,7 @@ test.describe('Read-only Share Links', () => {
       item_id: items.find((item) => item.name === 'Shared.png')!.id,
     });
 
-    const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const externalRequests = await blockExternalRequests(anon, origin);
       const recipient = await anon.newPage();
@@ -240,7 +240,7 @@ test.describe('Read-only Share Links', () => {
     const link = dialog.getByTestId('share-link-row').locator('code');
     await expect(link).toHaveText(/\/s\/[A-Za-z0-9_-]{22}$/);
 
-    const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', acceptDownloads: true });
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', acceptDownloads: true });
     try {
       const externalRequests = await blockExternalRequests(anon, origin);
       const listingRequests: URL[] = [];
@@ -373,7 +373,7 @@ test.describe('Read-only Share Links', () => {
     await expect(current.getByRole('button', { name: 'Copy link for Renamed.txt' })).toBeVisible();
 
     const recipientPath = new URL(link.url).pathname;
-    const recipient = await browser.newContext({ baseURL: origin });
+    const recipient = await newTestContext(browser, { baseURL: origin });
     try {
       expect((await recipient.request.get(recipientPath)).status()).toBe(200);
       const deadline = new Date(Math.ceil(Date.now() / 1000) * 1000 + 6_000).toISOString().replace('.000Z', 'Z');
@@ -492,7 +492,7 @@ test.describe('Read-only Share Links', () => {
     expect(secondURL).not.toBe(firstURL);
 
     // Anonymous recipient opens the first Share Link without an account and downloads bytes.
-    const anonContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const anonContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const externalRequests = await blockExternalRequests(anonContext, origin);
       const recipientPage = await anonContext.newPage();
@@ -708,7 +708,7 @@ test.describe('Read-only Share Links', () => {
     const target = (await driveItems(folder.id)).find((item) => item.name === 'ChunkCheck.txt')!;
     const share = await post<components['schemas']['ShareLink']>(context, origin, '/shares', { item_id: target.id });
 
-    const anon = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
       const recipient = await anon.newPage();
       const cspViolations = trackCSPViolations(recipient);
@@ -730,12 +730,90 @@ test.describe('Read-only Share Links', () => {
         'Public share page must not fetch Workspace, Pillar, Settings, Admin, or heavy vendor chunks',
       ).toEqual([]);
       expect(
-        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|icon-button|key-chips|list-end|preview-text|shares|thumbnails|views)-[^/]+\.css$/.test(path)),
+        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|https-refusal|icon-button|key-chips|list-end|preview-text|shares|thumbnails|views)-[^/]+\.css$/.test(path)),
         'Public share page must not fetch drive.css or other Pillar/Settings/Admin stylesheets',
       ).toEqual([]);
       expect(cspViolations).toEqual([]);
     } finally {
       await anon.close();
     }
+  });
+});
+
+test.describe('Share Link HTTPS refusal', () => {
+  const shareHTTPSRequiredTest = test.extend({});
+  shareHTTPSRequiredTest.describe('https_required', () => {
+    shareHTTPSRequiredTest.use({
+      httpsProxy: false,
+      extraEnv: {
+        OUTPOST_PUBLIC_URL: 'https://outpost.example.test',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    shareHTTPSRequiredTest('refuses /s/{token} over plain HTTP before password input with zero share metadata API calls', async ({ page }) => {
+      const shareToken = 'AbCdEfGhIjKlMnOpQrStUv';
+      const shareAPIRequests: string[] = [];
+      page.on('request', (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith('/api/v1/public/shares/')) {
+          shareAPIRequests.push(pathname);
+        }
+      });
+
+      const response = await page.goto(`/s/${shareToken}`);
+      expect(response?.status()).toBe(403);
+      const html = await response?.text() ?? '';
+      expect(html).not.toContain('og:title');
+      expect(html).toContain('no-referrer');
+
+      const refusal = page.getByTestId('https-refusal');
+      await expect(refusal).toBeVisible();
+      await expect(refusal).toHaveAttribute('data-reason', 'https_required');
+      await expect(page.getByRole('heading', { name: 'This Share Link requires HTTPS' })).toBeVisible();
+      await expect(page.locator('input[type="password"]')).toHaveCount(0);
+      await expect(page.locator('form')).toHaveCount(0);
+
+      const cta = refusal.getByTestId('https-refusal-cta');
+      await expect(cta).toHaveAttribute('href', `https://outpost.example.test/s/${shareToken}`);
+      await expect(cta).toHaveAttribute('referrerpolicy', 'no-referrer');
+      await expect(refusal.getByTestId('https-refusal-url')).toContainText('https://outpost.example.test');
+      await expect(refusal.getByTestId('https-refusal-url')).not.toContainText(shareToken);
+      expect(shareAPIRequests).toEqual([]);
+    });
+  });
+
+  const shareUntrustedProxyTest = test.extend({});
+  shareUntrustedProxyTest.describe('untrusted_proxy', () => {
+    shareUntrustedProxyTest.use({
+      httpsProxy: true,
+      ignoreHTTPSErrors: true,
+      extraEnv: {
+        OUTPOST_TRUSTED_PROXIES: '',
+        OUTPOST_HTTPS_ENFORCEMENT: 'enforce',
+      },
+    });
+
+    shareUntrustedProxyTest('refuses /s/{token} through an untrusted proxy naming OUTPOST_TRUSTED_PROXIES with no https:// loop or share metadata fetch', async ({ page }) => {
+      const shareToken = 'ZyXwVuTsRqPoNmLkJiHgFe';
+      const shareAPIRequests: string[] = [];
+      page.on('request', (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith('/api/v1/public/shares/')) {
+          shareAPIRequests.push(pathname);
+        }
+      });
+
+      const response = await page.goto(`/s/${shareToken}`);
+      expect(response?.status()).toBe(403);
+
+      const refusal = page.getByTestId('https-refusal');
+      await expect(refusal).toBeVisible();
+      await expect(refusal).toHaveAttribute('data-reason', 'untrusted_proxy');
+      await expect(refusal).toContainText('OUTPOST_TRUSTED_PROXIES');
+      await expect(page.locator('input[type="password"]')).toHaveCount(0);
+      await expect(page.locator('a[href^="https://"]')).toHaveCount(0);
+      expect(shareAPIRequests).toEqual([]);
+    });
   });
 });

@@ -264,8 +264,8 @@ func (s *tlsSubprocess) checkCertificate(t *testing.T, acceptable ...int64) int6
 		t.Fatalf("HTTPS request during certificate rotation: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Strict-Transport-Security") != "max-age=31536000" {
-		t.Fatalf("HTTPS meta returned %d and HSTS %q", resp.StatusCode, resp.Header.Get("Strict-Transport-Security"))
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Strict-Transport-Security") != "" {
+		t.Fatalf("HTTPS loopback meta returned %d and HSTS %q (want empty HSTS on loopback)", resp.StatusCode, resp.Header.Get("Strict-Transport-Security"))
 	}
 	serial := resp.TLS.PeerCertificates[0].SerialNumber.Int64()
 	for _, want := range acceptable {

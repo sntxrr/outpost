@@ -680,6 +680,7 @@ if (!process.env.VITEST) {
 
         const context = await browser.newContext({
           baseURL: instance.origin,
+          ignoreHTTPSErrors: true,
           viewport: { width: 1440, height: 900 },
           deviceScaleFactor: 2,
           colorScheme: shot.theme.mode,

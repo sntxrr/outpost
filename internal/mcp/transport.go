@@ -424,7 +424,7 @@ func canonicalHostMatches(r *http.Request, cfg *config.Config) bool {
 	if r == nil || cfg == nil {
 		return false
 	}
-	pub := parsedPublicURL(cfg)
+	pub := cfg.ParsedPublicURL()
 	if pub == nil || pub.Host == "" {
 		return false
 	}
@@ -433,19 +433,15 @@ func canonicalHostMatches(r *http.Request, cfg *config.Config) bool {
 		return false
 	}
 
+	trusted := cfg.TrustedProxyPrefixes()
 	info := httpx.ClientInfoFromContext(r.Context())
 	reqHost := strings.TrimSpace(r.Host)
 	reqScheme := "http"
-	if r.TLS != nil {
+	if httpx.IsSecureRequest(r, trusted) {
 		reqScheme = "https"
 	}
-	if info.FromTrustedProxy {
-		if info.Host != "" {
-			reqHost = info.Host
-		}
-		if info.Scheme != "" {
-			reqScheme = info.Scheme
-		}
+	if info.FromTrustedProxy && info.Host != "" {
+		reqHost = info.Host
 	}
 	actualHost, ok := normalizeHostForScheme(reqScheme, reqHost)
 	if !ok {
@@ -468,7 +464,7 @@ func mcpOriginAllowed(r *http.Request, cfg *config.Config) bool {
 	if !ok {
 		return false
 	}
-	pub := parsedPublicURL(cfg)
+	pub := cfg.ParsedPublicURL()
 	if pub == nil {
 		return false
 	}
@@ -487,45 +483,20 @@ func mcpTransportHTTPSAllowed(r *http.Request, cfg *config.Config) bool {
 	if r == nil {
 		return false
 	}
-	if r.TLS != nil {
+	if cfg != nil && cfg.InLimitedHTTPState() {
+		return false
+	}
+	var trusted []netip.Prefix
+	if cfg != nil {
+		trusted = cfg.TrustedProxyPrefixes()
+	}
+	if httpx.IsSecureRequest(r, trusted) {
 		return true
 	}
-	info := httpx.ClientInfoFromContext(r.Context())
-	if info.FromTrustedProxy && strings.EqualFold(info.Scheme, "https") {
-		return true
-	}
-	pub := parsedPublicURL(cfg)
-	if pub == nil {
-		return false
-	}
-	if !strings.EqualFold(pub.Scheme, "http") || !isLoopbackHost(pub.Hostname()) {
-		return false
-	}
-	if !isLoopbackAddrString(r.RemoteAddr) {
-		return false
-	}
-	if info.IP != "" && !isLoopbackAddrString(info.IP) {
-		return false
-	}
-	return true
-}
-
-func parsedPublicURL(cfg *config.Config) *url.URL {
 	if cfg == nil {
-		return nil
+		return false
 	}
-	if u := cfg.ParsedPublicURL(); u != nil {
-		return u
-	}
-	raw := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
-	if raw == "" {
-		return nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil
-	}
-	return u
+	return httpx.IsSameMachineLoopback(r, cfg.ParsedPublicURL(), trusted)
 }
 
 func normalizeOrigin(raw string) (string, bool) {
@@ -579,26 +550,4 @@ func normalizeHostForScheme(scheme, rawHost string) (string, bool) {
 		return h + ":" + port, true
 	}
 	return h, true
-}
-
-func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	return err == nil && addr.Unmap().IsLoopback()
-}
-
-func isLoopbackAddrString(raw string) bool {
-	host := strings.TrimSpace(raw)
-	if host == "" {
-		return false
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Unmap().IsLoopback()
 }
