@@ -94,4 +94,34 @@
     color: var(--accent-fg);
     text-decoration: none;
   }
+
+  /* Phone look (#1002): public share pages (/s/<token>) drop inner card framing
+     and keep full-width rows and touch targets with zero horizontal overflow. */
+  :root[data-surface="phone"] .public-share-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root[data-surface="phone"] .public-share-preview {
+    grid-template-columns: minmax(0, 1fr);
+    border-inline: 0;
+    border-radius: 0;
+    padding-inline: 0;
+    padding-block: 0.75rem;
+  }
+  :root[data-surface="phone"] .public-share-folder-tools search {
+    min-inline-size: min(100%, 12rem);
+  }
+  :root[data-surface="phone"] .public-share-folder-tools button {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .public-share-entries li {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .public-share-entries .secondary-button {
+    min-inline-size: var(--phone-row-min-height);
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .public-share-details dd {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
 }

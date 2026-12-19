@@ -384,6 +384,43 @@
   .standalone p { color: var(--text-secondary); }
   .standalone a { color: var(--accent-text); text-decoration: underline; }
 
+  /* Phone look (#1002): standalone pages run full width on --bg-canvas with
+     the 16px side gutter and no floating card. Loading screens have no
+     .standalone-panel and stay a single centred line. */
+  :root[data-surface="phone"] .standalone:has(.standalone-panel) {
+    grid-template-columns: minmax(0, 1fr);
+    place-items: start stretch;
+    padding: 0;
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="phone"] .standalone-panel,
+  :root[data-surface="phone"] .standalone-panel[data-wide] {
+    grid-template-columns: minmax(0, 1fr);
+    min-inline-size: 0;
+    max-inline-size: none;
+    margin: 0;
+    padding-block: 1.5rem max(1.5rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
+  :root[data-surface="phone"] .standalone-panel > h1 {
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+  :root[data-surface="phone"] .standalone-panel .account-form {
+    max-inline-size: none;
+  }
+  :root[data-surface="phone"] .standalone-panel .account-field > :is(input, select, textarea) {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .standalone-panel :is(.primary-button, .provider-button) {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
+  }
+
   [data-base-ui-portal][popover] {
     position: fixed;
     inset: 0;

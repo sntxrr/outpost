@@ -329,24 +329,67 @@
     color: var(--text-primary);
   }
 
-  @media (width < 480px) {
-    .standalone:has(.oauth-consent) {
-      padding: 0.75rem;
-    }
+  /* Phone look (#1002): drop outer and inner card framing on upright and sideways phones. */
+  :root[data-surface="phone"] .standalone:has(.oauth-consent) {
+    place-items: start stretch;
+    padding: 0;
+    background: var(--bg-canvas);
+  }
 
-    .standalone-panel:has(.oauth-consent) {
-      padding: 1.125rem;
-    }
+  :root[data-surface="phone"] .standalone-panel:has(.oauth-consent),
+  :root[data-surface="phone"] .standalone-panel[data-wide]:has(.oauth-consent-wide) {
+    max-inline-size: none;
+    margin: 0;
+    padding-block: 1.5rem max(1.5rem, env(safe-area-inset-bottom));
+    padding-inline: var(--phone-gutter);
+    border: 0;
+    border-radius: 0;
+    background: var(--bg-canvas);
+    box-shadow: none;
+  }
 
-    .oauth-consent-actions {
-      flex-direction: column-reverse;
-      align-items: stretch;
-    }
+  :root[data-surface="phone"] .standalone-panel:has(.oauth-consent) > .brand-mark {
+    justify-self: start;
+  }
 
-    .oauth-consent-actions .primary-button,
-    .oauth-consent-actions .secondary-button {
-      inline-size: 100%;
-    }
+  :root[data-surface="phone"] .oauth-identity-card,
+  :root[data-surface="phone"] .oauth-identity-selector {
+    border-inline: 0;
+    border-radius: 0;
+    padding-inline: 0;
+    padding-block: 0.75rem;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .oauth-scope-list {
+    border-inline: 0;
+    border-radius: 0;
+    padding-inline: 1.25rem 0;
+    padding-block: 0.75rem;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="phone"] .oauth-notice,
+  :root[data-surface="phone"] .oauth-refusal-card {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline: 0;
+    border-radius: 0;
+  }
+
+  :root[data-surface="phone"] .oauth-identity-option {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .oauth-consent-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  :root[data-surface="phone"] .oauth-consent-actions .primary-button,
+  :root[data-surface="phone"] .oauth-consent-actions .secondary-button {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
   }
 
   @media (pointer: coarse) {
@@ -363,6 +406,14 @@
     .oauth-refusal-card,
     .oauth-badge {
       border: 1px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .oauth-identity-card,
+    :root[data-surface="phone"] .oauth-notice,
+    :root[data-surface="phone"] .oauth-scope-list,
+    :root[data-surface="phone"] .oauth-identity-selector,
+    :root[data-surface="phone"] .oauth-refusal-card {
+      border-inline: 0;
     }
   }
 }

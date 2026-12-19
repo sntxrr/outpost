@@ -305,3 +305,173 @@ test('a loading screen is one centred row with no panel, and the page after it k
   await expect(loading).toHaveCount(0);
   await expect(page.locator('.standalone-panel')).toBeVisible();
 });
+
+test('standalone /setup and /login render full width without card framing on phone, keep loading centered, and preserve the card on desktop', async ({ page, context, browser, origin }) => {
+  async function assertPhoneFlatStandalone(targetPage: import('@playwright/test').Page, buttonNames: string[]) {
+    await expect(targetPage.locator('html')).toHaveAttribute('data-surface', 'phone');
+    const metrics = await targetPage.evaluate(() => {
+      const shell = document.querySelector<HTMLElement>('.standalone')!;
+      const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+      const form = panel.querySelector<HTMLElement>('.account-form');
+      const shellStyle = getComputedStyle(shell);
+      const panelStyle = getComputedStyle(panel);
+      const panelBox = panel.getBoundingClientRect();
+      const formBox = form?.getBoundingClientRect();
+      return {
+        innerWidth: window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        shellPadding: [shellStyle.paddingTop, shellStyle.paddingRight, shellStyle.paddingBottom, shellStyle.paddingLeft],
+        shellBg: shellStyle.backgroundColor,
+        panelBg: panelStyle.backgroundColor,
+        panelShadow: panelStyle.boxShadow,
+        panelBorders: [panelStyle.borderTopWidth, panelStyle.borderRightWidth, panelStyle.borderBottomWidth, panelStyle.borderLeftWidth],
+        panelRadius: panelStyle.borderRadius,
+        panelMargins: [panelStyle.marginTop, panelStyle.marginRight, panelStyle.marginBottom, panelStyle.marginLeft],
+        panelPaddingLeft: panelStyle.paddingLeft,
+        panelPaddingRight: panelStyle.paddingRight,
+        panelLeft: panelBox.left,
+        panelWidth: panelBox.width,
+        formLeft: formBox?.left ?? null,
+        formWidth: formBox?.width ?? null,
+      };
+    });
+    expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
+    expect(metrics.shellPadding).toEqual(['0px', '0px', '0px', '0px']);
+    expect(metrics.shellBg).toBe(metrics.panelBg);
+    expect(metrics.panelShadow).toBe('none');
+    expect(metrics.panelBorders).toEqual(['0px', '0px', '0px', '0px']);
+    expect(metrics.panelRadius).toBe('0px');
+    expect(metrics.panelMargins).toEqual(['0px', '0px', '0px', '0px']);
+    expect(metrics.panelPaddingLeft).toBe('16px');
+    expect(metrics.panelPaddingRight).toBe('16px');
+    expect(Math.abs(metrics.panelLeft)).toBeLessThanOrEqual(1);
+    expect(Math.abs(metrics.panelWidth - metrics.innerWidth)).toBeLessThanOrEqual(1);
+    if (metrics.formLeft !== null && metrics.formWidth !== null) {
+      expect(Math.abs(metrics.formLeft - 16)).toBeLessThanOrEqual(1);
+      expect(Math.abs(metrics.formWidth - (metrics.innerWidth - 32))).toBeLessThanOrEqual(1);
+    }
+    for (const name of buttonNames) {
+      const control = targetPage.locator('.standalone-panel').getByRole('button', { name, exact: true })
+        .or(targetPage.locator('.standalone-panel').getByRole('link', { name, exact: true }));
+      await expect(control).toBeVisible();
+      const box = (await control.boundingBox())!;
+      expect(Math.abs(box.width - (metrics.innerWidth - 32))).toBeLessThanOrEqual(1);
+      expect(box.height).toBeGreaterThanOrEqual(44);
+    }
+  }
+
+  async function assertDesktopCardStandalone(targetPage: import('@playwright/test').Page) {
+    await expect(targetPage.locator('html')).not.toHaveAttribute('data-surface', 'phone');
+    const metrics = await targetPage.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+      const style = getComputedStyle(panel);
+      const box = panel.getBoundingClientRect();
+      return {
+        innerWidth: window.innerWidth,
+        shadow: style.boxShadow,
+        radius: style.borderRadius,
+        width: box.width,
+        centredX: Math.abs((box.left + box.right) / 2 - window.innerWidth / 2) < 2,
+      };
+    });
+    expect(metrics.shadow).not.toBe('none');
+    expect(metrics.radius).not.toBe('0px');
+    expect(metrics.width).toBeLessThan(metrics.innerWidth - 100);
+    expect(metrics.centredX).toBe(true);
+  }
+
+  const phoneViewports = [
+    { viewport: { width: 390, height: 800 }, hasTouch: true },
+    { viewport: { width: 844, height: 390 }, hasTouch: true },
+  ];
+
+  // 1. /setup before initialization: phone upright & sideways are flat full-width; desktop keeps card.
+  for (const options of phoneViewports) {
+    const phoneContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', ...options });
+    try {
+      const phonePage = await phoneContext.newPage();
+      await phonePage.goto('/setup');
+      await expect(phonePage.getByTestId('setup-form')).toBeVisible();
+      await assertPhoneFlatStandalone(phonePage, ['Create admin']);
+    } finally {
+      await phoneContext.close();
+    }
+  }
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/setup');
+  await expect(page.getByTestId('setup-form')).toBeVisible();
+  await assertDesktopCardStandalone(page);
+
+  // 2. Initialize instance and verify /login (including full-width provider button) on phone & desktop.
+  await post(context, origin, '/auth/setup', admin);
+  await context.clearCookies();
+
+  for (const options of phoneViewports) {
+    const phoneContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', ...options });
+    try {
+      const phonePage = await phoneContext.newPage();
+      await phonePage.route('**/api/v1/meta', async (route) => {
+        const response = await route.fetch();
+        const meta = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({
+          response,
+          json: {
+            ...meta,
+            oidc: { available: true, display_name: 'Acme SSO', start_endpoint: `${origin}/api/v1/auth/oidc/start` },
+          },
+        });
+      });
+      await phonePage.goto('/login');
+      await expect(phonePage.getByTestId('login-form')).toBeVisible();
+      await assertPhoneFlatStandalone(phonePage, ['Sign in', 'Sign in with Acme SSO']);
+    } finally {
+      await phoneContext.close();
+    }
+  }
+
+  await page.goto('/login');
+  await expect(page.getByTestId('login-form')).toBeVisible();
+  await assertDesktopCardStandalone(page);
+
+  // 3. .standalone-loading stays a single centered line on phone with no panel behind it.
+  const loadingContext = await newTestContext(browser, {
+    baseURL: origin,
+    serviceWorkers: 'block',
+    viewport: { width: 390, height: 800 },
+    hasTouch: true,
+  });
+  try {
+    const loadingPage = await loadingContext.newPage();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await loadingPage.route('**/api/v1/public/shares/phone-held', async (route) => {
+      await held;
+      await route.continue();
+    });
+    await loadingPage.goto('/s/phone-held');
+    const loading = loadingPage.getByTestId('standalone-loading');
+    await expect(loading).toBeVisible();
+    await expect(loadingPage.locator('html')).toHaveAttribute('data-surface', 'phone');
+    const layout = await loading.evaluate((row) => {
+      const style = getComputedStyle(row);
+      const box = row.getBoundingClientRect();
+      return {
+        background: style.backgroundColor,
+        shadow: style.boxShadow,
+        centredX: Math.abs((box.left + box.right) / 2 - innerWidth / 2) < 2,
+        centredY: Math.abs((box.top + box.bottom) / 2 - innerHeight / 2) < 2,
+      };
+    });
+    expect(layout).toEqual({
+      background: 'rgba(0, 0, 0, 0)',
+      shadow: 'none',
+      centredX: true,
+      centredY: true,
+    });
+    release();
+    await expect(loadingPage.locator('.standalone-panel')).toBeVisible();
+  } finally {
+    await loadingContext.close();
+  }
+});
