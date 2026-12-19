@@ -563,4 +563,70 @@ describe('check-bundle', () => {
     expect(noCssRes.ok).toBe(false);
     expect(noCssRes.violations.some((v) => v.code === 'missing-css-modules' && v.message.includes('assets/index.js'))).toBe(true);
   });
+
+  it('allows first-party ../packages/api-client imports in router/shell while rejecting unapproved or escaping ../packages/* imports', () => {
+    const allowedDir = createPassingFixture({
+      modules: {
+        'src/routing/router.tsx': {
+          importedIds: [
+            'node_modules/@tanstack/react-router/dist/esm/index.js',
+            'node_modules/@tanstack/react-query/build/modern/index.js',
+            'node_modules/react/index.js',
+            '../packages/api-client/src/index.ts',
+            'src/api/queries.ts',
+            'src/routing/chunk-reload.ts',
+            'src/shell/pillars.ts',
+            'src/tasks/search-params.ts',
+          ],
+        },
+        'src/shell/workspace.tsx': {
+          importedIds: [
+            'node_modules/react/index.js',
+            'node_modules/zustand/esm/index.mjs',
+            '../packages/api-client/src/result.ts',
+            'src/api/queries.ts',
+            'src/shell/rail.tsx',
+            'src/workbench/workbench-store.ts',
+          ],
+        },
+      },
+    });
+    const allowedRes = checkBundle({ buildDir: allowedDir });
+    expect(allowedRes.ok).toBe(true);
+    expect(allowedRes.violations).toEqual([]);
+
+    const disallowedDir = createPassingFixture({
+      modules: {
+        'src/shell/workspace.tsx': {
+          importedIds: [
+            'node_modules/react/index.js',
+            'node_modules/zustand/esm/index.mjs',
+            '../packages/notes-editor-core/src/index.ts',
+            '../packages/api-client/../../secret.ts',
+            '../packages/api-client/node_modules/yaml/dist/index.js',
+            'src/api/queries.ts',
+            'src/shell/rail.tsx',
+            'src/workbench/workbench-store.ts',
+          ],
+        },
+      },
+    });
+    const disallowedRes = checkBundle({ buildDir: disallowedDir });
+    expect(disallowedRes.ok).toBe(false);
+    expect(
+      disallowedRes.violations.some(
+        (v) => v.code === 'shell-import-disallowed' && v.message.includes('@outpost/notes-editor-core'),
+      ),
+    ).toBe(true);
+    expect(
+      disallowedRes.violations.some(
+        (v) => v.code === 'shell-import-disallowed' && v.message.includes('../packages/api-client/../../secret.ts'),
+      ),
+    ).toBe(true);
+    expect(
+      disallowedRes.violations.some(
+        (v) => v.code === 'shell-import-disallowed' && v.message.includes('yaml'),
+      ),
+    ).toBe(true);
+  });
 });

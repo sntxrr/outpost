@@ -1,0 +1,20 @@
+{
+  "name": "@outpost/api-client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.d.ts",
+    "./client": "./src/client.ts",
+    "./result": "./src/result.ts",
+    "./idempotency": "./src/idempotency.ts",
+    "./query-seq": "./src/query-seq.ts"
+  },
+  "peerDependencies": {
+    "@tanstack/react-query": "^5.0.0",
+    "openapi-fetch": "^0.17.0"
+  }
+}

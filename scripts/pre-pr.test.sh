@@ -887,6 +887,84 @@ test_usage_unknown_ref_and_subdirectory() {
     assert_contains "$(plan_line "$out" "go-test")" "./internal/mid"
 }
 
+test_packages_and_mobile_mappings() {
+    new_repo
+    local out e2e_line mobile_line calls
+
+    # packages/api-client/src/* selects cross-pillar + shared web E2E and mobile checks.
+    mkdir -p packages/api-client/src packages/design-tokens/src mobile/src
+    printf 'export const x = 1;\n' >packages/api-client/src/client.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "e2e/drafts.e2e.ts"
+    assert_contains "$e2e_line" "e2e/ui-kit.e2e.ts"
+    assert_contains "$e2e_line" "e2e/shortcuts.e2e.ts"
+    assert_contains "$e2e_line" "e2e/notifications.e2e.ts"
+    assert_not_contains "$e2e_line" "(all specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+
+    stub_tools
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1)
+    calls=$(cat "$t/calls.log")
+    assert_contains "$calls" "make ci-mobile-checks"
+    assert_contains "$out" "PASS  ci-mobile-checks"
+
+    # When mobile/package.json exists without mobile/node_modules, fail with an actionable hint.
+    printf '{"name":"outpost-mobile"}\n' >mobile/package.json
+    : >"$t/calls.log"
+    local status=0
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1) || status=$?
+    ((status != 0)) || fail "expected non-zero exit when mobile/node_modules is missing; got: $out"
+    assert_contains "$out" "npm --prefix mobile ci"
+    assert_contains "$out" "FAIL  ci-mobile-checks"
+    assert_not_contains "$(cat "$t/calls.log")" "make ci-mobile-checks"
+    rm -f mobile/package.json
+    rm -f packages/api-client/src/client.ts
+
+    # packages/api-client/package.json selects all web E2E specs + mobile checks.
+    printf '{"name":"@outpost/api-client"}\n' >packages/api-client/package.json
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "npm --prefix web run test:e2e (all specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+    rm -f packages/api-client/package.json
+
+    # packages/design-tokens/* selects mobile checks without web E2E specs.
+    printf 'export const tokens = {};\n' >packages/design-tokens/src/index.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "(skip: no affected E2E specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+    rm -f packages/design-tokens/src/index.ts
+
+    # mobile/* selects mobile checks without web E2E specs.
+    printf 'export const screen = 1;\n' >mobile/src/app.tsx
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$e2e_line" "(skip: no affected E2E specs)"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+    assert_not_contains "$out" "WARNING:"
+    rm -f mobile/src/app.tsx
+
+    # Unknown packages/<pkg>/* falls back to cross-pillar + shared web E2E + mobile checks and warns.
+    mkdir -p packages/future-pkg/src
+    printf 'export const future = 1;\n' >packages/future-pkg/src/index.ts
+    out=$("$script" --list main 2>&1)
+    e2e_line=$(plan_line "$out" "e2e")
+    mobile_line=$(plan_line "$out" "mobile")
+    assert_contains "$out" "WARNING: unmapped packages/future-pkg/ directory"
+    assert_contains "$e2e_line" "e2e/drafts.e2e.ts"
+    assert_contains "$e2e_line" "e2e/ui-kit.e2e.ts"
+    assert_contains "$mobile_line" "make ci-mobile-checks"
+}
+
 lint
 run test_go_changes_and_direct_reverse_deps
 run test_test_only_reverse_deps
@@ -899,6 +977,7 @@ run test_docs_only_diff
 run test_ancestor_warning
 run test_execution_reuses_binary_and_runs_all_steps_on_failure
 run test_usage_unknown_ref_and_subdirectory
+run test_packages_and_mobile_mappings
 wait_all
 
 if ((failures > 0)); then

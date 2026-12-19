@@ -1,7 +1,9 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
+import { collectFirstPartyPackages, isFirstPartyPackage } from './check-licenses.mjs';
 
 const outPath = process.argv[2];
 if (!outPath) {
@@ -10,6 +12,8 @@ if (!outPath) {
 }
 
 const compareASCII = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const firstParty = collectFirstPartyPackages(webRoot);
 
 const fileName = 'third-party-licenses.json';
 const output = await build({
@@ -18,7 +22,8 @@ const output = await build({
 });
 const manifest = [output].flat().flatMap((item) => item.output)
   .find((file) => file.type === 'asset' && file.fileName === fileName);
-const bundled = JSON.parse(String(manifest?.source ?? '[]'));
+const bundled = JSON.parse(String(manifest?.source ?? '[]'))
+  .filter((dep) => !isFirstPartyPackage(dep, firstParty));
 if (bundled.length === 0) throw new Error('Vite did not report any bundled licenses');
 
 const require = createRequire(import.meta.url);

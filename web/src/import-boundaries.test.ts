@@ -426,4 +426,96 @@ describe('static runtime import boundaries', () => {
       'mcp/permission-matrix.tsx must stay free of Admin/Settings/App imports',
     ).toEqual([]);
   });
+
+  it('enforces explicit boundary rules for shared packages/* imports', () => {
+    const allowedWebSharedPackages = new Set(['@outpost/api-client']);
+    const allowedApiClientExternalDeps = new Set(['openapi-fetch', '@tanstack/react-query']);
+
+    const walkSourceFiles = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, dirent.name);
+        if (dirent.isDirectory()) {
+          files.push(...walkSourceFiles(full));
+        } else if (
+          dirent.isFile()
+          && /\.(?:ts|tsx)$/.test(dirent.name)
+          && !/\.test\.tsx?$/.test(dirent.name)
+        ) {
+          files.push(full);
+        }
+      }
+      return files.sort();
+    };
+
+    const allModuleSpecifiers = (filePath: string): string[] => {
+      const source = readFileSync(filePath, 'utf8');
+      const kind = filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+      const ast = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, false, kind);
+      const out: string[] = [];
+      const visit = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          out.push(node.moduleSpecifier.text);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          out.push(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node)
+          && node.expression.kind === ts.SyntaxKind.ImportKeyword
+          && node.arguments.length > 0
+          && ts.isStringLiteral(node.arguments[0]!)
+        ) {
+          out.push(node.arguments[0]!.text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ast);
+      return out;
+    };
+
+    const webViolations: string[] = [];
+    for (const file of walkSourceFiles(srcRoot)) {
+      const rel = relative(srcRoot, file).replaceAll('\\', '/');
+      for (const spec of allModuleSpecifiers(file)) {
+        if (spec.startsWith('.')) {
+          const resolved = resolve(dirname(file), spec);
+          const relToSrc = relative(srcRoot, resolved).replaceAll('\\', '/');
+          if (relToSrc.startsWith('..')) {
+            webViolations.push(`${rel} -> ${spec} (escapes web/src; import shared packages by @outpost/* name)`);
+          }
+        } else if (spec.startsWith('@outpost/')) {
+          const [scope, pkg] = spec.split('/');
+          const pkgName = pkg ? `${scope}/${pkg}` : spec;
+          if (!allowedWebSharedPackages.has(pkgName)) {
+            webViolations.push(`${rel} -> ${spec} (shared package ${pkgName} is not allowlisted for web/)`);
+          }
+        }
+      }
+    }
+    expect(webViolations).toEqual([]);
+
+    const apiClientSrcRoot = resolve(srcRoot, '../../packages/api-client/src');
+    const apiClientFiles = walkSourceFiles(apiClientSrcRoot);
+    expect(apiClientFiles.length).toBeGreaterThan(0);
+
+    const apiClientViolations: string[] = [];
+    for (const file of apiClientFiles) {
+      const rel = relative(apiClientSrcRoot, file).replaceAll('\\', '/');
+      for (const spec of allModuleSpecifiers(file)) {
+        if (spec.startsWith('.')) {
+          const resolved = resolve(dirname(file), spec);
+          const relToPkg = relative(apiClientSrcRoot, resolved).replaceAll('\\', '/');
+          if (relToPkg.startsWith('..')) {
+            apiClientViolations.push(`${rel} -> ${spec} (escapes packages/api-client/src)`);
+          }
+        } else {
+          const parts = spec.split('/');
+          const pkgName = spec.startsWith('@') && parts[1] ? `${parts[0]}/${parts[1]}` : parts[0]!;
+          if (!allowedApiClientExternalDeps.has(pkgName)) {
+            apiClientViolations.push(`${rel} -> ${spec} (external dep ${pkgName} is not allowlisted for packages/api-client)`);
+          }
+        }
+      }
+    }
+    expect(apiClientViolations).toEqual([]);
+  });
 });

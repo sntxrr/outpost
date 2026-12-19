@@ -166,9 +166,15 @@ func TestClassify(t *testing.T) {
 		"cmd/outpost/main.go":                    changeBackend,
 		"go.mod":                                 changeBackend,
 		"go.sum":                                 changeBackend,
-		"web/embed.go":                           changeBackend,
-		"web/package-lock.json":                  changeWebDeps,
-		"internal/drive/files_test.go":           0,
+		"web/embed.go":                                      changeBackend,
+		"web/package-lock.json":                             changeWebDeps,
+		"packages/api-client/package.json":                  changeWebDeps,
+		"packages/api-client/package-lock.json":             changeWebDeps,
+		"packages/api-client/src/client.ts":                 0,
+		"packages/api-client/src/client.test.ts":            0,
+		"packages/api-client/node_modules/foo/package.json": 0,
+		"packages/api-client/.package.json.swp":             0,
+		"internal/drive/files_test.go":                      0,
 		"internal/drive/testdata/sample.pdf":     0,
 		"internal/drive/.files.go.swp":           0,
 		"internal/drive/files.go~":               0,
@@ -235,6 +241,30 @@ func TestWatcherReportsSavedBackendFiles(t *testing.T) {
 	writeFile(t, filepath.Join(repo, "cmd", "outpost", "main.go"), "package main\n")
 	if kinds := <-watch.Changes(); kinds != changeBackend {
 		t.Fatalf("after an edit in the new cmd/outpost: %d", kinds)
+	}
+}
+
+func TestWatcherReportsPackageManifestChanges(t *testing.T) {
+	repo := testCheckout(t)
+	watch, err := newWatcher(repo, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close()
+
+	// Creating packages/api-client after startup watches it and reports web
+	// dependency changes without rebuilding the Go backend.
+	writeFile(t, filepath.Join(repo, "packages", "api-client", "package.json"), `{"name":"@outpost/api-client"}`+"\n")
+	if kinds := <-watch.Changes(); kinds != changeWebDeps {
+		t.Fatalf("after creating packages/api-client/package.json: %d", kinds)
+	}
+
+	// Deeper source edits stay ignored (Vite HMR handles them); updating the
+	// manifest itself reports changeWebDeps.
+	writeFile(t, filepath.Join(repo, "packages", "api-client", "src", "client.ts"), "export const v = 1;\n")
+	writeFile(t, filepath.Join(repo, "packages", "api-client", "package.json"), `{"name":"@outpost/api-client","version":"0.0.1"}`+"\n")
+	if kinds := <-watch.Changes(); kinds != changeWebDeps {
+		t.Fatalf("after updating packages/api-client/package.json: %d", kinds)
 	}
 }
 

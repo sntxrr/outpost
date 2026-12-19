@@ -104,6 +104,7 @@ export const ROUTER_ALLOWED_SRC_IMPORTS = new Set([
 ]);
 
 export const ROUTER_ALLOWED_PACKAGES = new Set([
+  '@outpost/api-client',
   '@tanstack/react-query',
   '@tanstack/react-router',
   'react',
@@ -171,6 +172,7 @@ export const SHELL_ALLOWED_SRC_IMPORTS = new Set([
 
 export const SHELL_ALLOWED_PACKAGES = new Set([
   '@base-ui/react',
+  '@outpost/api-client',
   '@tanstack/react-query',
   '@tanstack/react-router',
   'lucide-react',
@@ -198,6 +200,17 @@ function extractPackageName(moduleId) {
     return parts[1] ? `${parts[0]}/${parts[1]}` : null;
   }
   return parts[0];
+}
+
+function extractFirstPartyPackageName(moduleId) {
+  const normalized = normalizePath(moduleId);
+  const prefix = '../packages/';
+  if (!normalized.startsWith(prefix)) return null;
+  const rest = normalized.slice(prefix.length);
+  const parts = rest.split('/');
+  if (parts.length < 2 || !parts[0] || parts[0] === '.' || parts[0] === '..') return null;
+  if (parts.some((part) => part === '..' || part === 'node_modules')) return null;
+  return `@outpost/${parts[0]}`;
 }
 
 function resolveInsideBuildDir(buildDir, relativeFile) {
@@ -361,6 +374,16 @@ function checkImportBoundary(sourceModule, importedIds, localPrefix, allowedSrc,
         violations.push({
           code,
           message: `disallowed static package import from "${sourceModule}" -> "${pkg ?? target}" ("${target}")`,
+        });
+      }
+      continue;
+    }
+    const localPkg = extractFirstPartyPackageName(target);
+    if (localPkg) {
+      if (!allowedPkgs.has(localPkg)) {
+        violations.push({
+          code,
+          message: `disallowed static package import from "${sourceModule}" -> "${localPkg}" ("${target}")`,
         });
       }
       continue;
