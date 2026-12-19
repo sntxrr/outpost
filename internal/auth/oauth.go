@@ -1101,6 +1101,17 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 					revoked = row.FamilyID
 					return revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
 				}
+				if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{
+					ID:             row.FamilyID,
+					IdleExpiresAt:  row.IdleExpiresAt,
+					LastSeenAt:     nullStr(nowStr),
+					LastClientIp:   clientIP,
+					DeviceName:     cleanMeta.DeviceName,
+					DevicePlatform: cleanMeta.DevicePlatform,
+					AppVersion:     cleanMeta.AppVersion,
+				}); err != nil {
+					return err
+				}
 				out = recovered
 				return nil
 			}
@@ -1115,7 +1126,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		if expired {
 			return ErrOAuthGrant
 		}
-		if row.ClientID == ClientIDMobile && attemptID != "" && !validOAuthAttemptID(attemptID) {
+		if row.ClientID == ClientIDMobile && !validOAuthAttemptID(attemptID) {
 			return ErrOAuthRequest
 		}
 
@@ -1183,9 +1194,8 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			}
 		}
 
-		persistRetryEnvelope := row.ClientID != ClientIDMobile || attemptID != ""
 		parentHashForSuccessors := ""
-		if row.ClientID == ClientIDMobile && persistRetryEnvelope {
+		if row.ClientID == ClientIDMobile {
 			parentHashForSuccessors = hash
 		}
 
@@ -1194,27 +1204,24 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			return err
 		}
 
-		var retryEnvelope, retryAttemptID sql.NullString
-		if persistRetryEnvelope {
-			// Store the exact replacement pair encrypted so retries get the
-			// same credentials. All credentials used for lookup stay hashed.
-			plain, err := json.Marshal(out)
-			if err != nil {
-				return err
-			}
-			envelope, err := s.crypto.EncryptForInstance(ctx, hash, retryPurpose, plain)
-			if err != nil {
-				return err
-			}
-			retryEnvelope = nullStr(envelope)
-			if row.ClientID == ClientIDMobile {
-				retryAttemptID = nullStr(hashOpaqueToken("oauth.retry_attempt", attemptID))
-			}
+		// Store the exact replacement pair encrypted so retries get the
+		// same credentials. All credentials used for lookup stay hashed.
+		plain, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		envelope, err := s.crypto.EncryptForInstance(ctx, hash, retryPurpose, plain)
+		if err != nil {
+			return err
+		}
+		var retryAttemptID sql.NullString
+		if row.ClientID == ClientIDMobile {
+			retryAttemptID = nullStr(hashOpaqueToken("oauth.retry_attempt", attemptID))
 		}
 		if err := q.RotateOAuthRefresh(ctx, sqlcgen.RotateOAuthRefreshParams{
 			TokenHash:      hash,
 			RotatedAt:      nullStr(nowStr),
-			RetryEnvelope:  retryEnvelope,
+			RetryEnvelope:  nullStr(envelope),
 			RetryAttemptID: retryAttemptID,
 		}); err != nil {
 			return err

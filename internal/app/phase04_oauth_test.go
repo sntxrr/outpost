@@ -621,6 +621,7 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 			"grant_type":    {"refresh_token"},
 			"client_id":     {auth.ClientIDMobile},
 			"refresh_token": {tokens.Refresh},
+			"attempt_id":    {"att-bad-scope"},
 			"scope":         {badScope},
 		})
 		if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
@@ -638,6 +639,7 @@ func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
 		"grant_type":    {"refresh_token"},
 		"client_id":     {auth.ClientIDMobile},
 		"refresh_token": {tokens.Refresh},
+		"attempt_id":    {"att-tampered-scope"},
 	})
 	if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
 		t.Fatalf("mobile refresh with tampered stored scope = (%d, %q), want (400, invalid_scope)", status, rej.Error)
@@ -756,6 +758,7 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"grant_type":      {"refresh_token"},
 		"client_id":       {auth.ClientIDMobile},
 		"refresh_token":   {tokens.Refresh},
+		"attempt_id":      {"att-survival-1"},
 		"device_name":     {"Maya's iPhone 16 Pro"},
 		"device_platform": {"ios"},
 		"app_version":     {"0.2.0"},
@@ -790,6 +793,7 @@ func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
 		"grant_type":    {"refresh_token"},
 		"client_id":     {auth.ClientIDMobile},
 		"refresh_token": {refreshed.Refresh},
+		"attempt_id":    {"att-survival-2"},
 	}, map[string]string{"X-Forwarded-For": "203.0.113.21"})
 	if status != http.StatusOK || refreshed2.FamilyID != tokens.FamilyID {
 		t.Fatalf("second mobile refresh = (%d, %+v)", status, refreshed2)
@@ -852,7 +856,9 @@ func exchangeMobileOAuthTokens(t *testing.T, ti *testutil.TestInstance, session 
 
 func TestMobileOAuthRefreshRetry72HourWindowAndExpiredAccessRecovery(t *testing.T) {
 	t.Parallel()
-	ti := testutil.NewTestInstance(t)
+	ti := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+		"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+	}))
 	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
 
 	// Start both a mobile family and a desktop family at T0 so we can verify
@@ -916,15 +922,33 @@ func TestMobileOAuthRefreshRetry72HourWindowAndExpiredAccessRecovery(t *testing.
 		t.Fatalf("concurrent expired-access recovery at T0+1h mismatch: [0]=%+v [1]=%+v (orig=%+v)", recoveredConcurrent[0], recoveredConcurrent[1], rotated)
 	}
 
-	// Advance to T0 + 71h59m and run PruneExpiredAuthState again: envelope still survives
-	// and same attempt_id recovers usable tokens (without weakening rotation).
+	// Advance to T0 + 71h59m and run PruneExpiredAuthState again: envelope still survives,
+	// same attempt_id recovers usable tokens (without weakening rotation), and updates
+	// last_seen_at / last_client_ip / device metadata on the family.
 	ti.Clock.Advance(70*time.Hour + 59*time.Minute) // now T0 + 71h59m
 	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
 		t.Fatalf("PruneExpiredAuthState at T0+71h59m: %v", err)
 	}
-	status, recoveredLate := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, attemptID))
+	lateRetryAt := ti.Clock.Now().UTC()
+	lateForm := mobileRefreshForm(mob.Refresh, attemptID)
+	lateForm.Set("app_version", "0.3.0")
+	status, recoveredLate := oauthPostWithHeaders(t, ti, "token", lateForm, map[string]string{
+		"X-Forwarded-For": "203.0.113.77",
+	})
 	if status != http.StatusOK || recoveredLate.Access == "" || recoveredLate.Refresh != rotated.Refresh || recoveredLate.FamilyID != mob.FamilyID || recoveredLate.Expires != 900 {
 		t.Fatalf("mobile retry at T0+71h59m = (%d, %+v), want usable pair with same refresh token", status, recoveredLate)
+	}
+	var lateIdle, lateAbs, lateSeen sql.NullString
+	var lateIP, lateAppVer string
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT idle_expires_at, absolute_expires_at, last_seen_at, last_client_ip, app_version
+		FROM oauth_families WHERE id = ?`, mob.FamilyID,
+	).Scan(&lateIdle, &lateAbs, &lateSeen, &lateIP, &lateAppVer); err != nil {
+		t.Fatalf("read mobile family after late retry: %v", err)
+	}
+	if lateIdle.Valid || lateAbs.Valid || !lateSeen.Valid || lateSeen.String != db.FormatTime(lateRetryAt) || lateIP != "203.0.113.77" || lateAppVer != "0.3.0" {
+		t.Fatalf("mobile family after late retry = (idle=%v, abs=%v, seen=%v, ip=%q, app=%q), want (NULL, NULL, %q, 203.0.113.77, 0.3.0)",
+			lateIdle, lateAbs, lateSeen, lateIP, lateAppVer, db.FormatTime(lateRetryAt))
 	}
 
 	// Advance 2 minutes to T0 + 72h01m (WITHOUT using recoveredLate.Access):
@@ -1012,20 +1036,18 @@ func TestMobileOAuthRefreshRetryAttemptIDMismatchAndValidation(t *testing.T) {
 		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
 	})
 
-	t.Run("initial rotation without attempt_id persists no retry envelope and replay revokes family", func(t *testing.T) {
+	t.Run("missing attempt_id on unrotated mobile refresh returns invalid_request without rotating or revoking", func(t *testing.T) {
 		mob := exchangeMobileOAuthTokens(t, ti, session, "workspace:read workspace:write offline_access")
-		status, rotated := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, ""))
-		if status != http.StatusOK || rotated.Refresh == "" {
-			t.Fatalf("initial refresh without attempt_id = (%d, %+v)", status, rotated)
+		status, rej := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, ""))
+		if status != http.StatusBadRequest || rej.Error != "invalid_request" {
+			t.Fatalf("missing attempt_id on unrotated mobile refresh = (%d, %q), want (400, invalid_request)", status, rej.Error)
 		}
 
-		ti.Clock.Advance(5 * time.Second)
-		status, rej := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, ""))
-		if status != http.StatusBadRequest || rej.Error != "invalid_grant" {
-			t.Fatalf("replay of unbound mobile refresh = (%d, %q), want (400, invalid_grant)", status, rej.Error)
+		// Token was neither rotated nor revoked; retrying with a valid attempt_id succeeds cleanly.
+		status, ok := oauthPost(t, ti, "token", mobileRefreshForm(mob.Refresh, "att-after-missing"))
+		if status != http.StatusOK || ok.Access == "" || ok.Refresh == "" {
+			t.Fatalf("valid refresh after missing attempt_id = (%d, %+v)", status, ok)
 		}
-		resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(rotated.Access))
-		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
 	})
 
 	t.Run("malformed attempt_id on unrotated refresh returns invalid_request without revoking", func(t *testing.T) {
