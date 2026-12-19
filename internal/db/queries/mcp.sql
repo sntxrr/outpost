@@ -191,7 +191,7 @@ DELETE FROM oauth_clients
 WHERE registration_type = 'dcr'
   AND purpose = 'mcp'
   AND approved_at IS NULL
-  AND created_at <= ?
+  AND oauth_clients.created_at <= ?
   AND NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.client_id = oauth_clients.id)
   AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes c WHERE c.client_id = oauth_clients.id);
 
@@ -199,7 +199,7 @@ WHERE registration_type = 'dcr'
 DELETE FROM oauth_clients
 WHERE registration_type = 'dcr'
   AND purpose = 'mcp'
-  AND COALESCE(last_used_at, approved_at, created_at) <= ?
+  AND COALESCE(oauth_clients.last_used_at, oauth_clients.approved_at, oauth_clients.created_at) <= ?
   AND NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.client_id = oauth_clients.id)
   AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes c WHERE c.client_id = oauth_clients.id);
 
@@ -227,8 +227,8 @@ INSERT INTO oauth_auth_codes (
 
 -- name: InsertMCPOAuthFamily :exec
 INSERT INTO oauth_families (
-    id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at
-) VALUES (?, ?, ?, NULL, 'mcp', ?, ?, ?);
+    id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at, created_at
+) VALUES (?, ?, ?, NULL, 'mcp', ?, ?, ?, ?);
 
 -- name: DeleteUserPendingMCPApprovals :execrows
 DELETE FROM oauth_approvals

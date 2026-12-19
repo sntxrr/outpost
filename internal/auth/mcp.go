@@ -543,7 +543,9 @@ func (s *Service) authenticateMCPOAuth(ctx context.Context, cfg *config.Config, 
 		return nil, authctx.ErrUnauthenticated
 	}
 	expires, err := parseTimestamp(row.ExpiresAt)
-	if err != nil || !now.Before(expires) || row.IdleExpiresAt <= nowStr || row.AbsoluteExpiresAt <= nowStr {
+	if err != nil || !now.Before(expires) ||
+		!row.IdleExpiresAt.Valid || row.IdleExpiresAt.String <= nowStr ||
+		!row.AbsoluteExpiresAt.Valid || row.AbsoluteExpiresAt.String <= nowStr {
 		return nil, authctx.ErrUnauthenticated
 	}
 
@@ -672,7 +674,9 @@ func (s *Service) checkMCPPrincipal(ctx context.Context, q *sqlcgen.Queries, p *
 		if tokRow.Purpose != "mcp" || !isStrictlyMCPScopes(tokRow.Scopes) ||
 			tokRow.UserID != p.UserID || tokRow.WorkspaceID != p.WorkspaceID ||
 			tokRow.FamilyID != p.OAuthFamilyID ||
-			tokRow.ExpiresAt <= nowStr || tokRow.IdleExpiresAt <= nowStr || tokRow.AbsoluteExpiresAt <= nowStr {
+			tokRow.ExpiresAt <= nowStr ||
+			!tokRow.IdleExpiresAt.Valid || tokRow.IdleExpiresAt.String <= nowStr ||
+			!tokRow.AbsoluteExpiresAt.Valid || tokRow.AbsoluteExpiresAt.String <= nowStr {
 			return authctx.ErrUnauthenticated
 		}
 		if cfg != nil && tokRow.Resource != CanonicalMCPResourceURL(cfg.PublicURL) {
@@ -823,7 +827,9 @@ func (s *Service) ResolveMCPGrant(ctx context.Context, p *authctx.Principal) (MC
 			if tokRow.Purpose != "mcp" || !isStrictlyMCPScopes(tokRow.Scopes) ||
 				tokRow.UserID != p.UserID || tokRow.WorkspaceID != p.WorkspaceID ||
 				tokRow.FamilyID != p.OAuthFamilyID ||
-				tokRow.ExpiresAt <= nowStr || tokRow.IdleExpiresAt <= nowStr || tokRow.AbsoluteExpiresAt <= nowStr {
+				tokRow.ExpiresAt <= nowStr ||
+				!tokRow.IdleExpiresAt.Valid || tokRow.IdleExpiresAt.String <= nowStr ||
+				!tokRow.AbsoluteExpiresAt.Valid || tokRow.AbsoluteExpiresAt.String <= nowStr {
 				return authctx.ErrUnauthenticated
 			}
 			if tokRow.Resource != CanonicalMCPResourceURL(cfg.PublicURL) {
@@ -1833,7 +1839,10 @@ func mcpConnectionResourceFromListRow(r sqlcgen.ListMCPConnectionsForUserRow, ce
 	createdAt, _ := parseTimestamp(r.CreatedAt)
 	updatedAt, _ := parseTimestamp(r.UpdatedAt)
 	maxExp, _ := parseTimestamp(r.MaxExpiresAt)
-	idleExp, _ := parseTimestamp(r.IdleExpiresAt)
+	var idleExp time.Time
+	if r.IdleExpiresAt.Valid {
+		idleExp, _ = parseTimestamp(r.IdleExpiresAt.String)
+	}
 	expired := (!maxExp.IsZero() && !now.Before(maxExp)) || (!idleExp.IsZero() && !now.Before(idleExp))
 	return MCPConnectionResource{
 		ID:                   r.ID,

@@ -2,8 +2,11 @@
 SELECT * FROM oauth_clients WHERE id = ?;
 
 -- name: InsertOAuthApproval :exec
-INSERT INTO oauth_approvals (approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+INSERT INTO oauth_approvals (
+    approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state,
+    device_name, device_platform, app_version, expires_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: TakeOAuthApproval :one
 DELETE FROM oauth_approvals
@@ -14,8 +17,11 @@ RETURNING *;
 DELETE FROM oauth_approvals WHERE expires_at <= ?;
 
 -- name: InsertOAuthCode :exec
-INSERT INTO oauth_auth_codes (code_hash, client_id, session_id, redirect_uri, challenge, scopes, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?);
+INSERT INTO oauth_auth_codes (
+    code_hash, client_id, session_id, redirect_uri, challenge, scopes,
+    device_name, device_platform, app_version, expires_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetOAuthCode :one
 SELECT c.*, s.user_id, s.workspace_id
@@ -26,14 +32,19 @@ WHERE c.code_hash = ?;
 UPDATE oauth_auth_codes SET family_id = ? WHERE code_hash = ?;
 
 -- name: InsertOAuthFamily :exec
-INSERT INTO oauth_families (id, client_id, user_id, session_id, idle_expires_at, absolute_expires_at)
-VALUES (?, ?, ?, ?, ?, ?);
+INSERT INTO oauth_families (
+    id, client_id, user_id, session_id,
+    idle_expires_at, absolute_expires_at,
+    created_at, device_name, device_platform, app_version, last_seen_at, last_client_ip
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: InsertOAuthToken :exec
 INSERT INTO oauth_tokens (token_hash, family_id, kind, expires_at, scopes) VALUES (?, ?, ?, ?, ?);
 
 -- name: GetOAuthCredential :one
 SELECT t.*, f.client_id, f.user_id, f.purpose, f.resource, f.idle_expires_at, f.absolute_expires_at,
+    f.device_name, f.device_platform, f.app_version,
     u.is_admin, u.mcp_enabled, w.id AS workspace_id
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
@@ -46,7 +57,14 @@ UPDATE oauth_tokens SET rotated_at = ?, retry_envelope = ?
 WHERE token_hash = ?;
 
 -- name: TouchOAuthFamily :exec
-UPDATE oauth_families SET idle_expires_at = ? WHERE id = ?;
+UPDATE oauth_families
+SET idle_expires_at = sqlc.arg(idle_expires_at),
+    last_seen_at = sqlc.arg(last_seen_at),
+    last_client_ip = COALESCE(NULLIF(CAST(sqlc.arg(last_client_ip) AS TEXT), ''), last_client_ip),
+    device_name = COALESCE(NULLIF(CAST(sqlc.arg(device_name) AS TEXT), ''), device_name),
+    device_platform = COALESCE(NULLIF(CAST(sqlc.arg(device_platform) AS TEXT), ''), device_platform),
+    app_version = COALESCE(NULLIF(CAST(sqlc.arg(app_version) AS TEXT), ''), app_version)
+WHERE id = sqlc.arg(id);
 
 -- name: DeleteOAuthFamily :exec
 DELETE FROM oauth_families WHERE id = ?;
@@ -67,7 +85,11 @@ DELETE FROM oauth_auth_codes WHERE expires_at <= ?;
 DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?;
 
 -- name: DeleteExpiredOAuthFamilies :execrows
-DELETE FROM oauth_families WHERE idle_expires_at <= ?
+DELETE FROM oauth_families
+WHERE (
+    (idle_expires_at IS NOT NULL AND idle_expires_at <= CAST(sqlc.arg(now) AS TEXT))
+    OR (absolute_expires_at IS NOT NULL AND absolute_expires_at <= CAST(sqlc.arg(now) AS TEXT))
+)
 AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE family_id = oauth_families.id AND kind = 'access');
 
 -- name: ClearOAuthRetryEnvelopes :execrows

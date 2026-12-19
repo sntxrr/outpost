@@ -11285,6 +11285,7 @@ export interface components {
             /** @enum {string} */
             client_name_source: "builtin" | "publisher_supplied" | "self_reported";
             client_uri?: string;
+            device_name?: string;
             display_name?: string;
             /** Format: date-time */
             expires_at: string;
@@ -11348,6 +11349,7 @@ export interface components {
             access_token: string;
             /** Format: int64 */
             expires_in: number;
+            family_id?: string;
             refresh_token?: string;
             scope: string;
             token_type: string;
@@ -44407,6 +44409,12 @@ export interface operations {
                 resource?: string;
                 /** @description Client-generated value echoed in the redirect. */
                 state?: string;
+                /** @description Optional human-readable device name shown during consent and stored on the sign-in. */
+                device_name?: string;
+                /** @description Optional client platform identifier (for example ios or android). */
+                device_platform?: string;
+                /** @description Optional client app version string. */
+                app_version?: string;
             };
             header?: never;
             path?: never;
@@ -44950,12 +44958,16 @@ export interface operations {
         requestBody: {
             content: {
                 "application/x-www-form-urlencoded": {
+                    app_version?: string;
                     client_id: string;
                     code?: string;
                     code_verifier?: string;
+                    device_name?: string;
+                    device_platform?: string;
                     grant_type: string;
                     redirect_uri?: string;
                     refresh_token?: string;
+                    resource?: string;
                     scope?: string;
                 };
             };

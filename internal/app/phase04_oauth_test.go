@@ -3,6 +3,7 @@ package app_test
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -14,18 +15,23 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
 const oauthVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 const oauthRedirect = "http://127.0.0.1:49152/oauth/callback"
+const mobileStoreRedirect = "com.tumbleweedlabs.outpost:/oauth/callback"
+const mobileDevRedirect = "com.tumbleweedlabs.outpost.dev:/oauth/callback"
 
 type oauthTestTokens struct {
-	Access  string `json:"access_token"`
-	Refresh string `json:"refresh_token"`
-	Type    string `json:"token_type"`
-	Expires int    `json:"expires_in"`
-	Error   string `json:"error"`
+	Access   string `json:"access_token"`
+	Refresh  string `json:"refresh_token"`
+	Type     string `json:"token_type"`
+	Expires  int    `json:"expires_in"`
+	Scope    string `json:"scope"`
+	FamilyID string `json:"family_id"`
+	Error    string `json:"error"`
 }
 
 func TestOAuthCodeRequiresS256AndExchangesOnce(t *testing.T) {
@@ -483,4 +489,291 @@ func startOAuthPasswordLogin(t *testing.T, ti *testutil.TestInstance, password s
 		t.Fatal("password login did not return a pending MFA challenge")
 	}
 	return challenge.Token, next
+}
+
+func mobileOAuthAuthorization(redirectURI, scopes string) url.Values {
+	digest := sha256.Sum256([]byte(oauthVerifier))
+	return url.Values{
+		"client_id":             {auth.ClientIDMobile},
+		"response_type":         {"code"},
+		"redirect_uri":          {redirectURI},
+		"scope":                 {scopes},
+		"state":                 {"mobile-state"},
+		"code_challenge_method": {"S256"},
+		"code_challenge":        {base64.RawURLEncoding.EncodeToString(digest[:])},
+	}
+}
+
+func oauthPostWithHeaders(t *testing.T, ti *testutil.TestInstance, endpoint string, form url.Values, headers map[string]string) (int, oauthTestTokens) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ti.URL+"/api/v1/oauth/"+endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := ti.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var result oauthTestTokens
+	if endpoint == "token" || resp.StatusCode != http.StatusOK {
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			t.Fatalf("OAuth response status %d: %v", resp.StatusCode, err)
+		}
+	}
+	return resp.StatusCode, result
+}
+
+func approveMobileOAuthCode(t *testing.T, ti *testutil.TestInstance, session *http.Cookie, query url.Values) (string, auth.OAuthConsentResource) {
+	t.Helper()
+	approval := oauthApproval(t, ti, session, auth.OAuthAuthorizePath+"?"+query.Encode())
+	approvalID := approval.Get("approval")
+
+	resp, body := doJSONReq(t, ti, http.MethodGet, auth.OAuthConsentPath+"/"+approvalID, nil, session, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	var consent auth.OAuthConsentResource
+	if err := json.Unmarshal(body, &consent); err != nil {
+		t.Fatalf("decode consent view: %v (%s)", err, body)
+	}
+
+	resp, body = doJSONReq(t, ti, http.MethodPost, auth.OAuthConsentPath+"/"+approvalID, map[string]any{
+		"decision": "allow",
+	}, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	var decision auth.OAuthConsentDecisionResult
+	if err := json.Unmarshal(body, &decision); err != nil {
+		t.Fatalf("decode consent decision: %v (%s)", err, body)
+	}
+	dest, err := url.Parse(decision.RedirectTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dest.Query().Get("state") != query.Get("state") || dest.Query().Get("code") == "" {
+		t.Fatalf("unexpected mobile consent redirect: %q", decision.RedirectTo)
+	}
+	return dest.Query().Get("code"), consent
+}
+
+func TestMobileOAuthScopesEnforcedAtAuthorizeExchangeAndRefresh(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t)
+	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
+
+	// 1. Authorize rejects disallowed scopes for outpost-mobile on both store and .dev URIs.
+	for _, redirectURI := range []string{mobileStoreRedirect, mobileDevRedirect} {
+		for _, badScope := range []string{"workspace:read admin", "workspace:read dav", "mcp", "admin", "dav"} {
+			q := mobileOAuthAuthorization(redirectURI, badScope)
+			resp, _ := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+q.Encode(), session)
+			if resp.StatusCode != http.StatusFound || redirectValues(t, resp).Get("error") != "invalid_scope" {
+				t.Fatalf("authorize mobile (%s, %q) status=%d Location=%q, want invalid_scope",
+					redirectURI, badScope, resp.StatusCode, resp.Header.Get("Location"))
+			}
+		}
+	}
+
+	// Desktop still accepts dav and admin scopes.
+	deskResp, _ := oauthNavigate(t, ti, auth.OAuthAuthorizePath+"?"+oauthAuthorization("workspace:read dav").Encode(), session)
+	if deskResp.StatusCode != http.StatusFound || !strings.HasPrefix(deskResp.Header.Get("Location"), "/oauth/consent?") {
+		t.Fatalf("desktop dav authorize status=%d Location=%q, want /oauth/consent", deskResp.StatusCode, deskResp.Header.Get("Location"))
+	}
+
+	// 2. Exchange refuses tampered/disallowed scopes on an outpost-mobile code without creating a family.
+	badCode, _ := approveMobileOAuthCode(t, ti, session, mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read offline_access"))
+	if _, err := ti.DB.Writer().ExecContext(t.Context(),
+		`UPDATE oauth_auth_codes SET scopes = 'workspace:read admin offline_access' WHERE client_id = ?`, auth.ClientIDMobile,
+	); err != nil {
+		t.Fatalf("tamper auth code scope: %v", err)
+	}
+	status, rejected := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {auth.ClientIDMobile},
+		"redirect_uri":  {mobileStoreRedirect},
+		"code":          {badCode},
+		"code_verifier": {oauthVerifier},
+	})
+	if status != http.StatusBadRequest || rejected.Error != "invalid_scope" {
+		t.Fatalf("exchange tampered mobile scope = (%d, %q), want (400, invalid_scope)", status, rejected.Error)
+	}
+	var famCount int
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_families WHERE client_id = ?`, auth.ClientIDMobile).Scan(&famCount); err != nil || famCount != 0 {
+		t.Fatalf("mobile families created after refused exchange = (%d, %v), want 0", famCount, err)
+	}
+
+	// 3. Normal mobile authorize + exchange succeeds, and refresh refuses disallowed scopes.
+	goodCode, _ := approveMobileOAuthCode(t, ti, session, mobileOAuthAuthorization(mobileStoreRedirect, "workspace:read workspace:write offline_access"))
+	status, tokens := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {auth.ClientIDMobile},
+		"redirect_uri":  {mobileStoreRedirect},
+		"code":          {goodCode},
+		"code_verifier": {oauthVerifier},
+	})
+	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
+		t.Fatalf("mobile exchange = (%d, %+v)", status, tokens)
+	}
+
+	for _, badScope := range []string{"workspace:read admin", "workspace:read dav", "mcp"} {
+		status, rej := oauthPost(t, ti, "token", url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {auth.ClientIDMobile},
+			"refresh_token": {tokens.Refresh},
+			"scope":         {badScope},
+		})
+		if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
+			t.Fatalf("mobile refresh requested %q = (%d, %q), want (400, invalid_scope)", badScope, status, rej.Error)
+		}
+	}
+
+	// Tampered stored refresh token scopes for outpost-mobile are also refused on refresh.
+	if _, err := ti.DB.Writer().ExecContext(t.Context(),
+		`UPDATE oauth_tokens SET scopes = 'workspace:read dav offline_access' WHERE family_id = ? AND kind = 'refresh'`, tokens.FamilyID,
+	); err != nil {
+		t.Fatalf("tamper refresh token scope: %v", err)
+	}
+	status, rej := oauthPost(t, ti, "token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {auth.ClientIDMobile},
+		"refresh_token": {tokens.Refresh},
+	})
+	if status != http.StatusBadRequest || rej.Error != "invalid_scope" {
+		t.Fatalf("mobile refresh with tampered stored scope = (%d, %q), want (400, invalid_scope)", status, rej.Error)
+	}
+}
+
+func TestMobileOAuthFamilyLifecycleMetadataAndSurvivalPast90Days(t *testing.T) {
+	t.Parallel()
+	ti := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+		"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+	}))
+	_, session := setupAdminHTTP(t, ti, "admin@example.test", "admin", "correct horse battery staple")
+
+	// Also create a desktop family at T0 to prove PruneExpiredAuthState still expires desktop families after 90 days.
+	deskStatus, deskTokens := oauthPost(t, ti, "token", oauthCode(t, ti, session, "workspace:read offline_access"))
+	if deskStatus != http.StatusOK || !strings.HasPrefix(deskTokens.FamilyID, "oaf_") {
+		t.Fatalf("desktop exchange = (%d, %+v)", deskStatus, deskTokens)
+	}
+
+	// Start mobile authorize using the .dev redirect URI and unsanitized device metadata.
+	q := mobileOAuthAuthorization(mobileDevRedirect, "workspace:read workspace:write offline_access")
+	q.Set("device_name", "  Maya's \x00iPhone\r\n 16  ")
+	q.Set("device_platform", "iOS")
+	q.Set("app_version", "0.1.0\n")
+	code, consent := approveMobileOAuthCode(t, ti, session, q)
+	if consent.DeviceName != "Maya's iPhone 16" {
+		t.Fatalf("consent device_name = %q, want %q", consent.DeviceName, "Maya's iPhone 16")
+	}
+
+	exchangeAt := ti.Clock.Now().UTC()
+	status, tokens := oauthPostWithHeaders(t, ti, "token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {auth.ClientIDMobile},
+		"redirect_uri":  {mobileDevRedirect},
+		"code":          {code},
+		"code_verifier": {oauthVerifier},
+	}, map[string]string{"X-Forwarded-For": "198.51.100.10"})
+	if status != http.StatusOK || tokens.Access == "" || tokens.Refresh == "" || tokens.Expires != 900 || !strings.HasPrefix(tokens.FamilyID, "oaf_") {
+		t.Fatalf("mobile exchange = (%d, %+v)", status, tokens)
+	}
+
+	// Verify persisted family row: session_id = NULL, NULL expiries, metadata & IP populated.
+	var (
+		sessionID, idleExp, absExp, lastSeen sql.NullString
+		createdAt, devName, devPlatform, appVer, lastIP string
+	)
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT session_id, idle_expires_at, absolute_expires_at, created_at,
+		       device_name, device_platform, app_version, last_seen_at, last_client_ip
+		FROM oauth_families WHERE id = ?`, tokens.FamilyID,
+	).Scan(&sessionID, &idleExp, &absExp, &createdAt, &devName, &devPlatform, &appVer, &lastSeen, &lastIP); err != nil {
+		t.Fatalf("read mobile family: %v", err)
+	}
+	if sessionID.Valid || idleExp.Valid || absExp.Valid {
+		t.Fatalf("mobile family expected NULL session/expiry, got session=%v idle=%v abs=%v", sessionID, idleExp, absExp)
+	}
+	if createdAt != db.FormatTime(exchangeAt) || devName != "Maya's iPhone 16" || devPlatform != "ios" || appVer != "0.1.0" ||
+		!lastSeen.Valid || lastSeen.String != db.FormatTime(exchangeAt) || lastIP != "198.51.100.10" {
+		t.Fatalf("mobile family metadata = (created=%q, name=%q, platform=%q, ver=%q, seen=%v, ip=%q)",
+			createdAt, devName, devPlatform, appVer, lastSeen, lastIP)
+	}
+
+	// Logging out of the creator browser session must leave the mobile family signed in.
+	resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/logout", nil, session, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(tokens.Access))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// Advance clock past 90 days (desktop max lifetime) and run PruneExpiredAuthState.
+	ti.Clock.Advance(95 * 24 * time.Hour)
+	if _, err := ti.Instance.Auth().PruneExpiredAuthState(t.Context()); err != nil {
+		t.Fatalf("PruneExpiredAuthState: %v", err)
+	}
+
+	// Desktop family was pruned; mobile family survived.
+	var deskRemaining, mobRemaining int
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_families WHERE id = ?`, deskTokens.FamilyID).Scan(&deskRemaining); err != nil || deskRemaining != 0 {
+		t.Fatalf("desktop family after 95d prune = (%d, %v), want 0", deskRemaining, err)
+	}
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_families WHERE id = ?`, tokens.FamilyID).Scan(&mobRemaining); err != nil || mobRemaining != 1 {
+		t.Fatalf("mobile family after 95d prune = (%d, %v), want 1", mobRemaining, err)
+	}
+
+	// Refresh mobile token at T0 + 95d with updated IP and metadata; succeeds with same family_id.
+	refreshAt := ti.Clock.Now().UTC()
+	status, refreshed := oauthPostWithHeaders(t, ti, "token", url.Values{
+		"grant_type":      {"refresh_token"},
+		"client_id":       {auth.ClientIDMobile},
+		"refresh_token":   {tokens.Refresh},
+		"device_name":     {"Maya's iPhone 16 Pro"},
+		"device_platform": {"ios"},
+		"app_version":     {"0.2.0"},
+	}, map[string]string{"X-Forwarded-For": "203.0.113.20"})
+	if status != http.StatusOK || refreshed.Access == "" || refreshed.Refresh == "" || refreshed.FamilyID != tokens.FamilyID || refreshed.Expires != 900 {
+		t.Fatalf("mobile refresh at +95d = (%d, %+v), want family_id=%q", status, refreshed, tokens.FamilyID)
+	}
+
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT idle_expires_at, absolute_expires_at, device_name, device_platform, app_version, last_seen_at, last_client_ip
+		FROM oauth_families WHERE id = ?`, tokens.FamilyID,
+	).Scan(&idleExp, &absExp, &devName, &devPlatform, &appVer, &lastSeen, &lastIP); err != nil {
+		t.Fatalf("read mobile family after refresh: %v", err)
+	}
+	if idleExp.Valid || absExp.Valid {
+		t.Fatalf("mobile family expiry after refresh should remain NULL, got idle=%v abs=%v", idleExp, absExp)
+	}
+	if devName != "Maya's iPhone 16 Pro" || devPlatform != "ios" || appVer != "0.2.0" ||
+		!lastSeen.Valid || lastSeen.String != db.FormatTime(refreshAt) || lastIP != "203.0.113.20" {
+		t.Fatalf("mobile family after refresh = (name=%q, platform=%q, ver=%q, seen=%v, ip=%q)",
+			devName, devPlatform, appVer, lastSeen, lastIP)
+	}
+
+	// Refreshed access token authenticates cleanly.
+	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/me", nil, nil, bearer(refreshed.Access))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// A subsequent refresh that omits device metadata preserves the stored values while updating last_seen_at.
+	ti.Clock.Advance(1 * time.Hour)
+	secondRefreshAt := ti.Clock.Now().UTC()
+	status, refreshed2 := oauthPostWithHeaders(t, ti, "token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {auth.ClientIDMobile},
+		"refresh_token": {refreshed.Refresh},
+	}, map[string]string{"X-Forwarded-For": "203.0.113.21"})
+	if status != http.StatusOK || refreshed2.FamilyID != tokens.FamilyID {
+		t.Fatalf("second mobile refresh = (%d, %+v)", status, refreshed2)
+	}
+	if err := ti.DB.Reader().QueryRowContext(t.Context(), `
+		SELECT device_name, device_platform, app_version, last_seen_at, last_client_ip
+		FROM oauth_families WHERE id = ?`, tokens.FamilyID,
+	).Scan(&devName, &devPlatform, &appVer, &lastSeen, &lastIP); err != nil {
+		t.Fatalf("read mobile family after second refresh: %v", err)
+	}
+	if devName != "Maya's iPhone 16 Pro" || devPlatform != "ios" || appVer != "0.2.0" ||
+		!lastSeen.Valid || lastSeen.String != db.FormatTime(secondRefreshAt) || lastIP != "203.0.113.21" {
+		t.Fatalf("mobile family after omitted-metadata refresh = (name=%q, platform=%q, ver=%q, seen=%v, ip=%q)",
+			devName, devPlatform, appVer, lastSeen, lastIP)
+	}
 }

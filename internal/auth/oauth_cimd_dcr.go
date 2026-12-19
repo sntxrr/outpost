@@ -115,6 +115,7 @@ type OAuthConsentResource struct {
 	SelectedPermissions MCPPermissions       `json:"selected_permissions"`
 	AllowedIdentityIDs  []string             `json:"allowed_identity_ids" nullable:"false"`
 	DisplayName         string               `json:"display_name,omitempty"`
+	DeviceName          string               `json:"device_name,omitempty"`
 	SendingIdentities   []MCPSendingIdentity `json:"sending_identities" nullable:"false"`
 }
 
@@ -143,8 +144,8 @@ type OAuthConsentDecisionResult struct {
 }
 
 var builtinOAuthClientLabels = map[string]string{
-	"outpost-desktop": "Outpost Desktop",
-	"outpost-mobile":  "Outpost Mobile",
+	ClientIDDesktop: "Outpost Desktop",
+	ClientIDMobile:  "Outpost Mobile",
 }
 
 var oauthConsentScopeLabels = map[string]string{
@@ -658,13 +659,16 @@ func (s *Service) SubmitOAuthConsent(ctx context.Context, p *authctx.Principal, 
 				return err
 			}
 			if err := q.InsertOAuthCode(ctx, sqlcgen.InsertOAuthCodeParams{
-				CodeHash:    hashOpaqueToken("oauth.code", code),
-				ClientID:    approval.ClientID,
-				SessionID:   p.TokenID,
-				RedirectUri: approval.RedirectUri,
-				Challenge:   approval.Challenge,
-				Scopes:      approval.Scopes,
-				ExpiresAt:   db.FormatTime(now.Add(codeLifetime)),
+				CodeHash:       hashOpaqueToken("oauth.code", code),
+				ClientID:       approval.ClientID,
+				SessionID:      p.TokenID,
+				RedirectUri:    approval.RedirectUri,
+				Challenge:      approval.Challenge,
+				Scopes:         approval.Scopes,
+				DeviceName:     approval.DeviceName,
+				DevicePlatform: approval.DevicePlatform,
+				AppVersion:     approval.AppVersion,
+				ExpiresAt:      db.FormatTime(now.Add(codeLifetime)),
 			}); err != nil {
 				return err
 			}
@@ -899,6 +903,7 @@ func (s *Service) buildOAuthConsentResourceTx(
 		StepUpSatisfied:    IsStepUpValidAt(p, now),
 		ExpiresAt:          expiresAt,
 		AllowedIdentityIDs: []string{},
+		DeviceName:         strings.TrimSpace(approval.DeviceName),
 		SendingIdentities:  []MCPSendingIdentity{},
 	}
 

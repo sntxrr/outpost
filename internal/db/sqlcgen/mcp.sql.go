@@ -169,7 +169,7 @@ const deleteIdleDCRClientsBefore = `-- name: DeleteIdleDCRClientsBefore :execrow
 DELETE FROM oauth_clients
 WHERE registration_type = 'dcr'
   AND purpose = 'mcp'
-  AND COALESCE(last_used_at, approved_at, created_at) <= ?
+  AND COALESCE(oauth_clients.last_used_at, oauth_clients.approved_at, oauth_clients.created_at) <= ?
   AND NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.client_id = oauth_clients.id)
   AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes c WHERE c.client_id = oauth_clients.id)
 `
@@ -240,7 +240,7 @@ DELETE FROM oauth_clients
 WHERE registration_type = 'dcr'
   AND purpose = 'mcp'
   AND approved_at IS NULL
-  AND created_at <= ?
+  AND oauth_clients.created_at <= ?
   AND NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.client_id = oauth_clients.id)
   AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes c WHERE c.client_id = oauth_clients.id)
 `
@@ -513,7 +513,7 @@ func (q *Queries) GetMCPConnectionByWorkspaceAndID(ctx context.Context, arg GetM
 }
 
 const getOAuthApproval = `-- name: GetOAuthApproval :one
-SELECT approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state, purpose, resource, cimd_metadata_json, selected_permissions_json, allowed_identity_ids_json, display_name, expires_at FROM oauth_approvals
+SELECT approval_hash, client_id, session_id, redirect_uri, challenge, scopes, state, purpose, resource, cimd_metadata_json, selected_permissions_json, allowed_identity_ids_json, display_name, expires_at, device_name, device_platform, app_version FROM oauth_approvals
 WHERE approval_hash = ? AND session_id = ? AND expires_at > ?3
 `
 
@@ -541,6 +541,9 @@ func (q *Queries) GetOAuthApproval(ctx context.Context, arg GetOAuthApprovalPara
 		&i.AllowedIdentityIdsJson,
 		&i.DisplayName,
 		&i.ExpiresAt,
+		&i.DeviceName,
+		&i.DevicePlatform,
+		&i.AppVersion,
 	)
 	return i, err
 }
@@ -812,17 +815,18 @@ func (q *Queries) InsertMCPOAuthCode(ctx context.Context, arg InsertMCPOAuthCode
 
 const insertMCPOAuthFamily = `-- name: InsertMCPOAuthFamily :exec
 INSERT INTO oauth_families (
-    id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at
-) VALUES (?, ?, ?, NULL, 'mcp', ?, ?, ?)
+    id, client_id, user_id, session_id, purpose, resource, idle_expires_at, absolute_expires_at, created_at
+) VALUES (?, ?, ?, NULL, 'mcp', ?, ?, ?, ?)
 `
 
 type InsertMCPOAuthFamilyParams struct {
-	ID                string `json:"id"`
-	ClientID          string `json:"client_id"`
-	UserID            string `json:"user_id"`
-	Resource          string `json:"resource"`
-	IdleExpiresAt     string `json:"idle_expires_at"`
-	AbsoluteExpiresAt string `json:"absolute_expires_at"`
+	ID                string         `json:"id"`
+	ClientID          string         `json:"client_id"`
+	UserID            string         `json:"user_id"`
+	Resource          string         `json:"resource"`
+	IdleExpiresAt     sql.NullString `json:"idle_expires_at"`
+	AbsoluteExpiresAt sql.NullString `json:"absolute_expires_at"`
+	CreatedAt         string         `json:"created_at"`
 }
 
 func (q *Queries) InsertMCPOAuthFamily(ctx context.Context, arg InsertMCPOAuthFamilyParams) error {
@@ -833,6 +837,7 @@ func (q *Queries) InsertMCPOAuthFamily(ctx context.Context, arg InsertMCPOAuthFa
 		arg.Resource,
 		arg.IdleExpiresAt,
 		arg.AbsoluteExpiresAt,
+		arg.CreatedAt,
 	)
 	return err
 }
@@ -924,8 +929,8 @@ type ListMCPConnectionsForUserRow struct {
 	RegistrationType       string         `json:"registration_type"`
 	ClientName             string         `json:"client_name"`
 	MetadataOrigin         string         `json:"metadata_origin"`
-	IdleExpiresAt          string         `json:"idle_expires_at"`
-	AbsoluteExpiresAt      string         `json:"absolute_expires_at"`
+	IdleExpiresAt          sql.NullString `json:"idle_expires_at"`
+	AbsoluteExpiresAt      sql.NullString `json:"absolute_expires_at"`
 }
 
 func (q *Queries) ListMCPConnectionsForUser(ctx context.Context, userID string) ([]ListMCPConnectionsForUserRow, error) {

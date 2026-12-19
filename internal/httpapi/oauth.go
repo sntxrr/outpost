@@ -92,7 +92,7 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			oauthRedirect(w, r, issuer, redirect, state, "error", "invalid_request")
 			return
 		}
-		scopes, err := auth.NormalizeOAuthScopesForPurpose(client.Purpose, query.Get("scope"))
+		scopes, err := auth.NormalizeOAuthScopesForClient(client.ID, client.Purpose, query.Get("scope"))
 		if err != nil {
 			oauthRedirect(w, r, issuer, redirect, state, "error", "invalid_scope")
 			return
@@ -113,6 +113,9 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			Resource:         resource,
 			CIMDMetadataJSON: resolved.CIMDMetadataJSON,
 			DisplayName:      client.ClientName,
+			DeviceName:       query.Get("device_name"),
+			DevicePlatform:   query.Get("device_platform"),
+			AppVersion:       query.Get("app_version"),
 		})
 		if err != nil {
 			oauthRedirect(w, r, issuer, redirect, state, "error", "server_error")
@@ -124,17 +127,23 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 	root.Post(auth.OAuthTokenPath, oauthFormHandler(deps, true, true, func(ctx context.Context, svc *auth.Service, form url.Values) (any, error) {
 		clientID := form.Get("client_id")
 		resource := form.Get("resource")
+		clientIP := ClientInfoFromContext(ctx).IP
+		meta := auth.OAuthDeviceMetadata{
+			DeviceName:     form.Get("device_name"),
+			DevicePlatform: form.Get("device_platform"),
+			AppVersion:     form.Get("app_version"),
+		}
 		switch form.Get("grant_type") {
 		case "authorization_code":
 			if form.Get("code") == "" || form.Get("redirect_uri") == "" || form.Get("code_verifier") == "" {
 				return nil, oauthRequestError("invalid_request")
 			}
-			return svc.ExchangeOAuthCode(ctx, clientID, form.Get("redirect_uri"), form.Get("code"), form.Get("code_verifier"), resource)
+			return svc.ExchangeOAuthCode(ctx, clientID, form.Get("redirect_uri"), form.Get("code"), form.Get("code_verifier"), resource, meta, clientIP)
 		case "refresh_token":
 			if form.Get("refresh_token") == "" {
 				return nil, oauthRequestError("invalid_request")
 			}
-			return svc.RefreshOAuth(ctx, clientID, form.Get("refresh_token"), form.Get("scope"), resource)
+			return svc.RefreshOAuth(ctx, clientID, form.Get("refresh_token"), form.Get("scope"), resource, meta, clientIP)
 		case "":
 			return nil, oauthRequestError("invalid_request")
 		default:

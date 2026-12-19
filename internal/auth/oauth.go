@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
@@ -31,10 +33,17 @@ const (
 	OAuthProtectedResourceMCPPath = "/.well-known/oauth-protected-resource/mcp"
 	OAuthAuthorizationServerPath  = "/.well-known/oauth-authorization-server"
 
+	ClientIDDesktop = "outpost-desktop"
+	ClientIDMobile  = "outpost-mobile"
+
 	ScopeRead  = "workspace:read"
 	ScopeWrite = "workspace:write"
 	ScopeDAV   = "dav"
 	ScopeAdmin = "admin"
+
+	maxOAuthDeviceNameBytes     = 128
+	maxOAuthDevicePlatformBytes = 32
+	maxOAuthAppVersionBytes     = 64
 
 	accessLifetime         = 15 * time.Minute
 	codeLifetime           = 5 * time.Minute
@@ -59,6 +68,7 @@ type OAuthAuthorization struct {
 	CIMDMetadataJSON                                string
 	PermissionsJSON, AllowedIdentityIDsJSON         string
 	DisplayName                                     string
+	DeviceName, DevicePlatform, AppVersion          string
 }
 
 // OAuthClientInfo summarizes a registered OAuth client record.
@@ -79,6 +89,7 @@ type OAuthTokens struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 	Scope        string `json:"scope"`
+	FamilyID     string `json:"family_id,omitempty"`
 }
 
 func parseClientGrantTypes(raw string) ([]string, bool) {
@@ -269,6 +280,99 @@ func NormalizeOAuthScopes(raw string) (string, error) {
 	return strings.Join(scopes, " "), nil
 }
 
+// OAuthDeviceMetadata carries sanitized client device and app metadata
+// propagated through OAuth authorization, code exchange, and token refresh.
+type OAuthDeviceMetadata struct {
+	DeviceName     string
+	DevicePlatform string
+	AppVersion     string
+}
+
+func sanitizeOAuthDeviceMetadata(meta OAuthDeviceMetadata) OAuthDeviceMetadata {
+	return OAuthDeviceMetadata{
+		DeviceName:     SanitizeOAuthDeviceName(meta.DeviceName),
+		DevicePlatform: SanitizeOAuthDevicePlatform(meta.DevicePlatform),
+		AppVersion:     SanitizeOAuthAppVersion(meta.AppVersion),
+	}
+}
+
+// SanitizeOAuthDeviceName strips control characters, trims whitespace, and
+// bounds the result to at most 128 valid UTF-8 bytes.
+func SanitizeOAuthDeviceName(raw string) string {
+	return sanitizeBoundedUTF8(raw, maxOAuthDeviceNameBytes)
+}
+
+// SanitizeOAuthDevicePlatform normalizes a platform identifier (e.g. "ios",
+// "android") to lowercase ASCII [a-z0-9_-] bounded to 32 bytes. Invalid
+// strings return "".
+func SanitizeOAuthDevicePlatform(raw string) string {
+	cleaned := strings.ToLower(sanitizeBoundedUTF8(raw, maxOAuthDevicePlatformBytes))
+	if cleaned == "" {
+		return ""
+	}
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return ""
+		}
+	}
+	return cleaned
+}
+
+// SanitizeOAuthAppVersion strips control characters, trims whitespace, and
+// bounds the app version string to at most 64 valid UTF-8 bytes.
+func SanitizeOAuthAppVersion(raw string) string {
+	return sanitizeBoundedUTF8(raw, maxOAuthAppVersionBytes)
+}
+
+func sanitizeBoundedUTF8(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !utf8.ValidString(trimmed) {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// NormalizeOAuthScopesForClient validates and normalizes OAuth scopes for the
+// given client ID and purpose ("api" or "mcp"). The first-party mobile client
+// ("outpost-mobile") is strictly limited to workspace:read, workspace:write,
+// and offline_access — never admin, dav, or mcp.
+func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error) {
+	if purpose == "mcp" {
+		return NormalizeOAuthScopesForPurpose("mcp", raw)
+	}
+	if clientID != ClientIDMobile {
+		return NormalizeOAuthScopesForPurpose(purpose, raw)
+	}
+	if raw == "" {
+		raw = ScopeRead
+	}
+	seen := make(map[string]bool)
+	var scopes []string
+	for _, scope := range strings.Split(raw, " ") {
+		switch scope {
+		case ScopeRead, ScopeWrite, "offline_access":
+		default:
+			return "", ErrOAuthScope
+		}
+		if !seen[scope] {
+			scopes = append(scopes, scope)
+			seen[scope] = true
+		}
+	}
+	return strings.Join(scopes, " "), nil
+}
+
 // NormalizeOAuthScopesForPurpose validates and normalizes OAuth scopes for the
 // given client purpose ("api" or "mcp"). MCP clients default to and enforce
 // the single "mcp" scope while rejecting REST, DAV, and Admin scopes.
@@ -375,9 +479,15 @@ func (s *Service) BeginOAuthApproval(ctx context.Context, p *authctx.Principal, 
 		})
 		return raw, err
 	}
+	meta := sanitizeOAuthDeviceMetadata(OAuthDeviceMetadata{
+		DeviceName:     input.DeviceName,
+		DevicePlatform: input.DevicePlatform,
+		AppVersion:     input.AppVersion,
+	})
 	err = s.store.WriteQueries().InsertOAuthApproval(ctx, sqlcgen.InsertOAuthApprovalParams{
 		ApprovalHash: hashOpaqueToken("oauth.approval", raw), ClientID: input.ClientID, SessionID: p.TokenID,
 		RedirectUri: input.RedirectURI, Challenge: input.Challenge, Scopes: input.Scopes, State: input.State,
+		DeviceName: meta.DeviceName, DevicePlatform: meta.DevicePlatform, AppVersion: meta.AppVersion,
 		ExpiresAt: db.FormatTime(s.clock.Now().Add(oauthApprovalLifetime)),
 	})
 	return raw, err
@@ -395,11 +505,12 @@ func validVerifier(verifier string) bool {
 	return true
 }
 
-func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, rawCode, verifier, requestedResource string) (OAuthTokens, error) {
+func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, rawCode, verifier, requestedResource string, meta OAuthDeviceMetadata, clientIP string) (OAuthTokens, error) {
 	var tokens OAuthTokens
 	if !ValidOpaqueToken(rawCode) || !validVerifier(verifier) {
 		return tokens, ErrOAuthGrant
 	}
+	cleanMeta := sanitizeOAuthDeviceMetadata(meta)
 	digest := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(digest[:])
 	codeHash := hashOpaqueToken("oauth.code", rawCode)
@@ -431,7 +542,11 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			if strings.TrimSpace(requestedResource) != "" {
 				return ErrOAuthTarget
 			}
-			if err := s.AuthorizeMutation(ctx, q, p, hasOAuthScope(code.Scopes, ScopeAdmin), false); err != nil {
+			normScopes, err := NormalizeOAuthScopesForClient(clientID, "api", code.Scopes)
+			if err != nil {
+				return err
+			}
+			if err := s.AuthorizeMutation(ctx, q, p, hasOAuthScope(normScopes, ScopeAdmin), false); err != nil {
 				if errors.Is(err, authctx.ErrUnauthenticated) || errors.Is(err, ErrAdminRequired) {
 					return ErrOAuthGrant
 				}
@@ -441,19 +556,64 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			if err != nil {
 				return err
 			}
-			issueRefresh := hasOAuthScope(code.Scopes, "offline_access")
-			idle := now.Add(time.Duration(cfg.OAuthRefreshIdleDays) * 24 * time.Hour)
-			absolute := now.Add(time.Duration(cfg.OAuthRefreshMaxDays) * 24 * time.Hour)
-			if !issueRefresh {
-				idle, absolute = now.Add(accessLifetime), now.Add(accessLifetime)
+			issueRefresh := hasOAuthScope(normScopes, "offline_access")
+			deviceName := cleanMeta.DeviceName
+			if deviceName == "" {
+				deviceName = SanitizeOAuthDeviceName(code.DeviceName)
+			}
+			devicePlatform := cleanMeta.DevicePlatform
+			if devicePlatform == "" {
+				devicePlatform = SanitizeOAuthDevicePlatform(code.DevicePlatform)
+			}
+			appVersion := cleanMeta.AppVersion
+			if appVersion == "" {
+				appVersion = SanitizeOAuthAppVersion(code.AppVersion)
+			}
+
+			var (
+				sessionID     sql.NullString
+				idleExp       sql.NullString
+				absExp        sql.NullString
+				refreshExpiry string
+			)
+			if clientID == ClientIDMobile {
+				// Mobile sign-ins are decoupled from browser sessions and have no
+				// idle or absolute expiry when offline_access is granted.
+				if !issueRefresh {
+					accessExp := db.FormatTime(now.Add(accessLifetime))
+					idleExp = nullStr(accessExp)
+					absExp = nullStr(accessExp)
+					refreshExpiry = accessExp
+				}
+			} else {
+				sessionID = nullStr(code.SessionID)
+				idle := now.Add(time.Duration(cfg.OAuthRefreshIdleDays) * 24 * time.Hour)
+				absolute := now.Add(time.Duration(cfg.OAuthRefreshMaxDays) * 24 * time.Hour)
+				if !issueRefresh {
+					idle, absolute = now.Add(accessLifetime), now.Add(accessLifetime)
+				}
+				idleStr := db.FormatTime(idle)
+				idleExp = nullStr(idleStr)
+				absExp = nullStr(db.FormatTime(absolute))
+				refreshExpiry = idleStr
 			}
 			if err := q.InsertOAuthFamily(ctx, sqlcgen.InsertOAuthFamilyParams{
-				ID: familyID, ClientID: clientID, UserID: code.UserID, SessionID: nullStr(code.SessionID),
-				IdleExpiresAt: db.FormatTime(idle), AbsoluteExpiresAt: db.FormatTime(absolute),
+				ID:                familyID,
+				ClientID:          clientID,
+				UserID:            code.UserID,
+				SessionID:         sessionID,
+				IdleExpiresAt:     idleExp,
+				AbsoluteExpiresAt: absExp,
+				CreatedAt:         nowStr,
+				DeviceName:        deviceName,
+				DevicePlatform:    devicePlatform,
+				AppVersion:        appVersion,
+				LastSeenAt:        nullStr(nowStr),
+				LastClientIp:      clientIP,
 			}); err != nil {
 				return err
 			}
-			tokens, err = mintOAuthTokens(ctx, q, now, familyID, code.Scopes, db.FormatTime(idle), issueRefresh)
+			tokens, err = mintOAuthTokens(ctx, q, now, familyID, normScopes, refreshExpiry, issueRefresh)
 			if err != nil {
 				return err
 			}
@@ -522,8 +682,9 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 				ClientID:          clientID,
 				UserID:            code.UserID,
 				Resource:          expectedResource,
-				IdleExpiresAt:     db.FormatTime(idle),
-				AbsoluteExpiresAt: db.FormatTime(absolute),
+				IdleExpiresAt:     nullStr(db.FormatTime(idle)),
+				AbsoluteExpiresAt: nullStr(db.FormatTime(absolute)),
+				CreatedAt:         nowStr,
 			}); err != nil {
 				return err
 			}
@@ -606,7 +767,7 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	if expiresIn < 0 {
 		expiresIn = 0
 	}
-	out := OAuthTokens{TokenType: "Bearer", ExpiresIn: expiresIn, Scope: scopes}
+	out := OAuthTokens{TokenType: "Bearer", ExpiresIn: expiresIn, Scope: scopes, FamilyID: familyID}
 	var err error
 	out.AccessToken, err = generateOpaqueToken(32)
 	if err != nil {
@@ -630,12 +791,13 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	return out, err
 }
 
-func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, requestedResource string) (OAuthTokens, error) {
+func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, requestedResource string, meta OAuthDeviceMetadata, clientIP string) (OAuthTokens, error) {
 	var out OAuthTokens
 	var revoked string
 	if !ValidOpaqueToken(raw) {
 		return out, ErrOAuthGrant
 	}
+	cleanMeta := sanitizeOAuthDeviceMetadata(meta)
 	hash := hashOpaqueToken("oauth.refresh", raw)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		now := s.clock.Now().UTC()
@@ -653,6 +815,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 
 		cfg := s.cfgFn()
 		var normRequested string
+		var normGranted string
 		var mcpConn sqlcgen.McpConnection
 		var mcpClient sqlcgen.OauthClient
 
@@ -661,8 +824,12 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			if strings.TrimSpace(requestedResource) != "" {
 				return ErrOAuthTarget
 			}
+			normGranted, err = NormalizeOAuthScopesForClient(clientID, "api", row.Scopes)
+			if err != nil {
+				return err
+			}
 			if requested != "" {
-				normRequested, err = NormalizeOAuthScopes(requested)
+				normRequested, err = NormalizeOAuthScopesForClient(clientID, "api", requested)
 				if err != nil {
 					return err
 				}
@@ -712,8 +879,12 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			return ErrOAuthGrant
 		}
 
-		expired := row.IdleExpiresAt <= nowStr || row.AbsoluteExpiresAt <= nowStr
-		if row.Purpose == "mcp" && mcpConn.MaxExpiresAt <= nowStr {
+		expired := (row.IdleExpiresAt.Valid && row.IdleExpiresAt.String <= nowStr) ||
+			(row.AbsoluteExpiresAt.Valid && row.AbsoluteExpiresAt.String <= nowStr)
+		if row.Purpose == "mcp" && (!row.IdleExpiresAt.Valid || !row.AbsoluteExpiresAt.Valid || mcpConn.MaxExpiresAt <= nowStr) {
+			expired = true
+		}
+		if row.Purpose == "api" && row.ClientID != ClientIDMobile && (!row.IdleExpiresAt.Valid || !row.AbsoluteExpiresAt.Valid) {
 			expired = true
 		}
 
@@ -757,43 +928,61 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			return ErrOAuthGrant
 		}
 
-		var scopes, idle string
-		var issueRefresh bool
+		var (
+			scopes        string
+			refreshExpiry string
+			nextIdle      sql.NullString
+			issueRefresh  bool
+		)
 
 		if row.Purpose == "mcp" {
 			scopes = ScopeMCP
 			issueRefresh = clientAllowsRefreshGrant(mcpClient.GrantTypesJson)
+			var idle string
 			if issueRefresh {
 				idle = db.FormatTime(now.Add(mcpRefreshIdleLifetime))
 			} else {
 				idle = db.FormatTime(now.Add(accessLifetime))
 			}
-			if idle > row.AbsoluteExpiresAt {
-				idle = row.AbsoluteExpiresAt
+			if row.AbsoluteExpiresAt.Valid && idle > row.AbsoluteExpiresAt.String {
+				idle = row.AbsoluteExpiresAt.String
 			}
 			if mcpConn.MaxExpiresAt < idle {
 				idle = mcpConn.MaxExpiresAt
 			}
+			refreshExpiry = idle
+			nextIdle = nullStr(idle)
 		} else {
-			scopes = row.Scopes
+			scopes = normGranted
 			if normRequested != "" {
-				if !oauthScopeSubset(normRequested, row.Scopes) {
+				if !oauthScopeSubset(normRequested, normGranted) {
 					return ErrOAuthScope
 				}
 				scopes = normRequested
 			}
 			issueRefresh = hasOAuthScope(scopes, "offline_access")
-			if issueRefresh {
-				idle = db.FormatTime(now.Add(time.Duration(cfg.OAuthRefreshIdleDays) * 24 * time.Hour))
+			if row.ClientID == ClientIDMobile {
+				if !issueRefresh {
+					accessExp := db.FormatTime(now.Add(accessLifetime))
+					refreshExpiry = accessExp
+					nextIdle = nullStr(accessExp)
+				}
 			} else {
-				idle = db.FormatTime(now.Add(accessLifetime))
-			}
-			if idle > row.AbsoluteExpiresAt {
-				idle = row.AbsoluteExpiresAt
+				var idle string
+				if issueRefresh {
+					idle = db.FormatTime(now.Add(time.Duration(cfg.OAuthRefreshIdleDays) * 24 * time.Hour))
+				} else {
+					idle = db.FormatTime(now.Add(accessLifetime))
+				}
+				if row.AbsoluteExpiresAt.Valid && idle > row.AbsoluteExpiresAt.String {
+					idle = row.AbsoluteExpiresAt.String
+				}
+				refreshExpiry = idle
+				nextIdle = nullStr(idle)
 			}
 		}
 
-		out, err = mintOAuthTokens(ctx, q, now, row.FamilyID, scopes, idle, issueRefresh)
+		out, err = mintOAuthTokens(ctx, q, now, row.FamilyID, scopes, refreshExpiry, issueRefresh)
 		if err != nil {
 			return err
 		}
@@ -812,7 +1001,15 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		}); err != nil {
 			return err
 		}
-		if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{ID: row.FamilyID, IdleExpiresAt: idle}); err != nil {
+		if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{
+			ID:             row.FamilyID,
+			IdleExpiresAt:  nextIdle,
+			LastSeenAt:     nullStr(nowStr),
+			LastClientIp:   clientIP,
+			DeviceName:     cleanMeta.DeviceName,
+			DevicePlatform: cleanMeta.DevicePlatform,
+			AppVersion:     cleanMeta.AppVersion,
+		}); err != nil {
 			return err
 		}
 		if row.Purpose == "mcp" {

@@ -96,8 +96,9 @@ VALUES ('fam_api_1', 'api_client_1', 'usr_mcp_1', 'ses_1', 'api', '', ?, ?)`, ex
 			ClientID:          "https://claude.ai/oauth/client.json",
 			UserID:            "usr_mcp_1",
 			Resource:          "https://outpost.example.test/mcp",
-			IdleExpiresAt:     expStr,
-			AbsoluteExpiresAt: maxExpStr,
+			IdleExpiresAt:     sql.NullString{String: expStr, Valid: true},
+			AbsoluteExpiresAt: sql.NullString{String: maxExpStr, Valid: true},
+			CreatedAt:         nowStr,
 		}); err != nil {
 			return err
 		}
