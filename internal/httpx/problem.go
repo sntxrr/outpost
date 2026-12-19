@@ -212,6 +212,10 @@ func WriteJSON(w http.ResponseWriter, status int, payload any) {
 
 var configureHumaErrorsOnce sync.Once
 
+func init() {
+	ConfigureHumaErrors()
+}
+
 // ConfigureHumaErrors installs Outpost's RFC 9457 Problem Details constructors
 // into Huma's global error hooks once per process.
 func ConfigureHumaErrors() {

@@ -52,6 +52,10 @@ func findCookie(resp *http.Response, name string) *http.Cookie {
 	return apiclient.FindCookie(resp, name)
 }
 
+func sessionCookieName(ti *testutil.TestInstance) string {
+	return apiclient.SessionCookieName(ti)
+}
+
 // sameOriginHeaders marks a request as sent by the Outpost web app. An
 // Instance with an HTTPS public URL only trusts that origin.
 func sameOriginHeaders(ti *testutil.TestInstance) map[string]string {
@@ -309,7 +313,7 @@ func TestTOTPEnrollmentSingleUseCodeAndSingleUseRecoveryCodes(t *testing.T) {
 	if step1Resp.StatusCode != http.StatusOK {
 		t.Fatalf("login step1 = %d %s, want 200", step1Resp.StatusCode, string(step1Body))
 	}
-	if findCookie(step1Resp, auth.SessionCookieName) != nil {
+	if findCookie(step1Resp, sessionCookieName(ti)) != nil || findCookie(step1Resp, auth.SessionCookieName) != nil {
 		t.Fatal("must not issue session cookie before MFA verification completes")
 	}
 	var step1Out struct {
@@ -340,7 +344,7 @@ func TestTOTPEnrollmentSingleUseCodeAndSingleUseRecoveryCodes(t *testing.T) {
 		"mfa_token": step1Out.MFAToken,
 		"code":      code1,
 	}, nil, nil)
-	if okMFAResp.StatusCode != http.StatusOK || findCookie(okMFAResp, auth.SessionCookieName) == nil {
+	if okMFAResp.StatusCode != http.StatusOK || findCookie(okMFAResp, sessionCookieName(ti)) == nil {
 		t.Fatalf("complete MFA with fresh code = %d %s, want 200 + session cookie", okMFAResp.StatusCode, string(okMFABody))
 	}
 	if !strings.Contains(string(okMFABody), `"/drive/folder/itm_99"`) {
@@ -364,7 +368,7 @@ func TestTOTPEnrollmentSingleUseCodeAndSingleUseRecoveryCodes(t *testing.T) {
 		"password":      "totp-password-123",
 		"recovery_code": rc,
 	}, nil, nil)
-	if rcResp1.StatusCode != http.StatusOK || findCookie(rcResp1, auth.SessionCookieName) == nil {
+	if rcResp1.StatusCode != http.StatusOK || findCookie(rcResp1, sessionCookieName(ti)) == nil {
 		t.Fatalf("first use of recovery code = %d %s, want 200 + cookie", rcResp1.StatusCode, string(rcBody1))
 	}
 	rcResp2, rcBody2 := doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/login", map[string]any{
@@ -394,7 +398,7 @@ func TestSessionSlidingAbsoluteExpiryAndRevocation(t *testing.T) {
 	if login2Resp.StatusCode != http.StatusOK {
 		t.Fatalf("login2 = %d %s", login2Resp.StatusCode, string(login2Body))
 	}
-	cookie2 := findCookie(login2Resp, auth.SessionCookieName)
+	cookie2 := findCookie(login2Resp, sessionCookieName(ti))
 	var login2Out struct {
 		Session httpapi.SessionResponse `json:"session"`
 	}
@@ -405,7 +409,7 @@ func TestSessionSlidingAbsoluteExpiryAndRevocation(t *testing.T) {
 		"identifier": "sess@example.com",
 		"password":   "session-password-123",
 	}, nil, map[string]string{"User-Agent": "DeviceThree/1.0"})
-	cookie3 := findCookie(login3Resp, auth.SessionCookieName)
+	cookie3 := findCookie(login3Resp, sessionCookieName(ti))
 	var login3Out struct {
 		Session httpapi.SessionResponse `json:"session"`
 	}
@@ -468,7 +472,7 @@ func TestCSRFCookieAttributesAndNextRedirectValidation(t *testing.T) {
 	}
 
 	// 2. HTTP OUTPOST_PUBLIC_URL -> Secure=false, HttpOnly=true, SameSite=Lax.
-	tiHTTP := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
+	tiHTTP := testutil.NewTestInstance(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{
 		"OUTPOST_PUBLIC_URL": "http://127.0.0.1:8080",
 	}))
 	_, httpCookie := setupAdminHTTP(t, tiHTTP, "http@example.com", "httpuser", "http-password-123")

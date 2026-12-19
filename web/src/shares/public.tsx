@@ -1,9 +1,11 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { Download, File } from 'lucide-react';
 import type { components } from '../api/schema';
 import { apiClient } from '../api/client';
+import { instanceQuery } from '../api/queries';
 import { APIError, checkResponse, requireData } from '../api/result';
 import { ActionError, PasswordField, SubmitButton, submit, useAction, value } from '../account/controls';
+import { HTTPSRefusalScreen } from '../account/https-refusal';
 import { Standalone } from '../account/standalone';
 import { formatSize } from '../drive/format-size';
 import { SharedFilePreview } from './file-preview';
@@ -44,8 +46,11 @@ function ShareUnlockForm({ token, refresh }: { token: string; refresh: () => Pro
 }
 
 export function PublicSharePage({ token }: { token: string }) {
+  const { data: instance } = useSuspenseQuery(instanceQuery);
+  const refusedReason = instance.sign_in_refused_reason;
   const query = useQuery({
     queryKey: ['public-share', token],
+    enabled: !refusedReason,
     retry: false,
     staleTime: 0,
     gcTime: 0,
@@ -57,11 +62,18 @@ export function PublicSharePage({ token }: { token: string }) {
     })),
   });
 
+  if (refusedReason) {
+    return <HTTPSRefusalScreen reason={refusedReason} httpsURL={instance.https_url} context="share" />;
+  }
+
   if (query.isPending) {
     return <Standalone title="Opening Share Link…" loading />;
   }
 
   if (query.isError) {
+    if (query.error instanceof APIError && query.error.code === 'https_required') {
+      return <HTTPSRefusalScreen reason={instance.sign_in_refused_reason ?? 'https_required'} httpsURL={instance.https_url} context="share" />;
+    }
     if (query.error instanceof APIError && query.error.code === 'share_locked') {
       return <ShareUnlockForm token={token} refresh={query.refetch} />;
     }

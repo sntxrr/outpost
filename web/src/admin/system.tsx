@@ -10,6 +10,7 @@ import { formatSize } from '../drive/views';
 import { formatTime, useDateTimePreferences } from '../lib/date-time';
 import type { ConnectionStatus } from '../realtime/events';
 import { startAdminEventStream } from './events';
+import { HTTPSProxyDiagnosticNotice } from './notices';
 import './system.css';
 
 type SystemOverview = components['schemas']['SystemOverview'];
@@ -493,6 +494,10 @@ export function AdminSystem({ userID }: { userID: string }) {
     queryKey: overviewQueryKey,
     queryFn: async ({ signal }) => requireData(await apiClient.GET('/api/v1/admin/system/overview', { signal })),
   });
+  const settingsQuery = useQuery({
+    queryKey: ['admin', 'general', userID],
+    queryFn: async ({ signal }) => requireData(await apiClient.GET('/api/v1/admin/settings', { signal })),
+  });
   const overview = overviewQuery.data;
 
   const [readings, setReadings] = useState<SystemReading[]>([]);
@@ -628,6 +633,7 @@ export function AdminSystem({ userID }: { userID: string }) {
 
   function handleRefreshAll() {
     void overviewQuery.refetch();
+    void settingsQuery.refetch();
     void loadReadingsSnapshot(undefined, true, streamGenerationRef.current);
   }
 
@@ -659,6 +665,8 @@ export function AdminSystem({ userID }: { userID: string }) {
             {overviewQuery.isFetching ? 'Refreshing…' : 'Refresh'}
           </button>
         </div>
+
+        <HTTPSProxyDiagnosticNotice diagnostic={settingsQuery.data?.https_proxy_diagnostic} />
 
         {lastScheduledBackup?.status === 'failed' && (
           <div className="admin-system-alert" role="alert" data-testid="system-backup-failure-alert">

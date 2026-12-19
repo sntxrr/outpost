@@ -31,6 +31,7 @@ export default defineConfig({
   use: {
     browserName: 'chromium',
     colorScheme: 'light',
+    ignoreHTTPSErrors: true,
     actionTimeout: wait,
     serviceWorkers: 'block',
     trace: process.env.PW_TRACE ? 'retain-on-failure' : (process.env.CI ? 'on-first-retry' : 'off'),

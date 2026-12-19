@@ -375,69 +375,73 @@ test('answers a recurring synced invitation for this event only or all events wi
   }
 });
 
-// The smoke Instance's public URL is plain HTTP, so the real backend says
-// why webhooks are unavailable. A routed reply stands in for an Instance
-// Google can reach, and for an account whose webhooks Google refused.
-test('explains when Google webhooks are unavailable and shows their status on the account', async ({ page, context, origin }) => {
-  await post(context, origin, '/auth/setup', {
-    email: 'google-webhooks@example.test',
-    password: 'outpost Google webhooks password',
-  });
-  // The switch waits until Google sign-in is on.
-  const google = await openProviderCard(page, 'Google');
-  await expect(google.getByRole('switch', { name: 'Instant updates from Google Calendar' })).toHaveCount(0);
-  await post(context, origin, '/auth/step-up', { password: 'outpost Google webhooks password' });
-  await post(context, origin, '/admin/sync/oauth-applications', {
-    provider: 'google', name: 'Google', client_id: 'outpost-google.apps.googleusercontent.com', client_secret: 'webhooks secret',
-    authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth', token_url: 'https://oauth2.googleapis.com/token',
-    scopes: 'https://www.googleapis.com/auth/calendar',
-  });
-  const toggle = (await openProviderCard(page, 'Google')).getByRole('switch', { name: 'Instant updates from Google Calendar' });
-  await expect(toggle).toBeDisabled();
-  await expect(toggle).not.toBeChecked();
-  // The reason names the server's public address, not its config variable.
-  await expect(toggle).toHaveAccessibleDescription(/Can't be turned on: The server’s public address must use HTTPS\./);
+// Opt into plain HTTP so the real backend reports why webhooks are unavailable
+// on non-HTTPS public URLs. A routed reply stands in for an Instance Google can
+// reach, and for an account whose webhooks Google refused.
+test.describe('plain HTTP webhook refusal', () => {
+  test.use({ httpsProxy: false });
 
-  const address = 'https://outpost.example.com/api/v1/sync/google/notifications';
-  await page.route('**/api/v1/admin/settings/sync', async (route) => {
-    if (route.request().method() === 'PUT') {
-      // The real Instance refuses webhooks over HTTP, so it saves everything
-      // else and the routed reply reports the switch as on.
-      const { google_webhooks: requested, ...rest } = route.request().postDataJSON();
-      expect(requested).toBe(true);
-      const response = await route.fetch({ postData: rest });
-      expect(response.status()).toBe(200);
-      await route.fulfill({ response, json: { ...await response.json(), google_webhooks: true,
-        google_webhooks_available: true, google_webhook_url: address, google_webhooks_unavailable_reason: undefined } });
-      return;
-    }
-    const response = await route.fetch();
-    const body = await response.json();
-    await route.fulfill({ response, json: { ...body, google_webhooks_available: true, google_webhook_url: address,
-      google_webhooks_unavailable_reason: undefined } });
-  });
-  await page.route((url) => url.pathname === '/api/v1/sync/connections', async (route) => {
-    if (route.request().method() !== 'GET') return route.fallback();
-    const response = await route.fetch();
-    const body = await response.json();
-    await route.fulfill({ response, json: { ...body, items: [...(body.items ?? []), {
-      id: 'syn_google', kind: 'google', name: 'Google · jane@example.test', provider: 'google', auth_kind: 'oauth',
-      account_label: 'jane@example.test', origin: 'https://www.googleapis.com', state: 'ready', refreshable: true, read_only: true,
-      collections: [], pending_changes: 0, failed_changes: 0, conflicts: 0, webhooks: 'failed',
-      webhooks_detail: 'Google Calendar did not accept the webhook address: Unauthorized WebHook callback channel.',
-    }] } });
-  });
-  await page.reload();
-  await expect(toggle).toBeEnabled();
-  await expect(toggle).toHaveAccessibleDescription(`Google tells Outpost when a calendar changes, at ${address}. Outpost still checks on its regular schedule too.`);
-  // The switch saves at once.
-  await toggle.check();
-  await expect(page.getByTestId('toast').filter({ hasText: 'Instant updates are on' })).toBeVisible();
-  await expect(toggle).toBeChecked();
+  test('explains when Google webhooks are unavailable and shows their status on the account', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', {
+      email: 'google-webhooks@example.test',
+      password: 'outpost Google webhooks password',
+    });
+    // The switch waits until Google sign-in is on.
+    const google = await openProviderCard(page, 'Google');
+    await expect(google.getByRole('switch', { name: 'Instant updates from Google Calendar' })).toHaveCount(0);
+    await post(context, origin, '/auth/step-up', { password: 'outpost Google webhooks password' });
+    await post(context, origin, '/admin/sync/oauth-applications', {
+      provider: 'google', name: 'Google', client_id: 'outpost-google.apps.googleusercontent.com', client_secret: 'webhooks secret',
+      authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth', token_url: 'https://oauth2.googleapis.com/token',
+      scopes: 'https://www.googleapis.com/auth/calendar',
+    });
+    const toggle = (await openProviderCard(page, 'Google')).getByRole('switch', { name: 'Instant updates from Google Calendar' });
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).not.toBeChecked();
+    // The reason names the server's public address, not its config variable.
+    await expect(toggle).toHaveAccessibleDescription(/Can't be turned on: The server’s public address must use HTTPS\./);
 
-  const card = await openCalendarConnection(page, 'Google · jane@example.test');
-  await expect(card.getByText('Instant updates are not working, so Outpost checks on its regular schedule. ' +
-    'Google Calendar did not accept the webhook address: Unauthorized WebHook callback channel.')).toBeVisible();
+    const address = 'https://outpost.example.com/api/v1/sync/google/notifications';
+    await page.route('**/api/v1/admin/settings/sync', async (route) => {
+      if (route.request().method() === 'PUT') {
+        // The real Instance refuses webhooks over HTTP, so it saves everything
+        // else and the routed reply reports the switch as on.
+        const { google_webhooks: requested, ...rest } = route.request().postDataJSON();
+        expect(requested).toBe(true);
+        const response = await route.fetch({ postData: rest });
+        expect(response.status()).toBe(200);
+        await route.fulfill({ response, json: { ...await response.json(), google_webhooks: true,
+          google_webhooks_available: true, google_webhook_url: address, google_webhooks_unavailable_reason: undefined } });
+        return;
+      }
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, google_webhooks_available: true, google_webhook_url: address,
+        google_webhooks_unavailable_reason: undefined } });
+    });
+    await page.route((url) => url.pathname === '/api/v1/sync/connections', async (route) => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, items: [...(body.items ?? []), {
+        id: 'syn_google', kind: 'google', name: 'Google · jane@example.test', provider: 'google', auth_kind: 'oauth',
+        account_label: 'jane@example.test', origin: 'https://www.googleapis.com', state: 'ready', refreshable: true, read_only: true,
+        collections: [], pending_changes: 0, failed_changes: 0, conflicts: 0, webhooks: 'failed',
+        webhooks_detail: 'Google Calendar did not accept the webhook address: Unauthorized WebHook callback channel.',
+      }] } });
+    });
+    await page.reload();
+    await expect(toggle).toBeEnabled();
+    await expect(toggle).toHaveAccessibleDescription(`Google tells Outpost when a calendar changes, at ${address}. Outpost still checks on its regular schedule too.`);
+    // The switch saves at once.
+    await toggle.check();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Instant updates are on' })).toBeVisible();
+    await expect(toggle).toBeChecked();
+
+    const card = await openCalendarConnection(page, 'Google · jane@example.test');
+    await expect(card.getByText('Instant updates are not working, so Outpost checks on its regular schedule. ' +
+      'Google Calendar did not accept the webhook address: Unauthorized WebHook callback channel.')).toBeVisible();
+  });
 });
 
 test('shows a warning icon on a Google Calendar account heading only when sync needs attention', async ({ page, context, origin }) => {

@@ -232,6 +232,9 @@ func matchRegisteredRedirectURI(registered, requested string, clientLoopback, is
 	return requested == expected
 }
 
+// isLoopbackRedirectHost enforces RFC 8252 §7.3 loopback redirect URI matching.
+// It intentionally stays separate from httpx.IsLoopbackHost because RFC 8252
+// permits localhost, 127.0.0.0/8, and ::1, NOT *.localhost subdomains.
 func isLoopbackRedirectHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "localhost" {

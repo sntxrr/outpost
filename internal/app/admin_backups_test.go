@@ -77,7 +77,7 @@ func TestAdminBackupsManualTriggerIdempotencyAuditAndInspect(t *testing.T) {
 		"password":     isolationPassword,
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	adminCookie := requireAuditSessionCookie(t, resp)
+	adminCookie := requireAuditSessionCookie(t, ti, resp)
 
 	// Open Admin SSE stream before triggering so we observe completion directly.
 	sseCtx, sseCancel := context.WithCancel(t.Context())
@@ -190,7 +190,7 @@ func TestAdminBackupsScheduledJobClockPruningAndFailure(t *testing.T) {
 		"password":     isolationPassword,
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	adminCookie := requireAuditSessionCookie(t, resp)
+	adminCookie := requireAuditSessionCookie(t, ti, resp)
 
 	// Seed 4 pre-migration snapshots to prove scheduled pruning trims them to 2.
 	preDir, err := backup.KindDir(ti.DataDir, backup.KindPreMigration)
@@ -327,7 +327,7 @@ func TestAdminBackupsDisabledScheduleAndPagination(t *testing.T) {
 		"password":     isolationPassword,
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	adminCookie := requireAuditSessionCookie(t, resp)
+	adminCookie := requireAuditSessionCookie(t, ti, resp)
 
 	resp, body = doJSONReq(t, ti, http.MethodGet, adminBackupsPath, nil, adminCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")

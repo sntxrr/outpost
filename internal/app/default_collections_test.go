@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
@@ -129,7 +128,7 @@ func TestOIDCFirstSignInStartsWorkspaceWithCalendarAndAddressBook(t *testing.T) 
 		t.Helper()
 		resp, body := idp.finish(t, ti, idp.start(t, ti, oidcStart, nil), nil, claims)
 		assertAccountStatus(t, resp, body, http.StatusFound, "")
-		cookie := findCookie(resp, auth.SessionCookieName)
+		cookie := findCookie(resp, sessionCookieName(ti))
 		if cookie == nil {
 			t.Fatal("single sign-on did not issue a session")
 		}

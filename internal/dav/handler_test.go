@@ -3,6 +3,7 @@ package dav_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/xml"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/clock"
+	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/dav"
@@ -955,5 +957,273 @@ func TestCardDAVLifecycleAndOriginDAV(t *testing.T) {
 	// Client followed redirect to /dav/ which requires auth -> 401.
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("followed .well-known/carddav: got %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestDAVHTTPSEnforcement(t *testing.T) {
+	t.Parallel()
+
+	h := newDAVHarness(t)
+	var activeCfg *config.Config
+	handler, err := dav.NewHandler(dav.Options{
+		Store:    h.store,
+		Auth:     h.auth,
+		Calendar: h.calSvc,
+		Contacts: h.contactsSvc,
+		Config:   func() *config.Config { return activeCfg },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("new dav handler: %v", err)
+	}
+
+	resolveCfg := func(env map[string]string) *config.Config {
+		t.Helper()
+		cfg, err := config.Resolve(config.Input{Env: env})
+		if err != nil {
+			t.Fatalf("resolve cfg %v: %v", env, err)
+		}
+		return cfg
+	}
+
+	enforceHTTPSCfg := resolveCfg(map[string]string{
+		"OUTPOST_PUBLIC_URL":        "https://outpost.example.test",
+		"OUTPOST_TRUSTED_PROXIES":   "127.0.0.1",
+		"OUTPOST_HTTPS_ENFORCEMENT": config.HTTPSEnforcementEnforce,
+	})
+	enforceNoProxyCfg := resolveCfg(map[string]string{
+		"OUTPOST_PUBLIC_URL":        "https://outpost.example.test",
+		"OUTPOST_HTTPS_ENFORCEMENT": config.HTTPSEnforcementEnforce,
+	})
+	enforceLimitedCfg := resolveCfg(map[string]string{
+		"OUTPOST_PUBLIC_URL":        "http://outpost.lan:8080",
+		"OUTPOST_HTTPS_ENFORCEMENT": config.HTTPSEnforcementEnforce,
+	})
+	enforceLoopbackCfg := resolveCfg(map[string]string{
+		"OUTPOST_PUBLIC_URL":        "http://127.0.0.1:8080",
+		"OUTPOST_TRUSTED_PROXIES":   "127.0.0.1",
+		"OUTPOST_HTTPS_ENFORCEMENT": config.HTTPSEnforcementEnforce,
+	})
+	warnHTTPCfg := resolveCfg(map[string]string{
+		"OUTPOST_PUBLIC_URL":        "http://outpost.lan:8080",
+		"OUTPOST_HTTPS_ENFORCEMENT": config.HTTPSEnforcementWarn,
+	})
+
+	const propfindRoot = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:current-user-principal/></D:prop></D:propfind>`
+
+	cases := []struct {
+		name       string
+		cfg        *config.Config
+		method     string
+		path       string
+		remoteAddr string
+		directTLS  bool
+		authMode   string // "", "basic", "bearer"
+		headers    map[string]string
+		wantStatus int
+	}{
+		{
+			name:       "enforce plain HTTP unauthenticated refused without WWW-Authenticate",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce plain HTTP OPTIONS refused without DAV or WWW-Authenticate",
+			cfg:        enforceHTTPSCfg,
+			method:     http.MethodOptions,
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce plain HTTP Basic App Password refused",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			authMode:   "basic",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce plain HTTP Bearer refused",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			authMode:   "bearer",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce untrusted proxy claiming https refused",
+			cfg:        enforceNoProxyCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "127.0.0.1:54321",
+			authMode:   "basic",
+			headers:    map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.10"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce trusted proxy http refused",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "127.0.0.1:54321",
+			authMode:   "basic",
+			headers:    map[string]string{"X-Forwarded-Proto": "http", "X-Forwarded-For": "203.0.113.10"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce direct TLS Basic allowed",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			directTLS:  true,
+			authMode:   "basic",
+			wantStatus: http.StatusMultiStatus,
+		},
+		{
+			name:       "enforce direct TLS Bearer allowed",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			directTLS:  true,
+			authMode:   "bearer",
+			wantStatus: http.StatusMultiStatus,
+		},
+		{
+			name:       "enforce trusted proxy https Basic allowed",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "127.0.0.1:54321",
+			authMode:   "basic",
+			headers:    map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.10"},
+			wantStatus: http.StatusMultiStatus,
+		},
+		{
+			name:       "enforce trusted proxy https Bearer allowed",
+			cfg:        enforceHTTPSCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "127.0.0.1:54321",
+			authMode:   "bearer",
+			headers:    map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.10"},
+			wantStatus: http.StatusMultiStatus,
+		},
+		{
+			name:       "enforce well-known caldav still redirects",
+			cfg:        enforceHTTPSCfg,
+			method:     http.MethodGet,
+			path:       "/.well-known/caldav",
+			remoteAddr: "203.0.113.10:54321",
+			wantStatus: http.StatusTemporaryRedirect,
+		},
+		{
+			name:       "enforce limited non-loopback http state refuses even over direct TLS",
+			cfg:        enforceLimitedCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			directTLS:  true,
+			authMode:   "basic",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce loopback public URL allows same-machine loopback peer",
+			cfg:        enforceLoopbackCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "127.0.0.1:54321",
+			authMode:   "basic",
+			wantStatus: http.StatusMultiStatus,
+		},
+		{
+			name:       "enforce loopback public URL refuses non-loopback peer",
+			cfg:        enforceLoopbackCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "198.51.100.10:54321",
+			authMode:   "basic",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "enforce loopback public URL refuses forwarded non-loopback client over HTTP",
+			cfg:        enforceLoopbackCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "127.0.0.1:54321",
+			authMode:   "basic",
+			headers:    map[string]string{"X-Forwarded-Proto": "http", "X-Forwarded-For": "203.0.113.10"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "warn mode allows plain HTTP Basic",
+			cfg:        warnHTTPCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			authMode:   "basic",
+			wantStatus: http.StatusMultiStatus,
+		},
+		{
+			name:       "warn mode allows plain HTTP Bearer",
+			cfg:        warnHTTPCfg,
+			method:     "PROPFIND",
+			path:       dav.RootPath,
+			remoteAddr: "203.0.113.10:54321",
+			authMode:   "bearer",
+			wantStatus: http.StatusMultiStatus,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			activeCfg = tc.cfg
+			var body io.Reader
+			if tc.method == "PROPFIND" {
+				body = strings.NewReader(propfindRoot)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, body)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.directTLS {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if tc.method == "PROPFIND" {
+				req.Header.Set("Depth", "0")
+				req.Header.Set("Content-Type", "application/xml")
+			}
+			switch tc.authMode {
+			case "basic":
+				req.SetBasicAuth("alice", "rw-pass")
+			case "bearer":
+				req.Header.Set("Authorization", "Bearer tok-dav")
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%q", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusForbidden {
+				if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+					t.Fatalf("Cache-Control = %q, want no-store", cc)
+				}
+				if www := rec.Header().Get("WWW-Authenticate"); www != "" {
+					t.Fatalf("expected no WWW-Authenticate header on HTTPS refusal, got %q", www)
+				}
+				if !strings.Contains(rec.Body.String(), "HTTPS is required") {
+					t.Fatalf("body = %q, want HTTPS is required", rec.Body.String())
+				}
+			}
+		})
 	}
 }

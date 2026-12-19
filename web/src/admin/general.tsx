@@ -14,6 +14,7 @@ import { ActionError, Field, useAction } from '../account/controls';
 import { useStepUp } from '../account/step-up';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
+import { HTTPSProxyDiagnosticNotice } from './notices';
 import { EditButton, EditSettingDialog, SettingRow, SettingRows } from './setting-rows';
 
 type Patch = components['schemas']['GeneralSettingsPatch'];
@@ -42,7 +43,7 @@ function useGeneralSettings(userID: string) {
       await queryClient.invalidateQueries({ predicate: ({ queryKey: key }) => key[0] === 'mail' && key[2] === 'message-html' });
     }
   });
-  return { settings, save };
+  return { settings, httpsProxyDiagnostic: data.https_proxy_diagnostic, save };
 }
 
 /** Whether the admin can change a setting here. */
@@ -56,7 +57,7 @@ const loginModes: Record<string, string> = {
 };
 
 export function General({ userID }: { userID: string }) {
-  const { settings, save } = useGeneralSettings(userID);
+  const { settings, httpsProxyDiagnostic, save } = useGeneralSettings(userID);
   const [dialog, setDialog] = useState<'name' | 'lifetime'>();
   const name = settings.get('instance.name');
   const sharesEnabled = settings.get('shares.enabled');
@@ -70,6 +71,7 @@ export function General({ userID }: { userID: string }) {
 
   return (
     <div className="admin-settings-page" data-testid="admin-general">
+      <HTTPSProxyDiagnosticNotice diagnostic={httpsProxyDiagnostic} />
       <SettingRows title="Server" testID="admin-general-server">
         {name && <SettingRow label="Name" value={String(name.value)} {...badges(name)}
           hint="Shown in the browser tab, on sign-in and in emails."

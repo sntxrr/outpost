@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { admin, blockExternalRequests, expect, post, regularUser, test } from './instance';
+import { admin, blockExternalRequests, expect, newTestContext, post, regularUser, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -214,7 +214,7 @@ test('System screen renders live overview, degraded backends, missing tools, a l
   expect(overflow).toBeLessThanOrEqual(1);
 
   // Non-Admin Users are redirected away from Admin routes and cannot open Admin APIs or stream.
-  const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+  const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
   try {
     await blockExternalRequests(userContext, origin);
     await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });
@@ -350,7 +350,10 @@ test('shows persistent non-dismissible Insecure HTTP banner across /admin/* for 
     const banner = page.getByTestId('insecure-http-notice');
     await expect(banner).toBeVisible();
     await expect(banner).toContainText('Insecure HTTP');
-    await expect(banner).toContainText('Configure an HTTPS public URL');
+    await expect(banner).toContainText('next release');
+    await expect(banner).toContainText('OUTPOST_PUBLIC_URL');
+    await expect(banner).toContainText('OUTPOST_TRUSTED_PROXIES');
+    await expect(banner).toContainText('OUTPOST_HTTPS_ENFORCEMENT=enforce');
     await expect(banner.getByRole('button')).toHaveCount(0);
 
     // Sits cleanly between the Admin header and section layout without horizontal overflow.
@@ -395,7 +398,7 @@ test('shows persistent non-dismissible Insecure HTTP banner across /admin/* for 
   }
 
   // Non-Admin Users never see the /admin/* banner or the Notification Bell alert, even when insecure_http_warning is true.
-  const userContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' });
+  const userContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
   try {
     await blockExternalRequests(userContext, origin);
     await post(userContext, origin, '/auth/login', { identifier: regularUser.email, password: regularUser.password });

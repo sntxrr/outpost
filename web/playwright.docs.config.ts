@@ -19,6 +19,7 @@ export default defineConfig({
     deviceScaleFactor: 2,
     timezoneId: process.env.OUTPOST_DOCS_TZ || 'America/Los_Angeles',
     colorScheme: 'light',
+    ignoreHTTPSErrors: true,
     reducedMotion: 'reduce',
     serviceWorkers: 'block',
     actionTimeout: 15_000,

@@ -7,6 +7,7 @@ import { APIError, checkResponse, requireData } from '../api/result';
 import { validateNext } from '../routing/next';
 import { oidcLoginURL } from './auth-links';
 import { AccountFields, ActionError, Field, newAccount, PasswordField, submit, SubmitButton, useAction, value, VerificationField } from './controls';
+import { HTTPSRefusalScreen } from './https-refusal';
 import { Standalone } from './standalone';
 import { forgetHiddenNotices } from '../admin/hidden-notices';
 
@@ -17,7 +18,11 @@ function finishSignIn(destination: string) {
 }
 
 export function Setup({ next }: { next: string }) {
+  const { data: instance } = useSuspenseQuery(instanceQuery);
   const action = useAction();
+  if (instance.sign_in_refused_reason) {
+    return <HTTPSRefusalScreen reason={instance.sign_in_refused_reason} httpsURL={instance.https_url} />;
+  }
   return (
     <Standalone title="Set up Outpost">
       <p>Create the first Admin account for this Instance.</p>
@@ -45,6 +50,9 @@ export function Login({ next }: { next: string }) {
   const action = useAction();
   const [challenge, setChallenge] = useState<string>();
   const [recovery, setRecovery] = useState(false);
+  if (instance.sign_in_refused_reason) {
+    return <HTTPSRefusalScreen reason={instance.sign_in_refused_reason} httpsURL={instance.https_url} />;
+  }
   const builtIn = instance.login_modes?.includes('built_in');
   const oidcURL = instance.oidc.available && instance.oidc.start_endpoint
     ? oidcLoginURL(instance.oidc.start_endpoint, next, window.location.origin)
@@ -115,6 +123,9 @@ export function ForgotPassword({ next }: { next: string }) {
   const { data: instance } = useSuspenseQuery(instanceQuery);
   const action = useAction();
   const [confirmation, setConfirmation] = useState<string | null>(null);
+  if (instance.sign_in_refused_reason) {
+    return <HTTPSRefusalScreen reason={instance.sign_in_refused_reason} httpsURL={instance.https_url} />;
+  }
   const enabled = instance.initialized && instance.forgot_password_enabled;
 
   return (
@@ -151,6 +162,9 @@ export function Register({ next, invite, token }: { next: string; invite?: boole
   const { data: instance } = useSuspenseQuery(instanceQuery);
   const action = useAction();
   const [created, setCreated] = useState(false);
+  if (instance.sign_in_refused_reason) {
+    return <HTTPSRefusalScreen reason={instance.sign_in_refused_reason} httpsURL={instance.https_url} />;
+  }
   const title = invite ? 'Accept your invitation' : 'Create an Outpost account';
   const allowed = instance.initialized && instance.login_modes?.includes('built_in')
     && (invite || instance.registration_mode === 'open');
@@ -177,8 +191,12 @@ export function Register({ next, invite, token }: { next: string; invite?: boole
 }
 
 export function Reset({ kind, token }: { kind: 'password' | 'totp'; token: string | null }) {
+  const { data: instance } = useSuspenseQuery(instanceQuery);
   const action = useAction();
   const [done, setDone] = useState(false);
+  if (instance.sign_in_refused_reason) {
+    return <HTTPSRefusalScreen reason={instance.sign_in_refused_reason} httpsURL={instance.https_url} />;
+  }
   const password = kind === 'password';
   const endpoint = '/api/v1/auth/reset/{kind}' as const;
 

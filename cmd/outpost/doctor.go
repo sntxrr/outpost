@@ -9,7 +9,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/doctor"
 )
 
-const doctorUsage = "outpost doctor [--config outpost.toml] [--json]"
+const doctorUsage = "outpost doctor [--config outpost.toml] [--json] [--live]"
 
 func init() {
 	registerCommand(command{
@@ -24,6 +24,7 @@ func runDoctor(cli cliContext, args []string) error {
 	flags.SetOutput(cli.stderr)
 	configPath := flags.String("config", "", "Path to optional outpost.toml configuration file")
 	jsonOutput := flags.Bool("json", false, "Print the report as JSON")
+	liveCheck := flags.Bool("live", false, "Probe OUTPOST_PUBLIC_URL over the network to verify live HTTPS reachability and proxy trust")
 	flags.Usage = func() {
 		fmt.Fprintln(cli.stderr, "Usage:", doctorUsage)
 		fmt.Fprintln(cli.stderr, "Checks this install's data directory, keys, database, Storage Backends, media")
@@ -45,6 +46,7 @@ func runDoctor(cli cliContext, args []string) error {
 
 	report := doctor.Run(cli.ctx, doctor.Options{
 		ConfigInput: config.Input{Env: cli.env, TOMLPath: *configPath},
+		LiveCheck:   *liveCheck,
 	})
 	write := report.WriteText
 	if *jsonOutput {

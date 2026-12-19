@@ -106,6 +106,7 @@ type configOptions struct {
 	onEmbeddingsBackfillBatch    func(embeddings.BackfillCheckpoint)
 	modelDownloadClient          *http.Client
 	modelCatalogOverride         []embeddings.CatalogModel
+	plainHTTP                    bool
 }
 
 // Option customizes a TestInstance.
@@ -254,20 +255,28 @@ func WithModelCatalogOverride(models []embeddings.CatalogModel) Option {
 	}
 }
 
-// NewTestInstance spins up a fully wired, parallel-safe Outpost Instance backed
 // WithFreshDatabase makes the Instance create and migrate its own database,
 // as a first start does, instead of starting on the ready-made one.
 func WithFreshDatabase() Option {
 	return func(o *configOptions) { o.freshDB = true }
 }
 
-// by a temp SQLite database, FakeClock, and captured JSON log sink.
+// WithPlainHTTP starts the TestInstance's httptest.Server over plain HTTP
+// instead of local TLS. This is independent of OUTPOST_PUBLIC_URL overrides,
+// allowing tests to exercise plain-HTTP refusal or reverse-proxy headers
+// against an https:// public URL.
+func WithPlainHTTP() Option {
+	return func(o *configOptions) { o.plainHTTP = true }
+}
+
+// NewTestInstance spins up a fully wired, parallel-safe Outpost Instance backed
+// by a temp SQLite database, FakeClock, local TLS httptest.Server (by default),
+// and captured JSON log sink.
 func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 	t.Helper()
 
 	cfg := &configOptions{
 		env: map[string]string{
-			"OUTPOST_PUBLIC_URL": "http://127.0.0.1:8080",
 			"OUTPOST_LOG_LEVEL":  "debug",
 			"OUTPOST_LOG_FORMAT": "json",
 		},
@@ -275,6 +284,24 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 	}
 	for _, opt := range opts {
 		opt(cfg)
+	}
+
+	// Bind the listener before app.New so OUTPOST_PUBLIC_URL defaults to the
+	// exact bound https:// (or http:// with WithPlainHTTP) srv.URL.
+	srv := httptest.NewUnstartedServer(nil)
+	started := false
+	defer func() {
+		if !started {
+			_ = srv.Listener.Close()
+		}
+	}()
+
+	scheme := "https"
+	if cfg.plainHTTP {
+		scheme = "http"
+	}
+	if _, ok := cfg.env["OUTPOST_PUBLIC_URL"]; !ok {
+		cfg.env["OUTPOST_PUBLIC_URL"] = scheme + "://" + srv.Listener.Addr().String()
 	}
 
 	dataDir := cfg.dataDir
@@ -353,7 +380,13 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 		}
 	}
 
-	srv := httptest.NewServer(inst.Handler())
+	srv.Config.Handler = inst.Handler()
+	if cfg.plainHTTP {
+		srv.Start()
+	} else {
+		srv.StartTLS()
+	}
+	started = true
 	t.Cleanup(func() {
 		// Close SSE hubs first so httptest.Server.Close never blocks on open SSE streams.
 		if hub := inst.SSE(); hub != nil {
@@ -385,6 +418,18 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 		AdminStream: inst.AdminStream(),
 		LogTail:     inst.LogTail(),
 	}
+}
+
+// NewHTTPClient returns a fresh *http.Client with a cloned *http.Transport
+// that trusts the TestInstance's local TLS certificate (when TLS is enabled).
+// Callers may customize CheckRedirect/Jar or call CloseIdleConnections without
+// affecting ti.Client.
+func (ti *TestInstance) NewHTTPClient() *http.Client {
+	c := *ti.Client
+	if tr, ok := ti.Client.Transport.(*http.Transport); ok {
+		c.Transport = tr.Clone()
+	}
+	return &c
 }
 
 // WorkspaceStoragePath locates a fixture's actual local Workspace directory.

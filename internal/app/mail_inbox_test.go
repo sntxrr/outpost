@@ -45,7 +45,7 @@ func openMailSSE(t *testing.T, f isolationFixture, cookie *http.Cookie) *mailSSE
 		t.Fatalf("new SSE request: %v", err)
 	}
 	req.AddCookie(cookie)
-	client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	client := f.ti.NewHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		cancel()

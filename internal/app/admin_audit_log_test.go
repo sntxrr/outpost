@@ -66,7 +66,7 @@ func TestAdminAuditLogLifecycleFiltersPaginationAndExport(t *testing.T) {
 		"password":     isolationPassword,
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	adminCookie := requireAuditSessionCookie(t, resp)
+	adminCookie := requireAuditSessionCookie(t, ti, resp)
 	stepUpAccount(t, ti, adminCookie, isolationPassword)
 
 	// Create a User (day 1).
@@ -172,7 +172,7 @@ func TestAdminAuditLogLifecycleFiltersPaginationAndExport(t *testing.T) {
 		"password":   "new long recovery password",
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
-	adminCookie = requireAuditSessionCookie(t, resp)
+	adminCookie = requireAuditSessionCookie(t, ti, resp)
 
 	// 1. Full list: newest first, contains every required lifecycle/invite/reset/break-glass action.
 	resp, body = doJSONReq(t, ti, http.MethodGet, adminAuditLogPath+"?limit=200", nil, adminCookie, nil)
@@ -573,7 +573,7 @@ func TestAdminAuditLogAppendOnlyAndIndexes(t *testing.T) {
 		"password": isolationPassword,
 	}, nil, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
-	adminCookie := requireAuditSessionCookie(t, resp)
+	adminCookie := requireAuditSessionCookie(t, ti, resp)
 
 	resp, body = doJSONReq(t, ti, http.MethodGet, adminAuditLogPath, nil, adminCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
@@ -664,11 +664,12 @@ func jsonNumber(n int) string {
 	return string(b)
 }
 
-func requireAuditSessionCookie(t *testing.T, resp *http.Response) *http.Cookie {
+func requireAuditSessionCookie(t *testing.T, ti *testutil.TestInstance, resp *http.Response) *http.Cookie {
 	t.Helper()
-	c := findCookie(resp, "outpost_session")
+	name := sessionCookieName(ti)
+	c := findCookie(resp, name)
 	if c == nil {
-		t.Fatal("missing outpost_session cookie")
+		t.Fatalf("missing %s cookie", name)
 	}
 	return c
 }

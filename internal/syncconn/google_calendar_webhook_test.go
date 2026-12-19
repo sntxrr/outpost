@@ -166,7 +166,7 @@ func (f googleFixture) assertIncremental(t *testing.T, calendarID string, before
 // say why, on an Instance Google cannot reach.
 func TestGoogleCalendarWebhooksUnavailableHTTP(t *testing.T) {
 	t.Parallel()
-	f := newGoogleFixture(t)
+	f := newGoogleFixture(t, testutil.WithPlainHTTP())
 	f.seed()
 	f.connectGoogle(t, nil)
 

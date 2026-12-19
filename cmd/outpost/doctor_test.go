@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,5 +98,100 @@ func TestDoctorCLIExitCodeAndJSON(t *testing.T) {
 	}
 	if keyCheck == nil || keyCheck.Status != doctor.StatusFail || keyCheck.Fix == "" {
 		t.Fatalf("key_file_permissions = %+v, want fail with a fix", keyCheck)
+	}
+}
+
+func TestDoctorCLIHTTPSAndLiveFlag(t *testing.T) {
+	t.Parallel()
+	cli := newTestCLI(t)
+	seedDoctorInstall(t, cli.DataDir)
+
+	findCheck := func(t *testing.T, report doctor.Report, id string) doctor.Check {
+		t.Helper()
+		for _, c := range report.Checks {
+			if c.ID == id {
+				return c
+			}
+		}
+		t.Fatalf("check %q not found in report: %+v", id, report.Checks)
+		return doctor.Check{}
+	}
+
+	// Non-loopback http:// with MCP disabled warns under warn (exit 0) and fails under enforce (exit 1).
+	warnRes := cli.runWith(cliRunOptions{Env: map[string]string{
+		"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+		"OUTPOST_HTTPS_ENFORCEMENT": "warn",
+	}}, "doctor", "--json")
+	if warnRes.ExitCode != 0 {
+		t.Fatalf("non-loopback http warn: exit=%d stdout=%s stderr=%s", warnRes.ExitCode, warnRes.Stdout, warnRes.Stderr)
+	}
+	var warnReport doctor.Report
+	if err := json.Unmarshal([]byte(warnRes.Stdout), &warnReport); err != nil {
+		t.Fatalf("decode warn JSON: %v", err)
+	}
+	if pub := findCheck(t, warnReport, "public_url_proxy"); pub.Status != doctor.StatusWarning {
+		t.Fatalf("warn public_url_proxy = %+v, want warning", pub)
+	}
+
+	enforceRes := cli.runWith(cliRunOptions{Env: map[string]string{
+		"OUTPOST_PUBLIC_URL":        "http://192.168.1.50:8080",
+		"OUTPOST_HTTPS_ENFORCEMENT": "enforce",
+	}}, "doctor", "--json")
+	if enforceRes.ExitCode != 1 {
+		t.Fatalf("non-loopback http enforce: exit=%d stdout=%s stderr=%s", enforceRes.ExitCode, enforceRes.Stdout, enforceRes.Stderr)
+	}
+	var enforceReport doctor.Report
+	if err := json.Unmarshal([]byte(enforceRes.Stdout), &enforceReport); err != nil {
+		t.Fatalf("decode enforce JSON: %v", err)
+	}
+	if pub := findCheck(t, enforceReport, "public_url_proxy"); pub.Status != doctor.StatusFail || !strings.Contains(pub.Message, "limited start state") {
+		t.Fatalf("enforce public_url_proxy = %+v, want fail reporting limited start state", pub)
+	}
+
+	// --live probes a running local loopback HTTP server and reports pass.
+	loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/meta" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+	}))
+	t.Cleanup(loopSrv.Close)
+
+	liveOK := cli.runWith(cliRunOptions{Env: map[string]string{
+		"OUTPOST_PUBLIC_URL": loopSrv.URL,
+	}}, "doctor", "--live", "--json")
+	if liveOK.ExitCode != 0 {
+		t.Fatalf("--live loopback server: exit=%d stdout=%s stderr=%s", liveOK.ExitCode, liveOK.Stdout, liveOK.Stderr)
+	}
+	var liveOKReport doctor.Report
+	if err := json.Unmarshal([]byte(liveOK.Stdout), &liveOKReport); err != nil {
+		t.Fatalf("decode live ok JSON: %v", err)
+	}
+	if c := findCheck(t, liveOKReport, "https_reachability"); c.Status != doctor.StatusPass {
+		t.Fatalf("https_reachability = %+v, want pass", c)
+	}
+
+	// --live against a local self-signed TLS server fails TLS verification and exits 1.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"server_version":"1.2.3","api_version":"1"}`))
+	}))
+	t.Cleanup(tlsSrv.Close)
+
+	liveTLSFail := cli.runWith(cliRunOptions{Env: map[string]string{
+		"OUTPOST_PUBLIC_URL":      tlsSrv.URL,
+		"OUTPOST_TRUSTED_PROXIES": "127.0.0.1",
+	}}, "doctor", "--live", "--json")
+	if liveTLSFail.ExitCode != 1 {
+		t.Fatalf("--live self-signed TLS: exit=%d stdout=%s stderr=%s", liveTLSFail.ExitCode, liveTLSFail.Stdout, liveTLSFail.Stderr)
+	}
+	var liveFailReport doctor.Report
+	if err := json.Unmarshal([]byte(liveTLSFail.Stdout), &liveFailReport); err != nil {
+		t.Fatalf("decode live fail JSON: %v", err)
+	}
+	if c := findCheck(t, liveFailReport, "https_reachability"); c.Status != doctor.StatusFail || !strings.Contains(c.Message, "TLS verification") {
+		t.Fatalf("https_reachability = %+v, want fail reporting TLS verification", c)
 	}
 }

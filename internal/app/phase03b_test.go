@@ -503,7 +503,7 @@ func checkAccountPages(t *testing.T, ti *testutil.TestInstance, cookie *http.Coo
 
 func TestMasterKeyBackupDownload(t *testing.T) {
 	t.Parallel()
-	ti := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{"OUTPOST_TRUSTED_PROXIES": "127.0.0.1/32"}))
+	ti := testutil.NewTestInstance(t, testutil.WithPlainHTTP(), testutil.WithEnv(map[string]string{"OUTPOST_TRUSTED_PROXIES": "127.0.0.1/32"}))
 	const password = "long admin password"
 	owner, admin := setupAdminHTTP(t, ti, "admin@example.test", "admin", password)
 	other := loginAccount(t, ti, "admin", password)

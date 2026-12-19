@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { admin, expect, pickTime, post, setPreferences, test } from './instance';
+import { admin, expect, newTestContext, pickTime, post, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -219,7 +219,7 @@ test('syncs Task reminder dismissal across open devices and keeps Bell Restore d
     reminder: { kind: 'minutes_before', offset_minutes: 15 },
   });
 
-  const device2Context = await browser.newContext({ baseURL: origin });
+  const device2Context = await newTestContext(browser, { baseURL: origin });
   try {
     await post(device2Context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const device2 = await device2Context.newPage();

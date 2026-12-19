@@ -119,7 +119,7 @@ func TestServePrometheusMetricsListener(t *testing.T) {
 		cmd, logCh, waitExit := startServeProcess(t, binary, []string{
 			"OUTPOST_DATA_DIR=" + dataDir,
 			"OUTPOST_LISTEN_ADDR=127.0.0.1:0",
-			"OUTPOST_PUBLIC_URL=http://127.0.0.1:8080",
+			"OUTPOST_PUBLIC_URL=https://127.0.0.1:8080",
 			"OUTPOST_LOG_FORMAT=json",
 			"OUTPOST_METRICS_ENABLED=true",
 			"OUTPOST_METRICS_LISTEN_ADDR=127.0.0.1:0",
@@ -231,7 +231,7 @@ func TestServePrometheusMetricsListener(t *testing.T) {
 		cmd, logCh, waitExit := startServeProcess(t, binary, []string{
 			"OUTPOST_DATA_DIR=" + dataDir,
 			"OUTPOST_LISTEN_ADDR=127.0.0.1:0",
-			"OUTPOST_PUBLIC_URL=http://127.0.0.1:8080",
+			"OUTPOST_PUBLIC_URL=https://127.0.0.1:8080",
 			"OUTPOST_LOG_FORMAT=json",
 			"OUTPOST_METRICS_LISTEN_ADDR=" + held.Addr().String(),
 			"OUTPOST_BOOTSTRAP_ADMIN_EMAIL=",
@@ -290,7 +290,7 @@ func TestServePrometheusMetricsListener(t *testing.T) {
 		_, logCh, waitExit := startServeProcess(t, binary, []string{
 			"OUTPOST_DATA_DIR=" + dataDir,
 			"OUTPOST_LISTEN_ADDR=127.0.0.1:0",
-			"OUTPOST_PUBLIC_URL=http://127.0.0.1:8080",
+			"OUTPOST_PUBLIC_URL=https://127.0.0.1:8080",
 			"OUTPOST_LOG_FORMAT=json",
 			"OUTPOST_METRICS_ENABLED=true",
 			"OUTPOST_METRICS_LISTEN_ADDR=" + held.Addr().String(),

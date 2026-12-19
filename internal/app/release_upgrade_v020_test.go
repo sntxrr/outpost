@@ -102,7 +102,7 @@ func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
 	resp, body := doJSONReq(t, live, http.MethodPost, "/api/v1/auth/login", map[string]any{
 		"identifier": "alice", "password": isolationPassword, "recovery_code": before.recoveryCode,
 	}, nil, nil)
-	if resp.StatusCode != http.StatusOK || findCookie(resp, auth.SessionCookieName) == nil {
+	if resp.StatusCode != http.StatusOK || findCookie(resp, sessionCookieName(live)) == nil {
 		t.Fatalf("a v0.2.0-alpha recovery code no longer signs in: %d %s", resp.StatusCode, body)
 	}
 	// Alice signs in afresh so the checks below run on a session from the

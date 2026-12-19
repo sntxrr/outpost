@@ -1,4 +1,4 @@
-import { admin, expect, pickDate, pickTime, post, test } from './instance';
+import { admin, expect, newTestContext, pickDate, pickTime, post, test } from './instance';
 import type { Page } from '@playwright/test';
 
 test.use({ preSeedAdmin: true });
@@ -82,7 +82,7 @@ test('shared UI primitives: toasts, popovers, responsive sheet, coarse touch tar
   await expect(page.getByTestId('kit-selection-bar')).toContainText('2 selected');
   expect(Math.round((await bar.boundingBox())!.height)).toBe(Math.round(barBefore.height));
 
-  const touchContext = await browser.newContext({
+  const touchContext = await newTestContext(browser, {
     baseURL: origin,
     serviceWorkers: 'block',
     viewport: { width: 1280, height: 800 },

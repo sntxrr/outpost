@@ -276,7 +276,7 @@ func TestCLIBootstrapAndAdminRecoveryInProcess(t *testing.T) {
 	t.Parallel()
 	cli := newTestCLI(t)
 	dbtest.SeedMigratedDB(t, cli.DataDir)
-	cli.Env["OUTPOST_PUBLIC_URL"] = "http://127.0.0.1:8080"
+	cli.Env["OUTPOST_PUBLIC_URL"] = "https://127.0.0.1:8080"
 
 	// Bootstrap reads credentials from the passed env map when flags are omitted.
 	boot := cli.runWith(cliRunOptions{

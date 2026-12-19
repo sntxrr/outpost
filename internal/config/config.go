@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 )
 
 // Scope defines whether a configuration setting is boot-time infrastructure or
@@ -37,6 +39,10 @@ const (
 	// encrypted Web Push VAPID private key envelope.
 	WebPushVAPIDKeySetting    = "internal.web_push.vapid_key"
 	MaxShareLifetimeHours     = int((1<<63 - 1) / time.Hour)
+
+	HTTPSEnforcementKey     = "security.https_enforcement"
+	HTTPSEnforcementWarn    = "warn"
+	HTTPSEnforcementEnforce = "enforce"
 )
 
 // Source records which layer supplied the effective value of a setting.
@@ -272,7 +278,7 @@ func Schema() []FieldSpec {
 			Default:         "http://localhost:8080",
 			Scope:           ScopeInfra,
 			RestartRequired: true,
-			Description:     "Canonical public URL of the Instance used for links, OIDC callbacks, and cookie Secure/HSTS behavior.",
+			Description:     "Canonical public URL of the Instance used for links, OIDC callbacks, and cookie Secure/HSTS behavior. Must be https:// for any networked deployment; plain http:// is only supported for same-machine loopback access (localhost, *.localhost, 127.0.0.1, ::1).",
 		},
 		{
 			Key:             "server.trusted_proxies",
@@ -319,6 +325,15 @@ func Schema() []FieldSpec {
 			Scope:           ScopeInfra,
 			RestartRequired: true,
 			Description:     "Path to a file containing the Instance Master Key.",
+		},
+		{
+			Key:             HTTPSEnforcementKey,
+			EnvVar:          "OUTPOST_HTTPS_ENFORCEMENT",
+			Type:            TypeString,
+			Default:         HTTPSEnforcementWarn,
+			Scope:           ScopeInfra,
+			RestartRequired: true,
+			Description:     "Plain-HTTP enforcement policy: warn (default; logs a startup warning before the next release requires HTTPS) or enforce (refuses sign-in, authenticated requests, and Share Links over plain HTTP except same-machine loopback).",
 		},
 		{
 			Key:             "log.level",
@@ -549,6 +564,7 @@ type Config struct {
 	TLSKeyFile                 string
 	MasterKey                  string
 	MasterKeyFile              string
+	HTTPSEnforcement           string
 	LogLevel                   string
 	LogFormat                  string
 	APIDocsEnabled             bool
@@ -981,7 +997,7 @@ func assignField(cfg *Config, key string, val any) {
 	case "mail.cache_limit_bytes":
 		cfg.MailCacheLimitBytes = int64(val.(int))
 	case "server.public_url":
-		cfg.PublicURL = strings.TrimRight(val.(string), "/")
+		cfg.PublicURL = strings.TrimRight(strings.TrimSpace(val.(string)), "/")
 	case "server.trusted_proxies":
 		cfg.TrustedProxies = val.([]string)
 	case "tls.cert_file":
@@ -992,6 +1008,8 @@ func assignField(cfg *Config, key string, val any) {
 		cfg.MasterKey = val.(string)
 	case "security.master_key_file":
 		cfg.MasterKeyFile = val.(string)
+	case HTTPSEnforcementKey:
+		cfg.HTTPSEnforcement = strings.ToLower(strings.TrimSpace(val.(string)))
 	case "log.level":
 		cfg.LogLevel = strings.ToLower(strings.TrimSpace(val.(string)))
 	case "log.format":
@@ -1096,9 +1114,15 @@ func (c *Config) validate() error {
 
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return fmt.Errorf("config server.public_url %q must be a valid http:// or https:// URL", c.PublicURL)
+		return fmt.Errorf("config server.public_url (OUTPOST_PUBLIC_URL) %q must be a valid http:// or https:// URL with a host", c.PublicURL)
 	}
 	c.parsedPublicURL = u
+
+	switch c.HTTPSEnforcement {
+	case HTTPSEnforcementWarn, HTTPSEnforcementEnforce:
+	default:
+		return fmt.Errorf("config %s (OUTPOST_HTTPS_ENFORCEMENT) %q must be %q or %q", HTTPSEnforcementKey, c.HTTPSEnforcement, HTTPSEnforcementWarn, HTTPSEnforcementEnforce)
+	}
 
 	prefixes := make([]netip.Prefix, 0, len(c.TrustedProxies))
 	for _, entry := range c.TrustedProxies {
@@ -1211,32 +1235,57 @@ func (c *Config) BuiltInLoginEnabled() bool {
 
 // ParsedPublicURL returns a copy of the parsed canonical OUTPOST_PUBLIC_URL.
 func (c *Config) ParsedPublicURL() *url.URL {
-	if c.parsedPublicURL == nil {
+	if c == nil {
 		return nil
 	}
-	cp := *c.parsedPublicURL
-	return &cp
+	if c.parsedPublicURL != nil {
+		cp := *c.parsedPublicURL
+		return &cp
+	}
+	raw := strings.TrimRight(strings.TrimSpace(c.PublicURL), "/")
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	return u
 }
 
 // IsHTTPS reports whether OUTPOST_PUBLIC_URL uses https://.
 func (c *Config) IsHTTPS() bool {
-	return c.parsedPublicURL != nil && strings.EqualFold(c.parsedPublicURL.Scheme, "https")
+	u := c.ParsedPublicURL()
+	return u != nil && strings.EqualFold(u.Scheme, "https")
+}
+
+// IsLoopbackHTTP reports whether OUTPOST_PUBLIC_URL uses http:// with a
+// loopback host (localhost, *.localhost, 127.0.0.0/8, or ::1).
+func (c *Config) IsLoopbackHTTP() bool {
+	u := c.ParsedPublicURL()
+	return u != nil && strings.EqualFold(u.Scheme, "http") && httpx.IsLoopbackHost(u.Hostname())
 }
 
 // IsNonLoopbackHTTP reports whether OUTPOST_PUBLIC_URL uses http:// on a
-// non-loopback host, which requires a prominent startup warning and Admin banner.
+// non-loopback host, which triggers the startup warning in warn mode or the
+// limited start state under OUTPOST_HTTPS_ENFORCEMENT=enforce.
 func (c *Config) IsNonLoopbackHTTP() bool {
-	if c.parsedPublicURL == nil || !strings.EqualFold(c.parsedPublicURL.Scheme, "http") {
+	u := c.ParsedPublicURL()
+	if u == nil || !strings.EqualFold(u.Scheme, "http") {
 		return false
 	}
-	host := strings.ToLower(c.parsedPublicURL.Hostname())
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return false
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return !addr.Unmap().IsLoopback()
-	}
-	return true
+	return !httpx.IsLoopbackHost(u.Hostname())
+}
+
+// HTTPSEnforced reports whether OUTPOST_HTTPS_ENFORCEMENT is set to "enforce".
+func (c *Config) HTTPSEnforced() bool {
+	return c != nil && c.HTTPSEnforcement == HTTPSEnforcementEnforce
+}
+
+// InLimitedHTTPState reports whether the Instance is configured with a
+// non-loopback plain http:// OUTPOST_PUBLIC_URL while OUTPOST_HTTPS_ENFORCEMENT=enforce.
+func (c *Config) InLimitedHTTPState() bool {
+	return c.HTTPSEnforced() && c.IsNonLoopbackHTTP()
 }
 
 // DocsEnabled reports whether /api/v1/openapi.json and /api/v1/docs should be served.
@@ -1315,6 +1364,7 @@ func (c *Config) AllSettings() []ResolvedSetting {
 func (c *Config) EffectiveSettings() []ResolvedSetting {
 	effective := map[string]any{
 		"server.public_url":            c.PublicURL,
+		HTTPSEnforcementKey:            c.HTTPSEnforcement,
 		"storage.backend":              c.StorageBackend,
 		"log.level":                    c.LogLevel,
 		"log.format":                   c.LogFormat,

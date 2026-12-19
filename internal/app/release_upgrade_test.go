@@ -97,7 +97,7 @@ func TestUpgradeFromV010AlphaHTTP(t *testing.T) {
 	resp, body := doJSONReq(t, live, http.MethodPost, "/api/v1/auth/login", map[string]any{
 		"identifier": "alice", "password": isolationPassword, "recovery_code": before.recoveryCode,
 	}, nil, nil)
-	if resp.StatusCode != http.StatusOK || findCookie(resp, auth.SessionCookieName) == nil {
+	if resp.StatusCode != http.StatusOK || findCookie(resp, sessionCookieName(live)) == nil {
 		t.Fatalf("a v0.1.0-alpha recovery code no longer signs in: %d %s", resp.StatusCode, body)
 	}
 
@@ -378,7 +378,7 @@ func loginWithTOTP(t *testing.T, ti *testutil.TestInstance, secret string) *http
 	resp, body = doJSONReq(t, ti, http.MethodPost, "/api/v1/auth/login/totp", map[string]any{
 		"mfa_token": step.MFAToken, "code": code,
 	}, nil, nil)
-	cookie := findCookie(resp, auth.SessionCookieName)
+	cookie := findCookie(resp, sessionCookieName(ti))
 	if resp.StatusCode != http.StatusOK || cookie == nil {
 		t.Fatalf("the v0.1.0-alpha TOTP secret no longer signs in: %d %s", resp.StatusCode, body)
 	}
