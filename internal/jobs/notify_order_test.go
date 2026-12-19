@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -373,6 +374,73 @@ func TestJobNotificationsSkipDeletedRow(t *testing.T) {
 	defer mu.Unlock()
 	if wsCount != 0 || adminCount != 0 {
 		t.Fatalf("deleted job was announced: workspace=%d admin=%d, want 0 and 0", wsCount, adminCount)
+	}
+}
+
+func TestPeriodicJobReschedulesAtomicallyBeforeOnFailedAfterCommit(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	fc := clock.NewFake(time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC))
+	store := openJobsStore(t, t.TempDir(), fc)
+	t.Cleanup(func() { _ = store.Close() })
+
+	mgr, err := jobs.NewManager(jobs.Options{Store: store, Clock: fc})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	const interval = 12 * time.Hour
+	var runs atomic.Int32
+	secondSucceeded := make(chan struct{}, 1)
+	if err := mgr.Register("maintenance.periodic_atomic_fail", jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+		if runs.Add(1) == 1 {
+			return jobs.Permanent(errors.New("simulated backup dir blocked"))
+		}
+		select {
+		case secondSucceeded <- struct{}{}:
+		default:
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := mgr.RegisterOnFailed("maintenance.periodic_atomic_fail", func(fctx context.Context, _ *sqlcgen.Queries, _ jobs.Job, _ error) error {
+		// Mimic an observer (e.g., backup.updated SSE consumer) advancing the
+		// clock as soon as the failed transition commits. If the next periodic
+		// run were scheduled after WriteTx returned, advancing by interval here
+		// would push its run_at out by an extra interval and hang the next run.
+		db.AfterCommit(fctx, func() {
+			fc.Advance(time.Minute + interval)
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("RegisterOnFailed: %v", err)
+	}
+	if err := mgr.SchedulePeriodic(jobs.PeriodicSpec{
+		Kind:        "maintenance.periodic_atomic_fail",
+		Pool:        jobs.PoolMaintenance,
+		Interval:    interval,
+		DedupeKey:   "periodic:maintenance.periodic_atomic_fail",
+		MaxAttempts: 1,
+	}); err != nil {
+		t.Fatalf("SchedulePeriodic: %v", err)
+	}
+
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = mgr.Shutdown(shutdownCtx)
+	})
+
+	fc.Advance(interval)
+	select {
+	case <-secondSucceeded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for rescheduled periodic job after on-failed AfterCommit advanced clock")
 	}
 }
 

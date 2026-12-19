@@ -717,7 +717,7 @@ func (m *Manager) ensurePeriodicScheduled(ctx context.Context, spec PeriodicSpec
 	return err
 }
 
-func (m *Manager) reschedulePeriodicIfRegistered(job Job) {
+func (m *Manager) reschedulePeriodicTx(ctx context.Context, q *sqlcgen.Queries, job Job, now time.Time) {
 	if job.WorkspaceID != "" || job.DedupeKey == "" {
 		return
 	}
@@ -727,7 +727,14 @@ func (m *Manager) reschedulePeriodicIfRegistered(job Job) {
 	if !ok {
 		return
 	}
-	if err := m.ensurePeriodicScheduled(context.Background(), spec); err != nil {
+	if _, err := m.EnqueueTx(ctx, q, EnqueueInput{
+		Pool:        spec.Pool,
+		Kind:        spec.Kind,
+		DedupeKey:   spec.DedupeKey,
+		Payload:     spec.Payload,
+		MaxAttempts: spec.MaxAttempts,
+		RunAt:       now.UTC().Add(spec.Interval),
+	}); err != nil {
 		m.logger.Error("reschedule periodic job failed", "kind", spec.Kind, "error", err)
 	}
 }
@@ -862,8 +869,6 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 	var claimed Job
 	var cancelFlag *runningCancelFlag
 	var found bool
-	var expiredCancelled []Job
-	var expiredFailed []Job
 	var expiredRequeued []Job
 
 	err = m.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
@@ -873,8 +878,6 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 		}
 		claimed = Job{}
 		found = false
-		expiredCancelled = expiredCancelled[:0]
-		expiredFailed = expiredFailed[:0]
 		expiredRequeued = expiredRequeued[:0]
 
 		// 1. Recover any expired leases in this pool atomically before claiming.
@@ -894,7 +897,10 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 				m.logger.Warn("parse expired cancelled job row failed", "job_id", r.ID, "kind", r.Kind, "error", perr)
 				continue
 			}
-			expiredCancelled = append(expiredCancelled, j)
+			db.AfterCommit(ctx, func() {
+				m.notifyUpdated(j)
+			})
+			m.reschedulePeriodicTx(ctx, q, j, now)
 			if onFail := m.onFailedFor(j.Kind); onFail != nil {
 				if hookErr := onFail(ctx, q, j, ErrJobCancelled); hookErr != nil {
 					if ctx.Err() != nil {
@@ -919,7 +925,10 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 				m.logger.Warn("parse expired failed job row failed", "job_id", r.ID, "kind", r.Kind, "error", perr)
 				continue
 			}
-			expiredFailed = append(expiredFailed, j)
+			db.AfterCommit(ctx, func() {
+				m.notifyUpdated(j)
+			})
+			m.reschedulePeriodicTx(ctx, q, j, now)
 			if onFail := m.onFailedFor(j.Kind); onFail != nil {
 				if hookErr := onFail(ctx, q, j, ErrLeaseExpired); hookErr != nil {
 					if ctx.Err() != nil {
@@ -993,14 +1002,6 @@ func (m *Manager) claimNextJob(ctx context.Context, pool Pool) (Job, *runningCan
 		return Job{}, nil, false, false, err
 	}
 
-	for _, j := range expiredCancelled {
-		m.notifyUpdated(j)
-		m.reschedulePeriodicIfRegistered(j)
-	}
-	for _, j := range expiredFailed {
-		m.notifyUpdated(j)
-		m.reschedulePeriodicIfRegistered(j)
-	}
 	for _, j := range expiredRequeued {
 		m.notifyUpdated(j)
 	}
@@ -1200,19 +1201,19 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 				}
 				return ErrLeaseLost
 			}
+			completed := job
+			completed.Status = StatusSucceeded
+			completed.Progress = progress
+			completed.Payload = nil
+			completed.LastError = nil
+			completed.LeaseOwner = ""
+			completed.LeaseExpiresAt = nil
+			completed.UpdatedAt = now
 			db.AfterCommit(ctx, func() {
 				completedInTx = true
-				completed := job
-				completed.Status = StatusSucceeded
-				completed.Progress = progress
-				completed.Payload = nil
-				completed.LastError = nil
-				completed.LeaseOwner = ""
-				completed.LeaseExpiresAt = nil
-				completed.UpdatedAt = now
 				m.notifyUpdated(completed)
-				m.reschedulePeriodicIfRegistered(completed)
 			})
+			m.reschedulePeriodicTx(ctx, q, completed, now)
 			return nil
 		},
 	}
@@ -1247,10 +1248,28 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 
 	if runErr == nil {
 		now := m.clock.Now().UTC()
-		affected, err := m.store.WriteQueries().CompleteJob(m.execCtx, sqlcgen.CompleteJobParams{
-			UpdatedAt:  db.FormatTime(now),
-			ID:         job.ID,
-			LeaseOwner: sql.NullString{String: job.LeaseOwner, Valid: true},
+		completed := job
+		completed.Status = StatusSucceeded
+		completed.LastError = nil
+		completed.LeaseOwner = ""
+		completed.LeaseExpiresAt = nil
+		completed.UpdatedAt = now
+		var affected int64
+		err := m.store.WriteTx(m.execCtx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			var err error
+			affected, err = q.CompleteJob(ctx, sqlcgen.CompleteJobParams{
+				UpdatedAt:  db.FormatTime(now),
+				ID:         job.ID,
+				LeaseOwner: sql.NullString{String: job.LeaseOwner, Valid: true},
+			})
+			if err != nil || affected == 0 {
+				return err
+			}
+			db.AfterCommit(ctx, func() {
+				m.notifyUpdated(completed)
+			})
+			m.reschedulePeriodicTx(ctx, q, completed, now)
+			return nil
 		})
 		if err != nil {
 			m.logger.Error("complete job failed", "job_id", job.ID, "error", err)
@@ -1263,13 +1282,6 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 			m.logger.Warn("job lease lost before completion", "job_id", job.ID, "kind", job.Kind)
 			return
 		}
-		job.Status = StatusSucceeded
-		job.LastError = nil
-		job.LeaseOwner = ""
-		job.LeaseExpiresAt = nil
-		job.UpdatedAt = now
-		m.notifyUpdated(job)
-		m.reschedulePeriodicIfRegistered(job)
 		return
 	}
 
@@ -1410,6 +1422,10 @@ func (m *Manager) finishCancelled(job Job) bool {
 		}
 		cancelled = j
 		found = true
+		db.AfterCommit(ctx, func() {
+			m.notifyUpdated(cancelled)
+		})
+		m.reschedulePeriodicTx(ctx, q, cancelled, now)
 		if onFail != nil {
 			if hookErr := onFail(ctx, q, cancelled, ErrJobCancelled); hookErr != nil {
 				if ctx.Err() != nil {
@@ -1427,8 +1443,6 @@ func (m *Manager) finishCancelled(job Job) bool {
 	if !found {
 		return false
 	}
-	m.notifyUpdated(cancelled)
-	m.reschedulePeriodicIfRegistered(cancelled)
 	return true
 }
 
@@ -1501,6 +1515,10 @@ func (m *Manager) finishFailed(job Job, runErr error) {
 		if err != nil || affected == 0 {
 			return err
 		}
+		db.AfterCommit(ctx, func() {
+			m.notifyUpdated(failedJob)
+		})
+		m.reschedulePeriodicTx(ctx, q, failedJob, now)
 		if onFail != nil {
 			if hookErr := onFail(ctx, q, failedJob, runErr); hookErr != nil {
 				// On a final-attempt failure (or context cancellation), roll back so
@@ -1525,8 +1543,6 @@ func (m *Manager) finishFailed(job Job, runErr error) {
 		m.logger.Warn("job lease lost before fail", "job_id", job.ID, "kind", job.Kind)
 		return
 	}
-	m.notifyUpdated(failedJob)
-	m.reschedulePeriodicIfRegistered(failedJob)
 }
 
 func (m *Manager) invokeHandlerSafely(ctx context.Context, fn HandlerFunc, rc RunContext) (err error) {
