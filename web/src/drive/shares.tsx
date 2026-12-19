@@ -840,7 +840,12 @@ export function TrashRevokeWarningDialog({ items, impact, busy, close, confirm }
 
   return (
     <Dialog title="Move to Trash and revoke Share Links?" testID="drive-trash-share-warning" variant="account"
-      initialFocus={cancelRef} close={() => { if (!busy) close(); }}>
+      initialFocus={cancelRef}
+      dirty={busy}
+      close={() => {
+        if (busy) return false;
+        close();
+      }}>
       {impact ? (
         <p>
           Moving <bdi>{selectionLabel}</bdi> to Trash will permanently revoke{' '}

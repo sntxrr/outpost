@@ -7,6 +7,7 @@ import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { contentItemURL, downloadItemURL, DriveDownloadButton } from './download';
+import { useOverlayHistory } from '../lib/overlay-history';
 import type { Item } from './listing';
 import { MediaPreview } from './media-preview';
 import { PDFPreview } from './pdf-preview';
@@ -278,11 +279,17 @@ export function DriveLightbox({ userID, items, active, onSelect, close, source: 
     return undefined;
   }, [meta, textQuery.data, tableMode]);
 
-  function dismiss() {
+  const dismiss = useCallback(() => {
     const dialog = dialogRef.current;
     if (dialog?.open) dialog.close();
-    else close();
-  }
+    else closeRef.current();
+  }, []);
+
+  useOverlayHistory({
+    open: true,
+    onClose: dismiss,
+    nativeDialog: true,
+  });
 
   function step(target?: LightboxItem) {
     if (target) onSelect(target.id);

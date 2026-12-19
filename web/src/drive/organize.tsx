@@ -190,7 +190,12 @@ export function DriveOrganizeDialog({ userID, action, close, submit, refresh, sh
     const verb = action.kind === 'move' ? 'Move' : 'Copy';
     return (
       <Dialog title={verb + ' to folder'} testID="drive-destination" variant="account"
-        initialFocus={firstPickerControl} close={() => { if (!pending) close(); }}>
+        initialFocus={firstPickerControl}
+        dirty={pending ? true : undefined}
+        close={() => {
+          if (pending) return false;
+          close();
+        }}>
         <DriveFolderPicker userID={userID} pending={pending} error={error} confirmLabel={verb + ' here'}
           invalidMessage="Choose a different destination folder."
           canBrowse={(item) => !action.items.some(({ id }) => id === item.id)}
@@ -240,7 +245,12 @@ export function DriveOrganizeDialog({ userID, action, close, submit, refresh, sh
   );
   if (sheet) {
     return (
-      <Sheet title={title} testID="drive-name" width="narrow" initialFocus={firstField} close={() => { if (!pending) close(); }}
+      <Sheet title={title} testID="drive-name" width="narrow" initialFocus={firstField}
+        dirty={pending ? true : undefined}
+        close={() => {
+          if (pending) return false;
+          close();
+        }}
         footer={<div className="account-actions">
           <button type="submit" form={nameID + '-form'} className="primary-button" disabled={pending}>{action.kind === 'rename' ? 'Rename' : 'Create folder'}</button>
           <button type="button" className="secondary-button" disabled={pending} onClick={close}>Cancel</button>
@@ -251,7 +261,12 @@ export function DriveOrganizeDialog({ userID, action, close, submit, refresh, sh
   }
   return (
     <Dialog title={title} testID="drive-name" variant="account"
-      initialFocus={firstField} close={() => { if (!pending) close(); }}>
+      initialFocus={firstField}
+      dirty={pending ? true : undefined}
+      close={() => {
+        if (pending) return false;
+        close();
+      }}>
       {form}
     </Dialog>
   );
