@@ -10,10 +10,15 @@ export {
 } from './apps';
 export {
   AppShell,
+  ShellTabScene,
+  useIsShellRouteActive,
   useOptionalShell,
   useShell,
+  useShellActiveRoute,
+  useShellRouteReselect,
   type AppShellProps,
   type ShellContextValue,
+  type ShellTabSceneProps,
 } from './AppShell';
 export { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
 export {

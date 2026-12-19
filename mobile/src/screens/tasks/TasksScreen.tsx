@@ -1,13 +1,13 @@
 import { CheckSquare, Columns3, List, Undo2, X } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { usePullToRefresh } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
   ShellHeaderPicker,
-  useOptionalShell,
   useShellHeaderSlot,
+  useShellRouteReselect,
   type ShellHeaderPickerOption,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
@@ -51,7 +51,6 @@ interface CompletedUndoState {
 
 export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps) {
   const layout = useResponsiveLayout();
-  const shell = useOptionalShell();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
@@ -66,17 +65,10 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
   const [detailOpen, setDetailOpen] = useState(false);
   const [undoBanner, setUndoBanner] = useState<CompletedUndoState | null>(null);
 
-  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
-  useEffect(() => {
-    if (
-      shell &&
-      shell.reselectRoute === 'tasks' &&
-      shell.reselectCount !== lastReselectRef.current
-    ) {
-      lastReselectRef.current = shell.reselectCount;
-      setDetailOpen(false);
-    }
-  }, [shell]);
+  const handleReselect = useCallback(() => {
+    setDetailOpen(false);
+  }, []);
+  useShellRouteReselect('tasks', handleReselect);
 
   // Enforce ADR-0035: Board is strictly a tablet >= 768pt view.
   const activeViewMode: TasksViewMode = layout.canShowTasksBoard
