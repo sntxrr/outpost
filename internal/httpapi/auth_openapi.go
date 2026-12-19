@@ -43,6 +43,9 @@ func registerAuthProtocolOperations(api huma.API) {
 			authQuery("scope", "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.", false),
 			authQuery("resource", "RFC 8707 canonical MCP resource URL for MCP clients.", false),
 			authQuery("state", "Client-generated value echoed in the redirect.", false),
+			authQuery("device_name", "Optional human-readable device name shown during consent and stored on the sign-in.", false),
+			authQuery("device_platform", "Optional client platform identifier (for example ios or android).", false),
+			authQuery("app_version", "Optional client app version string.", false),
 		},
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent).", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
@@ -62,7 +65,8 @@ func registerAuthProtocolOperations(api huma.API) {
 		OperationID: "oauthToken", Method: http.MethodPost, Path: auth.OAuthTokenPath, Tags: []string{"OAuth"},
 		Summary: "Exchange an authorization code or rotate a refresh token",
 		RequestBody: oauthFormSchema([]string{"client_id", "grant_type"},
-			"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope"),
+			"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource",
+			"device_name", "device_platform", "app_version"),
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Issued tokens", Content: map[string]*huma.MediaType{"application/json": {Schema: tokenSchema}}},
 			"400": oauthError, "503": oauthError, "500": oauthError,

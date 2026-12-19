@@ -1400,6 +1400,9 @@ type OauthApproval struct {
 	AllowedIdentityIdsJson  string `json:"allowed_identity_ids_json"`
 	DisplayName             string `json:"display_name"`
 	ExpiresAt               string `json:"expires_at"`
+	DeviceName              string `json:"device_name"`
+	DevicePlatform          string `json:"device_platform"`
+	AppVersion              string `json:"app_version"`
 }
 
 type OauthAuthCode struct {
@@ -1416,6 +1419,9 @@ type OauthAuthCode struct {
 	PermissionsJson        string         `json:"permissions_json"`
 	AllowedIdentityIdsJson string         `json:"allowed_identity_ids_json"`
 	DisplayName            string         `json:"display_name"`
+	DeviceName             string         `json:"device_name"`
+	DevicePlatform         string         `json:"device_platform"`
+	AppVersion             string         `json:"app_version"`
 }
 
 type OauthClient struct {
@@ -1442,8 +1448,14 @@ type OauthFamily struct {
 	SessionID         sql.NullString `json:"session_id"`
 	Purpose           string         `json:"purpose"`
 	Resource          string         `json:"resource"`
-	IdleExpiresAt     string         `json:"idle_expires_at"`
-	AbsoluteExpiresAt string         `json:"absolute_expires_at"`
+	IdleExpiresAt     sql.NullString `json:"idle_expires_at"`
+	AbsoluteExpiresAt sql.NullString `json:"absolute_expires_at"`
+	CreatedAt         string         `json:"created_at"`
+	DeviceName        string         `json:"device_name"`
+	DevicePlatform    string         `json:"device_platform"`
+	AppVersion        string         `json:"app_version"`
+	LastSeenAt        sql.NullString `json:"last_seen_at"`
+	LastClientIp      string         `json:"last_client_ip"`
 }
 
 type OauthToken struct {
