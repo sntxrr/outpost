@@ -1,0 +1,252 @@
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import {
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+} from './node-sqlite-adapter';
+import { createExpoSqliteDriver, type ExpoSqliteModuleLike } from './expo-sqlite-adapter';
+
+describe('Node SQLite adapter (node:sqlite)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-mobile-sqlite-'));
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('executes parameterized CRUD, serializes transactions, rolls back on throw, and deletes sidecars', async () => {
+    const driver = createNodeSqliteDriver();
+    const dbPath = path.join(tempDir, 'nested', 'dir', 'test.db');
+    const db = await driver.open(dbPath);
+
+    try {
+      await db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL UNIQUE,
+          blob_data BLOB
+        );
+      `);
+
+      const bytes = new Uint8Array([1, 2, 3, 4]);
+      const inserted = await db.run('INSERT INTO items (name, blob_data) VALUES (?, ?)', [
+        'alpha',
+        bytes,
+      ]);
+      expect(inserted.changes).toBe(1);
+      expect(Number(inserted.lastInsertRowid)).toBe(1);
+
+      const first = await db.getFirst<{ id: number; name: string; blob_data: Uint8Array }>(
+        'SELECT id, name, blob_data FROM items WHERE name = ?',
+        ['alpha'],
+      );
+      expect(first?.name).toBe('alpha');
+      expect(Array.from(first?.blob_data ?? [])).toEqual([1, 2, 3, 4]);
+      expect(Object.getPrototypeOf(first)).toBe(Object.prototype);
+
+      const missing = await db.getFirst('SELECT * FROM items WHERE name = ?', ['nope']);
+      expect(missing).toBeNull();
+
+      // Transaction commit
+      const txResult = await db.transaction(async (tx) => {
+        await tx.run('INSERT INTO items (name) VALUES (?)', ['beta']);
+        return tx.getAll<{ name: string }>('SELECT name FROM items ORDER BY id ASC');
+      });
+      expect(txResult.map((r) => r.name)).toEqual(['alpha', 'beta']);
+
+      // Transaction rollback on error
+      await expect(
+        db.transaction(async (tx) => {
+          await tx.run('INSERT INTO items (name) VALUES (?)', ['gamma']);
+          throw new Error('simulated failure');
+        }),
+      ).rejects.toThrow('simulated failure');
+
+      const rowsAfterRollback = await db.getAll<{ name: string }>(
+        'SELECT name FROM items ORDER BY id ASC',
+      );
+      expect(rowsAfterRollback.map((r) => r.name)).toEqual(['alpha', 'beta']);
+
+      // Concurrent transactions serialize cleanly without nested-transaction errors.
+      await Promise.all([
+        db.transaction(async (tx) => {
+          await Promise.resolve();
+          await tx.run('INSERT INTO items (name) VALUES (?)', ['tx1']);
+        }),
+        db.transaction(async (tx) => {
+          await Promise.resolve();
+          await tx.run('INSERT INTO items (name) VALUES (?)', ['tx2']);
+        }),
+      ]);
+
+      const allNames = (
+        await db.getAll<{ name: string }>('SELECT name FROM items ORDER BY id ASC')
+      ).map((r) => r.name);
+      expect(allNames).toEqual(['alpha', 'beta', 'tx1', 'tx2']);
+
+      const size = await driver.fileSizeBytes(dbPath);
+      expect(size).toBeGreaterThan(0);
+    } finally {
+      await db.close();
+      await db.close(); // idempotent
+    }
+
+    await driver.deleteFile(dbPath);
+    await expect(stat(dbPath)).rejects.toThrow();
+    await expect(stat(`${dbPath}-wal`)).rejects.toThrow();
+    await expect(stat(`${dbPath}-shm`)).rejects.toThrow();
+    expect(await driver.fileSizeBytes(dbPath)).toBe(0);
+  });
+
+  it('calculates recursive directory sizes and clears contents cleanly via Node filesystem adapter', async () => {
+    const fsAdapter = createNodeStorageFilesystem();
+    const dir = path.join(tempDir, 'tier');
+    const nested = path.join(dir, 'sub');
+    await fsAdapter.ensureDir(nested);
+    await writeFile(path.join(dir, 'a.bin'), Buffer.alloc(128, 7));
+    await writeFile(path.join(nested, 'b.bin'), Buffer.alloc(256, 9));
+
+    expect(await fsAdapter.exists(dir)).toBe(true);
+    expect(await fsAdapter.sizeBytes(dir)).toBe(384);
+
+    await fsAdapter.clearDirContents(dir);
+    expect(await fsAdapter.exists(dir)).toBe(true);
+    expect(await fsAdapter.sizeBytes(dir)).toBe(0);
+
+    await fsAdapter.remove(dir);
+    expect(await fsAdapter.exists(dir)).toBe(false);
+    expect(await fsAdapter.sizeBytes(dir)).toBe(0);
+  });
+});
+
+describe('Expo SQLite adapter contract', () => {
+  it('opens a dedicated connection, runs BEGIN IMMEDIATE transactions on that same PRAGMA-configured handle, and refuses to unlink sidecars if delete fails', async () => {
+    const openCalls: { name: string; options?: Record<string, unknown>; dir?: string }[] = [];
+    const deleteCalls: { name: string; dir?: string }[] = [];
+    const ensuredDirs: string[] = [];
+    const removedPaths: string[] = [];
+    const execOrder: string[] = [];
+    let closedCount = 0;
+
+    const fakeExpoDb = {
+      execAsync: jest.fn(async (sql: string) => {
+        execOrder.push(sql);
+      }),
+      runAsync: jest.fn(async () => ({ changes: 1, lastInsertRowId: 42 })),
+      getFirstAsync: jest.fn(async () => ({ id: 42 })),
+      getAllAsync: jest.fn(async () => [{ id: 42 }]),
+      // Real expo-sqlite's withExclusiveTransactionAsync opens a fresh connection
+      // without PRAGMA synchronous=FULL / foreign_keys / busy_timeout, so our
+      // adapter MUST NOT call it.
+      withExclusiveTransactionAsync: jest.fn(async () => {
+        throw new Error('withExclusiveTransactionAsync must not be used');
+      }),
+      closeAsync: jest.fn(async () => {
+        closedCount += 1;
+      }),
+    };
+
+    const fakeModule: ExpoSqliteModuleLike = {
+      openDatabaseAsync: jest.fn(
+        async (name: string, options?: Record<string, unknown>, dir?: string) => {
+          openCalls.push({ name, options, dir });
+          return fakeExpoDb as never;
+        },
+      ),
+      deleteDatabaseAsync: jest.fn(async (name: string, dir?: string) => {
+        deleteCalls.push({ name, dir });
+      }),
+    };
+
+    const driver = createExpoSqliteDriver({
+      sqliteModule: fakeModule,
+      filesystem: {
+        ensureDir: async (d) => {
+          ensuredDirs.push(d);
+        },
+        exists: async () => false,
+        remove: async (p) => {
+          removedPaths.push(p);
+        },
+        removeIfEmptyDir: async () => undefined,
+        clearDirContents: async () => undefined,
+        sizeBytes: async (p) => (p.endsWith('cache.db') ? 4096 : p.endsWith('-wal') ? 1024 : 0),
+      },
+    });
+
+    const dbPath = 'file:///var/mobile/Documents/outpost-storage/inst_1/user_1/db/cache.db';
+    const db = await driver.open(dbPath);
+    expect(ensuredDirs).toEqual([
+      'file:///var/mobile/Documents/outpost-storage/inst_1/user_1/db',
+    ]);
+    expect(openCalls).toEqual([
+      {
+        name: 'cache.db',
+        options: { useNewConnection: true },
+        dir: '/var/mobile/Documents/outpost-storage/inst_1/user_1/db',
+      },
+    ]);
+
+    const runRes = await db.run('INSERT INTO t VALUES (?)', ['x']);
+    expect(runRes).toEqual({ changes: 1, lastInsertRowid: 42 });
+
+    // Commit runs BEGIN IMMEDIATE ... COMMIT on the main PRAGMA-configured handle.
+    const txValue = await db.transaction(async (tx) => {
+      const row = await tx.getFirst<{ id: number }>('SELECT id FROM t');
+      return row?.id ?? 0;
+    });
+    expect(txValue).toBe(42);
+    expect(fakeExpoDb.withExclusiveTransactionAsync).not.toHaveBeenCalled();
+
+    // Error inside transaction executes ROLLBACK on the same handle.
+    await expect(
+      db.transaction(async () => {
+        throw new Error('tx abort');
+      }),
+    ).rejects.toThrow('tx abort');
+
+    expect(execOrder).toEqual([
+      'PRAGMA busy_timeout = 5000',
+      'BEGIN IMMEDIATE',
+      'COMMIT',
+      'BEGIN IMMEDIATE',
+      'ROLLBACK',
+    ]);
+
+    await db.close();
+    await db.close();
+    expect(closedCount).toBe(1);
+
+    expect(await driver.fileSizeBytes(dbPath)).toBe(5120);
+    await driver.deleteFile(dbPath);
+    expect(deleteCalls).toEqual([
+      {
+        name: 'cache.db',
+        dir: '/var/mobile/Documents/outpost-storage/inst_1/user_1/db',
+      },
+    ]);
+    expect(removedPaths).toEqual([`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]);
+
+    // If deleteDatabaseAsync fails because the DB is still open, propagate the
+    // error and do NOT delete -wal/-shm sidecars out from under a live handle.
+    removedPaths.length = 0;
+    (fakeModule.deleteDatabaseAsync as jest.Mock).mockRejectedValueOnce(
+      new Error('Cannot delete database while it is open'),
+    );
+    await expect(driver.deleteFile(dbPath)).rejects.toThrow(/while it is open/);
+    expect(removedPaths).toEqual([]);
+
+    // Missing database error IS ignored cleanly so stale sidecars can still be cleaned up.
+    (fakeModule.deleteDatabaseAsync as jest.Mock).mockRejectedValueOnce(
+      Object.assign(new Error('Database file not found'), { code: 'ENOENT' }),
+    );
+    await expect(driver.deleteFile(dbPath)).resolves.toBeUndefined();
+    expect(removedPaths).toEqual([`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]);
+  });
+});
