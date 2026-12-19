@@ -335,6 +335,38 @@ func (q *Queries) DeleteUserAPIOAuthFamilyReturning(ctx context.Context, arg Del
 	return i, err
 }
 
+const deleteUserMobileOAuthFamilyReturning = `-- name: DeleteUserMobileOAuthFamilyReturning :one
+DELETE FROM oauth_families
+WHERE id = ? AND user_id = ? AND purpose = 'api' AND client_id = 'outpost-mobile'
+RETURNING id, client_id, user_id, purpose, device_platform
+`
+
+type DeleteUserMobileOAuthFamilyReturningParams struct {
+	ID     string `json:"id"`
+	UserID string `json:"user_id"`
+}
+
+type DeleteUserMobileOAuthFamilyReturningRow struct {
+	ID             string `json:"id"`
+	ClientID       string `json:"client_id"`
+	UserID         string `json:"user_id"`
+	Purpose        string `json:"purpose"`
+	DevicePlatform string `json:"device_platform"`
+}
+
+func (q *Queries) DeleteUserMobileOAuthFamilyReturning(ctx context.Context, arg DeleteUserMobileOAuthFamilyReturningParams) (DeleteUserMobileOAuthFamilyReturningRow, error) {
+	row := q.db.QueryRowContext(ctx, deleteUserMobileOAuthFamilyReturning, arg.ID, arg.UserID)
+	var i DeleteUserMobileOAuthFamilyReturningRow
+	err := row.Scan(
+		&i.ID,
+		&i.ClientID,
+		&i.UserID,
+		&i.Purpose,
+		&i.DevicePlatform,
+	)
+	return i, err
+}
+
 const findOAuthTokenFamily = `-- name: FindOAuthTokenFamily :one
 SELECT f.id, f.user_id, f.purpose, w.id AS workspace_id
 FROM oauth_tokens t

@@ -4168,6 +4168,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active browser and mobile devices for the authenticated User
+         * @description Returns opaque keyset-paginated active browser sessions (ses_...) and mobile app sign-ins (oaf_...) ordered by creation time descending, marking the caller's current device.
+         */
+        get: operations["listMyDevices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/devices/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Sign out one of the authenticated User's active devices
+         * @description Revokes the specified browser session (ses_...) or mobile OAuth token family (oaf_...) through unified teardown, writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, or cross-User device IDs return 404.
+         */
+        delete: operations["revokeMyDevice"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/mcp": {
         parameters: {
             query?: never;
@@ -8262,6 +8302,45 @@ export interface components {
             wall_end?: string;
             wall_start: string;
         };
+        DeviceResponse: {
+            /**
+             * Format: date-time
+             * @description Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.
+             */
+            absolute_expires_at: string | null;
+            /** @description Optional mobile application version string. */
+            app_version?: string;
+            /** @description Last observed trusted client IP. */
+            client_ip: string;
+            /**
+             * Format: date-time
+             * @description Sign-in creation timestamp (UTC RFC 3339).
+             */
+            created_at: string;
+            /** @description Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile devices). */
+            id: string;
+            /**
+             * Format: date-time
+             * @description Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.
+             */
+            idle_expires_at: string | null;
+            /** @description True when this device matches the caller's active browser session or mobile OAuth token family. */
+            is_current: boolean;
+            /**
+             * @description Device credential kind (browser session or mobile app sign-in).
+             * @enum {string}
+             */
+            kind: "browser" | "mobile";
+            /**
+             * Format: date-time
+             * @description Last observed activity timestamp (UTC RFC 3339).
+             */
+            last_seen_at: string;
+            /** @description Human-readable device label (User-Agent for browsers, sanitized device_name for mobile devices). */
+            name: string;
+            /** @description Device platform identifier (e.g. ios, android; empty for browser sessions). */
+            platform: string;
+        };
         DisableUserMCPInputBody: {
             /** @description Must be true to irreversibly revoke all MCP Connections, MCP Access Tokens, and pending MCP approvals/codes. Omit or pass false to inspect live counts. */
             confirm?: boolean;
@@ -11569,6 +11648,14 @@ export interface components {
             has_more: boolean;
             /** @description Items in this page. */
             items: components["schemas"]["ContactSummary"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+        };
+        PageDeviceResponse: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["DeviceResponse"][] | null;
             /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
             next_cursor: string | null;
         };
@@ -41801,6 +41888,71 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMyDevices: {
+        parameters: {
+            query?: {
+                /** @description Opaque base64url pagination cursor returned as next_cursor by the previous page. */
+                cursor?: string;
+                /** @description Maximum items per page (default 50, max 200). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageDeviceResponse"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeMyDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };

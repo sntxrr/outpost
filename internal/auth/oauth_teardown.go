@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
@@ -239,6 +240,26 @@ func teardownUserAPIOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, u
 	}}, params)
 }
 
+func teardownUserMobileOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, userID, familyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	row, err := q.DeleteUserMobileOAuthFamilyReturning(ctx, sqlcgen.DeleteUserMobileOAuthFamilyReturningParams{
+		ID:     familyID,
+		UserID: userID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return teardownOAuthFamiliesTx(ctx, q, []oauthFamilyTeardownRow{{
+		ID:             row.ID,
+		ClientID:       row.ClientID,
+		UserID:         row.UserID,
+		Purpose:        row.Purpose,
+		DevicePlatform: row.DevicePlatform,
+	}}, params)
+}
+
 func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, userID, sessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
 	rows, err := q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{
 		SessionID: nullStr(sessionID),
@@ -331,19 +352,28 @@ func (s *Service) finishOAuthFamilyTeardown(revoked []RevokedOAuthFamily) {
 	}
 }
 
-// RevokeOAuthFamily revokes a non-MCP ("api") OAuth token family belonging to
-// userID through unified teardown (used by remote sign-out on
-// DELETE /api/v1/me/devices/{id}). Unknown, malformed, MCP, or cross-User
-// family IDs return ErrNotFound.
+// RevokeOAuthFamily revokes any non-MCP ("api") OAuth token family belonging to
+// userID through unified teardown. HTTP remote sign-out on
+// DELETE /api/v1/me/devices/{id} routes through RevokeDevice, which scopes
+// oaf_* IDs strictly to outpost-mobile families (matching GET /api/v1/me/devices).
+// Unknown, malformed, MCP, or cross-User family IDs return ErrNotFound.
 func (s *Service) RevokeOAuthFamily(ctx context.Context, userID, workspaceID, familyID, clientIP string) error {
+	return s.revokeOAuthFamily(ctx, nil, false, userID, workspaceID, familyID, clientIP)
+}
+
+func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, mobileOnly bool, userID, workspaceID, familyID, clientIP string) error {
 	if !isValidOAuthFamilyID(familyID) {
 		return ErrNotFound
 	}
 	nowStr := db.FormatTime(s.clock.Now())
 	var revoked []RevokedOAuthFamily
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		var terr error
-		revoked, terr = teardownUserAPIOAuthFamilyByIDTx(ctx, q, userID, familyID, oauthTeardownParams{
+		if p != nil {
+			if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
+				return err
+			}
+		}
+		params := oauthTeardownParams{
 			WorkspaceID: workspaceID,
 			ActorType:   "user",
 			ActorID:     userID,
@@ -351,7 +381,13 @@ func (s *Service) RevokeOAuthFamily(ctx context.Context, userID, workspaceID, fa
 			ClientIP:    clientIP,
 			NowStr:      nowStr,
 			TxHook:      s.pushRelayTxHook(),
-		})
+		}
+		var terr error
+		if mobileOnly {
+			revoked, terr = teardownUserMobileOAuthFamilyByIDTx(ctx, q, userID, familyID, params)
+		} else {
+			revoked, terr = teardownUserAPIOAuthFamilyByIDTx(ctx, q, userID, familyID, params)
+		}
 		return terr
 	})
 	if err != nil {

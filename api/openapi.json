@@ -5418,6 +5418,82 @@
         ],
         "type": "object"
       },
+      "DeviceResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "absolute_expires_at": {
+            "description": "Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "app_version": {
+            "description": "Optional mobile application version string.",
+            "type": "string"
+          },
+          "client_ip": {
+            "description": "Last observed trusted client IP.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "Sign-in creation timestamp (UTC RFC 3339).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "description": "Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile devices).",
+            "type": "string"
+          },
+          "idle_expires_at": {
+            "description": "Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_current": {
+            "description": "True when this device matches the caller's active browser session or mobile OAuth token family.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "Device credential kind (browser session or mobile app sign-in).",
+            "enum": [
+              "browser",
+              "mobile"
+            ],
+            "type": "string"
+          },
+          "last_seen_at": {
+            "description": "Last observed activity timestamp (UTC RFC 3339).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable device label (User-Agent for browsers, sanitized device_name for mobile devices).",
+            "type": "string"
+          },
+          "platform": {
+            "description": "Device platform identifier (e.g. ios, android; empty for browser sessions).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "platform",
+          "client_ip",
+          "created_at",
+          "last_seen_at",
+          "idle_expires_at",
+          "absolute_expires_at",
+          "is_current"
+        ],
+        "type": "object"
+      },
       "DisableUserMCPInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -15034,6 +15110,38 @@
             "description": "Items in this page.",
             "items": {
               "$ref": "#/components/schemas/ContactSummary"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for fetching the next page, or null when no more items exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "PageDeviceResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "has_more": {
+            "description": "True when additional items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in this page.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceResponse"
             },
             "type": [
               "array",
@@ -63055,6 +63163,130 @@
         "summary": "Get CalDAV and CardDAV setup details",
         "tags": [
           "Account"
+        ]
+      }
+    },
+    "/api/v1/me/devices": {
+      "get": {
+        "description": "Returns opaque keyset-paginated active browser sessions (ses_...) and mobile app sign-ins (oaf_...) ordered by creation time descending, marking the caller's current device.",
+        "operationId": "listMyDevices",
+        "parameters": [
+          {
+            "description": "Opaque base64url pagination cursor returned as next_cursor by the previous page.",
+            "explode": false,
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Opaque base64url pagination cursor returned as next_cursor by the previous page.",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum items per page (default 50, max 200).",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "description": "Maximum items per page (default 50, max 200).",
+              "format": "int64",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDeviceResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List active browser and mobile devices for the authenticated User",
+        "tags": [
+          "Security"
+        ]
+      }
+    },
+    "/api/v1/me/devices/{id}": {
+      "delete": {
+        "description": "Revokes the specified browser session (ses_...) or mobile OAuth token family (oaf_...) through unified teardown, writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, or cross-User device IDs return 404.",
+        "operationId": "revokeMyDevice",
+        "parameters": [
+          {
+            "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Sign out one of the authenticated User's active devices",
+        "tags": [
+          "Security"
         ]
       }
     },
