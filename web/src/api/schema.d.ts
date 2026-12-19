@@ -1127,6 +1127,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/mobile-pairing/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange a Mobile Pairing code for outpost-mobile OAuth tokens
+         * @description Rate-limited public endpoint that validates the caller's mobile protocol revision before consuming a single-use Mobile Pairing code, verifies the creator browser session and User auth generation, and issues standard outpost-mobile OAuth tokens including family_id.
+         */
+        post: operations["exchangeMobilePairingCode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/oidc/callback": {
         parameters: {
             query?: never;
@@ -4409,6 +4429,26 @@ export interface paths {
         get: operations["listMySecurityActivity"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/security/mobile-pairing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a single-use Mobile Pairing QR payload
+         * @description Generates a single-use, 2-minute Mobile Pairing code bound to the caller's active browser session and invalidates any prior unused code for the User. Requires step-up re-authentication within the last 15 minutes (403 step_up_required otherwise).
+         */
+        post: operations["createMobilePairingCode"];
         delete?: never;
         options?: never;
         head?: never;
@@ -11006,6 +11046,37 @@ export interface components {
             /** @description YAML title when provided, otherwise the current filename without its extension. */
             title: string;
         };
+        MobilePairingExchangeRequestBody: {
+            /** @description Mobile application version string. */
+            app_version?: string;
+            /** @description Single-use pairing code from the Mobile Pairing QR payload. */
+            code: string;
+            /** @description Human-readable device label shown in Signed-in devices. */
+            device_name?: string;
+            /** @description Mobile OS platform identifier (e.g. ios, android). */
+            device_platform?: string;
+            /**
+             * Format: int64
+             * @description Whole-number mobile protocol revision (may alternatively be sent via the X-Outpost-Mobile-Protocol header).
+             */
+            mobile_protocol_revision?: number;
+        };
+        MobilePairingResponse: {
+            /** @description Single-use pairing code redeemed at POST /api/v1/auth/mobile-pairing/exchange. */
+            code: string;
+            /**
+             * Format: date-time
+             * @description UTC RFC 3339 timestamp when this pairing code expires.
+             */
+            expires_at: string;
+            /** @description Canonical Instance URL the mobile app connects to. */
+            instance_url: string;
+            /**
+             * Format: int64
+             * @description Schema version of the Mobile Pairing QR payload (currently 1).
+             */
+            version: number;
+        };
         MoveTaskInputBody: {
             /** @description Sibling task ID to place immediately after. */
             after_id?: string;
@@ -11371,6 +11442,15 @@ export interface components {
             token_endpoint: string;
         };
         OAuthTokenResponse: {
+            access_token: string;
+            /** Format: int64 */
+            expires_in: number;
+            family_id?: string;
+            refresh_token?: string;
+            scope: string;
+            token_type: string;
+        };
+        OAuthTokens: {
             access_token: string;
             /** Format: int64 */
             expires_in: number;
@@ -19550,6 +19630,106 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    exchangeMobilePairingCode: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Whole-number mobile protocol revision header (alternative to mobile_protocol_revision in the JSON body). */
+                "X-Outpost-Mobile-Protocol"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MobilePairingExchangeRequestBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthTokens"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Upgrade Required */
+            426: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
             };
         };
     };
@@ -42781,6 +42961,72 @@ export interface operations {
             };
             /** @description Error */
             default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createMobilePairingCode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobilePairingResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

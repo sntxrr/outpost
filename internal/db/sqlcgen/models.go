@@ -1292,6 +1292,17 @@ type MfaChallenge struct {
 	ConsumedAt sql.NullString `json:"consumed_at"`
 }
 
+type MobilePairingCode struct {
+	ID             string `json:"id"`
+	UserID         string `json:"user_id"`
+	WorkspaceID    string `json:"workspace_id"`
+	SessionID      string `json:"session_id"`
+	AuthGeneration int64  `json:"auth_generation"`
+	CodeHash       string `json:"code_hash"`
+	CreatedAt      string `json:"created_at"`
+	ExpiresAt      string `json:"expires_at"`
+}
+
 type NoteFolder struct {
 	WorkspaceID string `json:"workspace_id"`
 	ItemID      string `json:"item_id"`

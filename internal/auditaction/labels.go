@@ -71,6 +71,8 @@ var labels = map[string]string{
 	"auth.login_rate_limited":                        "Too many sign-in attempts",
 	"auth.logout":                                    "Signed out",
 	"auth.mfa_failed":                                "Wrong verification code",
+	"auth.mobile_pairing_created":                    "Created a mobile pairing code",
+	"auth.mobile_pairing_redeemed":                   "Paired a mobile device",
 	"auth.oauth_family_revoked":                      "Signed out an app",
 	"auth.oauth_refresh_reused":                      "Stopped a reused app sign-in",
 	"auth.oidc_admin_synced":                         "Admin role updated by single sign-on",

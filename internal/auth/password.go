@@ -231,6 +231,9 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 		if err := q.DeleteUserMFAChallenges(ctx, in.UserID); err != nil {
 			return err
 		}
+		if err := q.DeleteUserMobilePairingCodes(ctx, in.UserID); err != nil {
+			return err
+		}
 
 		if in.RevokeOtherSessions && in.SessionID != "" {
 			ids, lerr := q.ListOtherActiveSessionIDsForUser(ctx, sqlcgen.ListOtherActiveSessionIDsForUserParams{

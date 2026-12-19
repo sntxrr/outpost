@@ -201,9 +201,10 @@ type Options struct {
 	SettingsLock           OperationalSettingsLocker
 	Logger                 *slog.Logger
 	Argon2Params           Argon2Params
-	RateLimit              RateLimitConfig
-	PasswordResetRateLimit PasswordResetRateLimitConfig
-	ResetRedeemRateLimit   IPRateLimitConfig
+	RateLimit                      RateLimitConfig
+	PasswordResetRateLimit         PasswordResetRateLimitConfig
+	ResetRedeemRateLimit           IPRateLimitConfig
+	MobilePairingExchangeRateLimit IPRateLimitConfig
 	OnSessionRevoked       func(sessionID string)
 	OnWorkspaceRevoked     func(workspaceID string)
 	OnAdminRevoked         func(workspaceID string)
@@ -264,6 +265,7 @@ type Service struct {
 	limiter              *LoginRateLimiter
 	resetRequestLimiter  *PasswordResetRateLimiter
 	resetRedeemLimiter   *IPRateLimiter
+	mobilePairingLimiter *IPRateLimiter
 	mcpAuthLimiter       *MCPAuthFailureRateLimiter
 	cimdFetchLimiter     *IPRateLimiter
 	dcrLimiter           *MCPDCRRateLimiter
@@ -331,22 +333,30 @@ func NewService(opts Options) (*Service, error) {
 	if cimdLimitCfg.Window <= 0 {
 		cimdLimitCfg.Window = MCPCIMDFetchIPWindow
 	}
+	mobilePairingLimitCfg := opts.MobilePairingExchangeRateLimit
+	if mobilePairingLimitCfg.MaxIPAttempts <= 0 {
+		mobilePairingLimitCfg.MaxIPAttempts = DefaultMobilePairingExchangeIPLimit
+	}
+	if mobilePairingLimitCfg.Window <= 0 {
+		mobilePairingLimitCfg.Window = DefaultMobilePairingExchangeWindow
+	}
 
 	svc := &Service{
-		store:               opts.Store,
-		crypto:              opts.Crypto,
-		drive:               opts.Drive,
-		provisioners:        opts.Provisioners,
-		clock:               clk,
-		cfgFn:               cfgFn,
-		reloadConfig:        opts.ReloadConfig,
-		applyConfig:         opts.ApplyConfig,
-		settingsLock:        settingsLock,
-		logger:              logger,
-		argon2:              params,
-		limiter:             NewLoginRateLimiter(clk, opts.RateLimit),
-		resetRequestLimiter: NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
-		resetRedeemLimiter:  NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
+		store:                opts.Store,
+		crypto:               opts.Crypto,
+		drive:                opts.Drive,
+		provisioners:         opts.Provisioners,
+		clock:                clk,
+		cfgFn:                cfgFn,
+		reloadConfig:         opts.ReloadConfig,
+		applyConfig:          opts.ApplyConfig,
+		settingsLock:         settingsLock,
+		logger:               logger,
+		argon2:               params,
+		limiter:              NewLoginRateLimiter(clk, opts.RateLimit),
+		resetRequestLimiter:  NewPasswordResetRateLimiter(clk, opts.PasswordResetRateLimit),
+		resetRedeemLimiter:   NewIPRateLimiter(clk, opts.ResetRedeemRateLimit),
+		mobilePairingLimiter: NewIPRateLimiter(clk, mobilePairingLimitCfg),
 		mcpAuthLimiter:      NewMCPAuthFailureRateLimiter(clk),
 		cimdFetchLimiter:    NewIPRateLimiter(clk, cimdLimitCfg),
 		dcrLimiter:          NewMCPDCRRateLimiter(clk),
@@ -514,7 +524,7 @@ func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
 		}
 		total = n1 + n2 + n3
 		for _, prune := range []func(context.Context, string) (int64, error){
-			q.DeleteExpiredOAuthApprovals, q.DeleteExpiredOAuthCodes, q.DeleteExpiredOAuthAccess, q.DeleteExpiredOAuthFamilies, q.DeleteExpiredOIDCFlows,
+			q.DeleteExpiredOAuthApprovals, q.DeleteExpiredOAuthCodes, q.DeleteExpiredOAuthAccess, q.DeleteExpiredOAuthFamilies, q.DeleteExpiredOIDCFlows, q.DeleteExpiredMobilePairingCodes,
 		} {
 			n, err := prune(ctx, nowStr)
 			if err != nil {
