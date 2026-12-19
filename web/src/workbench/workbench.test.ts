@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { preferencesQuery } from '../api/queries';
+import { PHONE_MEDIA_QUERY } from '../lib/phone';
 import type { Task, TaskColumn } from '../tasks/api/types';
 import { workbenchEscapeAction } from './workbench-drawer';
 import { deriveScratchpadNoteTitle } from './workbench-scratchpad-panel';
@@ -30,6 +31,7 @@ import {
   WORKBENCH_DOCK_MIN_VIEWPORT,
   WORKBENCH_MAX_WIDTH,
   WORKBENCH_MIN_WIDTH,
+  WORKBENCH_PHONE_MEDIA_QUERY,
   workbenchPinnedOpenStorageKey,
   workbenchPinnedStorageKey,
   workbenchWidthBounds,
@@ -362,6 +364,42 @@ describe('workbench store & helpers', () => {
     expect(useWorkbenchStore.getState().phoneQuickAddSeed).toBe('Mobile capture');
     useWorkbenchStore.getState().closePhoneQuickAdd();
     expect(useWorkbenchStore.getState().phoneQuickAddOpen).toBe(false);
+  });
+
+  it('uses the shared PHONE_MEDIA_QUERY so landscape touch phones block Workbench and route quick-add to phone capture', () => {
+    expect(WORKBENCH_PHONE_MEDIA_QUERY).toBe(PHONE_MEDIA_QUERY);
+
+    const originalWindow = globalThis.window;
+    const queries: string[] = [];
+    const mockWindow = {
+      innerWidth: 844,
+      matchMedia: (query: string) => {
+        queries.push(query);
+        return { matches: query === PHONE_MEDIA_QUERY } as MediaQueryList;
+      },
+    };
+    Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
+
+    try {
+      const storage = makeMemoryStorage();
+      writeStoredWorkbenchPinned('usr_landscape', true, storage);
+      writeStoredWorkbenchPinnedOpen('usr_landscape', true, storage);
+
+      useWorkbenchStore.getState().hydrateUser('usr_landscape', storage, { viewportWidth: 1440 });
+      expect(useWorkbenchStore.getState().open).toBe(false);
+
+      requestToggleWorkbench();
+      expect(useWorkbenchStore.getState().open).toBe(false);
+
+      requestWorkbenchQuickAdd({ title: 'Sideways phone task' });
+      expect(useWorkbenchStore.getState().open).toBe(false);
+      expect(useWorkbenchStore.getState().phoneQuickAddOpen).toBe(true);
+      expect(useWorkbenchStore.getState().phoneQuickAddSeed).toBe('Sideways phone task');
+      expect(queries.length).toBeGreaterThanOrEqual(3);
+      expect(queries.every((q) => q === PHONE_MEDIA_QUERY)).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, 'window', { value: originalWindow, configurable: true, writable: true });
+    }
   });
 
   it('resolves Escape inside Workbench into close, swallow, or passthrough across floating and docked modes', () => {

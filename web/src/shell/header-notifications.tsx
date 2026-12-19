@@ -10,6 +10,7 @@ import { Link } from '@tanstack/react-router';
 import { Bell, CalendarClock, ChevronRight, HardDrive, RefreshCwOff, Send, ShieldAlert, SquareCheckBig, X } from 'lucide-react';
 import { useState, type ComponentPropsWithRef } from 'react';
 import { Popover } from '../components/ui/popover';
+import { useIsPhone } from '../lib/phone';
 import { shellNavigationProps } from './chrome';
 import type { HeaderSlotProps } from './header-slots';
 import {
@@ -224,6 +225,7 @@ function NotificationRow({
 
 export function HeaderNotifications({ user }: HeaderSlotProps) {
   const [open, setOpen] = useState(false);
+  const isPhone = useIsPhone();
   const { groups, count, dismissibleCount, dismissedCount, tone, dismiss, dismissAll, restoreDismissed } = useWorkspaceNotifications(
     user.id,
     user.is_admin,
@@ -245,11 +247,18 @@ export function HeaderNotifications({ user }: HeaderSlotProps) {
         <>
           <div className="notifications-header">
             <h2 className="notifications-title">Notifications</h2>
-            {dismissibleCount > 0 && (
-              <button type="button" className="notifications-clear" onClick={dismissAll}>
-                Dismiss all
-              </button>
-            )}
+            <div className="notifications-header-actions">
+              {dismissibleCount > 0 && (
+                <button type="button" className="notifications-clear" onClick={dismissAll}>
+                  Dismiss all
+                </button>
+              )}
+              {isPhone && (
+                <button type="button" className="icon-button" aria-label="Close notifications" onClick={close}>
+                  <X size={17} aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </div>
           <div className="notifications-body">
             {groups.length === 0 ? (

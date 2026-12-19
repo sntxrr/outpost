@@ -13,7 +13,7 @@ import { preferencesQuery } from '../api/queries';
 import type { components } from '../api/schema';
 import { Tip } from '../components/ui/icon-button';
 import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
-import { useMediaQuery } from '../notes/use-media-query';
+import { isPhoneViewport, useIsPhone } from '../lib/phone';
 import type { HeaderSlotProps } from '../shell/header-slots';
 import { shortcutBinding } from '../shortcuts/registry';
 import { taskCountsQuery, useTasksTimezone } from '../tasks/api/counts';
@@ -25,7 +25,6 @@ import {
   shouldMountWorkbenchDrawer,
   useWorkbenchStore,
   WORKBENCH_DRAWER_ID,
-  WORKBENCH_PHONE_MEDIA_QUERY,
 } from './workbench-store';
 import './workbench-stub.css';
 
@@ -38,12 +37,6 @@ function readViewportWidth(): number {
   return typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
     ? window.innerWidth
     : 1440;
-}
-
-function readIsPhoneViewport(): boolean {
-  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia(WORKBENCH_PHONE_MEDIA_QUERY).matches
-    : false;
 }
 
 export function workbenchToggleAriaLabel(badgeMode: WorkbenchBadgeMode | undefined, count: number): string {
@@ -99,11 +92,11 @@ export function WorkbenchToggleButton({
 
 /**
  * Workspace Header Workbench toggle button with Workspace-wide badge style
- * (`dot`, `count`, or `off`) and `Ctrl+]` shortcut tooltip. Visible on desktop
- * across all Pillars including `/tasks`; hidden on phones (`<768px`).
+ * (`dot`, `count`, or `off`) and `Ctrl+]` shortcut tooltip. Visible on tablet
+ * and desktop across all Pillars including `/tasks`; hidden on phones.
  */
 export function WorkbenchToggle({ user, shortcuts }: HeaderSlotProps) {
-  const isPhone = useMediaQuery(WORKBENCH_PHONE_MEDIA_QUERY);
+  const isPhone = useIsPhone();
   const open = useWorkbenchStore((s) => s.open);
   const timezone = useTasksTimezone(user.id);
   const { data: prefs, isError: prefsError } = useQuery({
@@ -156,7 +149,7 @@ export function resetWorkbenchAfterCrash(): void {
  */
 export function WorkbenchStub({ userID }: { userID: string }) {
   const pathname = useLocation({ select: (location) => location.pathname });
-  const isPhone = useMediaQuery(WORKBENCH_PHONE_MEDIA_QUERY);
+  const isPhone = useIsPhone();
   const [viewportWidth, setViewportWidth] = useState(readViewportWidth);
 
   const open = useWorkbenchStore((s) => s.open);
@@ -172,7 +165,7 @@ export function WorkbenchStub({ userID }: { userID: string }) {
 
   useLayoutEffect(() => {
     const currentWidth = readViewportWidth();
-    const currentIsPhone = readIsPhoneViewport();
+    const currentIsPhone = isPhoneViewport();
     useWorkbenchStore.getState().hydrateUser(userID, undefined, {
       viewportWidth: currentWidth,
       isPhone: currentIsPhone,

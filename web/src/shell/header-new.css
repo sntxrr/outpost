@@ -4,7 +4,7 @@
  * Workspace Header Split + New Universal Create button.
  *
  * Compact 32px (--control-size) desktop split button on the right side of the
- * Workspace Header, collapsing its label to + on phones (< 768px) and growing
+ * Workspace Header, collapsing its label to + on phones and growing
  * to 44px on coarse touch pointers via --control-size.
  */
 @layer components.shell {
@@ -70,8 +70,8 @@
     z-index: 1;
   }
 
-  /* Menu popup sizing and item layout. */
-  .menu-popup.header-new-menu {
+  /* Menu popup sizing on tablet/desktop; phones use the shared bottom sheet width. */
+  .menu-popup[data-header-new-menu]:not(.phone-overlay-sheet) {
     inline-size: 16rem;
     max-inline-size: calc(100vw - 1rem);
   }
@@ -103,24 +103,22 @@
     padding-inline-start: 0.75rem;
   }
 
-  @media (width < 768px) {
-    .header-new-label {
-      display: none;
-    }
+  :root[data-surface="phone"] .header-new-label {
+    display: none;
+  }
 
-    .header-new-primary {
-      padding-inline: 0.5rem;
-      min-inline-size: var(--workspace-header-control-size);
-    }
+  :root[data-surface="phone"] .header-new-primary {
+    padding-inline: 0.5rem;
+    min-inline-size: var(--workspace-header-control-size);
+  }
 
-    .header-new-single {
-      padding-inline: 0;
-      min-inline-size: var(--workspace-header-control-size);
-    }
+  :root[data-surface="phone"] .header-new-single {
+    padding-inline: 0;
+    min-inline-size: var(--workspace-header-control-size);
+  }
 
-    .header-new-single .header-new-chevron-icon {
-      display: none;
-    }
+  :root[data-surface="phone"] .header-new-single .header-new-chevron-icon {
+    display: none;
   }
 
   @media (pointer: coarse) {
