@@ -633,6 +633,7 @@ export const TaskListRow = memo(function TaskListRow({
       enableFullSwipeRight={true}
       enableFullSwipeLeft={false}
       enabled={swipeEnabled && !multiSelectActive && !isVisuallyLifted && !disabled}
+      dragLifted={isVisuallyLifted}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
       simultaneousWithExternalGesture={combinedSimultaneousGestures}

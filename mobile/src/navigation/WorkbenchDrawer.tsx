@@ -658,6 +658,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
       enableFullSwipeRight={true}
       enableFullSwipeLeft={false}
       enabled={!isVisuallyLifted && !disabled}
+      dragLifted={isVisuallyLifted}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
       simultaneousWithExternalGesture={longPressDragGesture ?? undefined}

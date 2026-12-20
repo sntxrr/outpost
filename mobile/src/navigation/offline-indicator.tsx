@@ -126,8 +126,8 @@ function resolveOfflineCopy(
     case 'network_offline':
       return {
         title: 'Offline',
-        detail: 'No internet connection — showing offline data',
-        accessibilityLabel: 'Offline. No internet connection. Showing offline data.',
+        detail: 'No internet connection',
+        accessibilityLabel: 'Offline. No internet connection.',
         tone: 'warn',
       };
     case 'server_error':
@@ -414,17 +414,12 @@ export function OfflineIndicator({
           ]}
         >
           <Icon size={16} color={toneColor} strokeWidth={2} style={styles.icon} />
+          {/* Short copy that wraps rather than truncating mid-sentence on narrow phones or large text. */}
           <View style={styles.copy}>
-            <Text
-              numberOfLines={1}
-              style={[typography.secondary, styles.title, { color: colors.textPrimary }]}
-            >
+            <Text style={[typography.secondary, styles.title, { color: colors.textPrimary }]}>
               {copy.title}
             </Text>
-            <Text
-              numberOfLines={1}
-              style={[typography.caption, { color: colors.textSecondary }]}
-            >
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
               {copy.detail}
             </Text>
           </View>
