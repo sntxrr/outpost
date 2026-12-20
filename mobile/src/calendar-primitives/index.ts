@@ -122,5 +122,6 @@ export {
 
 export {
   WritableCalendarPicker,
+  safeSwatchColor,
   type WritableCalendarPickerProps,
 } from './WritableCalendarPicker';

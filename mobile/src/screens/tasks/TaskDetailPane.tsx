@@ -1,5 +1,5 @@
-import type { OutpostApiClient } from '@outpost/api-client';
-import { useQueryClient } from '@tanstack/react-query';
+import { requireData, type OutpostApiClient } from '@outpost/api-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
@@ -35,7 +35,6 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -52,11 +51,15 @@ import {
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
+import { useOptionalShell } from '@/navigation';
 import {
   MarkdownEditorSheet,
   NativeMarkdownView,
   type MarkdownAutocompleteSuggestions,
   type MarkdownEditorSheetHandle,
+  type TagSuggestion,
+  type TaskWikilinkCandidate,
+  type WikilinkSuggestion,
 } from '@/markdown-editor';
 import type {
   PendingChangesEngine,
@@ -71,8 +74,17 @@ import type {
   DurableWave2StagingStore,
   TaskDescriptionConflictSnapshot,
 } from '@/storage';
-import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
-import { TagPicker, TagPillList, normalizeTagList } from '@/tags';
+import {
+  HairlineDivider,
+  MODAL_SUPPORTED_ORIENTATIONS,
+  shadowTokenToStyle,
+} from '@/surfaces';
+import {
+  TagPicker,
+  TagPillList,
+  normalizeTagList,
+  useSharedTagsQuery,
+} from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -135,14 +147,6 @@ import {
   type TaskResource,
   type TaskWaitingOnResource,
 } from './types';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 const PRIORITY_OPTIONS: readonly { readonly id: TaskPriority; readonly label: string }[] = [
   { id: 'none', label: 'None' },
@@ -397,6 +401,7 @@ export function TaskDetailPane({
   );
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const inAppShell = useOptionalShell() !== null;
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -2247,21 +2252,149 @@ export function TaskDetailPane({
     [saveDescription],
   );
 
+  // TanStack Query-backed autocomplete suggestions for MarkdownEditorSheet (M1):
+  // - Notes: GET /api/v1/notes (graceful empty fallback offline or on error)
+  // - Tasks: merge knownTasks + cached ['tasks', 'list'] + GET /api/v1/tasks when knownTasks is empty
+  // - Tags: merge GET /api/v1/tags (shared tags with counts) + loaded/active task tags
+  const notesSuggestionsQuery = useQuery<readonly WikilinkSuggestion[]>({
+    queryKey: TASKS_QUERY_KEYS.notesSuggestions,
+    enabled: markdownEditorOpen && !isOffline && Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      try {
+        const data = requireData(
+          await apiClient.GET('/api/v1/notes', {
+            signal,
+            params: { query: { limit: 100, sort: 'modified' } },
+          }),
+        );
+        const out: WikilinkSuggestion[] = [];
+        const seen = new Set<string>();
+        for (const note of data.items ?? []) {
+          const label = (note.title || note.name.replace(/\.md$/i, '')).trim();
+          const relPath = (note.rel_path || note.path || '')
+            .replace(/^\/+/, '')
+            .replace(/\.md$/i, '')
+            .trim();
+          const target = relPath || label;
+          if (!label || !target) continue;
+          const dedupeKey = target.toLowerCase();
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          out.push({
+            target,
+            label,
+            ...(relPath ? { path: relPath } : {}),
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    },
+  });
+
+  const fallbackTasksQuery = useQuery<readonly TaskResource[]>({
+    queryKey: TASKS_QUERY_KEYS.list('all', timezone),
+    enabled:
+      markdownEditorOpen &&
+      knownTasks.length === 0 &&
+      !isOffline &&
+      Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      try {
+        const data = requireData(
+          await apiClient.GET('/api/v1/tasks', {
+            signal,
+            params: { query: { view: 'board', timezone, limit: 60 } },
+          }),
+        );
+        return data.items ?? [];
+      } catch {
+        return [];
+      }
+    },
+  });
+
+  const sharedTagsQuery = useSharedTagsQuery({
+    apiClient,
+    enabled: markdownEditorOpen && !isOffline && Boolean(apiClient),
+  });
+
   // Autocomplete suggestions for full-screen MarkdownEditorSheet
-  const autocompleteSuggestions = useMemo<MarkdownAutocompleteSuggestions>(
-    () => ({
-      tasks: knownTasks
-        .filter((t) => !t.deleted_at && !t.archived_at)
-        .slice(0, 40)
-        .map((t) => ({ id: t.id, ref: t.ref, title: t.title })),
-      tags: normalizeTagList([
-        ...(activeTask?.tags ?? []),
-        ...knownTasks.flatMap((t) => t.tags ?? []),
-      ]).map((path) => ({ path, count: 1 })),
-      notes: [],
-    }),
-    [activeTask?.tags, knownTasks],
-  );
+  const autocompleteSuggestions = useMemo<MarkdownAutocompleteSuggestions>(() => {
+    const cachedLists = queryClient.getQueriesData<readonly TaskResource[]>({
+      queryKey: TASKS_QUERY_KEYS.listRoot,
+    });
+    const combinedTasks: TaskResource[] = [
+      ...knownTasks,
+      ...(fallbackTasksQuery.data ?? []),
+    ];
+    for (const [, list] of cachedLists) {
+      if (Array.isArray(list)) {
+        combinedTasks.push(...list);
+      }
+    }
+
+    const seenTaskIds = new Set<string>();
+    const taskCandidates: TaskWikilinkCandidate[] = [];
+    const pushTaskCandidate = (t: TaskResource) => {
+      if (t.deleted_at || t.archived_at || seenTaskIds.has(t.id)) {
+        return;
+      }
+      seenTaskIds.add(t.id);
+      taskCandidates.push({ id: t.id, ref: t.ref, title: t.title });
+    };
+    for (const t of combinedTasks) {
+      pushTaskCandidate(t);
+      for (const sub of t.subtasks ?? []) {
+        pushTaskCandidate(sub);
+      }
+      if (taskCandidates.length >= 60) {
+        break;
+      }
+    }
+
+    const tagCounts = new Map<string, number>();
+    for (const shared of sharedTagsQuery.data ?? []) {
+      const normalized = normalizeTagList([shared.path])[0];
+      if (normalized) {
+        tagCounts.set(normalized, Math.max(1, shared.count ?? 1));
+      }
+    }
+    const localTags = normalizeTagList([
+      ...(activeTask?.tags ?? []),
+      ...combinedTasks.flatMap((t) => t.tags ?? []),
+    ]);
+    for (const path of localTags) {
+      if (!tagCounts.has(path)) {
+        tagCounts.set(path, 1);
+      }
+    }
+    const tagSuggestions: TagSuggestion[] = Array.from(tagCounts.entries()).map(
+      ([path, count]) => ({ path, count }),
+    );
+
+    return {
+      tasks: taskCandidates.slice(0, 60),
+      tags: tagSuggestions,
+      notes: notesSuggestionsQuery.data ?? [],
+    };
+  }, [
+    activeTask?.tags,
+    fallbackTasksQuery.data,
+    knownTasks,
+    notesSuggestionsQuery.data,
+    queryClient,
+    sharedTagsQuery.data,
+  ]);
 
   // Snooze presets
   const snoozePresets = useMemo(
@@ -2467,6 +2600,18 @@ export function TaskDetailPane({
             };
 
   const applyPhoneSafeArea = presentation === 'sheet' && layout.isPhone;
+  // When presented as an in-shell phone view inside AppShell, AppShell already consumes
+  // top/bottom insets (and sideways-strip left/right insets). Avoid double-padding.
+  const phoneSheetTopInset = applyPhoneSafeArea && !inAppShell ? insets.top : 0;
+  const phoneSheetBottomInset = applyPhoneSafeArea && !inAppShell ? insets.bottom : 0;
+  const phoneSheetLeftInset =
+    applyPhoneSafeArea && !(inAppShell && layout.navigationMode === 'sideways-strip')
+      ? insets.left
+      : 0;
+  const phoneSheetRightInset =
+    applyPhoneSafeArea && !(inAppShell && layout.navigationMode === 'sideways-strip')
+      ? insets.right
+      : 0;
 
   return (
     <KeyboardAvoidingView
@@ -2479,8 +2624,8 @@ export function TaskDetailPane({
           styles.root,
           containerSurfaceStyle,
           applyPhoneSafeArea && {
-            paddingLeft: insets.left,
-            paddingRight: insets.right,
+            paddingLeft: phoneSheetLeftInset,
+            paddingRight: phoneSheetRightInset,
           },
           presentation === 'panel' && {
             borderLeftWidth: effectiveSurface === 'inset' ? 0 : 1,
@@ -2504,7 +2649,7 @@ export function TaskDetailPane({
                   ? colors.borderStrong
                   : colors.borderHairline,
               paddingTop: applyPhoneSafeArea
-                ? Math.max(spacing.sm, insets.top)
+                ? Math.max(spacing.sm, phoneSheetTopInset)
                 : spacing.sm,
               paddingHorizontal: activeMetrics.contentPaddingHorizontal,
             },
@@ -2630,7 +2775,7 @@ export function TaskDetailPane({
           contentContainerStyle={{
             paddingHorizontal: activeMetrics.contentPaddingHorizontal,
             paddingTop: effectiveSurface === 'inset' ? spacing.md : spacing.xs,
-            paddingBottom: Math.max(spacing.xxxl, insets.bottom + spacing.xl),
+            paddingBottom: Math.max(spacing.xxxl, phoneSheetBottomInset + spacing.xl),
             gap: effectiveSurface === 'inset' ? spacing.md : 0,
           }}
           keyboardShouldPersistTaps="handled"

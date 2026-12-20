@@ -19,14 +19,13 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
 import type { TaskWaitingOnInputPayload, TaskWaitingOnKind } from '@/queue';
-import { PersonAvatar, shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, PersonAvatar, shadowTokenToStyle } from '@/surfaces';
 import { useSharedTagsQuery } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
@@ -39,14 +38,6 @@ import {
   type TaskResource,
   type TaskWaitingOnResource,
 } from './types';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 export interface TaskWaitingContactCandidate {
   readonly id: string;

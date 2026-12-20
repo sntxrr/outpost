@@ -128,7 +128,7 @@ export {
   partitionLinkedTasks,
   removeTaskLink,
   resetTasksListPreferences,
-  searchTasksOnline,
+  searchTaskTargetsOnline,
   selectLinkedTargetIds,
   setTasksListPreferences,
   setTasksListPreferencesTextFileStore,

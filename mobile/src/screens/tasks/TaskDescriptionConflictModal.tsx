@@ -9,7 +9,6 @@ import {
   StyleSheet,
   Text,
   View,
-  type ModalProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -21,20 +20,12 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
   useTheme,
 } from '@/theme';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 export interface TaskDescriptionConflictModalProps {
   readonly visible: boolean;

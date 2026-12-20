@@ -27,6 +27,7 @@ import React, {
 } from 'react';
 import {
   AppState,
+  BackHandler,
   Linking,
   Modal,
   Pressable,
@@ -36,7 +37,6 @@ import {
   View,
   type GestureResponderEvent,
   type LayoutChangeEvent,
-  type ModalProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -80,8 +80,9 @@ import {
   type CalendarEventPatchFieldsPayload,
   type PendingChangesEngine,
 } from '@/queue';
+import { LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -187,14 +188,6 @@ const SWIPE_COMMIT_VELOCITY = 0.45;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
 const TABLET_CALENDAR_MIN_WIDTH = 768;
 const UNDO_TOAST_AUTO_DISMISS_MS = 6_000;
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
 const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
@@ -637,6 +630,21 @@ function CalendarScreenInner({
   const [phoneDetailBirthday, setPhoneDetailBirthday] = useState<ProjectedBirthdayItem | null>(
     null,
   );
+  const showPhoneDetailView = Boolean((phoneDetailEvent || phoneDetailBirthday) && !isTabletCalendar);
+
+  useEffect(() => {
+    if (!showPhoneDetailView) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setPhoneDetailEvent(null);
+      setPhoneDetailBirthday(null);
+      return true;
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [showPhoneDetailView]);
   const [pendingFocusEvent, setPendingFocusEvent] = useState<{
     readonly eventId: string;
     readonly recurrenceId: string | null;
@@ -3093,20 +3101,13 @@ function CalendarScreenInner({
         </View>
       </AppDrawer>
 
-      {/* Phone full-screen Event / Birthday Detail modal (#1120 + #1126) */}
-      <Modal
-        visible={Boolean((phoneDetailEvent || phoneDetailBirthday) && !isTabletCalendar)}
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => {
-          setPhoneDetailEvent(null);
-          setPhoneDetailBirthday(null);
-        }}
-      >
-        {phoneDetailEvent ? (
+      {/* Phone full-screen in-shell Event / Birthday Detail view (#1120 + #1126, W2) */}
+      {showPhoneDetailView ? (
+        phoneDetailEvent ? (
           <View
             testID="calendar-event-detail-modal"
-            style={[styles.root, { backgroundColor: colors.bgCanvas }]}
+            accessibilityViewIsModal
+            style={[styles.phoneDetailOverlay, { backgroundColor: colors.bgCanvas }]}
           >
             <CalendarEventDetailPane
               item={phoneDetailEvent}
@@ -3131,7 +3132,8 @@ function CalendarScreenInner({
         ) : phoneDetailBirthday ? (
           <View
             testID="calendar-birthday-detail-modal"
-            style={[styles.root, { backgroundColor: colors.bgCanvas }]}
+            accessibilityViewIsModal
+            style={[styles.phoneDetailOverlay, { backgroundColor: colors.bgCanvas }]}
           >
             <CalendarEventDetailPane
               birthday={phoneDetailBirthday}
@@ -3150,8 +3152,8 @@ function CalendarScreenInner({
               closeButtonTestID="calendar-event-detail-modal-close"
             />
           </View>
-        ) : null}
-      </Modal>
+        ) : null
+      ) : null}
 
       {/* + New Quick-Create sheet (#1120 + #1122 long-press slot pre-fill) */}
       <CalendarQuickCreateSheet
@@ -3234,6 +3236,7 @@ function CalendarScreenInner({
         visible={recurringPrompt !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setRecurringPrompt(null)}
       >
         <View testID="calendar-recurring-scope-modal" style={styles.confirmBackdrop}>
@@ -3337,6 +3340,7 @@ function CalendarScreenInner({
         visible={guestConfirmPlan !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setGuestConfirmPlan(null)}
       >
         <View testID="calendar-gesture-guest-confirm-modal" style={styles.confirmBackdrop}>
@@ -3519,6 +3523,21 @@ function CalendarScreenInner({
         queueEngine={explicitQueueEngine}
         wave2StagingStore={explicitStagingStore}
         isOffline={isOffline}
+        linkedItemsSlot={
+          editorState?.mode === 'edit' && editorState.eventDocument.id ? (
+            <LinkedTasksSection
+              testID="calendar-editor-linked-tasks"
+              kind="event"
+              targetId={editorState.eventDocument.id}
+              dateTimePrefs={dateTimePrefs}
+              apiClient={apiClient}
+              cacheStore={cacheStore}
+              queueEngine={explicitQueueEngine}
+              stagingStore={explicitStagingStore}
+              isOffline={isOffline}
+            />
+          ) : undefined
+        }
         onSaved={handleEditorOrQuickSaved}
         onClose={() => setEditorState(null)}
       />
@@ -3803,5 +3822,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderWidth: 1,
     justifyContent: 'center',
+  },
+  phoneDetailOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 25,
   },
 });

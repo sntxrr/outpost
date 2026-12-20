@@ -59,7 +59,12 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { HairlineDivider, PersonAvatar, shadowTokenToStyle } from '@/surfaces';
+import {
+  HairlineDivider,
+  MODAL_SUPPORTED_ORIENTATIONS,
+  PersonAvatar,
+  shadowTokenToStyle,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -1001,7 +1006,13 @@ export function CalendarEventEditorSheet({
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
         behavior="padding"
         style={[
@@ -1792,6 +1803,7 @@ export function CalendarEventEditorSheet({
           visible={guestConfirmOpen}
           transparent
           animationType="fade"
+          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
           onRequestClose={() => setGuestConfirmOpen(false)}
         >
           <View testID="calendar-guest-confirm-modal" style={styles.confirmBackdrop}>

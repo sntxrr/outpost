@@ -7,11 +7,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { BackHandler, Dimensions, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { EditorMode, MarkdownEditorDomRef } from '@/markdown-editor';
-import { AppShell } from '@/navigation';
+import {
+  AppShell,
+  closeAllOverlayDetails,
+  getOverlayDetailStack,
+} from '@/navigation';
+import { UnifiedSearchHost } from '@/screens/search';
 import {
   TASK_PENDING_ACTIONS,
   createPendingChangesEngine,
@@ -73,6 +78,9 @@ jest.mock('expo-clipboard', () => ({
 const mockMarkdownDom = {
   currentDoc: '',
   lastSurface: '' as string,
+  lastNoteSuggestionsJson: '[]',
+  lastTaskSuggestionsJson: '[]',
+  lastTagSuggestionsJson: '[]',
   triggerDocChange: (_doc: string, _rev: number) => undefined as void,
   triggerDomReady: () => undefined as void,
   triggerOpenTask: (_ref: string) => undefined as void,
@@ -88,6 +96,9 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     MarkdownEditorDomRef,
     {
       readonly surface?: string;
+      readonly noteSuggestionsJson?: string;
+      readonly taskSuggestionsJson?: string;
+      readonly tagSuggestionsJson?: string;
       readonly onDomReady: () => void;
       readonly onDocChange: (doc: string, localRevision: number) => void;
       readonly onSnapshot: (requestId: string, doc: string) => void;
@@ -96,6 +107,9 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     }
   >(function MockDom(props, ref) {
     mockMarkdownDom.lastSurface = props.surface ?? '';
+    mockMarkdownDom.lastNoteSuggestionsJson = props.noteSuggestionsJson ?? '[]';
+    mockMarkdownDom.lastTaskSuggestionsJson = props.taskSuggestionsJson ?? '[]';
+    mockMarkdownDom.lastTagSuggestionsJson = props.tagSuggestionsJson ?? '[]';
     mockMarkdownDom.triggerDomReady = props.onDomReady;
     mockMarkdownDom.triggerDocChange = (doc: string, rev: number) => {
       mockMarkdownDom.currentDoc = doc;
@@ -2238,44 +2252,66 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     );
     const apiClient = { GET: getMock, PATCH: patchMock } as unknown as OutpostApiClient;
 
-    const { queryClient } = await renderWithProviders(
-      <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
-        <TasksScreen
-          apiClient={apiClient}
-          timezone="UTC"
-          now={() => new Date('2026-12-20T10:00:00Z')}
-        />
-      </AppShell>,
-      { width: 390, height: 844 },
-    );
-    activeQueryClients.push(queryClient);
+    const backHandlers: (() => boolean | null | undefined)[] = [];
+    const backSpy = jest
+      .spyOn(BackHandler, 'addEventListener')
+      .mockImplementation((_eventName, handler) => {
+        const invoke = () => handler({} as never);
+        backHandlers.push(invoke);
+        return {
+          remove: () => {
+            const idx = backHandlers.indexOf(invoke);
+            if (idx >= 0) backHandlers.splice(idx, 1);
+          },
+        };
+      });
 
-    await waitFor(() => {
-      expect(screen.getByTestId('task-list-row-tsk_s7')).toBeTruthy();
-    });
-    await fireEvent.press(screen.getByTestId('task-list-row-tsk_s7'));
-    await waitFor(() => {
-      expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
-    });
-
-    // Type new title WITHOUT blurring (debounced save still pending)
-    await fireEvent.changeText(
-      screen.getByTestId('task-detail-title-input'),
-      'Saved on Android back',
-    );
-    expect(patchMock).not.toHaveBeenCalled();
-
-    // Trigger Android back (Modal onRequestClose) on the visible phone detail modal
-    await fireEvent(screen.getByTestId('tasks-detail-phone-modal-host'), 'requestClose');
-
-    await waitFor(() => {
-      expect(patchMock).toHaveBeenCalledWith(
-        '/api/v1/tasks/{id}',
-        expect.objectContaining({
-          body: expect.objectContaining({ title: 'Saved on Android back' }),
-        }),
+    try {
+      const { queryClient } = await renderWithProviders(
+        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+          <TasksScreen
+            apiClient={apiClient}
+            timezone="UTC"
+            now={() => new Date('2026-12-20T10:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844 },
       );
-    });
+      activeQueryClients.push(queryClient);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_s7')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('task-list-row-tsk_s7'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+      });
+
+      // Type new title WITHOUT blurring (debounced save still pending)
+      await fireEvent.changeText(
+        screen.getByTestId('task-detail-title-input'),
+        'Saved on Android back',
+      );
+      expect(patchMock).not.toHaveBeenCalled();
+
+      // Trigger Android hardware Back on the visible in-shell phone detail view
+      expect(backHandlers.length).toBeGreaterThan(0);
+      await act(async () => {
+        const latestHandler = backHandlers[backHandlers.length - 1];
+        expect(latestHandler?.()).toBe(true);
+      });
+
+      await waitFor(() => {
+        expect(patchMock).toHaveBeenCalledWith(
+          '/api/v1/tasks/{id}',
+          expect.objectContaining({
+            body: expect.objectContaining({ title: 'Saved on Android back' }),
+          }),
+        );
+      });
+    } finally {
+      backSpy.mockRestore();
+    }
   });
 
   it('S8: returns a retry error instead of fabricating a conflict when fetching latest server copy after 412 fails', async () => {
@@ -2343,5 +2379,241 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     expect(screen.getByTestId('task-detail-due-date-value').props.children).not.toBe(
       'Today',
     );
+  });
+
+  it('W1 + W2: TasksScreen wires default cross-App link routing without onOpenLink and renders phone detail in-shell so overlays and Unified Search appear on top', async () => {
+    closeAllOverlayDetails();
+    const taskWithLinks = makeTask({
+      id: 'tsk_w1_w2',
+      ref: 'T-101',
+      title: 'Coordinate launch',
+      tags: ['launch'],
+      links: [
+        { kind: 'event', target_id: 'evt_launch', title: 'Launch Sync', status: 'live' },
+        { kind: 'email', target_id: 'msg_launch', title: 'Launch Checklist', status: 'live' },
+        { kind: 'contact', target_id: 'cnt_maya', title: 'Maya Lin', status: 'live' },
+        { kind: 'note', target_id: 'note_spec', title: 'Launch Spec', status: 'live' },
+      ],
+    });
+
+    const stages: TaskColumnResource[] = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', position: 'a0', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', position: 'a1', role: 'done' }),
+    ];
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') return okResponse({ items: stages });
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 1, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        if (url === '/api/v1/tasks/tags') return okResponse({ items: [] });
+        if (url === '/api/v1/tasks') return okResponse({ items: [taskWithLinks], has_more: false });
+        if (url === '/api/v1/tasks/{id}') return okResponse(taskWithLinks);
+        if (url === '/api/v1/me/preferences') return okResponse({ etag: '"p1"' });
+        return okResponse({ items: [] });
+      }),
+      POST: jest.fn(async (_url: string, opts?: { body?: { kind?: string; target_id?: string } }) => {
+        const match = taskWithLinks.links?.find(
+          (l) => l.kind === opts?.body?.kind && l.target_id === opts?.body?.target_id,
+        );
+        return okResponse({
+          link: match ?? {
+            kind: opts?.body?.kind ?? 'event',
+            target_id: opts?.body?.target_id ?? '',
+            status: 'live',
+          },
+        });
+      }),
+      PATCH: jest.fn(async () => okResponse(taskWithLinks)),
+      DELETE: jest.fn(async () => okResponse(undefined)),
+    } as unknown as OutpostApiClient;
+
+    try {
+      // Mount TasksScreen WITHOUT passing onOpenLink (matching production tasks.tsx)
+      const { queryClient } = await renderWithProviders(
+        <AppShell
+          activeRoute="tasks"
+          onNavigate={jest.fn()}
+          overlayHost={<UnifiedSearchHost apiClient={apiClient} isOffline={false} />}
+        >
+          <TasksScreen
+            apiClient={apiClient}
+            isOffline={false}
+            timezone="UTC"
+            now={() => new Date('2026-12-20T10:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844 },
+      );
+      activeQueryClients.push(queryClient);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_w1_w2')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('task-list-row-tsk_w1_w2'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+      });
+
+      // W2: Phone Task detail MUST NOT be trapped inside a native <Modal>
+      const phoneDetailView = screen.getByTestId('tasks-detail-phone-modal');
+      let ancestor = phoneDetailView.parent;
+      let wrappedInModal = false;
+      while (ancestor) {
+        if (ancestor.type === 'Modal') {
+          wrappedInModal = true;
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      expect(wrappedInModal).toBe(false);
+
+      // Note chip remains read-only
+      expect(screen.getByTestId('task-link-readonly-note-note_spec')).toBeTruthy();
+
+      // W1: Tapping Event, Email, and Contact link chips routes through openInAppLink into OverlayDetailHost
+      await fireEvent.press(screen.getByTestId('task-link-open-event-evt_launch'));
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-host')).toBeTruthy();
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'calendar-event',
+          id: 'evt_launch',
+        });
+      });
+
+      // Closing overlay returns straight back to the open Task detail view without losing state
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('overlay-detail-host')).toBeNull();
+        expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+      });
+
+      await fireEvent.press(screen.getByTestId('task-link-open-email-msg_launch'));
+      await waitFor(() => {
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'email-message',
+          id: 'msg_launch',
+        });
+      });
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+
+      await fireEvent.press(screen.getByTestId('task-link-open-contact-cnt_maya'));
+      await waitFor(() => {
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'contact',
+          id: 'cnt_maya',
+        });
+      });
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+
+      // W2: Tapping a #tag pill inside phone Task detail opens UnifiedSearchHost visibly in-shell
+      await fireEvent.press(screen.getByTestId('task-detail-tags-pill-launch'));
+      await waitFor(() => {
+        expect(screen.getByTestId('unified-search-host')).toBeTruthy();
+      });
+    } finally {
+      closeAllOverlayDetails();
+    }
+  });
+
+  it('M1: populates MarkdownEditorSheet notes, tasks, and shared tags autocomplete suggestions even when knownTasks is omitted', async () => {
+    const task = makeTask({
+      id: 'tsk_m1',
+      ref: 'T-200',
+      title: 'Write RFC',
+      description: 'Draft outline',
+      tags: ['rfc'],
+    });
+    const serverTask = makeTask({
+      id: 'tsk_m1_other',
+      ref: 'T-201',
+      title: 'Review architecture',
+      tags: ['backend'],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/notes') {
+          return okResponse({
+            items: [
+              {
+                id: 'note_1',
+                name: 'Architecture.md',
+                title: 'Architecture',
+                path: 'Engineering/Architecture.md',
+                rel_path: 'Engineering/Architecture.md',
+                pinned: false,
+                size_bytes: 512,
+                modified_at: '2026-12-20T09:00:00Z',
+              },
+            ],
+            has_more: false,
+            next_cursor: null,
+          });
+        }
+        if (url === '/api/v1/tasks') {
+          return okResponse({ items: [task, serverTask], has_more: false });
+        }
+        if (url === '/api/v1/tags') {
+          return okResponse({
+            items: [
+              { path: 'design', count: 7, note_count: 4, task_count: 3, drive_count: 0 },
+            ],
+          });
+        }
+        return okResponse({ items: [] });
+      }),
+      PATCH: jest.fn(async () => okResponse(task)),
+    } as unknown as OutpostApiClient;
+
+    // Render TaskDetailPane WITHOUT passing knownTasks (matching OverlayDetailHost)
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={task}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    // Open full-screen Markdown description editor
+    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+
+    await waitFor(() => {
+      const notes = JSON.parse(mockMarkdownDom.lastNoteSuggestionsJson) as {
+        target: string;
+        label: string;
+      }[];
+      const tasks = JSON.parse(mockMarkdownDom.lastTaskSuggestionsJson) as {
+        ref: string;
+        title: string;
+      }[];
+      const tags = JSON.parse(mockMarkdownDom.lastTagSuggestionsJson) as {
+        path: string;
+        count: number;
+      }[];
+
+      expect(notes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            target: 'Engineering/Architecture',
+            label: 'Architecture',
+          }),
+        ]),
+      );
+      expect(tasks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ ref: 'T-201', title: 'Review architecture' }),
+        ]),
+      );
+      expect(tags).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: 'design', count: 7 }),
+          expect.objectContaining({ path: 'rfc', count: 1 }),
+        ]),
+      );
+    });
   });
 });

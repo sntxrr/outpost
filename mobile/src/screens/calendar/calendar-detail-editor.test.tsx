@@ -4,13 +4,19 @@ import path from 'node:path';
 
 import type { components, OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet, Text, View } from 'react-native';
+import { BackHandler, Dimensions, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import type { CalendarResource } from '@/calendar-primitives';
+import {
+  AppShell,
+  closeAllOverlayDetails,
+  getOverlayDetailStack,
+  registerOverlayDetailRenderer,
+} from '@/navigation';
 import {
   CALENDAR_PENDING_ACTIONS,
   createPendingChangesEngine,
@@ -1715,5 +1721,166 @@ describe('Slice 6: Critic settlement regressions (B1/B2 partial stand-in, B3 rec
     });
     expect(observedKeys[0]).toBeTruthy();
     expect(observedKeys[1]).toBe(observedKeys[0]);
+  });
+
+  it('W2 + M3: renders phone Calendar event detail in-shell (no native Modal) with BackHandler, overlays on top, and LinkedTasksSection inside full event editor', async () => {
+    closeAllOverlayDetails();
+    const linkedTask = {
+      id: 'tsk_evt_follow',
+      ref: 'T-77',
+      column_id: 'col_inbox',
+      title: 'Prepare sprint deck',
+      description: '',
+      priority: 'none' as const,
+      position: 1000,
+      completion_count: 0,
+      etag: '"t-1"',
+      created_at: '2026-12-09T08:00:00Z',
+      updated_at: '2026-12-09T08:00:00Z',
+      tags: [],
+      links: [{ kind: 'event' as const, target_id: 'evt_1', title: 'Sprint Kickoff', status: 'live' as const }],
+      waiting_on: [],
+    };
+    const eventDoc = makeEventDocument({
+      id: 'evt_1',
+      summary: 'Sprint Kickoff',
+      calendar_id: WORK_CAL.id,
+    });
+    const occurrence = {
+      id: 'evt_1',
+      calendar_id: WORK_CAL.id,
+      uid: 'uid-evt-1',
+      summary: 'Sprint Kickoff',
+      start: eventDoc.start,
+      end: eventDoc.end,
+      all_day: false,
+      recurring: false,
+      status: 'confirmed' as const,
+    };
+
+    const okRes = (data: unknown) => ({
+      data,
+      response: { ok: true, status: 200, headers: new Headers() },
+    });
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/calendars') return okRes({ items: [WORK_CAL] });
+        if (url === '/api/v1/calendar/occurrences') return okRes({ items: [occurrence] });
+        if (url === '/api/v1/calendar/events/{id}') return okRes(eventDoc);
+        if (url === '/api/v1/tasks/linked') return okRes({ items: [linkedTask] });
+        if (url === '/api/v1/tasks/columns') {
+          return okRes({ items: [{ id: 'col_inbox', name: 'Inbox', position: 0, role: 'inbox' }] });
+        }
+        if (url === '/api/v1/me/preferences') {
+          return okRes({ etag: '"pref-1"', calendar_default_id: WORK_CAL.id });
+        }
+        return okRes({ items: [] });
+      }),
+    } as unknown as OutpostApiClient;
+
+    const backHandlers: (() => boolean | null | undefined)[] = [];
+    const backSpy = jest
+      .spyOn(BackHandler, 'addEventListener')
+      .mockImplementation((_eventName, handler) => {
+        const invoke = () => handler({} as never);
+        backHandlers.push(invoke);
+        return {
+          remove: () => {
+            const idx = backHandlers.indexOf(invoke);
+            if (idx >= 0) backHandlers.splice(idx, 1);
+          },
+        };
+      });
+
+    const unregisterTaskRenderer = registerOverlayDetailRenderer('task', (props) => (
+      <Text testID="calendar-test-task-overlay">{props.target.id}</Text>
+    ));
+
+    try {
+      await renderWithProviders(
+        <AppShell activeRoute="calendar" onNavigate={jest.fn()}>
+          <CalendarScreen
+            apiClient={apiClient}
+            initialDate="2026-12-09"
+            initialView="agenda"
+            deviceTimeZone="America/New_York"
+            now={new Date('2026-12-09T12:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844, surface: 'inset', mode: 'light' },
+      );
+
+      const agendaEvent = await screen.findByText('Sprint Kickoff');
+      await fireEvent.press(agendaEvent);
+
+      const phoneDetailView = await screen.findByTestId('calendar-event-detail-modal');
+      // W2: Phone Calendar detail MUST NOT be wrapped in a native <Modal>
+      let ancestor = phoneDetailView.parent;
+      let wrappedInModal = false;
+      while (ancestor) {
+        if (ancestor.type === 'Modal') {
+          wrappedInModal = true;
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      expect(wrappedInModal).toBe(false);
+
+      // W2: Tapping linked Task opens OverlayDetailHost on top; closing overlay returns to open event detail
+      const linkedTaskRow = await screen.findByTestId('linked-task-open-T-77');
+      await fireEvent.press(linkedTaskRow);
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-host')).toBeTruthy();
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'task',
+          id: 'tsk_evt_follow',
+        });
+      });
+
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('overlay-detail-host')).toBeNull();
+        expect(screen.getByTestId('calendar-event-detail-modal')).toBeTruthy();
+      });
+
+      // W2: Android hardware Back closes phone Calendar detail cleanly
+      expect(backHandlers.length).toBeGreaterThan(0);
+      await act(async () => {
+        const latestHandler = backHandlers[backHandlers.length - 1];
+        expect(latestHandler?.()).toBe(true);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('calendar-event-detail-modal')).toBeNull();
+      });
+
+      // M3: Re-open event and tap Edit -> renders LinkedTasksSection inside "Linked items"
+      await fireEvent.press(await screen.findByText('Sprint Kickoff'));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('calendar-detail-edit-button').props.accessibilityState?.disabled,
+        ).toBe(false);
+      });
+      await fireEvent.press(screen.getByTestId('calendar-detail-edit-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('calendar-editor-linked-items-section')).toBeTruthy();
+        expect(screen.getByTestId('calendar-editor-linked-tasks')).toBeTruthy();
+      });
+      expect(
+        within(screen.getByTestId('calendar-editor-linked-items-section')).getByText(
+          'Prepare sprint deck',
+        ),
+      ).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('calendar-editor-cancel'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('calendar-editor-linked-items-section')).toBeNull();
+      });
+    } finally {
+      act(() => {
+        unregisterTaskRenderer();
+        closeAllOverlayDetails();
+      });
+      backSpy.mockRestore();
+    }
   });
 });

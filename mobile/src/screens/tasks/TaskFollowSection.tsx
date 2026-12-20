@@ -18,7 +18,6 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -33,7 +32,7 @@ import {
   useCalendarBirthdaysQuery,
   useCalendarOccurrencesQuery,
 } from '@/screens/calendar';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -50,14 +49,6 @@ import {
   type TaskFollowResource,
   type TaskResource,
 } from './types';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 export interface FollowDetachConfirmModalProps {
   readonly visible: boolean;

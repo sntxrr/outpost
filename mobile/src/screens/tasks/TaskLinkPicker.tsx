@@ -21,7 +21,6 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -31,7 +30,7 @@ import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import type { TaskLinkInputPayload, TaskLinkKind } from '@/queue';
 import { useCalendarOccurrencesQuery } from '@/screens/calendar';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -40,14 +39,6 @@ import {
 
 import type { TaskWaitingContactCandidate } from './TaskWaitingOnPicker';
 import type { TaskLinkResource, TaskResource } from './types';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 type LinkPickerTab = 'task' | 'event' | 'contact' | 'email';
 

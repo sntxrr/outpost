@@ -16,7 +16,6 @@ import {
   StyleSheet,
   Text,
   View,
-  type ModalProps,
   type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -27,7 +26,7 @@ import {
   type ForegroundAppState,
 } from '../core';
 import type { PendingChangeRecord } from '../storage/durable-db';
-import { shadowTokenToStyle } from '../surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '../surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -49,14 +48,6 @@ const ATTENDEE_NOTIFY_ACTIONS: ReadonlySet<string> = new Set([
   CALENDAR_PENDING_ACTIONS.EVENT_PATCH,
   CALENDAR_PENDING_ACTIONS.EVENT_DELETE,
 ]);
-
-export const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 const EMPTY_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',

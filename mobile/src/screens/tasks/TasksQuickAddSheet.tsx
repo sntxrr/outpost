@@ -27,7 +27,6 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -42,13 +41,19 @@ import type {
   TaskWaitingOnInputPayload,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
   useTheme,
 } from '@/theme';
 
+import {
+  cleanPrefilledWaitingTitle,
+  escapeRegExp,
+  matchSingleTokenContact,
+  sanitizeWaitingOnForApi,
+} from './cross-app-helpers';
 import {
   executeTaskCreate,
   type TaskMutationOutcome,
@@ -59,13 +64,7 @@ import {
   type TaskResource,
 } from './types';
 
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
+export { cleanPrefilledWaitingTitle };
 
 export interface TasksQuickAddKnownLink {
   readonly kind: TaskLinkKind;
@@ -100,25 +99,6 @@ export const FOLLOW_QUICK_ADD_LEAD_OPTIONS: readonly {
   { days: 14, label: '2 weeks before', chipLabel: 'Shows 2 weeks before' },
 ];
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export function cleanPrefilledWaitingTitle(
-  title: string,
-  waitingContacts: readonly TaskWaitingOnInputPayload[],
-): string {
-  let out = title;
-  for (const item of waitingContacts) {
-    if (item.kind !== 'contact') continue;
-    const label = item.label?.trim();
-    if (!label) continue;
-    const re = new RegExp(`(^|\\s)@(${escapeRegExp(label)})(?=$|\\s|[,.;:!?])`, 'gi');
-    out = out.replace(re, '$1$2');
-  }
-  return out.replace(/\s+/g, ' ').trim();
-}
-
 function prefilledWaitingMentionRanges(
   rawValue: string,
   waitingContacts: readonly TaskWaitingOnInputPayload[],
@@ -144,29 +124,6 @@ function formatShowsChipLabel(days: number): string {
   if (days <= 0) return 'Shows on the day';
   if (days === 1) return 'Shows 1 day before';
   return `Shows ${days} days before`;
-}
-
-function sanitizeWaitingOnForApi(
-  items: readonly TaskWaitingOnInputPayload[] | undefined,
-): TaskWaitingOnInputPayload[] | undefined {
-  if (!items || items.length === 0) {
-    return undefined;
-  }
-  const out: TaskWaitingOnInputPayload[] = [];
-  for (const item of items) {
-    if (item.kind === 'text') {
-      const label = (item.label ?? item.target_id ?? '').trim();
-      if (label) {
-        out.push({ kind: 'text', target_id: label, label });
-      }
-    } else {
-      const targetId = (item.target_id ?? '').trim();
-      if (targetId) {
-        out.push({ kind: item.kind, target_id: targetId });
-      }
-    }
-  }
-  return out.length > 0 ? out : undefined;
 }
 
 export interface TasksQuickAddSheetProps {
@@ -238,38 +195,6 @@ function dedupeTaskLinks(
     }
   }
   return out;
-}
-
-function matchSingleTokenContact(
-  rawToken: string,
-  contacts: readonly QuickAddKnownContact[],
-): { label: string; contactQuery: string; contactId: string } | null {
-  const clean = rawToken.replace(/^@+/, '').trim();
-  if (!clean || contacts.length === 0) {
-    return null;
-  }
-  const lower = clean.toLowerCase();
-  const exactFull = contacts.find((c) => c.label.trim().toLowerCase() === lower);
-  if (exactFull) {
-    return {
-      label: `@${exactFull.label.trim()}`,
-      contactQuery: exactFull.label.trim(),
-      contactId: exactFull.id,
-    };
-  }
-  const firstMatches = contacts.filter((c) => {
-    const first = c.label.trim().split(/\s+/)[0]?.toLowerCase();
-    return first === lower;
-  });
-  if (firstMatches.length === 1 && firstMatches[0]) {
-    const chosen = firstMatches[0];
-    return {
-      label: `@${chosen.label.trim()}`,
-      contactQuery: chosen.label.trim(),
-      contactId: chosen.id,
-    };
-  }
-  return null;
 }
 
 function buildLinkLookup(

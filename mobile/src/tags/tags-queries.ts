@@ -8,6 +8,10 @@ import { keepPreviousData, useQuery, type UseQueryResult } from '@tanstack/react
 
 import { useOptionalCoreRuntime } from '@/core';
 
+import { normalizeTagList } from './normalize-tag-list';
+
+export { normalizeTagList };
+
 export type SharedTag = components['schemas']['SharedTag'];
 export type SharedTagList = components['schemas']['SharedTagList'];
 
@@ -95,27 +99,6 @@ export function useSharedTagsQuery(
       return fetchSharedTags(apiClient, { prefix, limit, signal });
     },
   });
-}
-
-/**
- * Normalizes and deduplicates an array of raw tags using `@outpost/tasks-quick-add`'s
- * canonical `normalizeTag`, preserving first-seen order.
- */
-export function normalizeTagList(tags: readonly string[] | null | undefined): string[] {
-  if (!tags || tags.length === 0) {
-    return [];
-  }
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags) {
-    const normalized = normalizeTag(raw);
-    if (!normalized || seen.has(normalized)) {
-      continue;
-    }
-    seen.add(normalized);
-    out.push(normalized);
-  }
-  return out;
 }
 
 export interface TagPickerOption {

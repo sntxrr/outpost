@@ -5,7 +5,6 @@ import {
   type components,
   type OutpostApiClient,
 } from '@outpost/api-client';
-import { normalizeTag } from '@outpost/tasks-quick-add';
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
 
 import {
@@ -15,6 +14,7 @@ import {
   enqueueTaskMove,
   enqueueTaskSnooze,
   enqueueTaskUncomplete,
+  isLocalTaskId,
   type PendingChangesEngine,
   type TaskFollowInputPayload,
   type TaskLinkInputPayload,
@@ -24,8 +24,10 @@ import {
   type TaskWaitingOnInputPayload,
 } from '../../queue';
 import type { DurableWave2StagingStore, PendingChangeRecord } from '../../storage';
+import { normalizeTagList } from '../../tags/normalize-tag-list';
 
 import { doesMultiLinkedQueryContainTarget } from './cross-app-helpers';
+import { TASKS_QUERY_KEYS } from './query-keys';
 import type {
   CompleteTaskResource,
   TaskColumnResource,
@@ -34,22 +36,7 @@ import type {
   TasksPageResource,
 } from './types';
 
-function normalizeTagList(tags: readonly string[] | null | undefined): string[] {
-  if (!tags || tags.length === 0) {
-    return [];
-  }
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags) {
-    const clean = normalizeTag(raw);
-    if (!clean || seen.has(clean)) {
-      continue;
-    }
-    seen.add(clean);
-    out.push(clean);
-  }
-  return out;
-}
+export { isLocalTaskId };
 
 /**
  * Optimistically moves a top-level Task within a cached task array (reorder within
@@ -178,7 +165,7 @@ export function invalidateTasksQueries(
   queryClient: QueryClient,
   options?: { readonly includeTags?: boolean },
 ): void {
-  void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+  void queryClient.invalidateQueries({ queryKey: TASKS_QUERY_KEYS.root });
   if (options?.includeTags) {
     void queryClient.invalidateQueries({ queryKey: ['tags'] });
   }
@@ -211,7 +198,7 @@ export function patchTaskAcrossListCaches(
   };
 
   queryClient.setQueriesData<readonly TaskResource[]>(
-    { queryKey: ['tasks', 'list'] },
+    { queryKey: TASKS_QUERY_KEYS.listRoot },
     (prev) => {
       if (!prev) {
         return prev;
@@ -228,7 +215,7 @@ export function patchTaskAcrossListCaches(
   );
 
   queryClient.setQueriesData<readonly TaskResource[]>(
-    { queryKey: ['tasks', 'linked'] },
+    { queryKey: TASKS_QUERY_KEYS.linkedRoot },
     (prev) => {
       if (!prev) {
         return prev;
@@ -245,7 +232,7 @@ export function patchTaskAcrossListCaches(
   );
 
   queryClient.setQueriesData<TaskResource | undefined>(
-    { queryKey: ['tasks', 'detail'] },
+    { queryKey: TASKS_QUERY_KEYS.detailRoot },
     (prev) => {
       if (!prev) {
         return prev;
@@ -262,7 +249,7 @@ export function removeTaskAcrossPagedCaches(
   taskId: string,
 ): void {
   queryClient.setQueriesData<InfiniteData<TasksPageResource, string | undefined>>(
-    { queryKey: ['tasks', 'paged', view] },
+    { queryKey: TASKS_QUERY_KEYS.pagedRoot(view) },
     (prev) => {
       if (!prev) {
         return prev;
@@ -280,7 +267,7 @@ export function removeTaskAcrossPagedCaches(
 
 export function resolveDoneStageId(queryClient: QueryClient): string | undefined {
   const stageQueries = queryClient.getQueriesData<readonly TaskColumnResource[]>({
-    queryKey: ['tasks', 'stages'],
+    queryKey: TASKS_QUERY_KEYS.stagesRoot,
   });
   for (const [, stages] of stageQueries) {
     const done = stages?.find((s) => s.role === 'done');
@@ -289,10 +276,6 @@ export function resolveDoneStageId(queryClient: QueryClient): string | undefined
     }
   }
   return undefined;
-}
-
-export function isLocalTaskId(id: string | null | undefined): boolean {
-  return typeof id === 'string' && id.startsWith('local_tsk_');
 }
 
 export function buildTaskQueueTargetId(
@@ -679,7 +662,7 @@ export async function executeTaskMove(
 
   const applyOptimisticMove = () => {
     queryClient.setQueriesData<readonly TaskResource[]>(
-      { queryKey: ['tasks', 'list'] },
+      { queryKey: TASKS_QUERY_KEYS.listRoot },
       (prev) =>
         prev
           ? optimisticallyMoveTaskInListCore(prev, {
@@ -735,7 +718,7 @@ export async function executeTaskMove(
   }
 
   const priorSnapshots = queryClient.getQueriesData<readonly TaskResource[]>({
-    queryKey: ['tasks', 'list'],
+    queryKey: TASKS_QUERY_KEYS.listRoot,
   });
   const rollbackOptimisticMove = () => {
     for (const [key, data] of priorSnapshots) {
@@ -833,7 +816,7 @@ export async function executeTaskCreate(
       return columnId;
     }
     const stageQueries = queryClient.getQueriesData<readonly TaskColumnResource[]>({
-      queryKey: ['tasks', 'stages'],
+      queryKey: TASKS_QUERY_KEYS.stagesRoot,
     });
     for (const [, list] of stageQueries) {
       const inbox = list?.find((s) => s.role === 'inbox') ?? list?.[0];
@@ -853,7 +836,7 @@ export async function executeTaskCreate(
       return;
     }
     queryClient.setQueriesData<readonly TaskResource[]>(
-      { queryKey: ['tasks', 'list', 'all'] },
+      { queryKey: TASKS_QUERY_KEYS.listView('all') },
       (prev) => (prev ? [created, ...prev] : [created]),
     );
     const matchingTargets = new Set<string>();
@@ -872,7 +855,7 @@ export async function executeTaskCreate(
       const kind = entry.slice(0, sep) as TaskLinkKind;
       const targetId = entry.slice(sep + 1);
       queryClient.setQueryData<readonly TaskResource[]>(
-        ['tasks', 'linked', kind, targetId],
+        TASKS_QUERY_KEYS.linked(kind, targetId),
         (prev) => {
           if (!prev) return [created];
           if (prev.some((t) => t.id === created.id)) return prev;
@@ -881,7 +864,7 @@ export async function executeTaskCreate(
       );
       queryClient.setQueriesData<readonly TaskResource[]>(
         {
-          queryKey: ['tasks', 'linked', kind, 'multi'],
+          queryKey: TASKS_QUERY_KEYS.linkedMultiRoot(kind),
           predicate: (query) =>
             doesMultiLinkedQueryContainTarget(query.queryKey, kind, targetId),
         },

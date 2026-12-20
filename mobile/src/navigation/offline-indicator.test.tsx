@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Text } from 'react-native';
@@ -20,17 +21,23 @@ import {
   createPendingChangesEngine,
   createPendingChangesRegistry,
   enqueueCalendarEventPatch,
+  enqueueTaskDescriptionUpdate,
   enqueueTaskScalarPatch,
   registerCalendarReplayRules,
   registerTaskReplayRules,
   type QueueAuthSession,
 } from '../queue';
+import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import { openDurableDatabase } from '../storage/durable-db';
 import { createDurableWave2StagingStore } from '../storage/durable-wave2-staging';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import type { SyncClock, SyncTimerHandle } from '../sync/types';
 import { ThemeProvider } from '../theme';
 import { AppShell } from './AppShell';
+import {
+  closeAllOverlayDetails,
+  getOverlayDetailStack,
+} from './link-router';
 import {
   OfflineIndicator,
   createOfflineIndicatorRenderer,
@@ -501,6 +508,154 @@ describe('OfflineIndicator', () => {
       expect(screen.getByTestId('sync-issues-banner')).toBeTruthy();
       expect(screen.queryByText('Send updated invitations?')).toBeNull();
     } finally {
+      await engine.stop();
+      await durableStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('M2: wires SyncIssuesSheet Open compare jump via openInAppLink and invalidates task queries on Reload latest', async () => {
+    closeAllOverlayDetails();
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-offline-m2-'));
+    const { clock } = createManualClock();
+    const durableStore = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver: createNodeSqliteDriver(),
+      now: () => clock.nowIso(),
+    });
+    const stagingStore = createDurableWave2StagingStore({
+      durableStore,
+      now: () => clock.nowIso(),
+    });
+    const registry = createPendingChangesRegistry();
+    registerTaskReplayRules(registry, { durableStore, stagingStore });
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: 'https://outpost.example.test',
+      durableStore,
+      registry,
+      authSession: createQueueAuthSession(),
+      clock,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'PATCH' && url.includes('/api/v1/tasks/tsk_412')) {
+          return new Response(
+            JSON.stringify({
+              type: 'about:blank',
+              title: 'Precondition Failed',
+              status: 412,
+              code: 'precondition_failed',
+            }),
+            { status: 412, headers: { 'Content-Type': 'application/problem+json' } },
+          );
+        }
+        if (method === 'GET' && url.includes('/api/v1/tasks/tsk_412')) {
+          return new Response(
+            JSON.stringify({
+              id: 'tsk_412',
+              ref: 'T-412',
+              title: 'Draft launch memo',
+              description: 'Latest server prose',
+              etag: '"etag-server-2"',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                ETag: '"etag-server-2"',
+              },
+            },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch,
+    });
+    await engine.start();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+
+    try {
+      let conflictRecordId = '';
+      await act(async () => {
+        const rec = await enqueueTaskDescriptionUpdate(engine, stagingStore, {
+          serverTaskId: 'tsk_412',
+          ifMatch: '"etag-stale-1"',
+          description: 'Unsaved local prose',
+          baseDescription: 'Original prose',
+          timezone: 'UTC',
+          displayLabel: 'Update description for "Draft launch memo"',
+        });
+        conflictRecordId = rec.id;
+        await engine.flush();
+      });
+
+      const mobileRuntime = makeMobileRuntime({
+        queueEngine: engine,
+        wave2StagingStore: stagingStore,
+      });
+
+      await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider>
+              <MobileRuntimeProvider value={mobileRuntime}>
+                <OfflineIndicator
+                  reachability={{
+                    status: 'online',
+                    lastReachableAt: '2026-12-20T09:00:00Z',
+                    reason: null,
+                  }}
+                  queueEngine={engine}
+                  stagingStore={stagingStore}
+                />
+              </MobileRuntimeProvider>
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      // Open SyncIssuesSheet from the production banner
+      await fireEvent.press(screen.getByTestId('sync-issues-banner'));
+
+      // "Open compare" renders in the production OfflineIndicator wrapper and opens the Task overlay
+      const compareBtn = await screen.findByTestId(`sync-issue-compare-${conflictRecordId}`);
+      await fireEvent.press(compareBtn);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`sync-issue-compare-${conflictRecordId}`)).toBeNull();
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'task',
+          id: 'tsk_412',
+        });
+      });
+
+      // Re-open SyncIssuesSheet and tap "Reload latest" -> invalidates task detail + tasks root queries
+      closeAllOverlayDetails();
+      await fireEvent.press(screen.getByTestId('sync-issues-banner'));
+      const reloadBtn = await screen.findByTestId(`sync-issue-reload-latest-${conflictRecordId}`);
+      await fireEvent.press(reloadBtn);
+
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: TASKS_QUERY_KEYS.detail('tsk_412'),
+        });
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: TASKS_QUERY_KEYS.root,
+        });
+      });
+    } finally {
+      invalidateSpy.mockRestore();
+      closeAllOverlayDetails();
+      queryClient.clear();
       await engine.stop();
       await durableStore.close();
       await rm(tempDir, { recursive: true, force: true });

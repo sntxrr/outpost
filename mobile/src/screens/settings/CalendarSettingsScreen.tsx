@@ -24,6 +24,7 @@ import {
   formatWallDate,
   getDeviceTimeZone,
   normalizeTimeZone,
+  safeSwatchColor,
   TimeZonePicker,
   type CalendarDateFormat,
   type CalendarResource,
@@ -32,6 +33,7 @@ import {
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, type AuthSessionProvider } from '@/core';
 import {
+  MODAL_SUPPORTED_ORIENTATIONS,
   shadowTokenToStyle,
   SurfaceCard,
   SurfaceRow,
@@ -64,16 +66,10 @@ export interface CalendarSettingsScreenProps {
 }
 
 const SAMPLE_CIVIL_DATE = '2026-12-09';
-const DEFAULT_SWATCH_COLOR = '#3b82f6';
 
 type DefaultCalendarPickerOption =
   | { readonly kind: 'automatic'; readonly id: '' }
   | { readonly kind: 'calendar'; readonly id: string; readonly calendar: CalendarResource };
-
-function safeSwatchColor(color?: string | null): string {
-  const trimmed = color?.trim() ?? '';
-  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : DEFAULT_SWATCH_COLOR;
-}
 
 function useOptionalQueryClient() {
   try {
@@ -1083,6 +1079,7 @@ export function CalendarSettingsScreen({
         visible={defaultCalendarModalOpen}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setDefaultCalendarModalOpen(false)}
       >
         <View style={styles.modalBackdrop}>

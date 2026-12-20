@@ -14,6 +14,12 @@ import type {
   PendingReplayContext,
   PendingReplayOutcome,
 } from './types';
+import {
+  LOCAL_TASK_ID_PREFIX,
+  isLocalTaskId,
+  normalizeCanonicalTagKey,
+  waitingOnKey,
+} from './waiting-on-key';
 
 const MAX_CONFLICT_RETRIES = 2;
 const TASK_IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -347,10 +353,6 @@ function appendTimezoneQuery(basePath: string, timezone?: string): string {
   return `${basePath}?${params.toString()}`;
 }
 
-function normalizeTagKey(raw: string): string {
-  return raw.trim().replace(/^#+/, '').trim().toLowerCase();
-}
-
 function normalizeLinkInput(raw: unknown): TaskLinkInputPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
@@ -388,7 +390,7 @@ function normalizeWaitingOnInput(raw: unknown): TaskWaitingOnInputPayload | null
     return { kind, target_id: rawTarget };
   }
   if (kind === 'tag') {
-    const normTag = normalizeTagKey(rawTarget || rawLabel);
+    const normTag = normalizeCanonicalTagKey(rawTarget || rawLabel);
     if (!normTag) {
       return null;
     }
@@ -402,16 +404,6 @@ function normalizeWaitingOnInput(raw: unknown): TaskWaitingOnInputPayload | null
     return { kind: 'text', target_id: text, label: text };
   }
   return null;
-}
-
-function waitingOnKey(item: TaskWaitingOnInputPayload): string {
-  if (item.kind === 'tag') {
-    return `tag:${normalizeTagKey(item.target_id ?? item.label ?? '')}`;
-  }
-  if (item.kind === 'text') {
-    return `text:${(item.label?.trim() || item.target_id?.trim() || '')}`;
-  }
-  return `${item.kind}:${(item.target_id ?? '').trim()}`;
 }
 
 function linkKey(item: TaskLinkInputPayload): string {
@@ -475,7 +467,7 @@ function applyTagListOps(
 ): string[] {
   const removeSet = new Set<string>();
   for (const tag of ops.remove ?? []) {
-    const norm = normalizeTagKey(tag);
+    const norm = normalizeCanonicalTagKey(tag);
     if (norm) {
       removeSet.add(norm);
     }
@@ -483,7 +475,7 @@ function applyTagListOps(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const tag of current) {
-    const norm = normalizeTagKey(tag);
+    const norm = normalizeCanonicalTagKey(tag);
     if (!norm || removeSet.has(norm) || seen.has(norm)) {
       continue;
     }
@@ -491,7 +483,7 @@ function applyTagListOps(
     out.push(norm);
   }
   for (const tag of ops.add ?? []) {
-    const norm = normalizeTagKey(tag);
+    const norm = normalizeCanonicalTagKey(tag);
     if (!norm || seen.has(norm)) {
       continue;
     }
@@ -656,7 +648,7 @@ function extractTaskSnapshot(
   const tags = Array.isArray(obj.tags)
     ? obj.tags
         .filter((t): t is string => typeof t === 'string')
-        .map(normalizeTagKey)
+        .map(normalizeCanonicalTagKey)
         .filter(Boolean)
     : [];
   const links = Array.isArray(obj.links)
@@ -920,7 +912,7 @@ export function registerTaskReplayRules(
       if (!link) {
         const looksLocalPlaceholder =
           options.requireStaged === true ||
-          (entityType === 'task' && trimmed.startsWith('local_tsk_')) ||
+          (entityType === 'task' && isLocalTaskId(trimmed)) ||
           (entityType === 'calendar_event' && trimmed.startsWith('local_evt_'));
         if (looksLocalPlaceholder) {
           return {
@@ -2743,7 +2735,7 @@ export async function enqueueTaskCreate(
   if (!title) {
     throw new Error('enqueueTaskCreate requires a non-empty task.title.');
   }
-  const localTaskId = input.localTaskId?.trim() || `local_tsk_${newIdempotencyKey()}`;
+  const localTaskId = input.localTaskId?.trim() || `${LOCAL_TASK_ID_PREFIX}${newIdempotencyKey()}`;
   const idempotencyKey = input.idempotencyKey?.trim() || newIdempotencyKey();
   const itemKey = `task:${localTaskId}`;
 

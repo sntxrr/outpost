@@ -32,6 +32,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
 import { useResponsiveLayout } from '../layout';
+import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
+import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import type { CacheStore } from '../storage';
 import { shadowTokenToStyle } from '../surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
@@ -570,10 +572,9 @@ function LazyCalendarEventOverlayHost({
 
   const cachedCalendars = useMemo(
     () =>
-      queryClient?.getQueryData<readonly components['schemas']['CalendarResource'][]>([
-        'calendar',
-        'calendars',
-      ]) ?? [],
+      queryClient?.getQueryData<readonly components['schemas']['CalendarResource'][]>(
+        CALENDAR_QUERY_KEYS.calendars,
+      ) ?? [],
     [queryClient],
   );
 
@@ -737,11 +738,9 @@ function LazyTaskOverlayHost({
 
   const cachedStages = useMemo(
     () =>
-      queryClient?.getQueryData<readonly components['schemas']['ColumnResource'][]>([
-        'tasks',
-        'stages',
-        timezone,
-      ]) ?? [],
+      queryClient?.getQueryData<readonly components['schemas']['ColumnResource'][]>(
+        TASKS_QUERY_KEYS.stages(timezone),
+      ) ?? [],
     [queryClient, timezone],
   );
 
@@ -780,9 +779,9 @@ function LazyTaskOverlayHost({
   // when deleting a navigated subtask), so onTaskDeleted only cleans cache — never double-pops!
   const handleTaskDeleted = useCallback(
     (deleted: OverlayTaskResource) => {
-      queryClient?.removeQueries({ queryKey: ['tasks', 'detail', deleted.id] });
+      queryClient?.removeQueries({ queryKey: TASKS_QUERY_KEYS.detail(deleted.id) });
       if (deleted.ref) {
-        queryClient?.removeQueries({ queryKey: ['tasks', 'detail', deleted.ref] });
+        queryClient?.removeQueries({ queryKey: TASKS_QUERY_KEYS.detail(deleted.ref) });
       }
     },
     [queryClient],
