@@ -7,9 +7,10 @@ import {
   Paperclip,
   X,
 } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -37,12 +38,14 @@ function PickerSheetFrame({
   visible,
   title,
   onClose,
+  onDismiss,
   testID,
   children,
 }: {
   readonly visible: boolean;
   readonly title: string;
   readonly onClose: () => void;
+  readonly onDismiss?: () => void;
   readonly testID: string;
   readonly children: React.ReactNode;
 }) {
@@ -51,7 +54,13 @@ function PickerSheetFrame({
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
+      onDismiss={onDismiss}
+    >
       <View testID={testID} style={styles.backdropWrap}>
         <Pressable
           accessibilityRole="button"
@@ -613,22 +622,52 @@ export function AttachmentSourceModal({
 }: AttachmentSourceModalProps) {
   const { theme } = useTheme();
   const { colors, typography } = theme;
+  const pendingActionRef = useRef<(() => void) | null>(null);
+  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPendingAction = () => {
+    if (fallbackTimerRef.current !== null) {
+      clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+    const action = pendingActionRef.current;
+    pendingActionRef.current = null;
+    action?.();
+  };
+
+  // On iOS, presenting PHPickerViewController or UIDocumentPickerViewController in the
+  // same tick that a React Native <Modal> begins dismissing gets silently ignored by UIKit
+  // on the first attempt. Defer until the modal finishes dismissing on native iOS.
+  const runAfterModalCloses = (action: () => void) => {
+    onClose();
+    const isNativeIos =
+      Platform.OS === 'ios' && typeof process?.env?.JEST_WORKER_ID === 'undefined';
+    if (!isNativeIos) {
+      action();
+      return;
+    }
+    pendingActionRef.current = action;
+    if (fallbackTimerRef.current !== null) {
+      clearTimeout(fallbackTimerRef.current);
+    }
+    fallbackTimerRef.current = setTimeout(() => {
+      flushPendingAction();
+    }, 340);
+  };
 
   return (
     <PickerSheetFrame
       visible={visible}
       title="Attach or insert photo"
       onClose={onClose}
+      onDismiss={flushPendingAction}
       testID="composer-attach-picker"
     >
       {!plainText ? (
         <>
           <Pressable
             testID="composer-attach-camera-inline"
-            onPress={() => {
-              onClose();
-              onPickCameraInline();
-            }}
+            onPress={() => runAfterModalCloses(onPickCameraInline)}
             accessibilityRole="button"
             style={({ pressed }) => [
               styles.optionRow,
@@ -651,10 +690,7 @@ export function AttachmentSourceModal({
 
           <Pressable
             testID="composer-attach-library-inline"
-            onPress={() => {
-              onClose();
-              onPickLibraryInline();
-            }}
+            onPress={() => runAfterModalCloses(onPickLibraryInline)}
             accessibilityRole="button"
             style={({ pressed }) => [
               styles.optionRow,
@@ -679,10 +715,7 @@ export function AttachmentSourceModal({
 
       <Pressable
         testID="composer-attach-photo-file"
-        onPress={() => {
-          onClose();
-          onPickLibraryAttachment();
-        }}
+        onPress={() => runAfterModalCloses(onPickLibraryAttachment)}
         accessibilityRole="button"
         style={({ pressed }) => [
           styles.optionRow,
@@ -702,10 +735,7 @@ export function AttachmentSourceModal({
 
       <Pressable
         testID="composer-attach-document"
-        onPress={() => {
-          onClose();
-          onPickDocument();
-        }}
+        onPress={() => runAfterModalCloses(onPickDocument)}
         accessibilityRole="button"
         style={({ pressed }) => [
           styles.optionRow,

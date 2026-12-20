@@ -60,7 +60,7 @@ export function BottomTabBar({
         {
           backgroundColor: colors.bgRail,
           borderTopColor: colors.borderHairline,
-          paddingBottom: Math.max(insets.bottom, spacing.xs),
+          paddingBottom: insets.bottom > 0 ? Math.max(insets.bottom - 14, 12) : 4,
           paddingHorizontal: isNarrowPhone ? 2 : spacing.xs,
         },
       ]}
@@ -142,18 +142,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'stretch',
     borderTopWidth: 1,
-    paddingTop: 4,
+    paddingTop: 2,
     gap: 2,
   },
   tabItem: {
     flex: 1,
     minWidth: 0,
-    minHeight: 48,
+    minHeight: 44,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 1,
-    paddingVertical: 4,
-    gap: 3,
+    paddingVertical: 2,
+    gap: 2,
     position: 'relative',
   },
   activeTopIndicator: {

@@ -114,6 +114,13 @@ export {
 } from './wall-clock';
 
 export {
+  CalendarDatePickerModal,
+  CalendarTimePickerModal,
+  type CalendarDatePickerModalProps,
+  type CalendarTimePickerModalProps,
+} from './DateTimePickerModal';
+
+export {
   WritableCalendarPicker,
   type WritableCalendarPickerProps,
 } from './WritableCalendarPicker';

@@ -121,7 +121,10 @@ export function RecipientField({
       style={[styles.container, { borderBottomColor: colors.borderHairline }]}
     >
       <View style={styles.row}>
-        <Text style={[typography.secondary, styles.label, { color: colors.textMuted }]}>
+        <Text
+          numberOfLines={1}
+          style={[typography.secondary, styles.label, { color: colors.textMuted }]}
+        >
           {label}
         </Text>
         <View style={styles.chipsWrap}>
@@ -261,7 +264,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   label: {
-    width: 44,
+    minWidth: 64,
     flexShrink: 0,
   },
   chipsWrap: {

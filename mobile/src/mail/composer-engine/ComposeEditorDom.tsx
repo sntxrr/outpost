@@ -118,6 +118,13 @@ html, body {
   font-weight: 600;
 }
 
+.compose-editor-content h4 {
+  margin: 0;
+  font-size: 0.96875rem;
+  line-height: 1.45;
+  font-weight: 600;
+}
+
 .compose-editor-content ul,
 .compose-editor-content ol {
   margin: 0;
@@ -208,7 +215,7 @@ html, body {
   display: block;
   max-width: 100%;
   height: auto;
-  border-radius: 6px;
+  border-radius: 0;
   margin: 0.5em 0;
   cursor: pointer;
 }
@@ -236,10 +243,11 @@ function ensureComposerStylesheet(doc: Document): void {
 }
 
 function readToolbarState(editor: Editor): ComposerToolbarState {
-  let headingLevel: 0 | 1 | 2 | 3 = 0;
+  let headingLevel: 0 | 1 | 2 | 3 | 4 = 0;
   if (editor.isActive('heading', { level: 1 })) headingLevel = 1;
   else if (editor.isActive('heading', { level: 2 })) headingLevel = 2;
   else if (editor.isActive('heading', { level: 3 })) headingLevel = 3;
+  else if (editor.isActive('heading', { level: 4 })) headingLevel = 4;
 
   return {
     bold: editor.isActive('bold'),
@@ -551,6 +559,9 @@ const ComposeEditorDom = forwardRef<ComposeEditorDomRef, ComposeEditorDomProps>(
             case 'strike':
               chain.toggleStrike().run();
               break;
+            case 'paragraph':
+              chain.setParagraph().run();
+              break;
             case 'heading1':
               chain.toggleHeading({ level: 1 }).run();
               break;
@@ -559,6 +570,9 @@ const ComposeEditorDom = forwardRef<ComposeEditorDomRef, ComposeEditorDomProps>(
               break;
             case 'heading3':
               chain.toggleHeading({ level: 3 }).run();
+              break;
+            case 'heading4':
+              chain.toggleHeading({ level: 4 }).run();
               break;
             case 'headingToggle':
               chain.toggleHeading({ level: 2 }).run();
@@ -622,17 +636,30 @@ const ComposeEditorDom = forwardRef<ComposeEditorDomRef, ComposeEditorDomProps>(
               naturalHeight: payload.naturalHeight,
             };
           }
-          current
-            .chain()
-            .focus()
-            .insertInlineImage({
-              src: payload.src,
-              alt: payload.alt,
-              width: sanitizeInlineImageWidth(payload.width),
-            })
-            .run();
+          const sanitizedWidth = sanitizeInlineImageWidth(payload.width);
+          // Insert without making native focus a precondition so returning from
+          // iOS PHPickerViewController on the very first attempt never drops the image.
+          const inserted = current.commands.insertInlineImage({
+            src: payload.src,
+            alt: payload.alt,
+            width: sanitizedWidth,
+          });
+          if (!inserted) {
+            current.commands.insertContentAt(current.state.doc.content.size, {
+              type: 'inlineImage',
+              attrs: {
+                src: payload.src,
+                alt: payload.alt ?? '',
+                width: sanitizedWidth,
+              },
+            });
+          }
           current.view.dispatch(closeHistory(current.state.tr));
           refreshRenderedImagePreviews(current, previewMapRef.current);
+          current.commands.focus();
+          const rev = syncRef.current.recordLocalEdit();
+          changeFlusherRef.current.cancel();
+          onHtmlChangeRef.current(current.isEmpty ? '' : current.getHTML(), rev);
           emitEditorUiState(current, true);
         },
 

@@ -147,7 +147,9 @@ test('opens on All Inboxes with two accounts, marks each row with its account, a
 
   // Single-account folder views never show the account tag or unread dot.
   const accountsNav = sidebar.getByRole('navigation', { name: 'Mail Accounts' });
-  await accountsNav.locator('.mail-account-group').filter({ hasText: 'Work' }).getByRole('button', { name: /^Inbox/ }).click();
+  const workGroup = accountsNav.locator('.mail-account-group').filter({ hasText: 'Work' });
+  await workGroup.locator('> .mail-account-toggle').click();
+  await workGroup.getByRole('button', { name: /^Inbox/ }).click();
   const singleWorkRow = listPane.getByRole('button', { name: /Quarterly numbers/ });
   await expect(singleWorkRow).toBeVisible();
   await expect(listPane.locator('.mail-account-tag')).toHaveCount(0);

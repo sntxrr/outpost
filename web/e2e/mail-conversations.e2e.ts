@@ -572,6 +572,7 @@ test('styles sent messages distinctly in multi-message threads and outside Sent 
   await expect(standaloneInAllMail.getByTestId('mail-sent-pill')).toHaveText('Sent');
 
   // Spam folder: spoofed-From message exclusively in Spam renders plainly (never as Sent).
+  await accountNav.locator('.mail-account-toggle[aria-expanded="false"]').click();
   await accountNav.getByRole('button', { name: /^Spam\b/u }).click();
   await listPane.getByRole('button', { name: /Spoofed urgent transfer/ }).click();
   await expect(readingPane.getByRole('heading', { name: 'Spoofed urgent transfer', exact: true })).toBeVisible();

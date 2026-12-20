@@ -24,6 +24,7 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { CapabilitySource } from '@/auth/capabilities';
 import {
@@ -146,6 +147,7 @@ export interface EmailThreadViewProps {
       readonly destinationFolderId?: string;
       readonly wakeAt?: string;
       readonly messageIds?: readonly string[];
+      readonly suppressToast?: boolean;
     },
   ) => Promise<void> | void;
   readonly onApplyViewOverride?: (
@@ -206,6 +208,7 @@ export function EmailThreadView({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
+  const insets = useSafeAreaInsets();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
   const queryClient = useQueryClient();
@@ -600,7 +603,11 @@ export function EmailThreadView({
   const runTriage = useCallback(
     async (
       actionKind: MailTriageActionKind,
-      extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string },
+      extra?: {
+        readonly destinationFolderId?: string;
+        readonly wakeAt?: string;
+        readonly suppressToast?: boolean;
+      },
     ) => {
       if (actionKind === 'mark_unread') {
         manualUnreadScopeRef.current = selectionScopeKey;
@@ -663,7 +670,7 @@ export function EmailThreadView({
       autoMarkedScopeRef.current = selectionScopeKey;
       void Promise.resolve().then(() => {
         if (!cancelled && manualUnreadScopeRef.current !== selectionScopeKey) {
-          void runTriage('mark_read');
+          void runTriage('mark_read', { suppressToast: true });
         }
       });
       return () => {
@@ -677,7 +684,7 @@ export function EmailThreadView({
         return;
       }
       autoMarkedScopeRef.current = selectionScopeKey;
-      void runTriage('mark_read');
+      void runTriage('mark_read', { suppressToast: true });
     }, SHORT_PAUSE_READ_DELAY_MS);
 
     return () => {
@@ -802,6 +809,7 @@ export function EmailThreadView({
   );
 
   // Build Phone 5-slot thumb bar (Archive/contextual · Trash/Delete forever · Snooze · Reply · More)
+  // Styled to match BottomTabBar's calm neutral palette with full safe-area bottom & corner clearance.
   const phoneThumbBar = useMemo(() => {
     const deleteDisabled = primaryTrashAction.onlineOnly && isOffline;
     return (
@@ -810,8 +818,10 @@ export function EmailThreadView({
         style={[
           styles.phoneBar,
           {
-            backgroundColor: colors.bgChrome,
+            backgroundColor: colors.bgRail,
             borderTopColor: colors.borderHairline,
+            paddingBottom: insets.bottom > 0 ? Math.max(insets.bottom - 6, 16) : 8,
+            paddingHorizontal: 14,
           },
         ]}
       >
@@ -822,15 +832,18 @@ export function EmailThreadView({
           accessibilityLabel={primaryArchiveAction.label}
           style={({ pressed }) => [
             styles.phoneSlot,
-            pressed && { backgroundColor: colors.bgHover },
+            {
+              borderRadius: radii.sm,
+              backgroundColor: pressed ? colors.bgHover : 'transparent',
+            },
           ]}
         >
           {primaryArchiveAction.kind === 'not_spam' ? (
-            <ShieldCheck size={18} color={colors.textPrimary} strokeWidth={1.85} />
+            <ShieldCheck size={19} color={colors.textSecondary} strokeWidth={1.8} />
           ) : primaryArchiveAction.kind === 'move_to_inbox' ? (
-            <ArchiveRestore size={18} color={colors.textPrimary} strokeWidth={1.85} />
+            <ArchiveRestore size={19} color={colors.textSecondary} strokeWidth={1.8} />
           ) : (
-            <Archive size={18} color={colors.textPrimary} strokeWidth={1.85} />
+            <Archive size={19} color={colors.textSecondary} strokeWidth={1.8} />
           )}
           <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
             {primaryArchiveAction.label}
@@ -846,12 +859,15 @@ export function EmailThreadView({
           accessibilityLabel={primaryTrashAction.label}
           style={({ pressed }) => [
             styles.phoneSlot,
-            { opacity: deleteDisabled ? 0.4 : 1 },
-            pressed && !deleteDisabled && { backgroundColor: colors.bgHover },
+            {
+              borderRadius: radii.sm,
+              opacity: deleteDisabled ? 0.4 : 1,
+              backgroundColor: pressed && !deleteDisabled ? colors.bgHover : 'transparent',
+            },
           ]}
         >
-          <Trash2 size={18} color={colors.statusErr} strokeWidth={1.85} />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.statusErr }]}>
+          <Trash2 size={19} color={colors.textSecondary} strokeWidth={1.8} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
             {primaryTrashAction.kind === 'delete' ? 'Delete' : 'Trash'}
           </Text>
         </Pressable>
@@ -863,10 +879,13 @@ export function EmailThreadView({
           accessibilityLabel="Snooze"
           style={({ pressed }) => [
             styles.phoneSlot,
-            pressed && { backgroundColor: colors.bgHover },
+            {
+              borderRadius: radii.sm,
+              backgroundColor: pressed ? colors.bgHover : 'transparent',
+            },
           ]}
         >
-          <Clock size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          <Clock size={19} color={colors.textSecondary} strokeWidth={1.8} />
           <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
             Snooze
           </Text>
@@ -879,11 +898,14 @@ export function EmailThreadView({
           accessibilityLabel="Reply"
           style={({ pressed }) => [
             styles.phoneSlot,
-            pressed && { backgroundColor: colors.bgHover },
+            {
+              borderRadius: radii.sm,
+              backgroundColor: pressed ? colors.bgHover : 'transparent',
+            },
           ]}
         >
-          <Reply size={18} color={colors.accentText} strokeWidth={1.9} />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.accentText }]}>
+          <Reply size={19} color={colors.textSecondary} strokeWidth={1.8} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
             Reply
           </Text>
         </Pressable>
@@ -895,10 +917,13 @@ export function EmailThreadView({
           accessibilityLabel="More actions"
           style={({ pressed }) => [
             styles.phoneSlot,
-            pressed && { backgroundColor: colors.bgHover },
+            {
+              borderRadius: radii.sm,
+              backgroundColor: pressed ? colors.bgHover : 'transparent',
+            },
           ]}
         >
-          <Ellipsis size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          <Ellipsis size={19} color={colors.textSecondary} strokeWidth={1.8} />
           <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
             More
           </Text>
@@ -906,20 +931,19 @@ export function EmailThreadView({
       </View>
     );
   }, [
-    colors.accentText,
-    colors.bgChrome,
     colors.bgHover,
+    colors.bgRail,
     colors.borderHairline,
-    colors.statusErr,
-    colors.textPrimary,
     colors.textSecondary,
     handleCompose,
+    insets.bottom,
     isOffline,
     primaryArchiveAction.kind,
     primaryArchiveAction.label,
     primaryTrashAction.kind,
     primaryTrashAction.label,
     primaryTrashAction.onlineOnly,
+    radii.sm,
     runTriage,
     typography.caption,
   ]);
@@ -1810,20 +1834,21 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   phoneBar: {
-    minHeight: 56,
     borderTopWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingHorizontal: 4,
+    paddingTop: 6,
+    gap: 2,
   },
   phoneSlot: {
     flex: 1,
-    minHeight: designChromeMetrics.touchTargetMin,
+    minHeight: 50,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 2,
+    gap: 3,
     paddingVertical: 4,
+    paddingHorizontal: 2,
   },
   modalRoot: {
     flex: 1,

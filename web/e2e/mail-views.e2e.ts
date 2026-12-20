@@ -567,7 +567,10 @@ test('Manual add/remove overrides work via right-click, bulk bar, reading-pane o
   await expect(listPane.locator('.mail-message-row', { hasText: 'Hand-picked dispatch' })).toBeVisible();
 
   // 4) Return to Inbox -> `l` shortcut opens Mail Views picker, filters, adds to Invites, then removes on second `l`.
-  await sidebar.getByRole('navigation', { name: 'Mail Accounts' }).getByRole('button', { name: /^Inbox\b/ }).click();
+  const accountsNav4 = sidebar.getByRole('navigation', { name: 'Mail Accounts' });
+  const collapsed4 = accountsNav4.locator('.mail-account-toggle[aria-expanded="false"]').first();
+  if ((await collapsed4.count()) > 0) await collapsed4.click();
+  await accountsNav4.getByRole('button', { name: /^Inbox\b/ }).click();
   const dinnerRow = listPane.locator('.mail-message-row', { hasText: 'Dinner at 7pm' });
   await dinnerRow.click();
   await expect(readingPane.getByRole('heading', { name: 'Dinner at 7pm' })).toBeVisible();
@@ -888,7 +891,10 @@ test('VIP Mail View: Manage VIPs autocomplete, live Contact expansion/trash/rest
   await expect(viewsSection.getByTestId('mail-view-badge-count-vip')).toHaveText('2');
 
   // 4) Switch to Inbox -> subtle VIP indicator appears ONLY beside VIP senders (zero view pills).
-  await sidebar.getByRole('navigation', { name: 'Mail Accounts' }).getByRole('button', { name: /^Inbox\b/ }).click();
+  const accountsNavVip = sidebar.getByRole('navigation', { name: 'Mail Accounts' });
+  const collapsedVip = accountsNavVip.locator('.mail-account-toggle[aria-expanded="false"]').first();
+  if ((await collapsedVip.count()) > 0) await collapsedVip.click();
+  await accountsNavVip.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(listPane.locator('[data-mail-view-pill]')).toHaveCount(0);
   const inboxBoardRow = listPane.locator('.mail-message-row', { hasText: 'Board deck review' });
   const inboxSamRow = listPane.locator('.mail-message-row', { hasText: 'Draft chapter notes' });
@@ -1091,7 +1097,10 @@ test('Purchases Mail View: two-track classifier, Notifications suppression, ship
   await expect(listPane.locator('.mail-message-row', { hasText: 'Your package is out for delivery' })).toHaveCount(0);
 
   // Exact-sender learning + Undo: in Inbox, open Craft Shop statement #1, press `l` -> add to Purchases.
-  await sidebar.getByRole('navigation', { name: 'Mail Accounts' }).getByRole('button', { name: /^Inbox\b/ }).click();
+  const accountsNavPurchases = sidebar.getByRole('navigation', { name: 'Mail Accounts' });
+  const collapsedPurchases = accountsNavPurchases.locator('.mail-account-toggle[aria-expanded="false"]').first();
+  if ((await collapsedPurchases.count()) > 0) await collapsedPurchases.click();
+  await accountsNavPurchases.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(listPane.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   await listPane.locator('.mail-message-row', { hasText: 'Craft Shop statement #1' }).click();
   await page.keyboard.press('l');

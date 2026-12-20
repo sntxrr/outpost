@@ -758,8 +758,11 @@ test('drags mail onto Starred, Spam, Trash, and folders across accounts with mix
   const workSpam = side.accountFolder('Work', 'Spam');
   const workTrash = side.accountFolder('Work', 'Trash');
 
-  // With two accounts connected, Mail opens in All Inboxes showing all 7 messages.
+  // With two accounts connected, Mail opens in All Inboxes showing all 7 messages;
+  // expand both accounts so their folders are drop targets.
   await expect(rows).toHaveCount(7);
+  await side.nav.locator('.mail-account-group', { hasText: 'Personal' }).locator('> .mail-account-toggle').click();
+  await side.nav.locator('.mail-account-group', { hasText: 'Work' }).locator('> .mail-account-toggle').click();
   await expect(personalProjects).toBeVisible();
   await expect(personalSpam).toBeVisible();
   await expect(workSpam).toBeVisible();

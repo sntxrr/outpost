@@ -944,6 +944,7 @@ test('pins and unpins via toolbar, bulk bar and right-click menu, sorts pinned f
 
   // 4. Account Inbox sorts its pinned message first.
   const personalGroup = accountNav.locator('.mail-account-group').filter({ hasText: 'Personal' });
+  await personalGroup.locator('> .mail-account-toggle').click();
   await personalGroup.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect.poll(rowSubjects).toEqual(['Cedar invoice', 'Alder report', 'Beech notes']);
 
@@ -1229,6 +1230,8 @@ test('groups Inbox by collapsible Pinned and date headers, keeps collapsed rows 
   await expect(listPane.getByTestId('mail-group-toggle-today')).toHaveAttribute('aria-expanded', 'true');
   await expect(row('Today alpha')).toBeVisible();
   await expect(row('Today beta')).toBeVisible();
+  const collapsedToggle = accountNav.locator('.mail-account-toggle[aria-expanded="false"]').first();
+  if ((await collapsedToggle.count()) > 0) await collapsedToggle.click();
   await accountNav.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(listPane.getByTestId('mail-group-toggle-today')).toHaveAttribute('aria-expanded', 'true');
   await expect(row('Today alpha')).toBeVisible();
@@ -1807,6 +1810,8 @@ test('moves mail to Inbox from Trash, Archive, custom folders, and All Mail/Sear
   await menu().getByRole('menuitem', { name: 'Move to Inbox', exact: true }).click();
 
   // 7. Inbox now holds all moved messages, with Archived brief still unread and starred.
+  const collapsedAcct = accountNav.locator('.mail-account-toggle[aria-expanded="false"]').first();
+  if ((await collapsedAcct.count()) > 0) await collapsedAcct.click();
   await accountNav.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(row('Stay in inbox')).toBeVisible();
   await expect(row('Trashed memo')).toHaveAttribute('data-unread', 'true');

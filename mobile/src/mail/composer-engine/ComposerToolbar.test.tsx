@@ -67,42 +67,72 @@ async function renderToolbar(overrides: Partial<ComposerToolbarProps> = {}) {
 }
 
 describe('ComposerToolbar (<KeyboardStickyView> formatting & image resize bar)', () => {
-  it('dispatches formatting, indent/outdent, undo/redo, photo, attach, signature, and link actions', async () => {
+  it('dispatches main bar formatting, H1-H4 picker, overflow tools, photo, attach, signature, and link actions without undo/redo', async () => {
     const callbacks = await renderToolbar();
 
+    // Undo and Redo are intentionally omitted from the toolbar.
+    expect(screen.queryByTestId('composer-tool-undo')).toBeNull();
+    expect(screen.queryByTestId('composer-tool-redo')).toBeNull();
+
+    // Main bar controls (Bold, Italic, Bullet list, Photo, Signature directly on main bar)
     await fireEvent.press(screen.getByTestId('composer-tool-bold'));
     await fireEvent.press(screen.getByTestId('composer-tool-italic'));
-    await fireEvent.press(screen.getByTestId('composer-tool-underline'));
-    await fireEvent.press(screen.getByTestId('composer-tool-strike'));
-    await fireEvent.press(screen.getByTestId('composer-tool-headingToggle'));
     await fireEvent.press(screen.getByTestId('composer-tool-bulletList'));
-    await fireEvent.press(screen.getByTestId('composer-tool-orderedList'));
-    await fireEvent.press(screen.getByTestId('composer-tool-indent'));
-    await fireEvent.press(screen.getByTestId('composer-tool-outdent'));
-    await fireEvent.press(screen.getByTestId('composer-tool-blockquote'));
-    await fireEvent.press(screen.getByTestId('composer-tool-code'));
-    await fireEvent.press(screen.getByTestId('composer-tool-undo'));
-    // Redo is disabled (canRedo: false)
-    await fireEvent.press(screen.getByTestId('composer-tool-redo'));
 
-    expect(callbacks.onCommand.mock.calls.map(([cmd]) => cmd)).toEqual([
-      'bold',
-      'italic',
+    // Heading picker (H -> Normal, H1, H2, H3, H4)
+    expect(screen.queryByTestId('composer-heading-picker')).toBeNull();
+    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
+    expect(screen.getByTestId('composer-heading-picker')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('composer-tool-heading1'));
+    expect(screen.queryByTestId('composer-heading-picker')).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
+    await fireEvent.press(screen.getByTestId('composer-tool-heading2'));
+    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
+    await fireEvent.press(screen.getByTestId('composer-tool-heading3'));
+    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
+    await fireEvent.press(screen.getByTestId('composer-tool-heading4'));
+    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
+    await fireEvent.press(screen.getByTestId('composer-tool-paragraph'));
+
+    // Overflow (...) menu controls (Underline, Strike, Numbered, Indent, Outdent, Quote, Code, Attach)
+    for (const cmd of [
       'underline',
       'strike',
-      'headingToggle',
-      'bulletList',
       'orderedList',
       'indent',
       'outdent',
       'blockquote',
       'code',
-      'undo',
+    ] as const) {
+      await fireEvent.press(screen.getByTestId('composer-tool-more'));
+      expect(screen.getByTestId('composer-more-menu')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId(`composer-tool-${cmd}`));
+    }
+
+    expect(callbacks.onCommand.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'bold',
+      'italic',
+      'bulletList',
+      'heading1',
+      'heading2',
+      'heading3',
+      'heading4',
+      'paragraph',
+      'underline',
+      'strike',
+      'orderedList',
+      'indent',
+      'outdent',
+      'blockquote',
+      'code',
     ]);
 
+    // Photo & Signature are directly on the main bar; Attach is inside the overflow menu.
     await fireEvent.press(screen.getByTestId('composer-tool-photo'));
-    await fireEvent.press(screen.getByTestId('composer-tool-attach'));
     await fireEvent.press(screen.getByTestId('composer-tool-signature'));
+    await fireEvent.press(screen.getByTestId('composer-tool-more'));
+    await fireEvent.press(screen.getByTestId('composer-tool-attach'));
     await fireEvent.press(screen.getByTestId('composer-tool-dismiss-keyboard'));
 
     expect(callbacks.onInsertPhoto).toHaveBeenCalledTimes(1);
@@ -115,6 +145,22 @@ describe('ComposerToolbar (<KeyboardStickyView> formatting & image resize bar)',
     await fireEvent.changeText(screen.getByTestId('composer-link-input'), 'outpost.example/docs');
     await fireEvent.press(screen.getByTestId('composer-link-apply'));
     expect(callbacks.onSetLink).toHaveBeenCalledWith('outpost.example/docs');
+  });
+
+  it('shows quick Indent/Outdent controls on the main bar while inside a list', async () => {
+    const callbacks = await renderToolbar({
+      toolbarState: {
+        ...INITIAL_COMPOSER_TOOLBAR_STATE,
+        bulletList: true,
+        canIndent: true,
+        canOutdent: true,
+      },
+    });
+
+    await fireEvent.press(screen.getByTestId('composer-tool-quick-indent'));
+    await fireEvent.press(screen.getByTestId('composer-tool-quick-outdent'));
+
+    expect(callbacks.onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['indent', 'outdent']);
   });
 
   it('shows contextual NodeSelection inline-image resize bar and disables presets wider than naturalWidth', async () => {

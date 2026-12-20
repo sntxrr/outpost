@@ -60,7 +60,7 @@ export function MailSidebar({
   } = view;
   const searchActive = view.search.active;
   const reorderAccounts = useReorderMailAccounts(userID);
-  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>({});
+  const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
   const [dragAccountID, setDragAccountID] = useState<string | null>(null);
   const dragAccountIDRef = useRef<string | null>(null);
   const [accountDropTarget, setAccountDropTarget] = useState<{ accountID: string; placement: AccountDropPlacement } | null>(null);
@@ -170,8 +170,10 @@ export function MailSidebar({
             {accountOrderAnnouncement}
           </span>
           {accounts.map((account) => {
-            const expanded = !collapsedAccounts[account.id];
             const acctFolders = foldersByAccount.get(account.id) ?? [];
+            const activeFolderInAccount =
+              selection.kind === 'folder' && acctFolders.some((f) => f.id === selection.id);
+            const expanded = expandedAccounts[account.id] ?? activeFolderInAccount;
             const isAccountDragging = dragAccountID === account.id;
             const dropPlacement = accountDropTarget?.accountID === account.id ? accountDropTarget.placement : undefined;
             return (
@@ -258,9 +260,9 @@ export function MailSidebar({
                     });
                   }}
                   onClick={() =>
-                    setCollapsedAccounts((prev) => ({
+                    setExpandedAccounts((prev) => ({
                       ...prev,
-                      [account.id]: !prev[account.id],
+                      [account.id]: !(prev[account.id] ?? activeFolderInAccount),
                     }))
                   }
                 >

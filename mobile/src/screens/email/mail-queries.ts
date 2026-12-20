@@ -1887,3 +1887,134 @@ export function buildSnoozePresets(now: Date = new Date()): readonly SnoozePrese
     },
   ];
 }
+
+export function accountHasArchiveFolder(
+  folders: readonly MailFolderResource[],
+  accountId: string,
+): boolean {
+  const accountFolders = folders.filter((f) => f.account_id === accountId);
+  if (accountFolders.length === 0) {
+    return true;
+  }
+  return accountFolders.some((f) => f.role === 'archive' && f.selectable);
+}
+
+/**
+ * Creates a top-level "Archive" folder (or reuses an existing selectable
+ * top-level "Archive" folder) on `accountId` and assigns it the `archive`
+ * folder role via `PUT /api/v1/mail/accounts/{id}/folder-roles`, preserving
+ * all other user role overrides.
+ */
+export async function ensureArchiveFolderForAccount(
+  apiClient: OutpostApiClient,
+  accountId: string,
+  existingFolders: readonly MailFolderResource[],
+): Promise<MailFolderResource> {
+  let targetFolder = existingFolders.find(
+    (f) =>
+      f.account_id === accountId &&
+      !f.parent_id &&
+      f.selectable &&
+      f.display_name.trim().toLowerCase() === 'archive',
+  );
+
+  if (!targetFolder) {
+    const created = await apiClient.POST('/api/v1/mail/folders', {
+      body: { account_id: accountId, name: 'Archive' },
+    });
+    if (!created.response.ok || !created.data) {
+      const detail = (created.error as { detail?: string } | undefined)?.detail;
+      throw new Error(detail || `Could not create Archive folder (${created.response.status}).`);
+    }
+    targetFolder = created.data;
+  }
+
+  const rolesRes = await apiClient.GET('/api/v1/mail/accounts/{id}/folder-roles', {
+    params: { path: { id: accountId } },
+  });
+  const existingOverrides = (rolesRes.data?.items ?? [])
+    .filter((item) => item.overridden && item.role !== 'archive')
+    .map((item) => ({
+      role: item.role,
+      folder_id: item.folder_id ?? '',
+    }));
+
+  const putRes = await apiClient.PUT('/api/v1/mail/accounts/{id}/folder-roles', {
+    params: { path: { id: accountId } },
+    body: {
+      overrides: [
+        ...existingOverrides,
+        { role: 'archive' as const, folder_id: targetFolder.id },
+      ],
+    },
+  });
+  if (!putRes.response.ok) {
+    const detail = (putRes.error as { detail?: string } | undefined)?.detail;
+    throw new Error(detail || `Could not assign Archive role (${putRes.response.status}).`);
+  }
+
+  return { ...targetFolder, role: 'archive' };
+}
+
+export function formatMailActionToastLabel(
+  actionKind: MailTriageActionKind,
+  count: number,
+): string {
+  const plural = count === 1 ? '' : ` (${count})`;
+  switch (actionKind) {
+    case 'archive':
+      return `Archived${plural}`;
+    case 'trash':
+      return `Moved to Trash${plural}`;
+    case 'delete':
+      return `Deleted forever${plural}`;
+    case 'spam':
+      return `Marked as spam${plural}`;
+    case 'not_spam':
+      return `Moved to Inbox${plural}`;
+    case 'move_to_inbox':
+      return `Moved to Inbox${plural}`;
+    case 'move':
+      return `Moved${plural}`;
+    case 'snooze':
+      return `Snoozed${plural}`;
+    case 'mark_read':
+      return `Marked read${plural}`;
+    case 'mark_unread':
+      return `Marked unread${plural}`;
+    case 'star':
+      return `Starred${plural}`;
+    case 'unstar':
+      return `Removed star${plural}`;
+    case 'pin':
+      return `Pinned${plural}`;
+    case 'unpin':
+      return `Unpinned${plural}`;
+  }
+}
+
+export function undoKindForMailAction(
+  actionKind: MailTriageActionKind,
+): MailTriageActionKind | null {
+  switch (actionKind) {
+    case 'archive':
+    case 'trash':
+      return 'move_to_inbox';
+    case 'spam':
+      return 'not_spam';
+    case 'mark_read':
+      return 'mark_unread';
+    case 'mark_unread':
+      return 'mark_read';
+    case 'star':
+      return 'unstar';
+    case 'unstar':
+      return 'star';
+    case 'pin':
+      return 'unpin';
+    case 'unpin':
+      return 'pin';
+    default:
+      return null;
+  }
+}

@@ -8,17 +8,20 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { Mail } from 'lucide-react-native';
+import { Mail, RotateCcw, X } from 'lucide-react-native';
 import React, {
   useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
 import {
   Linking,
+  Modal,
+  Pressable,
   StyleSheet,
   Text,
   View,
@@ -36,6 +39,7 @@ import {
   ShellHeaderNewButton,
   openComposer,
   resolveAppDrawerMode,
+  useIsShellRouteActive,
   useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
@@ -66,22 +70,27 @@ import {
 } from './EmailThreadView';
 import { useMailPreferences } from './mail-preferences';
 import {
+  accountHasArchiveFolder,
   applyMailViewManualOverride,
   createCustomMailFolder,
   defaultMailSelection,
   deleteCustomMailFolder,
   emptyTrashOrSpamFolder,
+  ensureArchiveFolderForAccount,
   executeMailTriageAction,
   extractWaitingToSendItems,
   fetchMailListPage,
+  formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
   MAIL_QUERY_KEYS,
   renameCustomMailFolder,
   resolveFolderRole,
   selectionTitle,
   serializeMailSelection,
+  undoKindForMailAction,
   type EmailListItem,
   type MailBadgeMode,
+  type MailDraftsViewItem,
   type MailListPageResult,
   type MailListSort,
   type MailSelection,
@@ -211,11 +220,62 @@ function EmailScreenInner({
     readonly ids: ReadonlySet<string>;
   }>(() => ({ scopeKey: '', ids: new Set() }));
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<{
+    readonly message: string;
+    readonly undoAction?: MailTriageActionKind;
+    readonly undoTargets?: readonly EmailListItem[];
+  } | null>(null);
+  const actionToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [createArchivePrompt, setCreateArchivePrompt] = useState<{
+    readonly targets: readonly EmailListItem[];
+    readonly missingAccountIds: readonly string[];
+    readonly extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string };
+  } | null>(null);
+  const [createArchiveBusy, setCreateArchiveBusy] = useState(false);
+
+  const showActionToast = useCallback(
+    (toast: {
+      readonly message: string;
+      readonly undoAction?: MailTriageActionKind;
+      readonly undoTargets?: readonly EmailListItem[];
+    }) => {
+      if (actionToastTimerRef.current) {
+        clearTimeout(actionToastTimerRef.current);
+      }
+      setActionToast(toast);
+      actionToastTimerRef.current = setTimeout(() => {
+        setActionToast(null);
+        actionToastTimerRef.current = null;
+      }, 4200);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (actionToastTimerRef.current) {
+        clearTimeout(actionToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isRouteActive = useIsShellRouteActive('email');
+  const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
+  if (prevRouteActive !== isRouteActive) {
+    setPrevRouteActive(isRouteActive);
+    if (!isRouteActive && drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }
 
   const handleReselect = useCallback(() => {
     setDetailOpen(false);
     setScopedSelectedIds({ scopeKey: '', ids: new Set() });
-  }, []);
+    setPickedSelection({ kind: 'unified', id: 'all_inboxes' });
+    if (drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }, [drawerMode]);
   useShellRouteReselect('email', handleReselect);
 
   // Register unified EmailThreadView with #1085 OverlayDetailHost for in-app mail links
@@ -671,10 +731,36 @@ function EmailScreenInner({
     async (
       targets: readonly EmailListItem[],
       actionKind: MailTriageActionKind,
-      extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string },
+      extra?: {
+        readonly destinationFolderId?: string;
+        readonly wakeAt?: string;
+        readonly skipArchiveCheck?: boolean;
+        readonly suppressToast?: boolean;
+      },
     ) => {
       if (targets.length === 0) {
         return;
+      }
+
+      // If archiving online in an account with no Archive folder, offer to create it first.
+      if (
+        actionKind === 'archive' &&
+        !extra?.skipArchiveCheck &&
+        !isOffline &&
+        apiClient &&
+        folders.length > 0
+      ) {
+        const missingIds = [
+          ...new Set(
+            targets
+              .map((t) => t.accountId)
+              .filter((acctId) => Boolean(acctId) && !accountHasArchiveFolder(folders, acctId)),
+          ),
+        ];
+        if (missingIds.length > 0) {
+          setCreateArchivePrompt({ targets, missingAccountIds: missingIds, extra });
+          return;
+        }
       }
       // Snapshot ALL thread message_ids in grouped mode (from query cache or conversation endpoint)
       // rather than acting only on latest_message_id.
@@ -776,12 +862,21 @@ function EmailScreenInner({
       }
 
       if (result.status === 'queued' && isOffline) {
-        setStatusBanner('Saved offline — will sync when connected.');
+        showActionToast({
+          message: `${formatMailActionToastLabel(actionKind, targets.length)} · Saved offline`,
+        });
+      } else if (!extra?.suppressToast) {
+        const undoKind = undoKindForMailAction(actionKind);
+        showActionToast({
+          message: formatMailActionToastLabel(actionKind, targets.length),
+          ...(undoKind ? { undoAction: undoKind, undoTargets: targets } : {}),
+        });
       }
       void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
     },
     [
       apiClient,
+      folders,
       isOffline,
       layout.isPhone,
       layout.windowWidth,
@@ -790,7 +885,87 @@ function EmailScreenInner({
       selectedItemId,
       setOptimisticPatches,
       setOptimisticRemovedIds,
+      showActionToast,
     ],
+  );
+
+  const handleConfirmCreateArchive = useCallback(async () => {
+    if (!createArchivePrompt || !apiClient) {
+      return;
+    }
+    setCreateArchiveBusy(true);
+    try {
+      for (const accountId of createArchivePrompt.missingAccountIds) {
+        await ensureArchiveFolderForAccount(apiClient, accountId, folders);
+      }
+      await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
+      const { targets, extra } = createArchivePrompt;
+      setCreateArchivePrompt(null);
+      await applyTriageToItems(targets, 'archive', {
+        ...extra,
+        skipArchiveCheck: true,
+      });
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : 'Could not create Archive folder.');
+      setCreateArchivePrompt(null);
+    } finally {
+      setCreateArchiveBusy(false);
+    }
+  }, [apiClient, applyTriageToItems, createArchivePrompt, folders, queryClient]);
+
+  const handleUndoToast = useCallback(() => {
+    if (!actionToast?.undoAction || !actionToast.undoTargets) {
+      return;
+    }
+    const { undoAction, undoTargets } = actionToast;
+    setActionToast(null);
+    const undoIds = new Set(undoTargets.map((t) => t.id));
+    setOptimisticRemovedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of undoIds) {
+        next.delete(id);
+      }
+      return next;
+    });
+    void applyTriageToItems(undoTargets, undoAction, { suppressToast: true });
+  }, [actionToast, applyTriageToItems, setOptimisticRemovedIds]);
+
+  const handleDiscardDraftItem = useCallback(
+    async (draftItem: MailDraftsViewItem) => {
+      if (!apiClient || isOffline) {
+        setStatusBanner('Connect to discard drafts.');
+        return;
+      }
+      try {
+        if (draftItem.kind === 'draft') {
+          const res = await apiClient.DELETE('/api/v1/mail/drafts/{id}', {
+            params: { path: { id: draftItem.id } },
+          });
+          if (!res.response.ok && res.response.status !== 404) {
+            throw new Error(`Could not discard draft (${res.response.status}).`);
+          }
+          showActionToast({ message: 'Discarded draft' });
+        } else {
+          const res = await executeMailTriageAction({
+            actionKind: 'trash',
+            messageIds: [draftItem.id],
+            displayLabel: draftItem.subject || '(No subject)',
+            isOffline,
+            queueEngine,
+            apiClient,
+          });
+          if (res.status === 'error' || res.status === 'offline_blocked') {
+            setStatusBanner(res.message);
+            return;
+          }
+          showActionToast({ message: 'Moved draft to Trash' });
+        }
+        void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+      } catch (err) {
+        setStatusBanner(err instanceof Error ? err.message : 'Could not discard draft.');
+      }
+    },
+    [apiClient, isOffline, queryClient, queueEngine, showActionToast],
   );
 
   const handleSelectItem = useCallback(
@@ -1081,6 +1256,7 @@ function EmailScreenInner({
       onOpenDraft={(draftId, accountId) =>
         openComposer({ mode: 'draft', draftId, accountId, source: 'draft' })
       }
+      onDiscardDraftItem={(draftItem) => void handleDiscardDraftItem(draftItem)}
       onOpenFollowUp={(followUp) => {
         if (followUp.thread_id) {
           setSelectedItemId(followUp.thread_id);
@@ -1286,25 +1462,158 @@ function EmailScreenInner({
         )
       : emptyDetail;
 
+  const archiveAccountNames = useMemo(() => {
+    if (!createArchivePrompt) {
+      return '';
+    }
+    return createArchivePrompt.missingAccountIds
+      .map((id) => {
+        const acct = accounts.find((a) => a.id === id);
+        return acct?.name || acct?.email || 'this account';
+      })
+      .join(', ');
+  }, [accounts, createArchivePrompt]);
+
   return (
-    <AppDrawer
-      testID="email-app-drawer"
-      open={drawerOpen}
-      onOpenChange={setDrawerOpen}
-      title="Mail"
-      drawerContent={drawerContent}
-    >
-      <TwoPaneLayout
-        testID="email-screen"
-        listPane={listPane}
-        detailPane={detailPane}
-        emptyDetail={emptyDetail}
-        hasSelection={hasActiveDetail}
-        isDetailOpen={detailOpen}
-        onBack={() => setDetailOpen(false)}
-        backLabel={`Back to ${headerTitle}`}
-      />
-    </AppDrawer>
+    <View style={styles.root}>
+      <AppDrawer
+        testID="email-app-drawer"
+        open={drawerOpen}
+        onOpenChange={setDrawerOpen}
+        title="Mail"
+        drawerContent={drawerContent}
+      >
+        <TwoPaneLayout
+          testID="email-screen"
+          listPane={listPane}
+          detailPane={detailPane}
+          emptyDetail={emptyDetail}
+          hasSelection={hasActiveDetail}
+          isDetailOpen={detailOpen}
+          onBack={() => setDetailOpen(false)}
+          backLabel={`Back to ${headerTitle}`}
+        />
+      </AppDrawer>
+
+      {actionToast ? (
+        <View
+          testID="email-action-toast"
+          accessibilityRole="alert"
+          style={[
+            styles.actionToast,
+            {
+              backgroundColor: colors.bgElevated,
+              borderColor: colors.borderStrong,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={[typography.secondary, styles.actionToastText, { color: colors.textPrimary }]}
+          >
+            {actionToast.message}
+          </Text>
+          {actionToast.undoAction ? (
+            <Pressable
+              testID="email-action-toast-undo"
+              onPress={handleUndoToast}
+              accessibilityRole="button"
+              accessibilityLabel="Undo"
+              style={({ pressed }) => [
+                styles.toastUndoBtn,
+                {
+                  backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                  borderColor: colors.selectionBorder,
+                },
+              ]}
+            >
+              <RotateCcw size={13} color={colors.accentText} strokeWidth={2} />
+              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+                Undo
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            testID="email-action-toast-dismiss"
+            onPress={() => setActionToast(null)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss"
+          >
+            <X size={15} color={colors.textMuted} strokeWidth={1.9} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      <Modal
+        visible={createArchivePrompt !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!createArchiveBusy) {
+            setCreateArchivePrompt(null);
+          }
+        }}
+      >
+        <View style={[styles.dialogBackdrop, { backgroundColor: colors.overlayScrim }]}>
+          <View
+            testID="email-create-archive-dialog"
+            style={[
+              styles.dialogCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            <Text style={[typography.heading, { color: colors.textPrimary }]}>
+              Create Archive folder?
+            </Text>
+            <Text style={[typography.body, { color: colors.textSecondary }]}>
+              {`${archiveAccountNames} doesn’t have an Archive folder yet. Create “Archive” and move ${
+                createArchivePrompt && createArchivePrompt.targets.length > 1
+                  ? `these ${createArchivePrompt.targets.length} messages`
+                  : 'this message'
+              } there now?`}
+            </Text>
+            <View style={styles.dialogActions}>
+              <Pressable
+                testID="email-create-archive-cancel"
+                disabled={createArchiveBusy}
+                onPress={() => setCreateArchivePrompt(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Cancel"
+                style={[
+                  styles.dialogBtn,
+                  { borderColor: colors.borderHairline, backgroundColor: colors.bgSubtle },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                testID="email-create-archive-confirm"
+                disabled={createArchiveBusy}
+                onPress={() => void handleConfirmCreateArchive()}
+                accessibilityRole="button"
+                accessibilityLabel="Create Archive"
+                style={[
+                  styles.dialogBtn,
+                  {
+                    borderColor: colors.accent,
+                    backgroundColor: colors.accent,
+                    opacity: createArchiveBusy ? 0.6 : 1,
+                  },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+                  {createArchiveBusy ? 'Creating…' : 'Create Archive'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </View>
   );
 }
 
@@ -1343,6 +1652,11 @@ export function EmailScreen(props: EmailScreenProps = {}) {
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+  },
   emptyDetail: {
     flex: 1,
     alignItems: 'center',
@@ -1351,5 +1665,58 @@ const styles = StyleSheet.create({
   },
   emptyCopy: {
     textAlign: 'center',
+  },
+  actionToast: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 14,
+    zIndex: 55,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  actionToastText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  toastUndoBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  dialogBackdrop: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  dialogCard: {
+    width: '100%',
+    maxWidth: 360,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 18,
+    gap: 12,
+  },
+  dialogActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+    marginTop: 4,
+  },
+  dialogBtn: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
   },
 });

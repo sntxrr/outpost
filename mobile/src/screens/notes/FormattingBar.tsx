@@ -17,7 +17,7 @@ import {
   type LucideIcon,
 } from 'lucide-react-native';
 import React, { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import {
   KeyboardStickyView,
   useKeyboardState,
@@ -144,7 +144,7 @@ export function FormattingBar({
   const insets = useSafeAreaInsets();
   const keyboardVisible = useKeyboardState((state) => state.isVisible);
   const { theme } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  const { colors, radii, spacing, surfaceMetrics } = theme;
   const [moreOpen, setMoreOpen] = useState(false);
 
   const isCompact = layout.isCompactLandscape;
@@ -217,15 +217,11 @@ export function FormattingBar({
                     styles.moreChip,
                     {
                       borderRadius: radii.sm,
-                      borderColor: colors.borderHairline,
-                      backgroundColor: pressed ? colors.selectionBg : colors.bgSubtle,
+                      backgroundColor: pressed ? colors.bgHover : 'transparent',
                     },
                   ]}
                 >
-                  <Icon size={15} color={colors.textPrimary} strokeWidth={1.9} />
-                  <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                    {control.label}
-                  </Text>
+                  <Icon size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
                 </Pressable>
               );
             })}
@@ -346,6 +342,14 @@ export function FormattingBar({
           </View>
         </View>
       </View>
+
+      {keyboardVisible ? (
+        <View
+          testID="notes-formatting-keyboard-skirt"
+          pointerEvents="none"
+          style={[styles.keyboardSkirt, { backgroundColor: colors.bgElevated }]}
+        />
+      ) : null}
     </KeyboardStickyView>
   );
 }
@@ -368,10 +372,18 @@ const styles = StyleSheet.create({
   moreChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
+    justifyContent: 'center',
+    minWidth: 38,
+    minHeight: 36,
+    paddingHorizontal: 8,
     paddingVertical: 6,
-    borderWidth: 1,
+  },
+  keyboardSkirt: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: '100%',
+    height: 40,
   },
   row: {
     flexDirection: 'row',

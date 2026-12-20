@@ -79,7 +79,7 @@ export function MailDialogs({
   const { accounts, folders, selection, zone, mailViews, includeTrash } = view;
   const searchActive = view.search.active;
   const { sourceTarget, sourceOpen, closeSource } = reading;
-  const { moveRows, viewsPickerRows, snoozeRows, inSnoozed, confirmDelete } = triage;
+  const { moveRows, viewsPickerRows, snoozeRows, inSnoozed, confirmDelete, confirmCreateArchive, createArchivePending } = triage;
 
   usePrefetchMailMoveRecents(
     userID,
@@ -182,6 +182,29 @@ export function MailDialogs({
             triage.setSnoozeRows(null);
           }}
           onClose={() => triage.setSnoozeRows(null)}
+        />
+      )}
+      {confirmCreateArchive && (
+        <ConfirmDialog
+          title="Create Archive folder?"
+          message={`${confirmCreateArchive.missingAccountIDs
+            .map((id) => {
+              const acct = accounts.find((a) => a.id === id);
+              return acct?.name || acct?.email || 'This account';
+            })
+            .join(', ')} doesn’t have an Archive folder yet. Create “Archive” and archive ${
+            confirmCreateArchive.rows.length === 1
+              ? `this ${rowNoun(confirmCreateArchive.rows)}`
+              : `these ${confirmCreateArchive.rows.length} ${rowNoun(confirmCreateArchive.rows)}s`
+          } now?`}
+          confirmLabel={createArchivePending ? 'Creating…' : 'Create Archive'}
+          testID="mail-create-archive-confirm"
+          onConfirm={() => {
+            void triage.confirmCreateArchiveAndRun();
+          }}
+          close={() => {
+            if (!createArchivePending) triage.setConfirmCreateArchive(null);
+          }}
         />
       )}
       {confirmDelete && (

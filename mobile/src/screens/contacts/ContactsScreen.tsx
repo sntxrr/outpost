@@ -18,6 +18,7 @@ import {
   ShellHeaderNewButton,
   openComposer,
   resolveAppDrawerMode,
+  useIsShellRouteActive,
   useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
@@ -422,6 +423,15 @@ export function ContactsScreen({
   );
 
   const inShellHeader = useShellHeaderSlot('contacts', headerSlot);
+
+  const isRouteActive = useIsShellRouteActive('contacts');
+  const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
+  if (prevRouteActive !== isRouteActive) {
+    setPrevRouteActive(isRouteActive);
+    if (!isRouteActive && drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }
 
   const handleReselect = useCallback(() => {
     setDetailOpen(false);

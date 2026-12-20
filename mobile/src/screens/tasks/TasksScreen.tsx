@@ -8,6 +8,7 @@ import {
   AppDrawer,
   AppDrawerTitleTrigger,
   resolveAppDrawerMode,
+  useIsShellRouteActive,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
@@ -71,6 +72,15 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
   const [selectedTaskId, setSelectedTaskId] = useState<string>(initialTasks[0]?.id ?? '');
   const [detailOpen, setDetailOpen] = useState(false);
   const [undoBanner, setUndoBanner] = useState<CompletedUndoState | null>(null);
+
+  const isRouteActive = useIsShellRouteActive('tasks');
+  const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
+  if (prevRouteActive !== isRouteActive) {
+    setPrevRouteActive(isRouteActive);
+    if (!isRouteActive && drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }
 
   const handleReselect = useCallback(() => {
     setDetailOpen(false);

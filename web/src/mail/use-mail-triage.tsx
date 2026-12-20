@@ -1,9 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type { SelectionController } from '../components/selection';
+import { apiClient } from '../api/client';
+import { requireData } from '../api/result';
 import { closeToast, showToast } from '../components/ui/toast';
 import { getMailActionQueue, type MailScopeSnapshot } from './action-queue';
-import { useMailRules, type MailFolder, type MailMessageDetail } from './api';
+import { mailFolderRolesKey, mailFoldersKey, useMailRules, type MailFolder, type MailMessageDetail } from './api';
 import { MAIL_ROWS_DRAG_TYPE } from './folder-manage-api';
 import { folderLabel } from './folder-tree';
 import {
@@ -53,6 +55,12 @@ import {
 export interface ConfirmDeleteState {
   rows: ListRow[];
   allowed: ReadonlySet<MailMessageAction>;
+}
+
+export interface ConfirmCreateArchiveState {
+  rows: ListRow[];
+  allowed: ReadonlySet<MailMessageAction>;
+  missingAccountIDs: string[];
 }
 
 interface UseMailTriageOptions {
@@ -128,6 +136,8 @@ export function useMailTriage({
   const foldersRef = useRef(folders);
   foldersRef.current = folders;
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
+  const [confirmCreateArchive, setConfirmCreateArchive] = useState<ConfirmCreateArchiveState | null>(null);
+  const [createArchivePending, setCreateArchivePending] = useState(false);
   // The list on screen now, so an Undo that comes later restores the selection
   // and the open message only to the list they were in.
   const scopeKeyRef = useRef(selectionScopeKey);
@@ -551,6 +561,25 @@ export function useMailTriage({
       setConfirmDelete({ rows, allowed });
       return;
     }
+    // Archiving in an account without a selectable Archive folder offers to create it first.
+    if (action === 'archive' && !confirmed && foldersRef.current.length > 0) {
+      const missingAccountIDs = [
+        ...new Set(
+          rows
+            .map((row) => row.accountID)
+            .filter((acctID) => {
+              if (!acctID) return false;
+              const acctFolders = foldersRef.current.filter((f) => f.account_id === acctID);
+              // Only prompt once this account's folders have synced.
+              return acctFolders.length > 0 && !acctFolders.some((f) => f.role === 'archive' && f.selectable);
+            }),
+        ),
+      ];
+      if (missingAccountIDs.length > 0) {
+        setConfirmCreateArchive({ rows, allowed, missingAccountIDs });
+        return;
+      }
+    }
     const scope = currentScopeRef.current;
     const effectiveRows = isQueuedMoveAction(action)
       ? rows.filter((row) => !actionQueue.isRowHiddenInScope(row.id, scope))
@@ -883,6 +912,65 @@ export function useMailTriage({
     }
   }
 
+  async function confirmCreateArchiveAndRun() {
+    if (!confirmCreateArchive || createArchivePending) return;
+    setCreateArchivePending(true);
+    try {
+      const { rows, allowed, missingAccountIDs } = confirmCreateArchive;
+      for (const accountID of missingAccountIDs) {
+        let targetFolder = foldersRef.current.find(
+          (f) =>
+            f.account_id === accountID &&
+            !f.parent_id &&
+            f.selectable &&
+            f.display_name.trim().toLowerCase() === 'archive',
+        );
+        if (!targetFolder) {
+          targetFolder = requireData(
+            await apiClient.POST('/api/v1/mail/folders', {
+              body: { account_id: accountID, name: 'Archive' },
+            }),
+          );
+        }
+        const rolesData = requireData(
+          await apiClient.GET('/api/v1/mail/accounts/{id}/folder-roles', {
+            params: { path: { id: accountID } },
+          }),
+        );
+        const existingOverrides = (rolesData.items ?? [])
+          .filter((item) => item.overridden && item.role !== 'archive')
+          .map((item) => ({
+            role: item.role,
+            folder_id: item.folder_id ?? '',
+          }));
+        const updatedRoles = requireData(
+          await apiClient.PUT('/api/v1/mail/accounts/{id}/folder-roles', {
+            params: { path: { id: accountID } },
+            body: {
+              overrides: [
+                ...existingOverrides,
+                { role: 'archive' as const, folder_id: targetFolder.id },
+              ],
+            },
+          }),
+        );
+        queryClient.setQueryData(mailFolderRolesKey(userID, accountID), updatedRoles.items ?? []);
+      }
+      await queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
+      setConfirmCreateArchive(null);
+      runAction('archive', rows, allowed, undefined, true);
+    } catch (err) {
+      showToast({
+        tone: 'error',
+        message: 'Could not create Archive folder',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+      setConfirmCreateArchive(null);
+    } finally {
+      setCreateArchivePending(false);
+    }
+  }
+
   const actionError = mailAction.error ?? mailSnooze.error ?? mailUnsnooze.error;
   const anyActionPending =
     mailAction.isPending ||
@@ -904,6 +992,10 @@ export function useMailTriage({
     actionError,
     confirmDelete,
     setConfirmDelete,
+    confirmCreateArchive,
+    setConfirmCreateArchive,
+    createArchivePending,
+    confirmCreateArchiveAndRun,
     moveRows,
     setMoveRows,
     openMovePicker,

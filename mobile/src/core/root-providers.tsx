@@ -65,7 +65,9 @@ import {
   isDevDiagnosticsEnabled,
   registerDevDiagnosticsTestAction,
 } from '../screens/dev-diagnostics/dev-diagnostics';
+import { prefetchAllContactsToCache } from '../screens/contacts/contacts-queries';
 import { resetSessionDismissedUnsubscribes } from '../screens/email/MessageReaderCard';
+import { clearDraftImagePreviewCache } from '../screens/email/composer/attachment-manager';
 import { resetMailPreferences } from '../screens/email/mail-preferences';
 import {
   createLiveAppearanceSyncController,
@@ -295,6 +297,8 @@ export interface LiveMobileRuntimeConfig {
   readonly enableNetworkListener?: boolean;
   /** Register the 24h `expo-background-task` queued-mail flush worker when signed in (default `true`). */
   readonly enableBackgroundMailTask?: boolean;
+  /** Eagerly pre-cache all Contacts (list + full detail records) on sign-in (default `true`). */
+  readonly enableContactsPrefetch?: boolean;
   /** Injectable `expo-background-task` / `expo-task-manager` adapter for tests. */
   readonly backgroundTaskAdapter?: BackgroundMailSendTaskAdapter;
   /** Injectable `expo-notifications` adapter for contextual ~2h waiting-mail reminders. */
@@ -1003,6 +1007,7 @@ export function RootProviders({
             closeAllOverlayDetails();
             clearPendingOpenInAppTargets();
             clearAuthorizedImageCache();
+            clearDraftImagePreviewCache();
             resetComposerBus();
             resetSessionDismissedUnsubscribes();
             reachabilityTracker?.reset();
@@ -1978,6 +1983,75 @@ export function RootProviders({
   ]);
 
   const effectiveReachability = providedReachability ?? liveReachabilityState;
+
+  // Eagerly cache all Contacts (books, groups, paginated directory, FTS5 search index,
+  // and full detail cards) right after sign-in so opening any Contact never flashes a
+  // loading spinner. Re-attempts automatically if initial boot happened offline.
+  useEffect(() => {
+    if (
+      !isLiveMode ||
+      !liveReady ||
+      !liveStorage ||
+      !wiredApiClient ||
+      !signedInUserId ||
+      liveRuntimeConfigRef.current?.enableContactsPrefetch === false
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let completed = false;
+    let inFlight = false;
+
+    const runPrefetch = () => {
+      if (completed || inFlight || controller.signal.aborted) {
+        return;
+      }
+      if (reachabilityTracker?.getState().status === 'offline') {
+        return;
+      }
+      inFlight = true;
+      const authState = liveAuthStore?.getState();
+      const caps = authState?.status === 'signed_in' ? authState.capabilities : [];
+      const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
+      void prefetchAllContactsToCache({
+        apiClient: wiredApiClient,
+        queryClient,
+        cacheStore: liveStorage.cache,
+        hasUnifiedContacts,
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (res.booksCount > 0 || res.summariesCached > 0) {
+            completed = true;
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    runPrefetch();
+
+    const unsubNetwork = reachabilityTracker?.subscribeNetworkHintOnline(() => {
+      runPrefetch();
+    });
+
+    return () => {
+      controller.abort();
+      unsubNetwork?.();
+    };
+  }, [
+    isLiveMode,
+    liveReady,
+    liveStorage,
+    wiredApiClient,
+    signedInUserId,
+    liveAuthStore,
+    reachabilityTracker,
+    queryClient,
+  ]);
 
   const wiredOfflineIndicatorRenderer = useMemo<OfflineIndicatorRenderer>(() => {
     if (!isLiveMode) {

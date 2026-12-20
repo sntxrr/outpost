@@ -169,7 +169,7 @@ describe('computeFormattingBarOpenedOffset', () => {
         bottomSafeAreaInset: 34,
         workSurfaceMargin: 0,
       }),
-    ).toBe(87);
+    ).toBe(67);
 
     expect(
       computeFormattingBarOpenedOffset({
@@ -177,7 +177,7 @@ describe('computeFormattingBarOpenedOffset', () => {
         bottomSafeAreaInset: 0,
         workSurfaceMargin: 0,
       }),
-    ).toBe(57);
+    ).toBe(51);
   });
 
   it('returns zero on sideways phones and workSurfaceMargin on tablets', () => {

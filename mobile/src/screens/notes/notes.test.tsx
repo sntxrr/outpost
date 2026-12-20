@@ -239,7 +239,7 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     await fireEvent(screen.getByTestId('note-body-input'), 'focus');
     expect(screen.getByTestId('notes-formatting-sticky-view').props.offset).toEqual({
       closed: 0,
-      opened: 87,
+      opened: 67,
     });
     await upright.unmount();
 

@@ -83,6 +83,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
     const revisionCounterRef = useRef(0);
     const latestDraftRef = useRef<LoadDraftPayload | null>(null);
     const latestHtmlRef = useRef<string | null>(null);
+    const pendingInlineImagesRef = useRef<InsertInlineImagePayload[]>([]);
     const snapshotResolversRef = useRef<Map<string, (html: string) => void>>(new Map());
     const snapshotSeqRef = useRef(0);
 
@@ -151,7 +152,13 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
       if (!recovered && latestDraftRef.current) {
         pushDraftToDom(latestDraftRef.current);
       }
-    }, [lifecycle, pushDraftToDom]);
+      if (pendingInlineImagesRef.current.length > 0) {
+        const queued = pendingInlineImagesRef.current.splice(0, pendingInlineImagesRef.current.length);
+        for (const item of queued) {
+          safeDomCall((target) => target.insertInlineImage?.(JSON.stringify(item)));
+        }
+      }
+    }, [lifecycle, pushDraftToDom, safeDomCall]);
 
     useEffect(() => {
       onMetricsChange?.({
@@ -280,6 +287,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
       () => ({
         loadDraft: (payload) => {
           revisionCounterRef.current += 1;
+          pendingInlineImagesRef.current = [];
           const fullPayload: LoadDraftPayload = {
             ...payload,
             revision: payload.revision ?? revisionCounterRef.current,
@@ -301,6 +309,10 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
                 [payload.src]: payload.previewDataUrl,
               },
             };
+          }
+          if (!lifecycle.domReady || !domRef.current?.insertInlineImage) {
+            pendingInlineImagesRef.current.push(payload);
+            return;
           }
           safeDomCall((target) => target.insertInlineImage?.(JSON.stringify(payload)));
         },
