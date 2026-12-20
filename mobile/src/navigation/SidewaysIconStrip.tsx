@@ -1,15 +1,22 @@
 import React from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTheme } from '../theme';
 import { OUTPOST_APPS, type AppId, type ShellRouteId } from './apps';
+import {
+  EMPTY_SHELL_BADGES,
+  formatShellBadge,
+  formatShellBadgeAccessibilityLabel,
+  type ShellBadgeSnapshot,
+} from './badge-counts';
 import type { LongPressNavItem } from './NavLabelOverlay';
 import { useNavScrub } from './useNavScrub';
 
 export interface SidewaysIconStripProps {
   readonly activeRoute: ShellRouteId;
   readonly isCompactLandscape: boolean;
+  readonly badges?: ShellBadgeSnapshot;
   readonly onSelectApp: (appId: AppId) => void;
   readonly onScrubPreview: (
     item: LongPressNavItem | null,
@@ -26,12 +33,13 @@ export interface SidewaysIconStripProps {
 export function SidewaysIconStrip({
   activeRoute,
   isCompactLandscape,
+  badges = EMPTY_SHELL_BADGES,
   onSelectApp,
   onScrubPreview,
 }: SidewaysIconStripProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { colors, chromeMetrics, radii } = theme;
+  const { colors, chromeMetrics, radii, fontFamilies } = theme;
 
   const {
     setContainerNode,
@@ -84,6 +92,21 @@ export function SidewaysIconStrip({
         const highlighted = hovered || (hoveredAppId === null && selected);
         const Icon = app.icon;
         const tint = highlighted ? colors.accentText : colors.textSecondary;
+        const badgeCount =
+          app.id === 'email'
+            ? badges.mailUnread
+            : app.id === 'tasks'
+              ? badges.tasksDue
+              : 0;
+        const badgeTarget =
+          app.id === 'email' ? 'mail' : app.id === 'tasks' ? 'tasks' : null;
+        const badge = badgeTarget
+          ? formatShellBadge(badgeCount, badges.mode)
+          : { kind: 'none' as const };
+        const accessibilityLabel = badgeTarget
+          ? formatShellBadgeAccessibilityLabel(app.label, badgeTarget, badgeCount, badges.mode)
+          : app.label;
+        const badgeRingColor = colors.bgRail;
 
         return (
           <Pressable
@@ -95,7 +118,7 @@ export function SidewaysIconStrip({
             onLongPress={() => handleItemLongPress(app)}
             onPressOut={handleItemPressOut}
             accessibilityRole="tab"
-            accessibilityLabel={app.label}
+            accessibilityLabel={accessibilityLabel}
             accessibilityHint={`Opens ${app.label}. Hold and scrub up or down to switch Apps.`}
             accessibilityState={{ selected }}
             style={({ pressed }) => [
@@ -120,11 +143,52 @@ export function SidewaysIconStrip({
                 style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
               />
             ) : null}
-            <Icon
-              size={isCompactLandscape ? 20 : 21}
-              color={tint}
-              strokeWidth={highlighted ? 2.15 : 1.75}
-            />
+            <View style={styles.iconWrap}>
+              <Icon
+                size={isCompactLandscape ? 20 : 21}
+                color={tint}
+                strokeWidth={highlighted ? 2.15 : 1.75}
+              />
+              {badge.kind === 'dot' ? (
+                <View
+                  pointerEvents="none"
+                  testID={`nav-strip-${app.id}-badge-dot`}
+                  style={[
+                    styles.badgeDot,
+                    {
+                      backgroundColor: colors.accent,
+                      borderColor: badgeRingColor,
+                    },
+                  ]}
+                />
+              ) : badge.kind === 'count' ? (
+                <View
+                  pointerEvents="none"
+                  testID={`nav-strip-${app.id}-badge-count`}
+                  style={[
+                    styles.badgeCount,
+                    {
+                      backgroundColor: colors.accent,
+                      borderColor: badgeRingColor,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={1.1}
+                    style={[
+                      styles.badgeCountText,
+                      {
+                        color: colors.accentFg,
+                        fontFamily: fontFamilies.sans.bold,
+                      },
+                    ]}
+                  >
+                    {badge.label}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           </Pressable>
         );
       })}
@@ -153,5 +217,37 @@ const styles = StyleSheet.create({
     bottom: 8,
     width: 2.5,
     borderRadius: 1,
+  },
+  iconWrap: {
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeDot: {
+    position: 'absolute',
+    top: -2,
+    right: -5,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 1.5,
+  },
+  badgeCount: {
+    position: 'absolute',
+    top: -6,
+    right: -11,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 3.5,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeCountText: {
+    fontSize: 9.5,
+    lineHeight: 11,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
   },
 });
