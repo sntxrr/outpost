@@ -68,6 +68,11 @@ type AuthservMatcher struct {
 	// Authentication-Results-Original before prepending its own, so only the
 	// topmost Authentication-Results header is ever accepted.
 	allowBareExchange bool
+	// allowMultiTrustedTopHeaders permits iCloud Mail's documented multi-header
+	// ingress block where separate trusted Authentication-Results headers
+	// (bimi.icloud.com, arc.icloud.com, dmarc.icloud.com, dkim-verifier.icloud.com,
+	// spf.icloud.com) are stamped consecutively before any lower Received hop.
+	allowMultiTrustedTopHeaders bool
 }
 
 // IsEmpty reports whether the matcher trusts no authserv-id values.
@@ -138,6 +143,7 @@ func AuthservMatcherForAccount(provider, incomingHost string) AuthservMatcher {
 	case prov == ProviderICloud || hostMatchesAny(host, "me.com", "icloud.com", "mac.com"):
 		addSuffix("me.com")
 		addSuffix("icloud.com")
+		m.allowMultiTrustedTopHeaders = true
 		return m
 	}
 
@@ -282,6 +288,28 @@ func hostMatchesAny(host string, domains ...string) bool {
 	return false
 }
 
+// isAllowedICloudIngressHeader reports whether name is one of iCloud Mail's
+// documented ingress authentication metadata headers that may sit between
+// consecutive Authentication-Results headers (bimi.icloud.com, arc.icloud.com,
+// dmarc.icloud.com, dkim-verifier.icloud.com, spf.icloud.com). Any other
+// header (including From, To, Subject, Date, Received, or arbitrary X-* headers)
+// terminates the top ingress block immediately.
+func isAllowedICloudIngressHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "x-arc-info",
+		"x-dmarc-info",
+		"x-dmarc-policy",
+		"x-spf-info",
+		"received-spf",
+		"arc-authentication-results",
+		"arc-message-signature",
+		"arc-seal":
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseTrustedAuthResults extracts the trusted DMARC pass status and optional
 // BIMI selector from raw RFC 5322 message (or header-only) bytes.
 //
@@ -314,32 +342,70 @@ func ParseTrustedAuthResults(raw []byte, trusted AuthservMatcher) TrustedAuthRes
 		return TrustedAuthResult{}
 	}
 
-	// Only the topmost Authentication-Results header is authoritative.
-	// Any lower Authentication-Results header could be sender-injected
-	// (including when a provider stamps dkim-only without DMARC, or stamps
-	// dmarc=fail without stripping lower headers).
-	var topAuth *rawHeader
+	// Only the topmost Authentication-Results header is authoritative (or, for
+	// iCloud Mail only, the contiguous top ingress block of distinct trusted
+	// Authentication-Results headers before any non-ingress header, repeated
+	// authserv-id, or untrusted/malformed Authentication-Results header).
+	// Any lower Authentication-Results header could be sender-injected.
+	var allResults []authResEntry
+	seenAuth := false
+	var seenAuthserv map[string]struct{}
 	for i := range headers {
-		if strings.EqualFold(headers[i].name, "Authentication-Results") {
-			topAuth = &headers[i]
+		h := &headers[i]
+		if !strings.EqualFold(h.name, "Authentication-Results") {
+			if seenAuth && !isAllowedICloudIngressHeader(h.name) {
+				break
+			}
+			continue
+		}
+		if h.truncated {
+			if !seenAuth {
+				return TrustedAuthResult{}
+			}
+			break
+		}
+		parsed, err := parseAuthResultsHeader(h.value, trusted.allowBareExchange)
+		if err != nil {
+			if !seenAuth {
+				return TrustedAuthResult{}
+			}
+			break
+		}
+		if !parsed.bare && !trusted.Match(parsed.authservID) {
+			if !seenAuth {
+				return TrustedAuthResult{}
+			}
+			break
+		}
+		if trusted.allowMultiTrustedTopHeaders && !parsed.bare {
+			normHost, ok := normalizeHostname(parsed.authservID)
+			if !ok {
+				if !seenAuth {
+					return TrustedAuthResult{}
+				}
+				break
+			}
+			if seenAuthserv == nil {
+				seenAuthserv = make(map[string]struct{}, 6)
+			}
+			if _, dup := seenAuthserv[normHost]; dup {
+				break
+			}
+			seenAuthserv[normHost] = struct{}{}
+		}
+		seenAuth = true
+		allResults = append(allResults, parsed.results...)
+		if !trusted.allowMultiTrustedTopHeaders {
 			break
 		}
 	}
-	if topAuth == nil || topAuth.truncated {
+	if !seenAuth {
 		return TrustedAuthResult{}
 	}
 
-	parsed, err := parseAuthResultsHeader(topAuth.value, trusted.allowBareExchange)
-	if err != nil {
-		return TrustedAuthResult{}
-	}
-	if !parsed.bare && !trusted.Match(parsed.authservID) {
-		return TrustedAuthResult{}
-	}
-
-	foundDMARC, dmarcPass := evaluateDMARC(parsed.results, fromDomain)
-	senderVerified := evaluateSenderVerified(parsed.results, fromDomain, foundDMARC && dmarcPass)
-	listUnsubDKIMOK := evaluateListUnsubscribeDKIM(headers, parsed.results)
+	foundDMARC, dmarcPass := evaluateDMARC(allResults, fromDomain)
+	senderVerified := evaluateSenderVerified(allResults, fromDomain, foundDMARC && dmarcPass)
+	listUnsubDKIMOK := evaluateListUnsubscribeDKIM(headers, allResults)
 	if !foundDMARC || !dmarcPass {
 		return TrustedAuthResult{
 			SenderVerified:        senderVerified,
@@ -347,7 +413,7 @@ func ParseTrustedAuthResults(raw []byte, trusted AuthservMatcher) TrustedAuthRes
 		}
 	}
 
-	seenBIMI, bimiSelector := evaluateBIMI(parsed.results, fromDomain)
+	seenBIMI, bimiSelector := evaluateBIMI(allResults, fromDomain)
 
 	// If the provider validated DMARC without emitting a BIMI result, honor
 	// a valid, unambiguous BIMI-Selector header from the DMARC-authenticated

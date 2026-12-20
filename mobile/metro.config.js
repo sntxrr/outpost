@@ -20,6 +20,8 @@ config.resolver.extraNodeModules = {
   '@outpost/api-client': path.resolve(packagesRoot, 'api-client'),
   '@outpost/design-tokens': path.resolve(packagesRoot, 'design-tokens/src'),
   '@outpost/mail-composer-core': path.resolve(packagesRoot, 'mail-composer-core'),
+  '@outpost/notes-editor-core': path.resolve(packagesRoot, 'notes-editor-core'),
+  '@outpost/tasks-quick-add': path.resolve(packagesRoot, 'tasks-quick-add'),
 };
 const escapedWebRoot = webRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const existingBlockList = config.resolver.blockList;

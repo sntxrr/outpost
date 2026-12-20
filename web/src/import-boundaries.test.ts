@@ -225,7 +225,24 @@ describe('static runtime import boundaries', () => {
 
     const drawer = collectGraph('workbench/workbench-drawer.tsx');
     expect(drawer.local.filter((f) => /^notes\/(markdown-editor\.tsx|notes\.css)$/.test(f))).toEqual([]);
-    expect(drawer.external.filter((pkg) => pkg.startsWith('@codemirror/'))).toEqual([]);
+    expect(drawer.external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg === '@outpost/notes-editor-core')).toEqual([]);
+
+    for (const nonEditorEntry of [
+      'notes/frontmatter.ts',
+      'notes/preview-text.ts',
+      'notes/markdown-text.ts',
+      'notes/item-link-uri.ts',
+      'notes/resume.ts',
+      'notes/note-preview.tsx',
+      'notes/note-editor-pane.tsx',
+      'notes/use-scratchpad.ts',
+    ]) {
+      const { external } = collectGraph(nonEditorEntry);
+      expect(
+        external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg === '@outpost/notes-editor-core'),
+        `${nonEditorEntry} must stay free of CodeMirror and main @outpost/notes-editor-core`,
+      ).toEqual([]);
+    }
 
     for (const entry of ['notes/editor-buffer.ts', 'notes/markdown-editor.tsx', 'notes/note-editor-pane.tsx']) {
       expect(
@@ -428,9 +445,30 @@ describe('static runtime import boundaries', () => {
   });
 
   it('enforces explicit boundary rules for shared packages/* imports', () => {
-    const allowedWebSharedPackages = new Set(['@outpost/api-client', '@outpost/mail-composer-core']);
+    const allowedWebSharedPackages = new Set([
+      '@outpost/api-client',
+      '@outpost/mail-composer-core',
+      '@outpost/notes-editor-core',
+      '@outpost/tasks-quick-add',
+    ]);
     const allowedApiClientExternalDeps = new Set(['openapi-fetch', '@tanstack/react-query']);
     const allowedMailComposerCoreExternalDeps = new Set(['@tiptap/core', '@tiptap/pm', '@tiptap/starter-kit']);
+    const allowedNotesEditorCoreExternalDeps = new Set([
+      '@codemirror/autocomplete',
+      '@codemirror/commands',
+      '@codemirror/lang-markdown',
+      '@codemirror/lang-yaml',
+      '@codemirror/language',
+      '@codemirror/search',
+      '@codemirror/state',
+      '@codemirror/view',
+      '@lezer/common',
+      '@lezer/highlight',
+      '@lezer/markdown',
+      'emojibase-data',
+      'unicode-case-folding',
+    ]);
+    const allowedTasksQuickAddExternalDeps = new Set<string>();
 
     const walkSourceFiles = (dir: string): string[] => {
       const files: string[] = [];
@@ -543,5 +581,105 @@ describe('static runtime import boundaries', () => {
       }
     }
     expect(mailComposerCoreViolations).toEqual([]);
+
+    const notesEditorCoreSrcRoot = resolve(srcRoot, '../../packages/notes-editor-core/src');
+    const notesEditorCoreFiles = walkSourceFiles(notesEditorCoreSrcRoot);
+    expect(notesEditorCoreFiles.length).toBeGreaterThan(0);
+
+    const notesEditorCoreViolations: string[] = [];
+    for (const file of notesEditorCoreFiles) {
+      const rel = relative(notesEditorCoreSrcRoot, file).replaceAll('\\', '/');
+      const source = readFileSync(file, 'utf8');
+      if (/\blocalStorage\b/.test(source.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, ''))) {
+        notesEditorCoreViolations.push(`${rel} references localStorage directly`);
+      }
+      for (const spec of allModuleSpecifiers(file)) {
+        if (spec.startsWith('.')) {
+          const resolved = resolve(dirname(file), spec);
+          const relToPkg = relative(notesEditorCoreSrcRoot, resolved).replaceAll('\\', '/');
+          if (relToPkg.startsWith('..')) {
+            notesEditorCoreViolations.push(`${rel} -> ${spec} (escapes packages/notes-editor-core/src)`);
+          }
+        } else {
+          const parts = spec.split('/');
+          const pkgName = spec.startsWith('@') && parts[1] ? `${parts[0]}/${parts[1]}` : parts[0]!;
+          if (!allowedNotesEditorCoreExternalDeps.has(pkgName)) {
+            notesEditorCoreViolations.push(`${rel} -> ${spec} (external dep ${pkgName} is not allowlisted for packages/notes-editor-core)`);
+          }
+        }
+      }
+    }
+    expect(notesEditorCoreViolations).toEqual([]);
+
+    // Separate CodeMirror-free entry points: emoji-data.ts, note-session.ts,
+    // and text.ts (plus its leaf modules) must never import @codemirror/*.
+    for (const cmFreeRel of ['emoji-data.ts', 'note-session.ts', 'link-updates.ts']) {
+      const cmFreeSpecs = allModuleSpecifiers(resolve(notesEditorCoreSrcRoot, cmFreeRel));
+      expect(
+        cmFreeSpecs.filter((spec) => spec.startsWith('@codemirror/') || spec.startsWith('@lezer/')),
+        `packages/notes-editor-core/src/${cmFreeRel} must stay free of CodeMirror/Lezer imports`,
+      ).toEqual([]);
+    }
+    for (const textRel of [
+      'text.ts',
+      'frontmatter.ts',
+      'markdown-text.ts',
+      'inline-tags.ts',
+      'preview-text.ts',
+      'item-link-uri.ts',
+      'obsidian-syntax.ts',
+      'position-math.ts',
+    ]) {
+      const textSpecs = allModuleSpecifiers(resolve(notesEditorCoreSrcRoot, textRel));
+      expect(
+        textSpecs.filter((spec) => spec.startsWith('@codemirror/')),
+        `packages/notes-editor-core/src/${textRel} must stay free of CodeMirror imports`,
+      ).toEqual([]);
+    }
+
+    // Standalone CSS under packages/notes-editor-core/src must stay free of
+    // Tailwind @reference and @apply so both web and mobile WebViews consume it.
+    const walkCssFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, dirent.name);
+        if (dirent.isDirectory()) out.push(...walkCssFiles(full));
+        else if (dirent.isFile() && dirent.name.endsWith('.css')) out.push(full);
+      }
+      return out.sort();
+    };
+    const coreCssFiles = walkCssFiles(notesEditorCoreSrcRoot);
+    expect(coreCssFiles.length).toBeGreaterThan(0);
+    for (const cssFile of coreCssFiles) {
+      const css = readFileSync(cssFile, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      const rel = relative(notesEditorCoreSrcRoot, cssFile).replaceAll('\\', '/');
+      expect(css, `${rel} must not use @reference`).not.toMatch(/@reference\b/);
+      expect(css, `${rel} must not use @apply`).not.toMatch(/@apply\b/);
+    }
+
+    const tasksQuickAddSrcRoot = resolve(srcRoot, '../../packages/tasks-quick-add/src');
+    const tasksQuickAddFiles = walkSourceFiles(tasksQuickAddSrcRoot);
+    expect(tasksQuickAddFiles.length).toBeGreaterThan(0);
+
+    const tasksQuickAddViolations: string[] = [];
+    for (const file of tasksQuickAddFiles) {
+      const rel = relative(tasksQuickAddSrcRoot, file).replaceAll('\\', '/');
+      for (const spec of allModuleSpecifiers(file)) {
+        if (spec.startsWith('.')) {
+          const resolved = resolve(dirname(file), spec);
+          const relToPkg = relative(tasksQuickAddSrcRoot, resolved).replaceAll('\\', '/');
+          if (relToPkg.startsWith('..')) {
+            tasksQuickAddViolations.push(`${rel} -> ${spec} (escapes packages/tasks-quick-add/src)`);
+          }
+        } else {
+          const parts = spec.split('/');
+          const pkgName = spec.startsWith('@') && parts[1] ? `${parts[0]}/${parts[1]}` : parts[0]!;
+          if (!allowedTasksQuickAddExternalDeps.has(pkgName)) {
+            tasksQuickAddViolations.push(`${rel} -> ${spec} (external dep ${pkgName} is not allowlisted for packages/tasks-quick-add)`);
+          }
+        }
+      }
+    }
+    expect(tasksQuickAddViolations).toEqual([]);
   });
 });

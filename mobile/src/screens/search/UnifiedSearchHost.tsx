@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BackHandler, StyleSheet, View } from 'react-native';
 
 import {
+  closeAllOverlayDetails,
   useShellSearchTrigger,
   type ShellSearchTriggerContext,
 } from '@/navigation';
@@ -55,6 +56,7 @@ export function UnifiedSearchHost({
   const detailBackHandlerRef = useRef<(() => boolean) | null>(null);
 
   const openWith = useCallback((scope: UnifiedSearchScope, query = '') => {
+    closeAllOverlayDetails();
     openCounterRef.current += 1;
     setSession({
       openId: openCounterRef.current,

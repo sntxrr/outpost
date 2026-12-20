@@ -225,17 +225,41 @@ export default defineConfig({
     appearanceBootstrap(),
   ],
   resolve: {
+    alias: [
+      {
+        find: /^emojibase-data\/(.*)$/,
+        replacement: resolve(configRoot, 'node_modules/emojibase-data/$1'),
+      },
+    ],
     dedupe: [
+      '@codemirror/autocomplete',
+      '@codemirror/commands',
+      '@codemirror/lang-markdown',
+      '@codemirror/lang-yaml',
+      '@codemirror/language',
+      '@codemirror/search',
+      '@codemirror/state',
+      '@codemirror/view',
+      '@lezer/common',
+      '@lezer/highlight',
+      '@lezer/lr',
+      '@lezer/markdown',
       '@tanstack/react-query',
       '@tiptap/core',
       '@tiptap/pm',
       '@tiptap/react',
       '@tiptap/starter-kit',
       'openapi-fetch',
+      'unicode-case-folding',
     ],
   },
   optimizeDeps: {
-    exclude: ['@outpost/api-client', '@outpost/mail-composer-core'],
+    exclude: [
+      '@outpost/api-client',
+      '@outpost/mail-composer-core',
+      '@outpost/notes-editor-core',
+      '@outpost/tasks-quick-add',
+    ],
   },
   build: {
     outDir: 'build',

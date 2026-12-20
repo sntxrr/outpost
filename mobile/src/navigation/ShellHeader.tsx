@@ -6,6 +6,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { ResponsiveLayout } from '../layout';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import { getShellRouteDefinition, type ShellRouteId } from './apps';
+import {
+  EMPTY_SHELL_BADGES,
+  formatShellBadge,
+  formatShellBadgeAccessibilityLabel,
+  type ShellBadgeSnapshot,
+} from './badge-counts';
 import { OutpostMark } from './OutpostMark';
 import type { ShellHeaderSlotConfig } from './ShellHeaderSlot';
 import { ShellUserMenu } from './ShellUserMenu';
@@ -14,6 +20,7 @@ export interface ShellHeaderProps {
   readonly activeRoute: ShellRouteId;
   readonly layout: ResponsiveLayout;
   readonly workbenchOpen: boolean;
+  readonly badges?: ShellBadgeSnapshot;
   readonly onSelectSettings: () => void;
   readonly onToggleWorkbench: () => void;
   /** Optional screen-owned title, right-side actions, and attached-strip flag. */
@@ -35,6 +42,7 @@ export function ShellHeader({
   activeRoute,
   layout,
   workbenchOpen,
+  badges = EMPTY_SHELL_BADGES,
   onSelectSettings,
   onToggleWorkbench,
   slot = null,
@@ -44,7 +52,7 @@ export function ShellHeader({
 }: ShellHeaderProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { colors, chromeMetrics, radii, typography, surfaceMetrics } = theme;
+  const { colors, chromeMetrics, radii, typography, surfaceMetrics, fontFamilies } = theme;
 
   const routeDef = getShellRouteDefinition(activeRoute);
   const isCompactHeader = layout.isPhone || layout.isCompactLandscape;
@@ -53,6 +61,13 @@ export function ShellHeader({
     : chromeMetrics.headerHeight;
   const settingsActive = activeRoute === 'settings';
   const WorkbenchIcon = workbenchOpen ? PanelRightClose : PanelRight;
+  const workbenchBadge = formatShellBadge(badges.tasksDue, badges.mode);
+  const workbenchAccessibilityLabel = formatShellBadgeAccessibilityLabel(
+    'Workbench',
+    'workbench',
+    badges.tasksDue,
+    badges.mode,
+  );
   const omitBottomBorder = Boolean(slot?.hasAttachedStrip && !hasTopBanner && !hasOfflineIndicator);
 
   return (
@@ -124,7 +139,7 @@ export function ShellHeader({
               testID="shell-workbench-toggle"
               onPress={onToggleWorkbench}
               accessibilityRole="button"
-              accessibilityLabel="Workbench"
+              accessibilityLabel={workbenchAccessibilityLabel}
               accessibilityState={{ expanded: workbenchOpen }}
               style={styles.actionButton}
             >
@@ -156,6 +171,39 @@ export function ShellHeader({
                   >
                     Workbench
                   </Text>
+                  {workbenchBadge.kind === 'dot' ? (
+                    <View
+                      pointerEvents="none"
+                      testID="shell-workbench-badge-dot"
+                      style={[
+                        styles.workbenchBadgeDot,
+                        { backgroundColor: colors.accent },
+                      ]}
+                    />
+                  ) : workbenchBadge.kind === 'count' ? (
+                    <View
+                      pointerEvents="none"
+                      testID="shell-workbench-badge-count"
+                      style={[
+                        styles.workbenchBadgeCount,
+                        { backgroundColor: colors.accent },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        maxFontSizeMultiplier={1.1}
+                        style={[
+                          styles.workbenchBadgeCountText,
+                          {
+                            color: colors.accentFg,
+                            fontFamily: fontFamilies.sans.bold,
+                          },
+                        ]}
+                      >
+                        {workbenchBadge.label}
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
               )}
             </Pressable>
@@ -221,5 +269,24 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  workbenchBadgeDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  workbenchBadgeCount: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  workbenchBadgeCountText: {
+    fontSize: 10,
+    lineHeight: 12,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
   },
 });

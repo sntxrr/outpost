@@ -19,17 +19,25 @@ import { useOfflineIndicatorSlot } from '../core';
 import { useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
+import {
+  EMPTY_SHELL_BADGES,
+  useShellBadgeCounts,
+  type ShellBadgeSnapshot,
+} from './badge-counts';
 import { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
 import { NavLabelOverlay, type LongPressNavItem } from './NavLabelOverlay';
-import { NavigationRail } from './NavigationRail';
+import { NavigationRail, type NavigationRailProps } from './NavigationRail';
 import { OverlayDetailHost } from './OverlayDetailHost';
 import { ShellHeader, type ShellHeaderProps } from './ShellHeader';
 import {
   ShellHeaderSlotProvider,
   useActiveShellHeaderSlot,
 } from './ShellHeaderSlot';
-import { SidewaysIconStrip } from './SidewaysIconStrip';
-import { WorkbenchDrawer } from './WorkbenchDrawer';
+import { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
+import {
+  WorkbenchDrawer,
+  shouldAutoCloseWorkbenchOnNavigate,
+} from './WorkbenchDrawer';
 
 export interface ShellSearchTriggerContext {
   readonly activeRoute: ShellRouteId;
@@ -324,14 +332,134 @@ function createShellChromeSlotsStore(): ShellChromeSlotsStore {
 
 const ShellChromeSlotsContext = createContext<ShellChromeSlotsStore | null>(null);
 
+interface ShellBadgesStore {
+  readonly getSnapshot: () => ShellBadgeSnapshot;
+  readonly getHeaderSnapshot: () => ShellBadgeSnapshot;
+  readonly setSnapshot: (next: ShellBadgeSnapshot) => void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly subscribeHeader: (listener: () => void) => () => void;
+}
+
+function createShellBadgesStore(initial: ShellBadgeSnapshot): ShellBadgesStore {
+  let current: ShellBadgeSnapshot = initial;
+  let currentHeader: ShellBadgeSnapshot = {
+    mode: initial.mode,
+    mailUnread: 0,
+    tasksDue: initial.tasksDue,
+  };
+  const listeners = new Set<() => void>();
+  const headerListeners = new Set<() => void>();
+
+  return {
+    getSnapshot: () => current,
+    getHeaderSnapshot: () => currentHeader,
+    setSnapshot: (next) => {
+      const headerChanged =
+        current.mode !== next.mode || current.tasksDue !== next.tasksDue;
+      const anyChanged = headerChanged || current.mailUnread !== next.mailUnread;
+      if (!anyChanged) {
+        return;
+      }
+      current = next;
+      if (headerChanged) {
+        currentHeader = {
+          mode: next.mode,
+          mailUnread: 0,
+          tasksDue: next.tasksDue,
+        };
+      }
+      for (const listener of [...listeners]) {
+        if (listeners.has(listener)) {
+          listener();
+        }
+      }
+      if (headerChanged) {
+        for (const listener of [...headerListeners]) {
+          if (headerListeners.has(listener)) {
+            listener();
+          }
+        }
+      }
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    subscribeHeader: (listener) => {
+      headerListeners.add(listener);
+      return () => {
+        headerListeners.delete(listener);
+      };
+    },
+  };
+}
+
+const ShellBadgesContext = createContext<ShellBadgesStore | null>(null);
+
+function useShellBadgesSnapshot(): ShellBadgeSnapshot {
+  const store = useContext(ShellBadgesContext);
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (store ? store.getSnapshot() : EMPTY_SHELL_BADGES),
+    [store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Header-scoped badge subscription that ignores Mail unread updates so
+ * `ShellHeader` (which renders only the tablet Workbench Tasks badge) never
+ * re-renders when Mail unread counts tick.
+ */
+function useShellHeaderBadgesSnapshot(): ShellBadgeSnapshot {
+  const store = useContext(ShellBadgesContext);
+  const subscribe = store ? store.subscribeHeader : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (store ? store.getHeaderSnapshot() : EMPTY_SHELL_BADGES),
+    [store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Headless leaf syncing live Mail/Tasks/Workbench badge counts (or an explicit
+ * override snapshot) into `ShellBadgesStore` so badge updates re-render ONLY
+ * the active shell chrome leaf (never `AppShell` or mounted tab scenes).
+ */
+function ShellBadgesSyncBridge({
+  store,
+  override,
+}: {
+  readonly store: ShellBadgesStore;
+  readonly override?: ShellBadgeSnapshot;
+}) {
+  const live = useShellBadgeCounts({ enabled: override === undefined });
+  const resolvedMode = override ? override.mode : live.mode;
+  const resolvedMailUnread = override ? override.mailUnread : live.mailUnread;
+  const resolvedTasksDue = override ? override.tasksDue : live.tasksDue;
+
+  useLayoutEffect(() => {
+    store.setSnapshot({
+      mode: resolvedMode,
+      mailUnread: resolvedMailUnread,
+      tasksDue: resolvedTasksDue,
+    });
+  }, [store, resolvedMode, resolvedMailUnread, resolvedTasksDue]);
+
+  return null;
+}
+
 function ConnectedShellHeader({
   onOpenSearch,
   ...props
-}: Omit<ShellHeaderProps, 'slot' | 'onPressSearch'> & {
+}: Omit<ShellHeaderProps, 'slot' | 'onPressSearch' | 'badges'> & {
   readonly onOpenSearch?: ShellSearchTriggerHandler;
 }) {
   const activeSlot = useActiveShellHeaderSlot(props.activeRoute);
   const chromeSlots = useContext(ShellChromeSlotsContext);
+  const badges = useShellHeaderBadgesSnapshot();
 
   const subscribeSearch = chromeSlots ? chromeSlots.subscribeSearchTrigger : NOOP_SUBSCRIBE;
   const getHasSearch = useCallback(
@@ -378,14 +506,16 @@ function ConnectedShellHeader({
   return (
     <ShellHeader
       {...props}
+      badges={badges}
       slot={activeSlot}
       onPressSearch={searchEnabled ? handlePressSearch : undefined}
     />
   );
 }
 
-function ConnectedPhoneBottomBar(props: BottomTabBarProps) {
+function ConnectedPhoneBottomBar(props: Omit<BottomTabBarProps, 'badges'>) {
   const chromeSlots = useContext(ShellChromeSlotsContext);
+  const badges = useShellBadgesSnapshot();
   const subscribe = chromeSlots ? chromeSlots.subscribePhoneBottomBar : NOOP_SUBSCRIBE;
   const getSnapshot = useCallback(
     () => (chromeSlots ? chromeSlots.getPhoneBottomBar(props.activeRoute) : null),
@@ -401,7 +531,17 @@ function ConnectedPhoneBottomBar(props: BottomTabBarProps) {
     );
   }
 
-  return <BottomTabBar {...props} />;
+  return <BottomTabBar {...props} badges={badges} />;
+}
+
+function ConnectedNavigationRail(props: Omit<NavigationRailProps, 'badges'>) {
+  const badges = useShellBadgesSnapshot();
+  return <NavigationRail {...props} badges={badges} />;
+}
+
+function ConnectedSidewaysIconStrip(props: Omit<SidewaysIconStripProps, 'badges'>) {
+  const badges = useShellBadgesSnapshot();
+  return <SidewaysIconStrip {...props} badges={badges} />;
 }
 
 function ConnectedMinimizeBarSlot() {
@@ -548,6 +688,8 @@ export interface AppShellProps {
   readonly topBanner?: React.ReactNode;
   /** Optional Unified Search trigger handler (alternative to `useShellSearchTrigger`). */
   readonly onOpenSearch?: ShellSearchTriggerHandler;
+  /** Optional explicit badge counts override (defaults to live `useShellBadgeCounts()`). */
+  readonly badges?: ShellBadgeSnapshot;
   /** Optional full-screen overlay host (e.g. #1096 `UnifiedSearchHost`) mounted above shell chrome and below `OverlayDetailHost`. */
   readonly overlayHost?: React.ReactNode;
   readonly children: React.ReactNode;
@@ -565,6 +707,7 @@ export function AppShell({
   offlineIndicator,
   topBanner,
   onOpenSearch,
+  badges,
   overlayHost,
   children,
 }: AppShellProps) {
@@ -584,15 +727,24 @@ export function AppShell({
   const [chromeSlotsStore] = useState<ShellChromeSlotsStore>(() =>
     createShellChromeSlotsStore(),
   );
+  const [badgesStore] = useState<ShellBadgesStore>(() =>
+    createShellBadgesStore(badges ?? EMPTY_SHELL_BADGES),
+  );
 
   const activeRouteRef = useRef<ShellRouteId>(activeRoute);
   const onNavigateRef = useRef(onNavigate);
+  const shouldAutoCloseWorkbenchRef = useRef(
+    shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth),
+  );
 
   useLayoutEffect(() => {
     activeRouteRef.current = activeRoute;
     onNavigateRef.current = onNavigate;
+    shouldAutoCloseWorkbenchRef.current = shouldAutoCloseWorkbenchOnNavigate(
+      layout.windowWidth,
+    );
     routeStore.setActiveRoute(activeRoute);
-  }, [activeRoute, onNavigate, routeStore]);
+  }, [activeRoute, layout.windowWidth, onNavigate, routeStore]);
 
   const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
 
@@ -607,10 +759,23 @@ export function AppShell({
       if (route === activeRouteRef.current) {
         reselectBus.emit(route);
       }
+      if (shouldAutoCloseWorkbenchRef.current) {
+        setWorkbenchRequested(false);
+      }
       onNavigateRef.current(route);
     },
     [reselectBus],
   );
+
+  const handleCloseWorkbench = useCallback(() => {
+    setWorkbenchRequested(false);
+  }, []);
+
+  const handleNavigateToCalendar = useCallback(() => {
+    if (activeRouteRef.current !== 'calendar') {
+      handleNavigate('calendar');
+    }
+  }, [handleNavigate]);
 
   const handleSelectApp = useCallback(
     (appId: AppId) => {
@@ -700,7 +865,12 @@ export function AppShell({
           {children}
         </View>
         {workbenchOpen ? (
-          <WorkbenchDrawer onClose={() => setWorkbenchRequested(false)} />
+          <WorkbenchDrawer
+            activeRoute={activeRoute}
+            autoCloseOnNavigate={shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth)}
+            onNavigateToCalendar={handleNavigateToCalendar}
+            onClose={handleCloseWorkbench}
+          />
         ) : null}
       </View>
       {!isUprightPhone ? <ConnectedMinimizeBarSlot /> : null}
@@ -712,60 +882,63 @@ export function AppShell({
       <ShellRouteStoreContext.Provider value={routeStore}>
         <ShellReselectContext.Provider value={reselectBus}>
           <ShellChromeSlotsContext.Provider value={chromeSlotsStore}>
-            <ShellHeaderSlotProvider>
-              <View
-                testID="outpost-app-shell"
-                style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
-              >
-                {layout.navigationMode === 'rail' ? (
-                  <View style={styles.horizontalShell}>
-                    <NavigationRail
-                      activeRoute={activeRoute}
-                      canShowWorkbench={layout.canShowWorkbench}
-                      workbenchOpen={workbenchOpen}
-                      onSelectApp={handleSelectApp}
-                      onSelectSettings={handleSelectSettings}
-                      onToggleWorkbench={toggleWorkbench}
-                      onLongPressItem={handleLongPressItem}
-                      onScrubPreview={handleScrubPreview}
-                    />
-                    {contentColumn}
-                  </View>
-                ) : layout.navigationMode === 'sideways-strip' ? (
-                  <View style={styles.horizontalShell}>
-                    <SidewaysIconStrip
-                      activeRoute={activeRoute}
-                      isCompactLandscape={layout.isCompactLandscape}
-                      onSelectApp={handleSelectApp}
-                      onScrubPreview={handleScrubPreview}
-                    />
-                    {contentColumn}
-                  </View>
-                ) : (
-                  <View testID="shell-vertical-container" style={styles.verticalShell}>
-                    {contentColumn}
-                    <ConnectedMinimizeBarSlot />
-                    <ConnectedPhoneBottomBar
-                      activeRoute={activeRoute}
-                      isNarrowPhone={layout.isNarrowPhone}
-                      onSelectApp={handleSelectApp}
-                      onScrubPreview={handleScrubPreview}
-                    />
-                  </View>
-                )}
+            <ShellBadgesContext.Provider value={badgesStore}>
+              <ShellHeaderSlotProvider>
+                <ShellBadgesSyncBridge store={badgesStore} override={badges} />
+                <View
+                  testID="outpost-app-shell"
+                  style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
+                >
+                  {layout.navigationMode === 'rail' ? (
+                    <View style={styles.horizontalShell}>
+                      <ConnectedNavigationRail
+                        activeRoute={activeRoute}
+                        canShowWorkbench={layout.canShowWorkbench}
+                        workbenchOpen={workbenchOpen}
+                        onSelectApp={handleSelectApp}
+                        onSelectSettings={handleSelectSettings}
+                        onToggleWorkbench={toggleWorkbench}
+                        onLongPressItem={handleLongPressItem}
+                        onScrubPreview={handleScrubPreview}
+                      />
+                      {contentColumn}
+                    </View>
+                  ) : layout.navigationMode === 'sideways-strip' ? (
+                    <View style={styles.horizontalShell}>
+                      <ConnectedSidewaysIconStrip
+                        activeRoute={activeRoute}
+                        isCompactLandscape={layout.isCompactLandscape}
+                        onSelectApp={handleSelectApp}
+                        onScrubPreview={handleScrubPreview}
+                      />
+                      {contentColumn}
+                    </View>
+                  ) : (
+                    <View testID="shell-vertical-container" style={styles.verticalShell}>
+                      {contentColumn}
+                      <ConnectedMinimizeBarSlot />
+                      <ConnectedPhoneBottomBar
+                        activeRoute={activeRoute}
+                        isNarrowPhone={layout.isNarrowPhone}
+                        onSelectApp={handleSelectApp}
+                        onScrubPreview={handleScrubPreview}
+                      />
+                    </View>
+                  )}
 
-                <NavLabelOverlay
-                  item={longPressedItem}
-                  navigationMode={layout.navigationMode}
-                  isScrubbing={isScrubbing}
-                  onDismiss={dismissLongPress}
-                />
+                  <NavLabelOverlay
+                    item={longPressedItem}
+                    navigationMode={layout.navigationMode}
+                    isScrubbing={isScrubbing}
+                    onDismiss={dismissLongPress}
+                  />
 
-                {overlayHost}
+                  {overlayHost}
 
-                <OverlayDetailHost onNavigateToApp={handleSelectApp} />
-              </View>
-            </ShellHeaderSlotProvider>
+                  <OverlayDetailHost onNavigateToApp={handleSelectApp} />
+                </View>
+              </ShellHeaderSlotProvider>
+            </ShellBadgesContext.Provider>
           </ShellChromeSlotsContext.Provider>
         </ShellReselectContext.Provider>
       </ShellRouteStoreContext.Provider>

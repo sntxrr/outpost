@@ -507,8 +507,12 @@ func (s *Service) storeFetchedBodiesHeld(ctx context.Context, workspaceID, accou
 			if obs != nil {
 				_, promoted, _ := workingFilterState.applyObservation(*obs, nowStr)
 				if promoted && workingFilterState.trustedAuthservID != "" {
-					reAuth := ParseTrustedAuthResults(b.raw, AuthservMatcherForAccountWithLearned(acctProvider, acctIMAPHost, workingFilterState.trustedAuthservID))
+					promotedMatcher := AuthservMatcherForAccountWithLearned(acctProvider, acctIMAPHost, workingFilterState.trustedAuthservID)
+					reAuth := ParseTrustedAuthResults(b.raw, promotedMatcher)
 					auth = mergeTrustedAuthResults(auth, reAuth)
+					for idx := range items {
+						items[idx].auth = mergeTrustedAuthResults(items[idx].auth, ParseTrustedAuthResults(items[idx].body.raw, promotedMatcher))
+					}
 				}
 			}
 		}

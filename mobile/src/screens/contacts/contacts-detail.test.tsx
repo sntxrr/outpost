@@ -3,9 +3,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth';
+import * as AuthorizedImageModule from '@/core/AuthorizedImage';
 import {
   OverlayDetailHost,
   openInAppLink,
@@ -17,6 +19,7 @@ import { ThemeProvider, type ModePreference, type SurfaceStyle } from '@/theme';
 
 import { ContactDetailPane, registerContactsOverlayRenderer } from './ContactDetailPane';
 import { ContactEditorSheet, cropContactPhotoToSquareDataUri } from './ContactEditorSheet';
+import { ContactPhotoCropModal } from './ContactPhotoCropModal';
 import { ContactsScreen } from './ContactsScreen';
 import { ContactsTrashView } from './ContactsTrashView';
 import {
@@ -466,6 +469,24 @@ function createFakeDetailServer(options?: {
       has_recurrence: false,
       version: 1,
       etag: '"t1"',
+      links: [{ kind: 'contact', target_id: 'cnt_ada', title: 'Ada Lovelace', status: 'live' }],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'tsk_wait',
+      ref: 'T-43',
+      task_number: 43,
+      title: 'Waiting on Ada Lovelace for notes',
+      description: '',
+      priority: 'medium',
+      column_id: 'col_1',
+      position: 'a1',
+      has_recurrence: false,
+      is_blocked: true,
+      waiting_on: [{ kind: 'contact', target_id: 'cnt_ada', label: 'Ada Lovelace', status: 'live' }],
+      version: 1,
+      etag: '"t2"',
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
@@ -579,6 +600,51 @@ function createFakeDetailServer(options?: {
       return jsonResponse({ items: linkedTasks });
     }
 
+    if (method === 'GET' && url.pathname === '/api/v1/tasks/columns') {
+      return jsonResponse({
+        items: [
+          { id: 'col_1', name: 'Inbox', role: 'inbox', position: 0 },
+          { id: 'col_done', name: 'Done', role: 'done', position: 1 },
+        ],
+      });
+    }
+
+    if (method === 'POST' && url.pathname === '/api/v1/tasks') {
+      const body = (parsedBody ?? {}) as Record<string, unknown>;
+      const created: TaskResource = {
+        id: 'tsk_created',
+        ref: 'T-44',
+        task_number: 44,
+        title: String(body.title ?? ''),
+        description: '',
+        priority: 'none',
+        column_id: 'col_1',
+        position: 'a2',
+        has_recurrence: false,
+        version: 1,
+        etag: '"t44"',
+        created_at: '2026-12-20T00:00:00Z',
+        updated_at: '2026-12-20T00:00:00Z',
+      };
+      linkedTasks.push(created);
+      return jsonResponse(created, 201);
+    }
+
+    const completeMatch = /^\/api\/v1\/tasks\/([^/]+)\/complete$/.exec(url.pathname);
+    if (method === 'POST' && completeMatch) {
+      const idx = linkedTasks.findIndex((t) => t.id === completeMatch[1]);
+      const target = idx >= 0 ? linkedTasks[idx]! : linkedTasks[0]!;
+      const updated: TaskResource = {
+        ...target,
+        column_id: 'col_done',
+        completed_at: '2026-12-20T10:00:00Z',
+        version: target.version + 1,
+        etag: `"t-done-${target.version + 1}"`,
+      };
+      if (idx >= 0) linkedTasks[idx] = updated;
+      return jsonResponse(updated, 200);
+    }
+
     const bulkMatch = /^\/api\/v1\/address-books\/([^/]+)\/contacts\/bulk$/.exec(url.pathname);
     if (method === 'POST' && bulkMatch) {
       const body = parsedBody as { contacts?: { id: string }[] };
@@ -609,7 +675,7 @@ describe('ContactDetailPane', () => {
     resetLinkRouter();
   });
 
-  it('renders 3-button quick-action bar (Call/SMS/Email + multi-value picker, no Add to Tasks), tap-to-act + Copy on every field, Mail VIP, groups + imported categories, Recent Mail, and read-only Linked Tasks chips', async () => {
+  it('renders 4-button quick-action bar (Call/SMS/Email/Add to Tasks + multi-value picker), tap-to-act + Copy on every field, Mail VIP, groups + imported categories, Recent Mail, and interactive Waiting On & Linked Tasks with inline checkboxes', async () => {
     const metrics = mockViewport(390, 844);
     const server = createFakeDetailServer();
     const openUrl = jest.fn().mockResolvedValue(undefined);
@@ -645,14 +711,16 @@ describe('ContactDetailPane', () => {
         expect(screen.getByTestId('contact-detail-name').props.children).toBe('Ada Lovelace');
         expect(screen.getByTestId('contact-mail-vip-toggle')).toBeTruthy();
         expect(screen.getByText('Engine blueprints')).toBeTruthy();
-        expect(screen.getByTestId('contact-linked-task-tsk_1')).toBeTruthy();
+        expect(screen.getByTestId('linked-task-row-T-42')).toBeTruthy();
+        expect(screen.getByTestId('contact-waiting-on-tasks')).toBeTruthy();
+        expect(screen.getByTestId('linked-task-row-T-43')).toBeTruthy();
       });
 
-      // Strictly 3 quick-action buttons (Call, Message, Email); no Add to Tasks in Wave 1.
+      // Wave 2 4-button quick-action bar (Call, Message, Email, Add to Tasks).
       expect(screen.getByTestId('contact-quick-call')).toBeTruthy();
       expect(screen.getByTestId('contact-quick-sms')).toBeTruthy();
       expect(screen.getByTestId('contact-quick-email')).toBeTruthy();
-      expect(screen.queryByText(/add to tasks/i)).toBeNull();
+      expect(screen.getByTestId('contact-quick-add-to-tasks')).toBeTruthy();
 
       // Multi-phone Call opens quick picker and dials selected number via tel:.
       await fireEvent.press(screen.getByTestId('contact-quick-call'));
@@ -750,10 +818,39 @@ describe('ContactDetailPane', () => {
         'with:"ada@example.com" with:"ada.home@example.net"',
       );
 
-      // Linked Tasks uses plain read-only UnbuiltAppLinkChip (no onPress).
-      const linkedChip = screen.getByTestId('contact-linked-task-tsk_1');
-      expect(linkedChip.props.accessibilityRole).toBe('text');
-      expect(linkedChip.props.onPress).toBeUndefined();
+      // Linked Tasks & Waiting On Tasks have working inline checkboxes (#1126).
+      await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-43'));
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) => r.method === 'POST' && r.path === '/api/v1/tasks/tsk_wait/complete',
+          ),
+        ).toBe(true);
+      });
+
+      // 4th quick-action button ("Add to Tasks") opens AddToTasksSheet -> New task pre-filled with "Waiting on @Ada Lovelace".
+      await fireEvent.press(screen.getByTestId('contact-quick-add-to-tasks'));
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-tasks-new-task')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe(
+          'Waiting on @Ada Lovelace',
+        );
+      });
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) =>
+              r.method === 'POST' &&
+              r.path === '/api/v1/tasks' &&
+              JSON.stringify(r.body).includes('"waiting_on"') &&
+              JSON.stringify(r.body).includes('cnt_ada'),
+          ),
+        ).toBe(true);
+      });
     } finally {
       await view.unmount();
       queryClient.clear();
@@ -1101,6 +1198,327 @@ describe('ContactEditorSheet', () => {
             value: '1952-01-01',
           }),
         ]),
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('opens ContactPhotoCropModal, exports pinch/pan custom <=512x512 crop, saves, evicts AuthorizedImage cache, and invalidates ["mail", "sender-photos"]', async () => {
+    const metrics = mockViewport(390, 844);
+    const books = [makeBook({ id: 'ab_personal', writable: true, photos_writable: true })];
+    const original = makeDetail({
+      id: 'cnt_ada',
+      etag: '"etag-ada-v1"',
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      has_photo: true,
+      photo_url: '/api/v1/contacts/cnt_ada/photo',
+    });
+
+    const requests: RecordedRequest[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      const method = req.method.toUpperCase();
+      const rawBody = method !== 'GET' ? await req.text() : '';
+      const headers: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      requests.push({
+        method,
+        path: url.pathname,
+        search: url.search,
+        headers,
+        body: rawBody ? JSON.parse(rawBody) : undefined,
+      });
+
+      if (method === 'PATCH' && url.pathname === '/api/v1/contacts/cnt_ada') {
+        const parsedBody = rawBody ? (JSON.parse(rawBody) as { photo?: string }) : {};
+        const removed = parsedBody.photo === '';
+        return jsonResponse(
+          {
+            ...original,
+            etag: removed ? '"etag-ada-v3"' : '"etag-ada-v2"',
+            has_photo: !removed,
+            photo_url: removed ? undefined : '/api/v1/contacts/cnt_ada/photo',
+          },
+          200,
+          { ETag: removed ? '"etag-ada-v3"' : '"etag-ada-v2"' },
+        );
+      }
+      return jsonResponse({ title: 'Not found' }, 404);
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: fakeFetch,
+      auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
+    });
+
+    const cropCalls: { originX: number; originY: number; width: number; height: number }[] = [];
+    const resizeCalls: { width?: number; height?: number }[] = [];
+    const fakeManipulator = {
+      manipulate: jest.fn(() => ({
+        crop: jest.fn((rect: { originX: number; originY: number; width: number; height: number }) => {
+          cropCalls.push(rect);
+          return {
+            resize: jest.fn((size: { width?: number; height?: number }) => {
+              resizeCalls.push(size);
+              return {
+                renderAsync: jest.fn(async () => ({
+                  saveAsync: jest.fn(async () => ({
+                    uri: 'file:///cropped.jpg',
+                    width: size.width ?? 400,
+                    height: size.height ?? 400,
+                    base64: 'CUSTOMCROP',
+                  })),
+                })),
+              };
+            }),
+          };
+        }),
+      })),
+    };
+
+    const pickPhotoAsset = jest.fn().mockResolvedValue({
+      uri: 'file:///picked-landscape.jpg',
+      width: 1600,
+      height: 800,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+    const evictSpy = jest.spyOn(AuthorizedImageModule, 'evictAuthorizedImageCache');
+    const onSaved = jest.fn();
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialMode="light">
+            <ContactEditorSheet
+              mode="edit"
+              contact={original}
+              etag={original.etag}
+              books={books}
+              apiClient={apiClient}
+              pickPhotoAsset={pickPhotoAsset}
+              photoManipulator={fakeManipulator}
+              onSaved={onSaved}
+              onClose={jest.fn()}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      // Pick photo opens interactive ContactPhotoCropModal (not silent center-crop)
+      await fireEvent.press(screen.getByTestId('contact-editor-photo-pick'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-photo-crop-modal')).toBeTruthy();
+      });
+
+      // Pinch to 2x zoom and pan right (+200pt) to frame the left-center of the 1600x800 landscape photo
+      const getMockGesture = (
+        GestureHandler as unknown as {
+          __getMockGestureByTestId: (id: string) => {
+            handlers: {
+              onUpdate?: (e: Record<string, unknown>) => void;
+              onEnd?: (e: Record<string, unknown>, success: boolean) => void;
+            };
+          } | undefined;
+        }
+      ).__getMockGestureByTestId;
+
+      const pinchGesture = getMockGesture('contact-photo-crop-pinch');
+      const panGesture = getMockGesture('contact-photo-crop-pan');
+      const doubleTapGesture = getMockGesture('contact-photo-crop-double-tap');
+      expect(pinchGesture).toBeDefined();
+      expect(panGesture).toBeDefined();
+      expect(doubleTapGesture).toBeDefined();
+
+      // Double-tap zooms in to 2.5x and double-tap again resets back to 1.0x
+      await act(async () => {
+        doubleTapGesture?.handlers.onEnd?.({ x: 160, y: 160 }, true);
+      });
+      expect(screen.getByText('2.5×')).toBeTruthy();
+      await act(async () => {
+        doubleTapGesture?.handlers.onEnd?.({ x: 160, y: 160 }, true);
+      });
+      expect(screen.getByText('1.0×')).toBeTruthy();
+
+      await act(async () => {
+        pinchGesture?.handlers.onUpdate?.({ scale: 2 });
+        pinchGesture?.handlers.onEnd?.({ scale: 2 }, true);
+        panGesture?.handlers.onUpdate?.({ translationX: 200, translationY: 0 });
+        panGesture?.handlers.onEnd?.({ translationX: 200, translationY: 0 }, true);
+      });
+
+      // Confirm crop -> exports exact custom square crop <=512x512 (not silent 800x800 center crop!)
+      await fireEvent.press(screen.getByTestId('contact-photo-crop-confirm'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-photo-crop-modal')).toBeNull();
+      });
+
+      expect(cropCalls).toHaveLength(1);
+      // At 2x zoom on 1600x800, crop side is 400x400 (<=512, never upscaled) and shifted left of center (< 600)
+      expect(cropCalls[0]!.width).toBe(400);
+      expect(cropCalls[0]!.height).toBe(400);
+      expect(cropCalls[0]!.originX).toBeLessThan(600);
+      expect(resizeCalls[0]).toEqual({ width: 400, height: 400 });
+
+      // Save contact -> sends custom JPEG, evicts AuthorizedImage cache, invalidates ['mail', 'sender-photos']
+      await fireEvent.press(screen.getByTestId('contact-editor-save'));
+      await waitFor(() => {
+        expect(onSaved).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 'cnt_ada' }),
+          '"etag-ada-v2"',
+        );
+      });
+
+      const patchReq = requests.find(
+        (r) => r.method === 'PATCH' && r.path === '/api/v1/contacts/cnt_ada',
+      );
+      expect(patchReq?.body).toEqual({
+        photo: 'data:image/jpeg;base64,CUSTOMCROP',
+      });
+      expect(evictSpy).toHaveBeenCalledWith('/api/v1/contacts/cnt_ada/photo', undefined);
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['mail', 'sender-photos'],
+      });
+
+      // Now remove photo and save -> sends photo: "" and also evicts + invalidates sender-photos
+      evictSpy.mockClear();
+      invalidateSpy.mockClear();
+      await fireEvent.press(screen.getByTestId('contact-editor-photo-remove'));
+      await fireEvent.press(screen.getByTestId('contact-editor-save'));
+      await waitFor(() => {
+        expect(onSaved).toHaveBeenCalledTimes(2);
+      });
+      expect(evictSpy).toHaveBeenCalledWith('/api/v1/contacts/cnt_ada/photo', undefined);
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['mail', 'sender-photos'],
+      });
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  it('handles simultaneous pinch+pan with 2->1 finger lift without jump, off-center focal zoom, and 0-dimension photo safety', async () => {
+    const metrics = mockViewport(390, 844);
+    const cropCalls: { originX: number; originY: number; width: number; height: number }[] = [];
+    const fakeManipulator = {
+      manipulate: jest.fn(() => ({
+        crop: jest.fn((rect: { originX: number; originY: number; width: number; height: number }) => {
+          cropCalls.push(rect);
+          return {
+            resize: jest.fn((size: { width?: number; height?: number }) => ({
+              renderAsync: jest.fn(async () => ({
+                saveAsync: jest.fn(async () => ({
+                  uri: 'file:///sim.jpg',
+                  width: size.width ?? 512,
+                  height: size.height ?? 512,
+                  base64: 'SIMCROP',
+                })),
+              })),
+            })),
+          };
+        }),
+      })),
+    };
+
+    const onConfirm = jest.fn();
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialMode="dark">
+          <ContactPhotoCropModal
+            visible
+            asset={{ uri: 'file:///square.jpg', width: 1000, height: 1000 }}
+            manipulator={fakeManipulator}
+            onCancel={jest.fn()}
+            onConfirm={onConfirm}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      const getMockGesture = (
+        GestureHandler as unknown as {
+          __getMockGestureByTestId: (id: string) => {
+            handlers: {
+              onStart?: (e: Record<string, unknown>) => void;
+              onUpdate?: (e: Record<string, unknown>) => void;
+              onEnd?: (e: Record<string, unknown>, success: boolean) => void;
+            };
+          } | undefined;
+        }
+      ).__getMockGestureByTestId;
+
+      const pinch = getMockGesture('contact-photo-crop-pinch');
+      const pan = getMockGesture('contact-photo-crop-pan');
+      expect(pinch).toBeDefined();
+      expect(pan).toBeDefined();
+
+      // Viewport width on 390pt phone = min(390 - 48, 320) = 320 (center = 160, 160).
+      // Start simultaneous pinch (centered) + pan right by +40pt, then lift 1 finger (pinch ends),
+      // then continue dragging right to cumulative translationX = +60pt (+20pt more).
+      // Without double-counting, total translationX = +60pt (NOT +40 + 60 = +100pt!).
+      await act(async () => {
+        pinch?.handlers.onStart?.({});
+        pan?.handlers.onStart?.({});
+        pinch?.handlers.onUpdate?.({ scale: 2, focalX: 160, focalY: 160 });
+        pan?.handlers.onUpdate?.({ translationX: 40, translationY: 0 });
+        // Lift 1 finger: pinch finishes while pan continues
+        pinch?.handlers.onEnd?.({ scale: 2, focalX: 160, focalY: 160 }, true);
+        pan?.handlers.onUpdate?.({ translationX: 60, translationY: 0 });
+        pan?.handlers.onEnd?.({ translationX: 60, translationY: 0 }, true);
+      });
+
+      await fireEvent.press(screen.getByTestId('contact-photo-crop-confirm'));
+      await waitFor(() => {
+        expect(onConfirm).toHaveBeenCalledTimes(1);
+      });
+
+      // Exact math check for 1000x1000 at 2x zoom, viewport 320, tx = +60:
+      // effectiveScale = (320 / 1000) * 2 = 0.64; dispW = 640
+      // originX = round(((640 - 320)/2 - 60) / 0.64) = round(100 / 0.64) = 156 (whereas double-counted +100 would yield 94!)
+      expect(cropCalls[0]).toEqual({
+        originX: 156,
+        originY: 250,
+        width: 500,
+        height: 500,
+      });
+
+      // Verify 0-dimension photo never collapses to 1x1 crop
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialMode="dark">
+            <ContactPhotoCropModal
+              visible
+              asset={{ uri: 'file:///zero.jpg', width: 0, height: 0 }}
+              manipulator={fakeManipulator}
+              onCancel={jest.fn()}
+              onConfirm={onConfirm}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.press(screen.getByTestId('contact-photo-crop-confirm'));
+      await waitFor(() => {
+        expect(onConfirm).toHaveBeenCalledTimes(2);
+      });
+      expect(cropCalls[1]).toEqual({
+        originX: 0,
+        originY: 0,
+        width: 512,
+        height: 512,
       });
     } finally {
       await view.unmount();

@@ -55,7 +55,7 @@ export interface WritableCalendarPickerProps {
 
 const DEFAULT_SWATCH_COLOR = '#3b82f6';
 
-function safeSwatchColor(color?: string | null): string {
+export function safeSwatchColor(color?: string | null): string {
   const trimmed = color?.trim() ?? '';
   return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : DEFAULT_SWATCH_COLOR;
 }

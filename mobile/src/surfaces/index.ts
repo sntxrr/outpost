@@ -1,4 +1,16 @@
 export { HairlineDivider, type HairlineDividerProps } from './HairlineDivider';
+export { MODAL_SUPPORTED_ORIENTATIONS } from './modal-orientations';
+export {
+  AVATAR_SWATCHES_DARK,
+  AVATAR_SWATCHES_LIGHT,
+  PersonAvatar,
+  personAvatarHue,
+  personAvatarInitials,
+  personAvatarSwatch,
+  type PersonAvatarPhotoSource,
+  type PersonAvatarProps,
+  type PersonAvatarSwatch,
+} from './PersonAvatar';
 export { shadowTokenToStyle } from './shadows';
 export {
   SurfaceCard,
@@ -7,5 +19,40 @@ export {
   type SurfaceRowProps,
 } from './SurfaceCard';
 export { SurfaceSection, type SurfaceSectionProps } from './SurfaceSection';
+export {
+  SwipeableRow,
+  type SwipeActionTone,
+  type SwipeableExternalGesture,
+  type SwipeableRowAction,
+  type SwipeableRowProps,
+} from './SwipeableRow';
+export {
+  SWIPE_ACTIVE_OFFSET_X,
+  SWIPE_CLOSE_DRAG_THRESHOLD,
+  SWIPE_CLOSE_FLICK_VELOCITY,
+  SWIPE_CLOSING_VELOCITY_COMMIT_BLOCK,
+  SWIPE_CLOSING_VELOCITY_OPEN_BLOCK,
+  SWIPE_COMMIT_EXTRA_BEYOND_TRAY,
+  SWIPE_COMMIT_ROW_RATIO,
+  SWIPE_DEFAULT_ACTION_WIDTH,
+  SWIPE_DEFAULT_ROW_WIDTH,
+  SWIPE_FAIL_OFFSET_Y,
+  SWIPE_LEFT_BEZEL_EXCLUSION,
+  SWIPE_OPEN_FLICK_VELOCITY,
+  SWIPE_REVEAL_MIN_DISTANCE,
+  SWIPE_SPRING_CONFIG,
+  applySwipeResistance,
+  computeCommitThreshold,
+  computeSwipeDragStep,
+  isTouchInLeftBezel,
+  resolvePanActiveOffsetX,
+  resolvePanHitSlop,
+  resolveSwipeRelease,
+  type SwipeDragStepResult,
+  type SwipeGestureInput,
+  type SwipeReleaseOutcome,
+  type SwipeReleaseResult,
+  type SwipeSide,
+} from './swipeable-row-math';
 export { TwoPaneLayout, type TwoPaneLayoutProps } from './TwoPaneLayout';
 export { WorkSurface, type WorkSurfaceProps } from './WorkSurface';

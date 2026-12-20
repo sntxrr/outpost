@@ -47,6 +47,10 @@ export const ALL_PILLAR_CSS = new Set([
   'src/drive/drive.css',
   'src/contacts/contacts.css',
   'src/notes/notes.css',
+  '../packages/notes-editor-core/src/styles/editor.css',
+  '../packages/notes-editor-core/src/external-links.css',
+  '../packages/notes-editor-core/src/item-links.css',
+  '../packages/notes-editor-core/src/table-editor.css',
 ]);
 
 // Signed-in /mail legitimately loads src/mail/mail.css; all other Pillar stylesheets

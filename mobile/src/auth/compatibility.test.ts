@@ -409,4 +409,25 @@ describe('named capability gating (ADR-0037)', () => {
     expect(gate.has(MOBILE_CAPABILITIES.UNIFIED_CONTACTS)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS)).toBe(false);
   });
+
+  it('registers Wave 2 calendar_response_idempotency mapped to Outpost 1.1.0', () => {
+    expect(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY).toBe(
+      'calendar_response_idempotency',
+    );
+    expect(
+      CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY],
+    ).toBe('1.1.0');
+    expect(
+      getCapabilityMinServerVersion(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY),
+    ).toBe('1.1.0');
+    expect(
+      formatCapabilityGateMessage(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY),
+    ).toBe('Needs Outpost server 1.1.0 or later');
+
+    const withCap = createCapabilityGate([MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY]);
+    expect(withCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(true);
+
+    const withoutCap = createCapabilityGate([MOBILE_CAPABILITIES.MOBILE_OAUTH]);
+    expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(false);
+  });
 });

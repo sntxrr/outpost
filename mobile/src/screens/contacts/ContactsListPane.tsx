@@ -19,6 +19,7 @@ import {
   type ListRenderItemInfo,
 } from 'react-native';
 
+import { PersonAvatar } from '@/surfaces';
 import { useTheme, type ResolvedTheme } from '@/theme';
 
 import { AlphabetRail } from './AlphabetRail';
@@ -147,19 +148,18 @@ const ContactRowItem = memo(function ContactRowItem({
           </View>
         ) : null}
 
-        <View
-          style={[
-            styles.avatar,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.borderHairline,
-            },
-          ]}
-        >
-          <Text style={[typography.caption, styles.avatarText, { color: colors.textSecondary }]}>
-            {initials}
-          </Text>
-        </View>
+        <PersonAvatar
+          testID={`contact-avatar-${contact.id}`}
+          imageTestID={`contact-avatar-image-${contact.id}`}
+          initialsTestID={`contact-avatar-initials-${contact.id}`}
+          name={displayName}
+          email={contact.email}
+          initials={initials}
+          colorSeed={contact.email?.trim() || contact.id || displayName}
+          photoUrl={contact.photo_url}
+          photoSource="contact"
+          size={34}
+        />
 
         <View style={styles.textBlock}>
           <View style={styles.nameRow}>
@@ -635,18 +635,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-  },
-  avatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  avatarText: {
-    fontWeight: '600',
   },
   textBlock: {
     flex: 1,

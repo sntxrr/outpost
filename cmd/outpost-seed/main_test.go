@@ -140,8 +140,8 @@ func TestOutpostSeedCLIShowcaseJSON(t *testing.T) {
 	if res.Anchor != "2026-12-08T09:00:00-08:00" {
 		t.Errorf("Anchor = %q, want 2026-12-08T09:00:00-08:00", res.Anchor)
 	}
-	if res.Counts.MailMessages != 8 || res.Counts.CalendarEvents != 13 || res.Counts.AddressBooks != 3 || res.Counts.Contacts != 34 || res.Counts.ContactGroups != 5 ||
-		res.Counts.Tasks != 13 || res.Counts.Notes != 10 || res.Counts.DriveFiles != 7 || res.Counts.ShareLinks != 1 {
+	if res.Counts.MailMessages != 8 || res.Counts.CalendarEvents != 17 || res.Counts.AddressBooks != 3 || res.Counts.Contacts != 34 || res.Counts.ContactGroups != 5 ||
+		res.Counts.Tasks != 17 || res.Counts.Notes != 10 || res.Counts.DriveFiles != 7 || res.Counts.ShareLinks != 1 {
 		t.Fatalf("unexpected showcase counts: %+v", res.Counts)
 	}
 	if res.SQLiteBusyLogs != 0 {
@@ -173,7 +173,7 @@ func TestOutpostSeedCLIShowcaseTextAndPasswordOverride(t *testing.T) {
 		"maya@linhome.example",
 		"maya",
 		"custom-showcase-pass",
-		"Tasks: 13 tasks",
+		"Tasks: 17 tasks",
 		"Share Links: 1 active",
 		"SQLite busy logs: 0",
 	} {

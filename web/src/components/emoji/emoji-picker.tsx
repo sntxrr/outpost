@@ -47,7 +47,7 @@ import {
   type EmojiEntry,
   type SkinTone,
 } from './emoji-data';
-import './emoji.css';
+import '@outpost/notes-editor-core/styles/emoji.css';
 
 const GRID_COLUMNS = 8;
 

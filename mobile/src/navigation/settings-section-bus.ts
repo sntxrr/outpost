@@ -3,6 +3,8 @@ import { useSyncExternalStore } from 'react';
 export type RequestedSettingsSectionId =
   | 'appearance'
   | 'mail'
+  | 'calendar'
+  | 'tasks'
   | 'security'
   | 'storage'
   | 'dev-diagnostics';

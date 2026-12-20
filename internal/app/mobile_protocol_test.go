@@ -59,6 +59,7 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 	}
 	for _, want := range []string{
 		"address_book_colors",
+		"calendar_response_idempotency",
 		"mail_draft_idempotency",
 		"mail_invitation_idempotency",
 		"mail_swipe_preferences",

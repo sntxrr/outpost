@@ -1,15 +1,17 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Print from 'expo-print';
 import {
   Archive,
   ArchiveRestore,
+  CalendarPlus,
   Clock,
   Crown,
   Ellipsis,
   FolderInput,
   Forward,
   Layers,
+  ListPlus,
   Mail,
   MailOpen,
   Pin,
@@ -22,7 +24,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -41,11 +43,20 @@ import {
   computePhoneBottomBarPaddingBottom,
   openComposer,
   registerOverlayDetailRenderer,
-  UnbuiltAppLinkChip,
   useShellPhoneBottomBar,
   type OverlayTargetResolution,
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
+import {
+  CalendarQuickCreateSheet,
+  type CalendarEventEditorDraft,
+} from '@/screens/calendar/CalendarQuickCreateSheet';
+import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
+import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
+import {
+  prepareMailAddToCalendarSeed,
+  type MailCalendarQuickSeed,
+} from '@/screens/tasks/cross-app-helpers';
 import type { CacheStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
@@ -54,12 +65,16 @@ import type { MailMarkReadDelay } from '../settings/mail-settings-service';
 import { MessageReaderCard } from './MessageReaderCard';
 import { PersonActionSheet } from './PersonActionSheet';
 import {
+  buildSenderPhotoBatchKey,
   buildSnoozePresets,
   canOverrideMailView,
   executeMailTriageAction,
   folderDisplayLabel,
+  invalidateMailSenderPhotos,
+  lookupSenderPhotosForTargets,
   MAIL_QUERY_KEYS,
   normalizeSenderEmail,
+  resolveRowAvatar,
   type EmailListItem,
   type MailAccountResource,
   type MailAddress,
@@ -70,16 +85,23 @@ import {
   type MailMessageDetail,
   type MailTriageActionKind,
   type MailViewResource,
+  type SenderPhoto,
+  type SenderPhotoTarget,
 } from './mail-queries';
 
 /** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
 export const SHORT_PAUSE_READ_DELAY_MS = 1500;
 
-interface LinkedTaskSummary {
-  readonly id: string;
-  readonly ref?: string;
-  readonly title: string;
-}
+const LazyCalendarEventEditorSheet = React.lazy(async () => {
+  try {
+    const mod = await import('@/screens/calendar/CalendarEventEditorSheet');
+    return { default: mod.CalendarEventEditorSheet };
+  } catch {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('@/screens/calendar/CalendarEventEditorSheet') as typeof import('@/screens/calendar/CalendarEventEditorSheet');
+    return { default: mod.CalendarEventEditorSheet };
+  }
+});
 
 function escapeHtml(text: string): string {
   return text
@@ -124,6 +146,7 @@ export interface EmailThreadViewProps {
   readonly threadId?: string;
   readonly messageId?: string;
   readonly item?: EmailListItem;
+  readonly senderPhotos?: ReadonlyMap<string, SenderPhoto>;
   readonly folderRole?: string;
   readonly accounts?: readonly MailAccountResource[];
   readonly folders?: readonly MailFolderResource[];
@@ -181,6 +204,7 @@ export function EmailThreadView({
   threadId,
   messageId,
   item,
+  senderPhotos: providedSenderPhotos,
   folderRole,
   accounts = [],
   folders = [],
@@ -212,8 +236,9 @@ export function EmailThreadView({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, effectiveSurface } = useTheme();
+  const { theme, colorScheme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
+  const isDark = colorScheme === 'dark';
   const queryClient = useQueryClient();
 
   const apiClient =
@@ -531,38 +556,6 @@ export function EmailThreadView({
     [selectionScopeKey],
   );
 
-  // Linked Tasks query -> rendered strictly as plain read-only UnbuiltAppLinkChip (no Wave 2 Add to Tasks!)
-  const linkedTasksKey = activeMessageIds.join(',');
-  const linkedTasksQuery = useQuery<readonly LinkedTaskSummary[]>({
-    queryKey: MAIL_QUERY_KEYS.linkedTasks(linkedTasksKey),
-    enabled: Boolean(apiClient) && !isOffline && activeMessageIds.length > 0,
-    staleTime: 60_000,
-    queryFn: async ({ signal }) => {
-      if (!apiClient || activeMessageIds.length === 0) {
-        return [];
-      }
-      const seen = new Set<string>();
-      const tasks: LinkedTaskSummary[] = [];
-      for (const msgId of activeMessageIds.slice(0, 10)) {
-        const res = await apiClient.GET('/api/v1/tasks/linked', {
-          signal,
-          params: { query: { kind: 'email', target_id: msgId } },
-        });
-        if (res.response.ok && res.data?.items) {
-          for (const t of res.data.items) {
-            if (!t.id || seen.has(t.id)) {
-              continue;
-            }
-            seen.add(t.id);
-            tasks.push({ id: t.id, ref: t.ref, title: t.title });
-          }
-        }
-      }
-      return tasks;
-    },
-  });
-  const linkedTasks = linkedTasksQuery.data ?? [];
-
   // Track rendered HTML per message for Print (`expo-print`)
   const preparedHtmlMapRef = useRef<Record<string, string | null>>({});
   const handlePreparedHtmlChange = useCallback((msgId: string, html: string | null) => {
@@ -575,7 +568,87 @@ export function EmailThreadView({
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [viewsOpen, setViewsOpen] = useState(false);
+  const [addToTasksOpen, setAddToTasksOpen] = useState(false);
+  const [calendarQuickSeed, setCalendarQuickSeed] = useState<MailCalendarQuickSeed | null>(null);
+  const [calendarEditorDraft, setCalendarEditorDraft] = useState<CalendarEventEditorDraft | null>(
+    null,
+  );
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  // Fetch Contact photos & verified BIMI logos for all messages and people in this thread
+  const threadPhotoTargets = useMemo<readonly SenderPhotoTarget[]>(() => {
+    const targets: SenderPhotoTarget[] = [];
+    for (const msg of threadMessages) {
+      targets.push({
+        email: msg.from?.address,
+        messageId: msg.id,
+      });
+      for (const recipient of msg.to ?? []) {
+        targets.push({ email: recipient.address });
+      }
+      const detailMsg = msg as MailMessageDetail;
+      for (const recipient of detailMsg.cc ?? []) {
+        targets.push({ email: recipient.address });
+      }
+      for (const recipient of detailMsg.bcc ?? []) {
+        targets.push({ email: recipient.address });
+      }
+      for (const recipient of detailMsg.reply_to ?? []) {
+        targets.push({ email: recipient.address });
+      }
+    }
+    return targets;
+  }, [threadMessages]);
+
+  const threadPhotoKey = useMemo(
+    () => buildSenderPhotoBatchKey(threadPhotoTargets),
+    [threadPhotoTargets],
+  );
+
+  const threadSenderPhotosQuery = useQuery<ReadonlyMap<string, SenderPhoto>>({
+    queryKey: MAIL_QUERY_KEYS.senderPhotos(threadPhotoKey),
+    enabled: Boolean(apiClient) && !isOffline && threadPhotoKey.length > 0,
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return new Map();
+      }
+      return lookupSenderPhotosForTargets(apiClient, threadPhotoTargets, signal);
+    },
+  });
+
+  const mergedSenderPhotos = useMemo<ReadonlyMap<string, SenderPhoto>>(() => {
+    const fetched = threadSenderPhotosQuery.data;
+    if (!providedSenderPhotos || providedSenderPhotos.size === 0) {
+      return fetched ?? new Map();
+    }
+    if (!fetched || fetched.size === 0) {
+      return providedSenderPhotos;
+    }
+    const merged = new Map(providedSenderPhotos);
+    for (const [key, photo] of fetched) {
+      merged.set(key, photo);
+    }
+    return merged;
+  }, [providedSenderPhotos, threadSenderPhotosQuery.data]);
+
+  const activePersonAvatar = useMemo(() => {
+    if (!activePerson) {
+      return null;
+    }
+    const matchingMsg = threadMessages.find(
+      (m) =>
+        normalizeSenderEmail(m.from?.address) === normalizeSenderEmail(activePerson.address),
+    );
+    return resolveRowAvatar({
+      sender: activePerson,
+      messageId: matchingMsg?.id,
+      photos: mergedSenderPhotos,
+      instanceUrl,
+      isDark,
+    });
+  }, [activePerson, instanceUrl, isDark, mergedSenderPhotos, threadMessages]);
 
   // Folder suggestions (Suggested + Recent) for Move to folder sheet
   const suggestionsKey = `${activeAccountId}:${activeMessageIds.join(',')}`;
@@ -726,6 +799,20 @@ export function EmailThreadView({
     },
     [activeAccountId, primaryMessageId, primarySender, subject, targetThreadId],
   );
+
+  const handleAddToCalendar = useCallback(async () => {
+    setMoreOpen(false);
+    const seed = await prepareMailAddToCalendarSeed({
+      apiClient,
+      isOffline,
+      messageId: primaryMessageId,
+      subject,
+      senderName: primarySender?.name,
+      senderAddress: primarySender?.address,
+      timezone: dateTimePrefs?.timezone,
+    });
+    setCalendarQuickSeed(seed);
+  }, [apiClient, dateTimePrefs?.timezone, isOffline, primaryMessageId, primarySender, subject]);
 
   const handlePrint = useCallback(async () => {
     setMoreOpen(false);
@@ -1081,6 +1168,38 @@ export function EmailThreadView({
         >
           <Pin size={16} color={isPinned ? colors.accentText : colors.textPrimary} strokeWidth={1.85} />
         </Pressable>
+
+        {primaryMessageId ? (
+          <Pressable
+            testID="email-reader-toolbar-add-to-tasks"
+            onPress={() => setAddToTasksOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Add to Tasks"
+            style={({ pressed }) => [
+              styles.toolbarBtn,
+              { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+              pressed && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          </Pressable>
+        ) : null}
+
+        {primaryMessageId ? (
+          <Pressable
+            testID="email-reader-toolbar-add-to-calendar"
+            onPress={() => void handleAddToCalendar()}
+            accessibilityRole="button"
+            accessibilityLabel="Add to calendar"
+            style={({ pressed }) => [
+              styles.toolbarBtn,
+              { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+              pressed && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          </Pressable>
+        ) : null}
       </View>
 
       <View style={styles.toolbarGroup}>
@@ -1196,17 +1315,20 @@ export function EmailThreadView({
           </Text>
         ) : null}
 
-        {/* Linked Tasks rendered strictly as plain read-only #1085 UnbuiltAppLinkChip */}
-        {linkedTasks.length > 0 ? (
-          <View testID="email-reader-linked-tasks" style={styles.linkedTasksWrap}>
-            {linkedTasks.map((task) => (
-              <UnbuiltAppLinkChip
-                key={task.id}
-                appId="tasks"
-                label={task.title}
-              />
-            ))}
-          </View>
+        {/* Wave 2 interactive inline-checkbox Linked Tasks (#1126) */}
+        {activeMessageIds.length > 0 ? (
+          <LinkedTasksSection
+            testID="email-reader-linked-tasks"
+            kind="email"
+            targetIds={activeMessageIds}
+            primaryTargetId={primaryMessageId}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            queueEngine={queueEngine}
+            stagingStore={mobileRuntime?.wave2StagingStore ?? null}
+            isOffline={isOffline}
+          />
         ) : null}
 
         {/* Loading hydration state for thread/message */}
@@ -1246,6 +1368,7 @@ export function EmailThreadView({
                 calendarDefaultId={calendarDefaultId}
                 dateTimePrefs={dateTimePrefs}
                 vipEmails={vipEmails}
+                senderPhotos={mergedSenderPhotos}
                 apiClient={apiClient}
                 queueEngine={queueEngine}
                 cacheStore={cacheStore}
@@ -1277,6 +1400,14 @@ export function EmailThreadView({
       <PersonActionSheet
         visible={activePerson !== null}
         person={activePerson}
+        photoUrl={
+          activePersonAvatar &&
+          (activePersonAvatar.kind === 'contact' || activePersonAvatar.kind === 'bimi')
+            ? activePersonAvatar.url
+            : null
+        }
+        photoSource={activePersonAvatar?.kind === 'bimi' ? 'bimi' : 'contact'}
+        instanceUrl={instanceUrl}
         isVip={Boolean(
           activePerson?.address && vipEmails.has(normalizeSenderEmail(activePerson.address)),
         )}
@@ -1284,6 +1415,9 @@ export function EmailThreadView({
         isOffline={isOffline}
         apiClient={apiClient}
         onClose={() => setActivePerson(null)}
+        onContactAdded={() => {
+          void invalidateMailSenderPhotos(queryClient);
+        }}
         onVipChanged={() => {
           void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
         }}
@@ -1347,6 +1481,25 @@ export function EmailThreadView({
                 handleCompose('forward');
               }}
             />
+            {primaryMessageId ? (
+              <OverflowItem
+                testID="email-reader-more-add-to-tasks"
+                icon={<ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+                label="Add to Tasks"
+                onPress={() => {
+                  setMoreOpen(false);
+                  setAddToTasksOpen(true);
+                }}
+              />
+            ) : null}
+            {primaryMessageId ? (
+              <OverflowItem
+                testID="email-reader-more-add-to-calendar"
+                icon={<CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+                label="Add to calendar"
+                onPress={() => void handleAddToCalendar()}
+              />
+            ) : null}
             <OverflowItem
               testID="email-reader-more-move"
               icon={<FolderInput size={16} color={colors.textPrimary} strokeWidth={1.85} />}
@@ -1680,6 +1833,81 @@ export function EmailThreadView({
           </View>
         </View>
       </Modal>
+
+      {/* Wave 2 "Add to Tasks" sheet (#1126) */}
+      {primaryMessageId ? (
+        <AddToTasksSheet
+          visible={addToTasksOpen}
+          target={{ kind: 'email', id: primaryMessageId, title: subject }}
+          dateTimePrefs={dateTimePrefs}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          queueEngine={queueEngine}
+          stagingStore={mobileRuntime?.wave2StagingStore ?? null}
+          isOffline={isOffline}
+          onClose={() => setAddToTasksOpen(false)}
+        />
+      ) : null}
+
+      {/* Wave 2 "Add to calendar" Quick-Create & Full Editor sheets (#1126) */}
+      <CalendarQuickCreateSheet
+        visible={calendarQuickSeed !== null}
+        initialSummary={calendarQuickSeed?.summary}
+        initialAllDay={calendarQuickSeed?.allDay}
+        initialDate={calendarQuickSeed?.date}
+        initialEndDate={calendarQuickSeed?.endDate}
+        initialStartTime={calendarQuickSeed?.startTime}
+        initialEndTime={calendarQuickSeed?.endTime}
+        initialLocation={calendarQuickSeed?.location}
+        initialUrl={calendarQuickSeed?.url}
+        initialLinkedEmail={calendarQuickSeed?.linkedEmail ?? null}
+        defaultCalendarId={calendarDefaultId}
+        calendars={effectiveCalendars}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={calendarQuickSeed?.timezone}
+        apiClient={apiClient}
+        queueEngine={queueEngine}
+        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+        isOffline={isOffline}
+        onMoreOptions={(draft) => {
+          setCalendarQuickSeed(null);
+          setCalendarEditorDraft(draft);
+        }}
+        onSaved={({ queuedOffline }) => {
+          setActionFeedback(
+            queuedOffline
+              ? 'Event saved offline — will sync when connected.'
+              : 'Added to Calendar.',
+          );
+        }}
+        onClose={() => setCalendarQuickSeed(null)}
+      />
+
+      {calendarEditorDraft !== null ? (
+        <Suspense fallback={null}>
+          <LazyCalendarEventEditorSheet
+            visible
+            mode="create"
+            initialDraft={calendarEditorDraft}
+            calendars={effectiveCalendars}
+            defaultCalendarId={calendarDefaultId}
+            dateTimePrefs={dateTimePrefs}
+            deviceTimeZone={calendarEditorDraft.timezone}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+            isOffline={isOffline}
+            onSaved={({ queuedOffline }) => {
+              setActionFeedback(
+                queuedOffline
+                  ? 'Event saved offline — will sync when connected.'
+                  : 'Added to Calendar.',
+              );
+            }}
+            onClose={() => setCalendarEditorDraft(null)}
+          />
+        </Suspense>
+      ) : null}
     </View>
   );
 }
@@ -1800,12 +2028,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 8,
     paddingVertical: 2,
-  },
-  linkedTasksWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginBottom: 4,
   },
   loadingWrap: {
     paddingVertical: 24,

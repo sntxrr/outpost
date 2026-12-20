@@ -6,6 +6,10 @@ import {
 } from '@outpost/api-client';
 import type { QueryClient } from '@tanstack/react-query';
 
+import {
+  personAvatarHue,
+  personAvatarSwatch,
+} from '../../surfaces/PersonAvatar';
 import { APP_DRAWER_EDGE_SWIPE_WIDTH } from '../../navigation/AppDrawer';
 import {
   MAIL_PENDING_ACTIONS,
@@ -191,13 +195,13 @@ export const MAIL_QUERY_KEYS = {
   outbox: ['mail', 'outbox'] as const,
   remoteImageSenders: ['mail', 'remote-image-senders'] as const,
   vips: ['mail', 'vips'] as const,
+  senderPhotosPrefix: ['mail', 'sender-photos'] as const,
   senderPhotos: (key: string) => ['mail', 'sender-photos', key] as const,
   conversation: (threadId: string) => ['mail', 'conversation', threadId] as const,
   message: (messageId: string) => ['mail', 'message', messageId] as const,
   messageHtml: (messageId: string, loadRemote: boolean) =>
     ['mail', 'message-html', messageId, loadRemote ? 'remote' : 'blocked'] as const,
   invitation: (messageId: string) => ['mail', 'invitation', messageId] as const,
-  linkedTasks: (key: string) => ['mail', 'linked-tasks', key] as const,
   folderSuggestions: (key: string) => ['mail', 'folder-suggestions', key] as const,
   list: (
     selectionKey: string,
@@ -985,43 +989,8 @@ export function senderInitials(addr?: MailAddress | null): string {
 }
 
 export function senderAvatarHue(seed: string): number {
-  const key = seed.trim().toLowerCase();
-  let hash = 0;
-  for (let i = 0; i < key.length; i += 1) {
-    hash = (hash * 31 + key.charCodeAt(i)) | 0;
-  }
-  return (Math.abs(hash) % 12) * 30;
+  return personAvatarHue(seed);
 }
-
-const AVATAR_SWATCHES_LIGHT = [
-  { bg: '#FDE8E8', fg: '#9B1C1C' },
-  { bg: '#FEECDC', fg: '#9A3412' },
-  { bg: '#FEF3C7', fg: '#92400E' },
-  { bg: '#ECFCCB', fg: '#3F6212' },
-  { bg: '#DCFCE7', fg: '#166534' },
-  { bg: '#CCFBF1', fg: '#115E59' },
-  { bg: '#E0F2FE', fg: '#075985' },
-  { bg: '#DBEAFE', fg: '#1E40AF' },
-  { bg: '#E0E7FF', fg: '#3730A3' },
-  { bg: '#EDE9FE', fg: '#5B21B6' },
-  { bg: '#FAE8FF', fg: '#86198F' },
-  { bg: '#FCE7F3', fg: '#9D174D' },
-] as const;
-
-const AVATAR_SWATCHES_DARK = [
-  { bg: '#451A1A', fg: '#FCA5A5' },
-  { bg: '#431407', fg: '#FDBA74' },
-  { bg: '#451A03', fg: '#FCD34D' },
-  { bg: '#1A2E05', fg: '#BEF264' },
-  { bg: '#052E16', fg: '#86EFAC' },
-  { bg: '#042F2E', fg: '#5EEAD4' },
-  { bg: '#082F49', fg: '#7DD3FC' },
-  { bg: '#172554', fg: '#93C5FD' },
-  { bg: '#1E1B4B', fg: '#A5B4FC' },
-  { bg: '#2E1065', fg: '#C4B5FD' },
-  { bg: '#4A044E', fg: '#F0ABFC' },
-  { bg: '#500724', fg: '#F9A8D4' },
-] as const;
 
 export function senderPhotoEmailKey(email: string): string {
   return `email:${normalizeSenderEmail(email)}`;
@@ -1045,11 +1014,86 @@ export function indexSenderPhotos(items: readonly SenderPhoto[]): Map<string, Se
   return map;
 }
 
+export const MAX_SENDER_PHOTO_BATCH = 100;
+
+export interface SenderPhotoTarget {
+  readonly email?: string | null;
+  readonly messageId?: string | null;
+}
+
+export interface SenderPhotoBatch {
+  readonly addresses: readonly string[];
+  readonly messageIds: readonly string[];
+}
+
+/**
+ * Deduplicates, normalizes, sorts, and chunks sender addresses and `msg_`-prefixed
+ * message IDs into server-sized batches (`<= 100` each) so lists with more than
+ * 100 visible rows still load every Contact photo and BIMI logo.
+ */
+export function chunkSenderPhotoRequests(
+  targets: readonly SenderPhotoTarget[],
+): SenderPhotoBatch[] {
+  const uniqueEmails = new Set<string>();
+  const uniqueMessages = new Set<string>();
+  for (const target of targets) {
+    const email = normalizeSenderEmail(target.email);
+    if (email) {
+      uniqueEmails.add(email);
+    }
+    const mid = (target.messageId ?? '').trim();
+    if (mid.startsWith('msg_')) {
+      uniqueMessages.add(mid);
+    }
+  }
+  const emails = [...uniqueEmails].sort();
+  const messageIds = [...uniqueMessages].sort();
+  const batchCount = Math.max(
+    Math.ceil(emails.length / MAX_SENDER_PHOTO_BATCH),
+    Math.ceil(messageIds.length / MAX_SENDER_PHOTO_BATCH),
+  );
+  const batches: SenderPhotoBatch[] = [];
+  for (let i = 0; i < batchCount; i += 1) {
+    batches.push({
+      addresses: emails.slice(i * MAX_SENDER_PHOTO_BATCH, (i + 1) * MAX_SENDER_PHOTO_BATCH),
+      messageIds: messageIds.slice(i * MAX_SENDER_PHOTO_BATCH, (i + 1) * MAX_SENDER_PHOTO_BATCH),
+    });
+  }
+  return batches;
+}
+
+/**
+ * Builds a deterministic TanStack Query key across ALL visible sender-photo targets
+ * (never truncated at 100 items).
+ */
+export function buildSenderPhotoBatchKey(targets: readonly SenderPhotoTarget[]): string {
+  const batches = chunkSenderPhotoRequests(targets);
+  if (batches.length === 0) {
+    return '';
+  }
+  const allEmails = batches.flatMap((b) => b.addresses);
+  const allMessageIds = batches.flatMap((b) => b.messageIds);
+  return `${allEmails.join(',')}|${allMessageIds.join(',')}`;
+}
+
+/**
+ * Invalidates every cached `['mail', 'sender-photos', ...]` query (called when
+ * the remote-image sender allowlist or a Contact photo changes).
+ */
+export async function invalidateMailSenderPhotos(queryClient: QueryClient): Promise<void> {
+  await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.senderPhotosPrefix });
+}
+
 export interface ResolveRowAvatarInput {
   readonly sender?: MailAddress | null;
   readonly messageId?: string | null;
   readonly photos?: ReadonlyMap<string, SenderPhoto>;
-  /** Optional Workspace remote-image sender allowlist (lowercased addresses). */
+  /**
+   * Deprecated client-side allowlist parameter retained for call-site compatibility.
+   * Server `/api/v1/mail/sender-photos` enforces BIMI verification and remote-image
+   * policy authoritatively, so client-side allowlist filtering is intentionally not
+   * applied here (preventing empty-allowlist loading races from dropping BIMI logos).
+   */
   readonly remoteImageAllowlist?: ReadonlySet<string>;
   /** Optional DMARC verification state; BIMI requires DMARC pass. */
   readonly dmarcPassed?: boolean;
@@ -1069,17 +1113,16 @@ function resolvePhotoUrl(rawUrl: string, instanceUrl?: string | null): string {
 }
 
 /**
- * Resolves sender avatar strictly in Wave 1 priority order:
+ * Resolves sender avatar strictly in priority order:
  * 1. Outpost Contact photo (`source === 'contact'`)
- * 2. Verified BIMI brand logo (`source === 'bimi'`) when DMARC passed AND
- *    sender is on the Workspace remote-image allowlist
+ * 2. Server-verified BIMI brand logo (`source === 'bimi'`) when DMARC did not fail
+ *    (trusted directly from `/api/v1/mail/sender-photos` without client allowlist race drops)
  * 3. Deterministic colored initials
  */
 export function resolveRowAvatar({
   sender,
   messageId,
   photos,
-  remoteImageAllowlist,
   dmarcPassed = true,
   instanceUrl,
   isDark,
@@ -1107,22 +1150,15 @@ export function resolveRowAvatar({
           : undefined;
 
     if (bimiCandidate?.source === 'bimi' && bimiCandidate.photo_url && dmarcPassed) {
-      const allowlistChecked =
-        remoteImageAllowlist === undefined ||
-        (normEmail.length > 0 && remoteImageAllowlist.has(normEmail));
-      if (allowlistChecked) {
-        return {
-          kind: 'bimi',
-          url: resolvePhotoUrl(bimiCandidate.photo_url, instanceUrl),
-        };
-      }
+      return {
+        kind: 'bimi',
+        url: resolvePhotoUrl(bimiCandidate.photo_url, instanceUrl),
+      };
     }
   }
 
   const seed = sender?.address?.trim() || sender?.name?.trim() || 'mail';
-  const swatchIdx = Math.floor(senderAvatarHue(seed) / 30) % 12;
-  const palette = isDark ? AVATAR_SWATCHES_DARK : AVATAR_SWATCHES_LIGHT;
-  const swatch = palette[swatchIdx] ?? palette[0];
+  const swatch = personAvatarSwatch(seed, isDark);
 
   return {
     kind: 'initials',
@@ -1812,38 +1848,63 @@ export async function applyMailViewManualOverride(
   }
 }
 
+export async function lookupSenderPhotosForTargets(
+  apiClient: OutpostApiClient,
+  targets: readonly SenderPhotoTarget[],
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, SenderPhoto>> {
+  const batches = chunkSenderPhotoRequests(targets);
+  if (batches.length === 0) {
+    return new Map();
+  }
+  const settled = await Promise.allSettled(
+    batches.map(async (batch) => {
+      const res = await apiClient.POST('/api/v1/mail/sender-photos', {
+        body: {
+          ...(batch.addresses.length > 0 ? { addresses: [...batch.addresses] } : {}),
+          ...(batch.messageIds.length > 0 ? { message_ids: [...batch.messageIds] } : {}),
+        },
+        signal,
+      });
+      if (res.response.ok && res.data?.items) {
+        return res.data.items;
+      }
+      // If a combined batch fails (e.g. a deleted message_id caused 404/4xx),
+      // retry with addresses alone so Contact photos still survive.
+      if (batch.addresses.length > 0 && batch.messageIds.length > 0) {
+        const fallbackRes = await apiClient.POST('/api/v1/mail/sender-photos', {
+          body: { addresses: [...batch.addresses] },
+          signal,
+        });
+        if (fallbackRes.response.ok && fallbackRes.data?.items) {
+          return fallbackRes.data.items;
+        }
+      }
+      return [];
+    }),
+  );
+  const merged: SenderPhoto[] = [];
+  for (const outcome of settled) {
+    if (outcome.status === 'fulfilled') {
+      merged.push(...outcome.value);
+    }
+  }
+  return indexSenderPhotos(merged);
+}
+
 export async function lookupMailSenderPhotosBatch(
   apiClient: OutpostApiClient,
   items: readonly Pick<EmailListItem, 'from' | 'latestMessageId'>[],
   signal?: AbortSignal,
 ): Promise<ReadonlyMap<string, SenderPhoto>> {
-  const emails = new Set<string>();
-  const messageIds = new Set<string>();
-  for (const item of items) {
-    const email = normalizeSenderEmail(item.from?.address);
-    if (email) {
-      emails.add(email);
-    }
-    if (item.latestMessageId.startsWith('msg_')) {
-      messageIds.add(item.latestMessageId);
-    }
-  }
-  const addrList = [...emails].slice(0, 100);
-  const msgList = [...messageIds].slice(0, 100);
-  if (addrList.length === 0 && msgList.length === 0) {
-    return new Map();
-  }
-  const res = await apiClient.POST('/api/v1/mail/sender-photos', {
-    body: {
-      ...(addrList.length > 0 ? { addresses: addrList } : {}),
-      ...(msgList.length > 0 ? { message_ids: msgList } : {}),
-    },
+  return lookupSenderPhotosForTargets(
+    apiClient,
+    items.map((item) => ({
+      email: item.from?.address,
+      messageId: item.latestMessageId,
+    })),
     signal,
-  });
-  if (!res.response.ok || !res.data) {
-    return new Map();
-  }
-  return indexSenderPhotos(res.data.items ?? []);
+  );
 }
 
 export interface SnoozePreset {

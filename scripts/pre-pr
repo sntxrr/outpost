@@ -350,6 +350,16 @@ while IFS= read -r file; do
                     design-tokens)
                         mobile_selected=1
                         ;;
+                    notes-editor-core)
+                        mobile_selected=1
+                        has_web_cross_pillar=1
+                        add_e2e_patterns 'note*.e2e.ts' 'tasks-dialog.e2e.ts' 'workbench*.e2e.ts' 'drive-markdown.e2e.ts' 'mail-compose*.e2e.ts'
+                        ;;
+                    tasks-quick-add)
+                        mobile_selected=1
+                        has_web_cross_pillar=1
+                        add_e2e_patterns 'tasks*.e2e.ts' 'workbench*.e2e.ts'
+                        ;;
                     *)
                         has_web_cross_pillar=1
                         add_shared_fallback_e2e

@@ -1315,7 +1315,42 @@ function createReaderApiClient(options: {
       }
       if (path === '/api/v1/tasks/linked') {
         return okResponse({
-          items: [{ id: 'tsk_1', ref: 'T-12', title: 'Finalize Q4 deck' }],
+          items: [
+            {
+              id: 'tsk_1',
+              ref: 'T-12',
+              task_number: 12,
+              column_id: 'col_inbox',
+              position: 'a0',
+              title: 'Finalize Q4 deck',
+              description: '',
+              priority: 'medium',
+              has_recurrence: false,
+              version: 1,
+              etag: '"t12"',
+              created_at: '2026-12-10T09:00:00Z',
+              updated_at: '2026-12-10T09:00:00Z',
+            },
+          ],
+        });
+      }
+      if (path === '/api/v1/tasks/columns') {
+        return okResponse({
+          items: [
+            { id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 0 },
+            { id: 'col_done', name: 'Done', role: 'done', position: 1 },
+          ],
+        });
+      }
+      if (path === '/api/v1/mail/messages/{id}/calendar-suggestion') {
+        return okResponse({
+          inferred: true,
+          start: '2026-12-22T15:00:00',
+          end: '2026-12-22T16:00:00',
+          all_day: false,
+          timezone: 'UTC',
+          location: 'Room 4B',
+          url: 'https://meet.example.test/q4',
         });
       }
       if (path === '/api/v1/calendars') {
@@ -1349,6 +1384,55 @@ function createReaderApiClient(options: {
       if (path === '/api/v1/mail/sender-photos') {
         return okResponse({ items: [] });
       }
+      if (path === '/api/v1/tasks') {
+        const body = (init?.body ?? {}) as Record<string, unknown>;
+        return okResponse({
+          id: 'tsk_new_mail',
+          ref: 'T-99',
+          task_number: 99,
+          column_id: 'col_inbox',
+          position: 'a1',
+          title: String(body.title ?? ''),
+          description: '',
+          priority: 'none',
+          has_recurrence: false,
+          version: 1,
+          etag: '"t99"',
+          created_at: '2026-12-20T09:00:00Z',
+          updated_at: '2026-12-20T09:00:00Z',
+        });
+      }
+      if (path === '/api/v1/tasks/{id}/complete') {
+        return okResponse({
+          id: 'tsk_1',
+          ref: 'T-12',
+          task_number: 12,
+          column_id: 'col_done',
+          position: 'a0',
+          title: 'Finalize Q4 deck',
+          description: '',
+          priority: 'medium',
+          has_recurrence: false,
+          completed_at: '2026-12-20T10:00:00Z',
+          version: 2,
+          etag: '"t12-v2"',
+          created_at: '2026-12-10T09:00:00Z',
+          updated_at: '2026-12-20T10:00:00Z',
+        });
+      }
+      if (path === '/api/v1/calendar/events') {
+        const body = (init?.body ?? {}) as Record<string, unknown>;
+        return okResponse({
+          id: 'evt_from_mail',
+          calendar_id: String(body.calendar_id ?? 'cal_work'),
+          uid: 'uid_from_mail',
+          summary: String(body.summary ?? ''),
+          start: String(body.start ?? '2026-12-22T15:00:00'),
+          end: String(body.end ?? '2026-12-22T16:00:00'),
+          etag: '"ev-mail-1"',
+          recurring: false,
+        });
+      }
       return okResponse({});
     }),
     PATCH: jest.fn(async () => okResponse({})),
@@ -1369,9 +1453,10 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     jest.restoreAllMocks();
   });
 
-  it('mounts identical reader features in grouped AND flat modes with zero nested vertical ScrollViews, plain UnbuiltAppLinkChip Linked Tasks, and no Wave 2/3 actions', async () => {
+  it('mounts identical reader features in grouped AND flat modes with zero nested vertical ScrollViews, interactive Linked Tasks, Add to Tasks, Add to calendar, and no Wave 3 actions', async () => {
     jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
-    const apiClient = createReaderApiClient({ grouping: true });
+    const postSpy = jest.fn();
+    const apiClient = createReaderApiClient({ grouping: true, onPost: postSpy });
 
     // 1) Grouped mode
     const groupedQC = createTestQueryClient();
@@ -1395,7 +1480,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     await waitFor(() => {
       expect(screen.getByTestId('mail-html-webview')).toBeTruthy();
       expect(screen.getByTestId('invite-card')).toBeTruthy();
-      expect(screen.getByTestId('unbuilt-app-link-chip-tasks')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-12')).toBeTruthy();
     });
 
     // Zero nested vertical scrollbars (exactly 1 outer ScrollView)
@@ -1406,13 +1491,61 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     await waitFor(() => {
       expect(screen.getByText('Earlier message body in thread.')).toBeTruthy();
     });
-    // Linked Tasks chip is plain read-only (no Add to Tasks / Add to calendar / Save to Drive)
+    // Interactive Linked Tasks + Wave 2 Add to Tasks & Add to calendar present; Wave 3 Drive actions absent
     expect(screen.getByText('Finalize Q4 deck')).toBeTruthy();
-    expect(screen.queryByText(/Add to Tasks/i)).toBeNull();
-    expect(screen.queryByText(/Add to calendar/i)).toBeNull();
+    expect(screen.getByTestId('email-reader-toolbar-add-to-tasks')).toBeTruthy();
+    expect(screen.getByTestId('email-reader-toolbar-add-to-calendar')).toBeTruthy();
     expect(screen.queryByText(/Save to Drive/i)).toBeNull();
     expect(screen.queryByText(/View raw source/i)).toBeNull();
     expect(screen.queryByText(/\.zip/i)).toBeNull();
+
+    // Inline checkbox completes linked Task
+    await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-12'));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/api/v1/tasks/{id}/complete', undefined);
+    });
+
+    // Add to Tasks -> New task pre-fills subject and attaches email link
+    await fireEvent.press(screen.getByTestId('email-reader-toolbar-add-to-tasks'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-new-task')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe('Q4 Launch Sync');
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/api/v1/tasks',
+        expect.objectContaining({
+          title: 'Q4 Launch Sync',
+          links: [{ kind: 'email', target_id: 'msg_latest' }],
+        }),
+      );
+    });
+
+    // Add to calendar opens CalendarQuickCreateSheet pre-filled and privately linked back to the email
+    await fireEvent.press(screen.getByTestId('email-reader-toolbar-add-to-calendar'));
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
+      expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe('Q4 Launch Sync');
+      expect(screen.getByTestId('calendar-quick-location')).toBeTruthy();
+      expect(screen.getByTestId('calendar-quick-url')).toBeTruthy();
+      expect(screen.getByTestId('calendar-quick-linked-email')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('calendar-quick-create-save'));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/api/v1/calendar/events',
+        expect.objectContaining({
+          summary: 'Q4 Launch Sync',
+          linked_email_id: 'msg_latest',
+          start: '2026-12-22T15:00:00',
+          end: '2026-12-22T16:00:00',
+        }),
+      );
+    });
 
     await groupedView.unmount();
     groupedQC.clear();
@@ -1441,10 +1574,9 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       expect(screen.getByTestId('attachment-bar')).toBeTruthy();
       expect(screen.getByTestId('remote-images-bar')).toBeTruthy();
       expect(screen.getByTestId('message-unsubscribe-button')).toBeTruthy();
-      expect(screen.getByTestId('unbuilt-app-link-chip-tasks')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-12')).toBeTruthy();
     });
     expect(countScrollViews(flatView.toJSON())).toBe(1);
-    expect(screen.queryByText(/Add to Tasks/i)).toBeNull();
     expect(screen.queryByText(/Save to Drive/i)).toBeNull();
 
     await flatView.unmount();
@@ -1679,5 +1811,115 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     await view.unmount();
     unregister();
     qc.clear();
+  });
+
+  it('renders Contact photos and verified BIMI SVGs in collapsed & expanded MessageReaderCard headers and PersonActionSheet, and invalidates sender-photos on Always allow sender', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
+    const contactPhotoUri = 'data:image/png;base64,iVBORw==';
+    const bimiSvgUri =
+      'data:image/svg+xml;utf8,' +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" fill="#16a34a"/></svg>',
+      );
+
+    const baseClient = createReaderApiClient({ grouping: true });
+    const baseGet = baseClient.GET as jest.Mock;
+    baseClient.GET = jest.fn(async (path: string, init?: { params?: Record<string, unknown> }) => {
+      const res = await baseGet(path, init);
+      if (path === '/api/v1/mail/conversations/{id}' && res.data?.messages) {
+        return okResponse({
+          ...res.data,
+          messages: res.data.messages.map((msg: { id: string; from?: { name?: string; address: string } }) =>
+            msg.id === 'msg_older'
+              ? { ...msg, from: { name: 'Acme Billing', address: 'billing@acme.example' } }
+              : msg,
+          ),
+        });
+      }
+      return res;
+    }) as unknown as typeof baseClient.GET;
+
+    const basePost = baseClient.POST as jest.Mock;
+    baseClient.POST = jest.fn((path: string, init?: { body?: unknown }) => {
+      if (path === '/api/v1/mail/sender-photos') {
+        return okResponse({
+          items: [
+            {
+              email: 'digest@news.example',
+              contact_id: 'cnt_digest',
+              photo_url: contactPhotoUri,
+              source: 'contact',
+            },
+            {
+              email: 'billing@acme.example',
+              message_id: 'msg_older',
+              photo_url: bimiSvgUri,
+              source: 'bimi',
+            },
+          ],
+        });
+      }
+      return basePost(path, init);
+    }) as unknown as typeof baseClient.POST;
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = jest.spyOn(qc, 'invalidateQueries');
+
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 1024, height: 768 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light" initialSurface="inset">
+            <EmailThreadView
+              mode="grouped"
+              threadId="thr_100"
+              apiClient={baseClient}
+              instanceUrl="https://mail.outpost.test"
+              calendars={[makeCalendar()]}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      // Older read message is collapsed and renders its verified BIMI SVG via SvgXml
+      await waitFor(() => {
+        const collapsedBimi = screen.getByTestId('message-collapsed-avatar-image-msg_older');
+        expect(collapsedBimi.type).toBe('RNSVGSvgView');
+      });
+
+      // Latest message is expanded and renders Contact photo via AuthorizedImage
+      await waitFor(() => {
+        const expandedContact = screen.getByTestId('message-avatar-image-msg_latest');
+        expect(expandedContact.props.source).toEqual({ uri: contactPhotoUri });
+      });
+
+      // Tapping sender opens PersonActionSheet with the Contact photo rendered via PersonAvatar
+      await fireEvent.press(screen.getByTestId('message-sender-press-msg_latest'));
+      await waitFor(() => {
+        const sheetImg = screen.getByTestId('person-sheet-avatar-image');
+        expect(sheetImg.props.source).toEqual({ uri: contactPhotoUri });
+      });
+      await fireEvent.press(screen.getByTestId('person-sheet-close'));
+
+      // Clicking "Always allow sender" invalidates BOTH remote-image-senders AND sender-photos
+      await waitFor(() => {
+        expect(screen.getByTestId('remote-images-always-allow')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('remote-images-always-allow'));
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ['mail', 'sender-photos'],
+        });
+      });
+    } finally {
+      await view.unmount();
+      qc.clear();
+    }
   });
 });
