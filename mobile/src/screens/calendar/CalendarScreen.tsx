@@ -82,7 +82,7 @@ import {
 } from '@/queue';
 import { LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, TaskCheckMotion, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -139,9 +139,11 @@ import {
   projectScheduleItems,
   resolveCalendarViewForLayout,
   resolveDualTimeZoneContext,
+  resolveOfflineFallbackCalendars,
   stepCalendarDate,
   todayForCalendarView,
   visibleDaysForView,
+  type CalendarEventResource,
   type CalendarSyncConnection,
   type CalendarTrashItemResource,
   type CalendarViewMode,
@@ -190,9 +192,20 @@ const TABLET_CALENDAR_MIN_WIDTH = 768;
 const UNDO_TOAST_AUTO_DISMISS_MS = 6_000;
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
+const EMPTY_OCCURRENCES: readonly CalendarEventResource[] = [];
 const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
 const EMPTY_SENDING_IDENTITIES: readonly CalendarSendingIdentity[] = [];
 const inFlightVisibilityKeys = new WeakMap<QueryClient, Set<string>>();
+const taskToggleSeqByClient = new WeakMap<QueryClient, Map<string, number>>();
+
+function getTaskToggleSeqMap(queryClient: QueryClient): Map<string, number> {
+  let map = taskToggleSeqByClient.get(queryClient);
+  if (!map) {
+    map = new Map<string, number>();
+    taskToggleSeqByClient.set(queryClient, map);
+  }
+  return map;
+}
 
 interface GestureEventEditPlan {
   readonly kind: 'move' | 'resize';
@@ -514,20 +527,27 @@ const CalendarDetailPanelFrame = React.memo(function CalendarDetailPanelFrame({
                 },
               ]}
             >
-              <View
-                style={[
-                  styles.detailCheckbox,
-                  {
-                    borderColor: item.isCompletedToday ? colors.accent : accentColor,
-                    backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
-                    borderRadius: radii.xs,
-                  },
-                ]}
+              <TaskCheckMotion
+                checked={item.isCompletedToday}
+                ringColor={colors.accent}
+                ringSize={24}
+                testID={`calendar-detail-task-motion-${item.task.ref}`}
               >
-                {item.isCompletedToday ? (
-                  <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
-                ) : null}
-              </View>
+                <View
+                  style={[
+                    styles.detailCheckbox,
+                    {
+                      borderColor: item.isCompletedToday ? colors.accent : accentColor,
+                      backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
+                      borderRadius: radii.xs,
+                    },
+                  ]}
+                >
+                  {item.isCompletedToday ? (
+                    <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
+                  ) : null}
+                </View>
+              </TaskCheckMotion>
               <Text
                 style={[
                   typography.secondary,
@@ -702,9 +722,9 @@ function CalendarScreenInner({
   const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
 
-  const preferencesQuery = useCalendarPreferencesQuery(apiClient);
-  const calendarsQuery = useCalendarCalendarsQuery(apiClient);
-  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient);
+  const preferencesQuery = useCalendarPreferencesQuery(apiClient, { isOffline });
+  const calendarsQuery = useCalendarCalendarsQuery(apiClient, { isOffline, cacheStore });
+  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient, { isOffline });
   const trashQuery = useCalendarTrashQuery(apiClient, inTrash);
 
   const trashItems = useMemo<readonly CalendarTrashItemResource[]>(() => {
@@ -942,15 +962,38 @@ function CalendarScreenInner({
     ),
   );
 
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
+  const [drawerOpenByMode, setDrawerOpenByMode] = useState<
+    Partial<Record<'overlay' | 'persistent', boolean>>
+  >({});
+  const drawerOpen = drawerOpenByMode[drawerMode] ?? drawerMode === 'persistent';
+  const setDrawerOpen = useCallback(
+    (next: boolean) => {
+      setDrawerOpenByMode((prev) => ({ ...prev, [drawerMode]: next }));
+    },
+    [drawerMode],
+  );
+
   const handleJumpToday = useCallback(() => {
     setInTrash(false);
     setPendingFocusEvent(null);
+    setSelectedItemKey(null);
+    setPhoneDetailEvent(null);
+    setPhoneDetailBirthday(null);
+    setQuickCreateOpen(false);
+    setQuickCreateSlot(null);
+    setEditorState(null);
+    setRecurringPrompt(null);
+    setGuestConfirmPlan(null);
+    if (drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
     const target = todayForCalendarView(today, activeView);
     setAnchorDate(target);
     setVisibleAgendaDate(null);
     ensureAgendaCoversDate(target);
     setScrollRequest((prev) => ({ dateKey: target, seq: prev.seq + 1 }));
-  }, [activeView, ensureAgendaCoversDate, today]);
+  }, [activeView, drawerMode, ensureAgendaCoversDate, setDrawerOpen, today]);
 
   useShellRouteReselect('calendar', handleJumpToday);
 
@@ -966,11 +1009,19 @@ function CalendarScreenInner({
     [activeView, anchorDate, ensureAgendaCoversDate],
   );
 
-  const handleVisibleAgendaDateChange = useCallback((day: string) => {
-    if (isValidCivilDate(day)) {
-      setVisibleAgendaDate((prev) => (prev === day ? prev : day));
-    }
-  }, []);
+  const handleVisibleAgendaDateChange = useCallback(
+    (day: string) => {
+      if (!isValidCivilDate(day)) {
+        return;
+      }
+      const nextMonth = day.slice(0, 7);
+      setVisibleAgendaDate((prev) => {
+        const currentMonth = (prev ?? anchorDate).slice(0, 7);
+        return currentMonth === nextMonth ? prev : day;
+      });
+    },
+    [anchorDate],
+  );
 
   const handleExpandAgendaPast = useCallback(() => {
     setAgendaWindow((prev) => ({
@@ -1057,12 +1108,14 @@ function CalendarScreenInner({
     timezone: dualTimeZone.deviceZone,
     cacheStore,
     calendarNameById,
+    isOffline,
     enabled: !inTrash,
   });
 
   const birthdaysQuery = useCalendarBirthdaysQuery(apiClient, {
     from: queryRange.from,
     to: queryRange.to,
+    isOffline,
     enabled: showBirthdays && !inTrash,
   });
 
@@ -1071,6 +1124,7 @@ function CalendarScreenInner({
     to: queryRange.to,
     timezone: dualTimeZone.deviceZone,
     cacheStore,
+    isOffline,
     enabled: showTasks && !inTrash,
   });
 
@@ -1080,6 +1134,7 @@ function CalendarScreenInner({
         string,
         {
           readonly completed_at?: string;
+          readonly return_date?: string;
           readonly due_date?: string;
           readonly due_time?: string;
         }
@@ -1087,14 +1142,17 @@ function CalendarScreenInner({
     >
   >({});
 
-  // Clear local offline task overrides when reconnecting so fresh server state takes over.
+  // Clear local offline task overrides and refresh Calendar queries when reconnecting so fresh server state takes over.
   const prevIsOfflineRef = useRef(isOffline);
   useEffect(() => {
     if (prevIsOfflineRef.current && !isOffline) {
       setOptimisticTaskOverrides({});
+      void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+      void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.birthdaysRoot });
+      void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
     }
     prevIsOfflineRef.current = isOffline;
-  }, [isOffline]);
+  }, [isOffline, queryClient]);
 
   const effectiveTasks = useMemo(() => {
     const rawTasks = tasksQuery.data ?? [];
@@ -1107,17 +1165,28 @@ function CalendarScreenInner({
       return {
         ...task,
         ...(Object.hasOwn(patch, 'completed_at') ? { completed_at: patch.completed_at } : {}),
+        ...(Object.hasOwn(patch, 'return_date') ? { return_date: patch.return_date } : {}),
         ...(Object.hasOwn(patch, 'due_date') ? { due_date: patch.due_date } : {}),
         ...(Object.hasOwn(patch, 'due_time') ? { due_time: patch.due_time } : {}),
       };
     });
   }, [optimisticTaskOverrides, tasksQuery.data]);
 
+  const occurrenceItems = occurrencesQuery.data?.items ?? EMPTY_OCCURRENCES;
+  const allowOfflineCalendarFallback = isOffline || calendarsQuery.isError || !apiClient;
+  const projectionCalendars = useMemo(
+    () =>
+      allowOfflineCalendarFallback
+        ? resolveOfflineFallbackCalendars(effectiveCalendars, occurrenceItems)
+        : effectiveCalendars,
+    [allowOfflineCalendarFallback, effectiveCalendars, occurrenceItems],
+  );
+
   const projectedItems = useMemo(
     () =>
       projectScheduleItems({
-        events: occurrencesQuery.data?.items ?? [],
-        calendars: effectiveCalendars,
+        events: occurrenceItems,
+        calendars: projectionCalendars,
         birthdays: birthdaysQuery.data ?? [],
         tasks: effectiveTasks,
         today,
@@ -1128,9 +1197,9 @@ function CalendarScreenInner({
     [
       birthdaysQuery.data,
       dualTimeZone.deviceZone,
-      effectiveCalendars,
       effectiveTasks,
-      occurrencesQuery.data?.items,
+      occurrenceItems,
+      projectionCalendars,
       showBirthdays,
       showTasks,
       today,
@@ -1216,18 +1285,6 @@ function CalendarScreenInner({
     [isTabletCalendar, onSelectBirthday],
   );
 
-  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
-  const [drawerOpenByMode, setDrawerOpenByMode] = useState<
-    Partial<Record<'overlay' | 'persistent', boolean>>
-  >({});
-  const drawerOpen = drawerOpenByMode[drawerMode] ?? drawerMode === 'persistent';
-  const setDrawerOpen = useCallback(
-    (next: boolean) => {
-      setDrawerOpenByMode((prev) => ({ ...prev, [drawerMode]: next }));
-    },
-    [drawerMode],
-  );
-
   const handleToggleDrawer = useCallback(() => {
     setDrawerOpen(!drawerOpen);
   }, [drawerOpen, setDrawerOpen]);
@@ -1266,12 +1323,49 @@ function CalendarScreenInner({
         });
       };
 
+      const seqMap = getTaskToggleSeqMap(queryClient);
+      const toggleSeq = (seqMap.get(item.task.id) ?? 0) + 1;
+      seqMap.set(item.task.id, toggleSeq);
+      const optimisticCompletedAt = nextDone ? referenceInstant.toISOString() : undefined;
+
+      const applyOptimisticCompletion = () => {
+        setOptimisticTaskOverrides((prev) => ({
+          ...prev,
+          [item.task.id]: {
+            ...(prev[item.task.id] ?? {}),
+            completed_at: optimisticCompletedAt,
+            ...(nextDone ? { return_date: undefined } : {}),
+          },
+        }));
+      };
+
+      const clearOptimisticCompletionIfCurrent = () => {
+        if (seqMap.get(item.task.id) !== toggleSeq) {
+          return;
+        }
+        setOptimisticTaskOverrides((prev) => {
+          const existing = prev[item.task.id];
+          if (!existing) return prev;
+          const rest = { ...existing };
+          delete (rest as { completed_at?: string }).completed_at;
+          delete (rest as { return_date?: string }).return_date;
+          const next = { ...prev };
+          if (Object.keys(rest).length === 0) {
+            delete next[item.task.id];
+          } else {
+            next[item.task.id] = rest;
+          }
+          return next;
+        });
+      };
+
       if (isOffline) {
         if (!queueEngine || !wave2StagingStore) {
           setInlineNotice('Pending Changes unavailable.');
           finish();
           return;
         }
+        applyOptimisticCompletion();
         const op = nextDone
           ? enqueueTaskComplete(queueEngine, wave2StagingStore, {
               serverTaskId: item.task.id,
@@ -1294,13 +1388,6 @@ function CalendarScreenInner({
 
         void op
           .then(() => {
-            setOptimisticTaskOverrides((prev) => ({
-              ...prev,
-              [item.task.id]: {
-                ...(prev[item.task.id] ?? {}),
-                completed_at: nextDone ? referenceInstant.toISOString() : undefined,
-              },
-            }));
             setInlineNotice(
               nextDone
                 ? 'Task completion queued in Pending Changes.'
@@ -1308,6 +1395,7 @@ function CalendarScreenInner({
             );
           })
           .catch(() => {
+            clearOptimisticCompletionIfCurrent();
             setInlineNotice('Could not queue task update right now.');
           })
           .finally(finish);
@@ -1319,16 +1407,22 @@ function CalendarScreenInner({
         return;
       }
 
+      // Apply immediate optimistic state online so checkbox + TaskCheckMotion fire instantly
+      // without waiting for the network round-trip.
+      applyOptimisticCompletion();
+
       void toggleCalendarTaskCompletion(apiClient, {
         task: item.task,
         nextDone,
         timezone: dualTimeZone.deviceZone,
       })
-        .then(() => {
+        .then(async () => {
           setInlineNotice(null);
-          return queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+          await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+          clearOptimisticCompletionIfCurrent();
         })
         .catch(() => {
+          clearOptimisticCompletionIfCurrent();
           setInlineNotice('Could not update task right now. Please try again.');
         })
         .finally(finish);
@@ -1356,6 +1450,7 @@ function CalendarScreenInner({
       (!showTasks || !tasksQuery.isLoading));
 
   const hasLoadError =
+    !isOffline &&
     !inTrash &&
     (calendarsQuery.isError ||
       occurrencesQuery.isError ||
@@ -2021,42 +2116,13 @@ function CalendarScreenInner({
 
   const headerRightActions = useMemo(
     () => (
-      <View style={styles.headerRightCluster}>
-        <Pressable
-          testID="calendar-today-button"
-          onPress={handleJumpToday}
-          accessibilityRole="button"
-          accessibilityLabel="Jump to Today"
-          style={({ pressed }) => [
-            styles.todayButton,
-            {
-              borderRadius: radii.sm,
-              borderColor: colors.borderHairline,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-            },
-          ]}
-        >
-          <Text style={[typography.caption, styles.todayLabel, { color: colors.textPrimary }]}>
-            Today
-          </Text>
-        </Pressable>
-        <ShellHeaderNewButton
-          testID="calendar-new-event-button"
-          accessibilityLabel="New calendar event"
-          onPress={handlePressNew}
-        />
-      </View>
+      <ShellHeaderNewButton
+        testID="calendar-new-event-button"
+        accessibilityLabel="New calendar event"
+        onPress={handlePressNew}
+      />
     ),
-    [
-      colors.bgElevated,
-      colors.bgHover,
-      colors.borderHairline,
-      colors.textPrimary,
-      handleJumpToday,
-      handlePressNew,
-      radii.sm,
-      typography.caption,
-    ],
+    [handlePressNew],
   );
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
@@ -2587,6 +2653,7 @@ function CalendarScreenInner({
           dualTimeZone={dualTimeZone}
           dateTimePrefs={dateTimePrefs}
           pendingTaskIds={pendingTaskIds}
+          dismissSheetSeq={scrollRequest.seq}
           onOpenDay={(date) => handleJumpDate(date, 'day')}
           onSelectEvent={handleSelectEventInternal}
           onSelectTask={handleSelectTaskInternal}
@@ -3603,21 +3670,6 @@ const styles = StyleSheet.create({
     gap: 10,
     flex: 1,
     minWidth: 0,
-  },
-  headerRightCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  todayButton: {
-    minHeight: 32,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  todayLabel: {
-    fontWeight: '600',
   },
   mainColumn: {
     flex: 1,

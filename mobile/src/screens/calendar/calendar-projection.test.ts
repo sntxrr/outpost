@@ -1,7 +1,15 @@
 import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient } from '@tanstack/react-query';
 import type { CalendarResource } from '@/calendar-primitives';
-import type { CacheStore, TextFileStore } from '@/storage';
+import {
+  openCacheDatabase,
+  upsertCalendarOccurrences,
+  type CacheStore,
+  type TextFileStore,
+} from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 
+import { computeAgendaItemLayouts } from './CalendarAgendaView';
 import {
   jumpCalendarToDate,
   requestCalendarNavigation,
@@ -11,6 +19,7 @@ import {
 } from './calendar-nav-bus';
 import {
   CALENDAR_QUERY_KEYS,
+  collectOverlappingCachedOccurrences,
   createCalendarViewPreferencesStore,
   fetchBirthdayOccurrencesRange,
   fetchCalendarOccurrencesRange,
@@ -18,6 +27,8 @@ import {
   flushCalendarViewPreferencesWrites,
   getCalendarViewPreferences,
   hydrateCalendarViewPreferences,
+  readCachedCalendarsFromDb,
+  readCachedOccurrencesFromDb,
   resetCalendarViewPreferences,
   setRememberedCalendarView,
 } from './calendar-queries';
@@ -30,12 +41,15 @@ import {
   TASKS_CALENDAR_COLOR,
   buildAgendaSections,
   buildMonthGridWeeks,
+  calendarEventOverlapsRange,
+  filterOccurrencesForRange,
   formatCalendarPeriodTitle,
   formatDualEventTime,
   formatDualHourRow,
   projectScheduleItems,
   resolveCalendarViewForLayout,
   resolveDualTimeZoneContext,
+  resolveOfflineFallbackCalendars,
   shouldUseMonthBarFallback,
   stepCalendarDate,
   todayForCalendarView,
@@ -236,6 +250,30 @@ describe('calendar-projection: dual time-zone formatting', () => {
       primaryLabel: '9 AM',
       secondaryLabel: '2:45 PM',
     });
+
+    // Guards against Hermes/iOS ICU returning bare 'GMT' for non-zero offset zones like Asia/Tokyo
+    const origDateTimeFormat = Intl.DateTimeFormat;
+    const formatSpy = jest.spyOn(Intl, 'DateTimeFormat').mockImplementation((locales, options) => {
+      const real = new origDateTimeFormat(locales, options);
+      if (options?.timeZoneName === 'short' && options.timeZone === 'Asia/Tokyo') {
+        return {
+          ...real,
+          formatToParts: () => [{ type: 'timeZoneName', value: 'GMT' }],
+        } as unknown as Intl.DateTimeFormat;
+      }
+      return real;
+    });
+    try {
+      const hermesDual = resolveDualTimeZoneContext({
+        deviceTimeZone: 'America/Los_Angeles',
+        settingsTimeZone: 'Asia/Tokyo',
+        at: new Date('2026-12-20T22:00:00Z'),
+      });
+      expect(hermesDual.settingsAbbreviation).toBe('GMT+9');
+      expect(hermesDual.headerLabel).toContain('Tokyo (GMT+9)');
+    } finally {
+      formatSpy.mockRestore();
+    }
   });
 });
 
@@ -773,5 +811,236 @@ describe('calendar-queries: keys, chunked pagination, FTS5 hydration & view pref
 
     await hydrateCalendarViewPreferences(store);
     expect(getCalendarViewPreferences()).toEqual({ phoneView: 'month', tabletView: 'work-week' });
+  });
+
+  it('filters overlapping cached occurrences and falls back to cache.db calendars & occurrences offline', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
+    });
+    const workCal: CalendarResource = {
+      id: 'cal_work',
+      name: 'Work',
+      slug: 'work',
+      color: '#3b82f6',
+      order: 0,
+      hidden: false,
+      read_only: false,
+      dav_exposed: true,
+      etag: '"c1"',
+    };
+    const decEvent: CalendarEventResource = {
+      id: 'evt_dec',
+      calendar_id: 'cal_work',
+      summary: 'December Launch',
+      start: '2026-12-09T15:00:00Z',
+      end: '2026-12-09T16:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"e-dec"',
+    };
+    const janEvent: CalendarEventResource = {
+      id: 'evt_jan',
+      calendar_id: 'cal_work',
+      summary: 'January Kickoff',
+      start: '2027-01-10T15:00:00Z',
+      end: '2027-01-10T16:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"e-jan"',
+    };
+
+    expect(calendarEventOverlapsRange(decEvent, '2026-12-09', '2026-12-10', 'UTC')).toBe(true);
+    expect(calendarEventOverlapsRange(janEvent, '2026-12-09', '2026-12-10', 'UTC')).toBe(false);
+    expect(
+      filterOccurrencesForRange([decEvent, janEvent], '2026-12-09', '2026-12-10', 'UTC').map(
+        (e) => e.id,
+      ),
+    ).toEqual(['evt_dec']);
+
+    // Seed a wide Agenda query range and query a narrower Day range from overlapping cache
+    queryClient.setQueryData(
+      CALENDAR_QUERY_KEYS.occurrences('2026-11-25', '2027-01-24', 'UTC'),
+      { items: [decEvent, janEvent], incomplete: false },
+    );
+
+    const overlapping = collectOverlappingCachedOccurrences(queryClient, {
+      start: '2026-12-09',
+      end: '2026-12-10',
+      timezone: 'UTC',
+    });
+    expect(overlapping?.items.map((e) => e.id)).toEqual(['evt_dec']);
+
+    // Fallback calendars synthesize visible entries only when live calendars are empty
+    const synthesized = resolveOfflineFallbackCalendars([], [decEvent]);
+    expect(synthesized).toHaveLength(1);
+    expect(synthesized[0]?.id).toBe('cal_work');
+    expect(synthesized[0]?.hidden).toBe(false);
+
+    // Hidden live calendar is strictly respected (never unhidden by fallback)
+    const hiddenWork: CalendarResource = { ...workCal, hidden: true };
+    expect(resolveOfflineFallbackCalendars([hiddenWork], [decEvent])).toEqual([hiddenWork]);
+
+    // cache.db fallback reads persisted occurrences and calendars cleanly
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: ':memory:',
+      driver: createNodeSqliteDriver(),
+    });
+    try {
+      await upsertCalendarOccurrences(cacheStore, [decEvent, janEvent], {
+        calendarNameById: { cal_work: 'Work' },
+      });
+      const dbCalendars = await readCachedCalendarsFromDb(cacheStore);
+      expect(dbCalendars.map((c) => ({ id: c.id, name: c.name }))).toEqual([
+        { id: 'cal_work', name: 'Work' },
+      ]);
+
+      const dbDec = await readCachedOccurrencesFromDb(cacheStore, {
+        start: '2026-12-09',
+        end: '2026-12-10',
+        timezone: 'UTC',
+      });
+      expect(dbDec.items.map((e) => e.id)).toEqual(['evt_dec']);
+      expect(dbDec.items[0]?.start_zone).toBeUndefined();
+
+      // Deduplicates recurring series master row when concrete occurrence instance exists,
+      // and preserves multi-day spans starting before the requested window
+      await upsertCalendarOccurrences(
+        cacheStore,
+        [
+          {
+            id: 'evt_rec',
+            calendar_id: 'cal_work',
+            summary: 'Weekly Sync',
+            start: '2026-12-09T15:00:00Z',
+            end: '2026-12-09T16:00:00Z',
+            recurring: true,
+            etag: '"r1"',
+          },
+          {
+            id: 'evt_rec',
+            recurrence_id: '2026-12-09T15:00:00Z',
+            calendar_id: 'cal_work',
+            summary: 'Weekly Sync',
+            start: '2026-12-09T15:00:00Z',
+            end: '2026-12-09T16:00:00Z',
+            recurring: true,
+            etag: '"r1"',
+          },
+          {
+            id: 'evt_multiday',
+            calendar_id: 'cal_work',
+            summary: 'Weeklong Conference',
+            start: '2026-12-04',
+            end: '2026-12-12',
+            recurring: false,
+            etag: '"m1"',
+          },
+        ],
+        { calendarNameById: { cal_work: 'Work Renamed' } },
+      );
+
+      // Renamed calendar still groups to a single calendar_id (no duplicate keys)
+      const groupedCalendars = await readCachedCalendarsFromDb(cacheStore);
+      expect(groupedCalendars).toHaveLength(1);
+
+      const dbWithRecurring = await readCachedOccurrencesFromDb(cacheStore, {
+        start: '2026-12-09',
+        end: '2026-12-10',
+        timezone: 'UTC',
+      });
+      expect(dbWithRecurring.items.filter((e) => e.id === 'evt_rec')).toHaveLength(1);
+      expect(dbWithRecurring.items.some((e) => e.id === 'evt_multiday')).toBe(true);
+    } finally {
+      queryClient.clear();
+      await cacheStore.close();
+    }
+  });
+
+  it('computes deterministic Agenda SectionList item layouts across headers, items, and zero-height footers', () => {
+    const workCal: CalendarResource = {
+      id: 'cal_work',
+      name: 'Work',
+      slug: 'work',
+      color: '#3b82f6',
+      order: 0,
+      hidden: false,
+      read_only: false,
+      dav_exposed: true,
+      etag: '"c1"',
+    };
+    const items = projectScheduleItems({
+      events: [
+        {
+          id: 'e1',
+          calendar_id: 'cal_work',
+          summary: 'Standup',
+          start: '2026-12-09T10:00:00Z',
+          end: '2026-12-09T11:00:00Z',
+          editable_start: true,
+          recurring: false,
+          etag: '"e1"',
+        },
+      ],
+      calendars: [workCal],
+      birthdays: [],
+      tasks: [
+        {
+          id: 't1',
+          task_number: 1,
+          ref: 'T-01',
+          column_id: 'col_inbox',
+          title: 'Ship polish',
+          description: '',
+          priority: 'none',
+          due_date: '2026-12-09',
+          position: 'a0',
+          has_recurrence: false,
+          created_at: '2026-12-01T10:00:00Z',
+          updated_at: '2026-12-01T10:00:00Z',
+          version: 1,
+          etag: '"t1"',
+        },
+      ],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+    const sections = buildAgendaSections({
+      startDate: '2026-12-09',
+      endDate: '2026-12-10',
+      today: '2026-12-09',
+      items,
+    });
+
+    const layouts = computeAgendaItemLayouts(sections, {
+      isCard: false,
+      isDualTimeZone: false,
+      listHeaderHeight: 44,
+      cardTopMargin: 8,
+      cardBottomMargin: 8,
+      cardGap: 8,
+    });
+
+    // 1 section with 2 rows -> header + row0 (task) + row1 (event) + footer (0) = 4 indices
+    expect(layouts).toHaveLength(4);
+    expect(layouts[0]?.offset).toBe(44);
+    expect(layouts[1]?.offset).toBe((layouts[0]?.offset ?? 0) + (layouts[0]?.length ?? 0));
+    expect(layouts[2]?.offset).toBe((layouts[1]?.offset ?? 0) + (layouts[1]?.length ?? 0));
+    expect(layouts[3]?.length).toBe(0);
+
+    // At fontScale 1.5, header and row heights scale proportionally so Large Text never clips
+    const scaledLayouts = computeAgendaItemLayouts(sections, {
+      isCard: false,
+      isDualTimeZone: false,
+      listHeaderHeight: 66,
+      cardTopMargin: 8,
+      cardBottomMargin: 8,
+      cardGap: 8,
+      fontScale: 1.5,
+    });
+    expect(scaledLayouts[0]?.length).toBeGreaterThan(layouts[0]!.length);
+    expect(scaledLayouts[2]?.length).toBeGreaterThan(layouts[2]!.length);
+    expect(scaledLayouts[1]?.offset).toBe((scaledLayouts[0]?.offset ?? 0) + (scaledLayouts[0]?.length ?? 0));
   });
 });
