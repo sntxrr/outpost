@@ -1440,7 +1440,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Answer an invitation as the synced Calendar's account, or by email for one received by email, for the whole series or a single occurrence */
+        /**
+         * Answer an invitation as the synced Calendar's account, or by email for one received by email, for the whole series or a single occurrence
+         * @description Records the answer on the event. For an event on a synced Calendar, the provider notifies the organizer; for a local event saved from an email invitation, Outpost emails the reply to the organizer. With an Idempotency-Key, a retry within 24 hours returns the saved response (even when If-Match is stale after the event version bumped) and never sends a second email to the organizer.
+         */
         post: operations["respondToCalendarEvent"];
         delete?: never;
         options?: never;
@@ -21662,6 +21665,8 @@ export interface operations {
             query?: never;
             header?: {
                 "If-Match"?: string;
+                /** @description Optional UUID retry key kept for 24 hours. A retry returns the same response (even when If-Match is stale) and never sends a second email to the organizer. */
+                "Idempotency-Key"?: string;
             };
             path: {
                 id: string;
